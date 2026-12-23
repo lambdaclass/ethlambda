@@ -26,13 +26,15 @@
 //! `Error::Decode`. Reading through `reqwest`'s own `json` would let its
 //! `is_decode` compete with `Error::Decode` for the same failure.
 
-use std::time::{Duration, SystemTime};
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
+use ethlambda_types::beacon::builder::{BuilderConfig, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
-use ethlambda_types::beacon::containers::electra::Attestation;
+use ethlambda_types::beacon::containers::electra::{Attestation, SingleAttestation};
 use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
@@ -41,17 +43,16 @@ use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use tracing::{debug, warn};
 
-use libssz::SszDecode as _;
+use libssz::{SszDecode, SszEncode};
 
 use crate::beacon_node::block_contents::{ProducedBlock, Producer};
 use crate::beacon_node::dto::{
     AttestationDataDto, AttestationDto, AttesterDutyDto, BeaconCommitteeSelectionDto,
     BlockRootResponse, CommitteeSubscriptionDto, DataResponse, DutiesResponse, ErrorMessageDto,
     GenesisDto, IndexedErrorResponse, LivenessDto, ProduceBlockV3Response, ProposerDutyDto,
-    ProposerPreparationDto, PtcDutyDto, SignedAggregateAndProofOutDto, SingleAttestationDto,
-    SyncCommitteeSelectionDto, SyncCommitteeSubscriptionDto, SyncDutyDto, SyncingDto,
-    ValidatorDetailsDto, ValidatorEntryDto, VersionedResponse, config_from_spec_response,
-    encode_hex, parse_pubkey, parse_root,
+    ProposerPreparationDto, PtcDutyDto, SyncCommitteeSelectionDto, SyncCommitteeSubscriptionDto,
+    SyncDutyDto, SyncingDto, ValidatorDetailsDto, ValidatorEntryDto, VersionedResponse,
+    config_from_spec_response, encode_hex, parse_pubkey, parse_root,
 };
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
@@ -171,10 +172,129 @@ struct SszResponse {
     body: Vec<u8>,
 }
 
-/// `produceBlockV3`'s `Accept`: SSZ preferred, JSON taken. The
-/// specification's own example. See [`HttpBeaconNode::get_block_v3`] for why
-/// JSON is named at all.
+/// `Accept` for an answer this client reads in either encoding: SSZ
+/// preferred, JSON taken. The specification's own example. For
+/// `produceBlockV3` see [`HttpBeaconNode::get_block_v3`] on why JSON is named;
+/// the others go through [`HttpBeaconNode::get_ssz_or_json`].
 const SSZ_OR_JSON: &str = "application/octet-stream;q=1.0,application/json;q=0.9";
+
+/// How long a route stays on JSON after a node refused SSZ on it, before SSZ
+/// is tried again. The client can outlive many upgrades of its node, and each
+/// retry against one that still refuses costs a single extra round trip.
+const JSON_ROUTE_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+/// A request body's encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Ssz,
+    Json,
+}
+
+impl Encoding {
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Ssz => "application/octet-stream",
+            Self::Json => "application/json",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Ssz => Self::Json,
+            Self::Json => Self::Ssz,
+        }
+    }
+
+    /// Whether a failed answer may mean the node does not read this encoding
+    /// on the route, so the other one is worth sending.
+    ///
+    /// A `415` says so. For SSZ a `400` may too: Nimbus answers one, not a
+    /// `415`, to SSZ attestations and aggregates, and a node that reads a body
+    /// as JSON whatever its `Content-Type` fails to parse it. The exception is
+    /// a `400` listing rejected entries: the node decoded the batch, and has
+    /// already published the entries it did not list.
+    fn may_be_unread(self, status: StatusCode, body: &str) -> bool {
+        match status {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => true,
+            StatusCode::BAD_REQUEST if self == Self::Ssz => {
+                !serde_json::from_str::<IndexedErrorResponse>(body)
+                    .is_ok_and(|error| !error.failures.is_empty())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Where and how [`HttpBeaconNode::post_ssz_first`] sends a body.
+struct SszFirst<'a> {
+    /// What the node's encoding is remembered under: the path without what
+    /// varies between requests.
+    route: &'static str,
+    /// The path and query sent.
+    path: &'a str,
+    /// `Eth-Consensus-Version`, where the endpoint takes it.
+    fork: Option<&'a str>,
+    /// `Accept`, for an endpoint whose answer has a body this client reads.
+    accept: Option<&'static str>,
+    /// In place of the client's default.
+    timeout: Option<Duration>,
+}
+
+impl<'a> SszFirst<'a> {
+    /// A submission to a fixed path, answered with no body.
+    fn to(route: &'static str, fork: Option<&'a str>) -> Self {
+        Self {
+            route,
+            path: route,
+            fork,
+            accept: None,
+            timeout: None,
+        }
+    }
+}
+
+/// What a node said to a POST: a success, its body unread, or a failure
+/// status with the body as [`read_error_body`] read it.
+enum Reply {
+    Accepted(reqwest::Response),
+    Refused { status: StatusCode, body: String },
+}
+
+impl Reply {
+    /// The successful answer, or the refusal as an error.
+    fn accepted(self) -> Result<reqwest::Response> {
+        match self {
+            Self::Accepted(response) => Ok(response),
+            Self::Refused { status, body } => Err(Error::BeaconNodeStatus {
+                status: status.as_u16(),
+                body: error_text(&body),
+            }),
+        }
+    }
+}
+
+/// A successful GET's body, in the encoding the node chose.
+struct Answer {
+    /// `Eth-Consensus-Version`, when sent.
+    version: Option<String>,
+    encoding: Encoding,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn decode_ssz<T: SszDecode>(&self, what: &str) -> Result<T> {
+        decode_ssz(what, &self.body)
+    }
+
+    fn decode_json<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_slice(&self.body).map_err(|err| Error::Decode(decode_text(&err)))
+    }
+}
+
+/// `bytes` as a `T`, `what` naming it in the error.
+fn decode_ssz<T: SszDecode>(what: &str, bytes: &[u8]) -> Result<T> {
+    T::from_ssz_bytes(bytes).map_err(|err| Error::Decode(format!("{what}: {err:?}")))
+}
 
 /// What `produceBlockV3` answered, in either encoding: the fork, whether the
 /// block is blinded, and the body, still to be decoded as the container those
@@ -215,31 +335,29 @@ fn is_media_type(content_type: &str, media_type: &str) -> bool {
 /// which no p2p bid is taken. `--self-build-only` sends a factor of `0`, a
 /// `min_bid` of `u64::MAX` and no builders (see `proposal.rs`'s module doc).
 ///
-/// Serialized from the shared container, so it is exactly what the node's
-/// decoder reads; quoted integers and `0x` hex, as the Beacon API writes them.
-fn builder_config(request: &BlockRequest) -> Result<String> {
-    // Neither failure can happen for a request the proposal service built
-    // (validation caps a key's builders at the list's limit); refused rather
-    // than sent truncated, and not retried, since a retry would build the same
-    // body.
-    let refused = |reason: String| Error::ProposalRefused {
-        slot: request.slot,
-        reason,
-    };
-    let builders = request.builders.clone().try_into().map_err(|_| {
-        refused(format!(
-            "{} builder entries exceed the block request's limit of {}",
-            request.builders.len(),
-            ethlambda_types::beacon::builder::MAX_BUILDER_ENTRIES
-        ))
-    })?;
-    let config = ethlambda_types::beacon::builder::BuilderConfig {
+/// The shared container, so what is sent is exactly what the node's decoder
+/// reads, in SSZ and in JSON.
+fn builder_config(request: &BlockRequest) -> Result<BuilderConfig> {
+    // Cannot happen for a request the proposal service built (validation caps
+    // a key's builders at the list's limit); refused rather than sent
+    // truncated, and not retried, since a retry would build the same body.
+    let builders = request
+        .builders
+        .clone()
+        .try_into()
+        .map_err(|_| Error::ProposalRefused {
+            slot: request.slot,
+            reason: format!(
+                "{} builder entries exceed the block request's limit of {}",
+                request.builders.len(),
+                ethlambda_types::beacon::builder::MAX_BUILDER_ENTRIES
+            ),
+        })?;
+    Ok(BuilderConfig {
         min_bid: request.builder_min_bid,
         builder_boost_factor: request.builder_boost_factor.unwrap_or(0),
         builders,
-    };
-    serde_json::to_string(&config)
-        .map_err(|err| refused(format!("could not encode the builder config: {err}")))
+    })
 }
 
 /// A block request's `&graffiti=` parameter, or nothing when the request
@@ -255,6 +373,9 @@ fn graffiti_param(request: &BlockRequest) -> String {
 pub struct HttpBeaconNode {
     base_url: String,
     client: Client,
+    /// The routes this node refused SSZ on and then took JSON, with when. See
+    /// [`Self::post_ssz_first`].
+    json_routes: Mutex<HashMap<&'static str, Instant>>,
 }
 
 impl HttpBeaconNode {
@@ -282,7 +403,11 @@ impl HttpBeaconNode {
                 failure: BeaconNodeFailure::classify(&err),
                 detail: err.to_string(),
             })?;
-        Ok(Self { base_url, client })
+        Ok(Self {
+            base_url,
+            client,
+            json_routes: Mutex::default(),
+        })
     }
 
     /// The node's base URL, with any trailing slash already stripped.
@@ -341,6 +466,182 @@ impl HttpBeaconNode {
         Self::decode(response).await
     }
 
+    /// POST a body the endpoint takes as SSZ or as JSON: SSZ first, and once
+    /// more as JSON when the answer may mean the node does not read SSZ there
+    /// (see [`Encoding::may_be_unread`]).
+    ///
+    /// Not every node reads SSZ on every endpoint that lists it, and some read
+    /// nothing else, so neither encoding alone reaches them all. The one a
+    /// node took is remembered per route, so the refused one is not sent
+    /// ahead of every submission; SSZ is tried again after
+    /// [`JSON_ROUTE_LIFETIME`].
+    ///
+    /// Sending the same signed messages twice is harmless: a node that did
+    /// take the first copy ignores the second as already seen. Only a refusal
+    /// is resent, never a transport failure or a 5xx, which stay failover's.
+    async fn post_ssz_first<T: SszEncode + Serialize + Sync>(
+        &self,
+        request: SszFirst<'_>,
+        body: &T,
+    ) -> Result<Reply> {
+        let first = self.encoding_for(request.route);
+        let reply = self.post_as(first, &request, body).await?;
+        let refused_as = match &reply {
+            Reply::Refused { status, body } if first.may_be_unread(*status, body) => *status,
+            _ => return Ok(reply),
+        };
+
+        let second = first.other();
+        debug!(
+            url = %self.describe(),
+            route = request.route,
+            status = refused_as.as_u16(),
+            refused = ?first,
+            retrying = ?second,
+            "Beacon node refused the body; sending it in the other encoding"
+        );
+        let reply = self.post_as(second, &request, body).await?;
+        // Only what a node took says which encoding it reads: a body refused
+        // both ways was refused for what it says.
+        if matches!(reply, Reply::Accepted(_)) {
+            self.remember_encoding(request.route, second);
+        }
+        Ok(reply)
+    }
+
+    async fn post_as<T: SszEncode + Serialize + Sync>(
+        &self,
+        encoding: Encoding,
+        request: &SszFirst<'_>,
+        body: &T,
+    ) -> Result<Reply> {
+        let url = format!("{}{}", self.base_url, request.path);
+        debug!(%url, ?encoding, "Beacon API POST");
+        let bytes = match encoding {
+            Encoding::Ssz => body.to_ssz(),
+            Encoding::Json => serde_json::to_vec(body)
+                .map_err(|err| Error::Decode(format!("could not encode the request: {err}")))?,
+        };
+        let mut post = self
+            .client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, encoding.content_type())
+            .body(bytes);
+        if let Some(fork) = request.fork {
+            post = post.header("Eth-Consensus-Version", fork);
+        }
+        if let Some(accept) = request.accept {
+            post = post.header(reqwest::header::ACCEPT, accept);
+        }
+        if let Some(timeout) = request.timeout {
+            post = post.timeout(timeout);
+        }
+        let response = post.send().await.map_err(|err| Error::BeaconNode {
+            url: without_credentials(&url),
+            failure: BeaconNodeFailure::classify(&err),
+            detail: err.to_string(),
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Reply::Accepted(response));
+        }
+        let body = read_error_body(response).await;
+        Ok(Reply::Refused { status, body })
+    }
+
+    /// The encoding to send first on `route`.
+    fn encoding_for(&self, route: &'static str) -> Encoding {
+        let routes = self
+            .json_routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match routes.get(route) {
+            Some(since) if since.elapsed() < JSON_ROUTE_LIFETIME => Encoding::Json,
+            _ => Encoding::Ssz,
+        }
+    }
+
+    fn remember_encoding(&self, route: &'static str, encoding: Encoding) {
+        let mut routes = self
+            .json_routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match encoding {
+            Encoding::Json => routes.insert(route, Instant::now()),
+            Encoding::Ssz => routes.remove(route),
+        };
+    }
+
+    /// POST a batch whose 400s are not always total failures, SSZ first. How
+    /// many of the `submitted` entries the node took: see
+    /// [`Self::handle_pool_submission`].
+    async fn post_pool<T: SszEncode + Serialize + Sync>(
+        &self,
+        route: &'static str,
+        fork: &str,
+        body: &T,
+        submitted: usize,
+    ) -> Result<usize> {
+        match self
+            .post_ssz_first(SszFirst::to(route, Some(fork)), body)
+            .await?
+        {
+            Reply::Accepted(_) => Ok(submitted),
+            Reply::Refused { status, body } => {
+                Self::handle_pool_submission(status, body, submitted)
+            }
+        }
+    }
+
+    /// GET an answer this client reads as SSZ or as JSON, asking for SSZ.
+    /// `None` for the `absent` status (see [`Self::get_optional`]).
+    ///
+    /// The node chooses, and `Content-Type` says which it chose. Anything but
+    /// `application/octet-stream`, no header included, is read as JSON, so a
+    /// node that ignores `Accept` is read as it was before SSZ was asked for.
+    /// A `406` is asked again for JSON alone: this client can read it, so a
+    /// node that cannot weigh a list of types must not cost the duty.
+    async fn get_ssz_or_json(
+        &self,
+        path: &str,
+        absent: Option<StatusCode>,
+    ) -> Result<Option<Answer>> {
+        let url = format!("{}{path}", self.base_url);
+        debug!(%url, "Beacon API GET (ssz or json)");
+        let send = async |accept: &'static str| {
+            self.client
+                .get(&url)
+                .header(reqwest::header::ACCEPT, accept)
+                .send()
+                .await
+                .map_err(|err| Error::BeaconNode {
+                    url: without_credentials(&url),
+                    failure: BeaconNodeFailure::classify(&err),
+                    detail: err.to_string(),
+                })
+        };
+        let mut response = send(SSZ_OR_JSON).await?;
+        if response.status() == StatusCode::NOT_ACCEPTABLE {
+            response = send(Encoding::Json.content_type()).await?;
+        }
+        if absent.is_some_and(|absent| response.status() == absent) {
+            return Ok(None);
+        }
+        let response = Self::successful(response).await?;
+
+        let version = Self::header(&response, "eth-consensus-version");
+        let encoding = match Self::header(&response, reqwest::header::CONTENT_TYPE.as_str()) {
+            Some(named) if is_media_type(&named, Encoding::Ssz.content_type()) => Encoding::Ssz,
+            _ => Encoding::Json,
+        };
+        let body = Self::answer_bytes(url, response).await?;
+        Ok(Some(Answer {
+            version,
+            encoding,
+            body,
+        }))
+    }
+
     /// POST where the beacon node answers with an empty body on success.
     async fn post_no_content<B: Serialize>(
         &self,
@@ -348,26 +649,10 @@ impl HttpBeaconNode {
         body: &B,
         consensus_version: Option<&str>,
     ) -> Result<()> {
-        self.post_no_content_within(path, body, consensus_version, None)
-            .await
-    }
-
-    /// [`Self::post_no_content`] with `timeout` in place of the client's
-    /// default, when given.
-    async fn post_no_content_within<B: Serialize>(
-        &self,
-        path: &str,
-        body: &B,
-        consensus_version: Option<&str>,
-        timeout: Option<Duration>,
-    ) -> Result<()> {
         let url = format!("{}{path}", self.base_url);
         let mut request = self.client.post(&url).json(body);
         if let Some(version) = consensus_version {
             request = request.header("Eth-Consensus-Version", version);
-        }
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
         }
         let response = request.send().await.map_err(|err| Error::BeaconNode {
             url: without_credentials(&url),
@@ -420,9 +705,9 @@ impl HttpBeaconNode {
     /// lower preference, which is the right header for a request whose answer
     /// this client can decode either way. For one it can only decode from SSZ,
     /// a node taking the `q=0.9` offer would be answering correctly and failing
-    /// the request on every node in the failover list. (Aggregates do not come
-    /// through here either; they are fetched as JSON, because Lighthouse sends
-    /// JSON for them regardless.)
+    /// the request on every node in the failover list. (Aggregates and
+    /// attestation data do not come through here either; they are read in both
+    /// encodings, by [`Self::get_ssz_or_json`].)
     ///
     /// Naming only what can be decoded makes 406 the node's one legal way out,
     /// and `send_for_answer` turns that into an ordinary error failover moves
@@ -443,36 +728,6 @@ impl HttpBeaconNode {
             .client
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/octet-stream");
-        Self::read_ssz(url, request).await
-    }
-
-    /// POST a JSON body and read the answer as SSZ, the way [`Self::get_ssz`]
-    /// does. For `produceBlockV4`, which is a POST because it carries the
-    /// builder configuration.
-    ///
-    /// SSZ alone, unlike `produceBlockV3`: this client has no JSON path for a
-    /// gloas block, and has not needed one, since the proxy that made it add
-    /// one for `produceBlockV3` (blobber, see [`Self::get_block_v3`]) does not
-    /// intercept this endpoint.
-    async fn post_json_for_ssz(
-        &self,
-        path: &str,
-        json_body: String,
-        consensus_version: &str,
-    ) -> Result<SszResponse> {
-        let url = format!("{}{path}", self.base_url);
-        debug!(%url, "Beacon API POST (json in, ssz out)");
-        let request = self
-            .client
-            .post(&url)
-            .header(reqwest::header::ACCEPT, "application/octet-stream")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header("Eth-Consensus-Version", consensus_version)
-            .body(json_body);
-        Self::read_ssz(url, request).await
-    }
-
-    async fn read_ssz(url: String, request: reqwest::RequestBuilder) -> Result<SszResponse> {
         let response = Self::send_for_answer(&url, request).await?;
         Self::ssz_answer(url, response).await
     }
@@ -489,7 +744,11 @@ impl HttpBeaconNode {
             failure: BeaconNodeFailure::classify(&err),
             detail: err.to_string(),
         })?;
+        Self::successful(response).await
+    }
 
+    /// `response` when it is a success, or the error its status is.
+    async fn successful(response: reqwest::Response) -> Result<reqwest::Response> {
         let status = response.status();
         if status == StatusCode::SERVICE_UNAVAILABLE {
             return Err(Error::BeaconNodeSyncing);
@@ -850,6 +1109,13 @@ impl HttpBeaconNode {
     /// `Eth-Execution-Payload-Included`, and a missing header is an error for
     /// the reason the blinded flag's absence is on the v3 path: it selects which
     /// container the bytes are.
+    ///
+    /// The configuration goes as SSZ first: some nodes read nothing else (see
+    /// [`Self::post_ssz_first`]). The answer is taken as SSZ alone, unlike
+    /// `produceBlockV3`'s: this client has no JSON path for a gloas block, and
+    /// has not needed one, since the proxy that made it add one for
+    /// `produceBlockV3` (blobber, see [`Self::get_block_v3`]) does not
+    /// intercept this endpoint.
     async fn produce_gloas_block(&self, request: &BlockRequest) -> Result<ProducedBlock> {
         let path = format!(
             "/eth/v4/validator/blocks/{}?randao_reveal={}{}&include_payload=true",
@@ -857,9 +1123,20 @@ impl HttpBeaconNode {
             encode_hex(&request.randao_reveal.0),
             graffiti_param(request),
         );
-        let response = self
-            .post_json_for_ssz(&path, builder_config(request)?, request.fork.as_str())
-            .await?;
+        let submission = SszFirst {
+            path: &path,
+            accept: Some("application/octet-stream"),
+            ..SszFirst::to("/eth/v4/validator/blocks", Some(request.fork.as_str()))
+        };
+        let config = builder_config(request)?;
+        let response = match self.post_ssz_first(submission, &config).await? {
+            Reply::Refused { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
+                return Err(Error::BeaconNodeSyncing);
+            }
+            reply => reply.accepted()?,
+        };
+        let url = format!("{}{path}", self.base_url);
+        let response = Self::ssz_answer(url, response).await?;
         if response.fork != ForkName::Gloas {
             return Err(Error::InconsistentResponse(format!(
                 "asked for a gloas block for slot {}, node answered with a {} one",
@@ -1155,9 +1432,16 @@ impl BeaconNodeApi for HttpBeaconNode {
     }
 
     async fn attestation_data(&self, slot: Slot, fork: ForkName) -> Result<AttestationData> {
-        let response: DataResponse<AttestationDataDto> =
-            self.get(&Self::attestation_data_path(slot)).await?;
-        let data = AttestationData::try_from(&response.data)?;
+        let path = Self::attestation_data_path(slot);
+        let answer = self.get_ssz_or_json(&path, None).await?;
+        let answer = answer.expect("no status was named as absent");
+        let data = match answer.encoding {
+            Encoding::Ssz => answer.decode_ssz("attestation data")?,
+            Encoding::Json => {
+                let response: DataResponse<AttestationDataDto> = answer.decode_json()?;
+                AttestationData::try_from(&response.data)?
+            }
+        };
         // Enforced here rather than at the call site so that failover works:
         // see the contract on `BeaconNodeApi::attestation_data`. An `Err` here
         // is what lets `FallbackBeaconNode` move to the next node; the same
@@ -1316,7 +1600,7 @@ impl BeaconNodeApi for HttpBeaconNode {
         })
     }
 
-    /// JSON, an empty list never reaching the wire.
+    /// SSZ first, an empty list never reaching the wire.
     async fn register_validators(
         &self,
         registrations: &[SignedValidatorRegistrationV1],
@@ -1326,17 +1610,17 @@ impl BeaconNodeApi for HttpBeaconNode {
         }
         // Its own timeout: the node waits up to 10 s on the relay before it
         // answers, which is longer than every other request's default.
-        self.post_no_content_within(
-            "/eth/v1/validator/register_validator",
-            &registrations,
-            None,
-            Some(REGISTRATION_TIMEOUT),
-        )
-        .await
+        let submission = SszFirst {
+            timeout: Some(REGISTRATION_TIMEOUT),
+            ..SszFirst::to("/eth/v1/validator/register_validator", None)
+        };
+        let reply = self
+            .post_ssz_first(submission, &registrations.to_vec())
+            .await?;
+        reply.accepted().map(|_| ())
     }
 
-    /// JSON, which every beacon node must accept, an empty list never reaching
-    /// the wire. The gloas container serialises as the endpoint's JSON itself.
+    /// SSZ first, an empty list never reaching the wire.
     /// One node, so an acceptance is always [`Delivery::Everywhere`].
     async fn submit_proposer_preferences(
         &self,
@@ -1346,13 +1630,14 @@ impl BeaconNodeApi for HttpBeaconNode {
         if preferences.is_empty() {
             return Ok(Delivery::Everywhere);
         }
-        self.post_no_content(
+        let submission = SszFirst::to(
             "/eth/v1/validator/proposer_preferences",
-            &preferences,
             Some(fork.as_str()),
-        )
-        .await
-        .map(|()| Delivery::Everywhere)
+        );
+        let reply = self
+            .post_ssz_first(submission, &preferences.to_vec())
+            .await?;
+        reply.accepted().map(|_| Delivery::Everywhere)
     }
 
     async fn execution_payload_envelope(
@@ -1439,21 +1724,26 @@ impl BeaconNodeApi for HttpBeaconNode {
         slot: Slot,
     ) -> Result<Option<gloas::PayloadAttestationData>> {
         let path = format!("/eth/v1/validator/payload_attestation_data?slot={slot}");
-        let response: Option<VersionedResponse<gloas::PayloadAttestationData>> =
-            self.get_optional(&path, StatusCode::NO_CONTENT).await?;
-        let Some(response) = response else {
+        let answer = self
+            .get_ssz_or_json(&path, Some(StatusCode::NO_CONTENT))
+            .await?;
+        let Some(answer) = answer else {
             return Ok(None);
+        };
+        let data: gloas::PayloadAttestationData = match answer.encoding {
+            Encoding::Ssz => answer.decode_ssz("payload attestation data")?,
+            Encoding::Json => answer.decode_json::<VersionedResponse<_>>()?.data,
         };
         // Enforced here for the reason the other fetches' checks are: this is
         // signable material, and a node answering about another slot must be
         // failed over from rather than signed for.
-        if response.data.slot != slot {
+        if data.slot != slot {
             return Err(Error::InconsistentResponse(format!(
                 "requested payload attestation data for slot {slot}, node answered for slot {}",
-                response.data.slot
+                data.slot
             )));
         }
-        Ok(Some(response.data))
+        Ok(Some(data))
     }
 
     /// The same partial-success reading as attestations: see
@@ -1462,55 +1752,29 @@ impl BeaconNodeApi for HttpBeaconNode {
         &self,
         messages: &[gloas::PayloadAttestationMessage],
     ) -> Result<usize> {
-        let url = format!("{}/eth/v1/beacon/pool/payload_attestations", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .header("Eth-Consensus-Version", ForkName::Gloas.as_str())
-            .json(messages)
-            .send()
-            .await
-            .map_err(|err| Error::BeaconNode {
-                url: without_credentials(&url),
-                failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
-            })?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(messages.len());
-        }
-        let body = read_error_body(response).await;
-        Self::handle_pool_submission(status, body, messages.len())
+        self.post_pool(
+            "/eth/v1/beacon/pool/payload_attestations",
+            ForkName::Gloas.as_str(),
+            &messages.to_vec(),
+            messages.len(),
+        )
+        .await
     }
 
     /// Distinct from `post_no_content`: this endpoint's 400s are not always
     /// total failures. See [`Self::handle_pool_submission`].
     async fn submit_attestations(
         &self,
-        attestations: &[SingleAttestationDto],
+        attestations: &[SingleAttestation],
         fork_name: &str,
     ) -> Result<usize> {
-        let path = "/eth/v2/beacon/pool/attestations";
-        let url = format!("{}{path}", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .header("Eth-Consensus-Version", fork_name)
-            .json(attestations)
-            .send()
-            .await
-            .map_err(|err| Error::BeaconNode {
-                url: without_credentials(&url),
-                failure: BeaconNodeFailure::classify(&err),
-                detail: err.to_string(),
-            })?;
-
-        let status = response.status();
-        if status.is_success() {
-            return Ok(attestations.len());
-        }
-        let body = read_error_body(response).await;
-        Self::handle_pool_submission(status, body, attestations.len())
+        self.post_pool(
+            "/eth/v2/beacon/pool/attestations",
+            fork_name,
+            &attestations.to_vec(),
+            attestations.len(),
+        )
+        .await
     }
 
     /// Three required query parameters, and the third is the one electra added.
@@ -1523,14 +1787,31 @@ impl BeaconNodeApi for HttpBeaconNode {
         committee_index: u64,
     ) -> Result<AggregateAttestation> {
         let path = Self::aggregate_path(slot, attestation_data_root, committee_index);
-        // JSON, not SSZ, and not by preference: Lighthouse answers this endpoint
-        // in JSON whatever `Accept` says. See `AttestationDto` for why that is
-        // safe here when it would not be for a block.
-        //
-        // The body is read as untyped JSON first, because the layout of `data`
-        // depends on the `version` beside it.
-        let response: VersionedResponse<serde_json::Value> = self.get(&path).await?;
-        let fork = Self::known_fork(&response.version, "the aggregate's version")?;
+        // SSZ or JSON: some nodes answer this endpoint in JSON whatever
+        // `Accept` says. See `AttestationDto` for why that is safe here when it
+        // would not be for a block.
+        let answer = self.get_ssz_or_json(&path, None).await?;
+        let answer = answer.expect("no status was named as absent");
+        // The layout of the attestation depends on the fork: named by a header
+        // beside SSZ, by the body in JSON, which is read untyped until then.
+        let (fork, body) = match answer.encoding {
+            Encoding::Ssz => {
+                let version = answer.version.as_deref().ok_or_else(|| {
+                    Error::InconsistentResponse(
+                        "aggregate carries no Eth-Consensus-Version, so the fork it encodes is \
+                         unknown"
+                            .to_string(),
+                    )
+                })?;
+                let fork = Self::known_fork(version, "Eth-Consensus-Version")?;
+                (fork, BlockBody::Ssz(answer.body))
+            }
+            Encoding::Json => {
+                let response: VersionedResponse<serde_json::Value> = answer.decode_json()?;
+                let fork = Self::known_fork(&response.version, "the aggregate's version")?;
+                (fork, BlockBody::Json(response.data))
+            }
+        };
         // Refused by name rather than left to fail as an opaque decode error,
         // the same way a pre-electra block is (see `ProducedBlock::from_ssz`).
         // Electra widened `Attestation` with `committee_bits`, so an earlier
@@ -1551,21 +1832,23 @@ impl BeaconNodeApi for HttpBeaconNode {
                     fork.as_str()
                 )));
             }
-            ForkName::Electra | ForkName::Fulu => {
-                let dto: AttestationDto = serde_json::from_value(response.data).map_err(|err| {
-                    Error::Decode(format!("electra aggregate: {}", decode_text(&err)))
-                })?;
-                AggregateKind::Electra(Attestation::try_from(&dto)?)
-            }
+            ForkName::Electra | ForkName::Fulu => AggregateKind::Electra(match body {
+                BlockBody::Ssz(bytes) => decode_ssz("electra aggregate", &bytes)?,
+                BlockBody::Json(data) => {
+                    let dto: AttestationDto = serde_json::from_value(data).map_err(|err| {
+                        Error::Decode(format!("electra aggregate: {}", decode_text(&err)))
+                    })?;
+                    Attestation::try_from(&dto)?
+                }
+            }),
             // Gloas's attestation is its own container, with its own hash tree
             // root, so it is decoded as one and signed over as one.
-            ForkName::Gloas => {
-                let attestation: gloas::Attestation = serde_json::from_value(response.data)
-                    .map_err(|err| {
-                        Error::Decode(format!("gloas aggregate: {}", decode_text(&err)))
-                    })?;
-                AggregateKind::Gloas(attestation)
-            }
+            ForkName::Gloas => AggregateKind::Gloas(match body {
+                BlockBody::Ssz(bytes) => decode_ssz("gloas aggregate", &bytes)?,
+                BlockBody::Json(data) => serde_json::from_value(data).map_err(|err| {
+                    Error::Decode(format!("gloas aggregate: {}", decode_text(&err)))
+                })?,
+            }),
         };
         // The same contract the other two fetches carry, enforced here so a
         // node answering about the wrong slot is failed over from rather than
@@ -1582,28 +1865,21 @@ impl BeaconNodeApi for HttpBeaconNode {
         Ok(AggregateAttestation { fork, attestation })
     }
 
-    /// JSON, because Lighthouse answers an SSZ body here with 415. See the
-    /// contract on [`BeaconNodeApi::publish_aggregates`].
+    /// SSZ first; Lighthouse answers that here with a 415, and gets JSON.
     async fn publish_aggregates(
         &self,
         fork: ForkName,
         aggregates: &SignedAggregates,
     ) -> Result<()> {
-        const PATH: &str = "/eth/v2/validator/aggregate_and_proofs";
-        match aggregates {
-            SignedAggregates::Electra(list) => {
-                let body: Vec<SignedAggregateAndProofOutDto> = list
-                    .iter()
-                    .map(SignedAggregateAndProofOutDto::from)
-                    .collect();
-                self.post_no_content(PATH, &body, Some(fork.as_str())).await
-            }
-            // The gloas container serialises as the endpoint's JSON itself
-            // (hex bitfields, quoted integers), so there is no second DTO.
-            SignedAggregates::Gloas(list) => {
-                self.post_no_content(PATH, list, Some(fork.as_str())).await
-            }
-        }
+        let submission = SszFirst::to(
+            "/eth/v2/validator/aggregate_and_proofs",
+            Some(fork.as_str()),
+        );
+        let reply = match aggregates {
+            SignedAggregates::Electra(list) => self.post_ssz_first(submission, list).await?,
+            SignedAggregates::Gloas(list) => self.post_ssz_first(submission, list).await?,
+        };
+        reply.accepted().map(|_| ())
     }
 
     async fn prepare_beacon_proposer(&self, preparations: &[ProposerPreparationDto]) -> Result<()> {
@@ -2013,9 +2289,8 @@ mod tests {
     fn the_builder_config_carries_the_factor_or_zero_and_the_min_bid() {
         for (factor, expected) in [(None, "0"), (Some(250), "250"), (Some(0), "0")] {
             let request = block_request(factor);
-            let value: serde_json::Value =
-                serde_json::from_str(&builder_config(&request).expect("encodes"))
-                    .expect("valid json");
+            let value =
+                serde_json::to_value(builder_config(&request).expect("fits")).expect("encodes");
             assert_eq!(value["min_bid"], "0");
             assert_eq!(value["builder_boost_factor"], expected, "{factor:?}");
             assert_eq!(value["builders"], serde_json::json!([]));
@@ -2024,8 +2299,7 @@ mod tests {
             builder_min_bid: u64::MAX,
             ..block_request(Some(100))
         };
-        let value: serde_json::Value =
-            serde_json::from_str(&builder_config(&request).expect("encodes")).expect("valid json");
+        let value = serde_json::to_value(builder_config(&request).expect("fits")).expect("encodes");
         assert_eq!(value["min_bid"], u64::MAX.to_string(), "quoted, as a Gwei");
     }
 
@@ -2057,7 +2331,8 @@ mod tests {
             builders: vec![entry.clone()],
             ..block_request(Some(100))
         };
-        let body = builder_config(&request).expect("encodes");
+        let config = builder_config(&request).expect("fits");
+        let body = serde_json::to_string(&config).expect("encodes");
         let value: serde_json::Value = serde_json::from_str(&body).expect("valid json");
         let builder = &value["builders"][0];
         assert_eq!(builder["url"], "https://builder.example.com");
@@ -2092,15 +2367,14 @@ mod tests {
     /// The body reaches the wire: a gloas production request posts it.
     #[tokio::test]
     async fn a_gloas_production_request_posts_the_factor_and_min_bid_in_its_body() {
-        let max = u64::MAX.to_string();
         let cases = [
-            (None, 0, "0", "0"),
-            (None, 1_000_000, "0", "1000000"),
-            (Some(250), 1_000_000, "250", "1000000"),
+            (None, 0, 0, 0),
+            (None, 1_000_000, 0, 1_000_000),
+            (Some(250), 1_000_000, 250, 1_000_000),
             // The proposal service's default at gloas.
-            (Some(100), 0, "100", "0"),
+            (Some(100), 0, 100, 0),
             // `--self-build-only`.
-            (Some(0), u64::MAX, "0", max.as_str()),
+            (Some(0), u64::MAX, 0, u64::MAX),
         ];
         for (factor, min_bid, expected_factor, expected_min_bid) in cases {
             let served = serve(500, vec![], vec![]).await;
@@ -2115,11 +2389,12 @@ mod tests {
             assert!(seen[0].0.contains("/eth/v4/validator/blocks/5"));
             assert_eq!(
                 seen[0].2["accept"], "application/octet-stream",
-                "gloas stays SSZ-only"
+                "a gloas answer is taken as SSZ alone"
             );
-            let body: serde_json::Value = serde_json::from_slice(&seen[0].1).expect("json body");
-            assert_eq!(body["builder_boost_factor"], expected_factor);
-            assert_eq!(body["min_bid"], expected_min_bid);
+            assert_eq!(seen[0].2["content-type"], "application/octet-stream");
+            let config = BuilderConfig::from_ssz_bytes(&seen[0].1).expect("an SSZ body");
+            assert_eq!(config.builder_boost_factor, expected_factor);
+            assert_eq!(config.min_bid, expected_min_bid);
         }
     }
 
@@ -2159,6 +2434,9 @@ mod tests {
                 reply,
             )
                 .into_response();
+            // A `Vec<u8>` answers as SSZ unless told otherwise; a test that
+            // names no type is a node that sends none.
+            response.headers_mut().remove("content-type");
             for (name, value) in headers {
                 response
                     .headers_mut()
@@ -2176,6 +2454,237 @@ mod tests {
             node: HttpBeaconNode::new(format!("http://{address}")).expect("builds"),
             seen,
         }
+    }
+
+    /// A node that reads one encoding: a body in the other is answered with
+    /// `refusal`, one in `reads` with a 200. Records each body's encoding.
+    async fn serve_reading(
+        reads: &'static str,
+        refusal: (u16, &'static str),
+    ) -> (HttpBeaconNode, std::sync::Arc<Mutex<Vec<String>>>) {
+        let seen: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+        let recorded = seen.clone();
+        let handler = move |headers: axum::http::HeaderMap, _body: axum::body::Bytes| {
+            let recorded = recorded.clone();
+            async move {
+                let sent = headers["content-type"].to_str().expect("text").to_string();
+                let answer = if sent == reads { (200, "") } else { refusal };
+                recorded.lock().expect("lock").push(sent);
+                let status = axum::http::StatusCode::from_u16(answer.0).expect("a status");
+                (status, answer.1)
+            }
+        };
+        let app = axum::Router::new().fallback(handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let node = HttpBeaconNode::new(format!("http://{address}")).expect("builds");
+        (node, seen)
+    }
+
+    const SSZ: &str = "application/octet-stream";
+    const JSON: &str = "application/json";
+
+    fn vote(attester_index: ValidatorIndex) -> SingleAttestation {
+        use ethlambda_types::beacon::containers::shared::Checkpoint;
+        use ethlambda_types::beacon::signing::compute_epoch_at_slot;
+        let checkpoint = Checkpoint {
+            epoch: 2,
+            root: Root::repeat_byte(2),
+        };
+        SingleAttestation {
+            committee_index: 0,
+            attester_index,
+            data: AttestationData {
+                slot: 96,
+                index: 0,
+                beacon_block_root: Root::repeat_byte(1),
+                source: checkpoint,
+                target: Checkpoint {
+                    epoch: compute_epoch_at_slot(96),
+                    ..checkpoint
+                },
+            },
+            signature: Default::default(),
+        }
+    }
+
+    /// A node that does not read SSZ gets the same batch as JSON at once, and
+    /// JSON alone from then on. It says so with a 415, or, as Nimbus does on
+    /// this endpoint, with a 400 naming no entry.
+    #[tokio::test]
+    async fn a_node_refusing_ssz_is_sent_json_and_remembered() {
+        let nimbus = r#"{"code":400,"message":"Unable to decode attestation object(s)"}"#;
+        for refusal in [(415, ""), (400, nimbus), (400, "not json")] {
+            let (node, seen) = serve_reading(JSON, refusal).await;
+            for _ in 0..2 {
+                let taken = node.submit_attestations(&[vote(1), vote(2)], "fulu").await;
+                assert_eq!(taken.expect("taken as JSON"), 2, "{refusal:?}");
+            }
+            assert_eq!(
+                *seen.lock().expect("lock"),
+                [SSZ, JSON, JSON],
+                "{refusal:?}"
+            );
+
+            // Remembered for that route alone.
+            node.submit_payload_attestations(&[]).await.expect("taken");
+            assert_eq!(seen.lock().expect("lock")[3..], [SSZ, JSON], "{refusal:?}");
+        }
+    }
+
+    /// A node reading SSZ is never sent JSON; Silver reads nothing else for a
+    /// builder configuration.
+    #[tokio::test]
+    async fn a_node_reading_ssz_is_sent_ssz_alone() {
+        let (node, seen) = serve_reading(SSZ, (415, "")).await;
+        for _ in 0..2 {
+            let taken = node.submit_attestations(&[vote(1)], "fulu").await;
+            assert_eq!(taken.expect("taken as SSZ"), 1);
+        }
+        assert_eq!(*seen.lock().expect("lock"), [SSZ, SSZ]);
+    }
+
+    /// A route remembered as JSON goes back to SSZ when the node stops reading
+    /// JSON there, and once [`JSON_ROUTE_LIFETIME`] has passed.
+    #[tokio::test]
+    async fn a_json_route_goes_back_to_ssz() {
+        const ROUTE: &str = "/eth/v2/beacon/pool/attestations";
+        let (node, seen) = serve_reading(SSZ, (415, "")).await;
+        node.remember_encoding(ROUTE, Encoding::Json);
+        for _ in 0..2 {
+            let taken = node.submit_attestations(&[vote(1)], "fulu").await;
+            assert_eq!(taken.expect("taken as SSZ"), 1);
+        }
+        assert_eq!(*seen.lock().expect("lock"), [JSON, SSZ, SSZ]);
+
+        if let Some(long_ago) = Instant::now().checked_sub(JSON_ROUTE_LIFETIME) {
+            node.json_routes
+                .lock()
+                .expect("lock")
+                .insert(ROUTE, long_ago);
+            assert_eq!(node.encoding_for(ROUTE), Encoding::Ssz);
+        }
+    }
+
+    /// A 400 listing entries is the node's verdict on a batch it decoded and
+    /// partly published, so the batch is not sent again.
+    #[tokio::test]
+    async fn a_partly_refused_batch_is_not_resent() {
+        let partial =
+            r#"{"code":400,"message":"some failed","failures":[{"index":1,"message":"late"}]}"#;
+        let (node, seen) = serve_reading(JSON, (400, partial)).await;
+        let taken = node.submit_attestations(&[vote(1), vote(2)], "fulu").await;
+        assert_eq!(taken.expect("a partial success"), 1);
+        assert_eq!(*seen.lock().expect("lock"), [SSZ]);
+    }
+
+    /// A body refused both ways was refused for what it says: the error is the
+    /// node's, and SSZ is still sent first next time. Any other status is not
+    /// about the encoding and is not resent.
+    #[tokio::test]
+    async fn a_refusal_that_is_not_about_the_encoding_teaches_nothing() {
+        for (status, per_submission) in [(400, 2), (415, 2), (500, 1), (503, 1)] {
+            let (node, seen) = serve_reading("neither", (status, "no")).await;
+            for _ in 0..2 {
+                let err = node
+                    .submit_attestations(&[vote(1)], "fulu")
+                    .await
+                    .expect_err("refused");
+                assert!(
+                    matches!(err, Error::BeaconNodeStatus { status: s, .. } if s == status),
+                    "got {err:?}"
+                );
+            }
+            let expected = [SSZ, JSON][..per_submission].repeat(2);
+            assert_eq!(*seen.lock().expect("lock"), expected, "at {status}");
+        }
+    }
+
+    /// Attestation data reads the same from either encoding, by the answer's
+    /// `Content-Type`; an answer naming none is JSON, as it always was.
+    #[tokio::test]
+    async fn attestation_data_is_read_from_ssz_and_from_json() {
+        let data = vote(1).data;
+        let json = serde_json::to_vec(&serde_json::json!({ "data": data })).expect("encodes");
+        let answers = [
+            (vec![("content-type", SSZ)], data.to_ssz()),
+            (vec![("content-type", JSON)], json.clone()),
+            (vec![], json),
+        ];
+        for (headers, body) in answers {
+            let served = serve(200, headers.clone(), body).await;
+            let read = served.node.attestation_data(96, ForkName::Fulu).await;
+            assert_eq!(read.expect("decodes"), data, "{headers:?}");
+            let seen = served.seen.lock().expect("lock");
+            assert_eq!(seen[0].2["accept"], SSZ_OR_JSON);
+        }
+    }
+
+    /// A 406 is asked again for JSON alone.
+    #[tokio::test]
+    async fn a_node_that_cannot_weigh_the_accept_list_is_asked_for_json() {
+        let served = serve(406, vec![], vec![]).await;
+        let read = served.node.attestation_data(96, ForkName::Fulu).await;
+        assert!(matches!(
+            read,
+            Err(Error::BeaconNodeStatus { status: 406, .. })
+        ));
+        let seen = served.seen.lock().expect("lock");
+        let accepts: Vec<_> = seen.iter().map(|request| &request.2["accept"]).collect();
+        assert_eq!(accepts, [SSZ_OR_JSON, JSON]);
+    }
+
+    /// Payload attestation data in SSZ, and the 204 that means no block.
+    #[tokio::test]
+    async fn payload_attestation_data_is_read_from_ssz() {
+        let data = gloas::PayloadAttestationData {
+            beacon_block_root: Root::repeat_byte(1),
+            slot: 96,
+            payload_present: true,
+            blob_data_available: false,
+        };
+        let served = serve(200, vec![("content-type", SSZ)], data.to_ssz()).await;
+        let read = served.node.payload_attestation_data(96).await;
+        assert_eq!(read.expect("decodes"), Some(data));
+
+        let served = serve(204, vec![], vec![]).await;
+        let read = served.node.payload_attestation_data(96).await;
+        assert_eq!(read.expect("nothing yet"), None);
+    }
+
+    /// An SSZ aggregate is the container its header's fork selects, and is
+    /// refused without one, since the bytes do not say.
+    #[tokio::test]
+    async fn an_ssz_aggregate_is_read_by_its_header_fork() {
+        let electra = Attestation {
+            aggregation_bits: SszDecode::from_ssz_bytes(&[0x3f]).expect("bits"),
+            data: vote(1).data,
+            signature: Default::default(),
+            committee_bits: SszDecode::from_ssz_bytes(&[1, 0, 0, 0, 0, 0, 0, 0]).expect("bits"),
+        };
+        let ask = async |headers, body| {
+            let served = serve(200, headers, body).await;
+            served.node.aggregate_attestation(96, Root::ZERO, 0).await
+        };
+
+        let headers = vec![("content-type", SSZ), ("eth-consensus-version", "fulu")];
+        let read = ask(headers, electra.to_ssz()).await.expect("decodes");
+        assert_eq!(read.fork, ForkName::Fulu);
+        assert!(matches!(read.attestation, AggregateKind::Electra(a) if a == electra));
+
+        let gloas = gloas::Attestation::from(&electra);
+        let headers = vec![("content-type", SSZ), ("eth-consensus-version", "gloas")];
+        let read = ask(headers, gloas.to_ssz()).await.expect("decodes");
+        assert_eq!(read.fork, ForkName::Gloas);
+        assert!(matches!(read.attestation, AggregateKind::Gloas(a) if a == gloas));
+
+        let err = ask(vec![("content-type", SSZ)], electra.to_ssz())
+            .await
+            .expect_err("no fork named");
+        assert!(matches!(err, Error::InconsistentResponse(_)), "got {err:?}");
     }
 
     fn block_request(factor: Option<u64>) -> BlockRequest {
@@ -2835,7 +3344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registrations_are_posted_as_json_that_round_trips() {
+    async fn registrations_are_posted_as_ssz_then_as_json_that_round_trips() {
         use ethlambda_types::beacon::builder::{
             SignedValidatorRegistrationV1, ValidatorRegistrationV1,
         };
@@ -2850,23 +3359,30 @@ mod tests {
             },
             signature: BlsSignature([4; 96]),
         }];
-        let served = serve(200, vec![], vec![]).await;
-        served
-            .node
-            .register_validators(&registrations)
-            .await
-            .expect("accepted");
+        // Refused both ways, so both bodies are seen.
+        let served = serve(415, vec![], vec![]).await;
+        let err = served.node.register_validators(&registrations).await;
+        assert!(matches!(
+            err,
+            Err(Error::BeaconNodeStatus { status: 415, .. })
+        ));
 
         let seen = served.seen.lock().expect("lock");
-        assert_eq!(seen.len(), 1);
-        assert!(seen[0].0.ends_with("/eth/v1/validator/register_validator"));
+        assert_eq!(seen.len(), 2);
+        for (uri, _, headers) in seen.iter() {
+            assert!(uri.ends_with("/eth/v1/validator/register_validator"));
+            assert!(!headers.contains_key("eth-consensus-version"));
+        }
+        let decoded =
+            Vec::<SignedValidatorRegistrationV1>::from_ssz_bytes(&seen[0].1).expect("SSZ first");
+        assert_eq!(decoded, registrations);
         let decoded: Vec<SignedValidatorRegistrationV1> =
-            serde_json::from_slice(&seen[0].1).expect("the body is the JSON a relay takes");
+            serde_json::from_slice(&seen[1].1).expect("the body is the JSON a relay takes");
         assert_eq!(decoded, registrations);
         // The integers as quoted decimal strings, which builder-specs requires
         // and other clients' nodes insist on: a round trip through the same
         // serde impl would pass with bare numbers too.
-        let raw: serde_json::Value = serde_json::from_slice(&seen[0].1).expect("json");
+        let raw: serde_json::Value = serde_json::from_slice(&seen[1].1).expect("json");
         let message = &raw[0]["message"];
         assert_eq!(message["gas_limit"], "36000000");
         assert_eq!(message["timestamp"], "1700000000");
@@ -2978,7 +3494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proposer_preferences_are_posted_as_json_with_the_fork_header() {
+    async fn proposer_preferences_are_posted_as_ssz_with_the_fork_header() {
         use ethlambda_types::beacon::primitives::{BlsSignature, H160};
 
         let preferences = vec![gloas::SignedProposerPreferences {
@@ -3008,7 +3524,7 @@ mod tests {
         );
         assert_eq!(seen[0].2["eth-consensus-version"], "fulu");
         let decoded: Vec<gloas::SignedProposerPreferences> =
-            serde_json::from_slice(&seen[0].1).expect("the body is the endpoint's JSON");
+            SszDecode::from_ssz_bytes(&seen[0].1).expect("the body is the endpoint's SSZ list");
         assert_eq!(decoded, preferences);
     }
 

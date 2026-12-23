@@ -24,15 +24,15 @@
 //! | `ProposerDuty` | pubkey, validator_index, slot | all three, all used |
 //! | `ProposerPreparation` | validator_index, fee_recipient | both, sent not read |
 //!
-//! The API is JSON throughout on this path. The specification permits SSZ on
-//! two of the endpoints used here, but no implementation exercises it: see the
-//! design document's "Wire format" section for the evidence.
+//! Where the specification lets a body be SSZ, [`super::http`] sends and asks
+//! for that first, straight from the shared containers, and those containers'
+//! own serde is the JSON a node that refuses SSZ is sent. What is declared here
+//! is the endpoints that are JSON alone, and the JSON answers this client reads
+//! strictly (see [`AttestationDto`]).
 
 use ethlambda_types::beacon::config::{Config, GasLimitSchedule};
 use ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
-use ethlambda_types::beacon::containers::electra::{
-    AggregationBits, Attestation, CommitteeBits, SignedAggregateAndProof,
-};
+use ethlambda_types::beacon::containers::electra::{AggregationBits, Attestation, CommitteeBits};
 use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::Preset;
@@ -250,10 +250,10 @@ pub struct AttestationDataDto {
 /// An electra-shaped `Attestation`, as `/eth/v2/validator/aggregate_attestation`
 /// returns it in JSON.
 ///
-/// # Why an aggregate goes through JSON
+/// # Why an aggregate is read as JSON too
 ///
-/// Because the node sends JSON whatever this client asks for. Lighthouse v8.2.2
-/// answers this endpoint with `200 application/json` to a request whose
+/// Because a node may send JSON whatever this client asks for. Lighthouse
+/// v8.2.2 answers this endpoint with `200 application/json` to a request whose
 /// `Accept` names only SSZ, where the specification says it should answer SSZ
 /// or `406`. It is the most widely run consensus client, so a client that only
 /// takes SSZ here aggregates for nobody against it. (A produced block is taken
@@ -428,39 +428,6 @@ pub struct ValidatorDetailsInnerDto {
     pub withdrawable_epoch: Epoch,
 }
 
-/// What a validator client submits for one attester duty, from Electra on.
-#[derive(Debug, Clone, Serialize)]
-pub struct SingleAttestationDto {
-    #[serde(with = "quoted_u64")]
-    pub committee_index: CommitteeIndex,
-    #[serde(with = "quoted_u64")]
-    pub attester_index: ValidatorIndex,
-    pub data: AttestationDataOutDto,
-    pub signature: String,
-}
-
-/// `index` is whatever the beacon node answered, never rewritten: it is part of
-/// the signed message. It is zero from electra, and from gloas it carries the
-/// payload signal (1 when the attested block's payload was seen as full), which
-/// is why it must not be normalised on the way out.
-#[derive(Debug, Clone, Serialize)]
-pub struct AttestationDataOutDto {
-    #[serde(with = "quoted_u64")]
-    pub slot: Slot,
-    #[serde(with = "quoted_u64")]
-    pub index: CommitteeIndex,
-    pub beacon_block_root: String,
-    pub source: CheckpointOutDto,
-    pub target: CheckpointOutDto,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CheckpointOutDto {
-    #[serde(with = "quoted_u64")]
-    pub epoch: Epoch,
-    pub root: String,
-}
-
 /// One entry of `POST /eth/v1/validator/prepare_beacon_proposer`.
 ///
 /// The body is a bare array of these, with no `{"data": ...}` envelope, unlike
@@ -472,60 +439,6 @@ pub struct ProposerPreparationDto {
     /// The execution address this validator's block rewards should be paid to,
     /// `0x`-prefixed.
     pub fee_recipient: String,
-}
-
-/// An electra-shaped `Attestation`, for sending back.
-///
-/// The bitfields are hex of their SSZ encoding, the same form the node sends
-/// them in, so they round-trip through SSZ exactly rather than through anything
-/// hand-written.
-#[derive(Debug, Clone, Serialize)]
-pub struct AttestationOutDto {
-    pub aggregation_bits: String,
-    pub data: AttestationDataOutDto,
-    pub signature: String,
-    pub committee_bits: String,
-}
-
-impl From<&Attestation> for AttestationOutDto {
-    fn from(attestation: &Attestation) -> Self {
-        use libssz::SszEncode as _;
-        Self {
-            aggregation_bits: encode_hex(&attestation.aggregation_bits.to_ssz()),
-            data: AttestationDataOutDto::from(&attestation.data),
-            signature: encode_hex(&attestation.signature.0),
-            committee_bits: encode_hex(&attestation.committee_bits.to_ssz()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AggregateAndProofOutDto {
-    #[serde(with = "quoted_u64")]
-    pub aggregator_index: ValidatorIndex,
-    pub aggregate: AttestationOutDto,
-    pub selection_proof: String,
-}
-
-/// One entry of `POST /eth/v2/validator/aggregate_and_proofs`, whose body is a
-/// bare array of these even for a single aggregate.
-#[derive(Debug, Clone, Serialize)]
-pub struct SignedAggregateAndProofOutDto {
-    pub message: AggregateAndProofOutDto,
-    pub signature: String,
-}
-
-impl From<&SignedAggregateAndProof> for SignedAggregateAndProofOutDto {
-    fn from(signed: &SignedAggregateAndProof) -> Self {
-        Self {
-            message: AggregateAndProofOutDto {
-                aggregator_index: signed.message.aggregator_index,
-                aggregate: AttestationOutDto::from(&signed.message.aggregate),
-                selection_proof: encode_hex(&signed.message.selection_proof.0),
-            },
-            signature: encode_hex(&signed.signature.0),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1058,24 +971,6 @@ impl TryFrom<&AttestationDataDto> for AttestationData {
     }
 }
 
-impl From<&AttestationData> for AttestationDataOutDto {
-    fn from(data: &AttestationData) -> Self {
-        Self {
-            slot: data.slot,
-            index: data.index,
-            beacon_block_root: encode_hex(&data.beacon_block_root.0),
-            source: CheckpointOutDto {
-                epoch: data.source.epoch,
-                root: encode_hex(&data.source.root.0),
-            },
-            target: CheckpointOutDto {
-                epoch: data.target.epoch,
-                root: encode_hex(&data.target.root.0),
-            },
-        }
-    }
-}
-
 /// The `/eth/v1/config/spec` body a node on `config`'s chain serves: every key
 /// [`config_from_spec_response`] requires, plus the preset keys it checks. The
 /// gloas pair is left out while gloas is unscheduled, as a node that does not
@@ -1191,6 +1086,8 @@ mod tests {
 
     #[test]
     fn a_submitted_attestation_quotes_its_integers() {
+        use ethlambda_types::beacon::containers::electra::SingleAttestation;
+
         let data = AttestationData {
             slot: 12_345_678,
             index: 0,
@@ -1204,13 +1101,13 @@ mod tests {
                 root: Root::ZERO,
             },
         };
-        let dto = SingleAttestationDto {
+        let attestation = SingleAttestation {
             committee_index: 3,
             attester_index: 1337,
-            data: AttestationDataOutDto::from(&data),
-            signature: encode_hex(&[0u8; 96]),
+            data,
+            signature: BlsSignature([0; 96]),
         };
-        let json = serde_json::to_string(&dto).expect("serialises");
+        let json = serde_json::to_string(&attestation).expect("serialises");
 
         assert!(json.contains(r#""committee_index":"3""#), "got {json}");
         assert!(json.contains(r#""attester_index":"1337""#), "got {json}");
@@ -1283,10 +1180,12 @@ mod tests {
     /// What gets sent back: the aggregate that came in, wrapped and signed,
     /// with the index quoted and the bitfields in the same hex form they
     /// arrived in. Lighthouse refuses an SSZ body on this endpoint, so this
-    /// JSON is the only form that reaches it.
+    /// JSON is the form that reaches it.
     #[test]
     fn a_signed_aggregate_serialises_the_way_it_arrived() {
-        use ethlambda_types::beacon::containers::electra::AggregateAndProof;
+        use ethlambda_types::beacon::containers::electra::{
+            AggregateAndProof, SignedAggregateAndProof,
+        };
 
         let response: VersionedResponse<AttestationDto> =
             serde_json::from_str(LIGHTHOUSE_AGGREGATE).expect("parses");
@@ -1300,8 +1199,7 @@ mod tests {
             signature: BlsSignature([9; 96]),
         };
 
-        let json = serde_json::to_value([SignedAggregateAndProofOutDto::from(&signed)])
-            .expect("serialises");
+        let json = serde_json::to_value([signed]).expect("serialises");
         assert!(json.is_array(), "the endpoint takes a bare array");
         let message = &json[0]["message"];
         assert_eq!(message["aggregator_index"], "131");
@@ -1872,7 +1770,7 @@ mod tests {
     }
 
     /// A gloas aggregate parses straight into the gloas container, bitfields
-    /// included, and serialises back to the JSON the electra DTO produces for
+    /// included, and serialises back to the JSON the electra one produces for
     /// the same vote, which is what the endpoint takes.
     #[test]
     fn a_gloas_aggregate_round_trips_through_its_json() {
@@ -1897,8 +1795,7 @@ mod tests {
             committee_bits: CommitteeBits::from_ssz_bytes(&[0x01, 0, 0, 0, 0, 0, 0, 0])
                 .expect("bits"),
         };
-        let json = serde_json::to_value(AttestationOutDto::from(&electra_attestation))
-            .expect("serialises");
+        let json = serde_json::to_value(&electra_attestation).expect("serialises");
 
         let parsed: gloas::Attestation = serde_json::from_value(json.clone()).expect("parses");
         assert_eq!(parsed, gloas::Attestation::from(&electra_attestation));
