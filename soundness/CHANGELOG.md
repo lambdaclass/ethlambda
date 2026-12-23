@@ -3,6 +3,52 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — attestation pool aggregates
+
+`POOL-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- The attestation pool keeps each bucket's votes with their running signature
+  sum. A block request compresses the sums of the votes it can include, where it
+  used to aggregate every bucket the pool held from the votes' bytes.
+- A vote joins a sum as a `CheckedSignature`, which only a passed pairing check
+  makes, with the attestation and committee position it was checked for. A
+  signature given as bytes alone is checked for its subgroup first.
+- Block packing still verifies each attestation it selects.
+
+17 tests, eleven patches.
+
+### Evidence
+
+- The 17 tests registered for `POOL-001` pass by exact name:
+  `ethlambda-storage` 8, `ethlambda-crypto` 3, `ethlambda-state-transition` 3,
+  `ethlambda-p2p` 1 and `ethlambda-rpc` 2.
+- `soundness/planted/run.sh`, given the eleven `POOL-001` patches and
+  `fc-001-proposal-packs-attester-slashings.patch`, whose code this change also
+  touches, killed 12 of 12, each with its expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `pool-001-batch-check-skips-the-pairing.patch` | `beacon::gossip::signatures::tests::settle_checked_hands_back_each_passing_items_signatures` |
+| `pool-001-cancelled-sum-served-with-new-bits.patch` | `pools::attestation::tests::a_vote_cancelling_the_remembered_aggregate_leaves_that_aggregate` |
+| `pool-001-credited-buckets-aggregated.patch` | `beacon::block_production::tests::an_attestation_already_credited_on_chain_is_not_packed_again` |
+| `pool-001-gloas-same-slot-index-ignored.patch` | `beacon::gloas_block_production::gloas_block_production_tests::attestations_honor_the_gloas_payload_index_rules` |
+| `pool-001-mismatched-signature-pooled.patch` | `pools::attestation::tests::a_verified_signature_goes_in_only_with_its_own_attestation` |
+| `pool-001-raw-bytes-summed-without-a-subgroup-check.patch` | `bls::tests::validated_sum_matches_serialized_aggregation` |
+| `pool-001-repeat-vote-summed-again.patch` | `pools::attestation::tests::a_repeated_position_keeps_the_first_signature` |
+| `pool-001-single-check-skips-the-pairing.patch` | `bls::tests::checked_signatures_come_only_from_a_verified_pairing` |
+| `pool-001-sum-at-infinity-served.patch` | `pools::attestation::tests::votes_whose_signatures_cancel_aggregate_to_nothing_and_are_not_remembered` |
+| `pool-001-undecodable-vote-left-out-of-the-sum.patch` | `pools::attestation::tests::invalid_bytes_poison_only_an_inserted_vote` |
+| `pool-001-wrong-target-passes-the-filter.patch` | `beacon::block_production::tests::an_attestation_already_credited_on_chain_is_not_packed_again` |
+
+- The `soundness/` tests pass, 13 of 13: every one of the 300 planted patches
+  is registered once and still applies, none of the earlier 289 rewritten.
+- `soundness-registry check-roadmap`: 36 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 14 enforced
+  invariants.
+- `./soundness/verify.sh --full` has not been recorded with `POOL-001` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
 ## S2 — attester slashings disabled from gloas
 
 `FC-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
