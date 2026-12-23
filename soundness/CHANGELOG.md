@@ -194,18 +194,24 @@ being closed.
 
 ### Evidence
 
-All results are for the clean commit `197fd1878bb63ff44d5fbf483ac94e9fdfefe561`,
-whose tree is `cb36f89b02b3ef81375edfc185b0ab18ab5d9efb` and parent is
-`24437336`. The working tree was clean before and after the run. The same patch
-now sits on `b79007b0`, which adds #1169 (the era replay, its docs, two
-workflows and one built-in network file) and #1168 (the release workflow and
-`RELEASE.md`), none of them covered by an invariant; this run included neither
-commit.
+The last full run is of the clean commit
+`197fd1878bb63ff44d5fbf483ac94e9fdfefe561`, whose tree is
+`cb36f89b02b3ef81375edfc185b0ab18ab5d9efb` and parent is `24437336`. The working
+tree was clean before and after the run. It does not cover the two patches
+planted for the vector tests of `PEER-002` and `DA-003`, nor the glued text and
+further words the scan of Lean text refuses now: "Checks since the full run"
+has what was run for those. That commit's change now sits on `61feea24`, which
+adds three commits the run did not include: #1169 (the era replay, its docs,
+two workflows and one built-in network file) and #1168 (the release workflow
+and `RELEASE.md`), which change nothing an invariant covers, and #1161
+(EIP-8560 and consensus-specs v1.7.1), which adds `FC-001` with its twelve
+patches and changes 21 files that 18 of the 34 other invariants cover.
 
 `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --full` exited 0 in
 `7371` s: 13 of 13 gates passed, none skipped or not run. It is the first full
-run recorded with all 34 invariants, the seven the sections from "S2 — outbound
-request cap" to "S2 — Sync contribution submissions" add among them.
+run recorded with all 34 invariants before `FC-001`, the seven the sections from
+"S2 — outbound request cap" to "S2 — Sync contribution submissions" add among
+them.
 
 | Gate | Result |
 |---|---|
@@ -242,6 +248,54 @@ registered tests, all of them run for each of its patches):
 | `DA-003` | S1 | 26 | 17 | 17 |
 | `LC-001` | S2 | 2 | 1 | 1 |
 | `LC-002` | S2 | 2 | 1 | 1 |
+
+#### Checks since the full run
+
+No full run with all 35 invariants and 291 patches is recorded yet.
+
+On the clean commit `2a67d72c8325d96d481ffe8a882baf61d7fb035c`, parent
+`5d285785`, on `b79007b0` with 34 invariants and 279 patches:
+
+- `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --structural` exited
+  0: 9 of 9 gates passed, none skipped or not run. 42 of 42 `soundness/` tests
+  passed (34 unit, 8 drift guard) and 85 of 85 in
+  `test_check_ethlib_diff.py`; `check-ethlib` and `check_ethlib_diff.py`
+  printed the counts above, so no file they read at the pin holds anything the
+  scan now refuses.
+- `soundness/planted/run.sh` with the two new patches named: the baseline's
+  338 registered tests passed, then 2 of 2 patches were killed (Ran: the
+  invariant's registered tests; Failed: those the patch fails).
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `da-003-custody-walk-hashes-a-big-endian-id.patch` | DA-003 | KILLED | 26 | 1 | `beacon::das::tests::custody_matches_the_pinned_ethlib_vectors` |
+| `peer-002-eth2-entry-skips-blob-parameter-forks.patch` | PEER-002 | KILLED | 16 | 1 | `beacon::fork_schedule::tests::enr_fork_entries_match_the_pinned_ethlib_vectors` |
+
+- Lean 4.36.0 compiles each of these with a `sorry` in it, and the scan as it
+  was before reported none: `def t : {x : Int //-1 < x} := by sorry`,
+  `theorem t : 1 = 2 := /-/-/ sorry`, `#[5][0]'"' + " + sorry + "".length`
+  (given a `Coe` from `String` to the bound's proof) and `theorem t : 1 = 2 :=
+  by iterate 0x1sorry`.
+- Both scans were compared with Lean 4.36.0's own lexer (`tokenFn`,
+  `whitespace`, `finishCommentBlock` and `interpolatedStrFn`, with the tokens
+  of `Lean` and `Std`) on 150000 texts put together at random from operators,
+  delimiters and these words. Lean read 74027 of them; the scans agreed with
+  each other on all of those, refused 19188, and on the 54839 others blanked
+  exactly Lean's comments and literals and found the forbidden word in each of
+  the 6774 that hold one. The comparison is not in the repository.
+
+On the clean commit `3e87e60bc820435648262bd30ce833056fe62da3`, the same change
+on `61feea24` with 35 invariants and 291 patches:
+
+- `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --structural` exited
+  0: 9 of 9 gates passed, none skipped or not run, with the same test,
+  reference, vector and fingerprint counts. The roadmap matches 35 invariants
+  and the milestone tables 14, 8 and 13 enforced ones.
+- The five EthLib vector tests pass, mainnet preset, and so do the 11 tests of
+  the vectors' parser and the 13 others of `beacon::light_client`, which #1161
+  changes.
+- The two patches were not run again: #1161 changes no file that `PEER-002` or
+  `DA-003` covers.
 
 ### Remaining limitations
 
@@ -885,7 +939,7 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 - The v1.7.1 beacon spec vectors with enforcement on: 7,928 mainnet and 54,238
   minimal cases passed, 0 failed.
 - `./soundness/verify.sh --full` has not been recorded with `FC-001` in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ### Remaining limitations
 
