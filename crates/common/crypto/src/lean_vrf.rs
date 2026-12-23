@@ -5,7 +5,7 @@
 //! [`VRF_PROOF_SIZE`]-byte `VRFProof`, which `process_randao` checks with
 //! `is_valid_vrf_proof` ([`verify_proof`]).
 //!
-//! The tree is leanVM's `lean_vrf` crate at the `bindings-v0.25.0` tag,
+//! The tree is leanVM's `lean_vrf` crate at the `bindings-v0.26.0` tag,
 //! the construction the specification's honest validator guide writes out
 //! (`compute_vrf_secret`, `compute_vrf_leaf`, `compute_vrf_node`): every value
 //! is the first 40 bytes of a SHAKE256 output.
