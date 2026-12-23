@@ -419,15 +419,20 @@ below): persistent Merkle trees in the shape of the SSZ one, modeled on the
   root rehashes only the touched paths. A state decoded from storage is rebased
   onto a cached relative, so it shares memory with it too.
 - **Leaves and inner nodes are page-sized.** A leaf holds a contiguous run of
-  elements (32 validators, 512 balances), and an inner node up to 512 child
+  elements (32 validators, 128 balances: 1 KiB, since a block's balance writes
+  are scattered and each copies its leaf), and an inner node up to 512 child
   pointers standing for nine binary levels at once. A lookup therefore crosses
   a handful of nodes rather than one per level of the registry's depth, and
   iteration walks each leaf as a slice. A composite leaf also keeps each
   element's root once hashed, and a rebuilt leaf carries over the roots of the
   elements it did not change, so one changed validator costs one validator
-  hash plus a fold of the cached roots.
+  hash plus a fold of the cached roots. A hashed inner node likewise keeps its
+  binary levels, so its rebuilt successor rehashes only the paths of the
+  children that changed.
 - **Writes are buffered.** `get_mut`, `IndexMut` and `push` record the new
-  value; `BeaconState::apply_pending_mutations` folds everything buffered into
+  value (balances and participation in a `SparseMap`, a hash table sorted when
+  it is applied, so the cost follows the writes and not the list);
+  `BeaconState::apply_pending_mutations` folds everything buffered into
   the trees in one pass. The state transition calls it at the top of
   `process_slot`, after `process_block`, and at the end of `process_slots` (epoch
   processing runs after the loop's last `process_slot`). A root taken with
@@ -556,10 +561,10 @@ on. As flat `SszList`s they were
 re-merkleized from scratch for every state root, which profiled at most of
 `BeaconState::hash_tree_root`; a block only flips flags for the validators it
 attests for, so the tree rehashes the leaves holding those. Writes to the
-participation lists are buffered densely (the default `VecMap`), unlike the
-registry's `BTreeMap`: a block writes tens of thousands of scattered entries, and
-measured at mainnet size the `BTreeMap`'s inserts cost several times the hashing
-they save, while the dense buffer is an indexed write. The epoch
+participation lists go into a `SparseMap`, unlike the registry's `BTreeMap`: a
+block writes tens of thousands of scattered entries, whose inserts cost several
+times the hashing they save in a `BTreeMap`, while a dense `VecMap` allocates,
+fills and scans a slot for every validator. The epoch
 rotation does not buffer: it moves `current` into `previous` and builds a fresh
 zeroed list. `pending_deposits` only grows at the end during a block and is
 rebuilt from a `Vec` once per epoch, so a `BTreeMap` buffer fits it too.
