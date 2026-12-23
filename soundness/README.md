@@ -173,8 +173,12 @@ name it, and a sentence saying what it states. Three checks hold it:
   is `//` and `-1`, `<--1` is `<-` and `-1`, `xs[i]'h` starts with `xs[i]'`),
   so `x--y` and `(/- c -/ x)` are refused too; and a name glued to a number,
   which Lean reads as two tokens (`0x1sorry`), with every number but a
-  decimal or `0x` one. After such a `--` or `/-` the scan reads on as code,
-  so it hides nothing. Three other forms refuse the file. One is a doc comment
+  decimal or `0x` one. An exponent right after a number's point counts as such
+  a name: Lean takes it with the number and ends that at its last digit, so
+  `1.e5sorry` is `1.e5` and `sorry`. `x1.e5` is a field and is read as one;
+  `a.1.e5`, a field too, is refused all the same. After such a `--` or `/-`
+  the scan reads on as code, so it hides nothing. Three other forms refuse the
+  file. One is a doc comment
   (`/--` or `/-!`) whose text starts with `--` or `/-`, after whitespace or
   not: Lean 4.35 skips that as a comment of its own before it reads the text
   and 4.36 does not, so the comment `/-- -- /-` opens ends at another `-/` in
@@ -191,9 +195,11 @@ name it, and a sentence saying what it states. Three checks hold it:
   or in a library it imports) are unknown to this source-level scanner,
   which reads their strings as plain text, and so are tokens declared there
   that hold a `"` or end in a letter (after `infixl " →r " => f`, `→rsorry`
-  is `→r` and `sorry` to Lean, and `→` and `rsorry` to the scan). A `partial
-  def` is not refused: Lean checks no termination for it and keeps its value
-  opaque, so nothing false follows from it, but no theorem can rest on what
+  is `→r` and `sorry` to Lean, and `→` and `rsorry` to the scan) and syntax
+  declared there that takes a term right after a `grind` anchor (`#ab12sorry`
+  is `#ab12` and `sorry` to Lean, and `#` and `ab12sorry` to the scan). A
+  `partial def` is not refused: Lean checks no termination for it and keeps its
+  value opaque, so nothing false follows from it, but no theorem can rest on what
   it computes. No referenced file declares one at the pin. Identifiers are
   Lean's (`isIdFirst`, then `isIdRest`, Lean 4.36's ranges), so `℘dbg_trace`,
   `xtrace[a]` and `a.dbg_trace` are other names, `trace [x] "{"` is `trace`

@@ -2538,7 +2538,8 @@ pub const ESCAPED_IDENTIFIER: &str = "«...»";
 const GLUED_OPENERS: &[&str] = &["--", "/-", "'", "r\""];
 
 /// What [`lean_unsupported_syntax`] reports for a number with a name glued to
-/// it ([`is_glued_number`]).
+/// it ([`is_glued_number`]), or with an exponent right after its point
+/// ([`starts_with_exponent`]).
 const GLUED_NUMBER: &str = "0x1name";
 
 /// What [`lean_unsupported_syntax`] reports for an interpolating form right
@@ -2617,10 +2618,18 @@ fn number_in(run: &str) -> Option<&str> {
     run.starts_with(|c: char| c.is_ascii_digit()).then_some(run)
 }
 
+/// Whether `run`, a whole run of identifier characters, starts as an exponent
+/// does. After a number's point ([`after_number_point`]) it is one, and Lean
+/// ends the number at its last digit: `1.e5axiom` is `1.e5` and `axiom`.
+fn starts_with_exponent(run: &str) -> bool {
+    matches!(run.as_bytes(), [b'e' | b'E', b'0'..=b'9', ..])
+}
+
 /// Whether `before` ends with a number and one point, `1.`. Lean takes the
-/// point with the number and refuses a name right after the two, so a name
-/// there is no field as it is in `a.s!`. A field's index (`a.1.`) and a `0x`
-/// number, after which it is one, count as numbers too.
+/// point with the number, and an exponent after it too
+/// ([`starts_with_exponent`]), and refuses any other name right after the two,
+/// so a name there is no field as it is in `a.s!`. A field's index (`a.1.`) and
+/// a `0x` number, after which it is one, count as numbers too.
 fn after_number_point(before: &str) -> bool {
     before.strip_suffix('.').is_some_and(|before| {
         let run = before.rsplit(|c| !is_lean_ident_char(c)).next();
@@ -2650,9 +2659,10 @@ fn starts_with_comment_in_doc_comment(source: &str) -> bool {
 /// `xdbg_trace`, `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are
 /// none), any interpolating form right after a number's point
 /// ([`INTERPOLATING_AFTER_NUMBER`]), any of [`GLUED_OPENERS`], a name glued to
-/// a number ([`GLUED_NUMBER`]), a doc comment that starts with a comment marker
-/// ([`COMMENT_IN_DOC_COMMENT`]), and an [`EXIT_COMMAND`]. A file holding any is
-/// refused rather than scanned for `sorry`.
+/// a number or an exponent right after its point ([`GLUED_NUMBER`]), a doc
+/// comment that starts with a comment marker ([`COMMENT_IN_DOC_COMMENT`]), and
+/// an [`EXIT_COMMAND`]. A file holding any is refused rather than scanned for
+/// `sorry`.
 pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
     let (code, refused) = scan_lean(source);
     let mut refused = refused.into_iter().peekable();
@@ -2668,7 +2678,10 @@ pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
         line_start += line.len() + 1;
         let mut column = 0;
         for piece in line.split_inclusive(|c| !is_lean_ident_char(c)) {
-            if is_glued_number(piece.trim_end_matches(|c| !is_lean_ident_char(c))) {
+            let run = piece.trim_end_matches(|c| !is_lean_ident_char(c));
+            if is_glued_number(run)
+                || (starts_with_exponent(run) && after_number_point(&line[..column]))
+            {
                 hits.push((column, GLUED_NUMBER));
             }
             column += piece.len();
@@ -4874,6 +4887,10 @@ mod ghost {
             "def x := f 0xF'\"' sorry \"\"",
             "def x := 1e5",
             "def x := 0b1",
+            "def x := 1.5axiom",
+            "def x := 1.0e5axiom",
+            "def x := 1.e+5axiom",
+            "def x := 1.e-5axiom",
         ] {
             assert_eq!(
                 lean_unsupported_syntax(source),
@@ -4897,6 +4914,61 @@ mod ghost {
                     .to_owned()
             ]
         );
+    }
+
+    /// Lean takes an exponent right after a decimal number's point with the
+    /// number and reads what follows its digits as another token: Lean 4.36
+    /// compiles `def x : Float := 1.e5axiom bad : 1 = 2`, axiom and all.
+    #[test]
+    fn an_exponent_after_a_number_s_point_refuses_the_file() {
+        for text in [
+            "1.e5axiom bad : 1 = 2",
+            "1.E5axiom bad : 1 = 2",
+            "0.e5axiom bad : 1 = 2",
+            "1.e5_0sorry",
+            "1_0.e5sorry",
+            "!1.e5sorry",
+            "1.e5s!\"{sorry}\"",
+            "1.e5'\"' sorry \"\"",
+            "s!\"{1.e5sorry}\"",
+            "1.e5",
+            // A field after a `0x` number, a field's index or a number with
+            // decimals in Lean, refused all the same.
+            "0x1.e5",
+            "a.1.e5",
+            "1.5.e5",
+        ] {
+            assert_eq!(
+                lean_unsupported_syntax(&format!("def x := {text}")),
+                vec![(1, GLUED_NUMBER)],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            lean_file_problems("A.lean", "def x := 1.e5axiom bad : 1 = 2\n", &[]),
+            vec![
+                "A.lean:1: a name glued to a number (`0x1name`), which Lean reads as two tokens, is \
+                 not supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+        // A field of a name, one that ends in a digit or a subscript included,
+        // a number with decimals, a range, and a name apart from the number.
+        for text in [
+            "x1.e5",
+            "h₁.e5",
+            "a.e5",
+            "a.E5sorry",
+            "1.5",
+            "1..e5",
+            "1. e5",
+            "a.1.e",
+            "e5",
+        ] {
+            let source = format!("def x := {text}");
+            assert!(lean_unsupported_syntax(&source).is_empty(), "{text}");
+            assert!(lean_forbidden_tokens(&source).is_empty(), "{text}");
+        }
     }
 
     /// Lean takes a decimal number's point with it and refuses a name right

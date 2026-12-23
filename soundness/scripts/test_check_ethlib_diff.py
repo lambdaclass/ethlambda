@@ -1746,6 +1746,10 @@ end
             "def x := f 0xF'\"' sorry \"\"",
             "def x := 1e5",
             "def x := 0b1",
+            "def x := 1.5axiom",
+            "def x := 1.0e5axiom",
+            "def x := 1.e+5axiom",
+            "def x := 1.e-5axiom",
         ):
             self.assertEqual(checker.unsupported_syntax(source), [(1, checker.GLUED_NUMBER)], source)
         for source in ("def x1 := 0x1F + 1_000 + a.1.2 + 2.5", "def h₁' := x₁", "def y0sorry := 1"):
@@ -1755,6 +1759,40 @@ end
             "line 15: a name glued to a number (`0x1name`), which Lean reads as two tokens, is not "
             "supported by the source-level scanner",
         )
+
+    def test_an_exponent_after_a_number_s_point_refuses_the_file(self):
+        # Lean takes an exponent right after a decimal number's point with the
+        # number and reads what follows its digits as another token: Lean 4.36
+        # compiles `def x : Float := 1.e5axiom bad : 1 = 2`, axiom and all.
+        for text in (
+            "1.e5axiom bad : 1 = 2",
+            "1.E5axiom bad : 1 = 2",
+            "0.e5axiom bad : 1 = 2",
+            "1.e5_0sorry",
+            "1_0.e5sorry",
+            "!1.e5sorry",
+            '1.e5s!"{sorry}"',
+            "1.e5'\"' sorry \"\"",
+            's!"{1.e5sorry}"',
+            "1.e5",
+            # A field after a `0x` number, a field's index or a number with
+            # decimals in Lean, refused all the same.
+            "0x1.e5",
+            "a.1.e5",
+            "1.5.e5",
+        ):
+            found = checker.unsupported_syntax(f"def x := {text}")
+            self.assertEqual(found, [(1, checker.GLUED_NUMBER)], text)
+        self.assert_refused(
+            CONFIG.replace("end Config", "def x := 1.e5axiom bad : 1 = 2\nend Config"),
+            "line 15: a name glued to a number (`0x1name`), which Lean reads as two tokens, is not "
+            "supported by the source-level scanner",
+        )
+        # A field of a name, one that ends in a digit or a subscript included,
+        # a number with decimals, a range, and a name apart from the number.
+        for text in ("x1.e5", "h₁.e5", "a.e5", "a.E5sorry", "1.5", "1..e5", "1. e5", "a.1.e", "e5"):
+            self.assertEqual(checker.unsupported_syntax(f"def x := {text}"), [], text)
+            self.assertEqual(checker.forbidden_tokens(f"def x := {text}"), [], text)
 
     def test_a_name_literal_is_no_interpolating_prefix(self):
         # A backquote before `s!`, `m!` or `f!` makes a name literal (`` `s! ``

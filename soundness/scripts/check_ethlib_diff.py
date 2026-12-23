@@ -1071,7 +1071,8 @@ ESCAPED_IDENTIFIER = "«...»"
 # anything but whitespace, a comment or a literal. GLUED_OPENERS in
 # `soundness/src/lib.rs` is the same list.
 GLUED_OPENERS = ("--", "/-", "'", 'r"')
-# What unsupported_syntax reports for a number with a name glued to it.
+# What unsupported_syntax reports for a number with a name glued to it, or with
+# an exponent right after its point (EXPONENT).
 GLUED_NUMBER = "0x1name"
 # What unsupported_syntax reports for an interpolating form right after a
 # number's point (after_number_point).
@@ -1122,11 +1123,19 @@ def number_in(run: str):
     return run if run[:1] in set("0123456789") else None
 
 
+# How a run of identifier characters that is an exponent starts. After a
+# number's point (after_number_point) it is one, and Lean ends the number at
+# its last digit: `1.e5axiom` is `1.e5` and `axiom`. starts_with_exponent in
+# `soundness/src/lib.rs` is the same.
+EXPONENT = re.compile(r"[eE][0-9]")
+
+
 def after_number_point(line: str, end: int) -> bool:
     """Whether `line` up to `end` ends with a number and one point, `1.`. Lean
-    takes the point with the number and refuses a name right after the two, so
-    a name there is no field as it is in `a.s!`. A field's index (`a.1.`) and a
-    `0x` number, after which it is one, count as numbers too."""
+    takes the point with the number, and an exponent after it too (EXPONENT),
+    and refuses any other name right after the two, so a name there is no field
+    as it is in `a.s!`. A field's index (`a.1.`) and a `0x` number, after which
+    it is one, count as numbers too."""
     if not line.endswith(".", 0, end):
         return False
     start = end - 1
@@ -1329,9 +1338,10 @@ def unsupported_syntax(source: str) -> list:
     `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are none), any
     interpolating form right after a number's point
     (INTERPOLATING_AFTER_NUMBER), any of GLUED_OPENERS, a name glued to a
-    number (GLUED_NUMBER), a doc comment that starts with a comment marker
-    (COMMENT_IN_DOC_COMMENT), and an EXIT_COMMAND. `lean_unsupported_syntax` in
-    `soundness/src/lib.rs` reads the same."""
+    number or an exponent right after its point (GLUED_NUMBER), a doc comment
+    that starts with a comment marker (COMMENT_IN_DOC_COMMENT), and an
+    EXIT_COMMAND. `lean_unsupported_syntax` in `soundness/src/lib.rs` reads the
+    same."""
     found, line_start = [], 0
     code, refused = scan(source)
     refused = collections.deque(refused)
@@ -1342,7 +1352,10 @@ def unsupported_syntax(source: str) -> list:
             hits.append((index - line_start, what))
         line_start += len(line) + 1
         hits += [
-            (run.start(), GLUED_NUMBER) for run in IDENTIFIER_RUN.finditer(line) if is_glued_number(run.group())
+            (run.start(), GLUED_NUMBER)
+            for run in IDENTIFIER_RUN.finditer(line)
+            if is_glued_number(run.group())
+            or (EXPONENT.match(run.group()) and after_number_point(line, run.start()))
         ]
         guillemets = [column for column in (line.find("«"), line.find("»")) if column >= 0]
         if guillemets:

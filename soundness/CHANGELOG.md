@@ -62,11 +62,13 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   same), a `--`, `/-`, character literal or raw string right after anything
   but whitespace, a comment or a literal, which Lean may read as the end of
   the token before it (`{x : Int //-1 < x}`, `\/-1`, `x <--1`, `xs[i]'h'`),
-  a name glued to a number, two tokens to Lean (`iterate 0x1sorry`), a doc
-  comment whose text starts with `--` or `/-` (`/-- -- /-`), which may end
-  elsewhere in Lean 4.35 than in 4.36, `#exit`, after which Lean reads nothing
-  more, and an interpolating form right after a number's point (`1.s!"{x}"`); no
-  file the checks read at the pin uses any. A comment takes the character
+  a name glued to a number, two tokens to Lean (`iterate 0x1sorry`), an
+  exponent right after a number's point, which Lean takes with the number, so
+  that `1.e5axiom` is `1.e5` and `axiom`, a doc comment whose text starts with
+  `--` or `/-` (`/-- -- /-`), which may end elsewhere in Lean 4.35 than in
+  4.36, `#exit`, after which Lean reads nothing more, and an interpolating
+  form right after a number's point (`1.s!"{x}"`); no file the checks read at
+  the pin uses any. A comment takes the character
   after its `/-`, so `/-/-/` is a whole one, a character literal is one of
   Lean's, and no identifier reaches back into a literal (`'a's!"{x}"`).
   Identifiers follow Lean 4.36's `isIdFirst` and
@@ -168,7 +170,7 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   or field inside one is not code, and one before or after the record or after
   a value, on its line or alone on the next (in column 0 too), is refused, not
   read as nothing. `scripts/test_check_ethlib_diff.py` holds the script to
-  what it refuses, and `verify.sh` fails unless all 89 of its tests ran, none
+  what it refuses, and `verify.sh` fails unless all 90 of its tests ran, none
   skipped.
 
 ### Differential results
@@ -208,12 +210,15 @@ The last full run is of the clean commit
 tree was clean before and after the run. It does not cover the two patches
 planted for the vector tests of `PEER-002` and `DA-003`, nor the glued text and
 further words the scan of Lean text refuses now: "Checks since the full run"
-has what was run for those. That commit's change now sits on `61feea24`, which
-adds three commits the run did not include: #1169 (the era replay, its docs,
+has what was run for those. That commit's change now sits on `d68f286d`, which
+adds four commits the run did not include: #1169 (the era replay, its docs,
 two workflows and one built-in network file) and #1168 (the release workflow
-and `RELEASE.md`), which change nothing an invariant covers, and #1161
+and `RELEASE.md`), which change nothing an invariant covers, #1161
 (EIP-8560 and consensus-specs v1.7.1), which adds `FC-001` with its twelve
-patches and changes 21 files that 18 of the 34 other invariants cover.
+patches and changes 21 files that 18 of the 34 other invariants cover, and
+#878 (`ssz-tree`'s write buffers, inner-node hashes and leaves, the epoch
+write-back that uses them, and the era replay's report), which changes no file
+an invariant covers.
 
 `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --full` exited 0 in
 `7371` s: 13 of 13 gates passed, none skipped or not run. It is the first full
@@ -324,6 +329,29 @@ the files the script reads):
   so a reference could have named a declaration there. It refuses
   `1.s!"{x}"` and `1.dbg_trace "{x}"`, as 4.31.0, 4.32.2 and 4.35.0 do.
 
+For the refusal of an exponent right after a number's point, added last, on
+`d68f286d`:
+
+- `cargo test --manifest-path soundness/Cargo.toml` passed 46 of 46 tests (38
+  unit, 8 drift guard), and `test_check_ethlib_diff.py` 90 of 90. With the new
+  check disabled, in the crate and then in the script, the new test alone
+  fails. Against EthLib at `762332b7`, `check-ethlib` and
+  `check_ethlib_diff.py` printed the counts above.
+- Lean 4.36.0 exits 0 on `def x : Float := 1.e5axiom bad : 1 = 2`, and with
+  `1.E5`, `1.e5_0`, `1_0.e5` or `0.e5` for the number, and the scan as it was
+  before reported none of them. It compiles the `sorry` in
+  `1.e5s!"{(sorry : Nat)}"` where a macro takes two terms in a row, and refuses
+  it as an argument, which needs a space before it. It refuses `1.e_5axiom`
+  and `1.axiom`, and reads `0x1.e5axiom`, `1.5.e5axiom` and `a.2.e5axiom` as
+  fields.
+- Both scans were compared with Lean 4.36.0's own lexer (`whitespace` and
+  `tokenFn`, with the tokens of `Lean`) on `sorry` and `axiom` after every text
+  of one to five of the characters `01xboeE._+-!`, 542,904 texts. The scans
+  agreed with each other on all of them, and refused the text or found the word
+  in each of the 133,098 where Lean reads it as a token. The scan as it was
+  before missed 160, all with an exponent right after a number's point. The
+  comparison is not in the repository.
+
 ### Remaining limitations
 
 - The vectors' EthLib side is a transliteration, not a Lean evaluation. Its
@@ -349,10 +377,14 @@ the files the script reads):
   Mathlib or Batteries) is not known to the scan: its string is read as a
   plain one. Nor is a token declared there that holds a `"` or ends in a
   letter: after `infixl " →r " => f`, the `sorry` of `→rsorry` is not found.
+  Nor is syntax declared there that takes a term right after a `grind` anchor,
+  whose hexadecimal digits have no `0x`: Lean 4.36.0 reads `#ab12sorry` as
+  `#ab12` and `sorry` there, and the scan as `#` and `ab12sorry`. No syntax of
+  Lean's own was found to take a term there.
 - The scan refuses more than Lean does: `x--y`, `(/- c -/ x)`, `('a')`, `1e5`,
-  a doc comment that starts with a row of dashes (`/------ a ------/`) and a
-  variable named `stop` or `native` refuse a file, though none of them leaves
-  anything unproved.
+  `1.e5`, `a.1.e5`, a doc comment that starts with a row of dashes
+  (`/------ a ------/`) and a variable named `stop` or `native` refuse a file,
+  though none of them leaves anything unproved.
 - A `partial def` refuses nothing. Lean checks no termination for it and keeps
   its value opaque, so nothing false follows from it, but no theorem can rest
   on what it computes. No referenced file declares one at the pin.

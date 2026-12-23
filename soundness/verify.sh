@@ -183,6 +183,7 @@ tests::a_test_is_found_only_in_its_own_inline_module
 tests::a_test_target_selects_its_own_binary
 tests::an_escaped_identifier_refuses_the_file
 tests::an_exit_command_refuses_the_file
+tests::an_exponent_after_a_number_s_point_refuses_the_file
 tests::an_inline_modules_path_is_its_directory
 tests::an_interpolating_form_after_a_number_s_point_refuses_the_file
 tests::an_invariant_names_one_of_the_three_chains
@@ -223,7 +224,7 @@ stf_block_fuzz
 stf_forkchoice_diff
 "
 # How many tests scripts/test_check_ethlib_diff.py holds, for the same reason.
-ETHLIB_SCRIPT_TESTS=89
+ETHLIB_SCRIPT_TESTS=90
 
 # Fail unless the tests `cargo test ... -- --list` prints (its arguments) are
 # exactly the names in $2. Prints how many there are.
