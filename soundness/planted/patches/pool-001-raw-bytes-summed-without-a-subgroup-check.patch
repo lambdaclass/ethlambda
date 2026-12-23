@@ -1,0 +1,16 @@
+# Planted bug: a signature given as raw bytes is added to the sum once it decodes, outside the subgroup or not
+# Invariant: POOL-001
+# Expect: bls::tests::validated_sum_matches_serialized_aggregation
+diff --git a/crates/common/crypto/src/bls.rs b/crates/common/crypto/src/bls.rs
+index 6ca38fe9b..1c04653fe 100644
+--- a/crates/common/crypto/src/bls.rs
++++ b/crates/common/crypto/src/bls.rs
+@@ -632,7 +632,7 @@ impl ValidatedAggregateSignature {
+     /// Add a signature given as raw bytes once they decode to a subgroup point
+     /// (`sig_validate`). `false`, and the sum unchanged, when they do not.
+     pub fn add_serialized(&mut self, bytes: &BlsSignature) -> bool {
+-        match Signature::sig_validate(bytes.as_ref(), false) {
++        match Signature::from_bytes(bytes.as_ref()) {
+             Ok(point) => {
+                 self.add_point(&point);
+                 true

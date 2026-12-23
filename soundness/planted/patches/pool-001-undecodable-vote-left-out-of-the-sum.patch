@@ -1,0 +1,16 @@
+# Planted bug: a vote whose bytes are no subgroup point leaves its bucket served, its bit set and its signature missing from the sum
+# Invariant: POOL-001
+# Expect: pools::attestation::tests::invalid_bytes_poison_only_an_inserted_vote
+diff --git a/crates/storage/src/pools/attestation.rs b/crates/storage/src/pools/attestation.rs
+index 0dd68a1e9..4bf66a2d8 100644
+--- a/crates/storage/src/pools/attestation.rs
++++ b/crates/storage/src/pools/attestation.rs
+@@ -407,7 +407,7 @@ impl AttestationPool {
+                 votes.count += 1;
+                 // A poisoned bucket has no aggregate to add to.
+                 if !votes.poisoned && !votes.add_to_sum(checked, &attestation.signature) {
+-                    votes.poisoned = true;
++                    votes.poisoned = false;
+                 }
+                 true
+             }

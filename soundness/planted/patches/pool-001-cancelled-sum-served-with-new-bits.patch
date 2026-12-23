@@ -1,0 +1,16 @@
+# Planted bug: when the votes cancel, the last usable signature is served under the bits of every vote, the cancelling one included
+# Invariant: POOL-001
+# Expect: pools::attestation::tests::a_vote_cancelling_the_remembered_aggregate_leaves_that_aggregate
+diff --git a/crates/storage/src/pools/attestation.rs b/crates/storage/src/pools/attestation.rs
+index 0dd68a1e9..bf413f80a 100644
+--- a/crates/storage/src/pools/attestation.rs
++++ b/crates/storage/src/pools/attestation.rs
+@@ -612,7 +612,7 @@ impl VoteSnapshot {
+             Some(signature) => (signature, &self.covered),
+             None => {
+                 let held = memo?;
+-                (held.signature, &held.covered)
++                (held.signature, &self.covered)
+             }
+         };
+         let mut aggregation_bits = AggregationBits::with_length(self.committee_len).ok()?;

@@ -1,0 +1,16 @@
+# Planted bug: a gloas vote for the block of its own slot is packed with payload index 1, which block processing refuses
+# Invariant: POOL-001
+# Expect: beacon::gloas_block_production::gloas_block_production_tests::attestations_honor_the_gloas_payload_index_rules
+diff --git a/crates/blockchain/state_transition/src/beacon/gloas_block_production.rs b/crates/blockchain/state_transition/src/beacon/gloas_block_production.rs
+index 4307714cf..668b4735f 100644
+--- a/crates/blockchain/state_transition/src/beacon/gloas_block_production.rs
++++ b/crates/blockchain/state_transition/src/beacon/gloas_block_production.rs
+@@ -193,7 +193,7 @@ pub fn is_includable_gloas_data(
+ ) -> bool {
+     data.index < 2
+         && is_attestation_same_slot(state, data)
+-            .is_ok_and(|same_slot| !same_slot || data.index == 0)
++            .is_ok_and(|_same_slot| true)
+ }
+ 
+ pub fn pack_gloas_attestations_with_cache(
