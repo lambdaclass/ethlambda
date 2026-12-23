@@ -2282,3 +2282,45 @@ names = [
     "beacon::gloas_proposal::tests::v4_packs_only_uncredited_eligible_votes_and_times_each_phase",
     "beacon::proposal::tests::v3_packs_only_uncredited_eligible_votes_and_times_each_phase",
 ]
+
+[[invariant]]
+id = "EVENT-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A head is announced early only when no verdict can change what it says"
+summary = """
+A head's events go out before its `forkchoiceUpdated` round trip only when the
+execution client already answered `VALID` for the payload that request names
+and no payload the store still tracks, nor the finalized block's record, is
+waiting for a verdict. Any other head is announced once the answer is applied,
+so its `execution_optimistic`, and that of a `finalized_checkpoint` sent with
+it, is what the answer leaves. A head is announced once either way. When a
+gloas head's payload arrives, or is refused after the head was announced with
+it, a `head_v2` for the same block says so.
+"""
+covers = [
+    "crates/blockchain/src/beacon_payloads.rs",
+    "crates/blockchain/src/events.rs",
+    "crates/blockchain/src/lib.rs",
+]
+min_executed = 7
+planted_patches = [
+    "event-001-announced-with-ancestors-undecided.patch",
+    "event-001-announced-without-a-verdict.patch",
+    "event-001-lost-payload-not-reported.patch",
+    "event-001-validated-head-waits.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "events::tests::a_full_head_that_lost_its_payload_is_reported_empty",
+    "events::tests::a_head_is_validated_only_with_nothing_below_it_undecided",
+    "events::tests::a_head_moves_events_read_a_full_heads_own_payload",
+    "events::tests::a_payload_arrival_reads_the_heads_own_payload",
+    "tests::a_head_announced_before_forkchoice_updated_is_not_repeated_after_it",
+    "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
+    "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
+]
