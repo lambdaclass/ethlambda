@@ -73,9 +73,8 @@ pub fn cheap_checks(
 /// carries no attester slashing. Izar removes the rule from the topic, so a
 /// PQ block may carry them.
 ///
-/// Only the body is read, so every caller runs it after the topic's `[IGNORE]`
-/// rules that need nothing but the block and the clock, and before anything
-/// reads a state. Fork choice refuses the same blocks on import
+/// Only the body is read, so every caller runs it before anything reads a
+/// state. Fork choice refuses the same blocks on import
 /// (`fork_choice::on_block`), and the Beacon API refuses to publish one.
 pub fn eip_8560_rule(store: &Store, block: &SignedBeaconBlock) -> Result<(), RejectReason> {
     let applies = store.eip_8560_applies(compute_epoch_at_slot(block.slot()));
@@ -144,10 +143,9 @@ fn gloas_family_limits(block: &SignedBeaconBlock, function: &str) -> Option<bool
 /// The blob-count rule sits later in the specification, after the parent
 /// lookups, but reads only the bid; it runs here for the reason fulu's does,
 /// so a block with too many commitments is refused before any state is read.
-/// EIP-8560's rule ([`eip_8560_rule`]) runs with it for the same reason: it
-/// reads only the body, so it follows the three `[IGNORE]` rules here but
-/// comes ahead of the parent lookups, and a block carrying a slashing with an
-/// unknown parent is rejected rather than ignored and queued.
+/// EIP-8560's rule ([`eip_8560_rule`]) comes right after the seen check
+/// (consensus-specs #6057), so a block carrying a slashing is rejected even
+/// from a future or finalized slot, or with an unknown parent.
 ///
 /// `bid` is the block's own, and `within_limits` what [`gloas_family_limits`]
 /// said of its body: the two things read out of the fork's own body type.
@@ -166,6 +164,9 @@ fn cheap_checks_gloas(
     if seen.contains(slot, block.proposer_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
+    // [REJECT] [Removed in Izar:EIP8560] The block contains no attester
+    // slashings.
+    eip_8560_rule(store, block).map_err(Outcome::Reject)?;
     // [IGNORE] The block is not from a future slot.
     if is_future_slot(&config, slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
@@ -185,9 +186,7 @@ fn cheap_checks_gloas(
     if bid.blob_kzg_commitments.len() as u64 > max_blobs {
         return Err(Outcome::Reject(RejectReason::TooManyBlobs));
     }
-    // [REJECT] [Removed in Izar:EIP8560] The block contains no attester
-    // slashings.
-    eip_8560_rule(store, block).map_err(Outcome::Reject)
+    Ok(())
 }
 
 /// `verify_block_body_operation_limits` (`specs/gloas/p2p-interface.md`
@@ -1134,12 +1133,13 @@ mod tests {
         assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
     }
 
-    /// EIP-8560 answers `REJECT` only where none of the topic's `[IGNORE]`
-    /// rules that read the block and the clock applies: a block already seen
-    /// for its slot and proposer, one from a future slot and one at or below
-    /// the finalized slot are ignored as ever.
+    /// Of the topic's `[IGNORE]` rules only the seen check comes before
+    /// EIP-8560's (consensus-specs #6057): a block already seen for its slot
+    /// and proposer is ignored, while one from a future slot and one at or
+    /// below the finalized slot are rejected.
     #[test]
-    fn eip_8560_leaves_the_cheap_ignore_rules_first() {
+    fn eip_8560_follows_the_seen_check_alone() {
+        let disabled = Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled));
         let (store, block) = gloas_block_with_slashings(1);
         let slot = block.slot();
         let now = slot_start_ms(&store, slot);
@@ -1154,7 +1154,7 @@ mod tests {
         let early = slot_start_ms(&store, slot) - (DISPARITY + 100);
         assert_eq!(
             cheap_checks(&seen_blocks(), &store, &block, early),
-            Err(Outcome::Ignore(IgnoreReason::FutureSlot))
+            disabled
         );
 
         use crate::beacon::gloas_block_production::test_support as production;
@@ -1162,7 +1162,7 @@ mod tests {
         let later = slot_start_ms(&finalized_past, 3 * preset::slots_per_epoch());
         assert_eq!(
             cheap_checks(&seen_blocks(), &finalized_past, &block, later),
-            Err(Outcome::Ignore(IgnoreReason::Finalized))
+            disabled
         );
     }
 

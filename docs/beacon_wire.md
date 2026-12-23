@@ -337,7 +337,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.1), run against the fork-choice head's post-state
+(consensus-specs v1.7.2), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -384,10 +384,9 @@ enforced unless the node runs with `--disable-eip-8560` (see
   digest, which is joined ahead of the fork, is ignored like any other.
 - `beacon_block`: a block whose slot is in an epoch of the window and whose body
   carries any attester slashing is REJECTed (`attester_slashings_disabled`),
-  after the future-slot, finalized-slot and already-seen IGNOREs. It runs with
-  the other body rules (blob count, operation limits) before the parent is
-  looked up, so such a block with an unknown parent is REJECTed rather than
-  queued. A block from before gloas, or from Izar on, is never subject, whenever
+  right after the already-seen IGNORE and before every other rule (#6057), so
+  such a block from a future or finalized slot, or with an unknown parent, is
+  REJECTed rather than ignored or queued. A block from before gloas, or from Izar on, is never subject, whenever
   it arrives.
 
 `sync_committee_contribution_and_proof` and the `sync_committee_{subnet_id}`
