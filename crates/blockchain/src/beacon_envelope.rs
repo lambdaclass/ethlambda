@@ -10,10 +10,10 @@
 //!               │yes                                      │no
 //!               │                                         └─► awaiting_block[root]
 //!               ▼
-//!           bid has commitments and a sampled column missing? ─yes─► awaiting_columns[root]
+//!           bid has commitments and a sampled column missing? ─yes─► awaiting_columns[root] (seen)
 //!               │no
 //!               ▼
-//!           advance clock; on_execution_payload_envelope ─► record payload status
+//!           advance clock; consensus checks (seen) ─► execution client ─► record payload status
 //!               ─► redrive blocks_awaiting_parent_payload[root] ─► recompute head
 //!
 //! gloas block ─► parent FULL and its payload not verified ─yes─► blocks_awaiting_parent_payload[parent]
@@ -52,9 +52,12 @@ use std::collections::{HashMap, VecDeque};
 use ethlambda_engine::EngineError;
 use ethlambda_engine::types::PayloadStatusValue;
 use ethlambda_network_api::FetchRequest;
+use ethlambda_state_transition::beacon::execution_block_hash::compute_execution_block_hash;
 use ethlambda_state_transition::beacon::fork_choice::{
     self, PayloadStatus, PayloadStatusEnum, PayloadValidity,
 };
+use ethlambda_state_transition::beacon::gossip::envelope as gossip_envelope;
+use ethlambda_state_transition::beacon::gossip::{Outcome, RejectReason};
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_state_transition::beacon::stf::gloas as stf_gloas;
 use ethlambda_types::ShortRoot;
@@ -157,7 +160,8 @@ pub(crate) struct HeldEnvelope {
     slot: u64,
     /// Unix milliseconds the envelope reached this node, which the store clock
     /// is advanced to before verifying so the timeliness deadlines are judged
-    /// at arrival rather than at redrive.
+    /// at arrival rather than at redrive, and which it is recorded as seen at
+    /// ([`BlockChainServer::record_envelope_seen`]).
     event_ms: u64,
 }
 
@@ -428,7 +432,7 @@ impl BlockChainServer {
         {
             let first_hold = !self.envelopes.awaiting_columns.contains_key(&root);
             let commitments = bid.blob_kzg_commitments.to_vec();
-            self.hold_envelope_awaiting_columns(root, slot, held, missing);
+            self.hold_envelope_awaiting_columns(root, &block, held, missing);
             if first_hold && self.envelopes.awaiting_columns.contains_key(&root) {
                 self.ask_execution_client_for_columns(root, slot, commitments);
             }
@@ -464,6 +468,12 @@ impl BlockChainServer {
             self.refetch_envelope_if_children_wait(root);
             return false;
         }
+        // Seen now, before the execution client is asked: its answer can take
+        // the whole retry ladder, or not come at all (`awaiting_engine`), and
+        // the committee's vote must not wait for it. The client's pre-flight
+        // (`gloas_new_payload_request`) repeats checks passed above, so it
+        // cannot refuse an envelope this records.
+        self.record_envelope_seen(&block, &held);
 
         // Then the execution client, whose answer has three outcomes where the
         // specification's engine has two (see `docs/spec_deviations.md`).
@@ -563,11 +573,6 @@ impl BlockChainServer {
         );
         self.store
             .insert_beacon_block_payload_status(root, slot, status);
-        // When it arrived, not when it finished verifying: a held envelope is
-        // verified late, and the committee's `payload_present` asks whether it
-        // was seen on time.
-        let seen_ms = held.event_ms.saturating_sub(config.genesis_time_ms());
-        self.store.insert_beacon_envelope_seen(root, slot, seen_ms);
         // Lets `latestValidHash` find this FULL node.
         self.store.insert_beacon_el_block_hash(
             root,
@@ -584,6 +589,82 @@ impl BlockChainServer {
             status,
         );
         true
+    }
+
+    /// Record `held`'s arrival as the time its block's envelope was seen, which
+    /// `payload_present` in `GET payload_attestation_data` is judged by.
+    ///
+    /// Called as soon as the envelope is known to be good, whatever it still
+    /// waits for: where it is parked for columns, and before the execution
+    /// client is asked about it. The validator guide counts an envelope seen
+    /// once the networking specification's checks pass, and says the payload's
+    /// full validity need not be checked, so neither the columns (reported
+    /// apart, as `blob_data_available`) nor the client's verdict hold the record
+    /// back, and a later `INVALID` leaves it standing.
+    ///
+    /// The caller has checked the envelope against its block's bid and the
+    /// builder's signature. The rest of the gossip rule is checked here,
+    /// against the block and its post-state: gossip validation queues an
+    /// envelope whose block it cannot judge yet before reaching those rules,
+    /// and the actor's own checks leave out the transaction count and the
+    /// block hash (consensus-specs #5802, #5770). So a builder-signed envelope
+    /// that matches its bid but fails one of them is not seen. Since the block
+    /// hash is recomputed here, an `INVALID_BLOCK_HASH` after a record is the
+    /// execution client disagreeing with that rule, and leaves it standing too.
+    ///
+    /// Only an arrival before the slot's payload deadline is recorded: one at or
+    /// after it answers `payload_present = false`, as no record does, so range
+    /// sync's envelopes skip these checks. An arrival no earlier than the one
+    /// recorded changes nothing either.
+    fn record_envelope_seen(&mut self, block: &SignedBeaconBlock, held: &HeldEnvelope) {
+        let root = held.envelope.message.beacon_block_root;
+        let slot = block.slot();
+        let config = self.store.config();
+        let seen_ms = held.event_ms.saturating_sub(config.genesis_time_ms());
+        if seen_ms >= fork_choice::payload_due_ms_since_genesis(slot, &config) {
+            return;
+        }
+        if self
+            .store
+            .beacon_envelope_seen_ms(&root)
+            .is_some_and(|recorded| recorded <= seen_ms)
+        {
+            return;
+        }
+        let SignedBeaconBlock::Gloas(inner) = block else {
+            return;
+        };
+        let Some(state) = self.store.get_state(&root).ok().flatten() else {
+            return;
+        };
+        let message = &held.envelope.message;
+        let refusal = gossip_envelope::publication_checks(
+            &self.store,
+            &inner.message,
+            &state,
+            &held.envelope,
+        )
+        .err()
+        .or_else(|| {
+            let computed = compute_execution_block_hash(
+                &message.payload,
+                message.parent_beacon_block_root,
+                &message.execution_requests,
+            );
+            (computed != message.payload.block_hash)
+                .then_some(Outcome::Reject(RejectReason::BlockHashIncorrect))
+        });
+        if let Some(outcome) = refusal {
+            let (_, reason) = outcome.labels();
+            warn!(
+                %slot,
+                block_root = %ShortRoot(&root.0),
+                reason,
+                "Not counting an envelope as seen: it fails the gossip rules"
+            );
+            return;
+        }
+        self.store.insert_beacon_envelope_seen(root, slot, seen_ms);
     }
 
     /// Keep a consensus-valid envelope until the execution client answers.
@@ -736,13 +817,19 @@ impl BlockChainServer {
         stf_gloas::verify_execution_payload_envelope_signature(&state, envelope).unwrap_or(false)
     }
 
+    /// Park `held`, an envelope for the imported `block` (at `root`) that
+    /// matches its bid, until every sampled column is stored. Its signature
+    /// is checked first, and a parked envelope counts as seen
+    /// ([`Self::record_envelope_seen`]) from then on: the columns are the
+    /// committee's `blob_data_available`, not its `payload_present`.
     fn hold_envelope_awaiting_columns(
         &mut self,
         root: H256,
-        slot: u64,
+        block: &SignedBeaconBlock,
         mut held: HeldEnvelope,
         missing: Vec<u64>,
     ) {
+        let slot = block.slot();
         held.slot = slot;
         // One envelope per root; a re-delivery replaces nothing.
         if self.envelopes.awaiting_columns.contains_key(&root) {
@@ -769,6 +856,7 @@ impl BlockChainServer {
             ?missing,
             "Holding an envelope: its sampled columns have not all arrived yet"
         );
+        self.record_envelope_seen(block, &held);
         self.envelopes.awaiting_columns.insert(root, held);
         if !missing.is_empty() {
             self.request_missing_columns(root, missing);
@@ -894,6 +982,10 @@ impl BlockChainServer {
                     .remove(&root)
                     .unwrap_or_default(),
             );
+            // Earliest arrival first: the first copy that parks or verifies
+            // is the one recorded as seen, and the same envelope can wait in
+            // both queues, its later copy in `awaiting_import`.
+            ready.sort_by_key(|held| held.event_ms);
             return ready;
         }
         if let Some(held) = self.envelopes.awaiting_engine.remove(&root) {
@@ -1571,6 +1663,7 @@ pub(crate) mod tests {
         server
             .on_block(case.block(PARENT), ImportTimings::default())
             .await;
+        let block = stored_block(&server, PARENT);
         let honest = case.envelope(PARENT_ENVELOPE);
         let mut forged = honest.clone();
         forged.signature = Default::default();
@@ -1578,7 +1671,7 @@ pub(crate) mod tests {
 
         server.hold_envelope_awaiting_columns(
             root(PARENT),
-            1,
+            &block,
             HeldEnvelope::new(forged, 1, 0),
             vec![],
         );
@@ -1586,13 +1679,300 @@ pub(crate) mod tests {
 
         server.hold_envelope_awaiting_columns(
             root(PARENT),
-            1,
+            &block,
             HeldEnvelope::new(honest.clone(), 1, 0),
             vec![],
         );
         assert_eq!(
             server.envelopes.awaiting_columns[&root(PARENT)].envelope,
             honest
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // When an envelope counts as seen, for the committee's `payload_present`.
+    // ---------------------------------------------------------------------
+
+    /// The imported block at `root_hex`, as the store holds it.
+    fn stored_block(server: &BlockChainServer, root_hex: &str) -> SignedBeaconBlock {
+        server
+            .store
+            .get_signed_block(&root(root_hex))
+            .expect("store read")
+            .expect("the block is imported")
+    }
+
+    /// Unix milliseconds `offset_ms` into `slot`, as an arrival time.
+    fn ms_into_slot(server: &BlockChainServer, slot: u64, offset_ms: u64) -> u64 {
+        let config = server.store.config();
+        config.genesis_time_ms() + slot * config.slot_duration_ms + offset_ms
+    }
+
+    /// How far into a slot an envelope is due.
+    fn payload_due(server: &BlockChainServer) -> u64 {
+        fork_choice::get_payload_due_ms(&server.store.config())
+    }
+
+    /// The arrival, past genesis, `ms_into_slot` names.
+    fn since_genesis(server: &BlockChainServer, unix_ms: u64) -> u64 {
+        unix_ms - server.store.config().genesis_time_ms()
+    }
+
+    /// What `GET payload_attestation_data` answers as `payload_present` for
+    /// the block at `root_hex` and `slot`: the record, against the deadline
+    /// the endpoint reads.
+    fn payload_present(server: &BlockChainServer, root_hex: &str, slot: u64) -> bool {
+        let due = fork_choice::payload_due_ms_since_genesis(slot, &server.store.config());
+        server
+            .store
+            .beacon_envelope_seen_ms(&root(root_hex))
+            .is_some_and(|seen| seen < due)
+    }
+
+    /// The bug this guards: an envelope that came on time but was parked for
+    /// its columns used to be recorded only once it verified, so a committee
+    /// member asked in between voted `payload_present = false`.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn an_envelope_parked_for_columns_is_seen_from_its_arrival() {
+        let case = Case::new("get_head", TIEBREAK);
+        let mut server = case.server(12);
+        server.custody_columns = vec![3];
+        server
+            .on_block(case.block(PARENT), ImportTimings::default())
+            .await;
+        let block = stored_block(&server, PARENT);
+        let arrival = ms_into_slot(&server, 1, payload_due(&server) - 1);
+
+        server.hold_envelope_awaiting_columns(
+            root(PARENT),
+            &block,
+            HeldEnvelope::new(case.envelope(PARENT_ENVELOPE), 1, arrival),
+            vec![3],
+        );
+
+        assert!(
+            server
+                .envelopes
+                .awaiting_columns
+                .contains_key(&root(PARENT))
+        );
+        assert!(!server.custody_columns_present(1, &root(PARENT)));
+        assert!(!server.store.has_verified_payload(&root(PARENT)));
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(PARENT)),
+            Some(since_genesis(&server, arrival))
+        );
+        assert!(payload_present(&server, PARENT, 1));
+
+        // The columns come in after the deadline: the envelope verifies
+        // then, and is still seen from when it arrived.
+        server.custody_columns.clear();
+        server.note_column_stored_for_envelope(root(PARENT));
+        server.settle_envelopes().await;
+        assert!(server.store.has_verified_payload(&root(PARENT)));
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(PARENT)),
+            Some(since_genesis(&server, arrival))
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn a_late_envelope_parked_for_columns_is_not_present() {
+        let case = Case::new("get_head", TIEBREAK);
+        let mut server = case.server(12);
+        server
+            .on_block(case.block(PARENT), ImportTimings::default())
+            .await;
+        let block = stored_block(&server, PARENT);
+        // The deadline itself is already late.
+        let arrival = ms_into_slot(&server, 1, payload_due(&server));
+
+        server.hold_envelope_awaiting_columns(
+            root(PARENT),
+            &block,
+            HeldEnvelope::new(case.envelope(PARENT_ENVELOPE), 1, arrival),
+            vec![],
+        );
+
+        assert!(
+            server
+                .envelopes
+                .awaiting_columns
+                .contains_key(&root(PARENT))
+        );
+        assert!(!payload_present(&server, PARENT, 1));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn a_bad_signature_or_a_bid_mismatch_is_never_seen() {
+        let case = Case::new("get_head", TIEBREAK);
+        let mut server = case.server(12);
+        server
+            .on_block(case.block(PARENT), ImportTimings::default())
+            .await;
+        let block = stored_block(&server, PARENT);
+        let on_time = ms_into_slot(&server, 1, 0);
+        let honest = case.envelope(PARENT_ENVELOPE);
+
+        // Dropped where it would park: the signature does not hold.
+        let mut bad_signature = honest.clone();
+        bad_signature.signature = Default::default();
+        server.hold_envelope_awaiting_columns(
+            root(PARENT),
+            &block,
+            HeldEnvelope::new(bad_signature, 1, on_time),
+            vec![],
+        );
+        assert!(server.envelopes.awaiting_columns.is_empty());
+        assert_eq!(server.store.beacon_envelope_seen_ms(&root(PARENT)), None);
+
+        // Dropped before either place that records: not the bid's payload.
+        let mut mismatched = honest;
+        mismatched.message.payload.gas_limit += 1;
+        server.receive_envelope(mismatched, on_time).await;
+        server.settle_envelopes().await;
+        assert!(!server.store.has_verified_payload(&root(PARENT)));
+        assert_eq!(server.store.beacon_envelope_seen_ms(&root(PARENT)), None);
+    }
+
+    /// Envelopes the builder signed, matching the bid, whose payload breaks a
+    /// gossip rule the parking check does not read (the post-state's parent
+    /// hash, timestamp or withdrawals, the block's parent root, and with any
+    /// of them the block hash): parked, since only the signature gates that,
+    /// but not seen.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn a_signed_envelope_that_fails_the_gossip_rules_is_parked_but_not_seen() {
+        for (case_name, envelope_hex) in [
+            (
+                "on_execution_payload_envelope_wrong_withdrawals",
+                "53ad2dcb755933b9b1979c166a5acf23119403a95610afc2ee160ba37655bed6",
+            ),
+            (
+                "on_execution_payload_envelope_wrong_timestamp",
+                "6f01c7a3650a6eade38f4f9dfd1ec434ad8cdc7078398b6c07bae68260d12a3d",
+            ),
+            (
+                "on_execution_payload_envelope_wrong_parent_hash",
+                "e64321f131e4876d70d2792a74085c04808f3ee0237e115d80f3032280b4d3b0",
+            ),
+            (
+                "on_execution_payload_envelope_wrong_parent_beacon_block_root",
+                "889305e768318274148c34a149832874fe8f1a5edf0c72b27181df0f9da00860",
+            ),
+        ] {
+            let case = Case::new("on_execution_payload_envelope", case_name);
+            let mut server = case.server(12);
+            server
+                .on_block(case.block(FULL_PARENT), ImportTimings::default())
+                .await;
+            let block = stored_block(&server, FULL_PARENT);
+            let on_time = ms_into_slot(&server, 1, 0);
+
+            server.hold_envelope_awaiting_columns(
+                root(FULL_PARENT),
+                &block,
+                HeldEnvelope::new(case.envelope(envelope_hex), 1, on_time),
+                vec![],
+            );
+
+            assert!(
+                server
+                    .envelopes
+                    .awaiting_columns
+                    .contains_key(&root(FULL_PARENT)),
+                "{case_name}: the builder signed it, so it parks"
+            );
+            assert_eq!(
+                server.store.beacon_envelope_seen_ms(&root(FULL_PARENT)),
+                None,
+                "{case_name}"
+            );
+        }
+    }
+
+    /// The same envelope waiting in both pre-import queues: the earlier
+    /// arrival, in `awaiting_block`, is the one recorded, though
+    /// `awaiting_import` is drained first.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn the_earliest_held_copy_is_the_one_seen() {
+        let case = Case::new("get_head", TIEBREAK);
+        let mut server = case.server(12);
+        let envelope = case.envelope(PARENT_ENVELOPE);
+        let earlier = ms_into_slot(&server, 1, 100);
+        let later = ms_into_slot(&server, 1, 900);
+        assert!(900 < payload_due(&server));
+        server.envelopes.awaiting_block.insert(
+            root(PARENT),
+            vec![HeldEnvelope::new(envelope.clone(), 1, earlier)],
+        );
+        server
+            .envelopes
+            .awaiting_import
+            .insert(root(PARENT), vec![HeldEnvelope::new(envelope, 1, later)]);
+
+        server
+            .on_block(case.block(PARENT), ImportTimings::default())
+            .await;
+        server.settle_envelopes().await;
+
+        assert!(server.store.has_verified_payload(&root(PARENT)));
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(PARENT)),
+            Some(since_genesis(&server, earlier))
+        );
+    }
+
+    /// The gossip rule the actor's other checks leave out: the payload must
+    /// hash to its block hash (consensus-specs #5770). A field no bid, block
+    /// or post-state rule reads (the execution state root) changes only that.
+    /// The record's caller vouches for the signature, so this calls the
+    /// record directly.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn a_payload_that_does_not_hash_to_its_block_hash_is_not_seen() {
+        let case = Case::new("get_head", TIEBREAK);
+        let mut server = case.server(12);
+        server
+            .on_block(case.block(PARENT), ImportTimings::default())
+            .await;
+        let block = stored_block(&server, PARENT);
+        let on_time = ms_into_slot(&server, 1, 0);
+        let honest = case.envelope(PARENT_ENVELOPE);
+        let mut rehashed = honest.clone();
+        rehashed.message.payload.state_root = H256::repeat_byte(0x42);
+        let bid = crate::beacon_payloads::bid_of(&block).expect("a gloas block");
+        assert!(envelope_matches_bid(&rehashed.message, bid, 1));
+
+        server.record_envelope_seen(&block, &HeldEnvelope::new(rehashed, 1, on_time));
+        assert_eq!(server.store.beacon_envelope_seen_ms(&root(PARENT)), None);
+
+        server.record_envelope_seen(&block, &HeldEnvelope::new(honest, 1, on_time));
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(PARENT)),
+            Some(since_genesis(&server, on_time))
         );
     }
 
@@ -2993,6 +3373,12 @@ pub(crate) mod tests {
 
         assert_eq!(count(&mock, "engine_newPayloadV5"), 0);
         assert!(!server.store.has_verified_payload(&root(FULL_PARENT)));
+        // An arrival at genesis is on time, so only the failed checks keep
+        // it from being seen.
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(FULL_PARENT)),
+            None
+        );
     }
 
     #[tokio::test]
@@ -3077,6 +3463,80 @@ pub(crate) mod tests {
         assert!(server.store.has_verified_payload(&root(FULL_PARENT)));
         assert!(server.envelopes.awaiting_engine.is_empty());
         assert!(server.store.has_state(&root(FULL_CHILD)).unwrap());
+    }
+
+    /// An envelope that passed the consensus checks is seen before the
+    /// execution client is asked, so one the client has not answered for
+    /// (`awaiting_engine`) counts from its arrival, and the verdict that
+    /// finally applies it moves nothing.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn an_envelope_awaiting_the_engine_is_seen_from_its_arrival() {
+        let (client, mock) = mock_engine("ERROR".to_string(), status_json("SYNCING", None)).await;
+        let mut server = server_with_held_child(client).await;
+        let arrival = ms_into_slot(&server, 1, payload_due(&server) - 1);
+        let seen = Some(since_genesis(&server, arrival));
+
+        server
+            .receive_envelope(valid_envelope_for_full_parent(), arrival)
+            .await;
+
+        assert!(
+            server
+                .envelopes
+                .awaiting_engine
+                .contains_key(&root(FULL_PARENT))
+        );
+        assert!(!server.store.has_verified_payload(&root(FULL_PARENT)));
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(FULL_PARENT)),
+            seen
+        );
+        assert!(payload_present(&server, FULL_PARENT, 1));
+
+        mock.lock().unwrap().new_payload = status_json("VALID", None);
+        server.redrive_envelopes_awaiting_engine();
+        server.settle_envelopes().await;
+        assert!(server.store.has_verified_payload(&root(FULL_PARENT)));
+        assert_eq!(
+            server.store.beacon_envelope_seen_ms(&root(FULL_PARENT)),
+            seen
+        );
+    }
+
+    /// The validator guide's note: the committee does not judge the payload's
+    /// own validity. An `INVALID` verdict, or an `INVALID_BLOCK_HASH` for a
+    /// payload whose block hash this node recomputed itself before recording
+    /// it, leaves the envelope seen.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn an_execution_verdict_against_the_payload_leaves_it_seen() {
+        for verdict in [
+            status_json("INVALID", Some(H256::repeat_byte(0x11))),
+            status_json("INVALID_BLOCK_HASH", None),
+        ] {
+            let (client, mock) = mock_engine(verdict.clone(), status_json("SYNCING", None)).await;
+            let mut server = server_with_held_child(client).await;
+            let arrival = ms_into_slot(&server, 1, 0);
+
+            server
+                .receive_envelope(valid_envelope_for_full_parent(), arrival)
+                .await;
+            server.settle_envelopes().await;
+
+            assert_eq!(count(&mock, "engine_newPayloadV5"), 1, "{verdict}");
+            assert!(
+                !server.store.has_verified_payload(&root(FULL_PARENT)),
+                "{verdict}"
+            );
+            assert!(payload_present(&server, FULL_PARENT, 1), "{verdict}");
+        }
     }
 
     /// A chain `q <- p <- r` of gloas blocks above the anchor, each with a

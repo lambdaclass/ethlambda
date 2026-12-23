@@ -507,15 +507,32 @@ from the Beacon API, and no other way.
 
 ## `payload_present` is judged by the envelope's arrival time
 
-- **The specification:** a PTC member sets `payload_present` when it has
-  received the block's envelope by `get_payload_due_ms()` into the slot.
+- **The specification:** a PTC member sets `payload_present` when an envelope
+  for the block was seen before `get_payload_due_ms()` into the slot. It need
+  not check the payload's full validity, but the envelope must pass the
+  networking specification's checks.
 - **ethlambda:** `GET payload_attestation_data` compares the time the envelope
-  reached the node (`Store::beacon_envelope_seen_ms`, recorded by the chain
-  actor from the arrival time of the envelope, not the time it finished
-  verifying; the earliest arrival wins) with the slot's start plus
-  `get_payload_due_ms()`. An envelope held for its block or columns is
-  therefore judged by when it came, as the rule intends. The record lives in
-  memory only, pruned with the execution block hash cache.
+  reached the node (`Store::beacon_envelope_seen_ms`) with the slot's start
+  plus `get_payload_due_ms()` (`fork_choice::payload_due_ms_since_genesis`).
+  The chain actor records that time once the envelope's block is imported and
+  the envelope passes the gossip rules: it matches the bid, the builder signed
+  it, it fits the block's post-state, it carries no more transactions than the
+  parent payload's gas limit allows, and its payload hashes to its block hash
+  (recomputed by the node, since gossip validation queues an envelope whose
+  block it cannot judge yet before reaching these). That is where it parks for
+  its sampled columns, or else just before the execution client is asked about
+  it. Neither the columns (`blob_data_available` reports those) nor the
+  client's verdict holds the record back. An envelope that came before its
+  block is recorded when the block imports, still from its own arrival; held
+  copies are tried earliest first, and the earliest recorded arrival wins.
+  - An `INVALID` verdict after the record leaves it standing: the payload's
+    execution validity is not the committee's question. So does
+    `INVALID_BLOCK_HASH`: the node recomputed the block hash before recording,
+    so that answer is the client disagreeing with the gossip rule.
+  - Only an arrival before the deadline is recorded, since a later one answers
+    `false` as no record does. Range sync's envelopes skip the checks.
+  - The record lives in memory only, pruned with the execution block hash
+    cache.
 - **Consequence:** a restart forgets it. Only the slot in flight can be wrong
   (a member asked after a restart answers `payload_present = false` for an
   envelope that arrived before it), and the next slot's record starts fresh.

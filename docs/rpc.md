@@ -1272,8 +1272,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   `400`, and a node that is syncing answers `503`, as does one run without an
   execution client or whose block has an unvalidated execution payload behind
   it (the same rule as attestation data). `payload_present` is whether
-  the block's envelope reached this node before the slot's start plus
-  `PAYLOAD_DUE_BPS` of it, judged by arrival time (see
+  an envelope for the block that passes the gossip rules reached this node
+  before the slot's start plus `PAYLOAD_DUE_BPS` of it, judged by arrival time,
+  whether or not its columns or the execution client's verdict have come in
+  since (see
   [Spec Deviations](./spec_deviations.md#payload_present-is-judged-by-the-envelopes-arrival-time)).
   `blob_data_available` is true when the bid commits to no blobs, the payload is
   verified, or every column this node custodies for the block is stored.

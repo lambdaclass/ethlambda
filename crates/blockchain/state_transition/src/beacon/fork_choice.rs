@@ -4482,6 +4482,16 @@ pub fn get_payload_due_ms(config: &Config) -> u64 {
     get_slot_component_duration_ms(config.payload_due_bps, config)
 }
 
+/// When `slot`'s envelope is due, in milliseconds past genesis: the slot's
+/// start plus [`get_payload_due_ms`]. An envelope seen before it is on time
+/// for the committee's `payload_present`. The chain actor records arrivals
+/// against it and `GET payload_attestation_data` judges them by it, so the two
+/// share this one deadline.
+pub fn payload_due_ms_since_genesis(slot: Slot, config: &Config) -> u64 {
+    slot.saturating_mul(config.slot_duration_ms)
+        .saturating_add(get_payload_due_ms(config))
+}
+
 // ---------------------------------------------------------------------------
 // Merge transition helpers (bellatrix)
 // ---------------------------------------------------------------------------
