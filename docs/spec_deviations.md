@@ -634,14 +634,10 @@ What the specification does not say, or says differently:
   The setting is per process: it is not stored in the database or in `Config`,
   and a block imported while enforcement was off stays imported after a
   restart with it on.
-- **A block is REJECTed before its parent is looked up.** The specification
-  checks the slashings after the parent lookups, the proposer signature and the
-  parent payload's `[IGNORE]`. Here the rule runs with the other body rules that
-  need no state (blob count, operation limits), after the already-seen,
-  future-slot and finalized-slot IGNOREs. So a block carrying a slashing whose
-  parent is unknown, or whose parent's payload is unverified, is REJECTed
-  rather than IGNOREd and queued: its body is invalid whatever its parent turns
-  out to be.
+- **Unknown parent:** the `beacon_block` rule runs right after the seen check,
+  as the specification's does (#6057), before the parent is looked up. A block
+  carrying a slashing whose parent is unknown is REJECTed, not IGNOREd and
+  queued: its body is invalid whatever its parent turns out to be.
 - **A standalone slashing is IGNOREd before it is decoded.** p2p answers without
   decompressing the message, so one that would not decode is IGNOREd too,
   where it would otherwise be REJECTed.
