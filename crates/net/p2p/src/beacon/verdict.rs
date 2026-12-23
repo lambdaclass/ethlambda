@@ -23,7 +23,8 @@ use std::sync::MutexGuard;
 use std::time::Instant;
 
 use ethlambda_network_api::{
-    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent, GossipEventKind,
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, EnvelopeColumns, GossipEvent,
+    GossipEventKind,
 };
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
@@ -482,7 +483,11 @@ impl Validated {
                     deferred_from: None,
                 };
                 let _ = blockchain
-                    .new_execution_payload_envelope(envelope, arrival)
+                    .new_execution_payload_envelope(
+                        envelope,
+                        arrival,
+                        EnvelopeColumns::NotHeld,
+                    )
                     .inspect_err(|err| warn!(%err, "Failed to forward a gossip envelope"));
             }
             Self::PayloadAttestation(message) if outcome == Outcome::Accept => {
@@ -1921,7 +1926,7 @@ mod tests {
     /// What `forward` handed the chain actor, by method.
     #[derive(Debug, PartialEq)]
     enum Sent {
-        Envelope,
+        Envelope(EnvelopeColumns),
         PayloadAttestation,
         ProposerPreferences(u64),
         AttesterSlashing(Box<electra::AttesterSlashing>),
@@ -1975,8 +1980,9 @@ mod tests {
             &self,
             _envelope: Box<SignedExecutionPayloadEnvelope>,
             _arrival: BlockArrival,
+            columns: EnvelopeColumns,
         ) -> Result<(), ActorError> {
-            let _ = self.0.send(Sent::Envelope);
+            let _ = self.0.send(Sent::Envelope(columns));
             Ok(())
         }
         fn new_payload_attestation_message(
@@ -2066,9 +2072,15 @@ mod tests {
             Validated::Envelope(Box::new(envelope(1, 3))).forward(&server, Instant::now(), outcome)
         };
         forward(Outcome::Accept);
-        assert_eq!(received.try_recv(), Ok(Sent::Envelope));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::Envelope(EnvelopeColumns::NotHeld))
+        );
         forward(Outcome::Queue(QueueReason::BlockUnknown));
-        assert_eq!(received.try_recv(), Ok(Sent::Envelope));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::Envelope(EnvelopeColumns::NotHeld))
+        );
         forward(Outcome::Ignore(IgnoreReason::Overloaded));
         forward(Outcome::Reject(RejectReason::BadSignature));
         assert!(received.try_recv().is_err());
@@ -2566,6 +2578,32 @@ mod tests {
         crate::gossipsub::publish_execution_payload_envelope(&mut server, signed, Vec::new()).await;
 
         assert!(server.builder_market.known_payload(hash).is_some());
+    }
+
+    /// The chain actor is told when this node's own columns come with its own
+    /// envelope, and only then.
+    #[tokio::test]
+    async fn a_published_envelope_says_whether_its_columns_come_with_it() {
+        let sidecar = DataColumnSidecar::Gloas(Default::default());
+        for (sidecars, columns) in [
+            (vec![sidecar], EnvelopeColumns::HandedOver),
+            (Vec::new(), EnvelopeColumns::NotHeld),
+        ] {
+            let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+            // Hold the digest of the envelope's epoch, or it is not published.
+            crate::beacon::transition::apply(&mut server, 0);
+            let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+            server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+
+            crate::gossipsub::publish_execution_payload_envelope(
+                &mut server,
+                envelope(2, 3),
+                sidecars,
+            )
+            .await;
+
+            assert_eq!(received.try_recv(), Ok(Sent::Envelope(columns)));
+        }
     }
 
     #[test]

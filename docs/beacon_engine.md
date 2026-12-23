@@ -467,6 +467,13 @@ still the method at Amsterdam: its execution-apis spec restricts only
 verdict was held for its block (`deferred_columns`) keeps the `Accept` the
 recheck would otherwise lose to `AlreadyStored`, for the reason above.
 
+An envelope this node published itself, with its blobs, is held without asking
+anyone for its columns (`EnvelopeColumns::HandedOver`): the Beacon API built all
+of them, they were published beside the envelope, and they reach the chain actor
+through the same chain checks. Asking the execution client too would build,
+prove and publish the same 128 columns a second time. If they never land, the
+next slot's redrive asks peers for them.
+
 **Not done.**
 
 - No ask when a sidecar arrives, only on a block's first hold or an envelope's.

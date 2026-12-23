@@ -142,7 +142,11 @@ pub(crate) fn check_and_forward_then(
                 continue;
             }
             let _ = blockchain
-                .new_execution_payload_envelope(Box::new(envelope), BlockArrival::now())
+                .new_execution_payload_envelope(
+                    Box::new(envelope),
+                    BlockArrival::now(),
+                    ethlambda_network_api::EnvelopeColumns::NotHeld,
+                )
                 .inspect_err(|err| warn!(%err, "Failed to forward a fetched envelope"));
         }
         if let Some(done) = done {
@@ -225,6 +229,7 @@ pub(crate) mod tests {
             &self,
             envelope: Box<SignedExecutionPayloadEnvelope>,
             _: BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), ActorError> {
             let _ = self.0.send(Seen::Envelope(
                 envelope.message.beacon_block_root,

@@ -59,6 +59,19 @@ pub trait BlockChainToP2P: Send + Sync {
     fn block_state_ready(&self, block_root: H256) -> Result<(), ActorError>;
 }
 
+/// Where an execution payload envelope's data columns will come from, as far as
+/// whoever hands the envelope to the chain actor knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvelopeColumns {
+    /// Unknown: the actor looks for the ones it lacks, asking peers and its
+    /// execution client.
+    NotHeld,
+    /// This node published every one of them with the envelope and is handing
+    /// them to the actor as well, through the chain checks. Asking anyone for
+    /// them would only bring copies of what is about to arrive.
+    HandedOver,
+}
+
 /// Where the sidecars handed to [`BlockChainToP2P::check_data_column_sidecars`]
 /// came from, which decides what the p2p layer does with them before they
 /// reach [`P2PToBlockChain::new_data_column_sidecars`].
@@ -393,11 +406,13 @@ pub trait P2PToBlockChain: Send + Sync {
     /// Boxed for the reason [`Self::new_beacon_aggregate`] is: the envelope
     /// carries a whole execution payload. `arrival` is the same shape a block
     /// brings, since the actor reads the clock the envelope arrived at to
-    /// judge its payload timeliness.
+    /// judge its payload timeliness. `columns` says whether its data columns
+    /// are already on their way to the actor too.
     fn new_execution_payload_envelope(
         &self,
         envelope: Box<SignedExecutionPayloadEnvelope>,
         arrival: BlockArrival,
+        columns: EnvelopeColumns,
     ) -> Result<(), ActorError>;
     /// A gloas payload attestation message that passed gossip validation, for
     /// the chain actor to apply to fork choice. Not queued when its block is

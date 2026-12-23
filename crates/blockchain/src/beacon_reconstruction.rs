@@ -972,6 +972,7 @@ pub(crate) mod tests {
             &self,
             _: Box<gloas::SignedExecutionPayloadEnvelope>,
             _: BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), ActorError> {
             Ok(())
         }

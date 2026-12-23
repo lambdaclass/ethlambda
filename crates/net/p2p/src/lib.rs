@@ -4730,6 +4730,7 @@ pub(crate) mod test_support {
                 ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
             >,
             _arrival: ethlambda_network_api::BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
