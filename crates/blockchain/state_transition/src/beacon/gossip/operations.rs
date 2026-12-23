@@ -7,7 +7,7 @@
 //! `validate_attester_slashing_gossip` (phase0; electra changes only the
 //! `AttesterSlashing` type, gloas also ignores every one, EIP-8560) and
 //! `validate_bls_to_execution_change_gossip` (`capella/p2p-interface.md`), as
-//! of consensus-specs v1.7.1, which is what the conformance vectors are
+//! of consensus-specs v1.7.2, which is what the conformance vectors are
 //! generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
 //! withdrawals is ignored. They apply under an electra, fulu, gloas or heze

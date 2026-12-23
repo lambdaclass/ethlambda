@@ -104,7 +104,7 @@
 //!   `process_attestation`, and `process_voluntary_exit` as unmodified, so
 //!   electra's functions serve fulu's cases for those five too, and it lists
 //!   `process_deposit` as removed outright rather than modified (no release
-//!   through v1.7.1 ships fulu `operations/deposit` fixtures, so that arm is
+//!   through v1.7.2 ships fulu `operations/deposit` fixtures, so that arm is
 //!   untested either way). `deposit_request` is the one exception with a genuine fulu-only
 //!   function: it drops the statement that sets
 //!   `deposit_requests_start_index`, since fulu retires the eth1-bridge
@@ -506,7 +506,7 @@ fn run(
             // specification removes `process_deposit` outright rather than
             // modifying it (`beacon-chain.md`'s "Modified `process_operations`":
             // `assert len(body.deposits) == 0`, no call at all), so this
-            // fulu arm is dead in practice: no release through v1.7.1 ships
+            // fulu arm is dead in practice: no release through v1.7.2 ships
             // fulu `operations/deposit` fixtures. Kept rather than dropped so a
             // future fixture release that does ship one fails loudly through
             // whatever electra's function rejects it for, not silently

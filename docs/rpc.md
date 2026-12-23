@@ -1429,7 +1429,7 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
 `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
-consensus-specs `v1.7.1`.
+consensus-specs `v1.7.2`.
 
 Izar's keys (consensus-specs `specs/izar`, at master's `5a6e0025`): the `Config` fields
 `IZAR_FORK_VERSION`, `IZAR_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,

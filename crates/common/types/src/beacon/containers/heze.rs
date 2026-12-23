@@ -1,5 +1,5 @@
 //! Containers whose shape is specific to heze (consensus-specs
-//! `specs/heze` at v1.7.1: the registration shape of #5987 and #5990, which
+//! `specs/heze` at v1.7.2: the registration shape of #5987 and #5990, which
 //! hegota-devnet-1 runs).
 //!
 //! Heze is gloas with three EIPs:
@@ -232,7 +232,9 @@ impl Default for BuilderPqRegistrationRequest {
 
 /// One builder's registered PQ material, keyed by the builder's BLS key
 /// rather than its index: a builder index is reused once its builder has
-/// withdrawn. Like a validator's, it records the slot it was last written at.
+/// withdrawn. An exit keeps it, so a builder that later registers under the
+/// same BLS key inherits it. Like a validator's, it records the slot it was
+/// last written at.
 #[derive(
     Debug,
     Clone,

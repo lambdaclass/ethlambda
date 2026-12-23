@@ -1,16 +1,16 @@
 //! The Fast Confirmation Rule (FCR), after consensus-specs' `phase0`,
 //! `bellatrix` and `gloas` `fast-confirmation.md`.
 //!
-//! **Spec version: consensus-specs `v1.7.1`**, the release the rest of
+//! **Spec version: consensus-specs `v1.7.2`**, the release the rest of
 //! this crate is pinned to, whose `fast_confirmation` fixtures run against this
 //! module (`tests/beacon_spec/fast_confirmation.rs`). The rule was ported from
 //! `master` at `f993cf2` before that, and `v1.7.0-beta.5` adds one change on
 //! top of it: `get_node_support_between_slots` takes a set of nodes, so the
 //! gloas empty-slot discount counts the parent's PENDING node beside its
 //! payload node (#5789). Nothing changed in the three files from there to
-//! `v1.7.1` but a name: the balance sources are read through the new
+//! `v1.7.2` but a name: the balance sources are read through the new
 //! `get_checkpoint_state` (#6045), which answers the same state. A later bump
-//! should diff them against `v1.7.1`.
+//! should diff them against `v1.7.2`.
 //!
 //! One Rust function per specification function, named as the specification
 //! names it, so the two can be read side by side. Two deliberate shapes differ
@@ -750,10 +750,11 @@ fn get_current_balance_source(
 ///
 /// Once the store runs PQ's rules, `get_checkpoint_state` reads a checkpoint
 /// from before the upgrade at `IZAR_FORK_EPOCH`, its block state advanced across
-/// the upgrade ([`fork_choice::pq_checkpoint`]). Izar's upgrade keeps only the
-/// registrations at or below the finalized slot of the state it upgrades
-/// (`remove_unfinalized_pq_registrations`) and exits every validator without
-/// one at the upgrade epoch. An observed checkpoint's state can be older than
+/// the upgrade ([`fork_choice::pq_checkpoint`]). Izar's upgrade gives a
+/// validator its registered key only if the registration was last written at
+/// or below the finalized slot of the state it upgrades
+/// (`upgrade_validators_to_izar`), and exits every other validator at the
+/// upgrade epoch. An observed checkpoint's state can be older than
 /// the chain's finality, so it can keep none, and its upgraded state then has
 /// no attesting candidate: the upgrade's own proposer draw
 /// (`compute_balance_weighted_selection`) asserts `total > 0`, in the
@@ -4171,8 +4172,8 @@ mod tests {
     }
 
     /// The root cause: advanced across the upgrade, the stale checkpoint's
-    /// state drops every registration (Izar's
-    /// `remove_unfinalized_pq_registrations`), exits every validator at the
+    /// state has no finalized registration (Izar's
+    /// `upgrade_validators_to_izar`), exits every validator at the
     /// upgrade epoch, and the upgrade's proposer draw finds no candidate, as
     /// the specification's `assert total > 0` does. The anchor's crosses.
     #[test]

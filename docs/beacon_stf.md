@@ -652,7 +652,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.1 vector is
+variable and `safe_execution_block_hash`. Every v1.7.2 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -875,11 +875,11 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored |
 |---------|--------|--------|---------|-------------|--------------|
-| `make test-beacon-mainnet` | 11,247 | 0 | 769 | 1,715 | 13 |
-| `make test-beacon-minimal` | 64,831 | 0 | 2,254 | 10,575 | 209 |
+| `make test-beacon-mainnet` | 11,403 | 0 | 2,154 | 1,710 | 13 |
+| `make test-beacon-minimal` | 64,995 | 0 | 10,427 | 10,570 | 209 |
 
-These are the full target counts at `v1.7.1`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,643 spec
+These are the full target counts at `v1.7.2`, pinned by
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,799 spec
 cases, 1,010 state-transition `--lib` tests and 594 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
@@ -889,7 +889,8 @@ removes (#6001).
 
 Heze's 209 ignored minimal cases are 196 `fast_confirmation` cases with
 `bls_setting: 2` and 13 gossip skips. Its 13 ignored mainnet cases are the
-gossip skips. Heze's `LightClient*` cases run: heze keeps gloas's light client
+gossip skips. The other ignored cases are mostly PQ's (`izar`), of which 169
+run on minimal and 161 on mainnet (see below). Heze's `LightClient*` cases run: heze keeps gloas's light client
 containers.
 
 Minimal runs more cases because the release ships more fixtures for it, and it
@@ -917,9 +918,14 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   ones, and electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.1.
+  are not curve points: every `fast_confirmation` case at v1.7.2.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build.
+- PQ's (`izar`) cases outside `PQ_RUNNERS` (`tests/beacon_spec/mod.rs`):
+  `fork`, `transition`, `sanity`, `finality` and `random` run, less the ones
+  generated with BLS ignored; the other runners are not wired up for PQ yet,
+  and each of their handlers is named by a `fixture_forks/izar_not_wired`
+  trial.
 
 The release also changes the following rules:
 
@@ -957,9 +963,10 @@ whose fork choice and gossip vectors run with the rule enforced, as the node
 runs it, and lets a merge block build on an execution chain's genesis block
 (#5952), which no vector covers.
 
-PQ (the specification's Izar) has no vectors in any release: `specs/izar`
-reached its present shape on master after `v1.7.1` (#6044, #6056). Its rules
-are covered by this crate's unit tests, and `FORKS_WITHOUT_FIXTURES` names it.
+PQ (the specification's Izar) has vectors since `v1.7.2`, which also carries
+#6050's rewrite of the fork transition. Every signed `fork`, `transition`,
+`sanity`, `finality` and `random` case runs; the rest of its rules are covered
+by this crate's unit tests until its other runners are wired up.
 
 ## Accounting for every fork directory
 
@@ -971,7 +978,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.1` fixtures match the implemented fork.
+the pinned `v1.7.2` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.

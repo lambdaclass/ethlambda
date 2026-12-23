@@ -168,23 +168,19 @@ pub fn case_config(case: &Case) -> Config {
 /// right function, since that mapping is specific to each runner; only the gate
 /// is one line.
 ///
-/// Heze is the last fork the pinned release (`v1.7.1`) ships vectors for, so
-/// every fork directory it has is in scope. [`ForkName`] models one more, PQ
-/// (Izar), which no release covers yet: see [`FORKS_WITHOUT_FIXTURES`].
+/// PQ (the specification's Izar) is past it, although the pinned release ships
+/// an `izar` tree: only the runners in [`PQ_RUNNERS`] take its cases.
 pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Heze;
 
-/// The forks [`ForkName`] models that the pinned release ships no vectors for.
+/// The runners that run PQ's (`izar`) cases: the ones that only drive the
+/// state transition, with no per-fork mapping of their own to write. A case
+/// generated with BLS ignored (`bls_setting: 2`) is ignored there too: its stub
+/// signatures would get it rejected whatever rule it is about.
 ///
-/// Izar joined consensus-specs master in #6044, after `v1.7.1` was tagged, so
-/// PQ's rules are tested by this crate's own unit tests until a release
-/// carries an `izar` tree.
-///
-/// The list is checked both ways by `harness/discovery_covers_every_supported_fork`:
-/// a fork absent from it must have cases, and a fork on it must have no
-/// directory at all. So the release that first ships `izar` fails that trial
-/// until PQ comes off this list and [`HIGHEST_IMPLEMENTED_FORK`] moves,
-/// rather than leaving its vectors ignored.
-pub const FORKS_WITHOUT_FIXTURES: &[ForkName] = &[ForkName::Pq];
+/// The rest of the `izar` tree is not wired up yet. [`fixture_fork_trials`]
+/// names every handler left out as an ignored test, so the gap shows in the
+/// output.
+pub const PQ_RUNNERS: &[&str] = &["fork", "transition", "sanity", "finality", "random"];
 
 /// The root of the extracted fixture tree.
 ///
@@ -447,7 +443,7 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// Empty today. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.1` the release
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.2` the release
 /// ships no directory under either preset tree that `ForkName::parse` does not
 /// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release
@@ -487,16 +483,16 @@ pub fn lean_is_not_a_fixture_fork(handler: &str) -> ! {
 
 /// Panics, naming the fixture handler [`ForkName::Pq`] reached.
 ///
-/// PQ parses as a fork, so an `izar` directory would collect cases, but it is
-/// past [`HIGHEST_IMPLEMENTED_FORK`], so [`case_trial`] reports every one as
-/// ignored and no handler runs one. Named arms rather than a catch-all, for
+/// PQ parses as a fork, so its `izar` directory collects cases, but only the
+/// runners in [`PQ_RUNNERS`] run them: [`case_trial`] reports every other one
+/// as ignored, so no handler with such an arm runs one. Named arms rather than a catch-all, for
 /// the reason [`lean_is_not_a_fixture_fork`] gives.
 #[cold]
 #[track_caller]
 pub fn pq_is_not_a_fixture_fork(handler: &str) -> ! {
     unreachable!(
         "ForkName::Pq reached the {handler} fixture handler; \
-         its cases are past HIGHEST_IMPLEMENTED_FORK and are never run"
+         its runner is not in PQ_RUNNERS, so its cases are never run"
     )
 }
 
@@ -541,6 +537,20 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
         })
         .collect();
 
+    // PQ's handlers no runner takes: a handler PQ adds is collected by nobody,
+    // so without this it would leave no trace.
+    for runner in read_dir_sorted(&fixture_root().join(preset()).join(ForkName::Pq.as_str())) {
+        let runner_name = runner.file_name().to_string_lossy().into_owned();
+        if PQ_RUNNERS.contains(&runner_name.as_str()) {
+            continue;
+        }
+        for handler in read_dir_sorted(&runner.path()) {
+            let handler_name = handler.file_name().to_string_lossy().into_owned();
+            let name = format!("fixture_forks/izar_not_wired/{runner_name}/{handler_name}");
+            trials.push(Trial::test(name, || Ok(())).with_ignored_flag(true));
+        }
+    }
+
     trials.push(Trial::test(
         "fixture_forks/every_directory_is_accounted_for",
         move || {
@@ -574,7 +584,8 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 /// is repeated here.
 ///
 /// A case whose fork this crate does not implement is marked ignored rather than
-/// run, which is what [`Case::in_scope`] gates. The harness used to tally those
+/// run, which is what [`Case::in_scope`] gates, and so is a PQ case of a
+/// runner outside [`PQ_RUNNERS`], or an unsigned one. The harness used to tally those
 /// itself and print the count; the test harness counts ignored tests already,
 /// and names each one, which is strictly more than the tally said.
 ///
@@ -585,7 +596,10 @@ pub fn case_trial(
     case: Case,
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
-    let ignored = !case.in_scope();
+    let wired_pq = case.fork == ForkName::Pq
+        && PQ_RUNNERS.contains(&runner)
+        && !fork_choice::bls_ignored(&case);
+    let ignored = !case.in_scope() && !wired_pq;
     let name = format!("{runner}/{}", case.id());
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }

@@ -8,7 +8,7 @@
 //! [`super::fork_choice::run_case`], which runs `on_fast_confirmation` where
 //! such a step says the generator did.
 //!
-//! Every case through v1.7.1 is generated with BLS ignored
+//! Every case through v1.7.2 is generated with BLS ignored
 //! (`bls_setting: 2`): its blocks and attestations carry stub signatures that
 //! are not curve points. Signature checks are never switched off here, so each such case is
 //! reported as ignored, by name, rather than run; a release that ships signed

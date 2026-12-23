@@ -797,7 +797,7 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs `v1.7.1`
+  `containers/heze.rs` has its containers at consensus-specs `v1.7.2`
   (hegota-devnet-1), with #5987's
   post-quantum material sizes (80 bytes for a validator, 40 for a builder,
   the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
@@ -1007,7 +1007,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   choice's `verified_attesting_indices`/`attesting_indices` already work this
   way; block processing does not yet). Until then, a fixture generated with
   BLS ignored (`bls_setting: 2`, whose blocks carry stub signatures) is
-  reported as ignored by name instead of run; at v1.7.1 that is every
+  reported as ignored by name instead of run; at v1.7.2 that is every
   `fast_confirmation` case.
 - Every fixture case is its own test, named `<runner>/<fork>/<handler>/<suite>/<case>`,
   so a failure names the case and not the suite around it. The spec binary
@@ -1016,7 +1016,7 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   suite or one case: `cargo test -p ethlambda-state-transition --test
   beacon_spec_tests --features beacon-spec-tests -- electra/attester_slashing`.
 - Fixtures: `make consensus-spec-tests`, pinned to consensus-specs
-  `v1.7.1` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.1`).
+  `v1.7.2` (`Makefile`: `CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.2`).
   The tree is stamped with the version *and* the configs it holds, so changing
   either wipes and re-downloads rather than leaving the old cases in place and
   silently green, or marking a partial tree complete.
@@ -1066,10 +1066,10 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
 - **Status:** all nine forks phase0 through heze have containers, fork
   upgrades, state transitions, and epoch processing, and every fixture case
   that is not ignored passes on both presets at consensus-specs
-  `v1.7.1`. `make test-beacon-minimal` passes 64,831 tests (10,575
-  heze); `make test-beacon-mainnet` passes 11,247 (1,715 heze), including
-  both `--lib` suites. Both have 0 failures. PQ has no fixtures in any
-  release yet. The breakdown lives in the Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
+  `v1.7.2`. `make test-beacon-minimal` passes 64,995 tests (10,570
+  heze); `make test-beacon-mainnet` passes 11,403 (1,710 heze), including
+  both `--lib` suites. Both have 0 failures. PQ runs the `izar` cases of
+  `PQ_RUNNERS` only. The breakdown lives in the Status section of [`docs/beacon_stf.md`](docs/beacon_stf.md).
   Fork choice is fixture-verified too, including bellatrix's terminal-PoW
   validation, deneb's and fulu's data availability, and gloas's and heze's
   payload-aware suites.
@@ -1096,20 +1096,19 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - EIP-8483: the parent payload's two registration lists are bounded and
     processed in `stf::heze::apply_parent_execution_payload`. A full parent
     from before the fork is verified against gloas's `ExecutionRequests`
-    (`process_parent_execution_payload`). A registration is removed where an
-    exit starts: at the end of `helpers::electra::initiate_validator_exit`,
-    in `process_consolidation_request`, and in `process_builder_exit_request`
-    (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
-    nothing before heze).
-  - The rules are consensus-specs `v1.7.1`'s: a
+    (`process_parent_execution_payload`). Nothing removes a registration: an
+    exit or a consolidation keeps it, and its key stays taken (#6050).
+  - The rules are consensus-specs `v1.7.2`'s: a
     validator with `0x01` credentials may register (#5975), and may replace
     the rest of its material under its own key (#5956). A request whose
     `pq_data` starts with 32 zero bytes is a consolidation into the validator
     whose BLS key fills the rest, accepted only into another, active
-    validator registered for itself, with a zero sweep threshold, and stored
+    validator registered for itself that has not initiated an exit (#6050),
+    with a zero sweep threshold, and stored
     with zeroed `pq_data` (#5987). Every write records `state.slot` (#5990).
-- **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at master's
-  `5a6e0025`; #6044 merged PQ Orbit into it, #6056 dropped EIP-8205;
+- **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at
+  `v1.7.2`; #6044 merged PQ Orbit
+  into it, #6056 dropped EIP-8205;
   orb-devnet-1) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
   Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
   and selector 9 inside it. It lives in
@@ -1288,17 +1287,19 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
     naming a BLS key is ignored, and gossip and block production compare a
     request's whole 48-byte key with the builder's prefixed one
     (`names_builder`, #6020).
-  - The upgrade (Izar's `fork.md`): unfinalized registrations
-    dropped; the sweep threshold of every validator registered for itself
-    fixed first (#6016); then registered consolidations from activated
-    sources (#6017), ordered by the slot of their latest write and then by
-    source index, then pending ones from unslashed sources, applied without
-    churn into validators registered for themselves, each moving as much of
-    its source's balance as fits below the target's threshold (a source
-    keeps the rest, exits unregistered and is swept); every pending
-    consolidation considered leaves the queue, applied or not; registered
-    keys and thresholds taken, everyone else exited with keys derived from
-    its BLS key; the builder quorum read after the consolidations. The cases of orb-devnet-1's table are `upgrade.rs`'s
+  - The upgrade (Izar's `fork.md`, #6050): never writes the heze state.
+    Registered keys and thresholds go to every validator with a finalized
+    registration for itself, exiting or not, and to every non-exiting builder
+    with one, finalized or not; everyone else gets keys derived from its BLS
+    key (`is_legacy_validator`). Then, on the new state and in this order:
+    pending consolidations in queue order and registered ones in list order,
+    without churn, from activated, unslashed sources into registered,
+    non-exiting targets, each moving what fits below the target's threshold
+    less the source's pending partial withdrawals (no pending consolidation
+    survives); deposits renamed; legacy validators' partial withdrawals
+    dropped; legacy validators exited, withdrawable no sooner than the full
+    delay; effective balances updated; builder payments settled against the
+    heze state's quorum. The cases of orb-devnet-1's table are `upgrade.rs`'s
     `izar_case` tests; the request rules (address, duplicate key,
     overwrite) are heze's own tests.
 - **Gloas** lives in `stf/gloas.rs`, `stf/epoch/gloas.rs`, `helpers/gloas.rs`,
@@ -1540,18 +1541,18 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   checkpoint's), and `get_current_target_score` walks only current-epoch votes
   (an older vote's root may be below the live index, where each parent hop
   decodes a block). See [`docs/beacon_stf.md`](docs/beacon_stf.md#fast-confirmation-rule).
-- Nothing is ignored for being unimplemented in the state transition or fork
-  choice. Ignored cases are `networking/gossip_*` cases outside what the node validates
+- Through heze, nothing is ignored for being unimplemented in the state
+  transition or fork choice. Ignored cases are `networking/gossip_*` cases outside what the node validates
   (every fork's cases for topics it has no validator for, cases from forks a
   validated topic's rules do not cover per `validated_forks`, and the vectors
   in `SKIPPED`, which assume a bad-block cache), and cases generated with BLS
   ignored (`bls_setting: 2`, every `fast_confirmation` case at
-  v1.7.1; see the signature-checks bullet above).
+  v1.7.2; see the signature-checks bullet above).
   `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, so heze's cases run under
-  the same exclusions. No release ships `izar` vectors yet, so PQ is on
-  `FORKS_WITHOUT_FIXTURES`; `harness/discovery_covers_every_supported_fork`
-  fails when a listed fork gains a directory as well as when an unlisted one
-  has no cases. `UNMODELED_FORKS` is empty, and
+  the same exclusions. PQ's (`izar`) cases run only for the runners in
+  `PQ_RUNNERS`; the other runners are not wired up for it yet, so their `izar`
+  cases are ignored, and a `fixture_forks/izar_not_wired` trial names each
+  handler. `UNMODELED_FORKS` is empty, and
   `fixture_forks/every_directory_is_accounted_for` fails on any fork directory
   that is neither parseable nor listed, so a new fork forces a decision.
 - A fixture case with no `post` state asserts the input must be **rejected**. That

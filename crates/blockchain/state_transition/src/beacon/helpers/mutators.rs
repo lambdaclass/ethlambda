@@ -10,7 +10,7 @@ use crate::beacon::containers::BeaconState;
 use crate::beacon::error::{Error, Result};
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
-use crate::beacon::primitives::{BlsPubkey, Epoch, Gwei, ValidatorIndex};
+use crate::beacon::primitives::{Epoch, Gwei, ValidatorIndex};
 
 use super::accessors::{
     ActiveBalanceCache, get_beacon_proposer_index, get_current_epoch, get_validator_churn_limit,
@@ -162,12 +162,9 @@ fn initiate_validator_exit_for_fork(
         // unchanged, the same way pyspec's own unmodified
         // `initiate_validator_exit` does on a gloas state: the churn it
         // draws through `compute_exit_epoch_and_update_churn` is already
-        // gloas's own by the time it gets here.
-        //
-        // Heze does redefine it, by one line: the exiting validator's
-        // post-quantum registration is removed (EIP-8483). That line is the
-        // last one of electra's copy, where it does nothing before heze, nor
-        // at PQ, whose own redefinition drops it again with the registrations.
+        // gloas's own by the time it gets here. Nor do heze and PQ redefine
+        // it: an exit keeps the validator's post-quantum registration
+        // (consensus-specs #6050).
         ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::electra::initiate_validator_exit(
                 state,
@@ -182,81 +179,6 @@ fn initiate_validator_exit_for_fork(
         | ForkName::Capella
         | ForkName::Deneb => initiate_validator_exit(state, index, config),
         ForkName::Lean => lean_state_unreachable("initiate_validator_exit_for_fork"),
-    }
-}
-
-/// `remove_validator_pq_registration` (heze, EIP-8483): drops the post-quantum
-/// material `validator_index` registered, if any.
-///
-/// Called wherever a validator starts leaving the registry (an exit, or a
-/// consolidation into another validator): from then on it cannot register
-/// again either. A state before heze has no registrations, so this does
-/// nothing there, which lets the callers that every fork from electra on
-/// shares call it unconditionally.
-///
-/// The list's order is part of the state root, so the removal is the
-/// specification's swap-and-pop, not an order-preserving one: the last entry
-/// moves into the first matching entry's position and the list shrinks by one
-/// (removing the last entry is a plain pop). Only that first match goes; the
-/// list keeps at most one entry per validator anyway. A client that kept the
-/// others in order would compute a different state root whenever the entry
-/// removed was not the last.
-pub fn remove_validator_pq_registration(state: &mut BeaconState, validator_index: ValidatorIndex) {
-    match state {
-        BeaconState::Heze(state) => {
-            let registrations = &mut state.validator_pq_registrations;
-            // Rebuilt only when there is an entry to drop: most exits are of
-            // validators that never registered.
-            if let Some(index) = registrations
-                .iter()
-                .position(|registration| registration.validator_index == validator_index)
-            {
-                let mut kept = core::mem::take(registrations).into_inner();
-                kept.swap_remove(index);
-                *registrations = kept.into();
-            }
-        }
-        BeaconState::Phase0(_)
-        | BeaconState::Altair(_)
-        | BeaconState::Bellatrix(_)
-        | BeaconState::Capella(_)
-        | BeaconState::Deneb(_)
-        | BeaconState::Electra(_)
-        | BeaconState::Fulu(_)
-        | BeaconState::Gloas(_)
-        // PQ's state has no registrations (EIP-8530).
-        | BeaconState::Pq(_) => {}
-        BeaconState::Lean(_) => lean_state_unreachable("remove_validator_pq_registration"),
-    }
-}
-
-/// `remove_builder_pq_registration` (heze, EIP-8483): the builder counterpart
-/// of [`remove_validator_pq_registration`], by public key, since a builder
-/// index is reused once its builder has withdrawn. The same swap-and-pop of
-/// the first match.
-pub fn remove_builder_pq_registration(state: &mut BeaconState, builder_pubkey: &BlsPubkey) {
-    match state {
-        BeaconState::Heze(state) => {
-            let registrations = &mut state.builder_pq_registrations;
-            if let Some(index) = registrations
-                .iter()
-                .position(|registration| registration.builder_pubkey == *builder_pubkey)
-            {
-                let mut kept = core::mem::take(registrations).into_inner();
-                kept.swap_remove(index);
-                *registrations = kept.into();
-            }
-        }
-        BeaconState::Phase0(_)
-        | BeaconState::Altair(_)
-        | BeaconState::Bellatrix(_)
-        | BeaconState::Capella(_)
-        | BeaconState::Deneb(_)
-        | BeaconState::Electra(_)
-        | BeaconState::Fulu(_)
-        | BeaconState::Gloas(_)
-        | BeaconState::Pq(_) => {}
-        BeaconState::Lean(_) => lean_state_unreachable("remove_builder_pq_registration"),
     }
 }
 
@@ -360,7 +282,6 @@ pub fn slash_validator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::beacon::containers::heze;
 
     #[test]
     fn decreasing_below_zero_floors_at_zero() {
@@ -476,143 +397,5 @@ mod tests {
             gloas_limit - effective_balance,
             "the exit must have consumed gloas's own churn budget, not electra's"
         );
-    }
-
-    /// A heze state whose validator PQ registrations are, in list order, one
-    /// per index in `validator_indices`. Each entry's `pq_data` is filled
-    /// with its index, so an entry that moves takes its material with it.
-    fn heze_state_with_validator_registrations(
-        validator_indices: &[ValidatorIndex],
-    ) -> BeaconState {
-        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Heze, 8);
-        let BeaconState::Heze(inner) = &mut state else {
-            unreachable!("built as Heze");
-        };
-        for &validator_index in validator_indices {
-            inner
-                .validator_pq_registrations
-                .push(heze::ValidatorPqRegistration {
-                    validator_index,
-                    pq_data: [validator_index as u8; 80],
-                    target_index: validator_index,
-                    sweep_threshold: 0,
-                    slot: 0,
-                });
-        }
-        state
-    }
-
-    /// The registrations' validator indices in list order, after checking
-    /// each entry still carries its own material.
-    fn validator_registration_order(state: &BeaconState) -> Vec<ValidatorIndex> {
-        let BeaconState::Heze(inner) = state else {
-            unreachable!("built as Heze");
-        };
-        inner
-            .validator_pq_registrations
-            .iter()
-            .map(|registration| {
-                assert_eq!(
-                    registration.pq_data,
-                    [registration.validator_index as u8; 80]
-                );
-                registration.validator_index
-            })
-            .collect()
-    }
-
-    fn builder_pubkey(byte: u8) -> BlsPubkey {
-        BlsPubkey([byte; 48])
-    }
-
-    /// A heze state whose builder PQ registrations are, in list order, one per
-    /// pubkey byte in `pubkey_bytes`, with `pq_data` filled with that byte.
-    fn heze_state_with_builder_registrations(pubkey_bytes: &[u8]) -> BeaconState {
-        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Heze, 8);
-        let BeaconState::Heze(inner) = &mut state else {
-            unreachable!("built as Heze");
-        };
-        for &byte in pubkey_bytes {
-            inner
-                .builder_pq_registrations
-                .push(heze::BuilderPqRegistration {
-                    builder_pubkey: builder_pubkey(byte),
-                    pq_data: [byte; 40],
-                    slot: 0,
-                });
-        }
-        state
-    }
-
-    /// The registrations' pubkey bytes in list order, after checking each
-    /// entry still carries its own material.
-    fn builder_registration_order(state: &BeaconState) -> Vec<u8> {
-        let BeaconState::Heze(inner) = state else {
-            unreachable!("built as Heze");
-        };
-        inner
-            .builder_pq_registrations
-            .iter()
-            .map(|registration| {
-                let byte = registration.builder_pubkey.0[0];
-                assert_eq!(registration.builder_pubkey, builder_pubkey(byte));
-                assert_eq!(registration.pq_data, [byte; 40]);
-                byte
-            })
-            .collect()
-    }
-
-    /// consensus-specs' `remove_validator_pq_registration` moves the last
-    /// entry into the removed one's slot and pops, so the list's order (part
-    /// of the state root) is not the order-preserving removal's.
-    #[test]
-    fn removing_a_validator_registration_moves_the_last_one_into_its_place() {
-        let mut state = heze_state_with_validator_registrations(&[3, 5, 1, 7]);
-        remove_validator_pq_registration(&mut state, 5);
-        assert_eq!(validator_registration_order(&state), [3, 7, 1]);
-
-        // The first entry too.
-        remove_validator_pq_registration(&mut state, 3);
-        assert_eq!(validator_registration_order(&state), [1, 7]);
-    }
-
-    #[test]
-    fn removing_the_last_validator_registration_pops_it() {
-        let mut state = heze_state_with_validator_registrations(&[3, 5, 1]);
-        remove_validator_pq_registration(&mut state, 1);
-        assert_eq!(validator_registration_order(&state), [3, 5]);
-    }
-
-    #[test]
-    fn removing_an_unregistered_validator_leaves_the_registrations_alone() {
-        let mut state = heze_state_with_validator_registrations(&[3, 5, 1]);
-        remove_validator_pq_registration(&mut state, 6);
-        assert_eq!(validator_registration_order(&state), [3, 5, 1]);
-    }
-
-    /// The builder list follows the same swap-and-pop, matched by pubkey.
-    #[test]
-    fn removing_a_builder_registration_moves_the_last_one_into_its_place() {
-        let mut state = heze_state_with_builder_registrations(&[0xa1, 0xb2, 0xc3, 0xd4]);
-        remove_builder_pq_registration(&mut state, &builder_pubkey(0xb2));
-        assert_eq!(builder_registration_order(&state), [0xa1, 0xd4, 0xc3]);
-
-        // The first entry too.
-        remove_builder_pq_registration(&mut state, &builder_pubkey(0xa1));
-        assert_eq!(builder_registration_order(&state), [0xc3, 0xd4]);
-    }
-
-    #[test]
-    fn removing_the_last_builder_registration_pops_it() {
-        let mut state = heze_state_with_builder_registrations(&[0xa1, 0xb2, 0xc3]);
-        remove_builder_pq_registration(&mut state, &builder_pubkey(0xc3));
-        assert_eq!(builder_registration_order(&state), [0xa1, 0xb2]);
-    }
-
-    #[test]
-    fn removing_an_unregistered_builder_leaves_the_registrations_alone() {
-        let mut state = heze_state_with_builder_registrations(&[0xa1, 0xb2, 0xc3]);
-        remove_builder_pq_registration(&mut state, &builder_pubkey(0xee));
-        assert_eq!(builder_registration_order(&state), [0xa1, 0xb2, 0xc3]);
     }
 }

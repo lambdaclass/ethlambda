@@ -1049,10 +1049,6 @@ pub(crate) fn consolidation_churn_limit_for(total_active_balance: Gwei, config: 
 /// epoch [`Config::min_builder_withdrawability_delay`] epochs out, the
 /// builder-registry counterpart of
 /// [`crate::beacon::helpers::mutators::initiate_validator_exit`].
-///
-/// Gloas's own. Heze's also removes the builder's post-quantum registration
-/// (EIP-8483), which is not a gloas-family field: the caller does that, with
-/// [`crate::beacon::helpers::mutators::remove_builder_pq_registration`].
 pub fn initiate_builder_exit(
     state: &mut GloasFamilyMut<'_>,
     builder_index: gloas::BuilderIndex,

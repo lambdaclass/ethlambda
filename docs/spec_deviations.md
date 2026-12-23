@@ -637,8 +637,8 @@ are its own.
     slashing, before the parent lookup and before the state transition, so
     `on_attester_slashing` never runs for its slashings. The speculative
     transition that warms the next block's state skips such a block too.
-  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless an
-    IGNORE condition applies.
+  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless a
+    block was already seen for its slot and proposer (#6057).
   - Block production packs no attester slashing into a subject block, and
     `POST /eth/v2/beacon/blocks` refuses one.
   - `attester_slashing` gossip is IGNOREd before every other rule, decode and
@@ -676,11 +676,10 @@ are its own.
   `Config`, and a block imported while enforcement was off stays imported after
   a restart with it on.
 - **Spec tests:** the harnesses run with enforcement on, as the node does; the
-  `v1.7.1` vectors cover gloas's and heze's half. No release has Izar vectors
-  yet, so its half is covered by unit tests alone.
-- **Unknown parent:** the `beacon_block` rule runs with the other body rules
-  that need no state (blob count, operation limits), before the parent is
-  looked up. A subject block carrying an attester slashing whose parent is
+  `v1.7.2` vectors cover gloas's and heze's half. Izar's fork choice and gossip
+  vectors are not wired up yet, so its half is covered by unit tests alone.
+- **Unknown parent:** the `beacon_block` rule runs right after the seen check,
+  as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
   unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid
   whatever its parent turns out to be, as with those rules.
 - **Pool:** attester slashings pooled before gloas are not purged; block
@@ -1302,9 +1301,9 @@ signature, whichever way the node answered. Three departures:
 
 Once a node runs PQ's fork choice, `get_checkpoint_state` reads a checkpoint
 from before the upgrade at `IZAR_FORK_EPOCH`, its block state advanced across the
-upgrade (`specs/izar/fork-choice.md`). Izar's upgrade keeps only the
-registrations written at or below the finalized slot of the state it upgrades
-(`remove_unfinalized_pq_registrations`), and exits every validator without one
+upgrade (`specs/izar/fork-choice.md`). Izar's upgrade applies only the
+validator registrations written at or below the finalized slot of the state it
+upgrades (`upgrade_validators_to_izar`), and exits every validator without one
 at the upgrade epoch. A checkpoint's state can be older than the chain's
 finality, so it can keep none. Its upgraded state then has no attesting
 candidate, and the upgrade's own proposer draw asserts `total > 0` in

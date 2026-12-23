@@ -1513,11 +1513,8 @@ pub fn process_builder_deposit_request(
     Ok(())
 }
 
-/// `process_builder_exit_request` (gloas `beacon-chain.md`).
-///
-/// Heze does not modify this function, but it does modify the
-/// `initiate_builder_exit` it ends in: an exiting builder's post-quantum
-/// registration is removed (EIP-8483). That half is the last line here.
+/// `process_builder_exit_request` (gloas `beacon-chain.md`). An exiting
+/// builder keeps its heze post-quantum registration (consensus-specs #6050).
 pub fn process_builder_exit_request(
     state: &mut BeaconState,
     request: &gloas::BuilderExitRequest,
@@ -1547,11 +1544,7 @@ pub fn process_builder_exit_request(
         return Ok(());
     }
 
-    initiate_builder_exit(&mut inner, builder_index, config)?;
-    // [New in Heze:EIP8483] The builder was found by this key, so it is the
-    // builder's own.
-    crate::beacon::helpers::mutators::remove_builder_pq_registration(state, &request.pubkey);
-    Ok(())
+    initiate_builder_exit(&mut inner, builder_index, config)
 }
 
 // ---------------------------------------------------------------------------
