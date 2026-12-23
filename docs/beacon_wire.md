@@ -385,7 +385,9 @@ EIP-8560 (temporarily disable attester slashings) changes two topics from
   before anything else, under any digest. p2p answers it before the payload is
   decompressed or decoded, so an oversized or undecodable payload is ignored too,
   and nothing reaches the seen records, the operation pool or the chain actor.
-  Nothing is relayed.
+  Nothing is relayed. The clock is read again when a slashing's checks finish,
+  which can be seconds later, so one that arrived before the rule applied is
+  IGNOREd too if they end after.
 - `beacon_block`: a block whose slot is in an epoch at or past
   `GLOAS_FORK_EPOCH` and whose body carries any attester slashing is REJECTed
   (`attester_slashings_disabled`), after the future-slot, finalized-slot and

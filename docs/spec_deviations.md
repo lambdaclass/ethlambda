@@ -604,7 +604,8 @@ the opt-out the EIP asks for.
   so the rule starts 500 ms before it. On a chain that is gloas from genesis
   that is 500 ms before genesis, and nothing is disabled earlier. One function
   reads it, `gossip::operations::attester_slashings_disabled`, for gossip and
-  the Beacon API's pool alike. The chain actor's last guard reads the store's
+  the Beacon API's pool alike, when a slashing arrives and again when its
+  checks finish. The chain actor's last guard reads the store's
   own clock through `get_current_store_epoch`, with no disparity, as the rest
   of fork choice does: it covers a slashing validated before the rule started
   and delivered after the fork.
