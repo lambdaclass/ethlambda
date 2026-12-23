@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
-use ethlambda_state_transition::beacon::constants::{GENESIS_EPOCH, GENESIS_SLOT};
+use ethlambda_state_transition::beacon::constants::GENESIS_SLOT;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas,
 };
