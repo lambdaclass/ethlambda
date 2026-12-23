@@ -3,6 +3,42 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — heads announced before `forkchoiceUpdated` answers
+
+`EVENT-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- A head whose payload the execution client already answered `VALID` for is
+  announced before `forkchoiceUpdated` is sent, provided no payload below it,
+  nor the finalized block's record, is still waiting for a verdict. Any other
+  head waits for the answer, as every head did before.
+- `head_v2` is sent again when a gloas head announced with its payload loses it,
+  and not only when the payload arrives.
+
+7 tests, four patches.
+
+### Evidence
+
+- The 7 tests registered for `EVENT-001`, all in `ethlambda-blockchain`, pass by
+  exact name.
+- `soundness/planted/run.sh`, given the four `EVENT-001` patches, killed 4 of 4,
+  each with its expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `event-001-announced-with-ancestors-undecided.patch` | `events::tests::a_head_is_validated_only_with_nothing_below_it_undecided` |
+| `event-001-announced-without-a-verdict.patch` | `tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated` |
+| `event-001-lost-payload-not-reported.patch` | `events::tests::a_full_head_that_lost_its_payload_is_reported_empty` |
+| `event-001-validated-head-waits.patch` | `tests::a_validated_head_is_announced_before_forkchoice_updated_answers` |
+
+- The `soundness/` tests pass, 13 of 13: every one of the 304 planted patches
+  is registered once and still applies, none of the earlier 300 rewritten.
+- `soundness-registry check-roadmap`: 37 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 15 enforced
+  invariants.
+- `./soundness/verify.sh --full` has not been recorded with `EVENT-001` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
 ## S2 — attestation pool aggregates
 
 `POOL-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
