@@ -20,7 +20,7 @@ use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use crate::beacon_node::block_contents::{ProducedBlock, Producer};
 use crate::beacon_node::dto::{
     AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
-    SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
+    SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::health::SyncStatus;
 use crate::error::{BeaconNodeFailure, Error, Result};
@@ -657,8 +657,7 @@ pub trait BeaconNodeApi: Send + Sync {
     ) -> Result<Published>;
 
     /// Send signed builder registrations to the node in one request, which it
-    /// forwards to its builder. JSON, since a node may forward the body
-    /// unchanged to MEV-Boost. State installed on the node's builder, so
+    /// forwards to its builder. State installed on the node's builder, so
     /// failover sends it to every node.
     async fn register_validators(
         &self,
@@ -822,7 +821,7 @@ pub trait BeaconNodeApi: Send + Sync {
     /// is success for those entries, not failure for the whole batch.
     async fn submit_attestations(
         &self,
-        attestations: &[SingleAttestationDto],
+        attestations: &[electra::SingleAttestation],
         fork_name: &str,
     ) -> Result<usize>;
 
@@ -853,8 +852,8 @@ pub trait BeaconNodeApi: Send + Sync {
     /// Typed rather than pre-encoded bytes, unlike [`Self::publish_block`],
     /// because the encoding is the implementation's call here: Lighthouse
     /// refuses an SSZ body on this endpoint with 415, so the HTTP client sends
-    /// JSON. A block has no such problem and a block's JSON form is the large
-    /// hand-written mapping this crate avoids, which is why the two differ.
+    /// it JSON after SSZ. A block needs no second form: every node reads its
+    /// SSZ.
     ///
     /// The endpoint takes a list even for one aggregate, so this does too.
     async fn publish_aggregates(&self, fork: ForkName, aggregates: &SignedAggregates)
