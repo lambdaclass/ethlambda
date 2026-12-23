@@ -27,10 +27,11 @@
 //! topic-independent terms (IP colocation, broken IWANT promises, slow peers)
 //! see that traffic. `data_column_sidecar_{subnet_id}` is left out, as every
 //! client but Prysm leaves it out. `sync_committee_contribution_and_proof` and
-//! `bls_to_execution_change` are left out because this node has no consumer
-//! for either and `Ignore`s every message on them. A delivery is only credited
-//! once it is accepted, so mesh-delivery scoring there would starve every mesh
-//! peer for a gap that is this node's own.
+//! `bls_to_execution_change` were left out while this node had no consumer for
+//! either and `Ignore`d every message on them: a delivery is only credited once
+//! it is accepted, so mesh-delivery scoring there would have starved every mesh
+//! peer for a gap that was this node's own. Both are validated and pooled now,
+//! and still carry no topic parameters.
 //!
 //! # Where this differs from lighthouse
 //!

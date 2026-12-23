@@ -545,8 +545,7 @@ fn without_blob_gas(
 /// A gloas header keeps only the block hash of an older one, so there the root
 /// is folded back up from the part of the branch inside the payload header.
 pub fn get_lc_execution_root(header: &LightClientHeader, config: &Config) -> Root {
-    let slot = header.beacon().slot;
-    let fork = fork_at_slot(slot, config);
+    let fork = fork_at_slot(header.beacon().slot, config);
     if fork < ForkName::Capella {
         return Root::ZERO;
     }
@@ -1155,7 +1154,9 @@ pub fn create_light_client_bootstrap(
 ///   or `None` when it is not available, which leaves the update without
 ///   finality. While that checkpoint is still genesis's all-zero one it is the
 ///   genesis block, and the update proves the zero root beside an empty
-///   finalized header.
+///   finalized header. A chain whose first epoch after genesis is empty can
+///   finalize the genesis block by its own root, and the update then carries
+///   its header like any other block's (consensus-specs #5707).
 ///
 /// The next sync committee is left out when `block` is in a later period than
 /// its parent: the committee that signed is then the one it would prove.
@@ -1552,7 +1553,8 @@ pub fn validate_light_client_update(
     // Verify that the `finality_branch`, if present, confirms `finalized_header`
     // to match the finalized checkpoint root saved in the state of
     // `attested_header`. Note that the genesis finalized checkpoint root is
-    // represented as a zero hash.
+    // represented as a zero hash, beside an empty header; genesis finalized by
+    // its own root comes with its own header.
     let finalized_header = update.finalized_header();
     if !is_finality_update(update) {
         verify(

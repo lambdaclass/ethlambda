@@ -1,0 +1,16 @@
+# Planted bug: a lane takes waiting requests without limit
+# Invariant: NET-005
+# Expect: req_resp::request_gate::tests::a_full_queue_hands_the_next_request_back
+diff --git a/crates/net/p2p/src/req_resp/request_gate.rs b/crates/net/p2p/src/req_resp/request_gate.rs
+index ab97c623..148c74fe 100644
+--- a/crates/net/p2p/src/req_resp/request_gate.rs
++++ b/crates/net/p2p/src/req_resp/request_gate.rs
+@@ -171,7 +171,7 @@ impl<T> RequestGate<T> {
+             lane.open.insert(id);
+             return Admission::Send(item);
+         }
+-        if lane.waiting.len() >= MAX_WAITING_PER_LANE {
++        if lane.waiting.len() >= usize::MAX {
+             return Admission::Full(item);
+         }
+         lane.waiting.push_back(Waiting { id, item });

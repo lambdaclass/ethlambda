@@ -224,9 +224,8 @@ mod tests {
         sync_committee_topic_name, topic_name,
     };
 
-    /// A schedule with gloas on it, which mainnet's does not have yet: every
-    /// fork through gloas, and no blob schedule, so the only boundaries are
-    /// the forks.
+    /// A schedule with every fork through gloas and no blob schedule, so the
+    /// only boundaries are the forks.
     fn scheduled_gloas() -> Config {
         let mut config = Config::mainnet()
             .with_fork_epoch(ForkName::Altair, 1)

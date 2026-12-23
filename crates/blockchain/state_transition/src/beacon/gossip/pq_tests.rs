@@ -203,7 +203,8 @@ fn a_block_with_too_many_signatures_is_rejected() {
         while left > 0 {
             let here = left.min(per_attestation);
             left -= here;
-            let mut aggregation_bits = gloas::AggregationBits::with_length(here as usize);
+            let mut aggregation_bits =
+                gloas::AggregationBits::with_length(here as usize).expect("within the limit");
             for position in 0..here as usize {
                 aggregation_bits.set(position, true).expect("in range");
             }
@@ -226,7 +227,7 @@ fn a_block_with_too_many_signatures_is_rejected() {
         )
     };
     let limit = preset::max_attestation_signatures_per_block();
-    let too_many = Outcome::Reject(RejectReason::OperationLimit);
+    let too_many = Outcome::Reject(RejectReason::TooManySignatures);
     assert_eq!(with_signatures(limit + 1), too_many);
     assert_ne!(with_signatures(limit), too_many);
 }
@@ -1072,7 +1073,8 @@ fn an_envelope_is_judged_on_its_proposers_xmss_signature() {
     let mut requests = pq::ExecutionRequests::default();
     requests
         .voluntary_exits
-        .push(pq::VoluntaryExitRequest::default());
+        .push(pq::VoluntaryExitRequest::default())
+        .unwrap();
     let (link, envelope) = chain::build_revealed(
         &anchor.post,
         1,

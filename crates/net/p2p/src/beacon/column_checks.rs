@@ -452,10 +452,11 @@ const MAX_COPIES_PER_COLUMN: usize = 2;
 /// The repeats are what bound a group: a block has `NUMBER_OF_COLUMNS`
 /// columns, and the checks refuse an index past that before the KZG stage, so
 /// no group sends more than `MAX_COPIES_PER_COLUMN * NUMBER_OF_COLUMNS`
-/// sidecars to it, however many copies a peer's answer carries (a range answer
-/// may hold 16,384). Nothing else would catch a repeat within one call: the
-/// answer filters match on block and index, not on repeats of them, and
-/// `AlreadyStored` cannot fire before the group is done.
+/// sidecars to it, however many copies the caller hands over. A peer's answer
+/// holds none by now, since one that repeats a column is refused whole
+/// (`req_resp::handlers`), but nothing else would catch a repeat within one
+/// call from anywhere else: `AlreadyStored` cannot fire before the group is
+/// done.
 ///
 /// A second distinct copy is judged beside the first rather than dropped, so
 /// an altered first copy (a cell, a proof or a signature changed) cannot keep

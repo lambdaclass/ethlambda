@@ -78,6 +78,10 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["serde"] }
 
 axum = "0.8.1"
+# `http_api::keystores::Utf8Json` decides a JSON `Content-Type` as
+# `axum::Json` does, which parses the header with this crate. Already in the
+# workspace's dependency tree through axum; this makes it a direct one.
+mime = "0.3.17"
 
 # Constant-time comparison for the keymanager API's bearer token.
 subtle = "2.6"

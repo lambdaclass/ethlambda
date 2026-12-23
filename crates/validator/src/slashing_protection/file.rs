@@ -89,11 +89,13 @@ pub(crate) enum TopLevel {
 /// An EIP-3076 version 5 interchange: the shape of this client's exports of
 /// BLS keys, of the record earlier builds kept, of the marker, and of every
 /// version 5 file it imports. The reader of those files ([`read_top_level`])
-/// and the importer ([`parse`], which `SlashingProtection::stage` calls)
-/// share these types, and both read strictly: a field the format does not
-/// define is an error rather than ignored, as it is in Lighthouse's EIP-3076
-/// types, so a file that is not the interchange it claims to be is refused
-/// whole instead of half read.
+/// and the importer ([`parse_interchange`]) share these types.
+///
+/// Read strictly: a field this client never writes is an error rather than
+/// ignored, so a record that is not what it claims to be is refused whole
+/// instead of half read. That is a rule for the record alone. The EIP lets an
+/// interchange from outside carry more members than it defines, so one goes
+/// through `interchange::normalize` before it reaches these types.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Interchange {
@@ -127,8 +129,9 @@ struct Entry {
 struct LeafWatermark(#[serde(with = "quoted_or_bare")] u64);
 
 /// `signing_root` is optional in EIP-3076 and never written here: the minimal
-/// rule does not compare roots. It is still accepted on read, so a file another
-/// tool wrote in this shape is not rejected for carrying one.
+/// rule does not compare roots. It is still accepted on read, since an
+/// interchange keeps the ones it came with when it is normalized; whether one
+/// is well formed is judged there.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignedBlock {
@@ -208,7 +211,8 @@ pub(crate) struct ParsedInterchange {
 
 /// Parse an EIP-3076 version 5 interchange, complete or minimal, into its
 /// chain and each entry's watermarks, in file order: the record an earlier
-/// build kept, or an interchange to import.
+/// build kept, or an import once `interchange::normalize` has written it
+/// again in that shape.
 ///
 /// A pubkey listed more than once is returned more than once: an import merges
 /// them, while the record an earlier release wrote never contains one twice.
@@ -259,14 +263,26 @@ pub(crate) fn parse(text: &str) -> std::result::Result<ParsedInterchange, String
 /// of a tool that made the key without signing); a key with no range but
 /// blocks or attestations contradicts itself, and its leaves are left
 /// unaccounted for, as another client's version 5 history leaves them.
-pub(crate) fn parse_interchange(text: &str) -> std::result::Result<ParsedInterchange, String> {
+///
+/// A version 5 file is read in the JSON shape EIP-3076 gives it, leaving out
+/// whatever members the EIP does not define (see `interchange::normalize`). A
+/// text passed by value is freed once it is normalized: in the complete format
+/// it can be tens of megabytes, and what follows reads only the copy.
+pub(crate) fn parse_interchange(
+    interchange: impl AsRef<str>,
+) -> std::result::Result<ParsedInterchange, String> {
+    let text = interchange.as_ref();
     refuse_empty(text)?;
     let probe: VersionProbe =
         serde_json::from_str(text).map_err(|err| format!("malformed: {err}"))?;
     match probe.metadata.interchange_format_version.as_str() {
         // The leaves of a version 5 file this client exported before
         // EIP-8559 come with it.
-        INTERCHANGE_VERSION => parse(text),
+        INTERCHANGE_VERSION => {
+            let normalized = super::interchange::normalize(text)?;
+            drop(interchange);
+            parse(&normalized)
+        }
         LEANXMSS_INTERCHANGE_VERSION => parse_leanxmss(text),
         other => Err(format!(
             "interchange format version {other:?}, expected {INTERCHANGE_VERSION:?} (EIP-3076, \
@@ -336,7 +352,7 @@ fn leaf_watermark(ranges: &[LeafRange]) -> std::result::Result<Option<u64>, Stri
     Ok(highest.map(|last| last + 1))
 }
 
-fn refuse_empty(text: &str) -> std::result::Result<(), String> {
+pub(super) fn refuse_empty(text: &str) -> std::result::Result<(), String> {
     if text.trim().is_empty() {
         return Err("empty; refusing to treat it as \"nothing signed\"".to_string());
     }
@@ -641,7 +657,9 @@ mod tests {
 
     /// The record earlier builds kept holds what this client writes and
     /// nothing else, so a member it never writes, at any level, means the
-    /// file is not the record it is taken for.
+    /// file is not the record it is taken for. An interchange from outside
+    /// may carry such members, which is why it is not read with this reader
+    /// alone.
     #[test]
     fn a_record_with_a_member_this_client_never_writes_is_refused() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -844,14 +862,14 @@ mod tests {
 
         let mut short = entry(1, serde_json::json!([]), serde_json::json!([]));
         short["pubkey"] = serde_json::json!(format!("0x{}", "11".repeat(32)));
-        assert!(parse_interchange(&version_6(serde_json::json!([short]))).is_err());
+        assert!(parse_interchange(version_6(serde_json::json!([short]))).is_err());
         let mut extra = entry(1, serde_json::json!([]), serde_json::json!([]));
         extra["note"] = serde_json::json!("x");
-        assert!(parse_interchange(&version_6(serde_json::json!([extra]))).is_err());
+        assert!(parse_interchange(version_6(serde_json::json!([extra]))).is_err());
         // Every member is required.
         let mut missing = entry(1, serde_json::json!([]), serde_json::json!([]));
         missing.as_object_mut().unwrap().remove("used_leaf_ranges");
-        assert!(parse_interchange(&version_6(serde_json::json!([missing]))).is_err());
+        assert!(parse_interchange(version_6(serde_json::json!([missing]))).is_err());
     }
 
     /// The version decides the format; the record itself is version 5 only.
@@ -869,7 +887,7 @@ mod tests {
         // A version 5 shape under version 6, and an unknown version.
         let mislabeled = version_5.replace("\"5\"", "\"6\"");
         assert!(parse_interchange(&mislabeled).is_err());
-        let err = parse_interchange(&version_5.replace("\"5\"", "\"7\"")).unwrap_err();
+        let err = parse_interchange(version_5.replace("\"5\"", "\"7\"")).unwrap_err();
         assert!(err.contains("EIP-8559"), "{err}");
     }
 

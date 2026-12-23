@@ -499,7 +499,8 @@ pub struct GloasBidBlockInputs {
 
 impl Operations {
     /// The four lists in a gloas body's progressive containers, attester
-    /// slashings converted to gloas's `AttesterSlashing`.
+    /// slashings converted to gloas's `AttesterSlashing`. Fails when a list is
+    /// past its limit.
     fn into_gloas_lists(
         self,
     ) -> Result<(
@@ -1756,7 +1757,8 @@ mod gloas_block_production_tests {
         let mut requests = ProposalRequests::default();
         requests
             .builder_pq_registrations
-            .push(heze::BuilderPqRegistrationRequest::default());
+            .push(heze::BuilderPqRegistrationRequest::default())
+            .unwrap();
         let heze_list = stf::pq::get_execution_requests_list(&requests);
         for fork in [ForkName::Heze, ForkName::Pq] {
             assert_eq!(
@@ -1766,10 +1768,12 @@ mod gloas_block_production_tests {
         }
         requests
             .voluntary_exits
-            .push(pq::VoluntaryExitRequest::default());
+            .push(pq::VoluntaryExitRequest::default())
+            .unwrap();
         requests
             .sweep_thresholds
-            .push(pq::SetSweepThresholdRequest::default());
+            .push(pq::SetSweepThresholdRequest::default())
+            .unwrap();
         let list = stf::pq::get_execution_requests_list(&requests);
         let types: Vec<u8> = list.iter().map(|element| element[0]).collect();
         assert_eq!(types, [0x06, 0x07, 0x08]);

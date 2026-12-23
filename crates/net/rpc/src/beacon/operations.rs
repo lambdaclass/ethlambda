@@ -25,17 +25,25 @@
 //! API's submission gate. Gossip's first-per-validator rule holds across this API's
 //! own requests through the [`SubmissionLedger`] (the node's gossip seen set
 //! holds what peers sent, and a node never receives its own messages). An
-//! operation already in the pool is a success that publishes nothing. A valid
+//! operation already in the pool is a success that publishes nothing. A
+//! different one under a key the pool holds (gossip delivered another
+//! proposer slashing of the proposer, exit or BLS change for the validator),
+//! or an attester slashing whose every validator the pool has seen slashed
+//! (by slashings gossip or this API delivered, held or since pruned), is a
+//! `400`, `ignore: already_seen`, and is never published: gossip would
+//! ignore it. A valid
 //! one is published, and only once the publish was handed to the network actor
 //! is it pooled for block production, recorded and reported (see
 //! `beacon::submissions`): a failed publish leaves nothing behind, so a retry
-//! is published afresh. An operation the pool has no room for (attester
-//! slashings have a byte budget) is a `503` before it is published, likewise
-//! leaving nothing behind. One published while the pool had room, but that
-//! gossip filled before it was pooled, stays published and unpooled; a retry
-//! of it is checked again and pooled, never republished, or a `503` while
-//! the pool is still full. Validating first is not optional: a peer that
-//! relays invalid operations has its gossipsub score cut.
+//! is published afresh. The last of those checks, the publish and the pooling
+//! happen under the pool's lock, which gossip pools under too, so an
+//! operation gossip delivers while this one is checked is seen before the
+//! publish. An operation the pool has no room for (attester slashings have a
+//! byte budget) is a `503` before it is published, likewise leaving nothing
+//! behind. A retry of one published here and since pruned from the pool is
+//! checked again and pooled, never republished, or a `503` while the pool is
+//! full. Validating first is not optional: a peer that relays invalid
+//! operations has its gossipsub score cut.
 //!
 //! A published attester slashing also reaches this node's fork choice: the
 //! network actor hands it to the chain actor, which runs
@@ -51,6 +59,10 @@
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
 //! `Eth-Consensus-Version` (electra, fulu, gloas, heze or izar), as the Beacon
 //! API does.
+//!
+//! Every route answers JSON only, so an `Accept` that refuses it is a `406`,
+//! and every `POST` reads a JSON body only, so another `Content-Type` is a
+//! `415`.
 
 use axum::{
     Extension, Router,
@@ -104,6 +116,7 @@ pub(crate) fn routes() -> Router<Store> {
             "/eth/v1/beacon/pool/bls_to_execution_changes",
             get(get_bls_to_execution_changes).post(post_bls_to_execution_changes),
         )
+        .route_layer(axum::middleware::from_fn(super::json_only))
 }
 
 /// The fork of the wall clock's current epoch, the Beacon API's "active
@@ -196,8 +209,12 @@ async fn post_proposer_slashing(
     events: Option<Extension<EventBus>>,
     ledger: Option<Extension<SubmissionLedger>>,
     admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     let events = events.map(|Extension(events)| events);
     let submission = Submission::new(&store, &p2p, events.as_ref(), ledger, admission);
     // PQ's headers are signed with leanXMSS, whose signature is longer than
@@ -224,6 +241,9 @@ async fn post_attester_slashing(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     // The electra container serves every fork that takes this route up to
     // heze: gloas's and heze's have the same JSON, field for field. PQ's
     // carries one leanXMSS signature per attester.
@@ -266,8 +286,12 @@ async fn post_voluntary_exit(
     events: Option<Extension<EventBus>>,
     ledger: Option<Extension<SubmissionLedger>>,
     admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     if wall_clock_fork(&store) == ForkName::Pq {
         return ApiError::BadRequest(
             "PQ has no voluntary exit messages: an exit is an execution layer request",
@@ -291,8 +315,12 @@ async fn post_bls_to_execution_changes(
     events: Option<Extension<EventBus>>,
     ledger: Option<Extension<SubmissionLedger>>,
     admission: Option<Extension<RpcAdmission>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(err) = super::require_json_content_type(&headers) {
+        return err.into_response();
+    }
     if wall_clock_fork(&store) == ForkName::Pq {
         return ApiError::BadRequest("PQ has no BLS withdrawal credentials to change")
             .into_response();
@@ -414,12 +442,20 @@ async fn accept(
         .ledger
         .check_operation(&operation)
         .map_err(|reason| Rejection::Refused(format!("{kind} refused: {reason}")))?;
-    // Published through this API but not pooled (gossip filled the pool
-    // between the room check and the insert): this retry only pools it, and
-    // only once the pool has room again.
+    // Published through this API but no longer pooled (pruned since it went
+    // out): this retry only pools it, and only while the pool has room.
     let published = matches!(reservation, Reservation::AlreadyPublished);
     if published && !store.operation_pool().has_budget_for(&operation) {
         return Err(pool_full(kind));
+    }
+    // The pool has seen another operation under its key, from gossip (the
+    // ledger holds only this API's), or, for an attester slashing, every
+    // validator it slashes, from either side: gossip's first-valid rule
+    // ignores this one, so it is refused before its checks, and never
+    // published. A repeat of one this API published stays a success, as
+    // below.
+    if !published && store.operation_pool().conflicts_with(&operation) {
+        return Err(already_seen(kind));
     }
 
     let now_ms = unix_now_ms();
@@ -476,12 +512,20 @@ async fn accept(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
+    // Asked again after the wait for the gate and the checks, which can take
+    // seconds: a slashing submitted just before the rule applies is refused
+    // once it does. Nothing below waits, so this answer still holds at the
+    // publish.
+    if matches!(
+        operation,
+        BeaconOperation::AttesterSlashing(_) | BeaconOperation::PqAttesterSlashing(_)
+    ) && attester_slashings_disabled(store, unix_now_ms())
+    {
+        return Err(refused_by_eip_8560(kind));
+    }
     if published {
         return pool_published(store, operation, kind);
     }
-    // Claim, check the pool has room, publish, commit, with no `.await` in
-    // between: a failed publish or a full pool drops the claim, which records
-    // nothing.
     let claim = match submission
         .ledger
         .claim_operation(&operation)
@@ -492,35 +536,46 @@ async fn accept(
         // checked: this one only pools it, as a retry would.
         OperationClaim::AlreadyPublished => return pool_published(store, operation, kind),
     };
-    // Published but never pooled, a block this node proposes would miss it:
-    // an operation the pool has no room for is refused before it goes out.
-    if !store.operation_pool().has_budget_for(&operation) {
-        drop(claim);
-        return Err(pool_full(kind));
-    }
     let kind_of_event = GossipEventKind::of_operation(&operation);
     let for_event = copy_if_listened(submission.events, kind_of_event, &operation);
-    submission
-        .p2p
-        .publish_beacon_operation(operation.clone())
-        .map_err(|_| Rejection::Internal("the network actor is not running"))?;
-    claim.commit();
-    // Pooled as well as published: gossip never delivers a node its own
-    // messages, so without this a block this node proposes would miss it.
-    // The pool's room was checked before the publish, so a pool with none
-    // left now was filled by gossip in between: logged, as the operation is
-    // published but not pooled until a retry finds room for it.
+    // Decided, published and pooled under the pool's lock, with no `.await`
+    // in between: gossip pools what it accepts under the same lock, so
+    // nothing it delivers can land between the checks below and the publish.
+    // The publish is a send to the network actor's mailbox, which never
+    // waits. A refusal or a failed publish drops the claim, which records
+    // nothing.
     {
         let mut pool = store.operation_pool();
-        if pool.has_budget_for(&operation) {
-            pool.insert(operation);
-        } else {
-            drop(pool);
-            warn!(
+        // Gossip delivered the identical operation while this one was being
+        // checked: pooled, and already on the network, so it is neither
+        // published nor reported again.
+        if pool.contains(&operation) {
+            debug!(
                 kind,
-                "A published operation was not pooled: the operation pool is full; a retry pools it"
+                "Operation pooled from gossip while being checked; not republishing"
             );
+            return Ok(());
         }
+        // Or a different one under its key: refused as above, with nothing
+        // published.
+        if pool.conflicts_with(&operation) {
+            return Err(already_seen(kind));
+        }
+        // Published but never pooled, a block this node proposes would miss
+        // it: an operation the pool has no room for is refused before it
+        // goes out.
+        if !pool.has_budget_for(&operation) {
+            return Err(pool_full(kind));
+        }
+        submission
+            .p2p
+            .publish_beacon_operation(operation.clone())
+            .map_err(|_| Rejection::Internal("the network actor is not running"))?;
+        claim.commit();
+        // Pooled as well as published: gossip never delivers a node its own
+        // messages, so without this a block this node proposes would miss it.
+        // The room was checked under this same lock, so the insert holds it.
+        pool.insert(operation);
     }
     if let Some(operation) = for_event {
         emit_accepted(submission.events, kind_of_event, || {
@@ -571,6 +626,13 @@ fn pool_full(kind: &'static str) -> Rejection {
 /// ignores ahead of every other rule.
 fn refused_by_eip_8560(kind: &'static str) -> Rejection {
     let (verdict, reason) = Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled).labels();
+    Rejection::Refused(format!("{kind} refused: {verdict}: {reason}"))
+}
+
+/// The refusal of an operation the pool already holds another one for under
+/// its key, worded as a failed check's: gossip's own verdict for it.
+fn already_seen(kind: &'static str) -> Rejection {
+    let (verdict, reason) = Outcome::Ignore(IgnoreReason::AlreadySeen).labels();
     Rejection::Refused(format!("{kind} refused: {verdict}: {reason}"))
 }
 
@@ -653,8 +715,21 @@ mod tests {
     }
 
     fn signed_exit(fixture: &Fixture, validator_index: u64) -> shared::SignedVoluntaryExit {
+        signed_exit_at(
+            fixture,
+            validator_index,
+            compute_epoch_at_slot(fixture.state.slot()),
+        )
+    }
+
+    /// An exit for `validator_index` naming `epoch`, signed by its key.
+    fn signed_exit_at(
+        fixture: &Fixture,
+        validator_index: u64,
+        epoch: u64,
+    ) -> shared::SignedVoluntaryExit {
         let exit = shared::VoluntaryExit {
-            epoch: compute_epoch_at_slot(fixture.state.slot()),
+            epoch,
             validator_index,
         };
         let domain = compute_domain(
@@ -1059,6 +1134,75 @@ mod tests {
         );
     }
 
+    /// A slashing submitted before EIP-8560 applies, and still waiting for its
+    /// checks when it starts to, is refused like one submitted then: neither
+    /// pooled nor published.
+    #[tokio::test]
+    async fn eip_8560_refuses_an_attester_slashing_checked_across_the_fork() {
+        use crate::beacon::admission::AdmissionLimits;
+        const GLOAS_EPOCH: u64 = 420_000;
+        let config = ethlambda_types::beacon::config::Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH);
+        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        *state.slot_mut() = compute_start_slot_at_epoch(GLOAS_EPOCH - 1);
+        // The fork starts between three and four seconds from now.
+        let fork_ms = compute_start_slot_at_epoch(GLOAS_EPOCH) * config.slot_duration_ms;
+        let genesis_time = unix_now_ms() / 1000 + 4 - fork_ms / 1000;
+        let (store, _root) =
+            crate::test_utils::beacon_store_with_genesis(state.clone(), config, genesis_time);
+        let fixture = Fixture {
+            store,
+            state,
+            network: Arc::new(RecordingNetwork::default()),
+        };
+        let slashing = double_vote_slashing(&fixture);
+        let admission = RpcAdmission::new(AdmissionLimits::default());
+        let mut held = Vec::new();
+        while let Ok(permit) = admission.attester_slashing_jobs.try_enter() {
+            held.push(permit);
+        }
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(admission.clone()));
+        let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", "fulu")
+            .body(Body::from(serde_json::to_vec(&slashing).unwrap()))
+            .unwrap();
+        let submitted = tokio::spawn(app.oneshot(request));
+        // Queued for its gate, it is past the first reading of the clock.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while admission.attester_slashing_jobs.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the slashing is submitted before the rule applies");
+        while !attester_slashings_disabled(&fixture.store, unix_now_ms()) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(held);
+
+        let response = submitted.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["message"],
+            "attester slashing refused: ignore: attester_slashings_disabled"
+        );
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
+        );
+    }
+
     /// With enforcement off, the same submission is checked, published and
     /// pooled as before EIP-8560.
     #[tokio::test]
@@ -1419,6 +1563,199 @@ mod tests {
         assert!(!fixture.store.operation_pool().contains(&exit));
     }
 
+    /// A [`Submission`] over `fixture` reporting to `events`, whose checks
+    /// wait at a one-permit submission gate: the caller takes the permit to
+    /// act while a submission's checks wait to run.
+    fn gated_submission<'a>(
+        fixture: &'a Fixture,
+        network: &'a RpcToP2PRef,
+        events: &'a EventBus,
+    ) -> Submission<'a> {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+        Submission {
+            store: &fixture.store,
+            p2p: network,
+            events: Some(events),
+            ledger: SubmissionLedger::default(),
+            admission: RpcAdmission {
+                submission_jobs: Gate::new(
+                    "submission_jobs",
+                    1,
+                    8,
+                    std::time::Duration::from_secs(10),
+                ),
+                ..RpcAdmission::new(AdmissionLimits::default())
+            },
+        }
+    }
+
+    /// Gossip pools the identical exit while this one's checks wait to run.
+    /// Once they pass it is pooled and already on the network, so this one is
+    /// a success that publishes and reports nothing more.
+    #[tokio::test]
+    async fn an_identical_operation_gossip_pools_during_the_checks_publishes_nothing() {
+        let fixture = fixture();
+        let exit = BeaconOperation::VoluntaryExit(signed_exit(&fixture, 3));
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let submission = gated_submission(&fixture, &network, &events);
+
+        let checks = submission.admission.submission_jobs.try_enter().unwrap();
+        let accepted = accept(&submission, exit.clone(), "voluntary exit");
+        tokio::pin!(accepted);
+        assert!(
+            futures_util::poll!(accepted.as_mut()).is_pending(),
+            "past the first pool checks, waiting for the submission gate"
+        );
+        assert!(
+            fixture.store.operation_pool().insert(exit.clone()),
+            "gossip"
+        );
+        drop(checks);
+
+        assert!(accepted.await.is_ok(), "a success");
+        assert!(
+            fixture.network.operations.lock().unwrap().is_empty(),
+            "not published again"
+        );
+        assert!(received.try_recv().is_err(), "not reported again");
+        assert!(fixture.store.operation_pool().contains(&exit));
+        assert!(!submission.ledger.is_operation_published(&exit));
+    }
+
+    /// Gossip pools a different exit for the validator while this one's
+    /// checks wait to run: refused once they pass, as gossip would ignore it,
+    /// with nothing published, reported or pooled, and gossip's kept.
+    #[tokio::test]
+    async fn a_different_operation_gossip_pools_during_the_checks_is_refused() {
+        let fixture = fixture();
+        let ours = signed_exit(&fixture, 3);
+        let theirs =
+            BeaconOperation::VoluntaryExit(signed_exit_at(&fixture, 3, ours.message.epoch + 1));
+        let ours = BeaconOperation::VoluntaryExit(ours);
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let submission = gated_submission(&fixture, &network, &events);
+
+        let checks = submission.admission.submission_jobs.try_enter().unwrap();
+        let accepted = accept(&submission, ours.clone(), "voluntary exit");
+        tokio::pin!(accepted);
+        assert!(
+            futures_util::poll!(accepted.as_mut()).is_pending(),
+            "past the first pool checks, waiting for the submission gate"
+        );
+        assert!(
+            fixture.store.operation_pool().insert(theirs.clone()),
+            "gossip"
+        );
+        drop(checks);
+
+        match accepted.await {
+            Err(Rejection::Refused(message)) => {
+                assert!(message.ends_with("ignore: already_seen"), "{message}")
+            }
+            Err(other) => panic!("refused otherwise: {}", other.message()),
+            Ok(()) => panic!("accepted"),
+        }
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        assert!(received.try_recv().is_err(), "not reported");
+        assert!(fixture.store.operation_pool().contains(&theirs));
+        assert!(!fixture.store.operation_pool().contains(&ours));
+        assert!(!submission.ledger.is_operation_published(&ours));
+    }
+
+    /// An attester slashing whose every validator was seen slashed, between
+    /// this API and gossip: validator 3 by a slashing published here and
+    /// pruned from the pool since (as once included), validator 4 by one
+    /// gossip pooled. Valid on its own (4 is still slashable), it is what
+    /// gossip ignores, so it is refused, with nothing published or reported.
+    #[tokio::test]
+    async fn an_attester_slashing_of_validators_this_api_and_gossip_saw_between_them_is_refused() {
+        let fixture = fixture();
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let network: RpcToP2PRef = fixture.network.clone();
+        let submission = gated_submission(&fixture, &network, &events);
+        let slashing = |validators: &[u64], blocks| {
+            BeaconOperation::AttesterSlashing(double_vote_slashing_by(&fixture, validators, blocks))
+        };
+
+        let by_api = slashing(&[3], (1, 2));
+        assert!(
+            accept(&submission, by_api.clone(), "attester slashing")
+                .await
+                .is_ok()
+        );
+        assert!(received.try_recv().is_ok(), "the first is reported");
+        let mut included = fixture.state.clone();
+        included.validator_mut(3).unwrap().slashed = true;
+        fixture.store.operation_pool().prune(&included);
+        assert!(!fixture.store.operation_pool().contains(&by_api));
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .insert(slashing(&[4], (3, 4))),
+            "gossip"
+        );
+
+        let both = slashing(&[3, 4], (5, 6));
+        match accept(&submission, both.clone(), "attester slashing").await {
+            Err(Rejection::Refused(message)) => {
+                assert!(message.ends_with("ignore: already_seen"), "{message}")
+            }
+            Err(other) => panic!("refused otherwise: {}", other.message()),
+            Ok(()) => panic!("accepted"),
+        }
+        assert_eq!(
+            *fixture.network.operations.lock().unwrap(),
+            vec![by_api],
+            "nothing more published"
+        );
+        assert!(received.try_recv().is_err(), "nothing more reported");
+        assert!(!fixture.store.operation_pool().contains(&both));
+    }
+
+    /// `Accept` sent as two field lines is one list (RFC 9110): with
+    /// `octet-stream` on one and `json` on the other, JSON is allowed in
+    /// either order, on a `GET` and a `POST` alike. Two lines that both
+    /// refuse JSON are still a `406`.
+    #[tokio::test]
+    async fn accept_on_two_lines_allowing_json_in_either_order_is_answered() {
+        let fixture = fixture();
+        let exit = serde_json::to_vec(&signed_exit(&fixture, 3)).unwrap();
+        let orders = [
+            ["application/octet-stream", "application/json"],
+            ["application/json", "application/octet-stream"],
+        ];
+        for [first, second] in orders {
+            let request = Request::get(EXITS)
+                .header("accept", first)
+                .header("accept", second)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, json) = send(&fixture, request).await;
+            assert_eq!(status, StatusCode::OK, "GET {first}, {second}: {json}");
+            let request = Request::post(EXITS)
+                .header("content-type", "application/json")
+                .header("accept", first)
+                .header("accept", second)
+                .body(Body::from(exit.clone()))
+                .unwrap();
+            let (status, _, json) = send(&fixture, request).await;
+            assert_eq!(status, StatusCode::OK, "POST {first}, {second}: {json}");
+        }
+        let request = Request::get(EXITS)
+            .header("accept", "application/octet-stream")
+            .header("accept", "application/json;q=0")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = send(&fixture, request).await;
+        assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+    }
+
     /// The attester slashing route requires `Eth-Consensus-Version`, as the
     /// Beacon API specifies, and refuses a fork before electra.
     #[tokio::test]
@@ -1454,6 +1791,244 @@ mod tests {
         assert!(json["message"].as_str().unwrap().contains("voluntary exit"));
         assert!(fixture.store.operation_pool().voluntary_exits().is_empty());
         assert!(fixture.network.operations.lock().unwrap().is_empty());
+    }
+
+    const PROPOSER_SLASHINGS: &str = "/eth/v1/beacon/pool/proposer_slashings";
+    const ATTESTER_SLASHINGS: &str = "/eth/v2/beacon/pool/attester_slashings";
+
+    /// A valid slashing of `proposer`: two headers for the fixture's slot,
+    /// told apart by the bytes of their parent roots.
+    fn signed_proposer_slashing(
+        fixture: &Fixture,
+        proposer: u64,
+        parents: (u8, u8),
+    ) -> shared::ProposerSlashing {
+        let slot = fixture.state.slot();
+        let domain = get_domain(
+            &fixture.state,
+            DOMAIN_BEACON_PROPOSER,
+            Some(compute_epoch_at_slot(slot)),
+        );
+        let signed_header = |parent_byte: u8| {
+            let header = shared::BeaconBlockHeader {
+                slot,
+                proposer_index: proposer,
+                parent_root: ethlambda_types::primitives::H256([parent_byte; 32]),
+                ..Default::default()
+            };
+            let signature = sign_for(
+                proposer as usize,
+                compute_signing_root(header.hash_tree_root(), domain),
+            );
+            shared::SignedBeaconBlockHeader {
+                message: header,
+                signature,
+            }
+        };
+        shared::ProposerSlashing {
+            signed_header_1: signed_header(parents.0),
+            signed_header_2: signed_header(parents.1),
+        }
+    }
+
+    /// [`signed_change`] for `validator_index`, signed by its own key, to an
+    /// address of `address_byte`s.
+    fn signed_change_to(
+        fixture: &Fixture,
+        validator_index: u64,
+        address_byte: u8,
+    ) -> SignedBLSToExecutionChange {
+        let message = BLSToExecutionChange {
+            validator_index,
+            from_bls_pubkey: fixture.state.validator(validator_index).unwrap().pubkey,
+            to_execution_address: ExecutionAddress::repeat_byte(address_byte),
+        };
+        let domain = compute_domain(
+            DOMAIN_BLS_TO_EXECUTION_CHANGE,
+            fixture.store.config().genesis_fork_version,
+            fixture.state.genesis_validators_root(),
+        );
+        let signature = sign_for(
+            validator_index as usize,
+            compute_signing_root(message.hash_tree_root(), domain),
+        );
+        SignedBLSToExecutionChange { message, signature }
+    }
+
+    /// The route `operation` is posted to, and its body there: the BLS
+    /// changes route takes an array.
+    fn route_and_body(operation: &BeaconOperation) -> (&'static str, Vec<u8>) {
+        match operation {
+            BeaconOperation::ProposerSlashing(op) => {
+                (PROPOSER_SLASHINGS, serde_json::to_vec(op).unwrap())
+            }
+            BeaconOperation::AttesterSlashing(op) => {
+                (ATTESTER_SLASHINGS, serde_json::to_vec(op).unwrap())
+            }
+            BeaconOperation::VoluntaryExit(op) => (EXITS, serde_json::to_vec(op).unwrap()),
+            BeaconOperation::BlsToExecutionChange(op) => {
+                (CHANGES, serde_json::to_vec(&[op]).unwrap())
+            }
+            BeaconOperation::PqProposerSlashing(op) => {
+                (PROPOSER_SLASHINGS, serde_json::to_vec(op).unwrap())
+            }
+            BeaconOperation::PqAttesterSlashing(op) => {
+                (ATTESTER_SLASHINGS, serde_json::to_vec(op).unwrap())
+            }
+        }
+    }
+
+    /// An operation gossip delivered sits in the pool, which this API's
+    /// ledger never saw. A different one under its key, valid on its own, is
+    /// what gossip would ignore: a `400`, with nothing published or
+    /// reported, and the pooled one kept.
+    #[tokio::test]
+    async fn a_different_operation_under_a_key_gossip_pooled_is_refused_unpublished() {
+        // The operation gossip pooled, and a different one under its key.
+        type Case = fn(&Fixture) -> (BeaconOperation, BeaconOperation);
+        let cases: [Case; 4] = [
+            |fixture| {
+                let epoch = compute_epoch_at_slot(fixture.state.slot());
+                (
+                    BeaconOperation::VoluntaryExit(signed_exit(fixture, 3)),
+                    BeaconOperation::VoluntaryExit(signed_exit_at(fixture, 3, epoch - 1)),
+                )
+            },
+            |fixture| {
+                (
+                    BeaconOperation::ProposerSlashing(signed_proposer_slashing(fixture, 5, (1, 2))),
+                    BeaconOperation::ProposerSlashing(signed_proposer_slashing(fixture, 5, (1, 3))),
+                )
+            },
+            |fixture| {
+                (
+                    BeaconOperation::AttesterSlashing(double_vote_slashing(fixture)),
+                    BeaconOperation::AttesterSlashing(double_vote_slashing_on(fixture, (3, 4))),
+                )
+            },
+            |fixture| {
+                (
+                    BeaconOperation::BlsToExecutionChange(signed_change(fixture, 0, 0)),
+                    BeaconOperation::BlsToExecutionChange(signed_change_to(fixture, 0, 0x42)),
+                )
+            },
+        ];
+        for case in cases {
+            let fixture = fixture();
+            let (pooled, different) = case(&fixture);
+            assert_ne!(pooled, different);
+            assert!(fixture.store.operation_pool().insert(pooled.clone()));
+            let events = EventBus::new(8);
+            let mut received = events.subscribe();
+            let network: RpcToP2PRef = fixture.network.clone();
+            let app = routes()
+                .with_state(fixture.store.clone())
+                .layer(Extension(network))
+                .layer(Extension(events));
+            let (uri, body) = route_and_body(&different);
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .header("eth-consensus-version", "fulu")
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
+            assert!(
+                json.to_string().contains("refused: ignore: already_seen"),
+                "{uri}: {json}"
+            );
+            assert!(
+                fixture.network.operations.lock().unwrap().is_empty(),
+                "{uri}"
+            );
+            assert!(received.try_recv().is_err(), "{uri}: an event was reported");
+            let pool = fixture.store.operation_pool();
+            assert!(pool.contains(&pooled), "{uri}");
+            assert!(!pool.contains(&different), "{uri}");
+        }
+    }
+
+    /// Every route answers JSON only: an `Accept` that refuses it is a
+    /// `406`, on a `GET` and a `POST` alike, and nothing is published.
+    #[tokio::test]
+    async fn an_accept_refusing_json_is_a_406_on_every_route() {
+        let fixture = fixture();
+        let exit = BeaconOperation::VoluntaryExit(signed_exit(&fixture, 3));
+        let (_, body) = route_and_body(&exit);
+        let mut answers = Vec::new();
+        for uri in [PROPOSER_SLASHINGS, ATTESTER_SLASHINGS, EXITS, CHANGES] {
+            for method in ["GET", "POST"] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("accept", "application/octet-stream")
+                    .header("content-type", "application/json")
+                    .header("eth-consensus-version", "fulu")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                let (status, _, json) = send(&fixture, request).await;
+                answers.push((method, uri, status, json["code"].clone()));
+            }
+        }
+        let expected: Vec<_> = answers
+            .iter()
+            .map(|&(method, uri, _, _)| {
+                (
+                    method,
+                    uri,
+                    StatusCode::NOT_ACCEPTABLE,
+                    serde_json::json!(406),
+                )
+            })
+            .collect();
+        assert_eq!(answers, expected);
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+    }
+
+    /// Every `POST` reads a JSON body only: another `Content-Type` is a
+    /// `415`, checked before the body is parsed, however valid the JSON in
+    /// it.
+    #[tokio::test]
+    async fn a_body_that_is_not_json_is_a_415_on_every_post_route() {
+        let fixture = fixture();
+        let operations = [
+            BeaconOperation::ProposerSlashing(signed_proposer_slashing(&fixture, 5, (1, 2))),
+            BeaconOperation::AttesterSlashing(double_vote_slashing(&fixture)),
+            BeaconOperation::VoluntaryExit(signed_exit(&fixture, 3)),
+            BeaconOperation::BlsToExecutionChange(signed_change(&fixture, 0, 0)),
+        ];
+        let mut answers = Vec::new();
+        for content_type in ["application/octet-stream", "text/plain"] {
+            for operation in &operations {
+                let (uri, body) = route_and_body(operation);
+                let request = Request::post(uri)
+                    .header("content-type", content_type)
+                    .header("eth-consensus-version", "fulu")
+                    .body(Body::from(body))
+                    .unwrap();
+                let (status, _, json) = send(&fixture, request).await;
+                answers.push((content_type, uri, status, json["code"].clone()));
+            }
+        }
+        let expected: Vec<_> = answers
+            .iter()
+            .map(|&(content_type, uri, _, _)| {
+                (
+                    content_type,
+                    uri,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    serde_json::json!(415),
+                )
+            })
+            .collect();
+        assert_eq!(answers, expected);
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        for operation in &operations {
+            assert!(!fixture.store.operation_pool().contains(operation));
+        }
     }
 
     #[tokio::test]

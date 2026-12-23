@@ -63,9 +63,9 @@ use super::shared::{
     JustificationBits, ProgressiveBalances, ProgressiveValidators, RandaoMixes, Slashings,
     StateRoots,
 };
-use crate::beacon::bounded_progressive::BoundedProgressiveList;
 use crate::beacon::constants::{VRF_ROOT_SIZE, XMSS_PUBLIC_KEY_SIZE};
 use crate::beacon::preset::{self, Const};
+use crate::beacon::preset_sized::PresetProgressiveList;
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, Bytes32, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
     Slot, ValidatorIndex, WithdrawalIndex,
@@ -105,7 +105,7 @@ const _: () = assert!(
 
 /// The validator PQ registration requests of one execution payload, at most
 /// `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
-pub type ValidatorPqRegistrationRequests = BoundedProgressiveList<
+pub type ValidatorPqRegistrationRequests = PresetProgressiveList<
     ValidatorPqRegistrationRequest,
     Const<{ preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
 >;
@@ -113,7 +113,7 @@ pub type ValidatorPqRegistrationRequests = BoundedProgressiveList<
 pub type ValidatorPqRegistrations = ProgressiveList<ValidatorPqRegistration>;
 /// The builder PQ registration requests of one execution payload, at most
 /// `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
-pub type BuilderPqRegistrationRequests = BoundedProgressiveList<
+pub type BuilderPqRegistrationRequests = PresetProgressiveList<
     BuilderPqRegistrationRequest,
     Const<{ preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
 >;
@@ -940,13 +940,15 @@ mod tests {
         let mut with_validator = ExecutionRequests::default();
         with_validator
             .validator_pq_registrations
-            .push(validator_request(1));
+            .push(validator_request(1))
+            .unwrap();
         assert_eq!(with_validator.to_gloas(), None);
 
         let mut with_builder = ExecutionRequests::default();
         with_builder
             .builder_pq_registrations
-            .push(BuilderPqRegistrationRequest::default());
+            .push(BuilderPqRegistrationRequest::default())
+            .unwrap();
         assert_eq!(with_builder.to_gloas(), None);
     }
 
@@ -986,7 +988,8 @@ mod tests {
             .body
             .parent_execution_requests
             .validator_pq_registrations
-            .push(validator_request(4));
+            .push(validator_request(4))
+            .unwrap();
 
         let decoded = SignedBeaconBlock::from_ssz_bytes(&block.to_ssz()).unwrap();
         assert_eq!(decoded, block);

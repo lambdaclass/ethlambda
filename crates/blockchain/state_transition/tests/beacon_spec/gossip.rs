@@ -662,7 +662,7 @@ fn run_case(case: &Case) -> Result<(), String> {
     let mut store = build_store(case, &meta, state, &config)?;
     // `on_block` records no head, and the rules that read `get_head(store)`
     // read the recorded one, which the chain actor keeps current. Without
-    // this it stays at the anchor, which v1.7.0-beta.5's
+    // this it stays at the anchor, which the
     // `missed_period_boundary_slot` vectors tell apart: their head is a block
     // a sync committee period past the anchor. Only for those topics: a case
     // for another may override finality with a root the store does not hold,
@@ -852,8 +852,7 @@ fn run_case(case: &Case) -> Result<(), String> {
                 let slashing = if case.fork.has_payload_envelopes() {
                     let slashing =
                         gloas::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?;
-                    electra::AttesterSlashing::try_from(&slashing)
-                        .map_err(|err| format!("converting {}: {err:?}", message.message))?
+                    electra::AttesterSlashing::from(&slashing)
                 } else {
                     electra::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?
                 };

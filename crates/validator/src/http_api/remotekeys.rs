@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use axum::{Json, extract::State, extract::rejection::JsonRejection};
+use axum::{Json, extract::State};
 use ethlambda_types::beacon::primitives::BlsPubkey;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -41,12 +41,14 @@ use crate::Error;
 use crate::beacon_node::dto::{encode_hex, parse_pubkey};
 use crate::http_api::KeymanagerContext;
 use crate::http_api::keystores::{
-    DeleteRequest, Judged, KeyStatus, Left, Origin, StatusResponse, delete_keys, save_definitions,
+    DeletePubkeysRequest, Judged, KeyStatus, Left, Origin, StatusResponse, Utf8Json,
+    Utf8JsonRejection, delete_keys, save_definitions,
 };
 use crate::http_api::proposer::ApiError;
 use crate::keys::{
     SigningDefinition, ValidatorDefinition, ValidatorDefinitions, ValidatorStore, Web3Signer,
 };
+use crate::slashing_protection::interchange::is_pubkey_text;
 
 #[derive(Debug, Serialize)]
 pub struct ListResponse {
@@ -60,18 +62,137 @@ pub struct RemoteKey {
     pub readonly: bool,
 }
 
-#[derive(Debug, Deserialize)]
+/// `POST /eth/v1/remotekeys`'s body: an object whose `remote_keys` is an
+/// array of [`ImportRemoteKey`]s. Read only from an object: a derived
+/// `Deserialize` would also take `remote_keys` by position from an array.
+/// Members the request does not define are ignored.
+#[derive(Debug)]
 pub struct ImportRequest {
     pub remote_keys: Vec<ImportRemoteKey>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One entry of `remote_keys`, read only from an object, like the request.
+#[derive(Debug)]
 pub struct ImportRemoteKey {
     pub pubkey: String,
     /// The signer's base URL. Absent means `--web3signer-url`, and an import
-    /// with neither is an error for that key.
-    #[serde(default)]
+    /// with neither is an error for that key. Present, it must be a string:
+    /// an explicit `null` is refused rather than read as absent, so a request
+    /// that meant to name a signer and named none is not sent to the default
+    /// one instead.
     pub url: Option<String>,
+}
+
+/// The members of an import request this route reads; any other is ignored.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum ImportMember {
+    RemoteKeys,
+    #[serde(other)]
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for ImportRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ImportRequestVisitor)
+    }
+}
+
+struct ImportRequestVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ImportRequestVisitor {
+    type Value = ImportRequest;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object with `remote_keys`")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<ImportRequest, A::Error> {
+        use serde::de::Error as _;
+
+        let mut remote_keys: Option<Vec<ImportRemoteKey>> = None;
+        while let Some(member) = map.next_key::<ImportMember>()? {
+            match member {
+                ImportMember::RemoteKeys => {
+                    if remote_keys.is_some() {
+                        return Err(A::Error::duplicate_field("remote_keys"));
+                    }
+                    remote_keys = Some(map.next_value()?);
+                }
+                ImportMember::Unknown => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(ImportRequest {
+            remote_keys: remote_keys.ok_or_else(|| A::Error::missing_field("remote_keys"))?,
+        })
+    }
+}
+
+/// The members of a `remote_keys` entry this route reads; any other is
+/// ignored.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RemoteKeyMember {
+    Pubkey,
+    Url,
+    #[serde(other)]
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for ImportRemoteKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ImportRemoteKeyVisitor)
+    }
+}
+
+struct ImportRemoteKeyVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ImportRemoteKeyVisitor {
+    type Value = ImportRemoteKey;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object with `pubkey` and an optional `url`")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<ImportRemoteKey, A::Error> {
+        use serde::de::Error as _;
+
+        let mut pubkey: Option<String> = None;
+        let mut url: Option<String> = None;
+        while let Some(member) = map.next_key::<RemoteKeyMember>()? {
+            match member {
+                RemoteKeyMember::Pubkey => {
+                    if pubkey.is_some() {
+                        return Err(A::Error::duplicate_field("pubkey"));
+                    }
+                    pubkey = Some(map.next_value()?);
+                }
+                // A `String`, not an `Option<String>`: `null` is a type error
+                // here, where `Option` would read it as no URL at all.
+                RemoteKeyMember::Url => {
+                    if url.is_some() {
+                        return Err(A::Error::duplicate_field("url"));
+                    }
+                    url = Some(map.next_value::<String>()?);
+                }
+                RemoteKeyMember::Unknown => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(ImportRemoteKey {
+            pubkey: pubkey.ok_or_else(|| A::Error::missing_field("pubkey"))?,
+            url,
+        })
+    }
 }
 
 pub async fn list(State(context): State<KeymanagerContext>) -> Json<ListResponse> {
@@ -97,17 +218,43 @@ pub async fn list(State(context): State<KeymanagerContext>) -> Json<ListResponse
 /// requests rather than one unbounded one.
 pub const MAX_REMOTE_KEYS_PER_IMPORT: usize = 1000;
 
-/// One key of an import, judged: the key and its signer's client to insert,
-/// `None` for a duplicate, or the status to answer with instead.
-type Prepared = std::result::Result<Option<(BlsPubkey, Arc<Web3Signer>)>, KeyStatus>;
+/// A key of an import that `prepare_import` did not refuse.
+enum Prepared {
+    /// Its definition is staged for the batch's one save: the key and its
+    /// signer's client, inserted once the save and the registration hold.
+    Staged(BlsPubkey, Arc<Web3Signer>),
+    /// The key of an earlier entry of the same request, which was staged:
+    /// nothing is staged for this one. It answers once that entry has,
+    /// `duplicate` if the entry was imported and the batch's `error`
+    /// otherwise. Not judged `duplicate` up front, since a failed save or
+    /// registration leaves the key held nowhere. Every staged key shares the
+    /// batch's fate, so a repeat needs no record of the entry it repeats.
+    Repeat,
+}
 
-/// `POST /eth/v1/remotekeys`. A body that is not the request's JSON is a
-/// `400` that imports nothing; past it, every key gets its own status.
+/// `POST /eth/v1/remotekeys`. A body that is not UTF-8 or not the request's
+/// JSON object, or that names any key not written as the Keymanager API's
+/// `Pubkey`, is a `400` that imports nothing; past it, every key gets its own
+/// status.
 pub async fn import(
     State(context): State<KeymanagerContext>,
-    body: Result<Json<ImportRequest>, JsonRejection>,
+    body: Result<Utf8Json<ImportRequest>, Utf8JsonRejection>,
 ) -> Result<Json<StatusResponse>, ApiError> {
-    let Json(request) = body?;
+    let Utf8Json(request) = body?;
+    // Every key is checked before anything is judged or any lock is taken: a
+    // request naming one the specification's pattern does not allow is
+    // refused whole, rather than having its well-formed keys imported and
+    // only the others answered with an error.
+    if let Some(position) = request
+        .remote_keys
+        .iter()
+        .position(|key| !is_pubkey_text(&key.pubkey))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "remote_keys[{position}].pubkey is not a pubkey (`0x` and 96 hex digits); \
+             no key was imported"
+        )));
+    }
     let fail_all = |message: &str| {
         let data = request
             .remote_keys
@@ -155,19 +302,33 @@ pub async fn import(
     // it would turn a key the operator disabled into a signing one.
     known.extend(definitions.keyed().map(|(pubkey, _)| pubkey));
 
-    let mut prepared: Vec<Prepared> = request
+    // The keys this request stages are kept apart from `known`, so the second
+    // entry of a key named twice finds the first without being taken for a
+    // key already held (see `Prepared::Repeat`).
+    let mut staged_here = HashSet::new();
+    let mut prepared: Vec<std::result::Result<Prepared, KeyStatus>> = request
         .remote_keys
         .iter()
-        .map(|key| prepare_import(&context, &mut known, &mut signers, &mut definitions, key))
+        .map(|key| {
+            prepare_import(
+                &context,
+                &known,
+                &mut staged_here,
+                &mut signers,
+                &mut definitions,
+                key,
+            )
+        })
         .collect();
 
     // One save for the whole batch rather than one per key. A failure fails
-    // every key that would have been added, and none is put in the store:
-    // a key this process signs with must already be durable.
+    // every key that would have been added, and every repeat of one, and
+    // none is put in the store: a key this process signs with must already
+    // be durable.
     let staged: Vec<BlsPubkey> = prepared
         .iter()
         .filter_map(|result| match result {
-            Ok(Some((pubkey, _))) => Some(*pubkey),
+            Ok(Prepared::Staged(pubkey, _)) => Some(*pubkey),
             _ => None,
         })
         .collect();
@@ -243,9 +404,12 @@ pub async fn import(
             }
         }
     }
+    // A repeat goes down with the entry it repeats: its key was never put in
+    // place, and `duplicate` would tell the caller it is held. A key held
+    // before the request is already `duplicate` and stays so.
     if let Some(message) = &failure {
         for result in &mut prepared {
-            if matches!(result, Ok(Some(_))) {
+            if matches!(result, Ok(Prepared::Staged(..) | Prepared::Repeat)) {
                 *result = Err(KeyStatus::error(message));
             }
         }
@@ -257,7 +421,7 @@ pub async fn import(
     let data = prepared
         .into_iter()
         .map(|result| match result {
-            Ok(Some((pubkey, signer))) => {
+            Ok(Prepared::Staged(pubkey, signer)) => {
                 info!(pubkey = %encode_hex(&pubkey.0), url = signer.url(), "Imported remote validator key");
                 // Under the store's write guard with the insert, so the duty
                 // loop never sees the key before it is checked. Always a key
@@ -273,7 +437,9 @@ pub async fn import(
                     message: None,
                 }
             }
-            Ok(None) => KeyStatus::duplicate(),
+            // Past a failure every repeat is an `error`, so its entry was
+            // imported here.
+            Ok(Prepared::Repeat) => KeyStatus::duplicate(),
             Err(status) => status,
         })
         .collect();
@@ -287,16 +453,18 @@ pub async fn import(
 /// append the entry to `definitions`, which the caller saves once for the
 /// whole batch.
 ///
-/// `Ok(None)` is a duplicate. `known` is every key the store holds or the
-/// file names, and gains each key staged here, so a key named twice in one
-/// request is a duplicate the second time.
+/// `known` is every key the store holds or the file names before the
+/// request, each a `duplicate`. `staged_here` gains each key staged here, so
+/// a key named twice in one request is a [`Prepared::Repeat`] the second
+/// time.
 fn prepare_import(
     context: &KeymanagerContext,
-    known: &mut HashSet<BlsPubkey>,
+    known: &HashSet<BlsPubkey>,
+    staged_here: &mut HashSet<BlsPubkey>,
     signers: &mut HashMap<String, Arc<Web3Signer>>,
     definitions: &mut ValidatorDefinitions,
     key: &ImportRemoteKey,
-) -> Prepared {
+) -> std::result::Result<Prepared, KeyStatus> {
     let pubkey = parse_pubkey(&key.pubkey).map_err(KeyStatus::error)?;
 
     // Known to the store, or to the file. Judged before anything is built or
@@ -306,7 +474,13 @@ fn prepare_import(
     // repeat that names no URL, with no `--web3signer-url` to fall back on,
     // must not answer an error about the URL for a key that is in place.
     if known.contains(&pubkey) {
-        return Ok(None);
+        return Err(KeyStatus::duplicate());
+    }
+    // A key an earlier entry of this request staged is not held yet: its
+    // save and its registration are still to come. Nothing is staged for it
+    // again, and, as for a held key, its URL is not looked at.
+    if staged_here.contains(&pubkey) {
+        return Ok(Prepared::Repeat);
     }
 
     // Normalized before it is compared with the clients already built or
@@ -346,17 +520,31 @@ fn prepare_import(
         gas_limit: None,
         builder_config: None,
     });
-    known.insert(pubkey);
-    Ok(Some((pubkey, signer)))
+    staged_here.insert(pubkey);
+    Ok(Prepared::Staged(pubkey, signer))
 }
 
-/// `DELETE /eth/v1/remotekeys`. A body that is not the request's JSON is a
-/// `400` that deletes nothing; past it, every key gets its own status.
+/// `DELETE /eth/v1/remotekeys`. A body that is not UTF-8 or not the request's
+/// JSON object, or that names any key not written as the Keymanager API's
+/// `Pubkey`, is a `400` that deletes nothing; past it, every key gets its own
+/// status.
 pub async fn delete(
     State(context): State<KeymanagerContext>,
-    body: Result<Json<DeleteRequest>, JsonRejection>,
+    body: Result<Utf8Json<DeletePubkeysRequest>, Utf8JsonRejection>,
 ) -> Result<Json<StatusResponse>, ApiError> {
-    let Json(request) = body?;
+    let Utf8Json(request) = body?;
+    // Checked before the lock is taken or any key is touched, as
+    // `DELETE /eth/v1/keystores` checks its own: a malformed key refuses the
+    // whole request rather than leaving the well-formed ones deleted.
+    if let Some(position) = request
+        .pubkeys
+        .iter()
+        .position(|text| !is_pubkey_text(text))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "pubkeys[{position}] is not a pubkey (`0x` and 96 hex digits); no key was deleted"
+        )));
+    }
     let _definitions_guard = context.definitions_lock.lock().await;
 
     // Uncapped, and a migration off a signer deletes hundreds of keys in one
@@ -481,6 +669,31 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .expect("request")
+    }
+
+    /// [`authed`] with a body of raw bytes, which need not be UTF-8.
+    fn authed_bytes(method: &str, uri: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    /// Stands for bytes that are not UTF-8 in a body built with
+    /// [`with_bytes_not_utf8`].
+    const NOT_UTF8: &str = "<not UTF-8>";
+
+    /// `body`'s JSON text with each [`NOT_UTF8`] string's contents replaced by
+    /// `quoted-back`, which a refusal must not quote, and two bytes that are
+    /// not UTF-8.
+    fn with_bytes_not_utf8(body: &serde_json::Value) -> Vec<u8> {
+        let text = body.to_string();
+        let parts: Vec<&[u8]> = text.split(NOT_UTF8).map(str::as_bytes).collect();
+        assert!(parts.len() > 1, "{text} holds no {NOT_UTF8}");
+        parts.join(&b"quoted-back\xff\xfe"[..])
     }
 
     fn statuses(body: &serde_json::Value) -> Vec<String> {
@@ -844,7 +1057,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bad_pubkey_or_url_is_an_error_for_that_key_alone() {
+    async fn a_bad_url_is_an_error_for_that_key_alone() {
         let dir = tempfile::tempdir().expect("temp dir");
         let app = router(
             context_with_dirs(
@@ -860,14 +1073,268 @@ mod tests {
                 "POST",
                 "/eth/v1/remotekeys",
                 serde_json::json!({ "remote_keys": [
-                    { "pubkey": "0xnope", "url": SIGNER },
                     { "pubkey": pubkey_hex(1), "url": "ftp://signer" },
                     { "pubkey": pubkey_hex(2), "url": SIGNER },
                 ] }),
             ),
         )
         .await;
-        assert_eq!(statuses(&body), ["error", "error", "imported"]);
+        assert_eq!(statuses(&body), ["error", "imported"]);
+    }
+
+    /// How long [`assert_refused_untouched`] gives a request to answer. A
+    /// request refused before the definitions lock waits on nothing, and
+    /// `tokio::time::timeout` looks at its deadline only while the request
+    /// waits, so a refused request never runs into it, however loaded the
+    /// machine. One that waits on the lock a test holds fails the test here
+    /// instead of hanging it.
+    const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// A `400` with the keymanager's JSON error body, answered within
+    /// [`ANSWERED_WITHIN`], and nothing held: the store, and the definitions
+    /// file, as they were before the request.
+    async fn assert_refused_untouched(
+        app: axum::Router,
+        store: &SharedStore,
+        dir: &std::path::Path,
+        request: Request<Body>,
+        held: &[u8],
+    ) -> String {
+        let (status, body) = tokio::time::timeout(ANSWERED_WITHIN, send(app, request))
+            .await
+            .expect("answered without waiting on the definitions lock");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "got {body}");
+        let message = body["message"].as_str().expect("a JSON error message");
+        let expected: Vec<BlsPubkey> = held
+            .iter()
+            .map(|&byte| parse_pubkey(&pubkey_hex(byte)).expect("pubkey"))
+            .collect();
+        let mut in_store = store.read().await.pubkeys();
+        in_store.sort_by_key(|pubkey| pubkey.0);
+        assert_eq!(in_store, expected, "the store is untouched");
+        let mut on_disk = keys_on_disk(dir);
+        on_disk.sort_by_key(|pubkey| pubkey.0);
+        assert_eq!(on_disk, expected, "the definitions file is untouched");
+        message.to_string()
+    }
+
+    /// One malformed pubkey refuses the whole import, its well-formed
+    /// neighbours included: a pubkey is `0x` and 96 hex digits, so the 96
+    /// digits without their prefix are refused too, though they decode, and
+    /// so is `0x` and 96 characters one of which is not a hex digit. Each
+    /// request is sent twice: with the definitions lock free, where an import
+    /// of the well-formed key would show, and again while the test holds the
+    /// lock, which a request refused before the lock is taken never waits on.
+    #[tokio::test]
+    async fn an_import_naming_a_malformed_pubkey_is_refused_whole() {
+        let unprefixed = pubkey_hex(2).trim_start_matches("0x").to_string();
+        assert!(
+            parse_pubkey(&unprefixed).is_ok(),
+            "decodes without the prefix"
+        );
+        for malformed in [
+            "not-a-pubkey".to_string(),
+            "0xnope".to_string(),
+            unprefixed,
+            format!("0X{}", hex::encode([2u8; 48])),
+            format!("{}00", pubkey_hex(2)),
+            format!("0x{}g", "a".repeat(95)),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = Arc::new(RwLock::new(ValidatorStore::new()));
+            let context = context_with_dirs(store.clone(), dir.path(), None);
+            let definitions_lock = context.definitions_lock.clone();
+            let app = router(context, TOKEN.to_string());
+            let request = || {
+                authed(
+                    "POST",
+                    "/eth/v1/remotekeys",
+                    serde_json::json!({ "remote_keys": [
+                        { "pubkey": pubkey_hex(1), "url": SIGNER },
+                        { "pubkey": malformed, "url": SIGNER },
+                    ] }),
+                )
+            };
+            let message =
+                assert_refused_untouched(app.clone(), &store, dir.path(), request(), &[]).await;
+            assert!(message.contains("remote_keys[1].pubkey"), "{message}");
+
+            let _held = definitions_lock.lock().await;
+            let message = assert_refused_untouched(app, &store, dir.path(), request(), &[]).await;
+            assert!(message.contains("remote_keys[1].pubkey"), "{message}");
+        }
+    }
+
+    /// One malformed pubkey refuses the whole delete: the well-formed key
+    /// beside it stays held, in memory and on disk. `0x` and 96 characters
+    /// one of which is not a hex digit is malformed too. Each request is sent
+    /// twice: with the definitions lock free, where a delete of the
+    /// well-formed key would show, and again while the test holds the lock,
+    /// which a request refused before the lock is taken never waits on.
+    #[tokio::test]
+    async fn a_delete_naming_a_malformed_pubkey_is_refused_whole() {
+        let unprefixed = pubkey_hex(2).trim_start_matches("0x").to_string();
+        for malformed in [
+            "not-a-pubkey".to_string(),
+            "0xnothex".to_string(),
+            unprefixed,
+            format!("0x{}g", "a".repeat(95)),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = Arc::new(RwLock::new(ValidatorStore::new()));
+            let context = context_with_dirs(store.clone(), dir.path(), None);
+            let definitions_lock = context.definitions_lock.clone();
+            let app = router(context, TOKEN.to_string());
+            let (_, body) = import_keys(app.clone(), &[1, 2]).await;
+            assert_eq!(statuses(&body), ["imported", "imported"]);
+
+            let request = || {
+                authed(
+                    "DELETE",
+                    "/eth/v1/remotekeys",
+                    serde_json::json!({ "pubkeys": [pubkey_hex(1), malformed] }),
+                )
+            };
+            let message =
+                assert_refused_untouched(app.clone(), &store, dir.path(), request(), &[1, 2]).await;
+            assert!(message.contains("pubkeys[1]"), "{message}");
+
+            let _held = definitions_lock.lock().await;
+            let message =
+                assert_refused_untouched(app, &store, dir.path(), request(), &[1, 2]).await;
+            assert!(message.contains("pubkeys[1]"), "{message}");
+        }
+    }
+
+    /// A body that is not UTF-8 refuses the whole request with a JSON `400`
+    /// that does not quote it, wherever its bytes sit: in a member the
+    /// request does not define too, at the top or in a `remote_keys` entry,
+    /// which the parser skips unread. Each request is one the route carries
+    /// out but for those bytes.
+    #[tokio::test]
+    async fn a_body_that_is_not_utf8_is_refused_whole() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), None),
+            TOKEN.to_string(),
+        );
+        let imports = [
+            serde_json::json!({
+                "remote_keys": [{ "pubkey": pubkey_hex(1), "url": SIGNER }],
+                "note": NOT_UTF8,
+            }),
+            serde_json::json!({
+                "remote_keys": [{ "pubkey": pubkey_hex(1), "url": SIGNER, "note": NOT_UTF8 }],
+            }),
+            serde_json::json!({
+                "remote_keys": [{ "pubkey": pubkey_hex(1), "url": SIGNER }],
+                "note": { "nested": [NOT_UTF8] },
+            }),
+        ];
+        for body in &imports {
+            let request = authed_bytes("POST", "/eth/v1/remotekeys", with_bytes_not_utf8(body));
+            let message =
+                assert_refused_untouched(app.clone(), &store, dir.path(), request, &[]).await;
+            assert!(message.contains("UTF-8"), "{body}: {message}");
+            assert!(!message.contains("quoted-back"), "{body}: {message}");
+        }
+
+        let (_, answer) = import_keys(app.clone(), &[1]).await;
+        assert_eq!(statuses(&answer), ["imported"]);
+        let deletes = [
+            serde_json::json!({ "pubkeys": [pubkey_hex(1)], "note": NOT_UTF8 }),
+            serde_json::json!({ "pubkeys": [pubkey_hex(1)], "note": [{ "nested": NOT_UTF8 }] }),
+        ];
+        for body in &deletes {
+            let request = authed_bytes("DELETE", "/eth/v1/remotekeys", with_bytes_not_utf8(body));
+            let message =
+                assert_refused_untouched(app.clone(), &store, dir.path(), request, &[1]).await;
+            assert!(message.contains("UTF-8"), "{body}: {message}");
+            assert!(!message.contains("quoted-back"), "{body}: {message}");
+        }
+    }
+
+    /// Both bodies are objects: an array carrying the same members by
+    /// position is refused, at the top and inside `remote_keys` alike, and
+    /// so is any other JSON value.
+    #[tokio::test]
+    async fn a_body_that_is_not_an_object_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), Some(SIGNER)),
+            TOKEN.to_string(),
+        );
+        for body in [
+            serde_json::json!([[{ "pubkey": pubkey_hex(1), "url": SIGNER }]]),
+            serde_json::json!([[[pubkey_hex(1), SIGNER]]]),
+            serde_json::json!({ "remote_keys": [[pubkey_hex(1), SIGNER]] }),
+            serde_json::json!({ "remote_keys": [pubkey_hex(1)] }),
+            serde_json::json!({ "remote_keys": [null] }),
+            serde_json::json!(null),
+            serde_json::json!("remote_keys"),
+        ] {
+            let request = authed("POST", "/eth/v1/remotekeys", body);
+            assert_refused_untouched(app.clone(), &store, dir.path(), request, &[]).await;
+        }
+
+        let (_, body) = import_keys(app.clone(), &[1]).await;
+        assert_eq!(statuses(&body), ["imported"]);
+        for body in [
+            serde_json::json!([[pubkey_hex(1)]]),
+            serde_json::json!([pubkey_hex(1)]),
+            serde_json::json!(null),
+        ] {
+            let request = authed("DELETE", "/eth/v1/remotekeys", body);
+            assert_refused_untouched(app.clone(), &store, dir.path(), request, &[1]).await;
+        }
+    }
+
+    /// An explicit `null`, or any other value that is not a string, is not an
+    /// absent `url`: it is refused, never sent to `--web3signer-url`.
+    #[tokio::test]
+    async fn a_url_that_is_present_must_be_a_string() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), Some(SIGNER)),
+            TOKEN.to_string(),
+        );
+        for url in [
+            serde_json::Value::Null,
+            serde_json::json!(9000),
+            serde_json::json!([SIGNER]),
+            serde_json::json!({ "url": SIGNER }),
+        ] {
+            let request = authed(
+                "POST",
+                "/eth/v1/remotekeys",
+                serde_json::json!({ "remote_keys": [
+                    { "pubkey": pubkey_hex(1) },
+                    { "pubkey": pubkey_hex(2), "url": url },
+                ] }),
+            );
+            assert_refused_untouched(app.clone(), &store, dir.path(), request, &[]).await;
+        }
+
+        // The same request with the `url` left out imports both keys from
+        // the configured signer.
+        let (status, body) = send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/remotekeys",
+                serde_json::json!({ "remote_keys": [
+                    { "pubkey": pubkey_hex(1) },
+                    { "pubkey": pubkey_hex(2) },
+                ] }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(statuses(&body), ["imported", "imported"]);
+        assert_eq!(store.read().await.remote_entries().len(), 2);
     }
 
     /// The two routes partition the store: only a key's own route removes
@@ -965,14 +1432,14 @@ mod tests {
                 "DELETE",
                 "/eth/v1/remotekeys",
                 serde_json::json!({ "pubkeys": [
-                    pubkey_hex(1), pubkey_hex(9), pubkey_hex(2), "0xnothex", pubkey_hex(1),
+                    pubkey_hex(1), pubkey_hex(9), pubkey_hex(2), pubkey_hex(1),
                 ] }),
             ),
         )
         .await;
         assert_eq!(
             statuses(&body),
-            ["deleted", "not_found", "deleted", "error", "not_found"],
+            ["deleted", "not_found", "deleted", "not_found"],
             "got {body}"
         );
 
@@ -1186,6 +1653,137 @@ mod tests {
                 .is_empty(),
             "the next start finds no key to refuse"
         );
+    }
+
+    /// The import of `remote_keys` (pubkey bytes) through `app`, all on
+    /// [`SIGNER`]: the status and the body.
+    async fn import_keys(app: axum::Router, keys: &[u8]) -> (StatusCode, serde_json::Value) {
+        let remote_keys: Vec<_> = keys
+            .iter()
+            .map(|&byte| serde_json::json!({ "pubkey": pubkey_hex(byte), "url": SIGNER }))
+            .collect();
+        send(
+            app,
+            authed(
+                "POST",
+                "/eth/v1/remotekeys",
+                serde_json::json!({ "remote_keys": remote_keys }),
+            ),
+        )
+        .await
+    }
+
+    /// The keys the definitions file in `dir` names.
+    fn keys_on_disk(dir: &std::path::Path) -> Vec<BlsPubkey> {
+        ValidatorDefinitions::open(dir)
+            .expect("opens")
+            .keyed()
+            .map(|(pubkey, _)| pubkey)
+            .collect()
+    }
+
+    /// A key named twice in one request is imported once: the second entry is
+    /// a `duplicate` of the first, and the file holds one entry for it.
+    #[tokio::test]
+    async fn a_key_named_twice_is_imported_then_a_duplicate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), None),
+            TOKEN.to_string(),
+        );
+
+        let (status, body) = import_keys(app, &[1, 1]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(statuses(&body), ["imported", "duplicate"], "got {body}");
+
+        let key = parse_pubkey(&pubkey_hex(1)).expect("valid");
+        assert!(store.read().await.contains(&key));
+        assert_eq!(keys_on_disk(dir.path()), [key], "one entry for the key");
+    }
+
+    /// A request naming a new key twice, whose save fails, leaves that key
+    /// held nowhere, so both entries are the save's `error`: a `duplicate` for
+    /// the second would tell the caller the key is in place. A key held
+    /// before the request is still a `duplicate`.
+    #[tokio::test]
+    async fn a_failed_save_fails_a_repeated_key_and_leaves_a_held_one_duplicate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let app = router(
+            context_with_dirs(store.clone(), dir.path(), None),
+            TOKEN.to_string(),
+        );
+        let (_, body) = import_keys(app.clone(), &[2]).await;
+        assert_eq!(statuses(&body), ["imported"]);
+        // The save writes a sibling `.tmp` first and renames it over the
+        // file: a directory at that path fails the save before the file is
+        // replaced, so the file still opens and still names the held key.
+        std::fs::create_dir(dir.path().join(format!(
+            "{}.tmp",
+            crate::keys::definitions::DEFINITIONS_FILE
+        )))
+        .expect("a directory at the temporary path");
+
+        let (status, body) = import_keys(app, &[1, 1, 2]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            statuses(&body),
+            ["error", "error", "duplicate"],
+            "got {body}"
+        );
+        assert_eq!(
+            body["data"][1]["message"], body["data"][0]["message"],
+            "the repeat answers with its entry's error"
+        );
+
+        let (new, held) = (
+            parse_pubkey(&pubkey_hex(1)).expect("valid"),
+            parse_pubkey(&pubkey_hex(2)).expect("valid"),
+        );
+        assert!(!store.read().await.contains(&new), "not loaded");
+        assert!(store.read().await.contains(&held));
+        assert_eq!(keys_on_disk(dir.path()), [held], "not saved");
+    }
+
+    /// The same for a registration that fails and is rolled back: the
+    /// repeated key's entries both answer the rollback's `error`, and the
+    /// held key `duplicate`.
+    #[tokio::test]
+    async fn a_failed_registration_fails_a_repeated_key_and_leaves_a_held_one_duplicate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(RwLock::new(ValidatorStore::new()));
+        let (context, protection) = context_with_record(store.clone(), dir.path());
+        let app = router(context, TOKEN.to_string());
+        let (_, body) = import_keys(app.clone(), &[2]).await;
+        assert_eq!(statuses(&body), ["imported"]);
+        // As in `a_failed_registration_rolls_the_remote_import_back`.
+        protection.lock().expect("lock").refuse_writes();
+
+        let (status, body) = import_keys(app, &[1, 1, 2]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            statuses(&body),
+            ["error", "error", "duplicate"],
+            "got {body}"
+        );
+        for entry in 0..2 {
+            assert!(
+                body["data"][entry]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("not imported"),
+                "got {body}"
+            );
+        }
+
+        let (new, held) = (
+            parse_pubkey(&pubkey_hex(1)).expect("valid"),
+            parse_pubkey(&pubkey_hex(2)).expect("valid"),
+        );
+        assert!(!store.read().await.contains(&new), "not loaded");
+        assert!(store.read().await.contains(&held));
+        assert_eq!(keys_on_disk(dir.path()), [held], "the entry is rolled back");
     }
 
     /// A remote entry still on disk after a failed delete must not be

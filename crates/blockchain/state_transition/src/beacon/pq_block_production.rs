@@ -633,7 +633,8 @@ fn compute_attestation_from_group(
             .set(committee_index as usize, true)
             .map_err(|_| Error::SpecAssert("committee_index < MAX_COMMITTEES_PER_SLOT"))?;
     }
-    let mut aggregation_bits = gloas::AggregationBits::with_length(attests.len());
+    let mut aggregation_bits = gloas::AggregationBits::with_length(attests.len())
+        .map_err(|_| Error::SpecAssert("len(aggregation_bits) <= MAX_VALIDATORS_PER_SLOT"))?;
     for (position, _) in attests.iter().enumerate().filter(|(_, attests)| **attests) {
         aggregation_bits
             .set(position, true)

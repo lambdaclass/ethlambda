@@ -234,6 +234,104 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh attestation verify "oci://$IMAGE:$VERSION$SUFFIX" --repo "$GITHUB_REPOSITORY"
 
+  # Tells Slack how a promotion ended: the release card to
+  # #ethereum_clients_general once both images verify, or the failed jobs to
+  # #ethereum_clients_interno. A cancelled run, and an event that promotes
+  # nothing (resolve skipped), post nothing. A run that fails to start never
+  # gets here; ci_slack_notifications.yml reports that.
+  notify-promotion:
+    name: Post promotion result to Slack
+    needs: [resolve, promote, verify]
+    if: ${{ !cancelled() && needs.resolve.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the Slack scripts
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      # A job cancelled in a run that was not is one that hit its timeout, so
+      # it counts as failed. The run and its jobs are details of the failure
+      # card: when the API does not answer, the card is built from what this
+      # run knows and still goes out.
+      - name: Build the Slack message
+        id: message
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          RC_TAG: ${{ needs.resolve.outputs.rc_tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          WORKFLOW: ${{ github.workflow }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS" > /dev/null; then
+            outcome=failure
+          elif [ "$VERIFY_RESULT" = "success" ]; then
+            outcome=success
+          else
+            outcome=none
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          case "$outcome" in
+            success)
+              python3 .github/scripts/format_slack_message.py release-final \
+                --version "$VERSION" --rc-tag "$RC_TAG" \
+                --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL" \
+                --output "$RUNNER_TEMP/slack.json"
+              ;;
+            failure)
+              if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                trigger="manual · $INPUT_RC_TAG → $INPUT_VERSION"
+              else
+                trigger="release edited · $RELEASE_TAG"
+              fi
+              if ! gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"; then
+                echo "::warning::could not read run $RUN_ID; the card is built without it"
+                rm -f "$RUNNER_TEMP/run.json"
+              fi
+              if ! gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+                  --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"; then
+                echo "::warning::could not list the jobs of run $RUN_ID attempt $RUN_ATTEMPT; the card has no job list"
+                rm -f "$RUNNER_TEMP/jobs.jsonl"
+              fi
+              python3 .github/scripts/format_slack_message.py workflow-failure \
+                --run "$RUNNER_TEMP/run.json" --jobs "$RUNNER_TEMP/jobs.jsonl" \
+                --workflow "$WORKFLOW" --conclusion failure --event "$EVENT_NAME" --branch "$REF_NAME" --sha "$SHA" \
+                --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL" \
+                --trigger "$trigger" --output "$RUNNER_TEMP/slack.json"
+              ;;
+            *)
+              echo "Nothing to report: $(jq -c 'map_values(.result)' <<< "$NEEDS")"
+              ;;
+          esac
+
+      # Each secret in its own variable, and the one to post to chosen by
+      # name: publish_slack.sh reads only that one, so a missing secret fails
+      # the step rather than posting to the other channel.
+      - name: Post to Slack
+        if: steps.message.outputs.outcome != 'none'
+        env:
+          WEBHOOK_GENERAL: ${{ secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK }}
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ${{ steps.message.outputs.outcome == 'success' && 'ETHLAMBDA_GENERAL_SLACK_WEBHOOK' || 'ETHLAMBDA_INTERNO_SLACK_WEBHOOK' }}
+        run: bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/slack.json"
+
   assert-latest-promoted:
     name: Assert release was promoted to latest
     # Tripwire: a release turned into a full release MUST end up on `latest`,
@@ -247,6 +345,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
@@ -282,4 +381,54 @@ jobs:
             sleep 30
           done
           echo "::error::${behind[*]} If the tag rename and the pre-release untick were saved as separate edits, nothing promoted it: run 'Release promotion' by hand with rc_tag (the tested candidate, e.g. v$version-rc.1) and version (v$version). If only one did not move, re-run the promotion run's failed jobs."
+          # What the Slack alert below names.
+          printf '%s\n' "${behind[@]}" > "$RUNNER_TEMP/tripwire.txt"
           exit 1
+
+      - name: Check out the Slack scripts
+        if: failure()
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      # The run object is a detail: when the API does not answer, the alert
+      # is built from what this run knows and still goes out.
+      - name: Alert Slack
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ETHLAMBDA_INTERNO_SLACK_WEBHOOK
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          details=()
+          if [ -s "$RUNNER_TEMP/tripwire.txt" ]; then
+            while IFS= read -r line; do
+              details+=(--detail "$line")
+            done < "$RUNNER_TEMP/tripwire.txt"
+          else
+            details+=(--detail "The check did not finish: see the run.")
+          fi
+          details+=(--detail "If the tag rename and the pre-release untick were saved as separate edits, nothing promoted it: run 'Release promotion' by hand with rc_tag (the tested candidate, e.g. v$version-rc.1) and version (v$version). If only one did not move, re-run the promotion run's failed jobs.")
+          if ! gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"; then
+            echo "::warning::could not read run $RUN_ID; the alert is built without it"
+            rm -f "$RUNNER_TEMP/run.json"
+          fi
+          python3 .github/scripts/format_slack_message.py workflow-failure \
+            --run "$RUNNER_TEMP/run.json" \
+            --workflow "$WORKFLOW" --conclusion failure --event "$EVENT_NAME" --branch "$REF_NAME" --sha "$SHA" \
+            --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL" \
+            --trigger "release published · $RELEASE_TAG" \
+            --detail-title "Promotion tripwire" "${details[@]}" \
+            --output "$RUNNER_TEMP/slack.json"
+          bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/slack.json"

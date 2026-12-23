@@ -30,6 +30,7 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via ethrex-crypto's k256/p256 0.13; fixed only in 0.7.6, blocked on ethrex; tracked in #1049" },
     { id = "RUSTSEC-2026-0183", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
     { id = "RUSTSEC-2026-0184", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
+    { id = "RUSTSEC-2026-0706", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); DiffBinaryFile::data() unused; fixed only in 0.22.0; tracked in #1049" },
     { id = "RUSTSEC-2026-0253", reason = "lru 0.16.4 direct dependency; fixed only in 0.18.2; tracked in #1049" },
 ]
 # Warn on yanked crates rather than breaking unrelated PRs; vulnerabilities and
@@ -79,93 +80,6 @@ exceptions = [
 
 [licenses.private]
 ignore = true
-
-# Workspace crates declare `license = "LICENSE"` (required by pr_lint_license.yaml),
-# which is not an SPDX token; clarify them to the root MIT LICENSE file.
-[[licenses.clarify]]
-name = "ethlambda"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-blockchain"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-crypto"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-engine"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-ethrex"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-fork-choice"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-metrics"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-network-api"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-p2p"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-rpc"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-ssz-tree"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-state-transition"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-storage"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-telemetry"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-test-fixtures"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-types"
-expression = "MIT"
-license-files = []
-
-[[licenses.clarify]]
-name = "ethlambda-validator"
-expression = "MIT"
-license-files = []
 
 [bans]
 # Large multi-protocol workspace (libp2p + ethrex + sp1); multiple versions are

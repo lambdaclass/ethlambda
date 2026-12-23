@@ -1,0 +1,22 @@
+# Planted bug: a vote state still carrying the genesis placeholder never names a store finalized at its genesis anchor
+# Invariant: GOSSIP-001
+# Expect: beacon::gossip::tests::a_store_never_finalized_past_its_genesis_anchor_takes_the_placeholder
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+index 217f44518..216ca9120 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -861,14 +861,7 @@ pub(crate) fn vote_descends_from_finalized(
+ /// a justified record beside some other finalized one is a state this
+ /// reasoning says nothing about, and it is left to the walk.
+ fn state_records_checkpoint(state: &BeaconState, checkpoint: Checkpoint) -> bool {
+-    let genesis_placeholder = Checkpoint {
+-        epoch: GENESIS_EPOCH,
+-        root: Root::ZERO,
+-    };
+     let finalized = state.finalized_checkpoint();
+-    if finalized == genesis_placeholder && checkpoint.epoch == GENESIS_EPOCH {
+-        return true;
+-    }
+     [
+         finalized,
+         state.current_justified_checkpoint(),

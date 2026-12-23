@@ -70,7 +70,7 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
                 .map_err(|err| eyre::eyre!("{}: {err}", file.display()))?;
             // Parsed once: the file can be tens of megabytes in the complete
             // format, and its chain is needed before the record is opened.
-            let staged = SlashingProtection::stage(&interchange)?;
+            let staged = SlashingProtection::stage(interchange)?;
             let mut protection =
                 SlashingProtection::open_offline(&validators_dir, Some(staged.root()))?;
             let validators = protection.absorb(Some(&staged), &[])?.named;
@@ -413,5 +413,55 @@ mod tests {
             leanxmss["data"][0]["used_leaf_ranges"][0]["last"], "35776",
             "the record is as it was"
         );
+    }
+
+    /// A one-validator interchange with `extension` written into each of its
+    /// objects.
+    fn interchange(slot: u64, extension: &str) -> String {
+        format!(
+            r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"0x{}"{extension}}},"data":[{{"pubkey":"0x{}","signed_blocks":[{{"slot":"{slot}"{extension}}}],"signed_attestations":[{{"source_epoch":"2","target_epoch":"3"{extension}}}]{extension}}}]{extension}}}"#,
+            "42".repeat(32),
+            "01".repeat(48),
+        )
+    }
+
+    /// A file holding members EIP-3076 does not define is imported for the
+    /// ones it does, into a directory with no record yet, and what is
+    /// exported from there imports anywhere else as the same record.
+    #[test]
+    fn a_file_with_members_the_eip_does_not_define_is_imported_without_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        import(dir.path(), &interchange(97, r#","extension":{"a":[null]}"#)).expect("imports");
+        let exported = export(dir.path(), &[], false).expect("exports");
+        assert_eq!(exported, interchange(97, ""));
+
+        let other = tempfile::tempdir().expect("temp dir");
+        import(other.path(), &exported).expect("imports its own export");
+        let again = export(other.path(), &[], false).expect("exports");
+        assert_eq!(again, exported);
+    }
+
+    /// A `signing_root` of `null` is not one left out: the import is refused,
+    /// creating no record where there was none and leaving one that exists as
+    /// it was.
+    #[test]
+    fn a_file_with_a_null_signing_root_is_refused_and_changes_nothing() {
+        let blocks = r#""slot":"200""#;
+        let votes = r#""target_epoch":"3""#;
+        for member in [blocks, votes] {
+            let history =
+                interchange(200, "").replace(member, &format!(r#"{member},"signing_root":null"#));
+            let dir = tempfile::tempdir().expect("temp dir");
+            let record = dir.path().join("slashing_protection.sqlite");
+
+            assert!(import(dir.path(), &history).is_err(), "{member}");
+            assert!(!record.exists(), "a refused import creates no record");
+
+            import(dir.path(), &interchange(97, "")).expect("imports");
+            assert!(record.exists());
+            let before = export(dir.path(), &[], false).expect("exports");
+            assert!(import(dir.path(), &history).is_err(), "{member}");
+            assert_eq!(export(dir.path(), &[], false).expect("exports"), before);
+        }
     }
 }

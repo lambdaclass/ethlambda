@@ -121,7 +121,7 @@ COPY --from=builder /app/ethlambda /usr/local/bin
 COPY --chmod=755 bin/ethlambda/pq/ethlambda-pq /usr/local/bin/ethlambda-pq
 
 # Copy licenses
-COPY LICENSE ./
+COPY LICENSE-MIT LICENSE-APACHE ./
 
 # 9000/tcp, 9000/udp - P2P networking (discv5: always on for beacon, --discovery.enable for node; --discovery.port)
 # 9001/udp - libp2p QUIC connections

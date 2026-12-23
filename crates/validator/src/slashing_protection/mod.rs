@@ -89,6 +89,7 @@
 
 pub mod database;
 pub mod file;
+pub(crate) mod interchange;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1402,8 +1403,9 @@ impl SlashingProtection {
     /// imported watermarks.
     ///
     /// All or nothing: an interchange for another chain or of another version,
-    /// or one that does not parse, changes nothing. Returns how many distinct
-    /// validators it named.
+    /// or one that does not parse, changes nothing. Members EIP-3076 does not
+    /// define are no fault and are ignored; see [`Self::stage`]. Returns how
+    /// many distinct validators it named.
     pub fn import(&mut self, interchange: &str) -> Result<usize> {
         let staged = Self::stage(interchange)?;
         self.absorb(Some(&staged), &[])
@@ -1412,7 +1414,12 @@ impl SlashingProtection {
 
     /// Parse `interchange` into what [`Self::absorb`] takes, off any lock:
     /// its version and shape are judged here, its chain by `absorb`.
-    pub fn stage(interchange: &str) -> Result<StagedHistory> {
+    ///
+    /// Every import goes through here, so every one is read the same, and a
+    /// version 5 one never with the rules of the record earlier builds kept
+    /// (see `file::parse_interchange`). A text passed by value is freed as
+    /// soon as it can be.
+    pub fn stage(interchange: impl AsRef<str>) -> Result<StagedHistory> {
         let parsed =
             file::parse_interchange(interchange).map_err(|reason| Error::SlashingProtection {
                 path: "interchange".to_string(),
@@ -2351,7 +2358,7 @@ mod tests {
         propose(&mut protection, 1, 10).expect("propose");
         propose(&mut protection, 2, 200).expect("propose");
 
-        let staged = SlashingProtection::stage(&interchange(0x42, 1, 50, 4, 6)).expect("stages");
+        let staged = SlashingProtection::stage(interchange(0x42, 1, 50, 4, 6)).expect("stages");
         let absorbed = protection.absorb(Some(&staged), &[]).expect("absorbs");
         assert_eq!(absorbed.raised, vec![pubkey(1)]);
         assert_eq!(absorbed.named, 1);
@@ -2369,7 +2376,7 @@ mod tests {
         );
 
         // A record the history creates is not a raised one.
-        let fresh = SlashingProtection::stage(&interchange(0x42, 3, 50, 4, 6)).expect("stages");
+        let fresh = SlashingProtection::stage(interchange(0x42, 3, 50, 4, 6)).expect("stages");
         let created = protection.absorb(Some(&fresh), &[]).expect("absorbs");
         assert!(created.raised.is_empty());
         assert!(protection.contains(&pubkey(3)));
@@ -2535,7 +2542,223 @@ mod tests {
             protection.import(text).expect_err("not an interchange");
             SlashingProtection::stage(text).expect_err("not an interchange");
         }
+        for text in ["", " \n"] {
+            let err = protection.import(text).expect_err("nothing in it");
+            assert!(err.to_string().contains("empty"), "{err}");
+        }
         assert!(protection.is_empty());
+    }
+
+    // What an import reads: EIP-3076's shape, not the record's own.
+
+    /// [`interchange`] as a JSON value, to change one part of it.
+    fn history(key: u8, slot: Slot, source: Epoch, target: Epoch) -> serde_json::Value {
+        serde_json::from_str(&interchange(0x42, key, slot, source, target)).expect("json")
+    }
+
+    const BLOCK: &str = "/data/0/signed_blocks/0";
+    const ATTESTATION: &str = "/data/0/signed_attestations/0";
+
+    /// `history` with the value at `pointer` replaced, or added to its object.
+    fn with(
+        mut history: serde_json::Value,
+        pointer: &str,
+        value: serde_json::Value,
+    ) -> serde_json::Value {
+        let (parent, member) = pointer.rsplit_once('/').expect("a pointer");
+        history.pointer_mut(parent).expect("an object")[member] = value;
+        history
+    }
+
+    /// EIP-3076 says which members an interchange has, not that it has no
+    /// other. One its writer extended, at any level and with any value, is
+    /// the history without the extension: the record it leaves is the same to
+    /// the byte, and importing it again changes nothing.
+    #[test]
+    fn an_import_ignores_members_the_eip_does_not_define_at_every_level() {
+        let plain = history(1, 97, 2, 3);
+        let expected = tempfile::tempdir().expect("temp dir");
+        open(expected.path(), &[], false)
+            .expect("opens")
+            .import(&plain.to_string())
+            .expect("imports");
+        let expected = stored(expected.path());
+
+        let everywhere = [
+            "/extension",
+            "/metadata/extension",
+            "/data/0/extension",
+            "/data/0/signed_blocks/0/extension",
+            "/data/0/signed_attestations/0/extension",
+        ];
+        let values = [
+            serde_json::json!(null),
+            serde_json::json!("0.1.0"),
+            serde_json::json!(7),
+            serde_json::json!({ "slot": "1000", "nested": [1, null, { "deep": [] }] }),
+        ];
+        let mut extended: Vec<serde_json::Value> = everywhere
+            .iter()
+            .flat_map(|pointer| values.iter().map(move |value| (pointer, value)))
+            .map(|(pointer, value)| with(plain.clone(), pointer, value.clone()))
+            .collect();
+        extended.push(everywhere.iter().fold(plain, |history, pointer| {
+            with(history, pointer, values[0].clone())
+        }));
+
+        for history in extended {
+            let history = history.to_string();
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut protection = open(dir.path(), &[], false).expect("opens");
+            for attempt in ["first", "second"] {
+                let named = protection.import(&history).expect("imports");
+                assert_eq!(named, 1, "{attempt}: {history}");
+                assert_eq!(stored(dir.path()), expected, "{attempt}: {history}");
+            }
+            let staged = SlashingProtection::stage(&history).expect("stages");
+            assert_eq!(staged.root(), root(0x42), "{history}");
+        }
+    }
+
+    /// A `signing_root` may be left out or be a root. A `null` one is neither:
+    /// the EIP types the member a string, so it is refused wherever it is.
+    #[test]
+    fn a_null_signing_root_is_refused_and_an_absent_one_is_not() {
+        let signing_root = encode_hex(&root(0xab).0);
+        for level in [BLOCK, ATTESTATION] {
+            let member = format!("{level}/signing_root");
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut protection = open(dir.path(), &[], false).expect("opens");
+
+            let null = with(history(1, 97, 2, 3), &member, serde_json::Value::Null).to_string();
+            let err = protection.import(&null).expect_err("a null signing root");
+            assert!(err.to_string().contains("malformed"), "{level}: {err}");
+            SlashingProtection::stage(&null).expect_err("a null signing root");
+            assert!(protection.is_empty(), "{level}");
+
+            let absent = history(1, 97, 2, 3);
+            protection.import(&absent.to_string()).expect("left out");
+            let present = with(history(1, 98, 2, 4), &member, signing_root.clone().into());
+            protection.import(&present.to_string()).expect("a root");
+            assert!(propose(&mut protection, 1, 98).is_err(), "{level}");
+            assert!(propose(&mut protection, 1, 99).is_ok(), "{level}");
+        }
+    }
+
+    /// Every import that is refused leaves the record on disk as it was and the watermarks in memory where they were, though each of
+    /// these would have raised them.
+    #[test]
+    fn a_refused_import_leaves_the_record_as_it_was() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut protection = open(dir.path(), &[1], true).expect("init");
+        protection
+            .import(&interchange(0x42, 1, 97, 2, 3))
+            .expect("imports");
+        let before = stored(dir.path());
+
+        let newer = || history(1, 200, 8, 9);
+        let chain = "/metadata/genesis_validators_root";
+        let digits = "42".repeat(32);
+        let key = "01".repeat(48);
+        let slot = "/data/0/signed_blocks/0/slot";
+        let source = "/data/0/signed_attestations/0/source_epoch";
+        let changed = |pointer: &str, value| with(newer(), pointer, value).to_string();
+        let refused = [
+            ("empty", String::new()),
+            ("truncated", newer().to_string()[..150].to_string()),
+            ("trailing text", format!("{} {{}}", newer())),
+            ("another chain", interchange(0x99, 1, 200, 8, 9)),
+            (
+                "another version",
+                changed("/metadata/interchange_format_version", json!("4")),
+            ),
+            (
+                "no data",
+                json!({ "metadata": newer()["metadata"] }).to_string(),
+            ),
+            ("no blocks", changed("/data/0/signed_blocks", json!(null))),
+            (
+                "positional interchange",
+                json!([newer()["metadata"], newer()["data"]]).to_string(),
+            ),
+            (
+                "positional metadata",
+                changed("/metadata", json!(["5", encode_hex(&root(0x42).0)])),
+            ),
+            (
+                "positional block",
+                changed("/data/0/signed_blocks", json!([["200"]])),
+            ),
+            (
+                "positional attestation",
+                changed("/data/0/signed_attestations", json!([["8", "9"]])),
+            ),
+            ("unprefixed chain", changed(chain, json!(digits))),
+            (
+                "padded chain",
+                changed(chain, json!(format!(" 0x{digits}"))),
+            ),
+            ("unprefixed pubkey", changed("/data/0/pubkey", json!(key))),
+            (
+                "padded pubkey",
+                changed("/data/0/pubkey", json!(format!("0x{key} "))),
+            ),
+            ("bare slot", changed(slot, json!(200))),
+            ("signed slot", changed(slot, json!("+200"))),
+            ("padded slot", changed(slot, json!(" 200"))),
+            ("zero-padded slot", changed(slot, json!("0200"))),
+            (
+                "slot past 64 bits",
+                changed(slot, json!("18446744073709551616")),
+            ),
+            ("zero-padded epoch", changed(source, json!("08"))),
+            ("source past target", changed(source, json!("10"))),
+            (
+                "null block signing root",
+                changed("/data/0/signed_blocks/0/signing_root", json!(null)),
+            ),
+            (
+                "null attestation signing root",
+                changed("/data/0/signed_attestations/0/signing_root", json!(null)),
+            ),
+            (
+                "short signing root",
+                changed("/data/0/signed_blocks/0/signing_root", json!("0x42")),
+            ),
+        ];
+        for (name, text) in refused {
+            assert!(protection.import(&text).is_err(), "{name} must be refused");
+            assert_eq!(stored(dir.path()), before, "{name}");
+            protection
+                .check_block(&pubkey(1), 98)
+                .unwrap_or_else(|refusal| panic!("{name} raised a watermark: {refusal:?}"));
+        }
+
+        protection.import(&newer().to_string()).expect("imports");
+        assert_ne!(stored(dir.path()), before);
+    }
+
+    /// A leanXMSS key's `pq_leaf_watermark`, which this client wrote in its
+    /// version 5 exports before EIP-8559, is not an extension to leave out:
+    /// the leaves it accounts for survive the import. On a BLS key's entry it
+    /// is one, whatever it holds.
+    #[test]
+    fn a_leaf_watermark_is_kept_for_a_leanxmss_key_alone() {
+        let key = XmssPubkey([0x5c; ethlambda_types::beacon::constants::XMSS_PUBLIC_KEY_SIZE]);
+        let mut history = history(1, 97, 2, 3);
+        let member = "/data/0/pq_leaf_watermark";
+        history = with(history, member, serde_json::json!({ "not": "a number" }));
+        let staged = SlashingProtection::stage(history.to_string()).expect("a BLS key's");
+        assert!(staged.leaves.is_empty());
+
+        let request_form = encode_hex(&key.to_request_key().0);
+        history = with(history, "/data/0/pubkey", request_form.into());
+        SlashingProtection::stage(history.to_string()).expect_err("no watermark");
+        history = with(history, member, serde_json::json!("35777"));
+        let staged = SlashingProtection::stage(history.to_string()).expect("a leanXMSS key's");
+        assert_eq!(staged.leaves.get(&key), Some(&35_777));
     }
 
     /// What this client writes is what it imports: an export of validators

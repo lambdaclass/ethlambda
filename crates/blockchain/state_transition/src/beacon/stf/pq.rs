@@ -67,8 +67,7 @@ use crate::metrics::{StfPhase, timed};
 use super::BlockCaches;
 use super::block::{BlockProcessingOptions, RandaoVerification};
 use super::gloas::{
-    GloasRequests, mark_parent_payload_available, parent_payload_context,
-    settle_parent_builder_payment, verify_gloas_execution_request_limits,
+    mark_parent_payload_available, parent_payload_context, settle_parent_builder_payment,
 };
 
 // ---------------------------------------------------------------------------
@@ -244,23 +243,6 @@ pub fn apply_parent_execution_payload(
     pubkey_indices: &PubkeyIndexCache,
 ) -> Result<()> {
     let (parent_bid, parent_slot, parent_epoch) = parent_payload_context(state)?;
-
-    verify_gloas_execution_request_limits(&GloasRequests {
-        deposits: &requests.deposits,
-        withdrawals: &requests.withdrawals,
-        consolidations: &requests.consolidations,
-        builder_deposits: &requests.builder_deposits,
-        builder_exits: &requests.builder_exits,
-    })?;
-    verify(
-        requests.voluntary_exits.len() as u64 <= preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.voluntary_exits) <= MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD",
-    )?;
-    verify(
-        requests.sweep_thresholds.len() as u64
-            <= preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.sweep_thresholds) <= MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD",
-    )?;
 
     // Settled before the requests, so a builder exit request is rejected while
     // the payment is pending.
@@ -1125,7 +1107,7 @@ mod tests {
     }
 
     fn attestation_with_bits(bits: usize) -> pq::Attestation {
-        let mut aggregation_bits = gloas::AggregationBits::with_length(bits);
+        let mut aggregation_bits = gloas::AggregationBits::with_length(bits).unwrap();
         for bit in 0..bits {
             aggregation_bits.set(bit, true).unwrap();
         }

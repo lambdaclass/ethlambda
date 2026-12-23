@@ -1,0 +1,16 @@
+# Planted bug: Accept is split at every , and ; even inside a quoted parameter value, so application/json;profile="a;q=x" reads q=x as a malformed weight and refuses JSON, and a type written inside a quoted value is read as a range
+# Invariant: API-007
+# Expect: shared::content::tests::delimiters_inside_a_quoted_string_split_nothing
+diff --git a/crates/net/rpc/src/shared/content.rs b/crates/net/rpc/src/shared/content.rs
+index 6a86f62c..0c52239d 100644
+--- a/crates/net/rpc/src/shared/content.rs
++++ b/crates/net/rpc/src/shared/content.rs
+@@ -158,7 +158,7 @@ fn split_unquoted(text: &str, delimiter: char) -> (Vec<&str>, bool) {
+             escaped = true;
+         } else if character == '"' {
+             quoted = !quoted;
+-        } else if !quoted && character == delimiter {
++        } else if character == delimiter {
+             pieces.push(&text[start..at]);
+             start = at + character.len_utf8();
+         }

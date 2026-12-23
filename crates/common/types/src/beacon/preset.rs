@@ -579,12 +579,12 @@ pub mod mainnet {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
-    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    // --- Type-specific SSZ bounds of gloas messages ---
     //
-    // A progressive list has no limit, so from gloas these three wire
-    // messages bound their uncompressed size here instead of through their
-    // type. Each equals the largest encoding of the bounded electra (or, for
-    // the bid, fulu-sized) type it replaces.
+    // The largest encoding of three wire messages whose lists are progressive,
+    // read before a payload is decompressed. The specification listed them as
+    // preset values while those lists had no limit (through v1.7.0-beta.5);
+    // since v1.7.1 they follow from the types, as every other message's does.
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
@@ -1166,7 +1166,7 @@ pub mod minimal {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
-    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    // --- Type-specific SSZ bounds of gloas messages ---
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     /// Smaller than mainnet's because `MAX_COMMITTEES_PER_SLOT` is.

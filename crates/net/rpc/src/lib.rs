@@ -92,16 +92,17 @@ pub async fn start_rpc_server(
 /// The metrics and debug routers are always served: they need no state, and a
 /// process that records Prometheus series without serving them leaves the
 /// question of whether it is healthy unanswerable. `api_router` is what the
-/// caller has to supply, and is what differs between the two sub-commands.
+/// caller has to supply, and is what differs between the two chains:
+/// [`start_rpc_server`] passes the lean API and [`start_beacon_rpc_server`]
+/// the Beacon API, each built from its own chain's store.
 ///
 /// `Some(router)` serves it alongside them: merged onto one listener when
 /// `api_port == metrics_port`, otherwise on two independent servers, so
 /// pointing both flags at one port is supported rather than a
 /// misconfiguration. `None` serves only metrics and debug, on `metrics_port`;
-/// `api_port` is then unused. That is `ethlambda beacon`, which has no lean
-/// `Store`, `AggregatorController`, `SyncStatusController` or `EventBus` to
-/// build the lean API from, and would be serving lean answers for a beacon
-/// chain if it invented empty ones.
+/// `api_port` is then unused. No caller in the binary passes `None`, since
+/// both chains now have an API of their own; `tests/http_servers.rs` pins that
+/// shape, for a process with no chain store to answer from.
 ///
 /// Returns at most `HTTP_DRAIN_TIMEOUT` after `shutdown` is cancelled, even
 /// with responses still in flight. Those are not ended: they keep running on
@@ -272,15 +273,20 @@ fn build_api_router(store: Store, version: &'static str, peer_id: String) -> Rou
 /// them itself, and merging a path twice makes axum panic at startup.
 ///
 /// The router carries its own [`beacon::admission::RpcAdmission`], so every
-/// request it serves shares one set of bounds on the API's heavy work, and its
+/// request it serves shares one set of bounds on the API's heavy work, its
 /// own [`beacon::submissions::SubmissionLedger`], so gossip's dedup rules hold
-/// across the submissions it takes.
+/// across the submissions it takes, and its own
+/// [`beacon::proposer_preferences::PreferencesInFlight`], so requests
+/// submitting proposer preferences under one key take turns.
 pub fn build_beacon_api_router(store: Store, version: &'static str, peer_id: String) -> Router {
     Router::new()
         .merge(beacon::routes(version, peer_id))
         .with_state(store)
         .layer(Extension(beacon::admission::RpcAdmission::default()))
         .layer(Extension(beacon::submissions::SubmissionLedger::default()))
+        .layer(Extension(
+            beacon::proposer_preferences::PreferencesInFlight::default(),
+        ))
 }
 
 /// Index the blocks a directory held before the Beacon API's indexes existed
@@ -765,13 +771,14 @@ pub(crate) mod test_utils {
         pub(crate) stopped: std::sync::atomic::AtomicBool,
         /// When set, `publish_beacon_operation` fails as a stopped actor would.
         pub(crate) fail_operations: std::sync::atomic::AtomicBool,
-        /// When set, the attestation, aggregate, bid, payload attestation and
-        /// sync contribution publishes fail as a stopped actor would.
+        /// When set, the attestation, aggregate, bid, proposer preferences,
+        /// payload attestation and sync contribution publishes fail as a
+        /// stopped actor would.
         pub(crate) fail_publishes: std::sync::atomic::AtomicBool,
-        /// How many of the next attestation, aggregate, bid, payload
-        /// attestation and sync contribution publishes fail as a stopped
-        /// actor's would, whatever [`Self::fail_publishes`] says; each failure
-        /// takes one off.
+        /// How many of the next attestation, aggregate, bid, proposer
+        /// preferences, payload attestation and sync contribution publishes
+        /// fail as a stopped actor's would, whatever [`Self::fail_publishes`]
+        /// says; each failure takes one off.
         pub(crate) fail_next_publishes: std::sync::atomic::AtomicUsize,
         /// When set, `publish_beacon_block` fails as a stopped actor would.
         pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
@@ -796,6 +803,10 @@ pub(crate) mod test_utils {
         >,
         /// When set, `publish_pq_attestation` fails as a stopped actor would.
         pub(crate) fail_pq_attestations: std::sync::atomic::AtomicBool,
+        /// Whether `publish_proposer_preferences` is held before answering
+        /// ([`Self::close_preferences_gate`]), and the signal that it no
+        /// longer is.
+        preferences_gate: (std::sync::Mutex<bool>, std::sync::Condvar),
         /// `(subnet ids, message)` per sync committee message published.
         pub(crate) sync_messages: std::sync::Mutex<
             Vec<(
@@ -831,7 +842,49 @@ pub(crate) mod test_utils {
         );
     }
 
+    /// A closed [`RecordingNetwork::close_preferences_gate`]; dropping it
+    /// opens the gate, also when the test holding it panics.
+    pub(crate) struct PreferencesGate<'a>(&'a RecordingNetwork);
+
+    impl Drop for PreferencesGate<'_> {
+        fn drop(&mut self) {
+            let (closed, opened) = &self.0.preferences_gate;
+            *closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+            opened.notify_all();
+        }
+    }
+
     impl RecordingNetwork {
+        /// Hold every `publish_proposer_preferences` before it answers until
+        /// the returned gate is dropped, so a test can act while a publish
+        /// is being handed over.
+        pub(crate) fn close_preferences_gate(&self) -> PreferencesGate<'_> {
+            *self
+                .preferences_gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            PreferencesGate(self)
+        }
+
+        /// Wait while the gate is closed, a minute at most, so a test that
+        /// never opens it cannot hang the blocking thread publishing.
+        fn wait_at_preferences_gate(&self) {
+            let (closed, opened) = &self.preferences_gate;
+            let closed = closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(
+                opened
+                    .wait_timeout_while(closed, std::time::Duration::from_secs(60), |closed| {
+                        *closed
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+
         /// A stopped actor's answer while [`Self::fail_publishes`] is set, or
         /// while [`Self::fail_next_publishes`] counts any left.
         fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
@@ -962,6 +1015,8 @@ pub(crate) mod test_utils {
             &self,
             preferences: ethlambda_types::beacon::containers::SignedProposerPreferences,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.wait_at_preferences_gate();
+            self.refuse_if_failing()?;
             self.proposer_preferences.lock().unwrap().push(preferences);
             Ok(())
         }
@@ -1192,7 +1247,7 @@ pub(crate) mod test_utils {
         beacon_store_with_genesis(state, config, genesis)
     }
 
-    fn beacon_store_with_genesis(
+    pub(crate) fn beacon_store_with_genesis(
         state: BeaconState,
         config: Config,
         genesis_time: u64,

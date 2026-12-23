@@ -1697,18 +1697,28 @@ mod tests {
     /// the epoch must name the version.
     #[test]
     fn gloas_is_optional_but_its_epoch_needs_its_version() {
-        let config = config_from_spec_response(&complete_spec(&[])).expect("builds");
+        // A node that does not know gloas yet, though mainnet schedules it.
+        let mut unscheduled = complete_spec(&[]);
+        let keys = unscheduled.as_object_mut().unwrap();
+        keys.remove("GLOAS_FORK_EPOCH");
+        keys.remove("GLOAS_FORK_VERSION");
+        let config = config_from_spec_response(&unscheduled).expect("builds");
         assert_eq!(config.fork_epoch(ForkName::Gloas), FAR_FUTURE_EPOCH);
+
+        let config = config_from_spec_response(&complete_spec(&[])).expect("builds");
+        assert_eq!(config.fork_epoch(ForkName::Gloas), 505_600);
+        assert_eq!(config.fork_version(ForkName::Gloas), [7, 0, 0, 0]);
 
         let scheduled = complete_spec(&[
             ("GLOAS_FORK_EPOCH", "500000"),
-            ("GLOAS_FORK_VERSION", "0x07000000"),
+            ("GLOAS_FORK_VERSION", "0x08000000"),
         ]);
         let config = config_from_spec_response(&scheduled).expect("builds");
         assert_eq!(config.fork_epoch(ForkName::Gloas), 500_000);
-        assert_eq!(config.fork_version(ForkName::Gloas), [7, 0, 0, 0]);
+        assert_eq!(config.fork_version(ForkName::Gloas), [8, 0, 0, 0]);
 
-        let no_version = complete_spec(&[("GLOAS_FORK_EPOCH", "500000")]);
+        let mut no_version = unscheduled.clone();
+        no_version["GLOAS_FORK_EPOCH"] = serde_json::Value::String("500000".into());
         let err = config_from_spec_response(&no_version).expect_err("must reject");
         assert!(err.to_string().contains("GLOAS_FORK_VERSION"), "got {err}");
     }

@@ -17,9 +17,9 @@ use ethlambda_types::{
     block::SignedBlock,
     primitives::H256,
 };
-use spawned_concurrency::error::ActorError;
+pub use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
-use spawned_concurrency::protocol;
+use spawned_concurrency::{Response, protocol};
 
 pub mod sync;
 
@@ -495,6 +495,40 @@ impl AggregateArrival {
 
 // --- Protocol: RPC -> P2P ---
 
+/// What gossipsub did with a publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// Handed to at least one peer.
+    Published,
+    /// Refused as a duplicate. A message's id is its topic and payload alone,
+    /// and gossipsub keeps the id of every message it sent to a peer or
+    /// received from one for its duplicate cache's lifetime (`seen_ttl`, two
+    /// epochs on the beacon wire), refusing to publish it again until then. So
+    /// this very message went out from this node earlier, or a peer sent it
+    /// here: it cannot be sent again, and that is not this publish failing.
+    /// (An earlier publish that found every peer's queue full left its id
+    /// there too, so its retry also lands here although no peer got it, and so
+    /// does a message a peer sent here that this node never relayed. The
+    /// network actor answers either duplicate of a sync committee message or
+    /// contribution with [`Self::Failed`], and with this only one it knows it
+    /// sent or relayed.)
+    Duplicate,
+    /// Not handed to any peer, with the reason for the log: no peer is
+    /// subscribed to the topic (`NoPeersSubscribedToTopic`, in which case
+    /// gossipsub keeps no trace of the message and a later publish of it can
+    /// still go out), every recipient's queue was full (gossipsub keeps the
+    /// id then, see [`Self::Duplicate`]), the message is too large, or the
+    /// adapter is gone.
+    Failed(String),
+}
+
+impl PublishOutcome {
+    /// Whether no peer was handed the message, so it is still owed a publish.
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
 /// What the Beacon API asks of the network.
 ///
 /// A protocol of its own rather than more methods on [`BlockChainToP2P`]:
@@ -555,12 +589,51 @@ pub trait RpcToP2P: Send + Sync {
         subnet_ids: Vec<u64>,
         message: SyncCommitteeMessage,
     ) -> Result<(), ActorError>;
+    /// [`Self::publish_sync_committee_message`], answering with what gossipsub
+    /// did with the message on each of `subnet_ids`.
+    ///
+    /// The network actor settles the publish in the node's sync committee pool
+    /// (`SyncCommitteePool::settle_message_publish`) before it answers, so the
+    /// message is marked seen where the network has it and owed a publish where
+    /// it does not whatever becomes of the caller: one that stops waiting, as
+    /// the request's timeout makes it, leaves it as it found it.
+    ///
+    /// The default is for an implementation with no gossipsub to ask, such as a
+    /// test's recorder: what it takes counts as published, and its caller is
+    /// the one to settle it.
+    fn publish_sync_committee_message_reporting(
+        &self,
+        subnet_ids: Vec<u64>,
+        message: SyncCommitteeMessage,
+    ) -> Response<Vec<(u64, PublishOutcome)>> {
+        let published = subnet_ids
+            .iter()
+            .map(|&subnet_id| (subnet_id, PublishOutcome::Published))
+            .collect();
+        Response::ready(
+            self.publish_sync_committee_message(subnet_ids, message)
+                .map(|()| published),
+        )
+    }
     /// Gossip one signed contribution on `sync_committee_contribution_and_proof`,
     /// and mark it seen. Checked by the caller.
     fn publish_sync_committee_contribution(
         &self,
         contribution: SignedContributionAndProof,
     ) -> Result<(), ActorError>;
+    /// [`Self::publish_sync_committee_contribution`], answering with what
+    /// gossipsub did with it, settled in the pool before that as
+    /// [`Self::publish_sync_committee_message_reporting`]'s is. The default is
+    /// that method's too.
+    fn publish_sync_committee_contribution_reporting(
+        &self,
+        contribution: SignedContributionAndProof,
+    ) -> Response<PublishOutcome> {
+        Response::ready(
+            self.publish_sync_committee_contribution(contribution)
+                .map(|()| PublishOutcome::Published),
+        )
+    }
     /// Join sync committee subnets until the paired epoch (exclusive), so a
     /// validator client's committee members can publish on them and its
     /// aggregators hear their subcommittee. `(subnet_id, until_epoch)` pairs.
@@ -628,8 +701,8 @@ pub struct AdvertisedMetaData {
     /// `syncnets`: the sync committee subnets this node serves.
     pub syncnets: Vec<u8>,
     /// `custody_group_count`: how many custody groups this node advertises
-    /// (`MetaData` v3), the same count as its ENR's `cgc` until validator
-    /// custody raises it at runtime.
+    /// (`MetaData` v3). Its ENR's `cgc` carries the same count, and follows it
+    /// when validator custody raises it at runtime.
     pub custody_group_count: u64,
 }
 

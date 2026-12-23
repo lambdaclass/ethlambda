@@ -470,7 +470,8 @@ mod tests {
             .signed_execution_payload_bid
             .message
             .blob_kzg_commitments
-            .push(KzgCommitment::default());
+            .push(KzgCommitment::default())
+            .unwrap();
         let block_root = block.message.hash_tree_root();
         let block = SignedBeaconBlock::Gloas(block);
 
@@ -479,7 +480,8 @@ mod tests {
             .message
             .execution_requests
             .builder_exits
-            .push(Default::default());
+            .push(Default::default())
+            .unwrap();
 
         let envelope = containers::SignedExecutionPayloadEnvelope::from(envelope);
         let request = gloas_new_payload_request(&block, &envelope)
@@ -510,7 +512,8 @@ mod tests {
         let mut requests = containers::heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(chain::registration_request(&anchor.state, 0xa4));
+            .push(chain::registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let link = chain::build_on(&anchor.state, Parent::Empty, requests);
 
         let request = gloas_new_payload_request(&link.block, &link.envelope)

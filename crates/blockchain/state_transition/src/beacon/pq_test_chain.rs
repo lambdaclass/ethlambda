@@ -629,7 +629,8 @@ pub fn attestations(
         let committee = epoch_committees
             .committee(data.slot, committee_index)
             .expect("a committee of the slot");
-        let mut bits = gloas::AggregationBits::with_length(committee.len());
+        let mut bits = gloas::AggregationBits::with_length(committee.len())
+            .expect("a committee fits a slot's validators");
         let mut attesters: Vec<ValidatorIndex> = Vec::new();
         for (position, member) in committee.iter().enumerate() {
             if attests(*member) {
@@ -2097,7 +2098,7 @@ mod tests {
         assert_eq!(fork_choice::get_head(&mut store, &config).unwrap(), root);
 
         let vote = Attestation::Gloas(gloas::Attestation {
-            aggregation_bits: gloas::AggregationBits::with_length(1),
+            aggregation_bits: gloas::AggregationBits::with_length(1).unwrap(),
             data: crate::beacon::containers::AttestationData {
                 slot: fork_epoch * spe - 1,
                 beacon_block_root: root,

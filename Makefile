@@ -31,9 +31,10 @@ lint: inert-paths-check prost-limit-check ## 🔍 Run clippy on all workspace cr
 # - Each macro line plus the two after it, which catches the form rustfmt
 #   produces for a long path: `include_str!(` with the path on the next line. A
 #   path assembled further away (`concat!` across many lines) or a file opened
-#   at run time still gets past it; CLAUDE.md ("Docs-only changes skip CI")
-#   states the rule for those. A line after the macro that is not its path (a
-#   comment naming `docs/`, say) can match too: a false positive, see below.
+#   at run time still gets past it; docs/development.md ("Docs-only changes
+#   skip CI") states the rule for those. A line after the macro that is not its
+#   path (a comment naming `docs/`, say) can match too: a false positive, see
+#   below.
 # - Only the source lines are matched (`grep -h`), not the file name grep would
 #   put in front of each, so a `.rs` file that itself lives under a `docs/`
 #   directory is not a hit for its own path. The second scan, run only on a

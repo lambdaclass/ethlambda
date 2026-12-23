@@ -3353,7 +3353,8 @@ mod tests {
                 validator_pubkey: BlsPubkey([0x99; 48]),
                 pq_data: pq_data(9),
                 sweep_threshold: 0,
-            });
+            })
+            .unwrap();
         let mut pre = heze_before_the_upgrade(FORK_EPOCH);
         let block_hash = ExecutionBlockHash::repeat_byte(0x5f);
         pre.latest_execution_payload_bid = gloas::ExecutionPayloadBid {
@@ -3398,9 +3399,12 @@ mod tests {
         });
 
         let mut with_exit = pq::ExecutionRequests::from(requests.clone());
-        with_exit.voluntary_exits.push(pq::VoluntaryExitRequest {
-            pubkey: XmssPubkey([1; 40]),
-        });
+        with_exit
+            .voluntary_exits
+            .push(pq::VoluntaryExitRequest {
+                pubkey: XmssPubkey([1; 40]),
+            })
+            .unwrap();
         assert!(matches!(
             process(with_exit),
             Err(Error::SpecAssert(
@@ -3410,7 +3414,8 @@ mod tests {
         let mut with_threshold = pq::ExecutionRequests::from(requests);
         with_threshold
             .sweep_thresholds
-            .push(pq::SetSweepThresholdRequest::default());
+            .push(pq::SetSweepThresholdRequest::default())
+            .unwrap();
         assert!(matches!(
             process(with_threshold),
             Err(Error::SpecAssert(

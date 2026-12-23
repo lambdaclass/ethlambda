@@ -1,0 +1,16 @@
+# Planted bug: a covered submission, which publishes nothing, is reported on the event stream
+# Invariant: API-008
+# Expect: beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream
+diff --git a/crates/net/rpc/src/beacon/sync_committee.rs b/crates/net/rpc/src/beacon/sync_committee.rs
+--- a/crates/net/rpc/src/beacon/sync_committee.rs
++++ b/crates/net/rpc/src/beacon/sync_committee.rs
+@@ -738,6 +738,9 @@ async fn publish_contributions(
+                         %slot, aggregator,
+                         "A submitted sync contribution's bits are all held already; not publishing it"
+                     );
++                    emit_accepted(events, GossipEventKind::ContributionAndProof, || {
++                        GossipEvent::ContributionAndProof(Box::new(signed))
++                    });
+                     return None;
+                 }
+                 Ok(Some((attempt, publish))) => {

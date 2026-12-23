@@ -38,7 +38,7 @@
 //!   behaviorally different) and `process_deposit` (behaviorally different:
 //!   a deposit is queued rather than credited) as its own functions from
 //!   there on. `attester_slashing`'s container changes shape again at gloas
-//!   (EIP-7688's unbounded `AttestingIndices`), so gloas gets its own
+//!   (EIP-7688's progressive `AttestingIndices`), so gloas gets its own
 //!   transcription too, not behaviorally different either.
 //! - `attestation` needs both. The container
 //!   ([`phase0::Attestation`]) is the one phase0, altair, bellatrix, capella,
@@ -399,7 +399,7 @@ fn run(
                     })
                     .map(|_reward| ())
             }
-            // Gloas reshapes the container a third time (EIP-7688's unbounded
+            // Gloas reshapes the container a third time (EIP-7688's progressive
             // `AttestingIndices`) and modifies the function again (the new
             // `parent_slot` argument and the builder-payment weight
             // accounting, EIP-7732), so this reads the case's own `meta.yaml`
@@ -455,7 +455,7 @@ fn run(
                 )
                 .map(|_reward| ())
             }
-            // Gloas's container widens again (EIP-7688's unbounded
+            // Gloas's container changes again (EIP-7688's progressive
             // `AttestingIndices`); the function is still not behaviorally
             // modified, only transcribed against gloas's own type.
             // Heze keeps gloas's container and function.

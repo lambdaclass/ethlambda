@@ -1528,7 +1528,9 @@ pub fn get_ancestor(index: &HashMap<Root, (Slot, Root)>, root: Root, slot: Slot)
 /// The specification has no use for that root, so [`get_ancestor`] drops it.
 /// A caller asking *why* the walk failed does: `LiveChain` loses rows both to
 /// finality pruning and to `invalidate_subtree`, and the missing block's own
-/// slot is what tells the two apart (see `gossip::finalized_ancestry`).
+/// slot is what tells the two apart. `gossip::finalized_ancestry` asks that
+/// of `Store::live_chain_ancestor`, the same walk by point reads, which a
+/// gossip rule takes so that one message never costs a scan of every row.
 pub fn get_ancestor_or_missing(
     index: &HashMap<Root, (Slot, Root)>,
     root: Root,
@@ -7178,7 +7180,7 @@ mod tests {
     use crate::beacon::helpers::accessors;
     use crate::beacon::helpers::misc::compute_signing_root;
     use crate::beacon::helpers::test_state;
-    use crate::beacon::primitives::BlsSignature;
+    use crate::beacon::primitives::{BlsSignature, Uint256};
 
     /// A store backed by a fresh in-memory backend, with every checkpoint at
     /// its default (genesis) value and no anchor block or state written.
@@ -7451,6 +7453,40 @@ mod tests {
         state.validator_mut(8).expect("registered").exit_epoch = epoch;
         state.apply_pending_mutations();
         state
+    }
+
+    /// The proof-of-work genesis block has no parent to look up, so it is a
+    /// terminal block on its own difficulty alone (consensus-specs #5952).
+    #[test]
+    fn a_merge_block_may_build_on_the_pow_genesis_block() {
+        let mut store = empty_store();
+        let mut config = Config::mainnet();
+        let ttd = 100;
+        config.terminal_total_difficulty = Uint256::from_u128(ttd);
+        let mut accepts = |hash: u8, parent_hash: Root, total_difficulty: u128| {
+            insert_pow_block(
+                &mut store,
+                PowBlock {
+                    block_hash: Root::repeat_byte(hash),
+                    parent_hash,
+                    total_difficulty: Uint256::from_u128(total_difficulty),
+                },
+            );
+            let mut body = bellatrix::BeaconBlockBody::empty();
+            body.execution_payload.parent_hash = Root::repeat_byte(hash);
+            let block = bellatrix::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body,
+            };
+            validate_merge_block(&store, &block, &config).is_ok()
+        };
+        assert!(accepts(1, Root::ZERO, ttd));
+        assert!(!accepts(2, Root::ZERO, ttd - 1));
+        // Any other block still needs its parent.
+        assert!(!accepts(3, Root::repeat_byte(9), ttd));
     }
 
     /// `compute_weights` is the specification's `get_weight` for every root at

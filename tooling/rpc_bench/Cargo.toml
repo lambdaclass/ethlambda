@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 authors = ["LambdaClass"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "Open-loop Beacon API, SSE and parity load generator for ethlambda"
 
 # Standalone workspace: the tool talks to a node over the wire and shares no code

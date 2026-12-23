@@ -1,0 +1,15 @@
+# Planted bug: a lean chain's config carries mainnet's gas limit schedule
+# Invariant: CFG-001
+# Expect: beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets
+diff --git a/crates/common/types/src/beacon/config.rs b/crates/common/types/src/beacon/config.rs
+index 621966f30..fe0a3d64b 100644
+--- a/crates/common/types/src/beacon/config.rs
++++ b/crates/common/types/src/beacon/config.rs
+@@ -1674,7 +1674,6 @@ impl Config {
+             izar_fork_epoch: IzarForkEpoch(constants::FAR_FUTURE_EPOCH),
+             // Mainnet's entry is at its gloas epoch, which this config never
+             // reaches.
+-            gas_limit_schedule: GasLimitSchedule::default(),
+             ..Config::mainnet()
+         }
+     }

@@ -632,6 +632,7 @@ are its own.
     `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added, as the specification's
     `is_future_epoch` does at both forks, so the window opens and closes 500 ms
     before each fork's first slot (`operations::attester_slashings_disabled`).
+    It is read when a slashing arrives and again when its checks finish.
 - **What it changes:**
   - `on_block` fails for a subject block whose body carries an attester
     slashing, before the parent lookup and before the state transition, so
@@ -965,6 +966,27 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
 
+## Range answers with something left out are taken
+
+- **The specification:** fulu `p2p-interface.md`,
+  "DataColumnSidecarsByRange": a server MUST include every requested sidecar
+  of each block it includes any of. Gloas `p2p-interface.md`,
+  "ExecutionPayloadEnvelopesByRange": a server answers with the payloads of the
+  chain defined by its head, each of which builds on the one before it.
+- **ethlambda, as a client:** a range answer over its request's count, out of
+  order, carrying a repeated or unrequested item, or naming one block at two
+  slots is refused whole, as the specification allows it none of these. One
+  that leaves out some of a block's requested columns is taken, and so is one
+  whose neighbouring envelopes do not build on one another, which is only
+  logged (`req_resp/envelope_client.rs`, `unlinked_neighbours`).
+- **Why:** an item left out cannot harm this node. Every sidecar and envelope
+  is checked on its own against its block, and what is missing is asked for by
+  root, of other peers. An honest server can leave one out: a column its
+  custody set does not hold yet, or an envelope whose row was deleted after the
+  answer was planned, which this node's own server passes over.
+- **Consequence:** a peer that withholds part of a range costs by-root
+  lookups, not the rest of its answer.
+
 ## `forkchoiceUpdated` for a gloas head
 
 - The head hash follows the head node: `bid.block_hash` for a FULL head,
@@ -1020,7 +1042,7 @@ message's slot and the signing domain from the config's fork schedule.
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
   since neither is the sender's fault.
 
-## Sync committee subnets are joined on request, immediately, and advertised in MetaData only
+## Sync committee subnets are joined on request, immediately
 
 - **Specification:** `validator.md` ("Sync committee subnet stability") has a
   validator join its subnets a random 1 to `SYNC_COMMITTEE_SUBNET_COUNT` epochs
@@ -1031,11 +1053,13 @@ message's slot and the signing domain from the config's fork schedule.
   `until_epoch` (exclusive) clamped to the end of the next period. The node
   never subscribes without a request, because validating every subnet would
   cost each follower up to `SYNC_COMMITTEE_SIZE` BLS verifications a slot.
-  `syncnets` appears in MetaData, never in the ENR: the served record can be
-  edited at runtime (`discovery::LocalEnrWriter` moves `eth2` at a fork
-  boundary), but nothing writes the subscription set to it yet. Peers
-  therefore find this node's sync subnets by chance, while
-  publishing still reaches the mesh, because a joined subnet is subscribed.
+  What is joined is advertised as the specification asks: MetaData's
+  `syncnets` and the ENR's `syncnets` entry carry the same bits, and
+  `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record
+  whenever a subnet is joined or left, so peers looking for a sync subnet
+  through discovery find this node while it is on it. Only the timing
+  departs: a subnet nobody requested is never joined or advertised ahead of
+  its period.
 - The `sync_committee_contribution_and_proof` topic is the exception: it is
   subscribed under every digest and always validated, and accepted
   contributions are relayed and pooled for block production.

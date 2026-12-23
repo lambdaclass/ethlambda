@@ -19,11 +19,10 @@ use axum::{
 };
 use ethlambda_state_transition::beacon::helpers::gloas::get_ptc;
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::{containers::GloasFamily, primitives::Slot};
+use ethlambda_types::beacon::containers::GloasFamily;
 use libssz::SszEncode as _;
-use serde::Deserialize;
 
-use crate::beacon::{ApiError, accepted_encoding, admission::RpcAdmission};
+use crate::beacon::{ApiError, accepted_encoding, admission::RpcAdmission, query_u64};
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 use crate::shared::state_id::{ResolvedState, resolve};
 
@@ -57,21 +56,18 @@ async fn load_gloas(
     Ok(resolved)
 }
 
-#[derive(Debug, Deserialize)]
-struct PtcQuery {
-    slot: Option<String>,
-}
-
 /// `GET /eth/v1/beacon/states/{state_id}/ptc`.
 ///
 /// The committee comes from the state's cached `ptc_window` through
 /// `get_ptc`, so the slot's epoch must be the state's previous, current or
-/// lookahead epoch, and at or past the gloas fork; any other slot is a `400`.
+/// lookahead epoch, and at or past the gloas fork; any other slot is a `400`,
+/// and so is a `slot` that is not one unsigned decimal named once
+/// ([`query_u64`]).
 /// The SSZ form is `Container{slot, validators: Vector[ValidatorIndex,
 /// PTC_SIZE]}`, both fixed-size, so its bytes are the two encodings in order.
 async fn get_state_ptc(
     Path(state_id): Path<String>,
-    Query(query): Query<PtcQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
@@ -80,10 +76,9 @@ async fn get_state_ptc(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    let slot = match query.slot.as_deref().map(str::parse::<Slot>) {
-        None => None,
-        Some(Ok(slot)) => Some(slot),
-        Some(Err(_)) => return ApiError::BadRequest("invalid slot").into_response(),
+    let slot = match query_u64(&pairs, "slot") {
+        Ok(slot) => slot,
+        Err(err) => return err.into_response(),
     };
     let resolved = match load_gloas(&store, admission, &state_id).await {
         Ok(found) => found,
@@ -247,6 +242,7 @@ mod tests {
         }
         let response = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .oneshot(request.body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -299,6 +295,29 @@ mod tests {
             let (status, _, _) = get(store.clone(), uri, None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
         }
+    }
+
+    /// `slot` is one unsigned decimal when given: a sign, a repeat or an
+    /// empty value is a `400` in the Beacon API's error shape, where the
+    /// same slot named plainly is answered.
+    #[tokio::test]
+    async fn a_ptc_slot_is_one_unsigned_decimal() {
+        let (store, state) = gloas_store();
+        let slot = state.slot();
+        for query in [
+            format!("?slot=+{slot}"),
+            format!("?slot=%2B{slot}"),
+            format!("?slot={slot}&slot={slot}"),
+            "?slot=".to_string(),
+        ] {
+            let uri = format!("/eth/v1/beacon/states/head/ptc{query}");
+            let (status, _, body) = get(store.clone(), &uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(json(&body)["code"], 400, "{uri}");
+        }
+        let uri = format!("/eth/v1/beacon/states/head/ptc?slot={slot}");
+        let (status, _, _) = get(store, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

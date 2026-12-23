@@ -1,0 +1,22 @@
+# Planted bug: a column range answer may name one block at two slots
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..569e09c6 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4469,14 +4469,6 @@ fn check_column_range_answer(
+             if has_gloas {
+                 earlier_blocks.insert(previous.block_root());
+             }
+-            if let DataColumnSidecar::Gloas(next) = next
+-                && earlier_blocks.contains(&next.beacon_block_root)
+-            {
+-                return Err(format!(
+-                    "block {} at slot {next_slot} and at an earlier one",
+-                    next.beacon_block_root
+-                ));
+-            }
+             continue;
+         }
+         if !same_block(previous, next) {

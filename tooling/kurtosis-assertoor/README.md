@@ -66,7 +66,8 @@ The workflow rewrites the ethlambda images with `yq`, runs the battery, and alwa
 uploads the enclave dump and assertoor results (`enclave-dump-<run id>`) before
 removing the enclave. The Commit-Boost check below runs on its own runner, next
 to assertoor when both run. A failure on `main` posts the commit, each failed
-battery with its failed tests or unmet conditions, and the run URL to Slack.
+battery with its failed tests or unmet conditions, and the run URL to Slack;
+a pass on `main` posts a one-line notice.
 
 ## Minimal-preset batteries
 

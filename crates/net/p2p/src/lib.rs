@@ -42,7 +42,7 @@ use std::{
 use either::Either;
 use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
-    P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
+    P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
     block_chain_to_p2p::{
         BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
         PublishAttestation, PublishBlock,
@@ -51,8 +51,9 @@ use ethlambda_network_api::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
         PublishBeaconOperation, PublishExecutionPayloadBid, PublishExecutionPayloadEnvelope,
         PublishPayloadAttestationMessage, PublishPqAttestation, PublishProposerPreferences,
-        PublishSyncCommitteeContribution, PublishSyncCommitteeMessage, SubscribeAttestationSubnets,
-        SubscribeSyncCommitteeSubnets,
+        PublishSyncCommitteeContribution, PublishSyncCommitteeContributionReporting,
+        PublishSyncCommitteeMessage, PublishSyncCommitteeMessageReporting,
+        SubscribeAttestationSubnets, SubscribeSyncCommitteeSubnets,
     },
 };
 use ethlambda_state_transition::beacon::aggregate::max_aggregates_per_slot;
@@ -85,7 +86,6 @@ use libp2p::{
     gossipsub::{MessageAuthenticity, ValidationMode},
     identity::{Keypair, PublicKey, secp256k1},
     multiaddr::Protocol,
-    request_response::OutboundRequestId,
     swarm::{ConnectionError, ConnectionId, NetworkBehaviour, SwarmEvent},
 };
 use sha2::Digest;
@@ -108,7 +108,7 @@ use crate::{
             on_dial_denied, report_connection_closed, report_peer_connected,
             report_peer_disconnected, save_served_enr, save_served_enr_on_tick,
         },
-        enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
+        enr::{EnrEndpoints, dialable_port, read_public_key},
         spawn_discovery,
     },
     gossipsub::{
@@ -119,8 +119,8 @@ use crate::{
     lean::{messages::Status, protocols::MAX_REQUEST_BLOCKS},
     peer_lifecycle::PeerLifecycles,
     req_resp::{
-        Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, ReqRespEvent, Request, build_status,
-        fetch_block_from_peer, fetch_data_columns_from_peer, fetch_envelope_from_peer,
+        Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, Request, build_status, fetch_block_from_peer,
+        fetch_data_columns_from_peer, fetch_envelope_from_peer,
         handlers::{ColumnReport, columns_custodied_by, resume_range_batch_held_for_custody},
     },
     swarm_adapter::{DialDenial, SwarmHandle},
@@ -610,17 +610,15 @@ pub(crate) enum PendingRequestKind {
 /// Splitting one shared `request_response::Behaviour` into one per protocol
 /// (see [`ReqResp`]'s doc comment) gives each field its own
 /// `OutboundRequestId` sequence, starting at 1: two different protocols can
-/// now legitimately mint the same numeric id for two unrelated requests. A
-/// bare `OutboundRequestId` is therefore no longer a safe map key on its own,
-/// and every place that names one names this alongside it instead, forming
-/// [`ReqRespRequestId`].
+/// mint the same numeric id for two unrelated requests. The swarm adapter
+/// therefore keys libp2p's ids by this too when it pairs them with its own
+/// ([`RequestId`]), and [`ReqRespRequestId`] carries it beside the adapter's.
 ///
 /// One variant per field, sharing that field's name so the two stay easy to
-/// line up by eye; [`crate::swarm_adapter::execute_command`] matches
-/// exhaustively on this to choose which field actually sends, and
-/// [`handle_behaviour_event`] matches exhaustively on the derived
-/// `ReqRespEvent` to tag every inbound event with the variant that produced
-/// it. Public because [`request_beacon_block_by_root`] and
+/// line up by eye; `swarm_adapter::send_on_swarm` matches exhaustively on this
+/// to choose which field actually sends, and [`req_resp::ReqRespEvent::into_tagged`]
+/// matches exhaustively on the derived `ReqRespEvent` to tag every event with
+/// the variant that produced it. Public because [`request_beacon_block_by_root`] and
 /// [`request_beacon_blocks_by_range`] carry a [`ReqRespRequestId`] in their
 /// return type and are themselves public, for the reason their own doc
 /// comments give.
@@ -645,16 +643,22 @@ pub enum ReqRespProtocol {
     ExecutionPayloadEnvelopesByRoot,
 }
 
-/// An outbound request id, namespaced by the protocol it was sent on.
-///
-/// See [`ReqRespProtocol`] for why the protocol has to be carried alongside
-/// the id rather than trusted to be unique on its own now that each protocol
-/// has its own `Behaviour` field and so its own id sequence.
+/// An outbound request's id, with the protocol it was sent on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReqRespRequestId {
     pub protocol: ReqRespProtocol,
-    pub id: OutboundRequestId,
+    pub id: RequestId,
 }
+
+/// The id the swarm adapter gives an outbound request when it takes it.
+///
+/// Not libp2p's `OutboundRequestId`, which libp2p mints only when the request
+/// is handed to it: a request may first wait for a free place under
+/// `MAX_CONCURRENT_REQUESTS` (see `req_resp::request_gate`), and its caller
+/// needs the id at once. The adapter pairs the two when the request goes out,
+/// and reports every end under this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(pub(crate) u64);
 
 /// How long the store's head has stayed where it is while blocks were being
 /// handed over above it, as the once-a-slot refresh timer sees it; see
@@ -1296,6 +1300,26 @@ pub enum SwarmBuildError {
     Subscription(#[from] libp2p::gossipsub::SubscriptionError),
 }
 
+/// Why [`P2P::spawn`] could not start the P2P layer. Every variant is fatal
+/// at startup.
+#[derive(Debug, thiserror::Error)]
+pub enum SpawnError {
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    /// The beacon `MetaData` sequence number recorded in the data directory
+    /// could not be read or does not decode, or this start's own number could
+    /// not be recorded. Starting anyway could serve a number below one peers
+    /// hold, which Prysm counts against the node, so the start is refused and
+    /// the row left as it was. See
+    /// [`beacon::BeaconWire::resume_metadata_seq_number`].
+    #[error(
+        "could not resume the MetaData sequence number from the data directory's \
+         p2p_metadata_seq_number row (left as it was; a corrupt row means the data directory \
+         is damaged): {0}"
+    )]
+    MetadataSeqNumber(#[source] ethlambda_storage::Error),
+}
+
 /// Gossipsub's target mesh size, the spec's `D`. Named because beacon peer
 /// scoring sizes its first-delivery caps by it; see
 /// [`beacon::scoring::ScoreSettings`].
@@ -1832,6 +1856,10 @@ impl P2P {
     /// published mainnet bootnode ENRs carry no `quic` entry, so none of them
     /// is statically dialable. Opt-in on lean, where nothing else speaks discv5
     /// and co-located devnet nodes would otherwise all claim one UDP port.
+    ///
+    /// On beacon, the `MetaData` sequence number is resumed from `store`
+    /// before anything else ([`beacon::BeaconWire::resume_metadata_seq_number`]);
+    /// a record that cannot be read or written is [`SpawnError::MetadataSeqNumber`].
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         mut built: BuiltSwarm,
@@ -1842,7 +1870,15 @@ impl P2P {
         builder_market: SharedBuilderMarket,
         sync_committee_pool: SharedSyncCommitteePool,
         gossip_events: Option<Arc<dyn GossipEventSink>>,
-    ) -> Result<P2P, DiscoveryError> {
+    ) -> Result<P2P, SpawnError> {
+        // First, before discovery or the swarm starts, so no peer is answered
+        // under a number a previous run of this directory may have passed,
+        // and a record that cannot be read or written refuses the start
+        // before anything is bound or spawned.
+        if let Wire::Beacon(wire) = &mut built.wire {
+            wire.resume_metadata_seq_number(&store)
+                .map_err(SpawnError::MetadataSeqNumber)?;
+        }
         let (discovery, local_enr) = match discovery {
             Some(config) => {
                 let lookup_target = lookup_target(&built.wire, config.target_peers);
@@ -1869,11 +1905,6 @@ impl P2P {
                 (None, None)
             }
         };
-        // Before the swarm is first polled, below, so no peer is answered
-        // under a number a previous run of this directory may have passed.
-        if let Wire::Beacon(wire) = &mut built.wire {
-            wire.resume_metadata_seq_number(&store);
-        }
         let (swarm_stream, swarm_handle) =
             swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
 
@@ -1946,11 +1977,13 @@ impl P2P {
                 backbone_attestation_subnets,
             )),
             seen_operations: SeenOperations::default(),
-            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY),
+            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY)
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions: SeenSyncContributions::new(
                 SEEN_SYNC_AGGREGATORS_CAPACITY,
                 SEEN_SYNC_DATA_CAPACITY,
-            ),
+            )
+            .with_shared_pool(sync_committee_pool.clone()),
             gossip_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 GOSSIP_VALIDATION_PERMITS,
             )),
@@ -2080,9 +2113,10 @@ impl P2P {
     }
 }
 
-/// Message wrapper for swarm events. Not part of the protocol because
-/// `SwarmEvent` contains non-Clone types (e.g. `ResponseChannel`).
-pub(crate) struct WrappedSwarmEvent(SwarmEvent<BehaviourEvent>);
+/// Message wrapper for what the swarm adapter reports. Not part of the
+/// protocol because `SwarmEvent` contains non-Clone types (e.g.
+/// `ResponseChannel`).
+pub(crate) struct WrappedSwarmEvent(swarm_adapter::AdapterEvent);
 impl Message for WrappedSwarmEvent {
     type Result = ();
 }
@@ -2228,10 +2262,12 @@ pub struct P2PServer {
     /// credentials, so it is bounded by the registry.
     pub(crate) seen_operations: SeenOperations,
     /// Accepted `sync_committee_{subnet_id}` messages, by `(slot, validator
-    /// index, subnet)`.
+    /// index, subnet)`. A cache beside [`Self::sync_committee_pool`]'s own
+    /// record, which it reads first: the Beacon API admits there.
     pub(crate) seen_sync_messages: SeenSyncCommitteeMessages,
     /// Accepted `sync_committee_contribution_and_proof`s, by aggregator and by
-    /// the bits seen for `(slot, root, subcommittee)`.
+    /// the bits seen for `(slot, root, subcommittee)`. Beside the pool's
+    /// record, like [`Self::seen_sync_messages`].
     pub(crate) seen_sync_contributions: SeenSyncContributions,
     /// Permits for block and column stateful gossip checks in flight on
     /// blocking threads.
@@ -2827,7 +2863,7 @@ impl P2PServer {
     }
 
     /// A validator custody run's state read and computation, done off the
-    /// actor, came back.
+    /// actor, came back. A count it raised goes into the ENR at once.
     #[send_handler]
     async fn handle_validator_custody_computed(
         &mut self,
@@ -2837,6 +2873,7 @@ impl P2PServer {
         if let Wire::Beacon(wire) = &mut self.wire {
             beacon::validator_custody::finish(wire, &self.store, msg.epoch, msg.run);
         }
+        beacon::validator_custody::publish_enr_custody(self);
     }
 
     /// Re-ask the connected peers whose `Status` is an interval old, so the
@@ -2982,13 +3019,35 @@ impl Handler<SubscribeAttestationSubnets> for P2PServer {
 
 impl Handler<PublishSyncCommitteeMessage> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeMessage, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message);
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeMessageReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeMessageReporting,
+        _ctx: &Context<Self>,
+    ) -> Vec<(u64, PublishOutcome)> {
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await
     }
 }
 
 impl Handler<PublishSyncCommitteeContribution> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeContribution, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution);
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeContributionReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeContributionReporting,
+        _ctx: &Context<Self>,
+    ) -> PublishOutcome {
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await
     }
 }
 
@@ -3487,7 +3546,12 @@ impl P2PServer {
 
 impl Handler<WrappedSwarmEvent> for P2PServer {
     async fn handle(&mut self, msg: WrappedSwarmEvent, ctx: &Context<Self>) {
-        handle_swarm_event(self, msg.0, ctx).await;
+        match msg.0 {
+            swarm_adapter::AdapterEvent::Swarm(event) => handle_swarm_event(self, event, ctx).await,
+            swarm_adapter::AdapterEvent::Outbound(end) => {
+                req_resp::handle_outbound_end(self, end, ctx).await;
+            }
+        }
     }
 }
 
@@ -3859,33 +3923,7 @@ async fn handle_behaviour_event(
             return server.peer_left_topic(&peer_id, topic.as_str());
         }
         BehaviourEvent::Gossipsub(_) => return,
-        BehaviourEvent::ReqResp(event) => match event {
-            ReqRespEvent::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
-            ReqRespEvent::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
-            ReqRespEvent::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
-            ReqRespEvent::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
-            ReqRespEvent::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
-            ReqRespEvent::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
-            ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
-            ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
-            ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
-            ReqRespEvent::BeaconMetadataV4(e) => (ReqRespProtocol::BeaconMetadataV4, e),
-            ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
-            ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
-            ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
-            ReqRespEvent::DataColumnSidecarsByRange(e) => {
-                (ReqRespProtocol::DataColumnSidecarsByRange, e)
-            }
-            ReqRespEvent::DataColumnSidecarsByRoot(e) => {
-                (ReqRespProtocol::DataColumnSidecarsByRoot, e)
-            }
-            ReqRespEvent::ExecutionPayloadEnvelopesByRange(e) => {
-                (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
-            }
-            ReqRespEvent::ExecutionPayloadEnvelopesByRoot(e) => {
-                (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
-            }
-        },
+        BehaviourEvent::ReqResp(event) => event.into_tagged(),
     };
 
     req_resp::handle_req_resp_message(server, protocol, event, ctx).await;
@@ -4023,40 +4061,35 @@ fn parse_enr(enr_str: &str) -> Result<Bootnode, String> {
         .ok_or_else(|| "missing enr: prefix".to_string())?;
     let decoded = ethrex_common::base64::decode(stripped.as_bytes());
     let record = NodeRecord::decode(&decoded).map_err(|err| format!("RLP decode failed: {err}"))?;
-    let pairs = record.pairs();
 
-    // A record with no dialable `quic` entry is not an error: it may still
-    // advertise `tcp`, and even a record with neither is worth keeping as a
-    // discv5 seed. Keep it and let `build_swarm` skip it when it picks static
-    // dial targets.
-    let quic_port = read_quic_port(&record);
-
-    // An explicit `udp: 0` is no more reachable than a `quic: 0`, which
-    // `read_quic_port` already rejects. Reading it verbatim would seed discv5
-    // with a contact on a port nothing listens on.
-    let udp_port = pairs.udp_port.and_then(dialable_port);
-
-    // Same rule for `tcp`, the transport every published beacon-chain bootnode
-    // advertises and none of them pairs with a `quic` entry.
-    let tcp_port = read_tcp_port(pairs);
-
-    let public_key = read_public_key(pairs)
+    let public_key = read_public_key(record.pairs())
         .ok_or_else(|| "node record missing or malformed public key".to_string())?;
 
-    let ip = read_ip(pairs).ok_or_else(|| "node record missing IP address".to_string())?;
-
-    // `quic`, `tcp` and `udp` are independently optional, but a record with none
-    // of them is reachable by nothing we speak: it can be neither dialed nor
-    // seeded. Drop it here rather than carry a contact no code path can use.
-    if quic_port.is_none() && tcp_port.is_none() && udp_port.is_none() {
-        return Err("node advertises none of quic, tcp, or udp".to_string());
+    let mut endpoints = EnrEndpoints::of(&record).iter().peekable();
+    if endpoints.peek().is_none() {
+        return Err("node record missing IP address".to_string());
     }
 
+    // A bootnode is kept at one address: IPv4 when the record names both, unless
+    // only the IPv6 one has a port.
+    //
+    // Its ports are independently optional. A record with no dialable `quic`
+    // entry is not an error: it may still advertise `tcp`, the transport every
+    // published beacon-chain bootnode advertises, and even a record with neither
+    // is worth keeping as a discv5 seed. Keep it and let `build_swarm` skip it
+    // when it picks static dial targets. But one with none of `quic`, `tcp` and
+    // `udp`, a `0` counting as none, is reachable by nothing we speak: it can be
+    // neither dialed nor seeded. Drop it here rather than carry a contact no
+    // code path can use.
+    let endpoint = endpoints
+        .find(|endpoint| endpoint.is_dialable() || endpoint.udp_port.is_some())
+        .ok_or_else(|| "node advertises none of quic, tcp, or udp".to_string())?;
+
     Ok(Bootnode {
-        ip,
-        quic_port,
-        tcp_port,
-        udp_port,
+        ip: endpoint.ip,
+        quic_port: endpoint.quic_port,
+        tcp_port: endpoint.tcp_port,
+        udp_port: endpoint.udp_port,
         public_key: public_key.into(),
         fork: crate::discovery::admission::record_fork(&record),
     })
@@ -4679,9 +4712,7 @@ pub(crate) mod test_support {
     /// its first event once nothing receives them, which takes the command
     /// channel down with it and leaves `send_request` racing a dead task.
     pub(crate) fn drain_swarm_events(
-        stream: impl futures::Stream<Item = libp2p::swarm::SwarmEvent<crate::BehaviourEvent>>
-        + Send
-        + 'static,
+        stream: impl futures::Stream<Item = crate::swarm_adapter::AdapterEvent> + Send + 'static,
     ) {
         use futures::StreamExt as _;
         tokio::spawn(async move {
@@ -4980,6 +5011,7 @@ pub(crate) mod test_support {
             .wire
             .beacon()
             .map_or(0, |beacon| beacon.attestation_subnets.len());
+        let sync_committee_pool = crate::SharedSyncCommitteePool::default();
 
         P2PServer {
             swarm_handle,
@@ -5062,12 +5094,14 @@ pub(crate) mod test_support {
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncContributions::new(
                     crate::SEEN_SYNC_AGGREGATORS_CAPACITY,
                     crate::SEEN_SYNC_DATA_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             sync_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::SYNC_VALIDATION_PERMITS,
             )),
@@ -5079,7 +5113,7 @@ pub(crate) mod test_support {
             attester_slashing_validation_permits: std::sync::Arc::new(
                 tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
             ),
-            sync_committee_pool: Default::default(),
+            sync_committee_pool,
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
             parked_votes: Default::default(),
@@ -5179,6 +5213,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::req_resp::ReqRespEvent;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -5556,7 +5591,12 @@ mod tests {
                 assert_eq!(outcome, swarm_adapter::DialOutcome::Queued);
                 // Closed as soon as it is up, the first time.
                 loop {
-                    match events.next().await.expect("the swarm runs") {
+                    let swarm_adapter::AdapterEvent::Swarm(event) =
+                        events.next().await.expect("the swarm runs")
+                    else {
+                        continue;
+                    };
+                    match event {
                         SwarmEvent::ConnectionEstablished { connection_id, .. } => {
                             connections.push(connection_id);
                             if connections.len() == 2 {
@@ -5760,6 +5800,100 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), connected)
             .await
             .expect("the bootnode is reached within the timeout");
+    }
+
+    /// A beacon data directory's store over `backend`, as a start finds it
+    /// when `P2P::spawn` runs.
+    fn beacon_store_on(backend: Arc<dyn ethlambda_storage::StorageBackend>) -> Store {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        Store::init_beacon(
+            backend,
+            config.genesis_time,
+            config,
+            H256::ZERO,
+            ethlambda_types::checkpoint::Checkpoint::default(),
+            0,
+        )
+    }
+
+    /// A beacon node started on `store` the way the binary starts one, with
+    /// discovery off.
+    async fn spawn_beacon_node(store: Store) -> Result<P2P, SpawnError> {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let built =
+            build_swarm(test_support::beacon_test_swarm_config(&config)).expect("swarm builds");
+        P2P::spawn(
+            built,
+            store,
+            HashMap::new(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            None,
+        )
+        .await
+    }
+
+    /// A started beacon node serves `MetaData` above the number its data
+    /// directory recorded, and has recorded what it serves, by the time
+    /// `P2P::spawn` returns: before any peer can be answered. Above rather
+    /// than one past, since the actor's first fork schedule step may already
+    /// have bumped it.
+    #[tokio::test]
+    async fn a_started_beacon_node_serves_metadata_above_the_recorded_number() {
+        use ethlambda_storage::backend::InMemoryBackend;
+
+        let store = beacon_store_on(Arc::new(InMemoryBackend::new()));
+        store.raise_p2p_metadata_seq_number(41).expect("writes");
+
+        let p2p = spawn_beacon_node(store.clone())
+            .await
+            .expect("the node starts");
+
+        let served = p2p
+            .local_metadata()
+            .expect("a beacon node serves MetaData")
+            .get()
+            .seq_number;
+        assert!(served > 41, "serves {served}");
+        let recorded = store
+            .p2p_metadata_seq_number()
+            .expect("the record reads")
+            .expect("a number is recorded");
+        assert!(recorded >= served, "records {recorded}, serves {served}");
+    }
+
+    /// A beacon node whose recorded `MetaData` sequence number does not
+    /// decode refuses to start, and leaves the row as it was.
+    #[tokio::test]
+    async fn a_beacon_node_refuses_to_start_on_a_corrupt_metadata_seq_number() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend, Table};
+
+        let key: &[u8] = b"p2p_metadata_seq_number";
+        let corrupt = vec![1, 2, 3];
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_store_on(Arc::clone(&backend));
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(key.to_vec(), corrupt.clone())];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+
+        let Err(err) = spawn_beacon_node(store).await else {
+            panic!("the node started on a corrupt MetaData sequence number");
+        };
+
+        assert!(
+            matches!(
+                err,
+                SpawnError::MetadataSeqNumber(ethlambda_storage::Error::CorruptMetadata(_))
+            ),
+            "{err}"
+        );
+        let view = backend.begin_read().expect("read view");
+        let row = view.get(Table::Metadata, key).expect("reads");
+        assert_eq!(row, Some(corrupt));
     }
 
     /// What `server` sent the swarm since the last call, as each request's
@@ -7205,43 +7339,14 @@ mod tests {
         }
 
         /// Every [`BehaviourEvent`] variant that carries a req/resp event,
-        /// tagged with the [`ReqRespProtocol`] that names it. A test-local
-        /// mirror of [`handle_behaviour_event`]'s own tagging match, kept
-        /// separate because that one needs a live `P2PServer` and this test
-        /// drives bare swarms.
+        /// tagged with the [`ReqRespProtocol`] that names it.
         fn tag_req_resp_event(
             event: BehaviourEvent,
         ) -> Option<(ReqRespProtocol, request_response::Event<Request, Response>)> {
             let BehaviourEvent::ReqResp(event) = event else {
                 return None;
             };
-            Some(match event {
-                ReqRespEvent::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
-                ReqRespEvent::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
-                ReqRespEvent::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
-                ReqRespEvent::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
-                ReqRespEvent::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
-                ReqRespEvent::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
-                ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
-                ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
-                ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
-                ReqRespEvent::BeaconMetadataV4(e) => (ReqRespProtocol::BeaconMetadataV4, e),
-                ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
-                ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
-                ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
-                ReqRespEvent::DataColumnSidecarsByRange(e) => {
-                    (ReqRespProtocol::DataColumnSidecarsByRange, e)
-                }
-                ReqRespEvent::DataColumnSidecarsByRoot(e) => {
-                    (ReqRespProtocol::DataColumnSidecarsByRoot, e)
-                }
-                ReqRespEvent::ExecutionPayloadEnvelopesByRange(e) => {
-                    (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
-                }
-                ReqRespEvent::ExecutionPayloadEnvelopesByRoot(e) => {
-                    (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
-                }
-            })
+            Some(event.into_tagged())
         }
 
         /// Answer whatever the listener actually decoded, so even a garbled,
@@ -7321,18 +7426,20 @@ mod tests {
                 head_root: Root::ZERO,
                 head_slot: 0,
             }));
-            let status_id = ReqRespRequestId {
-                protocol: ReqRespProtocol::BeaconStatusV1,
-                id: dialer
+            // Sent on the fields directly, as the adapter's `send_on_swarm`
+            // does, so the ids are libp2p's own.
+            let status_id = (
+                ReqRespProtocol::BeaconStatusV1,
+                dialer
                     .swarm
                     .behaviour_mut()
                     .req_resp
                     .beacon_status_v1
                     .send_request(&listener.local_peer_id, status),
-            };
-            let metadata_id = ReqRespRequestId {
-                protocol: ReqRespProtocol::BeaconMetadataV3,
-                id: dialer
+            );
+            let metadata_id = (
+                ReqRespProtocol::BeaconMetadataV3,
+                dialer
                     .swarm
                     .behaviour_mut()
                     .req_resp
@@ -7341,7 +7448,7 @@ mod tests {
                         &listener.local_peer_id,
                         Request::MetaData(protocols::METADATA_V3),
                     ),
-            };
+            );
 
             let (mut status_correct, mut metadata_correct) = (None, None);
             let drive = async {
@@ -7358,7 +7465,7 @@ mod tests {
                                     message: request_response::Message::Response { request_id, response },
                                     ..
                                 } => {
-                                    let id = ReqRespRequestId { protocol, id: request_id };
+                                    let id = (protocol, request_id);
                                     // Correct means both "answered" and
                                     // "answered with the payload shape this
                                     // id's own request expects": a response
@@ -7382,7 +7489,7 @@ mod tests {
                                     }
                                 }
                                 request_response::Event::OutboundFailure { request_id, .. } => {
-                                    let id = ReqRespRequestId { protocol, id: request_id };
+                                    let id = (protocol, request_id);
                                     if id == status_id {
                                         status_correct = Some(false);
                                     } else if id == metadata_id {
@@ -7890,6 +7997,83 @@ mod tests {
         assert!(
             bootnodes[0].as_discovery_node().is_none(),
             "a zero udp port must not become a discv5 seed"
+        );
+    }
+
+    /// The bootnode `parse_enrs` makes of a signed record holding `ip`, `ip6`,
+    /// `tcp`, `udp`, and `extra_ports` under their own keys.
+    fn bootnode_of(
+        ip: Option<Ipv4Addr>,
+        ip6: Option<std::net::Ipv6Addr>,
+        tcp_port: Option<u16>,
+        udp_port: Option<u16>,
+        extra_ports: &[(&[u8], u64)],
+    ) -> Option<Bootnode> {
+        let signer = ::secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut pairs = ethrex_p2p::types::NodeRecordPairs {
+            ip,
+            ip6,
+            tcp_port,
+            udp_port,
+            ..Default::default()
+        };
+        for (key, port) in extra_ports {
+            assert!(pairs.set_extra_int(key, *port));
+        }
+        let record = NodeRecord::from_pairs(1, &signer, pairs).unwrap();
+        parse_enrs(vec![record.enr_url().unwrap()]).pop()
+    }
+
+    #[test]
+    fn parse_enrs_reads_an_ipv6_records_ports_as_the_ipv6_ones() {
+        let v6: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let ports = |bootnode: &Bootnode| {
+            assert_eq!(bootnode.ip, IpAddr::from(v6));
+            (bootnode.tcp_port, bootnode.udp_port, bootnode.quic_port)
+        };
+
+        let own: [(&[u8], u64); 3] = [(b"tcp6", 9001), (b"udp6", 9000), (b"quic6", 9002)];
+        let bootnode = bootnode_of(None, Some(v6), None, None, &own).expect("kept");
+        assert_eq!(ports(&bootnode), (Some(9001), Some(9000), Some(9002)));
+        let peer_id = bootnode.peer_id();
+        assert_eq!(
+            bootnode_dial_addrs(&bootnode, peer_id),
+            [
+                format!("/ip6/2001:db8::7/udp/9002/quic-v1/p2p/{peer_id}"),
+                format!("/ip6/2001:db8::7/tcp/9001/p2p/{peer_id}"),
+            ]
+            .map(|addr| addr.parse::<Multiaddr>().unwrap())
+        );
+        let seed = bootnode.as_discovery_node().expect("seeds discv5");
+        assert_eq!((seed.ip, seed.udp_port), (v6.into(), 9000));
+
+        // Its own entries win over the shared ones, which fill in for a missing
+        // `tcp6` or `udp6`. Nothing fills in for a missing `quic6`.
+        let both = bootnode_of(None, Some(v6), Some(1), Some(2), &own).expect("kept");
+        assert_eq!(ports(&both), (Some(9001), Some(9000), Some(9002)));
+        let shared = bootnode_of(None, Some(v6), Some(1), Some(2), &[(b"quic", 3)]).expect("kept");
+        assert_eq!(ports(&shared), (Some(1), Some(2), None));
+
+        // So a record with `quic` alone names no port at its IPv6 address.
+        assert!(bootnode_of(None, Some(v6), None, None, &[(b"quic", 3)]).is_none());
+    }
+
+    #[test]
+    fn parse_enrs_keeps_a_dual_stack_record_at_the_address_it_can_reach() {
+        let v4 = Ipv4Addr::new(203, 0, 113, 7);
+        let v6: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let v6_ports: [(&[u8], u64); 2] = [(b"tcp6", 9001), (b"udp6", 9000)];
+
+        let bootnode = bootnode_of(Some(v4), Some(v6), Some(1), Some(2), &v6_ports).expect("kept");
+        assert_eq!(bootnode.ip, IpAddr::from(v4));
+        assert_eq!((bootnode.tcp_port, bootnode.udp_port), (Some(1), Some(2)));
+
+        // With no port for the IPv4 address there is nothing to reach there.
+        let bootnode = bootnode_of(Some(v4), Some(v6), None, None, &v6_ports).expect("kept");
+        assert_eq!(bootnode.ip, IpAddr::from(v6));
+        assert_eq!(
+            (bootnode.tcp_port, bootnode.udp_port),
+            (Some(9001), Some(9000))
         );
     }
 

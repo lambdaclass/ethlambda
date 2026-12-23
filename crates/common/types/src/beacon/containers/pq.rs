@@ -81,9 +81,9 @@ use super::shared::{
     HistoricalSummaries, JustificationBits, ProgressiveBalances, RandaoMixes, Slashings,
     StateRoots,
 };
-use crate::beacon::bounded_progressive::BoundedProgressiveList;
 use crate::beacon::constants::VRF_TREE_DEPTH;
 use crate::beacon::preset::{self, Const};
+use crate::beacon::preset_sized::PresetProgressiveList;
 use crate::beacon::preset_sized::PresetVector;
 use crate::beacon::primitives::{
     Bytes32, Bytes40, CommitteeIndex, Epoch, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
@@ -97,7 +97,7 @@ use crate::beacon::primitives::{
 /// The XMSS signatures of an attestation's participants, one per attester in
 /// the order of their validator indices (`XMSSSignatures`, limited to
 /// `MAX_VALIDATORS_PER_COMMITTEE * MAX_COMMITTEES_PER_SLOT`).
-pub type XmssSignatures = BoundedProgressiveList<XmssSignature, preset::MaxValidatorsPerSlot>;
+pub type XmssSignatures = PresetProgressiveList<XmssSignature, preset::MaxValidatorsPerSlot>;
 
 /// A slot's VRF secret, then its leaf's Merkle branch: the PQ fork's RANDAO
 /// reveal (`VRFProof`, `Vector[Bytes40, VRF_TREE_DEPTH + 1]`). A vector of
@@ -107,24 +107,24 @@ pub type VrfProof = SszVector<Bytes40, { VRF_TREE_DEPTH + 1 }>;
 /// The attestations a block carries (`Attestations`, `LIMIT =
 /// MAX_ATTESTATIONS_IZAR`).
 pub type Attestations =
-    BoundedProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_IZAR }>>;
+    PresetProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_IZAR }>>;
 /// The attester slashings a block carries (`AttesterSlashings`, `LIMIT =
 /// MAX_ATTESTER_SLASHINGS_IZAR`, which the presets disagree on).
 pub type AttesterSlashings =
-    BoundedProgressiveList<AttesterSlashing, preset::MaxAttesterSlashingsIzar>;
+    PresetProgressiveList<AttesterSlashing, preset::MaxAttesterSlashingsIzar>;
 /// The proposer slashings a block carries: gloas's bound, PQ's element.
 pub type ProposerSlashings =
-    BoundedProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
+    PresetProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
 
 /// The voluntary exit requests of one execution payload.
-pub type VoluntaryExitRequests = BoundedProgressiveList<
+pub type VoluntaryExitRequests = PresetProgressiveList<
     VoluntaryExitRequest,
     Const<{ preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize }>,
 >;
 
 /// The set-sweep-threshold requests of one execution payload
 /// (`SweepThresholdRequests`, Izar).
-pub type SweepThresholdRequests = BoundedProgressiveList<
+pub type SweepThresholdRequests = PresetProgressiveList<
     SetSweepThresholdRequest,
     Const<{ preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize }>,
 >;
@@ -132,7 +132,7 @@ pub type SweepThresholdRequests = BoundedProgressiveList<
 /// The validator indices of a core or an orbit (`AttestingSetIndices`,
 /// `LIMIT = ATTESTING_SET_LIMIT`).
 pub type AttestingSetIndices =
-    BoundedProgressiveList<ValidatorIndex, Const<{ preset::ATTESTING_SET_LIMIT }>>;
+    PresetProgressiveList<ValidatorIndex, Const<{ preset::ATTESTING_SET_LIMIT }>>;
 /// The attesting sets of the previous, current and next epochs, at the
 /// position of the epoch modulo `ATTESTING_SET_EPOCHS`.
 pub type AttestingSets = SszVector<AttestingSet, { preset::ATTESTING_SET_EPOCHS }>;
@@ -1574,7 +1574,7 @@ pub(crate) mod tests {
     }
 
     fn attestation(signers: usize) -> Attestation {
-        let mut aggregation_bits = AggregationBits::with_length(4);
+        let mut aggregation_bits = AggregationBits::with_length(4).unwrap();
         for index in 0..signers {
             aggregation_bits.set(index, true).unwrap();
         }
@@ -1690,7 +1690,8 @@ pub(crate) mod tests {
         let mut heze_requests = heze::ExecutionRequests::default();
         heze_requests
             .builder_pq_registrations
-            .push(heze::BuilderPqRegistrationRequest::default());
+            .push(heze::BuilderPqRegistrationRequest::default())
+            .unwrap();
         let requests = ExecutionRequests::from(heze_requests.clone());
         assert_eq!(requests.to_heze(), Some(heze_requests));
 
@@ -1707,7 +1708,7 @@ pub(crate) mod tests {
             },
         ] {
             let mut with_new = requests.clone();
-            add(&mut with_new);
+            add(&mut with_new).unwrap();
             assert_eq!(with_new.to_heze(), None);
             assert_eq!(
                 ExecutionRequests::from_ssz_bytes(&with_new.to_ssz()).unwrap(),
@@ -1718,24 +1719,21 @@ pub(crate) mod tests {
 
     #[test]
     fn a_request_list_past_its_limit_does_not_decode() {
-        let mut requests = ExecutionRequests::default();
-        for _ in 0..preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD + 1 {
-            requests
-                .sweep_thresholds
-                .push(SetSweepThresholdRequest::default());
-        }
-        assert!(ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).is_err());
-        requests.sweep_thresholds = Default::default();
-        for _ in 0..preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD {
-            requests
-                .voluntary_exits
-                .push(VoluntaryExitRequest::default());
-        }
-        assert!(ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).is_ok());
-        requests
-            .voluntary_exits
-            .push(VoluntaryExitRequest::default());
-        assert!(ExecutionRequests::from_ssz_bytes(&requests.to_ssz()).is_err());
+        // The lists refuse to grow past their limit, so the bytes of one that
+        // did are its elements' (all of one size) end to end.
+        let request = SetSweepThresholdRequest::default();
+        let bytes = |count| request.to_ssz().repeat(count);
+        let limit = preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize;
+        assert!(SweepThresholdRequests::try_from(vec![request.clone(); limit + 1]).is_err());
+        assert!(SweepThresholdRequests::from_ssz_bytes(&bytes(limit)).is_ok());
+        assert!(SweepThresholdRequests::from_ssz_bytes(&bytes(limit + 1)).is_err());
+
+        let request = VoluntaryExitRequest::default();
+        let bytes = |count| request.to_ssz().repeat(count);
+        let limit = preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize;
+        assert!(VoluntaryExitRequests::try_from(vec![request.clone(); limit + 1]).is_err());
+        assert!(VoluntaryExitRequests::from_ssz_bytes(&bytes(limit)).is_ok());
+        assert!(VoluntaryExitRequests::from_ssz_bytes(&bytes(limit + 1)).is_err());
     }
 
     /// The body: seven fields over thirteen positions. Its empty encoding is
@@ -1774,7 +1772,12 @@ pub(crate) mod tests {
     fn a_block_round_trips_through_ssz_and_json() {
         let mut block = SignedBeaconBlock::default();
         block.message.slot = 40;
-        block.message.body.attestations.push(attestation(2));
+        block
+            .message
+            .body
+            .attestations
+            .push(attestation(2))
+            .unwrap();
         block
             .message
             .body
@@ -1782,7 +1785,8 @@ pub(crate) mod tests {
             .voluntary_exits
             .push(VoluntaryExitRequest {
                 pubkey: xmss_pubkey(3),
-            });
+            })
+            .unwrap();
         block.signature = XmssSignature([0x42; XMSS_SIGNATURE_SIZE]);
         let decoded = SignedBeaconBlock::from_ssz_bytes(&block.to_ssz()).unwrap();
         assert_eq!(decoded, block);
@@ -1970,11 +1974,12 @@ pub(crate) mod tests {
         let decoded: AttestingSet = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, set);
 
-        let mut over = AttestingSetIndices::default();
-        for index in 0..=preset::ATTESTING_SET_LIMIT as u64 {
-            over.push(index);
-        }
-        let too_large = AttestingSet { core: over, ..set };
-        assert!(AttestingSet::from_ssz_bytes(&too_large.to_ssz()).is_err());
+        // The list refuses to grow past its limit, so an oversized one exists
+        // only as bytes: eight per index.
+        let bytes = |count: usize| vec![0; 8 * count];
+        let limit = preset::ATTESTING_SET_LIMIT;
+        assert!(AttestingSetIndices::try_from(vec![0; limit + 1]).is_err());
+        assert!(AttestingSetIndices::from_ssz_bytes(&bytes(limit)).is_ok());
+        assert!(AttestingSetIndices::from_ssz_bytes(&bytes(limit + 1)).is_err());
     }
 }

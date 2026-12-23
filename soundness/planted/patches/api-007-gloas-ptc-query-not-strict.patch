@@ -1,0 +1,16 @@
+# Planted bug: GET /eth/v1/beacon/states/{state_id}/ptc reads slot with Rust's u64 parser, which takes a leading +, so slot=%2BN (a + once decoded) is answered rather than refused with a 400
+# Invariant: API-007
+# Expect: beacon::gloas_states::tests::a_ptc_slot_is_one_unsigned_decimal
+diff --git a/crates/net/rpc/src/beacon/gloas_states.rs b/crates/net/rpc/src/beacon/gloas_states.rs
+index 308549e8..370f756d 100644
+--- a/crates/net/rpc/src/beacon/gloas_states.rs
++++ b/crates/net/rpc/src/beacon/gloas_states.rs
+@@ -78,7 +78,7 @@ async fn get_state_ptc(
+         Ok(encoding) => encoding,
+         Err(err) => return err.into_response(),
+     };
+-    let slot = match query_u64(&pairs, "slot") {
++    let slot = match crate::beacon::query_scalar(&pairs, "slot").and_then(|value| value.map(str::parse::<u64>).transpose().map_err(|_| ApiError::BadRequest("invalid slot"))) {
+         Ok(slot) => slot,
+         Err(err) => return err.into_response(),
+     };

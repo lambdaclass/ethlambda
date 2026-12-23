@@ -633,7 +633,7 @@ mod tests {
         // The same wrapper built from electra's container hashes differently.
         let as_electra = electra::AggregateAndProof {
             aggregator_index: 1,
-            aggregate: electra::Attestation::try_from(&entry.message.aggregate).expect("converts"),
+            aggregate: (&entry.message.aggregate).into(),
             selection_proof: entry.message.selection_proof,
         };
         assert_ne!(as_electra.hash_tree_root(), entry.message.hash_tree_root());

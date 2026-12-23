@@ -2,10 +2,10 @@
 # Invariant: PEER-003
 # Expect: tests::a_disconnect_that_comes_late_spares_the_peer_that_came_back
 diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
-index a5ee0311..ff973bf5 100644
+index b051ce4e..00f8828a 100644
 --- a/crates/net/p2p/src/swarm_adapter.rs
 +++ b/crates/net/p2p/src/swarm_adapter.rs
-@@ -768,12 +768,8 @@ pub(crate) fn execute_command(swarm: &mut libp2p::Swarm<Behaviour>, cmd: SwarmCo
+@@ -1006,12 +1006,8 @@ fn execute(
              let _ = outcome_tx.send(outcome);
          }
          SwarmCommand::Disconnect { peer, connections } => {

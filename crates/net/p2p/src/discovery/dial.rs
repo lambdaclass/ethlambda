@@ -422,15 +422,17 @@ const DISCOVERY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// times a second, and a disk that refused one write usually refuses the next,
 /// so retrying on every tick would log a warning at that rate for as long as
 /// the disk stays full. The saves that happen once (at startup, at a fork
-/// boundary, at shutdown) do not wait for it.
+/// boundary, when `syncnets` or `cgc` is republished, at shutdown) do not wait
+/// for it.
 const FAILED_ENR_SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Save the record discovery serves to the data directory, if it is not the
 /// one last saved, trying at once whatever an earlier save did.
 ///
 /// Called once as the P2P actor starts, so the startup record is on disk
-/// before the first tick; right after a fork boundary republishes `eth2`; and
-/// once more when the actor stops, after [`DiscoveryState::stop_server`], so
+/// before the first tick; right after an edit of this crate's own moves the
+/// record, as a fork boundary's republished `eth2` does; and once more when
+/// the actor stops, after [`DiscoveryState::stop_server`], so
 /// an IP vote after the last tick is not lost to a graceful shutdown. Dial
 /// ticks save through [`save_served_enr_on_tick`] instead. What is saved is
 /// what the next start takes its address and its `seq` floor from

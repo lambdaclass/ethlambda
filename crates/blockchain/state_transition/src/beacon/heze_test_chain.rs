@@ -348,7 +348,7 @@ mod tests {
         self, DataAvailability, PayloadStatus, PayloadValidity, Store,
     };
     use crate::beacon::gossip::test_support::{seen_blocks, seen_envelopes, slot_start_ms};
-    use crate::beacon::gossip::{self, IgnoreReason, Outcome, RejectReason};
+    use crate::beacon::gossip::{self, Outcome, RejectReason};
     use crate::beacon::helpers::accessors::CommitteeCache;
     use crate::beacon::stf::ExecutionEngine;
 
@@ -414,7 +414,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let child = build_on(
             &first.post,
@@ -460,7 +461,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let child = build_on(&first.post, Parent::Empty, Default::default());
         let mut store = store_at(anchor, anchor_slot + 2);
@@ -520,7 +522,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let child = build_on(
             &first.post,
@@ -603,7 +606,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let mut store = store_at(anchor, anchor_slot + 1);
         let now_ms = slot_start_ms(&store, anchor_slot + 1);
@@ -621,50 +625,6 @@ mod tests {
         assert_eq!(
             gossip::envelope::validate(&seen_envelopes(), &store, &first.envelope),
             Outcome::Accept
-        );
-    }
-
-    /// Heze's two request lists are bounded on gossip like gloas's, in a
-    /// block's parent requests and in an envelope's own.
-    #[test]
-    fn gossip_bounds_the_registration_request_lists() {
-        let anchor = anchor();
-        let anchor_slot = anchor.state.slot();
-        let first = build_on(&anchor.state, Parent::Empty, Default::default());
-        let store = store_at(anchor, anchor_slot + 1);
-        let now_ms = slot_start_ms(&store, anchor_slot + 1);
-        let too_many = preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize + 1;
-
-        let SignedBeaconBlock::Heze(mut block) = first.block.clone() else {
-            panic!("built as heze");
-        };
-        block
-            .message
-            .body
-            .parent_execution_requests
-            .builder_pq_registrations =
-            libssz_types::ProgressiveList::from(vec![Default::default(); too_many]).into();
-        assert_eq!(
-            gossip::block::cheap_checks(
-                &seen_blocks(),
-                &store,
-                &SignedBeaconBlock::Heze(block),
-                now_ms
-            ),
-            Err(Outcome::Reject(RejectReason::OperationLimit))
-        );
-
-        let mut envelope = first.envelope.as_heze().unwrap().clone();
-        envelope.message.execution_requests.builder_pq_registrations =
-            libssz_types::ProgressiveList::from(vec![Default::default(); too_many]).into();
-        assert_eq!(
-            gossip::envelope::cheap_checks(&seen_envelopes(), &store, &envelope.into()),
-            Err(Outcome::Reject(RejectReason::OperationLimit))
-        );
-        // Nothing here is this build's gap any more.
-        assert_ne!(
-            gossip::envelope::validate(&seen_envelopes(), &store, &first.envelope),
-            Outcome::Ignore(IgnoreReason::UnsupportedFork)
         );
     }
 }
