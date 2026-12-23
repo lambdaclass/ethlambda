@@ -756,9 +756,9 @@ async fn run_node(options: Options) -> eyre::Result<()> {
 
             let engine = match &execution {
                 None => {
-                    info!(
-                        "No execution client configured; beacon blocks import without \
-                         payload validation"
+                    warn!(
+                        "No execution client configured (--execution-endpoint): beacon blocks \
+                         import without payload validation, and validator duties are refused"
                     );
                     None
                 }
