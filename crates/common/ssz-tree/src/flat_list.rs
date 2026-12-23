@@ -75,7 +75,11 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
 
     /// How many levels sit above `chunks` chunks, up to the data's root.
     fn height(chunks: usize) -> usize {
-        chunks.next_power_of_two().trailing_zeros() as usize
+        // Rounded up without computing the power of two, which can overflow.
+        match chunks {
+            0 | 1 => 0,
+            _ => (chunks - 1).ilog2() as usize + 1,
+        }
     }
 
     fn empty() -> Self {
@@ -93,20 +97,27 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
     /// `len` copies of `T::default()`, which must encode as zero bytes, built
     /// without hashing: every node of an all-zero tree is the zero hash of its
     /// height, so each level is one shared page of it.
+    ///
+    /// # Panics
+    ///
+    /// If the default value does not encode as zeros: the levels and the root
+    /// are the zero tree's, so the list would claim a root it does not have.
     pub fn zeros(len: usize) -> Result<Self, TypeError>
     where
         T: Default,
     {
         check_capacity(len, L::get())?;
         let zero = T::default();
-        debug_assert!(
+        assert!(
             zero.to_ssz().iter().all(|&byte| byte == 0),
             "the default value encodes as zeros"
         );
         let mut list = Self::empty();
         let per_page = Self::per_page();
-        let full = Arc::new(vec![zero.clone(); per_page]);
-        list.values = vec![full; len / per_page];
+        if len >= per_page {
+            let full = Arc::new(vec![zero.clone(); per_page]);
+            list.values = vec![full; len / per_page];
+        }
         if !len.is_multiple_of(per_page) {
             list.values.push(Arc::new(vec![zero; len % per_page]));
         }
@@ -138,24 +149,29 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
     }
 
     /// Overwrites element `index`, copying its page if another version shares
-    /// it.
+    /// it. Returns whether the list has an element `index`; writes nothing if
+    /// not.
     ///
-    /// # Panics
-    ///
-    /// If `index` is out of bounds.
-    pub fn set(&mut self, index: usize, value: T) {
-        assert!(
-            index < self.len,
-            "index {index} out of bounds ({})",
-            self.len
-        );
+    /// A write of the value already there copies and rehashes nothing.
+    #[must_use = "an index past the end writes nothing"]
+    pub fn set(&mut self, index: usize, value: T) -> bool {
+        match self.get(index) {
+            None => return false,
+            Some(old) if *old == value => return true,
+            Some(_) => {}
+        }
         let per_page = Self::per_page();
         Arc::make_mut(&mut self.values[index / per_page])[index % per_page] = value;
         self.mark(index / packing_factor::<T>());
+        true
     }
 
     pub fn push(&mut self, value: T) -> Result<(), TypeError> {
-        check_capacity(self.len + 1, L::get())?;
+        let len = self.len.checked_add(1).ok_or(TypeError::OverCapacity {
+            max: L::get(),
+            got: usize::MAX,
+        })?;
+        check_capacity(len, L::get())?;
         if self.len.is_multiple_of(Self::per_page()) {
             self.values
                 .push(Arc::new(Vec::with_capacity(Self::per_page())));
@@ -163,7 +179,7 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
         let page = self.values.last_mut().expect("pushed above if missing");
         Arc::make_mut(page).push(value);
         self.mark(self.len / packing_factor::<T>());
-        self.len += 1;
+        self.len = len;
         Ok(())
     }
 
@@ -197,6 +213,9 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
     }
 
     fn rehash(&mut self) -> Hash256 {
+        if self.len == 0 {
+            return mix_in_length(&Sha2Hasher, &ZERO_HASHES[Self::depth()], 0);
+        }
         let chunks = Self::chunks(self.len);
         let height = Self::height(chunks);
         let mut dirty = take_dirty(&mut self.dirty, chunks);
@@ -235,9 +254,7 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
         }
 
         let mut root = match height {
-            // An empty list's data is the zero tree; a one-chunk list's is
-            // that chunk.
-            0 if chunks == 0 => ZERO_HASHES[0],
+            // A one-chunk list's data is that chunk.
             0 => {
                 let mut chunk = Vec::with_capacity(32);
                 T::ssz_append_fixed_slice(&self.values[0], &mut chunk);
@@ -284,10 +301,12 @@ impl<T: Value, L: Length> FlatListOf<T, L> {
             let end = (start + per_pair).min(page.len());
             let at = bytes.len();
             T::ssz_append_fixed_slice(&page[start..end], &mut bytes);
+            // `resize` would otherwise truncate a value's bytes and hash the rest.
+            assert!(bytes.len() <= at + 64, "a pair of chunks is 64 bytes");
             bytes.resize(at + 64, 0);
         }
         let (nodes, rest) = bytes.as_chunks::<32>();
-        debug_assert!(rest.is_empty());
+        assert!(rest.is_empty(), "whole chunks");
         pairs.extend_from_slice(nodes);
     }
 }
@@ -409,11 +428,80 @@ mod tests {
             assert_eq!(flat.commit(), tree_root(&vec![0u8; len]), "len {len}");
             // The shared zero levels rehash right once written.
             if len > 0 {
-                flat.set(len - 1, 9);
+                assert!(flat.set(len - 1, 9));
                 let mut values = vec![0u8; len];
                 values[len - 1] = 9;
                 assert_eq!(flat.commit(), tree_root(&values), "len {len}, written");
             }
+        }
+    }
+
+    #[test]
+    fn an_index_past_the_end_reads_and_writes_nothing() {
+        let mut flat = FlatList::<u8, LIMIT>::try_from(vec![1, 2, 3]).unwrap();
+        let root = flat.cached_root();
+        for index in [3, 4, PAGE_NODES * 32, usize::MAX] {
+            assert_eq!(flat.get(index), None);
+            assert!(!flat.set(index, 9));
+        }
+        assert_eq!(flat.cached_root(), root);
+        assert_eq!(flat.iter().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(!FlatList::<u8, LIMIT>::zeros(0).unwrap().set(0, 1));
+    }
+
+    #[test]
+    fn a_write_that_changes_nothing_keeps_the_root_and_the_page() {
+        let mut flat = FlatList::<u8, LIMIT>::try_from(vec![7; 5000]).unwrap();
+        let shared = flat.clone();
+        assert!(flat.set(4500, 7));
+        assert_eq!(flat.cached_root(), shared.cached_root());
+        assert!(Arc::ptr_eq(&flat.values[1], &shared.values[1]));
+    }
+
+    #[test]
+    fn a_full_list_refuses_a_push_and_a_longer_build() {
+        let mut flat = FlatList::<u8, 3>::try_from(vec![1, 2, 3]).unwrap();
+        let root = flat.cached_root();
+        assert!(matches!(
+            flat.push(4),
+            Err(TypeError::OverCapacity { max: 3, got: 4 })
+        ));
+        assert_eq!(flat.len(), 3);
+        assert_eq!(flat.cached_root(), root);
+        assert!(FlatList::<u8, 3>::try_from(vec![0; 4]).is_err());
+        assert!(FlatList::<u8, 3>::zeros(4).is_err());
+    }
+
+    #[test]
+    fn a_clone_taken_with_writes_pending_hashes_them() {
+        let mut values: Vec<u8> = (0..9000).map(|i| (i % 251) as u8).collect();
+        let mut flat = FlatList::<u8, LIMIT>::try_from(values.clone()).unwrap();
+        for index in [0, 4095, 4096, 8999] {
+            values[index] = 255;
+            assert!(flat.set(index, 255));
+        }
+        values.push(1);
+        flat.push(1).unwrap();
+        let mut copy = flat.clone();
+        assert_eq!(copy.cached_root(), None);
+        let expected = tree_root(&values);
+        // The original's root does not settle the clone's pending writes.
+        assert_eq!(flat.commit(), expected);
+        assert_eq!(copy.commit(), expected);
+    }
+
+    #[test]
+    fn pushes_past_several_powers_of_two_hash_like_the_tree() {
+        // From one chunk to 2^9 of them between two roots, then from nothing.
+        for start in [5usize, 0] {
+            let mut values = vec![3u8; start];
+            let mut flat = FlatList::<u8, LIMIT>::try_from(values.clone()).unwrap();
+            for i in 0..(32 << 9) - 7 {
+                values.push(i as u8);
+                flat.push(i as u8).unwrap();
+            }
+            assert_eq!(flat.commit(), tree_root(&values), "start {start}");
+            assert!(flat.iter().eq(&values));
         }
     }
 
@@ -439,7 +527,7 @@ mod tests {
                     if values.is_empty() { break; }
                     let index = index % values.len();
                     values[index] = value;
-                    flat.set(index, value);
+                    prop_assert!(flat.set(index, value));
                 }
                 for i in 0..pushes {
                     values.push(i as u8);
@@ -465,7 +553,7 @@ mod tests {
                 if values.is_empty() { break; }
                 let index = index % values.len();
                 values[index] = value;
-                flat.set(index, value);
+                prop_assert!(flat.set(index, value));
             }
             for i in 0..pushes as u64 {
                 values.push(i);
