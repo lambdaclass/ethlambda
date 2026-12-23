@@ -1,11 +1,5 @@
-//! The Engine API client: its two transports, the HTTP retry ladder, and the
-//! methods.
-//!
-//! [`EngineClient`] is one type whichever way it reaches the execution client,
-//! so the chain actor and the Beacon API handlers that hold one never learn
-//! which. Over HTTP it speaks JSON-RPC with a JWT; with the `include-ethrex`
-//! feature it can instead call an embedded ethrex's handlers directly (see
-//! [`crate::in_process`]).
+//! The Engine API client: JSON-RPC over HTTP with a JWT, the retry ladder, and
+//! the methods.
 
 use std::sync::{
     Arc,
@@ -78,27 +72,15 @@ pub const ENGINE_MAX_ATTEMPTS: u32 = 3;
 /// and asking again a few milliseconds later only makes it busier.
 pub const ENGINE_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
-pub(crate) const BACKOFF_MULTIPLIER: u32 = 2;
+const BACKOFF_MULTIPLIER: u32 = 2;
 
 /// A connection to one execution client's Engine API.
 #[derive(Debug, Clone)]
 pub struct EngineClient {
-    transport: Transport,
+    http: HttpTransport,
 }
 
-/// How an [`EngineClient`] reaches its execution client.
-#[derive(Debug, Clone)]
-enum Transport {
-    /// JSON-RPC over HTTP to a separate process, authenticated by JWT.
-    Http(HttpTransport),
-    /// Direct calls into an ethrex embedded in this process.
-    ///
-    /// Behind an `Arc` because ethrex's RPC context is several times the size
-    /// of the HTTP variant, and every Beacon API request clones the client.
-    #[cfg(feature = "include-ethrex")]
-    InProcess(std::sync::Arc<crate::in_process::InProcessEngine>),
-}
-
+/// JSON-RPC over HTTP, authenticated by JWT.
 #[derive(Debug, Clone)]
 struct HttpTransport {
     http: reqwest::Client,
@@ -125,12 +107,12 @@ impl EngineClient {
             .build()
             .map_err(|err| EngineError::Transport(err.to_string()))?;
         Ok(Self {
-            transport: Transport::Http(HttpTransport {
+            http: HttpTransport {
                 http,
                 endpoint,
                 secret,
                 connectivity: Arc::new(AtomicU8::new(CONNECTIVITY_UNKNOWN)),
-            }),
+            },
         })
     }
 
@@ -141,42 +123,14 @@ impl EngineClient {
     ///
     /// What the Beacon API reports as `el_offline`. The chain actor calls
     /// the execution client at least once a slot, so the answer is current to
-    /// within about a slot. An embedded client is never offline.
+    /// within about a slot.
     pub fn is_offline(&self) -> bool {
-        match &self.transport {
-            Transport::Http(http) => {
-                http.connectivity.load(Ordering::Acquire) == CONNECTIVITY_OFFLINE
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(_) => false,
-        }
+        self.http.connectivity.load(Ordering::Acquire) == CONNECTIVITY_OFFLINE
     }
 
-    /// A client for an ethrex running in this process, driven through the
-    /// node's own RPC context instead of its authenticated RPC port.
-    ///
-    /// `shutdown` is the token the node's shutdown cancels: from then on every
-    /// call is refused, and one still running is cancelled.
-    #[cfg(feature = "include-ethrex")]
-    pub fn in_process(
-        context: ethrex_rpc::RpcApiContext,
-        shutdown: tokio_util::sync::CancellationToken,
-    ) -> Self {
-        Self {
-            transport: Transport::InProcess(std::sync::Arc::new(
-                crate::in_process::InProcessEngine::new(context, shutdown),
-            )),
-        }
-    }
-
-    /// The endpoint this client posts to, for a startup log line. `None` for an
-    /// embedded execution client, which has no endpoint.
-    pub fn endpoint(&self) -> Option<&str> {
-        match &self.transport {
-            Transport::Http(http) => Some(&http.endpoint),
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(_) => None,
-        }
+    /// The endpoint this client posts to, for a startup log line.
+    pub fn endpoint(&self) -> &str {
+        &self.http.endpoint
     }
 
     /// `engine_newPayloadV4`.
@@ -192,28 +146,13 @@ impl EngineClient {
         parent_beacon_block_root: Root,
         execution_requests: &[Vec<u8>],
     ) -> Result<PayloadStatusV1, EngineError> {
-        match &self.transport {
-            Transport::Http(http) => {
-                let params = new_payload_v4_params(
-                    payload,
-                    versioned_hashes,
-                    parent_beacon_block_root,
-                    execution_requests,
-                );
-                http.call("engine_newPayloadV4", params).await
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => {
-                engine
-                    .new_payload(
-                        payload,
-                        versioned_hashes,
-                        parent_beacon_block_root,
-                        execution_requests,
-                    )
-                    .await
-            }
-        }
+        let params = new_payload_v4_params(
+            payload,
+            versioned_hashes,
+            parent_beacon_block_root,
+            execution_requests,
+        );
+        self.http.call("engine_newPayloadV4", params).await
     }
 
     /// `engine_newPayloadV5`: Amsterdam's `newPayload`, which gloas asks about
@@ -231,29 +170,15 @@ impl EngineClient {
         parent_beacon_block_root: Root,
         execution_requests: &[Vec<u8>],
     ) -> Result<PayloadStatusV1, EngineError> {
-        match &self.transport {
-            Transport::Http(http) => {
-                let params = new_payload_v5_params(
-                    payload,
-                    versioned_hashes,
-                    parent_beacon_block_root,
-                    execution_requests,
-                );
-                http.call_with_timeout("engine_newPayloadV5", params, ENGINE_NEW_PAYLOAD_V5_TIMEOUT)
-                    .await
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => {
-                engine
-                    .new_payload_v5(
-                        payload,
-                        versioned_hashes,
-                        parent_beacon_block_root,
-                        execution_requests,
-                    )
-                    .await
-            }
-        }
+        let params = new_payload_v5_params(
+            payload,
+            versioned_hashes,
+            parent_beacon_block_root,
+            execution_requests,
+        );
+        self.http
+            .call_with_timeout("engine_newPayloadV5", params, ENGINE_NEW_PAYLOAD_V5_TIMEOUT)
+            .await
     }
 
     /// `engine_forkchoiceUpdatedV3`, always with a `null` `payloadAttributes`.
@@ -267,14 +192,11 @@ impl EngineClient {
         &self,
         state: &ForkchoiceStateV1,
     ) -> Result<PayloadStatusV1, EngineError> {
-        let response = match &self.transport {
-            Transport::Http(http) => {
-                let params = json!([state, serde_json::Value::Null]);
-                http.call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
-                    .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => engine.forkchoice_updated(state, None).await?,
+        let response = {
+            let params = json!([state, serde_json::Value::Null]);
+            self.http
+                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
+                .await?
         };
         Ok(response.payload_status)
     }
@@ -291,18 +213,11 @@ impl EngineClient {
         state: &ForkchoiceStateV1,
         custody_columns: Option<CustodyColumns>,
     ) -> Result<PayloadStatusV1, EngineError> {
-        let response = match &self.transport {
-            Transport::Http(http) => {
-                let params = forkchoice_updated_v4_params(state, custody_columns);
-                http.call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
-                    .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => {
-                engine
-                    .forkchoice_updated_v4(state, None, custody_columns)
-                    .await?
-            }
+        let response = {
+            let params = forkchoice_updated_v4_params(state, custody_columns);
+            self.http
+                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
+                .await?
         };
         Ok(response.payload_status)
     }
@@ -318,16 +233,11 @@ impl EngineClient {
         state: &ForkchoiceStateV1,
         attributes: &crate::building::PayloadAttributesV3,
     ) -> Result<(PayloadStatusV1, Option<crate::building::PayloadId>), EngineError> {
-        let response = match &self.transport {
-            Transport::Http(http) => {
-                let params = json!([state, attributes]);
-                http.call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
-                    .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => {
-                engine.forkchoice_updated(state, Some(attributes)).await?
-            }
+        let response = {
+            let params = json!([state, attributes]);
+            self.http
+                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
+                .await?
         };
         Ok((response.payload_status, response.payload_id))
     }
@@ -335,25 +245,17 @@ impl EngineClient {
     /// `engine_getPayloadV5`: the payload a build process has assembled so
     /// far, with its blobs bundle and execution requests.
     ///
-    /// One attempt at [`ENGINE_GET_PAYLOAD_TIMEOUT`], never retried, over either
-    /// transport; see there for why.
+    /// One attempt at [`ENGINE_GET_PAYLOAD_TIMEOUT`], never retried; see
+    /// there for why.
     pub async fn get_payload(
         &self,
         payload_id: crate::building::PayloadId,
     ) -> Result<crate::building::BuiltPayload, EngineError> {
-        let response: crate::building::GetPayloadV5Response = match &self.transport {
-            Transport::Http(http) => {
-                let params = json!([payload_id]);
-                http.call_with_attempts(
-                    "engine_getPayloadV5",
-                    params,
-                    ENGINE_GET_PAYLOAD_TIMEOUT,
-                    1,
-                )
+        let response: crate::building::GetPayloadV5Response = {
+            let params = json!([payload_id]);
+            self.http
+                .call_with_attempts("engine_getPayloadV5", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
                 .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => engine.get_payload(payload_id).await?,
         };
         response.try_into()
     }
@@ -370,18 +272,11 @@ impl EngineClient {
         attributes: &crate::building::PayloadAttributesV4,
         custody_columns: Option<CustodyColumns>,
     ) -> Result<(PayloadStatusV1, Option<crate::building::PayloadId>), EngineError> {
-        let response = match &self.transport {
-            Transport::Http(http) => {
-                let params = json!([state, attributes, custody_columns]);
-                http.call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
-                    .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => {
-                engine
-                    .forkchoice_updated_v4(state, Some(attributes), custody_columns)
-                    .await?
-            }
+        let response = {
+            let params = json!([state, attributes, custody_columns]);
+            self.http
+                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
+                .await?
         };
         Ok((response.payload_status, response.payload_id))
     }
@@ -395,19 +290,11 @@ impl EngineClient {
         &self,
         payload_id: crate::building::PayloadId,
     ) -> Result<crate::building::BuiltGloasPayload, EngineError> {
-        let response: crate::building::GetPayloadV6Response = match &self.transport {
-            Transport::Http(http) => {
-                let params = json!([payload_id]);
-                http.call_with_attempts(
-                    "engine_getPayloadV6",
-                    params,
-                    ENGINE_GET_PAYLOAD_TIMEOUT,
-                    1,
-                )
+        let response: crate::building::GetPayloadV6Response = {
+            let params = json!([payload_id]);
+            self.http
+                .call_with_attempts("engine_getPayloadV6", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
                 .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => engine.get_payload_v6(payload_id).await?,
         };
         response.try_into()
     }
@@ -424,26 +311,23 @@ impl EngineClient {
     ///
     /// An answer that is not shaped as the specification requires (wrong
     /// length, blob size or proof count, or a `null` element) is a
-    /// [`EngineError::Decode`], over either transport.
+    /// [`EngineError::Decode`].
     pub async fn get_blobs_v2(
         &self,
         versioned_hashes: &[Bytes32],
     ) -> Result<Option<Vec<BlobAndProofV2>>, EngineError> {
-        let result: Option<Vec<Option<BlobAndProofV2Json>>> = match &self.transport {
-            Transport::Http(http) => {
-                let hashes: Vec<String> = versioned_hashes
-                    .iter()
-                    .map(|hash| data(hash.as_slice()))
-                    .collect();
-                http.call_once(
+        let result: Option<Vec<Option<BlobAndProofV2Json>>> = {
+            let hashes: Vec<String> = versioned_hashes
+                .iter()
+                .map(|hash| data(hash.as_slice()))
+                .collect();
+            self.http
+                .call_once(
                     "engine_getBlobsV2",
                     &json!([hashes]),
                     ENGINE_GET_BLOBS_TIMEOUT,
                 )
                 .await?
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => engine.get_blobs_v2(versioned_hashes).await?,
         };
         decode_blobs_v2(result, versioned_hashes.len())
     }
@@ -451,14 +335,9 @@ impl EngineClient {
     /// `engine_exchangeCapabilities`. Returns what the execution client says it
     /// supports.
     pub async fn exchange_capabilities(&self, ours: &[&str]) -> Result<Vec<String>, EngineError> {
-        match &self.transport {
-            Transport::Http(http) => {
-                http.call("engine_exchangeCapabilities", json!([ours]))
-                    .await
-            }
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => engine.exchange_capabilities(ours).await,
-        }
+        self.http
+            .call("engine_exchangeCapabilities", json!([ours]))
+            .await
     }
 
     /// `engine_getClientVersionV1`.
@@ -466,11 +345,9 @@ impl EngineClient {
         &self,
         ours: &ClientVersionV1,
     ) -> Result<Vec<ClientVersionV1>, EngineError> {
-        match &self.transport {
-            Transport::Http(http) => http.call("engine_getClientVersionV1", json!([ours])).await,
-            #[cfg(feature = "include-ethrex")]
-            Transport::InProcess(engine) => engine.client_version(ours).await,
-        }
+        self.http
+            .call("engine_getClientVersionV1", json!([ours]))
+            .await
     }
 
     /// Runs the startup handshake, logging what the execution client is and
@@ -681,10 +558,7 @@ impl HttpTransport {
 }
 
 /// The four positional parameters of `engine_newPayloadV4`.
-///
-/// Shared with the in-process transport, which hands them to ethrex's own
-/// `parse` for a payload it cannot build as a typed request.
-pub(crate) fn new_payload_v4_params(
+fn new_payload_v4_params(
     payload: &deneb::ExecutionPayload,
     versioned_hashes: &[Bytes32],
     parent_beacon_block_root: Root,
@@ -705,7 +579,7 @@ pub(crate) fn new_payload_v4_params(
 
 /// The four positional parameters of `engine_newPayloadV5`; see
 /// [`new_payload_v4_params`].
-pub(crate) fn new_payload_v5_params(
+fn new_payload_v5_params(
     payload: &gloas::ExecutionPayload,
     versioned_hashes: &[Bytes32],
     parent_beacon_block_root: Root,

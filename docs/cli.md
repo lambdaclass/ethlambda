@@ -124,7 +124,6 @@ from a normal build.
 | `--supernode` | off | Custody every custody group (`NUMBER_OF_CUSTODY_GROUPS`, 128): subscribe to all 128 `data_column_sidecar` subnets, advertise `cgc=128`, store and serve every column, and rebuild a block's missing columns from half of them (see [beacon_wire.md](./beacon_wire.md#data-column-sidecars)). The same as `--custody-group-count 128`, and refused together with it. A node at 128 groups reconstructs whichever way it got there |
 | `--execution-endpoint` | none | Base URL of the execution client's Engine API endpoint, e.g. `http://127.0.0.1:8551`. Must be given together with `--execution-jwt-secret` |
 | `--execution-jwt-secret` | none | File holding the 32-byte hex JWT secret shared with the execution client |
-| `--ethrex.*` | see [Embedded ethrex](./ethrex.md#flags) | Only in a build with the `include-ethrex` feature: configure the ethrex that build runs in-process when `--execution-endpoint` is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it |
 | `--safe-slots-to-import-optimistically` | the specification's own value | How far behind the wall clock a block must be before it may be imported optimistically on age alone |
 | `--always-prepare-payload` | off | Publish the `payload_attributes` event for every slot, not only for proposers a validator client registered through `prepare_beacon_proposer`. For an external block builder reading this node's event stream (ethereum-package's buildoor). With `--execution-endpoint` it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer's signed preferences on gloas, else `--fallback-fee-recipient`, else the zero address. Lighthouse's flag of the same name |
 | `--disable-eip-8560` | off (EIP-8560 enforced) | Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from `GLOAS_FORK_EPOCH` on: a block carrying an attester slashing fails import, is REJECTed on `beacon_block` gossip and refused by `POST /eth/v2/beacon/blocks`; produced blocks carry none; `attester_slashing` gossip is IGNOREd and not relayed; and `POST /eth/v2/beacon/pool/attester_slashings` answers `400`. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas) |
@@ -182,11 +181,9 @@ recorded and logged as a warning, and the next start custodies and advertises
 it. The ENR's `cgc` follows `MetaData`'s count as soon as it rises, in a
 record re-signed once per raise and saved in the data directory.
 
-With neither execution flag, what happens depends on the build. A build with
-the `include-ethrex` feature starts its embedded ethrex and validates payloads
-through it (see [Embedded ethrex](./ethrex.md)). Any other build contacts no
-execution client and imports blocks without validating their payloads, which is
-what it did before those flags existed. It then answers `attestation_data`,
+With neither execution flag, the follower contacts no execution client and
+imports blocks without validating their payloads, which is what it did before
+those flags existed. It then answers `attestation_data`,
 `aggregate_attestation` and block production with `503`, so a validator
 client cannot use it. Supplying one without the other is refused at startup: an
 Engine API endpoint always requires authentication. See
@@ -1484,17 +1481,13 @@ The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system's trust store plus the Mozilla root store bundled into the
 binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry;
-embedded ethrex's own requests read the system store alone). A signer behind
+preferences are forwarded to, the beacon node API, ClickHouse telemetry). A signer behind
 an internal CA is therefore reached once
 that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under `/usr/local/share/ca-certificates/` and a run of
 `update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
-directory) replaces the system store rather than adding to it, and embedded
-ethrex reads them too, with no compiled-in roots to fall back on. One of them
-must therefore name a copy of the whole store with the CA added (say
-`/etc/ssl/certs/ca-certificates.crt` with the CA appended), never the CA alone,
-which would leave ethrex unable to reach any public endpoint.
+directory) replaces the system store rather than adding to it; the bundled Mozilla
+roots are trusted either way.
 The store is read when a client is built, which for all but a signer added
 through the keymanager API is at startup, so a CA added later takes a restart.
 There is no per-signer CA option (Lighthouse's

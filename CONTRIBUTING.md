@@ -32,11 +32,9 @@ crates/
   ├─ metrics/                   # Prometheus re-exports, TimingGuard
   ├─ telemetry/                 # ClickHouse block_events rows (opt-in)
   └─ test-fixtures/             # Spec-fixture loading
-  execution/
-  └─ ethrex/                    # Embedded ethrex execution client (include-ethrex feature)
   net/
   ├─ api/                       # Actor protocols between the chain actor and P2P
-  ├─ engine/                    # Engine API client: JSON-RPC, or in-process ethrex
+  ├─ engine/                    # Engine API client: JSON-RPC over HTTP
   ├─ p2p/                       # libp2p: gossipsub + req/resp, discv5
   └─ rpc/                       # HTTP API server + metrics server
   storage/                      # Storage API (RocksDB and in-memory backends)

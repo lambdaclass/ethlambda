@@ -2,11 +2,8 @@
 
 This document describes how we publish and distribute ethlambda: Docker images on
 GitHub Container Registry (`ghcr.io/lambdaclass/ethlambda`), binaries attached
-to [GitHub Releases](https://github.com/lambdaclass/ethlambda/releases), and
-Homebrew formulas in [lambdaclass/homebrew-tap](https://github.com/lambdaclass/homebrew-tap).
-Every one of them comes in two builds: the default one embeds
-[ethrex](https://github.com/lambdaclass/ethrex) as the beacon node's execution
-client, and a `-minimal` one does not.
+to [GitHub Releases](https://github.com/lambdaclass/ethlambda/releases), and a
+Homebrew formula in [lambdaclass/homebrew-tap](https://github.com/lambdaclass/homebrew-tap).
 
 A release is cut as a **release candidate** (`vX.Y.Z-rc.N`), tested, and then
 **promoted** to the final version (`vX.Y.Z`). Promotion re-publishes the tested
@@ -16,13 +13,13 @@ Three workflows do the publishing, and two more check what they publish:
 
 | Workflow | Trigger | Publishes |
 |----------|---------|-----------|
-| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-minimal` and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path shows up on main rather than on the next tag. Runs on `main` wait for each other rather than cancel each other, so a newer push never cuts off a run in progress before it publishes every variant and its `sha-<7>`. `unstable` only moves forward, and its `-minimal` and `-shadow` twins move together with it: a run moves all three only when none of the published `unstable` images was built from a commit newer than its own (each image's `org.opencontainers.image.revision` label). When one was, as for a re-run of an older run, no `unstable` tag moves and the run publishes only its `sha-<7>` tags, so `unstable` never moves back; if the `unstable` images are on different commits (a run failed partway through publishing them), it also warns, and re-running the newest of those commits' Release run moves them all onto it. A run a later push overtook still moves them, since that push's run may fail or never run. A commit whose run was still waiting when a newer push landed is replaced by that push's run and gets no `sha-<7>` |
-| | push of a `vX.Y.Z-rc.N` tag | `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal` images, binaries, GitHub pre-release |
+| [Release](.github/workflows/release.yaml) | push to `main` | `unstable`, `sha-<7>` (and `-shadow` twins). It also builds the binaries and the changelog, publishing neither, so a broken release path shows up on main rather than on the next tag. Runs on `main` wait for each other rather than cancel each other, so a newer push never cuts off a run in progress before it publishes every variant and its `sha-<7>`. `unstable` only moves forward, and its `-shadow` twin moves together with it: a run moves both only when none of the published `unstable` images was built from a commit newer than its own (each image's `org.opencontainers.image.revision` label). When one was, as for a re-run of an older run, no `unstable` tag moves and the run publishes only its `sha-<7>` tags, so `unstable` never moves back; if the `unstable` images are on different commits (a run failed partway through publishing them), it also warns, and re-running the newest of those commits' Release run moves them all onto it. A run a later push overtook still moves them, since that push's run may fail or never run. A commit whose run was still waiting when a newer push landed is replaced by that push's run and gets no `sha-<7>` |
+| | push of a `vX.Y.Z-rc.N` tag | `X.Y.Z-rc.N` image, binaries, GitHub pre-release |
 | | manual run, given a `vX.Y.Z-rc.N` tag | nothing: a dry run of pushing that tag on the chosen ref. It shows the pre-release it would create and keeps its assets as a workflow artifact |
-| [Release promotion](.github/workflows/release_promote.yaml) | a pre-release edited into a final release, or manual run | `X.Y.Z`, `latest` (and `-minimal` twins) |
-| [Publish Docker Image](.github/workflows/docker_publish.yaml) | manual run | devnet and other ad-hoc tags, plus `sha-<7>` (and `-minimal` and `-shadow` twins) |
-| [Release promotion smoke test](.github/workflows/pr_release_promotion_smoke.yaml) | pull request changing the image's build inputs, the release workflows or `Dockerfile.promote`, or manual run | nothing: checks Release and Release promotion still build and promote the way it reproduces, builds a throwaway `rc.smoke` minimal image, promotes it with the `Dockerfile.promote` Release promotion builds, and checks `--version` turns `-rc.smoke-` into `-stable-` on the same binary and that the image takes no `--ethrex.*` flags |
-| [Docker Security](.github/workflows/docker_security.yml) | pull request changing the `Dockerfile` or `build.rs`, weekly, or manual run | nothing: scans an image's OS packages for CVEs (a pull request's own minimal build, otherwise a published tag, `unstable` by default) and fails on a fixable CRITICAL one. Weekly, or on demand, it also checks that two clean builds produce the same binary |
+| [Release promotion](.github/workflows/release_promote.yaml) | a pre-release edited into a final release, or manual run | `X.Y.Z`, `latest` |
+| [Publish Docker Image](.github/workflows/docker_publish.yaml) | manual run | devnet and other ad-hoc tags, plus `sha-<7>` (and `-shadow` twins) |
+| [Release promotion smoke test](.github/workflows/pr_release_promotion_smoke.yaml) | pull request changing the image's build inputs, the release workflows or `Dockerfile.promote`, or manual run | nothing: checks Release and Release promotion still build and promote the way it reproduces, builds a throwaway `rc.smoke` image, promotes it with the `Dockerfile.promote` Release promotion builds, and checks `--version` turns `-rc.smoke-` into `-stable-` on the same binary |
+| [Docker Security](.github/workflows/docker_security.yml) | pull request changing the `Dockerfile` or `build.rs`, weekly, or manual run | nothing: scans an image's OS packages for CVEs (a pull request's own build, otherwise a published tag, `unstable` by default) and fails on a fixable CRITICAL one. Weekly, or on demand, it also checks that two clean builds produce the same binary |
 
 ## Docker image tags
 
@@ -36,44 +33,26 @@ Three workflows do the publishing, and two more check what they publish:
 | `devnetX` | yes | the latest image built with `devnetX` support, published by hand |
 
 Images are multi-arch (`amd64` and `arm64`), so `docker pull` fetches the right
-one for your machine.
-
-Every tag comes in two builds, as the release binaries do. The tag itself
-embeds [ethrex](https://github.com/lambdaclass/ethrex) as the beacon node's
-execution client (`include-ethrex`, see [`docs/ethrex.md`](docs/ethrex.md)):
-`ethlambda beacon` without `--execution-endpoint` starts it. The same tag with a
-`-minimal` suffix (e.g. `latest-minimal`) is the build without ethrex. Images up
-to v1.0.0 have no `-minimal` twin and were all the build without ethrex. Images
-from `main` and from the manual workflow also come as a Shadow-simulator build,
-tagged with a `-shadow` suffix (e.g. `unstable-shadow`). Release images do not.
+one for your machine. Images from `main` and from the manual workflow also come
+as a Shadow-simulator build, tagged with a `-shadow` suffix (e.g.
+`unstable-shadow`). Release images do not.
 
 ```bash
-docker pull ghcr.io/lambdaclass/ethlambda:latest          # latest release, ethrex embedded
-docker pull ghcr.io/lambdaclass/ethlambda:latest-minimal  # latest release, without ethrex
-docker pull ghcr.io/lambdaclass/ethlambda:unstable        # latest from main
-docker pull ghcr.io/lambdaclass/ethlambda:devnet5         # devnet5-compatible
-docker pull ghcr.io/lambdaclass/ethlambda:sha-12f8377     # pinned to a specific commit
+docker pull ghcr.io/lambdaclass/ethlambda:latest        # latest release
+docker pull ghcr.io/lambdaclass/ethlambda:unstable      # latest from main
+docker pull ghcr.io/lambdaclass/ethlambda:devnet5       # devnet5-compatible
+docker pull ghcr.io/lambdaclass/ethlambda:sha-12f8377   # pinned to a specific commit
 ```
 
 ## Release binaries
 
-Every release candidate attaches two builds for each platform, plus a
-`SHA256SUMS` file covering all of them. `ethlambda-<platform>` is built with
-the `include-ethrex` feature: `ethlambda beacon` without `--execution-endpoint`
-runs [ethrex](https://github.com/lambdaclass/ethrex) in its own process as its
-execution client (see [`docs/ethrex.md`](docs/ethrex.md)).
-`ethlambda-minimal-<platform>` is built without it. Both take
-`--execution-endpoint`, so either runs beside an external execution client.
-Up to v1.0.0, `ethlambda-<platform>` was the build without ethrex.
+Every release candidate attaches these binaries, plus a `SHA256SUMS` file:
 
-| Platform | ethlambda (ethrex embedded) | ethlambda-minimal |
-|----------|-----------------------------|-------------------|
-| Linux x86_64, glibc 2.35+ (built on Ubuntu 22.04). Targets x86-64-v3, so it needs AVX2 (Haswell or later) | `ethlambda-linux-x86_64` | `ethlambda-minimal-linux-x86_64` |
-| Linux aarch64, glibc 2.35+ | `ethlambda-linux-aarch64` | `ethlambda-minimal-linux-aarch64` |
-| macOS on Apple silicon | `ethlambda-macos-aarch64` | `ethlambda-minimal-macos-aarch64` |
-
-The Docker images come in the same two builds: see
-[Docker image tags](#docker-image-tags).
+| Asset | Platform |
+|-------|----------|
+| `ethlambda-linux-x86_64` | Linux x86_64, glibc 2.35+ (built on Ubuntu 22.04). Targets x86-64-v3, so it needs AVX2 (Haswell or later) |
+| `ethlambda-linux-aarch64` | Linux aarch64, glibc 2.35+ |
+| `ethlambda-macos-aarch64` | macOS on Apple silicon |
 
 ## Verifying a release
 
@@ -108,35 +87,8 @@ The release binaries are the candidate's, so they keep reporting `rc.N`.
 
 ### 1. Create the release branch
 
-First check that `main` pins ethrex to a release tag. Every ethrex crate in the
-build must come from a `tag` of `lambdaclass/ethrex`: not a `rev`, a `branch`,
-a fork or a local path, whether a manifest names it or a `[patch]` (in
-`Cargo.toml` or `.cargo/config.toml`) replaces it. A release must not ship a
-development commit of the execution client it embeds. The check reads what
-Cargo resolved, not what the manifests say, so it runs on a checkout of
-`origin/main` (it needs `jq`):
-
 ```bash
 git fetch origin
-git switch --detach origin/main
-cargo metadata --locked --format-version 1 --features ethlambda/include-ethrex \
-  | jq -r '.packages[] | select(.name == "ethrex" or (.name | startswith("ethrex-"))) | "\(.name): \(.source // "path")"' \
-  | grep -v -E ': git\+https://github\.com/lambdaclass/ethrex(\.git)?\?tag='   # must print nothing
-```
-
-It lists every `ethrex` and `ethrex-*` crate in the build, the ones
-`Cargo.toml` pins and the ones they pull in, each with the source Cargo
-resolved it from (`path` for a local path), and drops those on an ethrex
-release tag. An error from `cargo metadata` (an out-of-date lockfile, say) is
-not a pass: the check did not run.
-
-If it prints anything, move the pin to an ethrex release tag in a PR to `main`
-first (the comment above the pin in `Cargo.toml` says what moving it involves),
-and cut the branch once it has merged. This applies to ethrex only: `leanvm`
-and the `libssz` crates are pinned by `rev` on purpose (see their comments in
-`Cargo.toml`). Then cut the branch:
-
-```bash
 git switch -c release/vX.Y.Z origin/main
 ```
 
@@ -199,8 +151,8 @@ The Release workflow then:
    attests the image.
 2. Builds the binaries listed above and attests them.
 3. Creates a GitHub pre-release named after the tag, with the binaries and
-   `SHA256SUMS` attached. Its generated notes hold a Release Candidate banner, a
-   paragraph on the two builds, the `docker pull` commands, a table with direct
+   `SHA256SUMS` attached. Its generated notes hold a Release Candidate banner, the
+   `docker pull` command, a table with direct
    links to every binary and the image tags, collapsed verification steps, a
    collapsed changelog, and a link to the full comparison.
 
@@ -306,10 +258,9 @@ If they differ, move the final tag onto the candidate's commit:
 `git tag -f vX.Y.Z <rc-commit> && git push origin vX.Y.Z --force`.
 
 The Release promotion workflow then publishes `X.Y.Z` and `latest` from the
-candidate's images, and `X.Y.Z-minimal` and `latest-minimal` from its
-`-minimal` ones, and attests them. For each of the two it checks that `latest`
-resolves to `X.Y.Z`, that the promoted image reports `vX.Y.Z-stable`, and that
-its attestation verifies.
+candidate's images and attests them. It checks that `latest` resolves to
+`X.Y.Z`, that the promoted image reports `vX.Y.Z-stable`, and that its
+attestation verifies.
 
 #### Release notes
 
@@ -324,7 +275,7 @@ return 404.
   Candidate.
 - Replace every `X.Y.Z-rc.N` with `X.Y.Z`. This covers the Docker image tags, the
   download links, the attestation commands and the comparison link.
-- Keep the paragraph on the two builds, `## Quick Upgrade`,
+- Keep `## Quick Upgrade`,
   `## Binaries, Images & Verification` and the collapsed `## Full Changelog` as
   generated.
 
@@ -332,7 +283,7 @@ return 404.
 
 The changelog lists commits, but it doesn't tell operators what matters in this
 release. Add these sections above `## Quick Upgrade`, in this order. The executive
-summary opens the notes, and the paragraph on the two builds follows it:
+summary opens the notes:
 
 | Section | Content |
 | --- | --- |
@@ -340,15 +291,14 @@ summary opens the notes, and the paragraph on the two builds follows it:
 | `## Upgrade Priority` | A table with the priority for each deployment (beacon node, validator client) and network, and the reason. Critical security or correctness fixes set the highest priority. |
 | `## Before You Upgrade` | What the operator must know or do first, as alerts: migration or resync impact, rollback behavior (database and slashing protection) and breaking changes. |
 | `## Highlights` | The improvements users will notice, with measured numbers. |
-| `## What Changed` | User-facing behavior, grouped by domain: Beacon Chain, Validator Client, Engine API, Beacon API, P2P & Networking, Embedded ethrex, Security & Soundness, CLI & Metrics. Drop the domains with no changes. |
+| `## What Changed` | User-facing behavior, grouped by domain: Beacon Chain, Validator Client, Engine API, Beacon API, P2P & Networking, Security & Soundness, CLI & Metrics. Drop the domains with no changes. |
 | `## Ecosystem Compatibility & Known Limitations` | Execution clients, validator clients and distributed validator (DVT) middleware tested, and known issues with their workarounds. |
 
 In `## Before You Upgrade`, use [GitHub alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts):
 
 - `> [!WARNING]` when the upgrade can't be cleanly undone or carries a breaking
   change: a new `DB_VERSION` (existing data directories are refused, so the node
-  resyncs from a checkpoint), a schema migration of the embedded ethrex database
-  you can't roll back from, a change to the slashing-protection record, removed
+  resyncs from a checkpoint), a change to the slashing-protection record, removed
   or renamed CLI flags, changed defaults, breaking API changes, a new devnet, or
   new minimum requirements (disk, CPU, execution-client version). State what
   changes and what the operator must do.
@@ -368,8 +318,6 @@ hardware it was measured on. List only the clients this release was tested with.
 
 ```markdown
 <Headline change in one or two sentences.> <Whether a resync or migration is required.>
-
-<!-- generated: the paragraph on the two builds -->
 
 ## Upgrade Priority
 
@@ -407,33 +355,14 @@ hardware it was measured on. List only the clients this release was tested with.
 <!-- generated: Quick Upgrade, Binaries, Images & Verification, Full Changelog -->
 ```
 
-### 6. Update the Homebrew formulas
+### 6. Update the Homebrew formula
 
-[lambdaclass/homebrew-tap](https://github.com/lambdaclass/homebrew-tap) has two
-formulas, one per build, both from the final tag's source tarball:
-
-| Formula | Builds | Apple silicon bottle from |
-|---------|--------|---------------------------|
-| `ethlambda` | `cargo rustc --release --locked --package ethlambda --bin ethlambda --features include-ethrex` (ethrex embedded) | `ethlambda-macos-aarch64` |
-| `ethlambda-minimal` | `cargo install`, no features | `ethlambda-minimal-macos-aarch64` |
-
-The `ethlambda` formula does not use `cargo install`. With `include-ethrex`,
-`cargo install --locked` cannot resolve v2.0.0's dependencies: it resolves them
-twice in one process, and on the second pass cargo reads two ethrex crates
-(`ethrex-repl`, `ethrex-monitor`) at the version of ethrex's nested `tooling`
-workspace, not the one `Cargo.lock` names. `cargo rustc` resolves once, as the
-`cargo build` the release workflow runs does, and is not affected.
-lambdaclass/ethrex#7741 fixes the layout in ethrex; once the ethrex this
-repository pins carries it, the formula can go back to `cargo install`.
-
-Apple silicon installs the bottle, repackaged from the release binary, so it
-gets the same binary the release ships; every other platform builds from source.
-A formula's source build and its bottle must be the same build, so the
-`ethlambda` formula's feature flag and its bottle's asset go together. Both
-formulas install a binary named `ethlambda`, so each declares `conflicts_with`
-the other. Up to v1.0.0 the tap had only `ethlambda`, built without ethrex. Both
-bottles are attached to one tap release tagged `ethlambda-vX.Y.Z`, because the
-tap's bare `vX.Y.Z` tags are ethrex's.
+The `ethlambda` formula in [lambdaclass/homebrew-tap](https://github.com/lambdaclass/homebrew-tap)
+builds from the final tag's source tarball. Apple silicon gets a bottle instead,
+repackaged from the release's `ethlambda-macos-aarch64` binary, so it installs
+the same binary the release ships; every other platform builds from source. The
+bottle is attached to a tap release tagged `ethlambda-vX.Y.Z`, because the tap's
+bare `vX.Y.Z` tags are ethrex's.
 
 Set the released version once; the commands below are then copy/paste:
 
@@ -441,51 +370,44 @@ Set the released version once; the commands below are then copy/paste:
 export V=X.Y.Z   # no `v` prefix
 ```
 
-1. Hash the source tarball, which both formulas build from. GitHub generates it
-   from the final tag, so the tag must be on the tested commit (step 5) before
-   this hash is taken:
+1. Hash the source tarball. GitHub generates it from the final tag, so the tag
+   must be on the tested commit (step 5) before this hash is taken:
 
    ```bash
    gh release download "v$V" -R lambdaclass/ethlambda --archive=tar.gz
    shasum -a 256 "ethlambda-$V.tar.gz"
    ```
 
-2. Build both bottles from the release binaries and hash them. A bottle's root
-   is a directory named after its formula, laid out as
-   `<formula>/<version>/bin/ethlambda`:
+2. Build the bottle from the release binary and hash it. The `ethlambda`
+   directory is the bottle root, laid out as `ethlambda/<version>/bin/ethlambda`:
 
    ```bash
-   gh release download "v$V" -R lambdaclass/ethlambda \
-     -p ethlambda-macos-aarch64 -p ethlambda-minimal-macos-aarch64 -p SHA256SUMS
+   gh release download "v$V" -R lambdaclass/ethlambda -p ethlambda-macos-aarch64 -p SHA256SUMS
    shasum -a 256 -c --ignore-missing SHA256SUMS
-   for formula in ethlambda ethlambda-minimal; do
-     chmod +x "$formula-macos-aarch64"
-     mkdir -p "$formula/$V/bin"
-     mv "$formula-macos-aarch64" "$formula/$V/bin/ethlambda"
-     # Keep macOS extended attributes (quarantine, provenance) out of the archive.
-     tar --no-xattrs --no-mac-metadata -czf "$formula-$V.arm64_sonoma.bottle.tar.gz" "$formula"
-     shasum -a 256 "$formula-$V.arm64_sonoma.bottle.tar.gz"
-   done
+   chmod +x ethlambda-macos-aarch64
+   mkdir -p "ethlambda/$V/bin"
+   mv ethlambda-macos-aarch64 "ethlambda/$V/bin/ethlambda"
+   # Keep macOS extended attributes (quarantine, provenance) out of the archive.
+   tar --no-xattrs --no-mac-metadata -czf "ethlambda-$V.arm64_sonoma.bottle.tar.gz" ethlambda
+   shasum -a 256 "ethlambda-$V.arm64_sonoma.bottle.tar.gz"
    ```
 
-3. Create the tap release with both bottles attached. It must exist before the
+3. Create the tap release with the bottle attached. It must exist before the
    formula PR is opened, since the tap's CI installs from it. `--latest=false`
    leaves the tap's latest release on ethrex's:
 
    ```bash
    gh release create "ethlambda-v$V" -R lambdaclass/homebrew-tap --latest=false \
-     --title "ethlambda v$V" --notes "ethlambda v$V bottles (arm64_sonoma): ethlambda and ethlambda-minimal." \
-     "ethlambda-$V.arm64_sonoma.bottle.tar.gz" "ethlambda-minimal-$V.arm64_sonoma.bottle.tar.gz"
+     --title "ethlambda v$V" --notes "ethlambda v$V bottle (arm64_sonoma)." \
+     "ethlambda-$V.arm64_sonoma.bottle.tar.gz"
    ```
 
-4. In the tap's `Formula/ethlambda.rb` and `Formula/ethlambda-minimal.rb`,
-   update the `url`, both `sha256` values (the tarball's is the same in both;
-   each bottle's is its own) and the bottle's `root_url`, plus the
-   `rustup toolchain install` version if `rust-toolchain.toml` changed. Open one
-   PR for both: its `Formula CI` installs each formula from the bottle and from
-   source on macOS Sonoma, and `brew test-bot` builds them on Linux and on Apple
-   silicon macOS. test-bot skips Intel macOS, which has no `rustup` bottle, so no
-   CI builds the formulas there.
+4. In the tap's `Formula/ethlambda.rb`, update the `url`, both `sha256` values
+   and the bottle's `root_url`, plus the `rustup toolchain install` version if
+   `rust-toolchain.toml` changed. Open a PR: its `Formula CI` installs the
+   formula from the bottle and from source on macOS Sonoma, and `brew test-bot`
+   builds it on Linux and on Apple silicon macOS. test-bot skips Intel macOS,
+   which has no `rustup` bottle, so no CI builds the formula there.
 
 ### 7. Merge the release branch back into `main`
 
@@ -499,11 +421,7 @@ export V=X.Y.Z   # no `v` prefix
 > - Every fix committed to `release/vX.Y.Z` for a later candidate is missing
 >   from `main`, so the next release can ship without it.
 
-Open a PR from `release/vX.Y.Z` into `main` and merge it. Before merging, run
-step 1's ethrex check (the `cargo metadata` pipeline, which must print
-nothing) on a checkout of the release branch's head. If a candidate fix moved
-the pin off a tag, move it back to an ethrex release tag first, so the merge
-never brings a development `rev` from a release branch into `main`.
+Open a PR from `release/vX.Y.Z` into `main` and merge it.
 
 Merging does not change where the next release's changelog starts. `main` only
 squash-merges, so the `vX.Y.Z` tag never enters its history, and the changelog
@@ -513,8 +431,7 @@ keeps counting from the commit `release/vX.Y.Z` was cut from (`git merge-base`).
 
 Releases are published to GitHub Releases, GHCR, and the
 [lambdaclass/tap](https://github.com/lambdaclass/homebrew-tap) Homebrew tap
-(`brew install lambdaclass/tap/ethlambda`, or `lambdaclass/tap/ethlambda-minimal`
-for the build without ethrex). Not covered yet:
+(`brew install lambdaclass/tap/ethlambda`). Not covered yet:
 
 - **crates.io**: not possible while the workspace depends on `leanvm` from git,
   since crates.io rejects crates with git dependencies.
@@ -526,12 +443,8 @@ for the build without ethrex). Not covered yet:
 **`latest` did not move after promotion.** Usually the tag rename and the
 pre-release untick were saved as two edits. Go to **Actions → Release promotion →
 Run workflow** and set `rc_tag` to the tested candidate (e.g. `v0.2.0-rc.1`) and
-`version` to the final version (e.g. `v0.2.0`). Its `Verify promotion` jobs
-confirm the result.
-
-**Only one of `latest` and `latest-minimal` moved.** The promotion ran, but one
-of its two legs failed. Fix the cause and re-run the promotion run's failed
-jobs. A candidate missing either image fails both legs before either tag moves.
+`version` to the final version (e.g. `v0.2.0`). Its `Verify promotion` job
+confirms the result.
 
 **The release run failed after the tag was pushed.** Fix the cause and re-run the
 failed jobs. If the pre-release already exists, `Create GitHub pre-release`
@@ -550,12 +463,11 @@ Devnet tags (`devnetX`) and other ad-hoc tags are published by hand:
 3. Select the branch (prefer `main`) and enter the tags, comma-separated (e.g.
    `devnet5`).
 
-The workflow builds `amd64` and `arm64` images, regular (ethrex embedded),
-`-minimal` and `-shadow`, and publishes a multi-arch manifest for each tag plus
-a `sha-<7chars>` one for the commit. It refuses `latest`, `unstable`, `sha-*`
-and version tags, which belong to the release workflows, and any tag ending in
-`-minimal` or `-shadow`, the suffixes it adds itself: enter `devnet5`, not
-`devnet5-minimal`.
+The workflow builds `amd64` and `arm64` images, regular and `-shadow`, and
+publishes a multi-arch manifest for each tag plus a `sha-<7chars>` one for the
+commit. It refuses `latest`, `unstable`, `sha-*` and version tags, which belong
+to the release workflows, and any tag ending in `-shadow`, the suffix it adds
+itself: enter `devnet5`, not `devnet5-shadow`.
 
 ## Building locally
 
