@@ -190,8 +190,7 @@ pub(crate) enum Network {
     ///
     /// Carries this chain's own flags and `execution`, the execution client
     /// its payloads are validated against; `None` imports blocks without any
-    /// payload validation. Everything else it needs is a
-    /// common flag.
+    /// payload validation. Everything else it needs is a common flag.
     Mainnet {
         mainnet: MainnetOptions,
         execution: Option<ExecutionOptions>,

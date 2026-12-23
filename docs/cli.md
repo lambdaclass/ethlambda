@@ -182,10 +182,9 @@ it. The ENR's `cgc` follows `MetaData`'s count as soon as it rises, in a
 record re-signed once per raise and saved in the data directory.
 
 With neither execution flag, the follower contacts no execution client and
-imports blocks without validating their payloads, which is what it did before
-those flags existed. It then answers `attestation_data`,
-`aggregate_attestation` and block production with `503`, so a validator
-client cannot use it. Supplying one without the other is refused at startup: an
+imports blocks without validating their payloads, which it logs as a warning at
+startup. It then answers `attestation_data`, `aggregate_attestation` and block
+production with `503`, so a validator client cannot use it. Supplying one without the other is refused at startup: an
 Engine API endpoint always requires authentication. See
 [the execution layer pairing](./beacon_engine.md) for what each verdict does and
 for the limitations that go with the retry ladder.
@@ -1481,13 +1480,12 @@ The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system's trust store plus the Mozilla root store bundled into the
 binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry). A signer behind
-an internal CA is therefore reached once
-that CA is in the system store: on Debian or Ubuntu (the image included), a
+preferences are forwarded to, the beacon node API, ClickHouse telemetry).
+A signer behind an internal CA is therefore reached once that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under `/usr/local/share/ca-certificates/` and a run of
 `update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
-directory) replaces the system store rather than adding to it; the bundled Mozilla
-roots are trusted either way.
+directory) replaces the system store rather than adding to it; the bundled
+Mozilla roots are trusted either way.
 The store is read when a client is built, which for all but a signer added
 through the keymanager API is at startup, so a CA added later takes a restart.
 There is no per-signer CA option (Lighthouse's

@@ -77,8 +77,8 @@ make test    # test-consensus + test-node
 `make lint` runs clippy over the whole workspace several times, because one pass
 cannot see everything: once with `--all-targets`; once naming the lean
 spec-test targets, which are `test = false` (see [Test
-categories](#test-categories)) and so skipped by `--all-targets`; and
-once over `ethlambda-storage` alone, with its `rocksdb` feature off (see
+categories](#test-categories)) and so skipped by `--all-targets`; and once
+over `ethlambda-storage` alone, with its `rocksdb` feature off (see
 [RocksDB is a feature](#rocksdb-is-a-feature)).
 
 ### The test halves
@@ -89,14 +89,12 @@ parallel:
 - **`test-consensus`**: the crates named in `CONSENSUS_CRATES` in the
   `Makefile` (types, fork choice, state transition, blockchain, crypto,
   ssz-tree).
-- **`test-node`**: the workspace minus `CONSENSUS_CRATES`,
-  plus the validator client's EIP-3076 interchange vectors. Because it is
+- **`test-node`**: the workspace minus `CONSENSUS_CRATES`, plus the validator client's EIP-3076 interchange vectors. Because it is
   defined as "everything else", a crate added later cannot silently go
   untested. It includes the benchmark smoke test
   (`bin/ethlambda/tests/benchmark_smoke.rs`), which drives the built binary.
 
-The split was first forced by a runner's disk, which no
-longer binds; it stays because the halves build in parallel. Keep them roughly
+The split was first forced by a runner's disk, which no longer binds; it stays because the halves build in parallel. Keep them roughly
 even by build weight; the boundary means nothing else. Run one half directly
 when iterating on it.
 

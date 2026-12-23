@@ -77,12 +77,6 @@ const BACKOFF_MULTIPLIER: u32 = 2;
 /// A connection to one execution client's Engine API.
 #[derive(Debug, Clone)]
 pub struct EngineClient {
-    http: HttpTransport,
-}
-
-/// JSON-RPC over HTTP, authenticated by JWT.
-#[derive(Debug, Clone)]
-struct HttpTransport {
     http: reqwest::Client,
     endpoint: String,
     secret: JwtSecret,
@@ -91,7 +85,7 @@ struct HttpTransport {
     connectivity: Arc<AtomicU8>,
 }
 
-/// [`HttpTransport::connectivity`]: no call has finished yet.
+/// [`EngineClient::connectivity`]: no call has finished yet.
 const CONNECTIVITY_UNKNOWN: u8 = 0;
 /// The last call got an answer, a JSON-RPC error included.
 const CONNECTIVITY_ONLINE: u8 = 1;
@@ -107,12 +101,10 @@ impl EngineClient {
             .build()
             .map_err(|err| EngineError::Transport(err.to_string()))?;
         Ok(Self {
-            http: HttpTransport {
-                http,
-                endpoint,
-                secret,
-                connectivity: Arc::new(AtomicU8::new(CONNECTIVITY_UNKNOWN)),
-            },
+            http,
+            endpoint,
+            secret,
+            connectivity: Arc::new(AtomicU8::new(CONNECTIVITY_UNKNOWN)),
         })
     }
 
@@ -125,12 +117,12 @@ impl EngineClient {
     /// the execution client at least once a slot, so the answer is current to
     /// within about a slot.
     pub fn is_offline(&self) -> bool {
-        self.http.connectivity.load(Ordering::Acquire) == CONNECTIVITY_OFFLINE
+        self.connectivity.load(Ordering::Acquire) == CONNECTIVITY_OFFLINE
     }
 
     /// The endpoint this client posts to, for a startup log line.
     pub fn endpoint(&self) -> &str {
-        &self.http.endpoint
+        &self.endpoint
     }
 
     /// `engine_newPayloadV4`.
@@ -152,7 +144,7 @@ impl EngineClient {
             parent_beacon_block_root,
             execution_requests,
         );
-        self.http.call("engine_newPayloadV4", params).await
+        self.call("engine_newPayloadV4", params).await
     }
 
     /// `engine_newPayloadV5`: Amsterdam's `newPayload`, which gloas asks about
@@ -176,8 +168,7 @@ impl EngineClient {
             parent_beacon_block_root,
             execution_requests,
         );
-        self.http
-            .call_with_timeout("engine_newPayloadV5", params, ENGINE_NEW_PAYLOAD_V5_TIMEOUT)
+        self.call_with_timeout("engine_newPayloadV5", params, ENGINE_NEW_PAYLOAD_V5_TIMEOUT)
             .await
     }
 
@@ -192,12 +183,10 @@ impl EngineClient {
         &self,
         state: &ForkchoiceStateV1,
     ) -> Result<PayloadStatusV1, EngineError> {
-        let response = {
-            let params = json!([state, serde_json::Value::Null]);
-            self.http
-                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
-                .await?
-        };
+        let params = json!([state, serde_json::Value::Null]);
+        let response = self
+            .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
+            .await?;
         Ok(response.payload_status)
     }
 
@@ -213,12 +202,10 @@ impl EngineClient {
         state: &ForkchoiceStateV1,
         custody_columns: Option<CustodyColumns>,
     ) -> Result<PayloadStatusV1, EngineError> {
-        let response = {
-            let params = forkchoice_updated_v4_params(state, custody_columns);
-            self.http
-                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
-                .await?
-        };
+        let params = forkchoice_updated_v4_params(state, custody_columns);
+        let response = self
+            .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
+            .await?;
         Ok(response.payload_status)
     }
 
@@ -233,12 +220,10 @@ impl EngineClient {
         state: &ForkchoiceStateV1,
         attributes: &crate::building::PayloadAttributesV3,
     ) -> Result<(PayloadStatusV1, Option<crate::building::PayloadId>), EngineError> {
-        let response = {
-            let params = json!([state, attributes]);
-            self.http
-                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
-                .await?
-        };
+        let params = json!([state, attributes]);
+        let response = self
+            .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
+            .await?;
         Ok((response.payload_status, response.payload_id))
     }
 
@@ -251,12 +236,10 @@ impl EngineClient {
         &self,
         payload_id: crate::building::PayloadId,
     ) -> Result<crate::building::BuiltPayload, EngineError> {
-        let response: crate::building::GetPayloadV5Response = {
-            let params = json!([payload_id]);
-            self.http
-                .call_with_attempts("engine_getPayloadV5", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
-                .await?
-        };
+        let params = json!([payload_id]);
+        let response: crate::building::GetPayloadV5Response = self
+            .call_with_attempts("engine_getPayloadV5", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
+            .await?;
         response.try_into()
     }
 
@@ -272,12 +255,10 @@ impl EngineClient {
         attributes: &crate::building::PayloadAttributesV4,
         custody_columns: Option<CustodyColumns>,
     ) -> Result<(PayloadStatusV1, Option<crate::building::PayloadId>), EngineError> {
-        let response = {
-            let params = json!([state, attributes, custody_columns]);
-            self.http
-                .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
-                .await?
-        };
+        let params = json!([state, attributes, custody_columns]);
+        let response = self
+            .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
+            .await?;
         Ok((response.payload_status, response.payload_id))
     }
 
@@ -290,12 +271,10 @@ impl EngineClient {
         &self,
         payload_id: crate::building::PayloadId,
     ) -> Result<crate::building::BuiltGloasPayload, EngineError> {
-        let response: crate::building::GetPayloadV6Response = {
-            let params = json!([payload_id]);
-            self.http
-                .call_with_attempts("engine_getPayloadV6", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
-                .await?
-        };
+        let params = json!([payload_id]);
+        let response: crate::building::GetPayloadV6Response = self
+            .call_with_attempts("engine_getPayloadV6", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
+            .await?;
         response.try_into()
     }
 
@@ -316,27 +295,24 @@ impl EngineClient {
         &self,
         versioned_hashes: &[Bytes32],
     ) -> Result<Option<Vec<BlobAndProofV2>>, EngineError> {
-        let result: Option<Vec<Option<BlobAndProofV2Json>>> = {
-            let hashes: Vec<String> = versioned_hashes
-                .iter()
-                .map(|hash| data(hash.as_slice()))
-                .collect();
-            self.http
-                .call_once(
-                    "engine_getBlobsV2",
-                    &json!([hashes]),
-                    ENGINE_GET_BLOBS_TIMEOUT,
-                )
-                .await?
-        };
+        let hashes: Vec<String> = versioned_hashes
+            .iter()
+            .map(|hash| data(hash.as_slice()))
+            .collect();
+        let result: Option<Vec<Option<BlobAndProofV2Json>>> = self
+            .call_once(
+                "engine_getBlobsV2",
+                &json!([hashes]),
+                ENGINE_GET_BLOBS_TIMEOUT,
+            )
+            .await?;
         decode_blobs_v2(result, versioned_hashes.len())
     }
 
     /// `engine_exchangeCapabilities`. Returns what the execution client says it
     /// supports.
     pub async fn exchange_capabilities(&self, ours: &[&str]) -> Result<Vec<String>, EngineError> {
-        self.http
-            .call("engine_exchangeCapabilities", json!([ours]))
+        self.call("engine_exchangeCapabilities", json!([ours]))
             .await
     }
 
@@ -345,9 +321,7 @@ impl EngineClient {
         &self,
         ours: &ClientVersionV1,
     ) -> Result<Vec<ClientVersionV1>, EngineError> {
-        self.http
-            .call("engine_getClientVersionV1", json!([ours]))
-            .await
+        self.call("engine_getClientVersionV1", json!([ours])).await
     }
 
     /// Runs the startup handshake, logging what the execution client is and
@@ -409,9 +383,7 @@ impl EngineClient {
         }
         Ok(())
     }
-}
 
-impl HttpTransport {
     /// One JSON-RPC call, retried up to [`ENGINE_MAX_ATTEMPTS`] times.
     ///
     /// Only failures to get an answer are retried. An [`EngineError::Rpc`] is

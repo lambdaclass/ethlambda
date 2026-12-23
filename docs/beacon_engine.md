@@ -556,7 +556,7 @@ Blob fetching has no flag of its own: it is on whenever `--execution-endpoint` i
 
 With **neither** flag, the follower contacts no execution client and every block
 gets `PayloadValidity::NotRequired`, which is exactly what it did before any of
-this existed.
+this existed. The node logs a warning at startup.
 
 Authentication is HMAC-SHA256 over a JOSE header and a claim set whose only
 member is `iat`. Execution clients accept about a minute of skew either way; a

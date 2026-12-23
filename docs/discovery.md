@@ -12,7 +12,8 @@ lambdaclass/ethrex#7217 (`DiscoveryHandle::record_peer_event`, which lets the
 swarm's own connections pace discovery's lookups) and lambdaclass/ethrex#7574
 (`DiscoveryHandle::find_nodes` and `records_matching`, the predicate queries
 the [subnet hunt](#hunting-for-subnet-peers) runs on) ported onto it. The
-pin returns to a release tag once #7217 and #7574 are in one; the comment on it in the workspace `Cargo.toml` says so.
+pin returns to a release tag once #7217 and #7574 are in one; the comment on it
+in the workspace `Cargo.toml` says so.
 
 Discovery is **always on for `beacon`** and **opt-in for `node`**. `beacon`
 never had a choice: published mainnet bootnode ENRs carry no `quic` entry, so
