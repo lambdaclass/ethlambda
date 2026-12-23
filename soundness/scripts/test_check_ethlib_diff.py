@@ -1432,12 +1432,15 @@ end
             # Lean, so the string is still interpolated.
             's! /- doc -/ "{sorry}"',
             's! -- note\n "{sorry}"',
-            's!/- a /- nested -/ b -/"{sorry}"',
+            's! /- a /- nested -/ b -/"{sorry}"',
             'm! -- one\n  -- two\n  /- three -/\n  "{sorry}"',
             # After a token that cannot start an identifier (`!`, a number),
             # a prefix starts a word of its own.
             '!s!"{sorry}"',
             '1 + 2s!"{sorry}"',
+            # `..` and `...` are range tokens, not a field's dot.
+            'a..s!"{sorry}"',
+            'a...s!"{sorry}"',
         ):
             self.assertIn("sorry", " ".join(code(f"def x := {text}")), text)
         # Lean reads a string after `panic!` or a log function as a plain one,
@@ -1458,6 +1461,8 @@ end
             's!"\\{sorry}"',
             'xs!"{sorry}"',
             'a.s!"{sorry}"',
+            # `...` and `.s!`, a name after its dot.
+            'a....s!"{sorry}"',
             's!"{x} sorry"',
             's!"{f "sorry"}"',
             's!"é {x} sorry ü"',
@@ -1498,6 +1503,109 @@ end
         self.assertEqual(checker.code_only(source), "def x := s!" + " " * 12 + "{b}   \ndef y := 1")
         self.assertEqual(
             checker.code_only(source, keep_literal_delimiters=True), 'def x := s!' + " " * 9 + '"  {b}  "\ndef y := 1'
+        )
+
+    def test_an_opener_glued_to_a_token_refuses_the_file(self):
+        # Lean reads the longest token first, so a `--` or `/-` right after
+        # another character may be the end of a token rather than a comment,
+        # and a `'` or `r` the end of one rather than a literal's start. The
+        # scan reads such a comment as code, so nothing after it is hidden, and
+        # refuses the file either way.
+        for source, opener in (
+            # These three compile in Lean 4.36, given the instances `f` needs,
+            # each with a `sorry`: `<--1` is `<-` and `-1`.
+            ("def t : {x : Int //-1 < x} := by sorry", "/-"),
+            ("example : False \\/-1 = (-1 : Int) := by sorry", "/-"),
+            ("def f : Option Int := do\n  let x : Int <--1\n  sorry", "--"),
+            ("def x := y--1 sorry", "--"),
+            ("def x := (/- c -/ sorry)", "/-"),
+        ):
+            line = 1 + source.count("\n", 0, source.index(opener))
+            self.assertEqual(checker.unsupported_syntax(source), [(line, opener)], source)
+            self.assertIn("sorry", checker.code_only(source), source)
+        # `]'` is one token (`xs[i]'h`), so this is a string and a `sorry` to
+        # Lean, and a character literal and a string to the scan.
+        source = "def x : Nat := #[5][0]'\"' + \" + sorry + \"\".length"
+        self.assertEqual(checker.unsupported_syntax(source), [(1, "'")])
+        self.assertEqual(checker.unsupported_syntax('def x := a ~r"\\" sorry "'), [(1, 'r"')])
+        self.assert_refused(
+            CONFIG.replace("end Config", "def x := y/- c -/\nend Config"),
+            "line 15: `/-` glued to the token before it, which Lean may read as part of that token, "
+            "is not supported by the source-level scanner",
+        )
+        # After whitespace, a comment, a literal or an interpolation's brace,
+        # and at the start of the source, one is what it looks like.
+        for source in (
+            "-- sorry",
+            "/- sorry -/-- sorry",
+            'def x := "a"-- sorry',
+            "def x := 'a'/- sorry -/'b'",
+            'def x := s!"{/- sorry -/ y}"/- sorry -/',
+            'def x := r"a"r"sorry"',
+            "def x := xs[i]'h",
+            "def x := y - -1 / -1",
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), [], source)
+            for keep in (False, True):
+                self.assertNotIn("sorry", checker.code_only(source, keep), source)
+
+    def test_words_the_kernel_check_rests_on_stay_code_after_an_operator(self):
+        # `check-ethlib` looks for these words in the same text: an operator
+        # ending in a `/` or `-` before a `-` must not blank them.
+        for operator in ("//-1", "\\/-1", "<--1"):
+            for text in ("by sorry", "by native_decide", "set_option debug.skipKernelTC true", "by stop trivial"):
+                source = f"def x := a {operator} {text}\n"
+                self.assertEqual(checker.code_only(source), source)
+                self.assertEqual(len(checker.unsupported_syntax(source)), 1, source)
+
+    def test_comments_and_literals_end_where_lean_ends_them(self):
+        # Lean takes the character after a `/-` with it, so `/-/-/` is a whole
+        # comment and `/--/` an open one; its character literals hold any
+        # character but `'` and `\\`, or one of its escapes; and no identifier
+        # reaches back into a literal.
+        for source in (
+            "theorem t : 1 = 2 := /-/-/ sorry",
+            "def x := /- a /- b -/ c -/ sorry",
+            "def x := /---/ sorry",
+            "def x := f '\n'\"\" sorry",
+            "def x := f 'a''\"' sorry \"\"",
+            "def x := f '\\u0022' sorry",
+            "def x := f 'a's!\"{sorry}\"",
+            'def x := f "a"s!"{sorry}"',
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), [], source)
+            for keep in (False, True):
+                self.assertIn("sorry", checker.code_only(source, keep), source)
+        for source in (
+            "/--/ sorry -/ def x := 1",
+            "/-!/ sorry -/ def x := 1",
+            '/-- -- " -/ def x := 1',
+            "/-",
+            "def x := 1 /-/",
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), [], source)
+            self.assertNotIn("sorry", checker.code_only(source), source)
+            self.assertEqual(len(checker.code_only(source)), len(source), source)
+
+    def test_a_name_glued_to_a_number_refuses_the_file(self):
+        # Lean ends a number at its last digit and reads what follows as
+        # another token: `iterate 0x1sorry` compiles in Lean 4.36, `sorry` and
+        # all.
+        for source in (
+            "theorem t : 1 = 2 := by iterate 0x1sorry",
+            "theorem t : 1 = 2 := by iterate 1_0sorry",
+            'def x := f 0xFs!"{sorry}"',
+            "def x := f 0xF'\"' sorry \"\"",
+            "def x := 1e5",
+            "def x := 0b1",
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), [(1, checker.GLUED_NUMBER)], source)
+        for source in ("def x1 := 0x1F + 1_000 + a.1.2 + 2.5", "def h₁' := x₁", "def y0sorry := 1"):
+            self.assertEqual(checker.unsupported_syntax(source), [], source)
+        self.assert_refused(
+            CONFIG.replace("end Config", "def x := 1e5\nend Config"),
+            "line 15: a name glued to a number (`0x1name`), which Lean reads as two tokens, is not "
+            "supported by the source-level scanner",
         )
 
     def test_a_name_literal_is_no_interpolating_prefix(self):

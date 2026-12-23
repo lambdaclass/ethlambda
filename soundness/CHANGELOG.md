@@ -37,10 +37,15 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   name one declaration of its kind not marked private, with a `private` or an
   attribute list on the lines before the keyword, or behind a `set_option ...
   in` or `open ... in` prefix, counted, and scopes closed one per component
-  (`end A.B` closes two), and no referenced file may hold `sorry`, `admit`,
-  `sorryAx` or `axiom` outside its comments and literal text; an interpolated
+  (`end A.B` closes two), and no referenced file may hold a word by which Lean
+  4.36 takes what its kernel did not check outside its comments and literal
+  text: `sorry`, `sorryAx`, `admit`, `stop` (`repeat sorry`), `axiom`,
+  `native_decide`, `native` (`decide +native`), `bv_decide`, `bv_decide?`,
+  `bv_check` and the options `debug.skipKernelTC`, `debug.byAsSorry`,
+  `debug.proofAsSorry` and `debug.terminalTacticsAsSorry`; an interpolated
   string's `{...}` after `s!`, `m!` or `f!` is code, with whitespace or
-  comments between the prefix and its string too, while `panic!`'s and
+  comments between the prefix and its string or a range's `..` or `...` before
+  it too, while `panic!`'s and
   `logInfo`'s strings, and a string after a name literal (`` `s! ``), are
   plain ones, as in Lean. Syntax the scan does not
   read as Lean does refuses the file, with or without a `sorry` in it,
@@ -52,7 +57,14 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   `reportIssue!`, `reportDbgIssue!`, `reportEMatchIssue!` and `v!` as whole
   identifiers, and `trace[`, `Macro.trace[` and `trace_goal[` glued to their
   `[`, with `logNamedInfo`, which Lean 4.36 does not define, refused all the
-  same); no file the checks read at the pin uses any. Identifiers follow Lean 4.36's `isIdFirst` and
+  same), a `--`, `/-`, character literal or raw string right after anything
+  but whitespace, a comment or a literal, which Lean may read as the end of
+  the token before it (`{x : Int //-1 < x}`, `\/-1`, `x <--1`, `xs[i]'h'`),
+  and a name glued to a number, two tokens to Lean (`iterate 0x1sorry`); no
+  file the checks read at the pin uses any. A comment takes the character
+  after its `/-`, so `/-/-/` is a whole one, a character literal is one of
+  Lean's, and no identifier reaches back into a literal (`'a's!"{x}"`).
+  Identifiers follow Lean 4.36's `isIdFirst` and
   `isIdRest`, so `℘dbg_trace`, `xtrace[a]` and `a.dbg_trace` are other
   names, `trace [x] "{"` is `trace` applied to a list and a plain string,
   and `!sorry` holds `sorry`. Git
@@ -66,7 +78,11 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   `beacon/das.rs`), `LC-001` and `LC-002` each, two under `PEER-002` (which now
   covers `beacon/fork_schedule.rs`); each invariant's `min_executed` rises by
   as many (`PEER-002` 14 to 16, `DA-003` 25 to 26, `LC-001` and `LC-002` 1
-  to 2). The Rust parser they share and the script read the file alike
+  to 2). A planted patch in `beacon/fork_schedule.rs` (the `eth2` entry skips
+  blob-parameter forks) and one in `beacon/das.rs` (the custody walk hashes a
+  big-endian node id) each fail that file's vector test, so there are 291
+  patches with the twelve of `FC-001`: 57 of S0, 92 of S1 (`PEER-002` 11,
+  `DA-003` 18) and 142 of S2. The Rust parser they share and the script read the file alike
   (lines broken at `\n` alone, a `\r` before it dropped, words separated by
   spaces and tabs alone, any other control character refused, the script
   decoding the bytes with no newline translation) and hold every
@@ -144,7 +160,8 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   or field inside one is not code, and one before or after the record or after
   a value, on its line or alone on the next (in column 0 too), is refused, not
   read as nothing. `scripts/test_check_ethlib_diff.py` holds the script to
-  what it refuses.
+  what it refuses, and `verify.sh` fails unless all 85 of its tests ran, none
+  skipped.
 
 ### Differential results
 
@@ -249,7 +266,14 @@ registered tests, all of them run for each of its patches):
   outside Lean 4.36's own sources (a `syntax` or `macro` taking
   `interpolatedStr`, in the file itself or in a library it imports, such as
   Mathlib or Batteries) is not known to the scan: its string is read as a
-  plain one.
+  plain one. Nor is a token declared there that holds a `"` or ends in a
+  letter: after `infixl " →r " => f`, the `sorry` of `→rsorry` is not found.
+- The scan refuses more than Lean does: `x--y`, `(/- c -/ x)`, `('a')`, `1e5`
+  and a variable named `stop` or `native` refuse a file, though none of them
+  leaves anything unproved.
+- A `partial def` refuses nothing. Lean checks no termination for it and keeps
+  its value opaque, so nothing false follows from it, but no theorem can rest
+  on what it computes. No referenced file declares one at the pin.
 - `check-ethlib` reads the checkout only on Unix, where `openat` and
   `O_NOFOLLOW` let it refuse a symbolic link; on any other target it reads no
   file.

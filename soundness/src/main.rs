@@ -21,10 +21,11 @@
 //!   commit (`--allow-commit-mismatch` makes only that a warning), every
 //!   referenced file there is byte for byte its blob at that commit, every
 //!   reference names one declaration of its kind not marked private in that
-//!   text, and no referenced file holds `sorry`, `admit`, `sorryAx` or `axiom`
-//!   outside its comments and strings. When the manifest is malformed or
-//!   disagrees with the registry, that is all it reports: nothing in the
-//!   checkout is read.
+//!   text, and no referenced file holds a word by which Lean takes what its
+//!   kernel did not check (`sorry`, `axiom`, `native_decide`, ...;
+//!   `LEAN_FORBIDDEN_TOKENS`) outside its comments and strings. When the
+//!   manifest is malformed or disagrees with the registry, that is all it
+//!   reports: nothing in the checkout is read.
 //!
 //! Arguments are read as the operating system gives them, so a path that is
 //! not UTF-8 is still a path; a milestone has to be UTF-8.
@@ -35,8 +36,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ethlambda_soundness::{
-    ETHLIB_MANIFEST_PATH, EthlibManifest, EthlibRole, PatchHeader, Registry, check_ethlib_checkout,
-    ethlib_manifest_problems, patch_files, repo_root, tracked_files, unsafe_counts,
+    ETHLIB_MANIFEST_PATH, EthlibManifest, EthlibRole, LEAN_FORBIDDEN_TOKENS, PatchHeader, Registry,
+    check_ethlib_checkout, ethlib_manifest_problems, patch_files, repo_root, tracked_files,
+    unsafe_counts,
 };
 
 fn main() -> ExitCode {
@@ -392,14 +394,14 @@ fn check_ethlib(args: &[OsString]) -> Result<(), String> {
         "{ETHLIB_MANIFEST_PATH}: {} references ({} definitions, {proofs} theorems) of {} \
          invariants checked in the source of {} files of {} ({head}), each byte for byte its \
          blob at {pinned}: each names one declaration of its kind not marked private, and no \
-         file holds sorry, admit, sorryAx or axiom outside comments and strings, nor an escaped \
-         identifier or an interpolating form other than s!, m! and f!. A source-level check: \
-         Lean did not elaborate these files",
+         file holds {} outside comments and strings, nor syntax the scan does not read as Lean \
+         does. A source-level check: Lean did not elaborate these files",
         manifest.references.len(),
         manifest.references.len() - proofs,
         invariants.len(),
         checkout.files,
         ethlib_root.display(),
+        LEAN_FORBIDDEN_TOKENS.join(", "),
     );
     Ok(())
 }

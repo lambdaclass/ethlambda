@@ -1820,11 +1820,12 @@ fn read_without_following(root: &Path, path: &str, size: u64) -> Result<Vec<u8>,
 /// What is wrong with the Lean file `path`, whose text is `source`, for the
 /// `references` that name it: each symbol has to resolve to exactly one
 /// declaration ([`resolve_lean_symbol`]) of the manifest's kind that is not
-/// private, and the file may hold no `sorry`, `admit`, `sorryAx` or `axiom`
-/// outside its comments and strings ([`lean_forbidden_tokens`]), nor any
-/// syntax that scan does not read as Lean does ([`lean_unsupported_syntax`]:
-/// an escaped identifier, or an interpolating form other than `s!`, `m!` and
-/// `f!`), which refuses the file whether or not it holds a `sorry`.
+/// private, and the file may hold no [`LEAN_FORBIDDEN_TOKENS`] word outside
+/// its comments and strings ([`lean_forbidden_tokens`]), nor any syntax that
+/// scan does not read as Lean does ([`lean_unsupported_syntax`]: an escaped
+/// identifier, an interpolating form other than `s!`, `m!` and `f!`, a comment
+/// or literal glued to the token before it, or a name glued to a number),
+/// which refuses the file whether or not it holds a `sorry`.
 pub fn lean_file_problems(
     path: &str,
     source: &str,
@@ -1858,22 +1859,15 @@ pub fn lean_file_problems(
         }
     }
     for (line, what) in lean_unsupported_syntax(source) {
-        problems.push(if what == ESCAPED_IDENTIFIER {
-            format!(
-                "{path}:{line}: escaped identifier `{ESCAPED_IDENTIFIER}` is not supported by the \
-                 source-level scanner"
-            )
-        } else {
-            format!(
-                "{path}:{line}: `{what}` takes an interpolated string, which the source-level \
-                 scanner does not follow"
-            )
-        });
+        problems.push(format!(
+            "{path}:{line}: {}",
+            unsupported_syntax_message(what)
+        ));
     }
     for (line, token) in lean_forbidden_tokens(source) {
         problems.push(format!(
-            "{path}:{line}: `{token}` (a referenced file must hold no unproved step or \
-             assumed axiom)"
+            "{path}:{line}: `{token}` (a referenced file must hold no unproved step, assumed \
+             axiom or skipped kernel check)"
         ));
     }
     problems
@@ -2043,7 +2037,9 @@ pub fn lean_declarations(source: &str) -> Vec<LeanDeclaration> {
                     scopes.truncate(scopes.len().saturating_sub(components));
                 }
                 keyword if LEAN_DECLARATION_KEYWORDS.contains(&keyword) => {
-                    // `class inductive Name`, `class abbrev Name` are classes.
+                    // `class inductive Name` declares the class `Name`. `class
+                    // abbrev Name` is not followed: it reads as a class named
+                    // `abbrev`, so a reference to `Name` does not resolve.
                     if keyword == "class" && names.peek().is_some_and(|next| *next == "inductive") {
                         names.next();
                     }
@@ -2222,16 +2218,38 @@ fn inside_identifier(before: &str) -> bool {
 
 /// Whether `before` ends with `word` as a whole word: not the end of a
 /// longer identifier (`xs!`, `℘dbg_trace`) nor a field or a qualified name
-/// (`a.s!`, `Lean.throwError`).
+/// (`a.s!`, `Lean.throwError`). Lean reads a run of dots as `...` tokens
+/// first, then `..`, then `.`, so only a run that leaves one dot over makes
+/// `word` a field: `a..s!` and `a...s!` are ranges, `a....s!` is `a ... .s!`.
 fn ends_with_word(before: &str, word: &str) -> bool {
-    before
-        .strip_suffix(word)
-        .is_some_and(|rest| !rest.ends_with('.') && !inside_identifier(rest))
+    before.strip_suffix(word).is_some_and(|rest| {
+        let dots = rest.len() - rest.trim_end_matches('.').len();
+        dots % 3 != 1 && !inside_identifier(rest)
+    })
 }
 
-/// The identifiers that make a Lean file unsound: an unproved step (`sorry`,
-/// the `admit` tactic, `sorryAx`) or an assumption (an `axiom` declaration).
-pub const LEAN_FORBIDDEN_TOKENS: &[&str] = &["sorry", "admit", "sorryAx", "axiom"];
+/// The identifiers by which a Lean 4.36 file takes a statement its kernel did
+/// not check: an unproved step (`sorry`, `sorryAx`, the `admit` tactic, and
+/// `stop`, which is `repeat sorry`), an assumption (an `axiom` declaration, or
+/// the one compiled code's answer is taken as by `native_decide`, `decide`'s
+/// `native` option and the `bv_decide` tactics), and the `debug.` options that
+/// put `sorry` for a proof or add a declaration without the kernel.
+pub const LEAN_FORBIDDEN_TOKENS: &[&str] = &[
+    "sorry",
+    "sorryAx",
+    "admit",
+    "stop",
+    "axiom",
+    "native_decide",
+    "native",
+    "bv_decide",
+    "bv_decide?",
+    "bv_check",
+    "skipKernelTC",
+    "byAsSorry",
+    "proofAsSorry",
+    "terminalTacticsAsSorry",
+];
 
 /// Every [`LEAN_FORBIDDEN_TOKENS`] word in `source` outside its comments and
 /// strings, as `(line, word)`, 1-based. A word counts as a whole identifier, or
@@ -2290,7 +2308,22 @@ pub fn lean_forbidden_tokens(source: &str) -> Vec<(usize, String)> {
 /// still read; one that never closes leaves the rest of the source as code.
 /// [`lean_unsupported_syntax`] refuses a file that holds one. The scan is a
 /// loop with an explicit stack, so no nesting can exhaust the call stack.
+///
+/// Lean looks for a comment only between two tokens, and reads the longest
+/// token first: the `/-` of `{x : Int //-1 < x}` and `\/-1`, and the `--` of
+/// `x <--1`, are the ends of `//`, `\/` and `<-`, each before a `-`. Which
+/// tokens there are depends on what the file imports and declares, so a `--`
+/// or `/-` opens a comment here only where no token can reach it: at the
+/// start of the source, after whitespace, or after a comment or a literal.
+/// Anywhere else it is kept as code, and [`lean_unsupported_syntax`] refuses
+/// the file.
 pub fn lean_code_only(source: &str) -> String {
+    scan_lean(source).0
+}
+
+/// [`lean_code_only`]'s text, and each of [`GLUED_OPENERS`] the scan met where
+/// a token before it may reach it, with its byte offset.
+fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
     let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
@@ -2310,6 +2343,12 @@ pub fn lean_code_only(source: &str) -> String {
     // neither whitespace nor in a comment, a literal's closing delimiter
     // included, so it skips comments and nothing else.
     let mut code_end = 0;
+    // Where the last literal or piece of an interpolated string's text ends,
+    // and where that or the last comment does: Lean starts a new token there
+    // whatever comes next, and no identifier reaches back past `literal_end`.
+    let mut literal_end = 0;
+    let mut boundary = 0;
+    let mut glued = Vec::new();
     while index < bytes.len() {
         let byte = bytes[index];
         if in_text {
@@ -2321,6 +2360,8 @@ pub fn lean_code_only(source: &str) -> String {
                     in_text = false;
                     index += 1;
                     code_end = index;
+                    literal_end = index;
+                    boundary = index;
                 }
                 b'\\' => {
                     let end = (index + 2).min(bytes.len());
@@ -2332,6 +2373,8 @@ pub fn lean_code_only(source: &str) -> String {
                     in_text = false;
                     index += 1;
                     code_end = index;
+                    literal_end = index;
+                    boundary = index;
                 }
                 _ => {
                     blank(&mut out, index, index + 1);
@@ -2356,17 +2399,23 @@ pub fn lean_code_only(source: &str) -> String {
         let next = bytes.get(index + 1).copied();
         // Asked only at an ASCII byte, which always starts a character, so
         // `index` is a character boundary of `source` there.
-        let after_ident = || inside_identifier(&source[..index]);
-        let comment = matches!((byte, next), (b'-' | b'/', Some(b'-')));
-        let end = if byte == b'-' && next == Some(b'-') {
+        let after_ident = || inside_identifier(&source[literal_end..index]);
+        let separated =
+            index == boundary || matches!(bytes[index - 1], b' ' | b'\t' | b'\r' | b'\n');
+        let opener = matches!((byte, next), (b'-' | b'/', Some(b'-')));
+        let comment = opener && separated;
+        let end = if opener && !separated {
+            glued.push((index, if byte == b'-' { "--" } else { "/-" }));
+            None
+        } else if comment && byte == b'-' {
             let line_end = bytes[index..]
                 .iter()
                 .position(|&byte| byte == b'\n')
                 .map_or(bytes.len(), |offset| index + offset);
             Some(line_end)
-        } else if byte == b'/' && next == Some(b'-') {
-            Some(skip_lean_block_comment(bytes, index + 2))
-        } else if byte == b'"' && opens_interpolated_string(source, code_end) {
+        } else if comment {
+            Some(skip_lean_block_comment(bytes, index))
+        } else if byte == b'"' && opens_interpolated_string(&source[literal_end..code_end]) {
             blank(&mut out, index, index + 1);
             in_text = true;
             index += 1;
@@ -2379,18 +2428,24 @@ pub fn lean_code_only(source: &str) -> String {
             (bytes.get(index + 1) == Some(&b'"') || bytes[index + 1..end].contains(&b'"'))
                 .then_some(end)
         } else if byte == b'\'' && !after_ident() {
-            let end = skip_char_or_lifetime(bytes, index);
             // A lone `'` (not a character literal) is left as it is.
-            (end > index + 1).then_some(end)
+            lean_character_end(bytes, index)
         } else {
             None
         };
         match end {
             Some(end) => {
+                // A string's `"` is in no token of Lean's, a `'` or `r` is
+                // (`xs[i]'h`): the literal may start inside the one before it.
+                if !separated && matches!(byte, b'\'' | b'r') {
+                    glued.push((index, if byte == b'r' { "r\"" } else { "'" }));
+                }
                 blank(&mut out, index, end);
                 index = end.max(index + 1);
+                boundary = index;
                 if !comment {
                     code_end = index;
+                    literal_end = index;
                 }
             }
             None => {
@@ -2415,7 +2470,9 @@ pub fn lean_code_only(source: &str) -> String {
             }
         }
     }
-    String::from_utf8(out).expect("only whole UTF-8 sequences are blanked, byte by byte")
+    let code =
+        String::from_utf8(out).expect("only whole UTF-8 sequences are blanked, byte by byte");
+    (code, glued)
 }
 
 /// The prefixes whose string right after them Lean 4.36 reads as an
@@ -2460,19 +2517,82 @@ const UNSUPPORTED_BRACKETED: &[&str] = &["trace[", "Macro.trace[", "trace_goal["
 /// What [`lean_unsupported_syntax`] reports for a line holding a `«` or `»`.
 pub const ESCAPED_IDENTIFIER: &str = "«...»";
 
+/// The comment and literal openers [`lean_unsupported_syntax`] refuses right
+/// after a character that may be of the same token (`//-1`, `x--y`,
+/// `xs[i]'h'`): anything but whitespace, a comment or a literal.
+/// `check_ethlib_diff.py`'s `GLUED_OPENERS` is the same list.
+const GLUED_OPENERS: &[&str] = &["--", "/-", "'", "r\""];
+
+/// What [`lean_unsupported_syntax`] reports for a number with a name glued to
+/// it ([`is_glued_number`]).
+const GLUED_NUMBER: &str = "0x1name";
+
+/// What is wrong with one [`lean_unsupported_syntax`] finding.
+/// `check_ethlib_diff.py` says it in the same words.
+fn unsupported_syntax_message(what: &str) -> String {
+    if what == ESCAPED_IDENTIFIER {
+        format!("escaped identifier `{what}` is not supported by the source-level scanner")
+    } else if what == GLUED_NUMBER {
+        format!(
+            "a name glued to a number (`{what}`), which Lean reads as two tokens, is not supported \
+             by the source-level scanner"
+        )
+    } else if GLUED_OPENERS.contains(&what) {
+        format!(
+            "`{what}` glued to the token before it, which Lean may read as part of that token, is \
+             not supported by the source-level scanner"
+        )
+    } else {
+        format!(
+            "`{what}` takes an interpolated string, which the source-level scanner does not follow"
+        )
+    }
+}
+
+/// Whether `run`, a whole run of identifier characters, is a number with more
+/// after it than its digits: Lean ends the number there and reads the rest as
+/// another token, so `0x1sorry` is `0x1` and `sorry`. Only decimal and `0x`
+/// numbers are read as numbers alone; `0b1`, `0o7` and `1e5` count as glued.
+fn is_glued_number(run: &str) -> bool {
+    let run = run.trim_start_matches(|c: char| !c.is_ascii_digit() && !is_lean_ident_first(c));
+    let hex = run.strip_prefix("0x");
+    run.starts_with(|c: char| c.is_ascii_digit())
+        && !hex
+            .unwrap_or(run)
+            .chars()
+            .all(|c| c == '_' || c.is_ascii_digit() || (hex.is_some() && c.is_ascii_hexdigit()))
+}
+
 /// The syntax in `source`'s code (outside its comments and literal text, an
 /// interpolation's `{...}` included) that [`lean_code_only`] does not read as
 /// Lean does, as `(line, what)`, 1-based, in order: an escaped identifier
-/// ([`ESCAPED_IDENTIFIER`], once per line, for any `«` or `»`), and any of
+/// ([`ESCAPED_IDENTIFIER`], once per line, for any `«` or `»`), any of
 /// [`UNSUPPORTED_WORDS`] or [`UNSUPPORTED_BRACKETED`] as a whole identifier
 /// (not the end of a longer one nor a field or qualified name, so
 /// `xdbg_trace`, `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are
-/// none). A file holding any is refused rather than scanned for `sorry`.
+/// none), any of [`GLUED_OPENERS`], and a name glued to a number
+/// ([`GLUED_NUMBER`]). A file holding any is refused rather than scanned for
+/// `sorry`.
 pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
-    let code = lean_code_only(source);
+    let (code, glued) = scan_lean(source);
+    let mut glued = glued.into_iter().peekable();
+    let mut line_start = 0;
     let mut found = Vec::new();
     for (index, line) in code.split('\n').enumerate() {
         let mut hits: Vec<(usize, &'static str)> = Vec::new();
+        while let Some((offset, opener)) =
+            glued.next_if(|&(offset, _)| offset < line_start + line.len())
+        {
+            hits.push((offset - line_start, opener));
+        }
+        line_start += line.len() + 1;
+        let mut column = 0;
+        for piece in line.split_inclusive(|c| !is_lean_ident_char(c)) {
+            if is_glued_number(piece.trim_end_matches(|c| !is_lean_ident_char(c))) {
+                hits.push((column, GLUED_NUMBER));
+            }
+            column += piece.len();
+        }
         if let Some(column) = line.find(['«', '»']) {
             hits.push((column, ESCAPED_IDENTIFIER));
         }
@@ -2499,20 +2619,16 @@ pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
     found
 }
 
-/// Whether a `"` whose last code before it ends at `code_end` in `source`
-/// opens an interpolated string: that code is one of
-/// [`INTERPOLATING_PREFIXES`] as a whole word ([`ends_with_word`]) with no
-/// backquote right before it. Only whitespace and comments, which Lean reads
-/// as whitespace, lie between the two ([`lean_code_only`] tracks
-/// `code_end`), so `s! /- doc -/ "{x}"` is interpolated and `s /- ! -/
-/// "{x}"` is not. A backquote makes the prefix a name literal (`` `s! `` is
-/// the `Lean.Name` `s!`; ``` ``s! ``` Lean refuses), so the string after it
-/// is a plain one, whose `{` opens nothing. `code_end` follows a whole
-/// character; one that did not would answer no rather than panic.
-fn opens_interpolated_string(source: &str, code_end: usize) -> bool {
-    let Some(before) = source.get(..code_end) else {
-        return false;
-    };
+/// Whether a `"` opens an interpolated string, `before` being the code since
+/// the last literal, up to the last code before the `"`: that code ends with
+/// one of [`INTERPOLATING_PREFIXES`] as a whole word ([`ends_with_word`]) with
+/// no backquote right before it. Only whitespace and comments, which Lean
+/// reads as whitespace, lie between the two ([`scan_lean`] tracks `code_end`),
+/// so `s! /- doc -/ "{x}"` is interpolated and `s /- ! -/ "{x}"` is not. A
+/// backquote makes the prefix a name literal (`` `s! `` is the `Lean.Name`
+/// `s!`; ``` ``s! ``` Lean refuses), so the string after it is a plain one,
+/// whose `{` opens nothing.
+fn opens_interpolated_string(before: &str) -> bool {
     INTERPOLATING_PREFIXES.iter().any(|prefix| {
         let quoted = before
             .strip_suffix(prefix)
@@ -2521,9 +2637,27 @@ fn opens_interpolated_string(source: &str, code_end: usize) -> bool {
     })
 }
 
-/// Past a Lean block comment whose opening `/-` ends just before `index`.
-/// Block comments nest.
-fn skip_lean_block_comment(bytes: &[u8], mut index: usize) -> usize {
+/// Past the Lean character literal whose `'` is at `start`, if there is one:
+/// a character other than `'` and `\`, or one of Lean's escapes, and a `'`.
+fn lean_character_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let body = &bytes[start + 1..];
+    let width = match body {
+        [] | [b'\'', ..] => return None,
+        [b'\\', b'\\' | b'"' | b'\'' | b'r' | b'n' | b't', ..] => 2,
+        [b'\\', b'x', digits @ ..] if digits.iter().take(2).all(u8::is_ascii_hexdigit) => 4,
+        [b'\\', b'u', digits @ ..] if digits.iter().take(4).all(u8::is_ascii_hexdigit) => 6,
+        [b'\\', ..] => return None,
+        [first, ..] => utf8_width(*first),
+    };
+    (body.get(width) == Some(&b'\'')).then_some(start + width + 2)
+}
+
+/// Past the Lean block comment whose `/-` is at `start`. Block comments nest.
+/// Lean takes the character after the `/-` with it, the third of `/--` and
+/// `/-!` or any other, so it opens and closes nothing: `/-/-/` is a whole
+/// comment, and `/--/` an open one.
+fn skip_lean_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut index = (start + 3).min(bytes.len());
     let mut depth = 1;
     while index < bytes.len() && depth > 0 {
         if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'-') {
@@ -3925,8 +4059,8 @@ mod ghost {
         assert_eq!(
             lean_file_problems(path, &unsound, &[&entry]),
             vec![format!(
-                "{path}:11: `sorry` (a referenced file must hold no unproved step or assumed \
-                 axiom)"
+                "{path}:11: `sorry` (a referenced file must hold no unproved step, assumed \
+                 axiom or skipped kernel check)"
             )]
         );
     }
@@ -4396,6 +4530,177 @@ mod ghost {
         );
     }
 
+    /// The ways a Lean 4.36 file takes what its kernel did not check: `stop` is `repeat sorry`, `native_decide`, `decide
+    /// +native` and `bv_decide` assume compiled code's answer as an axiom, and
+    /// the `debug.` options put `sorry` for a proof or skip the kernel.
+    #[test]
+    fn steps_the_kernel_does_not_check_are_forbidden() {
+        for (text, word) in [
+            ("theorem t : 1 = 2 := by stop trivial", "stop"),
+            ("theorem t : p := by native_decide", "native_decide"),
+            ("theorem t : p := by decide +native", "native"),
+            (
+                "theorem t : p := by decide (config := { native := true })",
+                "native",
+            ),
+            ("theorem t : p := by bv_decide", "bv_decide"),
+            ("theorem t : p := by bv_decide?", "bv_decide?"),
+            ("theorem t : p := by bv_check \"t.lrat\"", "bv_check"),
+            ("set_option debug.skipKernelTC true in", "skipKernelTC"),
+            ("set_option debug.byAsSorry true", "byAsSorry"),
+            ("set_option debug.proofAsSorry true", "proofAsSorry"),
+            (
+                "set_option debug.terminalTacticsAsSorry true",
+                "terminalTacticsAsSorry",
+            ),
+        ] {
+            assert_eq!(
+                lean_forbidden_tokens(text),
+                vec![(1, word.to_owned())],
+                "{text}"
+            );
+        }
+        let checked = "theorem stopped : p := by decide +kernel -- native_decide\n\
+            def nativeSize := \"stop\"\n";
+        assert!(lean_forbidden_tokens(checked).is_empty());
+    }
+
+    /// Lean reads the longest token first, so a `--` or `/-` right after
+    /// another character may be the end of a token rather than a comment, and
+    /// a `'` or `r` the end of one rather than a literal's start. The scan
+    /// reads such a comment as code, so nothing after it is hidden, and
+    /// refuses the file either way.
+    #[test]
+    fn an_opener_glued_to_a_token_refuses_the_file() {
+        for (source, opener) in [
+            // These three compile in Lean 4.36, given the instances `f` needs,
+            // each with a `sorry`: `<--1` is `<-` and `-1`.
+            ("def t : {x : Int //-1 < x} := by sorry", "/-"),
+            ("example : False \\/-1 = (-1 : Int) := by sorry", "/-"),
+            (
+                "def f : Option Int := do\n  let x : Int <--1\n  sorry",
+                "--",
+            ),
+            ("def x := y--1 sorry", "--"),
+            ("def x := (/- c -/ sorry)", "/-"),
+        ] {
+            let line = 1 + source[..source.find(opener).unwrap()].matches('\n').count();
+            assert_eq!(
+                lean_unsupported_syntax(source),
+                vec![(line, opener)],
+                "{source}"
+            );
+            assert!(
+                lean_forbidden_tokens(source)
+                    .iter()
+                    .any(|(_, word)| word == "sorry"),
+                "{source}"
+            );
+        }
+        // `]'` is one token (`xs[i]'h`), so this is a string and a `sorry` to
+        // Lean, and a character literal and a string to the scan.
+        let source = "def x : Nat := #[5][0]'\"' + \" + sorry + \"\".length";
+        assert_eq!(lean_unsupported_syntax(source), vec![(1, "'")]);
+        assert_eq!(
+            lean_unsupported_syntax("def x := a ~r\"\\\" sorry \""),
+            vec![(1, "r\"")]
+        );
+        assert_eq!(
+            lean_file_problems("A.lean", "def x := y/- c -/\n", &[]),
+            vec![
+                "A.lean:1: `/-` glued to the token before it, which Lean may read as part of that \
+                 token, is not supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+        // After whitespace, a comment, a literal or an interpolation's brace,
+        // and at the start of the source, one is what it looks like.
+        for source in [
+            "-- sorry",
+            "/- sorry -/-- sorry",
+            "def x := \"a\"-- sorry",
+            "def x := 'a'/- sorry -/'b'",
+            "def x := s!\"{/- sorry -/ y}\"/- sorry -/",
+            "def x := r\"a\"r\"sorry\"",
+            "def x := xs[i]'h",
+            "def x := y - -1 / -1",
+        ] {
+            assert!(lean_unsupported_syntax(source).is_empty(), "{source}");
+            assert!(lean_forbidden_tokens(source).is_empty(), "{source}");
+        }
+    }
+
+    /// Lean takes the character after a `/-` with it, so `/-/-/` is a whole
+    /// comment and `/--/` an open one; its character literals hold any
+    /// character but `'` and `\`, or one of its escapes; and no identifier
+    /// reaches back into a literal.
+    #[test]
+    fn comments_and_literals_end_where_lean_ends_them() {
+        for exposed in [
+            "theorem t : 1 = 2 := /-/-/ sorry",
+            "def x := /- a /- b -/ c -/ sorry",
+            "def x := /---/ sorry",
+            "def x := f '\n'\"\" sorry",
+            "def x := f 'a''\"' sorry \"\"",
+            "def x := f '\\u0022' sorry",
+            "def x := f 'a's!\"{sorry}\"",
+            "def x := f \"a\"s!\"{sorry}\"",
+        ] {
+            assert!(lean_unsupported_syntax(exposed).is_empty(), "{exposed}");
+            assert_eq!(
+                lean_forbidden_tokens(exposed).len(),
+                1,
+                "`{exposed}` hid its sorry"
+            );
+        }
+        for hidden in [
+            "/--/ sorry -/ def x := 1",
+            "/-!/ sorry -/ def x := 1",
+            "/-- -- \" -/ def x := 1",
+            "/-",
+            "def x := 1 /-/",
+        ] {
+            assert!(lean_unsupported_syntax(hidden).is_empty(), "{hidden}");
+            assert!(lean_forbidden_tokens(hidden).is_empty(), "{hidden}");
+        }
+    }
+
+    /// Lean ends a number at its last digit and reads what follows as another
+    /// token: `iterate 0x1sorry` compiles in Lean 4.36, `sorry` and all.
+    #[test]
+    fn a_name_glued_to_a_number_refuses_the_file() {
+        for source in [
+            "theorem t : 1 = 2 := by iterate 0x1sorry",
+            "theorem t : 1 = 2 := by iterate 1_0sorry",
+            "def x := f 0xFs!\"{sorry}\"",
+            "def x := f 0xF'\"' sorry \"\"",
+            "def x := 1e5",
+            "def x := 0b1",
+        ] {
+            assert_eq!(
+                lean_unsupported_syntax(source),
+                vec![(1, GLUED_NUMBER)],
+                "{source}"
+            );
+        }
+        for source in [
+            "def x1 := 0x1F + 1_000 + a.1.2 + 2.5",
+            "def h₁' := x₁",
+            "def y0sorry := 1",
+        ] {
+            assert!(lean_unsupported_syntax(source).is_empty(), "{source}");
+            assert!(lean_forbidden_tokens(source).is_empty(), "{source}");
+        }
+        assert_eq!(
+            lean_file_problems("A.lean", "def x := 1e5\n", &[]),
+            vec![
+                "A.lean:1: a name glued to a number (`0x1name`), which Lean reads as two tokens, is \
+                 not supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+    }
+
     /// An interpolated string's `{...}` is code, so a `sorry` there is found;
     /// its text, an escaped `\{`, and a plain string's braces are not.
     #[test]
@@ -4416,12 +4721,15 @@ mod ghost {
             // Lean, so the string is still interpolated.
             "s! /- doc -/ \"{sorry}\"",
             "s! -- note\n \"{sorry}\"",
-            "s!/- a /- nested -/ b -/\"{sorry}\"",
+            "s! /- a /- nested -/ b -/\"{sorry}\"",
             "m! -- one\n  -- two\n  /- three -/\n  \"{sorry}\"",
             // After a token that cannot start an identifier (`!`, a number),
             // a prefix starts a word of its own.
             "!s!\"{sorry}\"",
             "1 + 2s!\"{sorry}\"",
+            // `..` and `...` are range tokens, not a field's dot.
+            "a..s!\"{sorry}\"",
+            "a...s!\"{sorry}\"",
         ] {
             assert!(found(exposed), "`{exposed}` hid its sorry");
         }
@@ -4460,6 +4768,8 @@ mod ghost {
             "s!\"\\{sorry}\"",
             "xs!\"{sorry}\"",
             "a.s!\"{sorry}\"",
+            // `...` and `.s!`, a name after its dot.
+            "a....s!\"{sorry}\"",
             "s!\"{x} sorry\"",
             "s!\"{f \"sorry\"}\"",
             "s!\"é {x} sorry ü\"",

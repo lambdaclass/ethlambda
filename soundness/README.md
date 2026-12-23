@@ -44,7 +44,7 @@ order:
 | Feature graph | `cargo tree -e features` on this crate | this crate lifts prost's or serde_json's nesting limit |
 | Roadmap sync | `soundness-registry check-roadmap` | `ROADMAP.md`'s registry table disagrees with `invariants.toml` |
 | Changelog sync | `soundness-registry check-changelog CHANGELOG.md S0 S1 S2` | one of `CHANGELOG.md`'s milestone tables misses an enforced invariant of its milestone, names another, or gives one another chain, or a milestone with enforced invariants is not checked |
-| EthLib references and vectors | `scripts/test_check_ethlib_diff.py`, `scripts/check_ethlib_diff.py`; with `ETHLIB_ROOT` also `soundness-registry check-ethlib --ethlib-root "$ETHLIB_ROOT"` and the script's `--ethlib-root` | the script's own tests fail; a vector in `ethlib_vectors.txt` breaks the file's schema (an unknown component or field, a repeated or missing one, not exactly one answer, a value out of its form, more update participants than the preset's sync committee seats) or its coverage (a component without vectors, a light client fork or execution gindex constant without exactly one row, a preset without update ranking vectors), disagrees with the transliterated EthLib definitions, or names a reason for a difference that is not defined, does not fit its inputs, or comes with an `ethlambda_` answer equal to EthLib's; with a checkout, the manifest is malformed (checked before anything in the checkout is read), its `HEAD` is not the pinned commit (`ETHLIB_ALLOW_COMMIT_MISMATCH=1` warns instead), a file read is not a regular file reached through no symbolic link and byte for byte its blob at the pinned commit, a reference does not name one declaration of its kind not marked private, a referenced file holds `sorry`, `admit`, `sorryAx` or `axiom` outside its comments and literal text, a transliterated definition, ordering instance or pinned value changed or cannot be read, or EthLib's own anchor vectors disagree. Without `ETHLIB_ROOT` that half is reported as not run: `--structural` still passes, and `--full` refuses to start |
+| EthLib references and vectors | `scripts/test_check_ethlib_diff.py`, `scripts/check_ethlib_diff.py`; with `ETHLIB_ROOT` also `soundness-registry check-ethlib --ethlib-root "$ETHLIB_ROOT"` and the script's `--ethlib-root` | the script's own tests fail, or not exactly as many ran as `verify.sh` names, none skipped; a vector in `ethlib_vectors.txt` breaks the file's schema (an unknown component or field, a repeated or missing one, not exactly one answer, a value out of its form, more update participants than the preset's sync committee seats) or its coverage (a component without vectors, a light client fork or execution gindex constant without exactly one row, a preset without update ranking vectors), disagrees with the transliterated EthLib definitions, or names a reason for a difference that is not defined, does not fit its inputs, or comes with an `ethlambda_` answer equal to EthLib's; with a checkout, the manifest is malformed (checked before anything in the checkout is read), its `HEAD` is not the pinned commit (`ETHLIB_ALLOW_COMMIT_MISMATCH=1` warns instead), a file read is not a regular file reached through no symbolic link and byte for byte its blob at the pinned commit, a reference does not name one declaration of its kind not marked private, a referenced file holds `sorry`, `axiom`, `native_decide` or another word that takes what Lean's kernel did not check outside its comments and literal text, or syntax the scan does not read as Lean does, a transliterated definition, ordering instance or pinned value changed or cannot be read, or EthLib's own anchor vectors disagree. Without `ETHLIB_ROOT` that half is reported as not run: `--structural` still passes, and `--full` refuses to start |
 | Spec refs | `.github/scripts/check_specrefs.py` | a `spec-ref:` anchor no longer resolves (`SKIP_SPEC_REFS=1` skips it, reported as skipped, outside `--full` only) |
 | Invariant tests | `cargo test -p <crate> <target> -- --exact <names>` per group, then the update ranking vector test under `--features preset-minimal` | a registered test is missing, filtered out or failing, or the minimal preset's ranking vectors fail |
 | Fuzz corpus replay | `cargo test --manifest-path fuzz/Cargo.toml --test corpus_replay`, exactly the tests `verify.sh` lists | a committed fuzz seed regressed |
@@ -138,11 +138,19 @@ name it, and a sentence saying what it states. Three checks hold it:
   that text each symbol names exactly one declaration of the
   file (namespaces and sections followed, `end A.B` closing one scope per
   component, a suffix of the full name that is ambiguous refused) of the
-  manifest's kind that is not marked private, and no referenced file holds
-  `sorry`, `admit`, `sorryAx` or an `axiom` outside its comments and literal
-  text; the `{...}` of an interpolated string after `s!`, `m!` or `f!` is
-  code, so it hides nothing, with whitespace or comments between the prefix
-  and its string too. A backquote before the prefix makes a name literal
+  manifest's kind that is not marked private, and no referenced file holds a
+  word by which Lean 4.36 takes what its kernel did not check outside its
+  comments and literal text: an unproved step (`sorry`, `sorryAx`, `admit`,
+  and `stop`, which is `repeat sorry`), an assumption (`axiom`, and the
+  tactics that take compiled code's answer as one: `native_decide`,
+  `decide`'s `native` option, `bv_decide`, `bv_decide?` and `bv_check`) or a
+  `debug.` option that puts `sorry` for a proof or skips the kernel
+  (`byAsSorry`, `proofAsSorry`, `terminalTacticsAsSorry`, `skipKernelTC`). A
+  word is refused whatever it names, so a variable called `stop` is too. The
+  `{...}` of an interpolated string after `s!`, `m!` or `f!` is code, so it
+  hides nothing, with whitespace or comments between the prefix and its string
+  too, and after the `..` or `...` of a range (`a.s!` is a field, and its
+  string a plain one). A backquote before the prefix makes a name literal
   (`` `s! `` is the `Lean.Name` `s!`), so the string after it is a plain
   one. `panic!` takes a term and `logInfo`, `logWarning` and
   `logError` are functions, so their strings are plain ones, as Lean reads
@@ -155,12 +163,26 @@ name it, and a sentence saying what it states. Three checks hold it:
   `logNamedErrorAt`, `logNamedWarning`, `logNamedWarningAt`, `reportIssue!`,
   `reportDbgIssue!`, `reportEMatchIssue!` and `v!` as whole identifiers, and
   `trace[`, `Macro.trace[` and `trace_goal[` glued to their `[`, with
-  `logNamedInfo`, which Lean 4.36 does not define, refused all the same (no
-  file the checks read at the pin uses any). User-defined or imported
+  `logNamedInfo`, which Lean 4.36 does not define, refused all the same. Two
+  more are refused because Lean reads the longest token first, and which
+  tokens there are depends on what a file imports and declares: a `--`, `/-`,
+  character literal or raw string right after anything but whitespace, a
+  comment or a literal, which may be the end of the token before it (`//-1`
+  is `//` and `-1`, `<--1` is `<-` and `-1`, `xs[i]'h` starts with `xs[i]'`),
+  so `x--y` and `(/- c -/ x)` are refused too; and a name glued to a number,
+  which Lean reads as two tokens (`0x1sorry`), with every number but a
+  decimal or `0x` one. After such a `--` or `/-` the scan reads on as code,
+  so it hides nothing. No file the checks read at the pin holds any of these.
+  User-defined or imported
   macros taking `interpolatedStr` (a `syntax` or `macro` in the file itself
   or in a library it imports) are unknown to this source-level scanner,
-  which reads their strings as plain text. Identifiers are Lean's
-  (`isIdFirst`, then `isIdRest`, Lean 4.36's ranges), so `℘dbg_trace`,
+  which reads their strings as plain text, and so are tokens declared there
+  that hold a `"` or end in a letter (after `infixl " →r " => f`, `→rsorry`
+  is `→r` and `sorry` to Lean, and `→` and `rsorry` to the scan). A `partial
+  def` is not refused: Lean checks no termination for it and keeps its value
+  opaque, so nothing false follows from it, but no theorem can rest on what
+  it computes. No referenced file declares one at the pin. Identifiers are
+  Lean's (`isIdFirst`, then `isIdRest`, Lean 4.36's ranges), so `℘dbg_trace`,
   `xtrace[a]` and `a.dbg_trace` are other names, `trace [x] "{"` is `trace`
   applied to a list and a plain string, and the `sorry` in `!sorry` is
   found.
@@ -210,9 +232,8 @@ name it, and a sentence saying what it states. Three checks hold it:
   (`{ mainnet with X := 9, Y := 1; }`, one in its base and, fail-closed, a
   value's `by exact 1; done`), while `(by exact 1; done)` is accepted, and in a
   `where` structure, any `,`. Brackets are paired by kind, so one closed by another kind's
-  (`{ mainnet with Y := 1 ]`) refuses the declaration. A file holding an
-  escaped identifier or an interpolating form `check-ethlib` refuses is
-  refused here too, before any declaration in it is looked for. A value is the rest of its entry, up to the declaration's
+  (`{ mainnet with Y := 1 ]`) refuses the declaration. A file holding syntax
+  `check-ethlib` refuses as not read as Lean does is refused here too, before any declaration in it is looked for. A value is the rest of its entry, up to the declaration's
   separator or the next entry, a bracket group included, so `8 (1)` is not
   read as `8`. Entries are split as Lean's `sepByIndent` splits them (at the
   declaration's own separator, a record's `,` or a `where` structure's `;`,
@@ -233,7 +254,8 @@ name it, and a sentence saying what it states. Three checks hold it:
   after the manifest (parsed as TOML, every field of every reference checked
   for its type and value, no reference listed twice) and every path it reads
   are validated.
-  `scripts/test_check_ethlib_diff.py` holds the script to what it refuses.
+  `scripts/test_check_ethlib_diff.py` holds the script to what it refuses, and
+  `verify.sh` counts its tests, so one dropped or skipped fails the gate.
   Both sides read `ethlib_vectors.txt` alike (lines broken at `\n` alone, a
   `\r` before it dropped, words separated by spaces and tabs alone, any other
   control character refused; the script decodes the file's bytes, with no
@@ -288,7 +310,7 @@ change.
 
 ```text
 soundness/
-├── Cargo.toml, Cargo.lock      standalone workspace; serde and toml only
+├── Cargo.toml, Cargo.lock      standalone workspace; serde and toml, and libc on Unix (`openat`)
 ├── invariants.toml             the registry
 ├── ethlib_manifest.toml        the EthLib references, pinned to a commit
 ├── ethlib_vectors.txt          differential vectors: inputs and EthLib's answers

@@ -1012,28 +1012,32 @@ LEAN_IDENT_FIRST_CLASS = "A-Za-z_" + class_ranges(LEAN_LETTER_LIKE)
 LEAN_WORD_CLASS = "A-Za-z0-9_" + class_ranges(LEAN_LETTER_LIKE + LEAN_SUBSCRIPT_ALNUM)
 
 
-def inside_identifier(source: str, end: int) -> bool:
-    """Whether the code ending at `end` in `source` ends inside an
+def inside_identifier(source: str, end: int, start: int = 0) -> bool:
+    """Whether the code from `start` to `end` in `source` ends inside an
     identifier, so that an identifier character at `end` continues it. Lean
     starts an identifier only at an is_lean_ident_first character, so the run
     of identifier characters before `end` has to hold one: after a digit, `!`,
     `?`, `'` or a subscript alone (`!` in `!s!"..."`), the next character
     starts a token of its own."""
-    while end > 0 and is_lean_ident_char(source[end - 1]):
+    while end > start and is_lean_ident_char(source[end - 1]):
         end -= 1
         if is_lean_ident_first(source[end]):
             return True
     return False
 
 
-def ends_with_word(source: str, end: int, word: str) -> bool:
-    """Whether the code ending at `end` in `source` is `word` as a whole word:
-    not the end of a longer identifier (`xs!`, `℘dbg_trace`) nor a field or a
-    qualified name (`a.s!`, `Lean.throwError`)."""
-    if not source.endswith(word, 0, end):
+def ends_with_word(source: str, end: int, word: str, start: int = 0) -> bool:
+    """Whether the code from `start` to `end` in `source` ends with `word` as
+    a whole word: not the end of a longer identifier (`xs!`, `℘dbg_trace`) nor a field or a
+    qualified name (`a.s!`, `Lean.throwError`). Lean reads a run of dots as
+    `...` tokens first, then `..`, then `.`, so only a run that leaves one dot
+    over makes `word` a field: `a..s!` and `a...s!` are ranges, `a....s!` is
+    `a ... .s!`."""
+    if not source.endswith(word, start, end):
         return False
-    start = end - len(word)
-    return not (start > 0 and source[start - 1] == ".") and not inside_identifier(source, start)
+    before = source[start : end - len(word)]
+    dots = len(before) - len(before.rstrip("."))
+    return dots % 3 != 1 and not inside_identifier(before, len(before))
 
 
 # The prefixes whose string right after them Lean 4.36 reads as an
@@ -1062,12 +1066,30 @@ UNSUPPORTED_WORDS = (
 UNSUPPORTED_BRACKETED = ("trace[", "Macro.trace[", "trace_goal[")
 # What unsupported_syntax reports for a line holding a `«` or `»`.
 ESCAPED_IDENTIFIER = "«...»"
+# The comment and literal openers unsupported_syntax refuses right after a
+# character that may be of the same token (`//-1`, `x--y`, `xs[i]'h'`):
+# anything but whitespace, a comment or a literal. GLUED_OPENERS in
+# `soundness/src/lib.rs` is the same list.
+GLUED_OPENERS = ("--", "/-", "'", 'r"')
+# What unsupported_syntax reports for a number with a name glued to it.
+GLUED_NUMBER = "0x1name"
+IDENTIFIER_RUN = re.compile(rf"[{LEAN_WORD_CLASS}'!?]+")
 
 
-def opens_interpolated_string(source: str, code_end: int) -> bool:
-    """Whether a `"` whose last code before it ends at `code_end` opens an
-    interpolated string: that code is one of INTERPOLATING_PREFIXES as a
-    whole word (ends_with_word) with no backquote right before it. Only
+def is_glued_number(run: str) -> bool:
+    """Whether `run`, a whole run of identifier characters, is a number with
+    more after it than its digits: Lean ends the number there and reads the
+    rest as another token, so `0x1sorry` is `0x1` and `sorry`. Only decimal and
+    `0x` numbers are read as numbers alone; `0b1`, `0o7` and `1e5` count as
+    glued."""
+    run = re.sub(rf"\A[^{LEAN_IDENT_FIRST_CLASS}0-9]+", "", run)
+    return run[:1] in set("0123456789") and not re.fullmatch(r"0x[0-9a-fA-F_]*|[0-9_]+", run)
+
+
+def opens_interpolated_string(source: str, code_end: int, literal_end: int) -> bool:
+    """Whether a `"` whose last code before it ends at `code_end`, and the last
+    literal before that at `literal_end`, opens an interpolated string: that
+    code ends with one of INTERPOLATING_PREFIXES as a whole word (ends_with_word) with no backquote right before it. Only
     whitespace and comments, which Lean reads as whitespace, lie between the
     two (code_only tracks `code_end`), so `s! /- doc -/ "{x}"` is
     interpolated and `s /- ! -/ "{x}"` is not. A backquote makes the prefix a
@@ -1075,16 +1097,23 @@ def opens_interpolated_string(source: str, code_end: int) -> bool:
     refuses), so the string after it is a plain one, whose `{` opens
     nothing."""
     return any(
-        ends_with_word(source, code_end, prefix) and not source.endswith("`" + prefix, 0, code_end)
+        ends_with_word(source, code_end, prefix, literal_end)
+        and not source.endswith("`" + prefix, literal_end, code_end)
         for prefix in INTERPOLATING_PREFIXES
     )
 
 
 RAW_STRING = re.compile(r'r(#*)"')
-CHARACTER = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
+# A character other than `'` and `\`, or one of Lean's escapes.
+CHARACTER = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|[\\\"'rnt])|[^\\'])'")
 
 
 def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
+    """`source` as scan reads it: comments and literals blanked."""
+    return scan(source, keep_literal_delimiters)[0]
+
+
+def scan(source: str, keep_literal_delimiters: bool = False) -> tuple:
     """`source` with every comment (`--` to the end of the line, `/- ... -/`,
     which nest), string literal (`"..."`, `r"..."`, `r#"..."#`) and character
     literal replaced by spaces. Line breaks are kept, so line numbers hold.
@@ -1109,7 +1138,18 @@ def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
     An escaped identifier, `«...»`, is kept as code through its first `»`, so
     a `--`, `/-`, `"` or `'` inside it opens nothing and the code after it is
     still read; one that never closes leaves the rest of the source as code.
-    unsupported_syntax refuses a file that holds one."""
+    unsupported_syntax refuses a file that holds one.
+
+    Lean looks for a comment only between two tokens, and reads the longest
+    token first: the `/-` of `{x : Int //-1 < x}` and `\\/-1`, and the `--` of
+    `x <--1`, are the ends of `//`, `\\/` and `<-`, each before a `-`. Which
+    tokens there are depends on what the file imports and declares, so a `--`
+    or `/-` opens a comment here only where no token can reach it: at the
+    start of the source, after whitespace, or after a comment or a literal.
+    Anywhere else it is kept as code, and unsupported_syntax refuses the file.
+
+    Returned with each of GLUED_OPENERS met where a token before it may reach
+    it, as `(index, opener)`."""
     out = list(source)
     size = len(source)
 
@@ -1123,20 +1163,27 @@ def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
     # `code_end` is where the last code before the scan ends: past the last
     # character that is neither whitespace nor in a comment, a literal's
     # closing delimiter included, so it skips comments and nothing else.
-    interpolations, in_text, index, code_end = [], False, 0, 0
+    # `literal_end` is where the last literal or piece of an interpolated
+    # string's text ends, and `boundary` where that or the last comment does:
+    # Lean starts a new token there whatever comes next, and no identifier
+    # reaches back past `literal_end`.
+    interpolations, in_text, index, glued = [], False, 0, []
+    code_end = literal_end = boundary = 0
     while index < size:
         char = source[index]
         if in_text:
             if char == '"':
                 if not keep_literal_delimiters:
                     blank(index, index + 1)
-                in_text, index, code_end = False, index + 1, index + 1
+                in_text, index = False, index + 1
+                code_end = literal_end = boundary = index
             elif char == "\\":
                 blank(index, min(index + 2, size))
                 index += 2
             elif char == "{":
                 interpolations.append(0)
-                in_text, index, code_end = False, index + 1, index + 1
+                in_text, index = False, index + 1
+                code_end = literal_end = boundary = index
             else:
                 blank(index, index + 1)
                 index += 1
@@ -1150,12 +1197,21 @@ def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
             continue
         # How many characters at the literal's start and end are its delimiters.
         opening = closing = 0
-        comment = source.startswith(("--", "/-"), index)
-        if source.startswith("--", index):
+        separated = index == boundary or source[index - 1] in " \t\r\n"
+        opener = source.startswith(("--", "/-"), index)
+        comment = opener and separated
+        if opener and not separated:
+            glued.append((index, source[index : index + 2]))
+            index = code_end = index + 1
+            continue
+        if comment and char == "-":
             end = source.find("\n", index)
             end = size if end < 0 else end
-        elif source.startswith("/-", index):
-            depth, end = 1, index + 2
+        elif comment:
+            # Lean takes the character after the `/-` with it, the third of
+            # `/--` and `/-!` or any other, so it opens and closes nothing:
+            # `/-/-/` is a whole comment, and `/--/` an open one.
+            depth, end = 1, min(index + 3, size)
             while end < size and depth:
                 if source.startswith("/-", end):
                     depth, end = depth + 1, end + 2
@@ -1163,7 +1219,7 @@ def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
                     depth, end = depth - 1, end + 2
                 else:
                     end += 1
-        elif char == '"' and opens_interpolated_string(source, code_end):
+        elif char == '"' and opens_interpolated_string(source, code_end, literal_end):
             if not keep_literal_delimiters:
                 blank(index, index + 1)
             in_text, index = True, index + 1
@@ -1174,12 +1230,12 @@ def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
                 end += 2 if source[end] == "\\" else 1
             opening, closing = 1, int(end < size)
             end = min(end + 1, size)
-        elif char == "r" and RAW_STRING.match(source, index) and not inside_identifier(source, index):
+        elif char == "r" and RAW_STRING.match(source, index) and not inside_identifier(source, index, literal_end):
             hashes = RAW_STRING.match(source, index).group(1)
             found = source.find('"' + hashes, index + 2 + len(hashes))
             end = size if found < 0 else found + 1 + len(hashes)
             opening, closing = 2 + len(hashes), 0 if found < 0 else 1 + len(hashes)
-        elif char == "'" and CHARACTER.match(source, index) and not inside_identifier(source, index):
+        elif char == "'" and CHARACTER.match(source, index) and not inside_identifier(source, index, literal_end):
             end = CHARACTER.match(source, index).end()
             opening, closing = 1, 1
         else:
@@ -1196,27 +1252,41 @@ def code_only(source: str, keep_literal_delimiters: bool = False) -> str:
                 code_end = index + 1
             index += 1
             continue
+        # A string's `"` is in no token of Lean's, a `'` or `r` is
+        # (`xs[i]'h`): the literal may start inside the one before it.
+        if char in "'r" and not separated:
+            glued.append((index, 'r"' if char == "r" else "'"))
         if not keep_literal_delimiters:
             opening = closing = 0
         blank(index + opening, end - closing)
+        index = boundary = max(end, index + 1)
         if not comment:
-            code_end = max(end, index + 1)
-        index = max(end, index + 1)
-    return "".join(out)
+            code_end = literal_end = index
+    return "".join(out), glued
 
 
 def unsupported_syntax(source: str) -> list:
     """The syntax in `source`'s code (outside its comments and literal text,
     an interpolation's `{...}` included) that code_only does not read as Lean
     does, as `(line, what)`, 1-based, in order: an escaped identifier
-    (ESCAPED_IDENTIFIER, once per line, for any `«` or `»`), and any of
+    (ESCAPED_IDENTIFIER, once per line, for any `«` or `»`), any of
     UNSUPPORTED_WORDS or UNSUPPORTED_BRACKETED as a whole identifier (not the
     end of a longer one nor a field or qualified name, so `xdbg_trace`,
-    `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are none).
+    `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are none), any of
+    GLUED_OPENERS, and a name glued to a number (GLUED_NUMBER).
     `lean_unsupported_syntax` in `soundness/src/lib.rs` reads the same."""
-    found = []
-    for number, line in enumerate(code_only(source).split("\n"), 1):
+    found, line_start = [], 0
+    code, glued = scan(source)
+    glued = collections.deque(glued)
+    for number, line in enumerate(code.split("\n"), 1):
         hits = []
+        while glued and glued[0][0] < line_start + len(line):
+            index, opener = glued.popleft()
+            hits.append((index - line_start, opener))
+        line_start += len(line) + 1
+        hits += [
+            (run.start(), GLUED_NUMBER) for run in IDENTIFIER_RUN.finditer(line) if is_glued_number(run.group())
+        ]
         guillemets = [column for column in (line.find("«"), line.find("»")) if column >= 0]
         if guillemets:
             hits.append((min(guillemets), ESCAPED_IDENTIFIER))
@@ -1238,7 +1308,17 @@ def unsupported_syntax_message(what: str) -> str:
     """What is wrong with one unsupported_syntax finding, as
     `soundness-registry check-ethlib` says it."""
     if what == ESCAPED_IDENTIFIER:
-        return f"escaped identifier `{ESCAPED_IDENTIFIER}` is not supported by the source-level scanner"
+        return f"escaped identifier `{what}` is not supported by the source-level scanner"
+    if what == GLUED_NUMBER:
+        return (
+            f"a name glued to a number (`{what}`), which Lean reads as two tokens, is not supported "
+            "by the source-level scanner"
+        )
+    if what in GLUED_OPENERS:
+        return (
+            f"`{what}` glued to the token before it, which Lean may read as part of that token, is "
+            "not supported by the source-level scanner"
+        )
     return f"`{what}` takes an interpolated string, which the source-level scanner does not follow"
 
 
@@ -1468,8 +1548,9 @@ def text_from(source: str, start: int, what: str) -> str:
 def declaration_text(source: str, symbol: str) -> str:
     """The Lean text (text_from) of the one declaration whose full name is
     `symbol` or ends with `.` and `symbol`. A file holding syntax the scan
-    does not read as Lean does (unsupported_syntax: an escaped identifier, or
-    an interpolating form other than `s!`, `m!` and `f!`) is a LookupError
+    does not read as Lean does (unsupported_syntax: an escaped identifier, an
+    interpolating form other than `s!`, `m!` and `f!`, a comment or literal
+    glued to the token before it, or a name glued to a number) is a LookupError
     before any declaration is looked for, so fingerprint, config_value and
     declaration_value refuse it too."""
     refuse_unsupported_syntax(source)

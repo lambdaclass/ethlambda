@@ -22,8 +22,8 @@
 # `ETHLIB_ROOT` is set), a source-level check rather than a Lean elaboration:
 # the checkout's `HEAD` is `ethlib_commit` and every referenced file is byte
 # for byte its blob there, each reference names one declaration of its kind
-# not marked private, and no referenced file holds `sorry`, `admit`, `sorryAx`
-# or an `axiom`.
+# not marked private, and no referenced file holds a word by which Lean takes
+# what its kernel did not check (`sorry`, `axiom`, `native_decide`, ...).
 
 schema = 1
 ethlib_commit = "762332b7c3775b69d6207a2823232f6b5464044e"

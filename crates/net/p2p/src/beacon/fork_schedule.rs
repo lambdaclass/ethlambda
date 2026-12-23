@@ -528,6 +528,7 @@ mod tests {
         // Three digests are live at once around 2_001; none is dropped early.
         assert_eq!(schedule.held_at(2_001).len(), 3);
     }
+
     /// The `eth2` and `nfd` vectors `soundness/ethlib_vectors.txt` pins with
     /// EthLib's answers (`enrForkId`, `nextForkDigest`, `writesFuluEntries`):
     /// this schedule gives the next fork and epoch each names, and an `nfd`

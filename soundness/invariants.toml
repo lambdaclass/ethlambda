@@ -806,6 +806,10 @@ names the wall clock's digest too.
 A peer on the same digest whose record disagrees about the next fork is kept,
 and asked for its `Status` again at the earlier of the two boundaries, and so is
 a bootnode whose configured record disagrees, with discovery on or off.
+In this node's own record the `eth2` entry names the next entry of its fork
+schedule, a regular fork or a blob-parameter one, and `nfd`, written once the
+chain schedules fulu, that entry's digest, zero with none ahead: EthLib's
+answers on the pinned vectors, but for the differences the vectors record.
 """
 covers = [
     "crates/net/p2p/src/beacon/fork_schedule.rs",
@@ -823,6 +827,7 @@ min_executed = 16
 planted_patches = [
     "peer-002-bootnode-record-not-read.patch",
     "peer-002-digest-judged-by-this-nodes-own.patch",
+    "peer-002-eth2-entry-skips-blob-parameter-forks.patch",
     "peer-002-foreign-peer-left-connected.patch",
     "peer-002-goodbye-not-answered.patch",
     "peer-002-goodbye-on-every-status.patch",
@@ -1233,6 +1238,9 @@ redundancy once it has given a `Status` on the current fork, is on the column's
 topic or has delivered the column during this stay, by root or by range and over
 whichever of its transports, and is neither cooling down for it nor being
 disconnected nor starting past the next slot.
+Which columns a node custodies is a function of its node id and custody group
+count alone: its custody groups, the columns of each group and the columns it
+samples are EthLib's on the pinned vectors.
 """
 covers = [
     "crates/blockchain/state_transition/src/beacon/das.rs",
@@ -1251,6 +1259,7 @@ planted_patches = [
     "da-003-credit-lost-with-one-transport.patch",
     "da-003-custodian-starting-in-the-future-counted.patch",
     "da-003-custodians-ordered-by-peer-id.patch",
+    "da-003-custody-walk-hashes-a-big-endian-id.patch",
     "da-003-empty-answer-at-the-tip-counts.patch",
     "da-003-envelope-error-chunk-read-as-a-short-answer.patch",
     "da-003-error-chunk-read-as-an-empty-answer.patch",

@@ -170,6 +170,7 @@ tests::a_macros_tokens_declare_no_module
 tests::a_macros_tokens_define_no_test
 tests::a_malformed_reference_is_refused_before_any_checkout_io
 tests::a_malformed_test_target_is_refused
+tests::a_name_glued_to_a_number_refuses_the_file
 tests::a_name_literal_is_no_interpolating_prefix
 tests::a_raw_module_name_keeps_its_prefix_only_in_the_module_path
 tests::a_raw_name_that_is_no_keyword_loses_its_prefix_in_the_module_path_too
@@ -182,7 +183,9 @@ tests::a_test_target_selects_its_own_binary
 tests::an_escaped_identifier_refuses_the_file
 tests::an_inline_modules_path_is_its_directory
 tests::an_invariant_names_one_of_the_three_chains
+tests::an_opener_glued_to_a_token_refuses_the_file
 tests::autobins_false_leaves_only_the_declared_binary_targets
+tests::comments_and_literals_end_where_lean_ends_them
 tests::git_selection_variables_in_the_environment_are_ignored
 tests::globs_stay_within_segments_unless_doubled
 tests::identifier_characters_are_lean_s
@@ -196,6 +199,7 @@ tests::modifiers_on_earlier_lines_still_apply
 tests::module_declarations_are_read_from_code_only
 tests::module_paths_follow_the_file_layout
 tests::patch_headers_name_their_invariant_and_test
+tests::steps_the_kernel_does_not_check_are_forbidden
 tests::test_attributes_read_through_blank_lines_and_comments
 tests::test_attributes_see_ignore_and_cfg
 tests::the_lexer_counts_unsafe_tokens_only
@@ -215,6 +219,8 @@ ssz_roundtrip
 stf_block_fuzz
 stf_forkchoice_diff
 "
+# How many tests scripts/test_check_ethlib_diff.py holds, for the same reason.
+ETHLIB_SCRIPT_TESTS=85
 
 # Fail unless the tests `cargo test ... -- --list` prints (its arguments) are
 # exactly the names in $2. Prints how many there are.
@@ -301,7 +307,23 @@ structural() {
     pass "changelog sync"
 
     gate "EthLib references and vectors"
-    python3 -B soundness/scripts/test_check_ethlib_diff.py
+    log=$(mktemp)
+    if ! python3 -B soundness/scripts/test_check_ethlib_diff.py > "$log" 2>&1 < /dev/null; then
+        cat "$log"
+        rm -f "$log"
+        echo "ERROR: the tests of check_ethlib_diff.py failed" >&2
+        exit 1
+    fi
+    cat "$log"
+    local ran
+    ran=$(sed -n 's/^Ran \([0-9]*\) tests* in .*/\1/p' "$log")
+    # A line that is `OK` alone: unittest says `OK (skipped=1)` when it skipped one.
+    if [ "$ran" != "$ETHLIB_SCRIPT_TESTS" ] || ! grep -qx OK "$log"; then
+        rm -f "$log"
+        echo "ERROR: expected the $ETHLIB_SCRIPT_TESTS tests of check_ethlib_diff.py to run and pass, none skipped; it ran $ran" >&2
+        exit 1
+    fi
+    rm -f "$log"
     if [ -n "$ethlib_root" ]; then
         local mismatch=()
         if [ "${ETHLIB_ALLOW_COMMIT_MISMATCH:-0}" = 1 ]; then
@@ -310,14 +332,14 @@ structural() {
         soundness_registry "$root" check-ethlib --ethlib-root "$ethlib_root" ${mismatch[@]+"${mismatch[@]}"}
         python3 -B soundness/scripts/check_ethlib_diff.py --ethlib-root "$ethlib_root" \
             ${mismatch[@]+"${mismatch[@]}"}
-        pass "EthLib references and vectors, against $ethlib_root"
+        pass "EthLib references and vectors ($ran of $ETHLIB_SCRIPT_TESTS script tests passed), against $ethlib_root"
     else
         python3 -B soundness/scripts/check_ethlib_diff.py
         echo "NOT RUN against EthLib (ETHLIB_ROOT unset): the references' declarations, the"
         echo "transliteration's fingerprints and its anchor vectors. The manifest's agreement"
         echo "with the registry was checked by the drift guard above."
         not_run_gates+=("EthLib checkout checks (ETHLIB_ROOT unset)")
-        pass "EthLib vectors (offline)"
+        pass "EthLib vectors, offline ($ran of $ETHLIB_SCRIPT_TESTS script tests passed)"
     fi
 
     gate "Beacon spec-ref anchors"
