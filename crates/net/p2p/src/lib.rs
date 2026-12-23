@@ -5373,6 +5373,20 @@ mod tests {
         }
     }
 
+    /// `node`'s QUIC listen address, for a test that dials it again right after
+    /// closing the first connection. Over TCP that second dial can fail: both
+    /// leave from the dialer's own listen port, so they share one address pair,
+    /// and macOS answers `EADDRINUSE` while the closed one is in `TIME_WAIT`.
+    async fn next_quic_listen_addr(node: &mut BuiltSwarm) -> Multiaddr {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await
+                && address.iter().any(|p| matches!(p, Protocol::QuicV1))
+            {
+                return address;
+            }
+        }
+    }
+
     /// A disconnect closes the connections it names and no others: one asked
     /// for during an earlier stay of the peer, and carried out only once it has
     /// come back, leaves the connection it came back over open.
@@ -5381,13 +5395,10 @@ mod tests {
         let mut listener = test_swarm(true, 1, 200);
         let mut dialer = test_swarm(true, 2, 200);
         let listener_id = listener.local_peer_id;
-        let address = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } =
-                listener.swarm.select_next_some().await
-            {
-                break address.with_p2p(listener_id).expect("a peer id");
-            }
-        };
+        let address = next_quic_listen_addr(&mut listener)
+            .await
+            .with_p2p(listener_id)
+            .expect("a peer id");
         let disconnect = |connections| swarm_adapter::SwarmCommand::Disconnect {
             peer: listener_id,
             connections,
@@ -5412,6 +5423,9 @@ mod tests {
                         SwarmEvent::ConnectionClosed { connection_id, .. } => {
                             assert_eq!(connection_id, connections[0]);
                             dialer.swarm.dial(address.clone()).expect("the dial is taken");
+                        }
+                        SwarmEvent::OutgoingConnectionError { error, .. } => {
+                            panic!("a dial failed: {error:?}");
                         }
                         _ => {}
                     },
@@ -5452,13 +5466,7 @@ mod tests {
         let mut listener = test_swarm(true, 1, 200);
         let dialer = test_swarm(true, 2, 200);
         let listener_id = listener.local_peer_id;
-        let address = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } =
-                listener.swarm.select_next_some().await
-            {
-                break address;
-            }
-        };
+        let address = next_quic_listen_addr(&mut listener).await;
         let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
@@ -5505,6 +5513,9 @@ mod tests {
                             handle.disconnect(listener_id, vec![connection_id]);
                         }
                         SwarmEvent::ConnectionClosed { .. } => break,
+                        SwarmEvent::OutgoingConnectionError { error, .. } => {
+                            panic!("a dial failed: {error:?}");
+                        }
                         _ => {}
                     }
                 }
