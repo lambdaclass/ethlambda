@@ -1606,7 +1606,8 @@ impl ChainEvents {
 
     /// Beacon: `chain_reorg`, `head`, `head_v2` and `finalized_checkpoint`, in
     /// that order, for whatever moved since the last diff, and `head_v2` alone
-    /// again when the head's payload status went from empty to full.
+    /// again when the payload status of an unchanged head went from empty to
+    /// full or back.
     ///
     /// Called at the end of `recompute_beacon_head`, where every beacon head
     /// and finality move ends, and before its `forkchoiceUpdated` round trip
@@ -1626,14 +1627,16 @@ impl ChainEvents {
                 self.view.payload_status,
                 wall_clock_slot,
             );
-        } else if previous.payload_status == Some(PayloadStatus::Empty)
-            && self.view.payload_status == Some(PayloadStatus::Full)
+        } else if let (Some(before), Some(now)) =
+            (previous.payload_status, self.view.payload_status)
+            && (before == PayloadStatus::Full) != (now == PayloadStatus::Full)
         {
-            // The same head, now with its payload: `head_v2` says so again.
-            // `None` is not an announced `empty`: only the view taken at
-            // startup holds it, before any `head_v2` went out (see
+            // The same head, now with its payload, or without the one it was
+            // announced with (the execution client refused it): `head_v2` says
+            // so again. `None` is not an announced `empty`: only the view
+            // taken at startup holds it, before any `head_v2` went out (see
             // `EventView::payload_status`).
-            publish_beacon_payload_arrived(store, &self.bus, self.view.head, wall_clock_slot);
+            publish_beacon_payload_status(store, &self.bus, self.view.head, now, wall_clock_slot);
         }
         if self.view.finalized != previous.finalized {
             publish_beacon_finalized_checkpoint(store, &self.bus, self.view.finalized);
@@ -2116,13 +2119,15 @@ fn publish_beacon_head_change(
     ));
 }
 
-/// `head_v2` for the head it already announced, now that its payload is in:
-/// the second event the specification asks for when the payload status goes
-/// from empty to full. Gated on recency like the first.
-fn publish_beacon_payload_arrived(
+/// `head_v2` for a head already announced, whose payload status is now
+/// `payload_status`: the second event the specification asks for when it goes
+/// from empty to full, and the correction of a `full` that no longer holds.
+/// Gated on recency like the first.
+fn publish_beacon_payload_status(
     store: &Store,
     events: &EventBus,
     head: H256,
+    payload_status: PayloadStatus,
     wall_clock_slot: u64,
 ) {
     let Some((slot, state_root)) = store.block_slot_and_state_root(&head) else {
@@ -2150,15 +2155,15 @@ fn publish_beacon_payload_arrived(
         root: head,
         slot,
     };
-    // Same block, same epoch: never a transition. Only ever called for a
-    // head the view now holds as FULL.
-    let full = Some(PayloadStatus::Full);
-    let execution_optimistic = head_node_is_optimistic(store, head, is_gloas(&head_state), full);
+    // Same block, same epoch: never a transition.
+    let payload_status = Some(payload_status);
+    let execution_optimistic =
+        head_node_is_optimistic(store, head, is_gloas(&head_state), payload_status);
     events.emit(head_v2_event(
         &head_state,
         &new_chain,
         state_root,
-        full,
+        payload_status,
         false,
         execution_optimistic,
     ));
@@ -4096,6 +4101,67 @@ mod tests {
                 optimism_flags(&mut rx),
                 [(Topic::HeadV2, optimistic, Some("full"))],
                 "{verdict:?}, parent {parent_verdict:?}"
+            );
+        }
+    }
+
+    /// A head announced as FULL whose payload the execution client then
+    /// refuses stays the head as its EMPTY node, and a `head_v2` says so,
+    /// judged by the payload the block builds on.
+    #[test]
+    fn a_full_head_that_lost_its_payload_is_reported_empty() {
+        use PayloadStatusEnum::{Invalid, Syncing, Valid};
+        for (parent_verdict, optimistic) in [(Valid, false), (Syncing, true)] {
+            let mut store = gloas_heads(parent_verdict, Valid, HEAD);
+            store.set_head_payload_status(HEAD, PayloadStatus::Full);
+            let mut events = ChainEvents::new(EventBus::new(16), &store);
+            let mut rx = events.subscribe();
+
+            store.insert_beacon_block_payload_status(HEAD, 2, Invalid);
+            store.set_head_payload_status(HEAD, PayloadStatus::Empty);
+            events.publish_beacon_changes(&store, 2);
+            assert_eq!(
+                optimism_flags(&mut rx),
+                [(Topic::HeadV2, optimistic, Some("empty"))],
+                "parent {parent_verdict:?}"
+            );
+
+            events.publish_beacon_changes(&store, 2);
+            assert_eq!(optimism_flags(&mut rx), [], "said once");
+        }
+    }
+
+    /// A gloas head may be announced ahead of `forkchoiceUpdated` only when
+    /// the answer can change no flag: its own payload and every one below it
+    /// is `VALID`, the finalized block's record included. `newPayload`'s
+    /// `VALID` for the head alone leaves the rest to the answer.
+    #[test]
+    fn a_head_is_validated_only_with_nothing_below_it_undecided() {
+        use crate::beacon_payloads::{forkchoice_plan, head_is_validated};
+        use PayloadStatusEnum::{Accepted, Syncing, Valid};
+        use ethlambda_storage::beacon_api_index::ExecutionVerdict;
+        for (status, parent_verdict, verdict, expected) in [
+            (PayloadStatus::Full, Valid, Valid, true),
+            (PayloadStatus::Empty, Valid, Valid, true),
+            (PayloadStatus::Full, Syncing, Valid, false),
+            (PayloadStatus::Full, Accepted, Valid, false),
+            (PayloadStatus::Full, Valid, Syncing, false),
+            (PayloadStatus::Empty, Syncing, Valid, false),
+        ] {
+            let mut store = gloas_heads(parent_verdict, verdict, HEAD);
+            store.insert_beacon_el_block_hash(P, 1, H256::repeat_byte(2));
+            store.insert_beacon_el_block_hash(HEAD, 2, H256::repeat_byte(3));
+            store.set_head_payload_status(HEAD, status);
+            let validated = |store: &Store| {
+                let plan = forkchoice_plan(store, HEAD).expect("a plan");
+                head_is_validated(store, HEAD, &plan)
+            };
+            assert!(!validated(&store), "the finalized block has no verdict");
+            store.record_execution_verdict(ANCHOR, ExecutionVerdict::Valid);
+            assert_eq!(
+                validated(&store),
+                expected,
+                "{status:?} on {verdict:?}, parent {parent_verdict:?}"
             );
         }
     }

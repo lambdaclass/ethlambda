@@ -2179,7 +2179,7 @@ these are ever sent:
 | Event | Payload | Emitted when |
 |-------|---------|--------------|
 | `head` | `{"slot":"10", "block":"0x…", "state":"0x…", "epoch_transition":false, "previous_duty_dependent_root":"0x…", "current_duty_dependent_root":"0x…", "execution_optimistic":false}` | The head changed, and is within 32 slots of the wall clock. Deprecated by the specification in favour of `head_v2`, and still emitted |
-| `head_v2` | `{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}` | Right after every `head` (before gloas too, with `payload_status` `full`), and a second time for the same block when its payload status goes from empty to full. `version` is the head state's fork |
+| `head_v2` | `{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}` | Right after every `head` (before gloas too, with `payload_status` `full`), and again for the same block when its payload status goes from empty to full, or from full back to empty (the execution client refused the payload). `version` is the head state's fork |
 | `block` | `{"slot":"10", "block":"0x…", "execution_optimistic":false}`; from gloas on also `"builder_index":"42", "block_hash":"0x…"` (the block's bid's), absent before | A block is imported |
 | `block_gossip` | `{"slot":"10", "block":"0x…"}` | A block passed gossip validation, or was published through `POST /eth/v2/beacon/blocks` |
 | `finalized_checkpoint` | `{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}` | The finalized checkpoint advanced |
@@ -2240,11 +2240,13 @@ How head and finality events behave:
 - **Order:** each `block` as it imports, then `chain_reorg`, `head`, `head_v2`,
   `finalized_checkpoint`.
 - **Not held for `forkchoiceUpdated`.** A head whose payload the execution
-  client already answered `VALID` for is reported before the node sends it
-  `forkchoiceUpdated`, so the execution client may not have made it its own
-  head yet. Any other head is reported once that call returns, with the
-  `execution_optimistic` its answer leaves. An `INVALID` answer moves the head
-  back, reported as any other head change.
+  client already answered `VALID` for, with no payload before it still waiting
+  for a verdict, is reported before the node sends it `forkchoiceUpdated`, so
+  the execution client may not have made it its own head yet. Any other head is
+  reported once that call returns, with the `execution_optimistic` its answer
+  leaves. An `INVALID` answer moves the head back, reported as any other head
+  change, or takes a gloas head's payload away, reported as a `head_v2` with
+  `payload_status` `empty`.
 - `epoch_transition` is whether the head's epoch is later than the previous
   head's. The dependent roots follow the specification, with the genesis block
   root on underflow (epochs 0 and 1).

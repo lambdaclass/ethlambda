@@ -3192,10 +3192,11 @@ impl BlockChainServer {
     /// by which a block imported on `SYNCING` later becomes `VALID` or is found
     /// to be `INVALID`.
     ///
-    /// A head the execution client already answered `VALID` for is announced
-    /// before the request goes out. The answer has nothing to add to its
-    /// events, and execution clients can take well over 100 ms to give it,
-    /// which a validator client attesting on `head` would spend waiting.
+    /// A head the execution client already answered `VALID` for, with no
+    /// payload below it still undecided, is announced before the request goes
+    /// out. The answer has nothing to add to its events, and execution clients
+    /// can take well over 100 ms to give it, which a validator client attesting
+    /// on `head` would spend waiting.
     async fn notify_forkchoice_updated(&mut self) -> Option<(Instant, Instant)> {
         let client = self.engine.clone()?;
         let (_head_slot, head_root) = self.store.beacon_head()?;
@@ -8823,12 +8824,14 @@ mod tests {
     }
 
     /// A server whose head just moved from `G` to `A`, a block with an
-    /// execution payload, with `engine` as its execution client.
+    /// execution payload, with `engine` as its execution client. The finalized
+    /// `G` is `VALID`, so only `A`'s own verdict can be missing.
     fn server_with_new_execution_head(engine: ethlambda_engine::EngineClient) -> BlockChainServer {
         let genesis_time = unix_now_ms() / 1000 - Config::mainnet().seconds_per_slot;
         let mut store = event_store(genesis_time);
         insert_event_block(&mut store, A, 1, G, &[(0, G)]);
         store.insert_beacon_el_block_hash(A, 1, H256::repeat_byte(7));
+        store.record_execution_verdict(G, ExecutionVerdict::Valid);
         let mut server = beacon_server(store);
         server.engine = Some(engine);
         set_head(&mut server.store, A);
@@ -9383,15 +9386,20 @@ mod tests {
         assert!(drain_all(&mut rx).is_empty());
     }
 
-    /// Other transitions are optional in the specification and left out here:
-    /// full to empty, and an empty head that stays empty.
+    /// `head_v2` repeats only when the head gains or loses its payload: not for
+    /// a status that stays the same, nor between the two that are not full.
     #[test]
-    fn only_empty_to_full_repeats_head_v2() {
+    fn a_head_that_stays_without_its_payload_does_not_repeat_head_v2() {
         let (store, mut events, mut rx) = fork_fixture(B);
-        store.set_head_payload_status(B, PayloadStatus::Full);
-        events.publish_beacon_changes(&store, 2);
-        store.set_head_payload_status(B, PayloadStatus::Empty);
-        events.publish_beacon_changes(&store, 2);
+        for status in [
+            PayloadStatus::Empty,
+            PayloadStatus::Empty,
+            PayloadStatus::Pending,
+            PayloadStatus::Empty,
+        ] {
+            store.set_head_payload_status(B, status);
+            events.publish_beacon_changes(&store, 2);
+        }
         assert!(drain_all(&mut rx).is_empty());
     }
 
