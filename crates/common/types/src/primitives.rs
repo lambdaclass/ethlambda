@@ -63,17 +63,19 @@ pub type ByteList<const N: usize> = libssz_types::SszList<u8, N>;
 #[ssz(transparent)]
 pub struct H256(pub [u8; 32]);
 
-/// Written out rather than derived because the `transparent` derive does not
-/// forward `is_basic_type`. Without it a collection of `H256` is treated as
-/// composite: the same root, but a tree-backed list would cache a second copy
-/// of every element's root (see `ethlambda_ssz_tree`).
+/// Written out rather than derived so that `is_basic_type` can say `true`. A
+/// `Bytes32` is composite in the specification, and libssz answers `false` for
+/// `[u8; 32]`, but at exactly one chunk wide packing the elements and giving
+/// each a leaf build the same tree. Saying `false` would keep the root and have
+/// a tree-backed list cache a second copy of every element (see
+/// `ethlambda_ssz_tree`).
 impl libssz_merkle::HashTreeRoot for H256 {
     fn hash_tree_root(&self, hasher: &impl libssz_merkle::Sha256Hasher) -> libssz_merkle::Node {
         libssz_merkle::HashTreeRoot::hash_tree_root(&self.0, hasher)
     }
 
     fn is_basic_type() -> bool {
-        <[u8; 32] as libssz_merkle::HashTreeRoot>::is_basic_type()
+        true
     }
 }
 
@@ -277,7 +279,7 @@ mod tests {
         }
 
         #[test]
-        fn h256_reports_basic_like_its_array() {
+        fn h256_reports_basic_so_its_lists_pack() {
             assert!(<H256 as libssz_merkle::HashTreeRoot>::is_basic_type());
         }
 

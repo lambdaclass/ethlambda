@@ -1,51 +1,16 @@
 //! Hashing a whole merkle layer per call.
 //!
-//! Every inner node of an SSZ tree is `SHA-256(left || right)`: a message of
-//! exactly 64 bytes. Going through `Digest` for each pair buffers the input,
-//! pads it and finalizes the state in generic code, and does so once per pair
-//! of a layer that can hold millions. A 64-byte message is always one data
-//! block plus one padding block, and the padding block is the same for every
-//! pair, so a layer needs nothing but the block-level compression function:
-//! start from the initial state, compress the pair, compress the constant
-//! padding, read the state out.
-//!
-//! This module keeps that as one primitive, [`hash_layer`], that every fold in
-//! this crate goes through. It sits on `sha2::compress256`, so the hardware
-//! backend `sha2` selects at run time (aarch64 SHA2 instructions, x86 SHA-NI)
-//! is the one used, and the output is byte-identical to
-//! `libssz_merkle::hash_nodes(&Sha2Hasher, ..)`.
-//!
-//! The primitive takes the layer as a slice and writes digests to an output
-//! slice, so a backend that hashes several independent messages per instruction
-//! (AVX2 or AVX-512 lanes, or SHA-NI interleaved) replaces the loop body of
-//! [`hash_pairs_into`] without changing a caller.
+//! Every inner node of an SSZ tree is `SHA-256(left || right)`, and the pairs
+//! of one layer are independent of each other. Every fold in this crate goes
+//! through this module, which hands libssz a layer at a time
+//! ([`Sha256Hasher::hash_layer`]) rather than a pair: with the CPU's SHA-256
+//! instructions, its kernel interleaves up to four pairs, so the processor
+//! works on one while it waits for the others. Without them it falls back to
+//! the `sha2` crate, one pair at a time.
 
-use libssz_merkle::ZERO_HASHES;
-use sha2::compress256;
-use sha2::digest::generic_array::{GenericArray, typenum::U64};
+use libssz_merkle::{Sha2Hasher, Sha256Hasher, ZERO_HASHES};
 
 use crate::Hash256;
-
-/// SHA-256's initial hash value (FIPS 180-4, section 5.3.3).
-const SHA256_IV: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-/// The padding block that follows a 64-byte message: the `0x80` terminator,
-/// zeros, and the message length in bits (512) as a big-endian `u64`.
-const PADDING_BLOCK: [u8; 64] = {
-    let mut block = [0u8; 64];
-    block[0] = 0x80;
-    block[62] = 0x02;
-    block
-};
 
 /// Hashes every adjacent pair of `input` (`SHA-256(input[2i] || input[2i + 1])`)
 /// into `output[i]`.
@@ -57,24 +22,15 @@ pub(crate) fn hash_pairs_into(input: &[Hash256], output: &mut [Hash256]) {
     assert_eq!(input.len(), 2 * output.len(), "a pair per output");
     #[cfg(test)]
     if tests::LEGACY.load(std::sync::atomic::Ordering::Relaxed) {
-        // The per-pair `Digest` path this module replaced, kept under test so
-        // the benchmark can time old and new in one process.
+        // One `Digest` per pair, kept under test so the benchmark can time it
+        // against a layer per call in one process.
         for (pair, out) in input.chunks_exact(2).zip(output.iter_mut()) {
-            *out = libssz_merkle::hash_nodes(&libssz_merkle::Sha2Hasher, &pair[0], &pair[1]);
+            *out = Sha2Hasher.hash(pair.as_flattened());
         }
         return;
     }
-    let padding = GenericArray::<u8, U64>::clone_from_slice(&PADDING_BLOCK);
-    for (pair, out) in input.chunks_exact(2).zip(output.iter_mut()) {
-        let mut blocks = [padding, padding];
-        blocks[0][..32].copy_from_slice(&pair[0]);
-        blocks[0][32..].copy_from_slice(&pair[1]);
-        let mut state = SHA256_IV;
-        compress256(&mut state, &blocks);
-        for (word, bytes) in state.iter().zip(out.chunks_exact_mut(4)) {
-            bytes.copy_from_slice(&word.to_be_bytes());
-        }
-    }
+    // The zero hash stands in for a missing last node, which pairs never have.
+    Sha2Hasher.hash_layer(input, output, &ZERO_HASHES[0]);
 }
 
 /// `SHA-256(left || right)`.
@@ -89,25 +45,19 @@ pub(crate) fn hash_pair(left: &Hash256, right: &Hash256) -> Hash256 {
 /// of an empty subtree of its own height. The layer ends up
 /// `layer.len().div_ceil(2)` long.
 pub(crate) fn hash_layer(layer: &mut Vec<Hash256>, zero: &Hash256) {
-    if layer.len() % 2 == 1 {
-        layer.push(*zero);
+    #[cfg(test)]
+    if tests::LEGACY.load(std::sync::atomic::Ordering::Relaxed) {
+        if layer.len() % 2 == 1 {
+            layer.push(*zero);
+        }
+        let mut parents = vec![[0u8; 32]; layer.len() / 2];
+        hash_pairs_into(layer, &mut parents);
+        *layer = parents;
+        return;
     }
-    let pairs = layer.len() / 2;
-    // Output index `i` is written after input indices `2i` and `2i + 1` were
-    // read, and `i <= 2i`, so folding in place cannot overwrite an unread node.
-    // The borrow checker cannot see that through one slice, so the first
-    // `pairs` outputs go through a scratch copy of the hashes: a small, hot
-    // buffer, and cheaper than allocating a second layer.
-    const CHUNK: usize = 256;
-    let mut scratch = [[0u8; 32]; CHUNK];
-    let mut done = 0;
-    while done < pairs {
-        let n = (pairs - done).min(CHUNK);
-        hash_pairs_into(&layer[2 * done..2 * (done + n)], &mut scratch[..n]);
-        layer[done..done + n].copy_from_slice(&scratch[..n]);
-        done += n;
-    }
-    layer.truncate(pairs);
+    let parents = layer.len().div_ceil(2);
+    Sha2Hasher.hash_layer_in_place(layer, zero);
+    layer.truncate(parents);
 }
 
 /// The merkle root of `chunks` padded with zero chunks to `limit` leaves.
@@ -143,7 +93,7 @@ mod tests {
     use std::time::Instant;
 
     use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
-    use libssz_merkle::{Sha2Hasher, hash_nodes, merkleize as libssz_merkleize};
+    use libssz_merkle::merkleize as libssz_merkleize;
     use proptest::prelude::*;
 
     use crate::List;
@@ -152,6 +102,12 @@ mod tests {
     pub(super) static LEGACY: AtomicBool = AtomicBool::new(false);
 
     use super::*;
+
+    /// `SHA-256(left || right)` through the `sha2` crate, none of it through
+    /// the kernel under test.
+    fn digest(left: &Hash256, right: &Hash256) -> Hash256 {
+        Sha2Hasher.hash([*left, *right].as_flattened())
+    }
 
     fn nodes(seed: u64, n: usize) -> Vec<Hash256> {
         let mut state = seed | 1;
@@ -170,26 +126,27 @@ mod tests {
     }
 
     #[test]
-    fn batched_pairs_match_hash_nodes() {
-        for pairs in [0usize, 1, 2, 3, 7, 255, 256, 257, 1000, 5000] {
+    fn batched_pairs_match_the_plain_digest() {
+        // Every remainder of the kernel's four, two and one pairs, then larger.
+        for pairs in (0usize..=9).chain([255, 256, 257, 1000, 5000]) {
             let input = nodes(pairs as u64 + 1, 2 * pairs);
             let mut out = vec![[0u8; 32]; pairs];
             hash_pairs_into(&input, &mut out);
             for (i, got) in out.iter().enumerate() {
-                let want = hash_nodes(&Sha2Hasher, &input[2 * i], &input[2 * i + 1]);
+                let want = digest(&input[2 * i], &input[2 * i + 1]);
                 assert_eq!(*got, want, "pairs {pairs}, pair {i}");
             }
         }
     }
 
     #[test]
-    fn hash_layer_matches_hash_nodes_for_odd_and_even_layers() {
+    fn hash_layer_matches_the_plain_digest_for_odd_and_even_layers() {
         let zero = [0xab; 32];
         for len in [0usize, 1, 2, 3, 4, 5, 511, 512, 513, 4097] {
             let mut layer = nodes(len as u64 + 9, len);
             let want: Vec<Hash256> = layer
                 .chunks(2)
-                .map(|p| hash_nodes(&Sha2Hasher, &p[0], p.get(1).unwrap_or(&zero)))
+                .map(|p| digest(&p[0], p.get(1).unwrap_or(&zero)))
                 .collect();
             hash_layer(&mut layer, &zero);
             assert_eq!(layer, want, "len {len}");

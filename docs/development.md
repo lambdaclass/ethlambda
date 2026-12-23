@@ -429,14 +429,16 @@ The validator keys themselves come from [`ethlambda keygen`](./keygen.md).
   `main`, because the Beacon Chain containers need mutable element access that
   no published release has: `DerefMut`/`IndexMut` on `SszList`
   (lambdaclass/libssz#33), the same on `ProgressiveList` for gloas's progressive
-  state lists (#37), plus `as_chunks` in the merkleize fold loop (#35). A
+  state lists (#37). The pinned revision also has libssz's own SHA-256 kernels
+  (#43), which hash up to four pairs of nodes at a time and which
+  `ethlambda-ssz-tree` hashes the state's lists with. A
   routine `cargo update` must not be able to move the code that decides every
   state root, hence the `rev`. They are git dependencies rather than a
   `[patch.crates-io]` override because nothing outside this workspace depends
   on libssz, so there is no second copy to unify, and because the Shadow build
   appends its own `[patch.crates-io]` table (`shadow/cargo-patch.toml`) to the
   workspace manifest, which a second table would collide with. Return them to a
-  crates.io version once a release carries #33 and #37.
+  crates.io version once a release carries #33, #37 and #43.
 - **`ethrex`**: one pin for the whole workspace, shared by the embedded
   execution client and p2p's discovery; see [Embedded ethrex](./ethrex.md#lifecycle).
 - **`spawned-concurrency`**: the actor (GenServer) framework behind the chain

@@ -30,7 +30,7 @@
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
 
-use libssz::{DecodeError, SszDecode, SszEncode, decode_list_with_max};
+use libssz::{DecodeError, SszDecode, SszEncode, decode_list_with_max, decode_vector};
 use libssz_merkle::{
     HashTreeRoot, Node, Sha256Hasher, merkleize, merkleize_progressive, mix_in_length, pack,
     pack_bits,
@@ -381,15 +381,8 @@ impl<T: SszDecode, L: Length> SszDecode for PresetVector<T, L> {
     }
 
     fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let items = Vec::<T>::from_ssz_bytes(bytes)?;
-        if items.len() != L::get() {
-            return Err(DecodeError::InvalidFixedLength {
-                expected: L::get(),
-                got: items.len(),
-            });
-        }
         Ok(Self {
-            items,
+            items: decode_vector(bytes, L::get())?,
             length: PhantomData,
         })
     }

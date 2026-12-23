@@ -4,7 +4,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::{Index, IndexMut};
 
-use libssz::{DecodeError, SszDecode, SszEncode};
+use libssz::{DecodeError, SszDecode, SszEncode, decode_vector};
 use libssz_merkle::{HashTreeRoot, Sha256Hasher};
 use libssz_types::TypeError;
 
@@ -246,32 +246,23 @@ impl<T: Value, L: Length, U: UpdateMap<T>> SszDecode for VectorOf<T, L, U> {
 
     /// Rejects what `SszVector` rejects, with the same error.
     ///
-    /// `SszVector` decodes without a cap and checks the count afterwards,
-    /// while the shared decoder caps at `N` like a list and would report too
-    /// many fixed-size elements as `InvalidByteLength`. Checking the count of
-    /// a fixed-size `T` first reports it as `InvalidFixedLength`, as
-    /// `SszVector` does. A variable-size `T` accepts and rejects the same
-    /// inputs, but too many elements may still get a different error.
+    /// A fixed-size `T` decodes straight into the tree, once the input is known
+    /// to be exactly `N` elements long: the shared decoder only caps the count,
+    /// as a list does. Everything else goes through `SszVector`'s own decoder.
     fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
-        if <T as SszDecode>::is_fixed_size() {
-            let size = <T as SszDecode>::fixed_size();
-            if size != 0 && bytes.len().is_multiple_of(size) {
-                let count = bytes.len() / size;
-                if count != L::get() {
-                    return Err(DecodeError::InvalidFixedLength {
-                        expected: L::get(),
-                        got: count,
-                    });
-                }
+        let size = <T as SszDecode>::fixed_size();
+        let interface = if <T as SszDecode>::is_fixed_size() && size != 0 && L::get() != 0 {
+            let expected = size.saturating_mul(L::get());
+            if bytes.len() != expected {
+                return Err(DecodeError::InvalidFixedLength {
+                    expected,
+                    got: bytes.len(),
+                });
             }
-        }
-        let interface = Interface::from_ssz_bytes(bytes, L::get(), Self::depth())?;
-        if interface.len() != L::get() {
-            return Err(DecodeError::InvalidFixedLength {
-                expected: L::get(),
-                got: interface.len(),
-            });
-        }
+            Interface::from_ssz_bytes(bytes, L::get(), Self::depth())?
+        } else {
+            Interface::from_values(decode_vector(bytes, L::get())?, Self::depth())
+        };
         Ok(Self {
             interface,
             length: PhantomData,
@@ -385,10 +376,10 @@ mod tests {
     }
 
     /// Minimized case from the `model.rs` decode-parity property: 7 zero
-    /// `u64`s (56 bytes) into a `Vector<u64, 6>`. Before the pre-check in
-    /// `from_ssz_bytes`, this came back as `InvalidByteLength` here (the
-    /// shared decoder's own list-style cap) but `InvalidFixedLength` from
-    /// `SszVector` (which decodes uncapped, then checks the count).
+    /// `u64`s (56 bytes) into a `Vector<u64, 6>`. Without the size check in
+    /// `from_ssz_bytes`, this comes back as `InvalidByteLength` here (the
+    /// shared decoder's own list-style cap) but `InvalidFixedLength`, in
+    /// bytes, from `SszVector`.
     #[test]
     fn decoding_too_many_fixed_size_elements_matches_ssz_vector() {
         let bytes = vec![0u8; 56];
@@ -398,8 +389,8 @@ mod tests {
         assert_eq!(
             vector_err,
             DecodeError::InvalidFixedLength {
-                expected: 6,
-                got: 7
+                expected: 48,
+                got: 56
             }
         );
     }

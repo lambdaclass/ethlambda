@@ -168,7 +168,7 @@ pub(crate) fn is_packed<T: Value>() -> bool {
 ///
 /// # Panics
 ///
-/// On a basic type whose size does not divide 32, such as a 20-byte address.
+/// On a type that reports itself basic with a size that does not divide 32.
 /// `libssz_types::SszList` packs those across chunk boundaries, which a tree
 /// with one chunk per leaf cannot reproduce, so accepting one would silently
 /// produce a different root.
@@ -320,6 +320,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "must divide 32")]
     fn a_basic_type_that_straddles_chunks_is_refused() {
-        packing_factor::<[u8; 20]>();
+        /// Reports itself basic at a size that does not divide a chunk.
+        #[derive(Clone, PartialEq, libssz_derive::SszEncode, libssz_derive::SszDecode)]
+        #[ssz(transparent)]
+        struct Straddling([u8; 20]);
+
+        impl libssz_merkle::HashTreeRoot for Straddling {
+            fn hash_tree_root(&self, hasher: &impl libssz_merkle::Sha256Hasher) -> Hash256 {
+                libssz_merkle::HashTreeRoot::hash_tree_root(&self.0, hasher)
+            }
+
+            fn is_basic_type() -> bool {
+                true
+            }
+        }
+
+        packing_factor::<Straddling>();
+    }
+
+    #[test]
+    fn a_short_byte_array_is_composite() {
+        assert_eq!(packing_factor::<[u8; 20]>(), 1);
+        assert_eq!(tree_depth::<[u8; 20]>(3), 2);
     }
 }
