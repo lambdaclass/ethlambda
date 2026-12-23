@@ -858,7 +858,19 @@ decoded into the same containers through their serde support in
 That is for ethereum-package's blobber, which sits between the client and its
 node, rewrites `Accept` to `application/json` on block production, and relays
 the node's answer unchanged. Gloas's `produceBlockV4`, which blobber does not
-intercept, stays SSZ-only.
+intercept, stays SSZ-only in its answer.
+
+The other calls prefer SSZ wherever the Beacon API allows it. Attestation data,
+payload attestation data and aggregates are asked for with that same `Accept`
+and read in whichever encoding `Content-Type` names. Attestations, aggregates,
+payload votes, builder registrations, proposer preferences and
+`produceBlockV4`'s builder configuration are sent as SSZ, and once more as JSON
+when the node answers `415`, or a `400` that lists no failed entries (nimbus
+answers that, not a `415`, to SSZ attestations and aggregates). The client
+remembers for an hour, per node and endpoint, that JSON was what the node took,
+so the refused request is not repeated ahead of every duty. Duties,
+subscriptions, sync committee messages and contributions, liveness and voluntary
+exits are JSON, the only encoding the Beacon API gives them.
 
 From gloas on a proposal is two messages. The client asks for the block with
 `include_payload=true` (`produceBlockV4`), publishes the block bare, then signs

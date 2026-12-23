@@ -23,7 +23,7 @@ use ethlambda_state_transition::beacon::{bls, helpers::test_state::secret_key_fo
 use ethlambda_types::{
     beacon::{
         constants::DOMAIN_BEACON_ATTESTER,
-        containers::BeaconState,
+        containers::{BeaconState, electra::SingleAttestation},
         fork::ForkName,
         preset,
         primitives::{BlsPubkey, BlsSignature},
@@ -36,8 +36,8 @@ use ethlambda_validator::{
     beacon_node::{
         AggregateKind, BeaconNodeApi, BlockRequest, SignedAggregates,
         dto::{
-            AttestationDataOutDto, CommitteeSubscriptionDto, ProposerPreparationDto,
-            SingleAttestationDto, SyncCommitteeSubscriptionDto, encode_hex,
+            CommitteeSubscriptionDto, ProposerPreparationDto, SyncCommitteeSubscriptionDto,
+            encode_hex,
         },
         http::HttpBeaconNode,
     },
@@ -569,16 +569,15 @@ async fn the_validator_client_can_attest_through_this_node() {
     let data = client.attestation_data(slot, ForkName::Fulu).await.unwrap();
     let domain = scheduled_domain(&state, DOMAIN_BEACON_ATTESTER, data.target.epoch);
     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-    let data_dto = AttestationDataOutDto::from(&data);
-    let attestations: Vec<SingleAttestationDto> = attesters
+    let attestations: Vec<SingleAttestation> = attesters
         .duties
         .iter()
         .filter(|duty| duty.slot == slot)
-        .map(|duty| SingleAttestationDto {
+        .map(|duty| SingleAttestation {
             committee_index: duty.committee_index,
             attester_index: duty.validator_index,
-            data: data_dto.clone(),
-            signature: encode_hex(&sign_for(duty.validator_index as usize, signing_root).0),
+            data,
+            signature: sign_for(duty.validator_index as usize, signing_root),
         })
         .collect();
     assert!(!attestations.is_empty(), "someone attests at the head slot");
@@ -1859,16 +1858,15 @@ mod gloas {
         assert_eq!(later.index, 1);
         let domain = get_domain(&state, DOMAIN_BEACON_ATTESTER, Some(data.target.epoch));
         let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-        let data_dto = AttestationDataOutDto::from(&data);
-        let attestations: Vec<SingleAttestationDto> = attesters
+        let attestations: Vec<SingleAttestation> = attesters
             .duties
             .iter()
             .filter(|duty| duty.slot == slot)
-            .map(|duty| SingleAttestationDto {
+            .map(|duty| SingleAttestation {
                 committee_index: duty.committee_index,
                 attester_index: duty.validator_index,
-                data: data_dto.clone(),
-                signature: encode_hex(&sign_for(duty.validator_index as usize, signing_root).0),
+                data,
+                signature: sign_for(duty.validator_index as usize, signing_root),
             })
             .collect();
         assert!(!attestations.is_empty(), "someone attests at the head slot");
