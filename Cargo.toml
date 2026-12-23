@@ -169,14 +169,14 @@ postcard = { version = "1.1.3", features = ["alloc"] }
 # Pinned by `rev` rather than tracking `main`: the requirement is a commit that
 # carries #33 and #37, not whatever `main` holds today, and `main` here is the
 # SSZ encoder and merkleizer that decides every `hash_tree_root`, so a routine
-# `cargo update` must not be able to move it. This rev is #37's PR branch head,
-# not yet merged: it must move to #37's merge commit before this branch merges,
-# since a PR branch ref stops being fetchable once the branch is deleted. Return
-# these to a crates.io version once a release carrying #33 and #37 exists.
-libssz = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
-libssz-derive = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
-libssz-merkle = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
-libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
+# `cargo update` must not be able to move it. This rev also carries libssz's own
+# SHA-256 kernels (lambdaclass/libssz#43), which hash up to four pairs of nodes
+# at a time and are what `ethlambda-ssz-tree` hashes its layers with. Return
+# these to a crates.io version once a release carrying all three exists.
+libssz = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
+libssz-derive = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
+libssz-merkle = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
+libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
 
 # VCDIFF delta compression for beacon state diffs.
 #
@@ -212,7 +212,11 @@ libc = "0.2"
 # reachable on a host or image with no CA store at all. `rustls-tls` alone is
 # only the second half.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
-eyre = "0.6"
+# Without `track-caller`, which is on by default. With it, every error the
+# binary returns from `main` ends in a `Location:` section naming a line of
+# source: this binary's, or the standard library's when the error reached eyre
+# through `?`. Either is noise after a message written for an operator.
+eyre = { version = "0.6", default-features = false, features = ["auto-install"] }
 
 # Allocator + heap profiling. The node only dumps jemalloc's raw heap profile
 # (`tikv-jemalloc-ctl`'s `prof.dump`); tooling/heap-profile turns a dump into

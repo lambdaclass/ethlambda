@@ -487,8 +487,9 @@ impl BlockChainServer {
         self.publish_sidecars_awaiting_parent();
 
         // The contested keys are asked for again now: the copy each holds may
-        // be the forged one, and asking costs one by-root request per block
-        // only for the rare key a second copy disputed.
+        // be the forged one, and asking costs a by-root request only for the
+        // rare key a second copy disputed, one per custodian for every block
+        // of this replay together.
         let mut contested: HashMap<H256, Vec<u64>> = HashMap::new();
         for parked in &parked_columns {
             if self
@@ -503,10 +504,15 @@ impl BlockChainServer {
                     .push(parked.index);
             }
         }
-        for (block_root, mut columns) in contested {
-            columns.sort_unstable();
-            self.request_missing_columns(block_root, columns);
-        }
+        let contested = contested
+            .into_iter()
+            .map(|(block_root, mut columns)| {
+                columns.sort_unstable();
+                columns.dedup();
+                (block_root, columns)
+            })
+            .collect();
+        self.request_missing_columns_together(contested);
 
         let mut sidecars = Vec::with_capacity(parked_columns.len());
         for parked in parked_columns {
@@ -747,6 +753,41 @@ mod tests {
         assert_eq!(fetches[0].columns, vec![index]);
         assert!(!fetches[0].needs_block);
         assert!(server.column_parking.copies.is_empty());
+    }
+
+    /// One replay's contested keys are asked for in one message, whichever
+    /// blocks they are of, each block's columns in order.
+    #[test]
+    fn one_replay_asks_for_every_contested_key_in_one_message() {
+        let (mut server, p2p) = beacon_server_recording(beacon_store_at_slot_10());
+        let parent_root = H256::repeat_byte(9);
+        let copy = |proposer: u64, index: u64, signature: u8| {
+            let mut sidecar = sidecar_at(10, parent_root);
+            sidecar.index = index;
+            sidecar.signed_block_header.message.proposer_index = proposer;
+            sidecar.signed_block_header.signature = BlsSignature([signature; 96]);
+            DataColumnSidecar::Fulu(sidecar)
+        };
+        let blocks = [0, 1].map(|proposer| copy(proposer, 0, 0).block_root());
+        for proposer in [0, 1] {
+            for index in [7, 3] {
+                park(&mut server, vec![copy(proposer, index, 0xf0)]);
+                park(&mut server, vec![copy(proposer, index, 0xa0)]);
+            }
+            // Nothing disputes this one.
+            park(&mut server, vec![copy(proposer, 5, 0xf0)]);
+        }
+
+        server.drain_sidecars_awaiting_parent(parent_root);
+
+        assert_eq!(*p2p.fetch_batches.lock().unwrap(), vec![2], "one message");
+        let fetches = p2p.fetches.lock().unwrap();
+        let asked: HashMap<H256, Vec<u64>> = fetches
+            .iter()
+            .map(|request| (request.block_root, request.columns.clone()))
+            .collect();
+        assert_eq!(asked, HashMap::from(blocks.map(|root| (root, vec![3, 7]))));
+        assert_eq!(p2p.checks.lock().unwrap()[0].len(), 6, "all are replayed");
     }
 
     #[test]

@@ -288,7 +288,7 @@ trait rather than declaring its own. A beacon container needs two more types of
 that family, a 20-byte address and a 256-bit integer, so `ethlambda-types`
 declares `H160` and `U256` itself rather than depending on a crate of Ethereum
 primitives, which would bring a second `H256` that every root would have to be
-converted through. Each writes out a trait that must not be derived:
+converted through. Two of the answers they give are worth knowing:
 
 - `U256` holds the 32 little-endian bytes SSZ encodes it as, so its encoding,
   decoding and merkleization are the inner array's and cannot disagree with the
@@ -297,14 +297,11 @@ converted through. Each writes out a trait that must not be derived:
   the least significant byte first and silently invert the
   `terminal_total_difficulty` comparisons, the only thing the specification
   does with one besides carrying it.
-- `H160` writes out `libssz_merkle::HashTreeRoot` because the derive drops
-  `is_basic_type`, and 20 bytes is the width where that answer matters: a list
-  or vector of basic elements packs them into 32-byte chunks, while one of
-  composite elements pads each to a leaf of its own. No container holds a
-  collection of addresses today, so the two answers agree everywhere the
-  question is asked; writing it out keeps the first container that does from
-  merkleizing the other way. Every other type there is 32 bytes wide, where
-  packing and padding coincide, so the derive is fine for them.
+- `H160` is composite, as every byte vector is in the specification: a list or
+  vector of addresses gives each a leaf of its own, padded to 32 bytes. No
+  container holds one today. `H256` is written out as a basic type instead: at
+  exactly one chunk wide the root is the same, and a tree-backed list then does
+  not cache a second copy of each element.
 
 ## How forks are represented
 
@@ -428,7 +425,10 @@ below): persistent Merkle trees in the shape of the SSZ one, modeled on the
   elements it did not change, so one changed validator costs one validator
   hash plus a fold of the cached roots. A hashed inner node likewise keeps its
   binary levels, so its rebuilt successor rehashes only the paths of the
-  children that changed.
+  children that changed. A bottom inner node and its leaves hash level by
+  level, one call per level across all of them (`Tree::hash`); above them,
+  changed subtrees hash in parallel. Each call goes to libssz's SHA-256
+  kernel, up to four pairs at a time (`batch.rs`).
 - **Writes are buffered.** `get_mut`, `IndexMut` and `push` record the new
   value (balances and participation in a `SparseMap`, a hash table sorted when
   it is applied, so the cost follows the writes and not the list);

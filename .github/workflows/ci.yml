@@ -118,6 +118,13 @@ jobs:
       - name: No dependency lifts a decoder's nesting limit
         run: make prost-limit-check
 
+      # `cargo install --locked` resolves twice in one process, and fails on a
+      # crate of a git dependency that the second resolution reads differently.
+      # No build does, so nothing else here would say. The script explains;
+      # `make lint` runs it too.
+      - name: Git dependencies read as locked
+        run: make git-deps-check
+
       - name: Cargo check
         run: cargo check --locked --workspace --all-targets
 

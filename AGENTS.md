@@ -15,7 +15,7 @@ A minimalist Ethereum client in Rust. One binary runs the **Beacon Chain** (`eth
 
 ```bash
 make fmt                                       # cargo fmt --all
-make lint                                      # clippy -D warnings, several feature sets + inert-paths-check + prost-limit-check
+make lint                                      # clippy -D warnings, several feature sets + inert-paths-check + prost-limit-check + git-deps-check
 cargo test -p <crate> --profile release-fast   # while iterating (storage backend: --features rocksdb)
 make test                                      # test-consensus + test-node; downloads fixtures
 make test-beacon                               # Beacon spec tests, both presets; downloads fixtures
@@ -34,7 +34,7 @@ Tests need `--profile release-fast`: unoptimised signature verification and aggr
 - **No DB migrations.** A `DB_VERSION` bump strands every data directory; prefer additive `Metadata` rows (`CONFIG_ROWS`).
 - **Iterate beacon state lists.** Use `iter_validators()`, `iter_balances()`, `ParticipationRef::iter`, `iter_cow`/`try_update_each`; `validator(i)` in a loop is a tree descent per element.
 - **Builds and tests never read inert paths** (`docs/**`, `**/*.md`, `.claude/**`, ...; list in `.github/actions/detect-changes/action.yml`), since CI skips PRs touching only those. `make inert-paths-check` sees only `include_str!`/`include_bytes!`, so a change adding a run-time or `build.rs` read takes that path off the list.
-- **Pinned dependencies** (`leanvm`, `libssz*`, `ethrex`): read `docs/development.md#pinned-dependencies` first.
+- **Pinned dependencies** (`leanvm`, `libssz*`, `ethrex`, `rusqlite`): read `docs/development.md#pinned-dependencies` first.
 
 ## Conventions
 

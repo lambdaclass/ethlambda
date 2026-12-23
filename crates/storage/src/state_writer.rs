@@ -47,6 +47,7 @@
 //! failed to reconstruct what a writer had actually written.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,8 +58,8 @@ use ethlambda_types::{
     ShortRoot,
     beacon::{containers::BeaconState, fork::ForkName},
     block::BlockHeader,
-    primitives::H256,
-    state::State,
+    primitives::{H256, HashTreeRoot as _},
+    state::{HISTORICAL_ROOTS_LIMIT, State},
 };
 use libssz::{SszDecode, SszEncode};
 use lru::LruCache;
@@ -69,7 +70,7 @@ use crate::beacon_state_delta;
 use crate::error::Error;
 use crate::metrics::{RebuildRole, StateCacheMethod};
 use crate::state_codec::{decode_lean_state_value, decode_state_value, encode_state_value};
-use crate::state_diff::StateDiff;
+use crate::state_diff::{HistoryHop, StateDiff};
 use crate::store::{
     Chain, beacon_block_slot, block_slot_in, encode_slot_root_key, try_block_slot_in,
 };
@@ -478,11 +479,11 @@ fn lead_rebuild(
 /// shares the registry with the cached states and its roots stay cheap; only
 /// the cache insert is skipped.
 ///
-/// `Err` when a read fails ([`Error::Storage`]) or a state, delta or diff it
-/// read does not decode ([`Error::CorruptState`]), rather than a panic, so
-/// that a caller such as a gossip check can give up on one message instead
-/// of unwinding. A `BlockHeaders` row whose slot does not decode still panics
-/// in the slot lookup, on both chains.
+/// `Err` when a read fails or a beacon `BlockHeaders` row cannot name its slot
+/// ([`Error::Storage`]), or a state, delta, diff or lean header it read does not
+/// decode, is not its block's or does not fit the chain it is in
+/// ([`Error::CorruptState`]), rather than a panic, so that a caller such as a
+/// gossip check can give up on one message instead of unwinding.
 fn rebuild_state(
     backend: &dyn StorageBackend,
     chain: Chain,
@@ -495,18 +496,28 @@ fn rebuild_state(
             // Anchor snapshot in `States`, otherwise reconstruct from the diff chain.
             // `States` is keyed by block slot then root, so a root with no
             // block row has no state to find.
-            let snapshot = {
+            let (header, snapshot) = {
                 let view = backend.begin_read()?;
-                let Some(slot) = try_block_slot_in(view.as_ref(), chain, root)? else {
+                let Some(header) = read_lean_header(view.as_ref(), root, root)? else {
                     return Ok(None);
                 };
-                let key = encode_slot_root_key(slot, root);
-                view.read_with(Table::States, &key, decode_lean_state_value)?
+                let key = encode_slot_root_key(header.slot, root);
+                let snapshot = view
+                    .read_with(Table::States, &key, decode_lean_state_value)?
                     .transpose()
-                    .map_err(|reason| corrupt_state(root, reason))?
+                    .map_err(|reason| corrupt_state(root, reason))?;
+                (header, snapshot)
             };
             let state = match snapshot {
-                Some(state) => state,
+                Some(mut state) => {
+                    lean_snapshot_matches_block_header(&state, &header)
+                        .map_err(|reason| corrupt_state(root, reason))?;
+                    // Zero in a snapshot stored without it. A child's diff is
+                    // written over the root this header hashes to, which has to
+                    // be the block's.
+                    state.latest_block_header.state_root = header.state_root;
+                    state
+                }
                 None => match reconstruct_state(backend, root)? {
                     Some(state) => state,
                     None => return Ok(None),
@@ -544,6 +555,91 @@ fn rebuild_state(
         cache.lock().unwrap().put(key, state.clone());
     }
     Ok(Some(state))
+}
+
+/// The header in the lean `BlockHeaders` row of the block `block_root`, which is
+/// `root` or a block its state is built on, `None` when there is no such row.
+///
+/// The row has to hash to `block_root`. Every other row of the state is held to
+/// this header, and a rebuilt state takes it whole, so one damaged in a field
+/// none of them repeats would otherwise pass for the block's.
+fn read_lean_header(
+    view: &dyn StorageReadView,
+    root: &H256,
+    block_root: &H256,
+) -> Result<Option<BlockHeader>, Error> {
+    let Some(header) = view
+        .read_with(
+            Table::BlockHeaders,
+            &block_root.to_ssz(),
+            BlockHeader::from_ssz_bytes,
+        )?
+        .transpose()
+        .map_err(|err| {
+            let reason = format!("the header of {block_root} does not decode: {err:?}");
+            corrupt_state(root, reason)
+        })?
+    else {
+        return Ok(None);
+    };
+    let header_root = header.hash_tree_root();
+    if header_root != *block_root {
+        let reason = format!("the header stored for {block_root} hashes to {header_root}");
+        return Err(corrupt_state(root, reason));
+    }
+    Ok(Some(header))
+}
+
+/// Holds a lean snapshot to the block it is stored under, whose `BlockHeaders`
+/// row is `stored`: its `latest_block_header` has to be that header. `Err` says
+/// what is wrong.
+///
+/// The one difference allowed is a zero `state_root` in a snapshot still at its
+/// block's slot, which is how the state transition leaves a post-state until the
+/// next slot fills the root in. That snapshot has to hash to the root the block
+/// commits to, and the caller fills it in.
+///
+/// The snapshot can be past its block, since an anchor state can be advanced over
+/// empty slots, but not before it. No block commits to a zero root.
+fn lean_snapshot_matches_block_header(
+    snapshot: &State,
+    stored: &BlockHeader,
+) -> Result<(), String> {
+    let header = &snapshot.latest_block_header;
+    let unfilled = header.state_root == H256::ZERO;
+    let differs = if header.slot != stored.slot {
+        Some("slot")
+    } else if header.proposer_index != stored.proposer_index {
+        Some("proposer_index")
+    } else if header.parent_root != stored.parent_root {
+        Some("parent_root")
+    } else if header.body_root != stored.body_root {
+        Some("body_root")
+    } else if header.state_root != stored.state_root && !unfilled {
+        Some("state_root")
+    } else {
+        None
+    };
+    let problem = if let Some(field) = differs {
+        format!("has another block's header: its {field} differs")
+    } else if stored.state_root == H256::ZERO {
+        "is of a block that commits to no state".to_owned()
+    } else {
+        match snapshot.slot.cmp(&stored.slot) {
+            Ordering::Less => format!("is before it, at slot {}", snapshot.slot),
+            Ordering::Greater if unfilled => {
+                format!("is past it, at slot {}, with no root for it", snapshot.slot)
+            }
+            Ordering::Equal if unfilled && snapshot.hash_tree_root() != stored.state_root => {
+                "is not the state the block commits to".to_owned()
+            }
+            _ => return Ok(()),
+        }
+    };
+    Err(format!(
+        "the snapshot of the block at slot {} {problem}",
+        stored.slot
+    ))
 }
 
 /// [`Error::CorruptState`] for the state of `root`, from a decoder's reason.
@@ -724,16 +820,18 @@ fn fold_beacon_state_deltas<T>(
 
 /// Reconstruct a state from diffs and the nearest ancestor snapshot.
 ///
-/// Walks `base_root` pointers back until a snapshot is found, fetches the
-/// target's block header, and delegates the assembly to
-/// [`state_diff::reconstruct`](crate::state_diff::reconstruct).
+/// Walks `base_root` pointers back until a snapshot is found, reading each
+/// block's header on the way, and delegates the assembly to
+/// [`state_diff::reconstruct`](crate::state_diff::reconstruct). Only the
+/// target's diff and header are kept whole: of every diff before it the rebuild
+/// needs the slot and base root alone, so the walk holds those and never a
+/// second set of justification fields.
 ///
-/// Lean directories only: the inlined `BlockHeaders` read below assumes a
-/// bare [`BlockHeader`], which is what a lean directory stores there. A
-/// beacon directory tags that table with a fork selector ahead of a
+/// Lean directories only: the `BlockHeaders` read below assumes a bare
+/// [`BlockHeader`], which is what a lean directory stores there. A beacon
+/// directory tags that table with a fork selector ahead of a
 /// `SignedBeaconBlock`, so calling this on one would fail decoding the wrong
-/// shape (the slot lookup's own header decode panics first) rather than
-/// refuse explicitly.
+/// shape rather than refuse explicitly.
 /// Nothing does today: [`read_state`]'s `Chain::Lean` arm is this function's
 /// only caller, so that invariant is enforced by having exactly one caller
 /// rather than by a runtime check, unlike
@@ -741,62 +839,126 @@ fn fold_beacon_state_deltas<T>(
 /// `lean_only` guard.
 ///
 /// Returns `Ok(None)` when the root is unknown or the diff chain is broken,
-/// and `Err` when a read fails or a snapshot or diff on the way does not
-/// decode. A `BlockHeaders` row that does not decode still panics, in the
-/// slot lookup that reads it first.
+/// and `Err` when a read fails, when a header, snapshot or diff on the way
+/// does not decode, or when the rows do not add up to a state
+/// ([`Error::CorruptState`]):
+///
+/// - A header that is not the one its block's root names (see
+///   [`read_lean_header`]).
+/// - A diff at another slot than its block's header, or with a `base_root` other
+///   than the block's parent. The header is what the diff was written from, so a
+///   link to any other block, an older ancestor included, would rebuild a state
+///   the chain never had.
+/// - A diff of a block whose header has a zero `state_root`. No block with a
+///   state commits to one.
+/// - A snapshot that is another block's (see
+///   [`lean_snapshot_matches_block_header`]), or, under a diff, one past its
+///   block's slot: a diff is taken from its parent's post-state.
+/// - A block that is not older than the one built on it. Links between headers
+///   that hash to their roots form no cycle, but nothing else about them makes
+///   their slots go down.
+/// - A block more than [`HISTORICAL_ROOTS_LIMIT`] slots before the target. A
+///   state's history has an entry for each of those slots, so no such chain
+///   rebuilds, and stopping there bounds the walk. The writer keeps a chain
+///   inside one [`ForkName::snapshot_interval`], far below that.
 pub(crate) fn reconstruct_state(
     backend: &dyn StorageBackend,
     root: &H256,
 ) -> Result<Option<State>, Error> {
-    // Walk back collecting diffs until we reach a snapshot.
+    let corrupt = |reason: String| corrupt_state(root, reason);
     let view = backend.begin_read()?;
-    let mut diffs: Vec<StateDiff> = Vec::new();
+    // The target's own diff and header, from the walk's first hop.
+    let mut target: Option<(StateDiff, BlockHeader)> = None;
+    // The diffs before the target's, latest first.
+    let mut hops: Vec<HistoryHop> = Vec::new();
     let mut cursor = *root;
+    let mut first_slot = None;
+    let mut child_slot = None;
     let snapshot = loop {
-        let Some(slot) = try_block_slot_in(view.as_ref(), Chain::Lean, &cursor)? else {
+        let Some(header) = read_lean_header(view.as_ref(), root, &cursor)? else {
             return Ok(None);
         };
+        let slot = header.slot;
+        if let Some(child_slot) = child_slot.filter(|child_slot| slot >= *child_slot) {
+            let reason = format!("a state diff at slot {child_slot} is based on slot {slot}");
+            return Err(corrupt(reason));
+        }
+        child_slot = Some(slot);
+        let target_slot = *first_slot.get_or_insert(slot);
+        let span = target_slot.checked_sub(slot);
+        if span.is_none_or(|span| span > HISTORICAL_ROOTS_LIMIT as u64) {
+            let reason = format!(
+                "state diffs from slot {slot} to {target_slot} take the history past its limit"
+            );
+            return Err(corrupt(reason));
+        }
+
         let key = encode_slot_root_key(slot, &cursor);
-        if let Some(snapshot) = view
+        if let Some(mut snapshot) = view
             .read_with(Table::States, &key, decode_lean_state_value)?
             .transpose()
-            .map_err(|reason| corrupt_state(root, reason))?
+            .map_err(corrupt)?
         {
+            lean_snapshot_matches_block_header(&snapshot, &header).map_err(corrupt)?;
+            // For a caller that gets the snapshot itself, as in `rebuild_state`.
+            snapshot.latest_block_header.state_root = header.state_root;
+            if target.is_some() && snapshot.slot != slot {
+                let reason = format!(
+                    "the snapshot of the block at slot {slot} is at slot {}",
+                    snapshot.slot
+                );
+                return Err(corrupt(reason));
+            }
             break snapshot;
         }
         let Some(diff) = view
             .read_with(Table::StateDiffs, &key, StateDiff::from_ssz_bytes)?
             .transpose()
-            .map_err(|err| corrupt_state(root, format!("a state diff does not decode: {err:?}")))?
+            .map_err(|err| corrupt(format!("a state diff does not decode: {err:?}")))?
         else {
             return Ok(None);
         };
+        if diff.slot != slot || diff.base_root != header.parent_root {
+            let reason = format!(
+                "the state diff of the block at slot {slot} over {} is at slot {} over {}",
+                header.parent_root, diff.slot, diff.base_root
+            );
+            return Err(corrupt(reason));
+        }
+        // Asked only of a block that has a diff. The header of one still waiting
+        // for its parent is a peer's word, and that block has no state, whatever
+        // root it names: `None`, not a damaged row.
+        if header.state_root == H256::ZERO {
+            let reason =
+                format!("the block at slot {slot} has a state diff and commits to no state");
+            return Err(corrupt(reason));
+        }
         cursor = diff.base_root;
-        diffs.push(diff);
+        if target.is_none() {
+            target = Some((diff, header));
+        } else {
+            hops.push(HistoryHop {
+                slot,
+                base_root: diff.base_root,
+            });
+        }
     };
     drop(view);
 
-    // `diffs` runs target -> snapshot child; reverse to snapshot child -> target.
-    diffs.reverse();
-
-    // The latest block header lives in BlockHeaders; the stored state caches
-    // the real state_root there, so it equals the header byte-for-byte. The
-    // walk's first slot lookup decoded this same row, so one that does not
-    // decode has already panicked there.
-    let view = backend.begin_read()?;
-    let header = view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-        BlockHeader::from_ssz_bytes(bytes).expect("valid header")
-    })?;
-    drop(view);
-    let Some(latest_block_header) = header else {
-        return Ok(None);
+    // `root` is a snapshot itself: nothing to replay. The caller looks for one
+    // first, but the writer can commit it between that read and this walk.
+    let Some((target, latest_block_header)) = target else {
+        return Ok(Some(snapshot));
     };
 
-    Ok(Some(crate::state_diff::reconstruct(
-        snapshot,
-        &diffs,
-        latest_block_header,
-    )))
+    // `hops` runs target -> snapshot child; reverse to snapshot child -> target.
+    hops.reverse();
+
+    // The stored state caches the real state_root in its header, so the row
+    // read off `BlockHeaders` equals the state's own byte-for-byte.
+    crate::state_diff::reconstruct(snapshot, target, &hops, latest_block_header)
+        .map(Some)
+        .map_err(corrupt)
 }
 
 /// Whether a state at `slot` crosses an `interval` snapshot boundary relative
@@ -819,11 +981,23 @@ pub(crate) fn is_anchor(slot: u64, parent_slot: Option<u64>, interval: u64) -> b
 
 /// The bytes a lean post-state writes, given its parent state.
 ///
-/// Every lean state records a `StateDiffs` entry; a snapshot is added only
+/// A lean state records a `StateDiffs` entry; a snapshot is added only
 /// when the block crosses a [`ForkName::snapshot_interval`] boundary. Takes
 /// the post-state by value because [`StateDiff::from_states`] consumes it, and
 /// the parent by reference because the diff only reads it.
+///
+/// The one state with no diff is the first child of a parent past its own block,
+/// as an anchor advanced over empty slots is. What the child appended to its
+/// history starts at that block's slot, and a diff would measure it from the
+/// parent state's, so the child is written as a snapshot alone.
 pub(crate) fn plan_lean_state_write(state: State, parent: &State) -> StateWrite {
+    if parent.slot != parent.latest_block_header.slot {
+        return StateWrite {
+            snapshot: Some(encode_state_value(&BeaconState::Lean(state))),
+            diff: None,
+            memoize_snapshot: false,
+        };
+    }
     let interval = ForkName::Lean.snapshot_interval();
     // Serialize before `state` is consumed by the diff below.
     let snapshot = is_anchor(state.slot, Some(parent.slot), interval)
@@ -1257,7 +1431,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ethlambda_types::block::BlockHeader;
-    use ethlambda_types::primitives::HashTreeRoot as _;
     use ethlambda_types::state::{PUBLIC_KEY_SIZE, Validator};
 
     fn base_state() -> State {
@@ -1269,8 +1442,19 @@ mod tests {
         State::from_genesis(1_000, validators)
     }
 
-    /// A valid direct child of `parent` at `slot`, shaped the way the state
-    /// transition leaves a post-state: the parent's block root appended to
+    /// An edit that makes a sound state another one.
+    type Change = fn(&mut State);
+
+    /// `state`, at its block's own slot, with that block's `state_root` filled in,
+    /// as every post-state is stored.
+    fn with_root(mut state: State) -> State {
+        state.latest_block_header.state_root = H256::ZERO;
+        state.latest_block_header.state_root = state.hash_tree_root();
+        state
+    }
+
+    /// A valid direct child of `parent` at `slot`, shaped the way an imported
+    /// block's post-state is: the parent's block root appended to
     /// `historical_block_hashes`, zero-filled for any skipped slots, and
     /// `latest_block_header` set to this block's own header.
     fn child_state(parent: &State, slot: u64) -> State {
@@ -1291,7 +1475,7 @@ mod tests {
             state_root: H256::ZERO,
             body_root: H256::ZERO,
         };
-        child
+        with_root(child)
     }
 
     #[test]
@@ -1312,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lean_plan_always_writes_a_diff_and_snapshots_only_at_an_anchor() {
+    fn a_lean_plan_writes_a_diff_and_snapshots_only_at_an_anchor() {
         let interval = ForkName::Lean.snapshot_interval();
 
         let mut parent = base_state();
@@ -1322,7 +1506,7 @@ mod tests {
         let crossing = child_state(&parent, interval);
         let expected = encode_state_value(&BeaconState::Lean(crossing.clone()));
         let plan = plan_lean_state_write(crossing, &parent);
-        assert!(plan.diff.is_some(), "every lean state records a diff");
+        assert!(plan.diff.is_some(), "an anchor records a diff too");
         assert_eq!(
             plan.snapshot.as_deref(),
             Some(expected.as_slice()),
@@ -1356,6 +1540,443 @@ mod tests {
             plan.memoize_snapshot,
             "the snapshotted bytes become the memo"
         );
+    }
+
+    fn put_row(backend: &dyn StorageBackend, table: Table, key: Vec<u8>, value: Vec<u8>) {
+        let mut batch = backend.begin_write().expect("write batch");
+        batch.put_batch(table, vec![(key, value)]).expect("put row");
+        batch.commit().expect("commit");
+    }
+
+    /// Stores `header` as its block's, and returns that block's root.
+    fn put_header(backend: &dyn StorageBackend, header: &BlockHeader) -> H256 {
+        let root = header.hash_tree_root();
+        put_row(backend, Table::BlockHeaders, root.to_ssz(), header.to_ssz());
+        root
+    }
+
+    /// Stores `state` as it is for a snapshot of the block of `header`.
+    fn put_snapshot(backend: &dyn StorageBackend, header: &BlockHeader, state: &State) {
+        let key = encode_slot_root_key(header.slot, &header.hash_tree_root());
+        let value = encode_state_value(&BeaconState::Lean(state.clone()));
+        put_row(backend, Table::States, key, value);
+    }
+
+    /// What `root`'s state reads as from `backend` alone, with nothing cached.
+    fn cold_read(
+        backend: &dyn StorageBackend,
+        root: &H256,
+    ) -> Result<Option<Arc<BeaconState>>, Error> {
+        rebuild_state(backend, Chain::Lean, &state_cache(), root, Caching::Cache)
+    }
+
+    /// Stores `state`'s header and has a writer write `state`, its cache empty so
+    /// that it reads the parent from `backend`. Returns the block's root once the
+    /// write is down.
+    fn write_over_a_cold_parent(
+        backend: &Arc<crate::backend::InMemoryBackend>,
+        state: &State,
+    ) -> H256 {
+        let root = put_header(backend.as_ref(), &state.latest_block_header);
+        let writer = StateWriterHandle::spawn(
+            backend.clone(),
+            Chain::Lean,
+            Arc::new(state_cache()),
+            Arc::default(),
+            Arc::default(),
+        );
+        writer.send(StateWriteRequest {
+            root,
+            state: Arc::new(BeaconState::Lean(state.clone())),
+            api_state: None,
+        });
+        writer.flush();
+        root
+    }
+
+    /// What a walk answers for a block at `slot` built on a block at slot 1 that
+    /// has a header and no state: neither a snapshot nor a diff.
+    fn rebuilt_over_a_block_with_no_state(slot: u64) -> Result<Option<State>, Error> {
+        let parent = child_state(&base_state(), 1);
+        let child = child_state(&parent, 2);
+        let mut header = child.latest_block_header.clone();
+        let mut diff = StateDiff::from_states(&parent, child).expect("diff");
+        header.slot = slot;
+        diff.slot = slot;
+
+        let backend = crate::backend::InMemoryBackend::new();
+        put_header(&backend, &parent.latest_block_header);
+        let root = put_header(&backend, &header);
+        let key = encode_slot_root_key(slot, &root);
+        put_row(&backend, Table::StateDiffs, key, diff.to_ssz());
+        reconstruct_state(&backend, &root)
+    }
+
+    /// A walk ends at the first block too far back for the target's history to
+    /// reach, before it looks for that block's state: this one has none, which a
+    /// walk that went on would answer `None` for, as it does one slot closer.
+    #[test]
+    fn a_lean_walk_ends_at_the_history_limit() {
+        let limit = HISTORICAL_ROOTS_LIMIT as u64;
+        assert!(matches!(
+            rebuilt_over_a_block_with_no_state(limit + 1),
+            Ok(None)
+        ));
+        for slot in [limit + 2, u64::MAX] {
+            assert!(
+                matches!(
+                    rebuilt_over_a_block_with_no_state(slot),
+                    Err(Error::CorruptState { .. })
+                ),
+                "a target at slot {slot} over a block at slot 1"
+            );
+        }
+    }
+
+    /// And at one that is not older than the block built on it, though both
+    /// headers hash to their roots: rows that say so are damaged, not pruned.
+    #[test]
+    fn a_lean_walk_ends_at_a_block_that_is_not_older() {
+        assert!(matches!(rebuilt_over_a_block_with_no_state(2), Ok(None)));
+        for slot in [1, 0] {
+            assert!(
+                matches!(
+                    rebuilt_over_a_block_with_no_state(slot),
+                    Err(Error::CorruptState { .. })
+                ),
+                "a target at slot {slot} over a block at slot 1"
+            );
+        }
+    }
+
+    /// What the walk ends on has to fit its block like every diff before it: a
+    /// snapshot at another slot than its header's would give a history of the
+    /// wrong length, and a header that does not decode is a damaged row, not a
+    /// failed read that is worth trying again.
+    #[test]
+    fn a_lean_walk_refuses_a_base_that_does_not_fit_its_block() {
+        let base = child_state(&base_state(), 3);
+        let child = child_state(&base, 6);
+        let diff = StateDiff::from_states(&base, child.clone()).expect("diff");
+        let backend = crate::backend::InMemoryBackend::new();
+        let base_root = put_header(&backend, &base.latest_block_header);
+        let root = put_header(&backend, &child.latest_block_header);
+        let key = encode_slot_root_key(6, &root);
+        put_row(&backend, Table::StateDiffs, key, diff.to_ssz());
+        let put_base_at = |slot: u64| {
+            let mut snapshot = base.clone();
+            snapshot.slot = slot;
+            put_snapshot(&backend, &base.latest_block_header, &snapshot);
+        };
+        let rebuilt = || reconstruct_state(&backend, &root);
+
+        put_base_at(3);
+        assert_eq!(rebuilt().expect("no error"), Some(child));
+
+        for slot in [2, 4] {
+            put_base_at(slot);
+            assert!(
+                matches!(rebuilt(), Err(Error::CorruptState { .. })),
+                "a snapshot at slot {slot} for a block at slot 3"
+            );
+        }
+        // With no diff over it, a state advanced past its block is still its
+        // block's.
+        let advanced = reconstruct_state(&backend, &base_root).expect("no error");
+        assert_eq!(advanced.map(|state| state.slot), Some(4));
+
+        put_base_at(3);
+        let key = base_root.to_ssz();
+        put_row(&backend, Table::BlockHeaders, key, vec![0xff]);
+        assert!(matches!(rebuilt(), Err(Error::CorruptState { .. })));
+    }
+
+    /// A base at its block's slot is still another block's when its header is: the
+    /// state of the block at slot 3 advanced to slot 4, stored as that of the
+    /// block at slot 4, has the slot a diff over that block asks for and a
+    /// history that block's state never had.
+    #[test]
+    fn a_lean_walk_refuses_a_base_with_another_blocks_header() {
+        let older = child_state(&base_state(), 3);
+        let base = child_state(&older, 4);
+        let child = child_state(&base, 5);
+        let diff = StateDiff::from_states(&base, child.clone()).expect("diff");
+        let backend = crate::backend::InMemoryBackend::new();
+        put_header(&backend, &base.latest_block_header);
+        let root = put_header(&backend, &child.latest_block_header);
+        let key = encode_slot_root_key(5, &root);
+        put_row(&backend, Table::StateDiffs, key, diff.to_ssz());
+        let rebuilt_over = |snapshot: &State| {
+            put_snapshot(&backend, &base.latest_block_header, snapshot);
+            reconstruct_state(&backend, &root)
+        };
+
+        assert_eq!(rebuilt_over(&base).expect("no error"), Some(child));
+
+        let mut advanced = older;
+        advanced.slot = 4;
+        assert!(matches!(
+            rebuilt_over(&advanced),
+            Err(Error::CorruptState { .. })
+        ));
+    }
+
+    /// Any field of the header tells two blocks apart, at the block's slot and past
+    /// it, and nothing is a block's state before its slot. A `state_root` left
+    /// zero is no difference at the block's slot, in the state the block commits
+    /// to and in no other. Past it the state transition has filled the root in.
+    #[test]
+    fn a_lean_snapshot_is_held_to_every_field_of_its_blocks_header() {
+        let mut state = base_state();
+        state.slot = 4;
+        state.latest_block_header = BlockHeader {
+            slot: 4,
+            proposer_index: 1,
+            parent_root: H256([2u8; 32]),
+            state_root: H256::ZERO,
+            body_root: H256([4u8; 32]),
+        };
+        let state = with_root(state);
+        let stored = state.latest_block_header.clone();
+        let check = |slot: u64, change: Change| {
+            let mut snapshot = state.clone();
+            snapshot.slot = slot;
+            change(&mut snapshot);
+            lean_snapshot_matches_block_header(&snapshot, &stored)
+        };
+        let other_block: [Change; 5] = [
+            |state| state.latest_block_header.slot = 5,
+            |state| state.latest_block_header.proposer_index = 0,
+            |state| state.latest_block_header.parent_root = H256::ZERO,
+            |state| state.latest_block_header.body_root = H256::ZERO,
+            |state| state.latest_block_header.state_root = H256([9u8; 32]),
+        ];
+        let unfilled: Change = |state| state.latest_block_header.state_root = H256::ZERO;
+        for slot in [3, 4, 5] {
+            assert_eq!(check(slot, |_| {}).is_ok(), slot >= 4, "slot {slot}");
+            assert_eq!(check(slot, unfilled).is_ok(), slot == 4, "slot {slot}");
+            for (field, change) in other_block.into_iter().enumerate() {
+                assert!(check(slot, change).is_err(), "field {field} at slot {slot}");
+            }
+        }
+        let another_state = check(4, |state| {
+            state.latest_block_header.state_root = H256::ZERO;
+            state.latest_justified.slot = 1;
+        });
+        assert!(another_state.is_err());
+
+        // A block that commits to no state has none.
+        let rootless = BlockHeader {
+            state_root: H256::ZERO,
+            ..stored.clone()
+        };
+        for change in [unfilled, |_| {}] {
+            let mut snapshot = state.clone();
+            change(&mut snapshot);
+            assert!(lean_snapshot_matches_block_header(&snapshot, &rootless).is_err());
+        }
+    }
+
+    /// A snapshot stored with no `state_root` in its header reads back with the
+    /// one its block has, which is what lets a child be written on it: the
+    /// child's diff is based on the root that header hashes to, and the writer
+    /// panics on a history that names another.
+    #[test]
+    fn a_child_is_written_over_a_snapshot_stored_with_no_root_in_its_header() {
+        let base = child_state(&base_state(), 3);
+        let child = child_state(&base, 5);
+        let mut unfilled = base.clone();
+        unfilled.latest_block_header.state_root = H256::ZERO;
+        assert!(StateDiff::from_states(&unfilled, child.clone()).is_err());
+
+        let backend = Arc::new(crate::backend::InMemoryBackend::new());
+        let base_root = put_header(backend.as_ref(), &base.latest_block_header);
+        put_snapshot(backend.as_ref(), &base.latest_block_header, &unfilled);
+        let read = |root: &H256| {
+            cold_read(backend.as_ref(), root)
+                .expect("no error")
+                .expect("a state")
+        };
+        assert_eq!(read(&base_root).expect_lean(), &base);
+        let walked = reconstruct_state(backend.as_ref(), &base_root);
+        assert_eq!(walked.expect("no error").as_ref(), Some(&base));
+
+        let child_root = write_over_a_cold_parent(&backend, &child);
+        assert_eq!(read(&child_root).expect_lean(), &child);
+    }
+
+    /// The first child of a state advanced past its block appends its history from
+    /// that block's slot, not from the state's, so no diff over the state holds
+    /// it: it is written as a snapshot alone, which the next block's diff is then
+    /// based on.
+    #[test]
+    fn the_first_child_of_an_advanced_snapshot_is_written_as_a_snapshot() {
+        let base = child_state(&base_state(), 3);
+        let mut advanced = base.clone();
+        advanced.slot = 4;
+        let child = child_state(&base, 6);
+        let grandchild = child_state(&child, 7);
+        assert!(StateDiff::from_states(&advanced, child.clone()).is_err());
+
+        let backend = Arc::new(crate::backend::InMemoryBackend::new());
+        let base_root = put_header(backend.as_ref(), &base.latest_block_header);
+        put_snapshot(backend.as_ref(), &base.latest_block_header, &advanced);
+        let read = |root: &H256| {
+            cold_read(backend.as_ref(), root)
+                .expect("no error")
+                .expect("a state")
+        };
+        assert_eq!(read(&base_root).expect_lean(), &advanced);
+
+        for (state, snapshot) in [(&child, true), (&grandchild, false)] {
+            let root = write_over_a_cold_parent(&backend, state);
+            let key = encode_slot_root_key(state.slot, &root);
+            let view = backend.begin_read().expect("read view");
+            for (table, written) in [(Table::States, snapshot), (Table::StateDiffs, !snapshot)] {
+                assert_eq!(
+                    view.contains(table, &key).expect("read"),
+                    written,
+                    "{table:?} at slot {}",
+                    state.slot
+                );
+            }
+            drop(view);
+            assert_eq!(read(&root).expect_lean(), state);
+        }
+    }
+
+    /// A snapshot its block cannot have, read with no diff over it, is an error on
+    /// either path to it, and nothing is cached for the next read to find.
+    #[test]
+    fn a_lean_snapshot_its_block_cannot_have_is_refused_before_it_is_cached() {
+        let state = child_state(&base_state(), 3);
+        let header = &state.latest_block_header;
+        let backend = crate::backend::InMemoryBackend::new();
+        let root = put_header(&backend, header);
+        let cache = state_cache();
+        let read = |change: Change| {
+            let mut snapshot = state.clone();
+            change(&mut snapshot);
+            put_snapshot(&backend, header, &snapshot);
+            let walked = reconstruct_state(&backend, &root);
+            let read = rebuild_state(&backend, Chain::Lean, &cache, &root, Caching::Cache);
+            assert_eq!(read.is_ok(), walked.is_ok());
+            read
+        };
+
+        let impossible: [(&str, Change); 4] = [
+            ("before its block", |state| state.slot = 2),
+            ("before its block, with no root", |state| {
+                state.slot = 2;
+                state.latest_block_header.state_root = H256::ZERO;
+            }),
+            ("past its block, with no root", |state| {
+                state.slot = 4;
+                state.latest_block_header.state_root = H256::ZERO;
+            }),
+            ("another state, with no root", |state| {
+                state.latest_justified.slot = 1;
+                state.latest_block_header.state_root = H256::ZERO;
+            }),
+        ];
+        for (what, change) in impossible {
+            let refused = matches!(read(change), Err(Error::CorruptState { .. }));
+            assert!(refused, "a snapshot {what}");
+            assert_eq!(cache.lock().unwrap().len(), 0, "a snapshot {what}");
+        }
+        // The same block's own state is read and cached.
+        assert!(matches!(read(|_| {}), Ok(Some(_))));
+        assert_eq!(cache.lock().unwrap().len(), 1);
+    }
+
+    /// A header row that hashes to another root than the one it is kept under is
+    /// not that block's, whether its state is a snapshot read directly, the
+    /// target of a walk or the base of one. No diff repeats the header's
+    /// `body_root`, so nothing but the hash tells that one was changed.
+    #[test]
+    fn a_lean_header_that_does_not_hash_to_its_root_is_refused() {
+        let base = child_state(&base_state(), 3);
+        let child = child_state(&base, 5);
+        let diff = StateDiff::from_states(&base, child.clone()).expect("diff");
+        let backend = crate::backend::InMemoryBackend::new();
+        let base_root = put_header(&backend, &base.latest_block_header);
+        let child_root = put_header(&backend, &child.latest_block_header);
+        put_snapshot(&backend, &base.latest_block_header, &base);
+        let key = encode_slot_root_key(5, &child_root);
+        put_row(&backend, Table::StateDiffs, key, diff.to_ssz());
+        let refused = |root: &H256| {
+            let read = rebuild_state(&backend, Chain::Lean, &state_cache(), root, Caching::Cache);
+            match read {
+                Ok(state) => {
+                    assert!(state.is_some());
+                    false
+                }
+                Err(err) => {
+                    assert!(matches!(err, Error::CorruptState { .. }), "{err}");
+                    true
+                }
+            }
+        };
+        assert!(!refused(&base_root) && !refused(&child_root));
+
+        // A snapshot does repeat it, so the two are changed alike.
+        let mut damaged = base.clone();
+        damaged.latest_block_header.body_root = H256([0xDA; 32]);
+        let row = damaged.latest_block_header.to_ssz();
+        put_row(&backend, Table::BlockHeaders, base_root.to_ssz(), row);
+        let key = encode_slot_root_key(3, &base_root);
+        let value = encode_state_value(&BeaconState::Lean(damaged));
+        put_row(&backend, Table::States, key, value);
+        assert!(refused(&base_root) && refused(&child_root));
+
+        put_header(&backend, &base.latest_block_header);
+        put_snapshot(&backend, &base.latest_block_header, &base);
+        let mut damaged = child.latest_block_header.clone();
+        damaged.body_root = H256([0xDA; 32]);
+        let row = damaged.to_ssz();
+        put_row(&backend, Table::BlockHeaders, child_root.to_ssz(), row);
+        assert!(!refused(&base_root) && refused(&child_root));
+    }
+
+    /// No block with a state commits to a zero root, so a header with one is
+    /// refused under a diff as under a snapshot, though it hashes to the root it is
+    /// kept under: the target's own, and that of a block on the way to the
+    /// snapshot. A block waiting for its parent has a header and no state, and
+    /// its header says whatever its sender wrote, so one with a zero root is still
+    /// a block with no state, not a damaged row.
+    #[test]
+    fn a_lean_header_with_no_state_root_is_refused_on_every_diff_hop() {
+        let base = child_state(&base_state(), 3);
+        let sound = child_state(&base, 5);
+        let mut rootless = sound.clone();
+        rootless.latest_block_header.state_root = H256::ZERO;
+
+        for (middle, refused) in [(sound, false), (rootless, true)] {
+            let backend = crate::backend::InMemoryBackend::new();
+            put_header(&backend, &base.latest_block_header);
+            put_snapshot(&backend, &base.latest_block_header, &base);
+            let target = child_state(&middle, 6);
+            let mut parent = &base;
+            for state in [&middle, &target] {
+                let root = put_header(&backend, &state.latest_block_header);
+                assert!(matches!(cold_read(&backend, &root), Ok(None)));
+
+                let diff = StateDiff::from_states(parent, state.clone()).expect("diff");
+                let key = encode_slot_root_key(state.slot, &root);
+                put_row(&backend, Table::StateDiffs, key, diff.to_ssz());
+                match cold_read(&backend, &root) {
+                    Ok(read) => {
+                        assert!(!refused, "slot {}", state.slot);
+                        assert_eq!(read.expect("a state").expect_lean(), state);
+                    }
+                    Err(err) => {
+                        assert!(refused, "slot {}: {err}", state.slot);
+                        assert!(matches!(err, Error::CorruptState { .. }), "{err}");
+                    }
+                }
+                parent = state;
+            }
+        }
     }
 
     /// A lean state stands in for a mainnet one here on purpose: the beacon
@@ -1469,25 +2090,13 @@ mod tests {
             self.reads.load(Ordering::SeqCst)
         }
 
-        /// A lean `state` stored as a snapshot under `root`, with the
-        /// `BlockHeaders` row a read finds its slot in.
-        fn store_lean_state(&self, root: H256, state: &State) {
-            let header = BlockHeader {
-                slot: state.slot,
-                proposer_index: 0,
-                parent_root: H256::ZERO,
-                state_root: H256::ZERO,
-                body_root: H256::ZERO,
-            };
-            let headers = vec![(root.to_ssz(), header.to_ssz())];
-            let key = encode_slot_root_key(state.slot, &root);
-            let states = vec![(key, encode_state_value(&BeaconState::Lean(state.clone())))];
-            let mut batch = self.inner.begin_write().expect("write batch");
-            batch
-                .put_batch(Table::BlockHeaders, headers)
-                .expect("put header");
-            batch.put_batch(Table::States, states).expect("put state");
-            batch.commit().expect("commit");
+        /// A lean `state` stored as its block's snapshot, with the
+        /// `BlockHeaders` row a read finds its slot in. Returns the block's
+        /// root.
+        fn store_lean_state(&self, state: &State) -> H256 {
+            let header = &state.latest_block_header;
+            put_snapshot(&self.inner, header, state);
+            put_header(&self.inner, header)
         }
     }
 
@@ -1542,8 +2151,7 @@ mod tests {
     fn concurrent_get_state_misses_on_one_root_read_storage_once() {
         const WAITERS: usize = 7;
         let backend = GatedBackend::new(false);
-        let root = H256([8u8; 32]);
-        backend.store_lean_state(root, &base_state());
+        let root = backend.store_lean_state(&with_root(base_state()));
         let cache = state_cache();
         let pending = PendingStates::default();
         let rebuilds = StateRebuilds::default();
@@ -1590,8 +2198,7 @@ mod tests {
     #[test]
     fn a_caching_read_caches_a_rebuild_led_by_one_that_skips_the_cache() {
         let backend = GatedBackend::new(false);
-        let root = H256([12u8; 32]);
-        backend.store_lean_state(root, &base_state());
+        let root = backend.store_lean_state(&with_root(base_state()));
         let cache = state_cache();
         let pending = PendingStates::default();
         let rebuilds = StateRebuilds::default();
@@ -1634,8 +2241,7 @@ mod tests {
     #[test]
     fn a_read_that_skips_the_cache_leaves_it_empty() {
         let backend = GatedBackend::new(true);
-        let root = H256([13u8; 32]);
-        backend.store_lean_state(root, &base_state());
+        let root = backend.store_lean_state(&with_root(base_state()));
         let cache = state_cache();
         let pending = PendingStates::default();
         let rebuilds = StateRebuilds::default();
