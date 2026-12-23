@@ -59,6 +59,7 @@ use ethlambda_p2p::{
     attestation_subscription_subnets, build_swarm, discovery::DiscoverySpawnConfig, parse_bootnode,
     parse_enrs,
 };
+use ethlambda_state_transition::beacon::error::Error as BeaconError;
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use ethlambda_types::{
@@ -2614,7 +2615,7 @@ async fn fetch_initial_beacon_state(
         );
         return fork_choice::get_forkchoice_store(backend, state, block, &config)
             .inspect_err(|err| error!(%err, "Failed to initialize store from the genesis state"))
-            .map_err(|_| checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch);
+            .map_err(anchor_store_error);
     }
 
     info!(?checkpoint_urls, "Starting beacon checkpoint sync");
@@ -2640,7 +2641,19 @@ async fn fetch_initial_beacon_state(
         .inspect_err(|err| error!(%err, "Cannot anchor at the checkpoint provider's state"))?;
     fork_choice::get_forkchoice_store(backend, state, block, &config)
         .inspect_err(|err| error!(%err, "Failed to initialize store from anchor state and block"))
-        .map_err(|_| checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch)
+        .map_err(anchor_store_error)
+}
+
+/// What a beacon anchor the store could not be built at is reported as: a data
+/// directory that refused the write, and a time that does not fit the store's
+/// clock, apart from a pair that does not match.
+fn anchor_store_error(err: BeaconError) -> checkpoint_sync::CheckpointSyncError {
+    use checkpoint_sync::CheckpointSyncError;
+    match err {
+        BeaconError::Storage(source) => CheckpointSyncError::AnchorWrite(source),
+        BeaconError::ArithmeticOverflow(expr) => CheckpointSyncError::AnchorClockOverflow(expr),
+        _ => CheckpointSyncError::AnchorPairingMismatch,
+    }
 }
 
 /// The block the specification pairs with a genesis anchor state.
@@ -2818,6 +2831,32 @@ mod tests {
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
     use ethlambda_types::genesis::GenesisValidatorEntry;
     use ethlambda_types::state::PUBLIC_KEY_SIZE;
+
+    /// Each fault sends the operator somewhere else, so each keeps its own
+    /// error and what it said: the disk, the network's times, the peer.
+    #[test]
+    fn anchor_store_error_tells_a_write_a_clock_and_a_pairing_apart() {
+        use checkpoint_sync::CheckpointSyncError;
+
+        let write = anchor_store_error(BeaconError::Storage("the disk is full".into()));
+        assert!(matches!(&write, CheckpointSyncError::AnchorWrite(_)));
+        assert!(write.to_string().ends_with("the disk is full"), "{write}");
+
+        let clock = anchor_store_error(BeaconError::ArithmeticOverflow("store.time"));
+        assert!(matches!(
+            &clock,
+            CheckpointSyncError::AnchorClockOverflow("store.time")
+        ));
+        assert_eq!(
+            clock.to_string(),
+            "anchor clock overflows milliseconds: store.time"
+        );
+
+        assert!(matches!(
+            anchor_store_error(BeaconError::SpecAssert("the header names the block")),
+            CheckpointSyncError::AnchorPairingMismatch
+        ));
+    }
 
     #[test]
     fn an_explicit_telemetry_name_wins() {
@@ -3272,7 +3311,8 @@ validators:
                 slot,
                 proposer_index,
                 parent_root,
-                state_root: H256::ZERO,
+                // Any root but zero, which no block with a state commits to.
+                state_root: H256([1; 32]),
                 body: BlockBody::default(),
             },
             proof: MultiMessageAggregate::default(),

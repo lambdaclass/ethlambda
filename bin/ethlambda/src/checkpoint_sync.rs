@@ -27,6 +27,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use ethlambda_p2p::beacon::decode;
+use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use ethlambda_types::beacon::preset;
@@ -206,10 +207,22 @@ pub enum CheckpointSyncError {
     NoCheckpointUrls,
     #[error("failed to insert anchor signed block into store")]
     StoreInsertSignedBlock,
+    /// The data directory refused the beacon anchor's rows. Named apart from
+    /// [`Self::AnchorPairingMismatch`], which sends the operator after the
+    /// peer when the fault is a full or read-only disk.
+    #[error("failed to write the anchor to the data directory: {0}")]
+    AnchorWrite(Box<dyn std::error::Error + Send + Sync>),
+    /// The beacon anchor's genesis or clock does not fit the milliseconds the
+    /// store keeps time in. Carries the expression that overflowed: the pair
+    /// may well match, so [`Self::AnchorPairingMismatch`] would name the wrong
+    /// fault.
+    #[error("anchor clock overflows milliseconds: {0}")]
+    AnchorClockOverflow(&'static str),
     /// `get_forkchoice_store` checks the same pair of forks; reaching it here
     /// first lets the error name the peer that served the mismatched pair,
     /// and keeps a peer problem out of a function whose other errors mean the
-    /// specification was violated.
+    /// specification was violated. Not raised for a state upgraded over the
+    /// empty slots past its block (`fork_choice::verify_anchor_forks`).
     #[error("anchor state is at {state} but the anchor block is at {block}")]
     AnchorForkMismatch {
         state: ethlambda_types::beacon::fork::ForkName,
@@ -642,10 +655,13 @@ fn verify_beacon_checkpoint_state(state: &BeaconState) -> Result<(), CheckpointS
 
 /// Check that a beacon anchor's state and block belong together.
 ///
-/// Two checks, in order. First, that the two agree on which fork applies: a
-/// mismatch here means the peer served a container shaped for the wrong
-/// fork, which `get_forkchoice_store` checks too, so catching it here lets
-/// the error name the peer rather than surfacing a spec violation deeper in.
+/// Two checks, in order. First, that their forks belong together
+/// ([`fork_choice::verify_anchor_forks`]): the same fork, or, when the slots
+/// from a fork's activation on were empty, the state on that fork and the block
+/// on the older one, each where `config` schedules it. Anything else means the
+/// peer served a container shaped for the wrong fork. `get_forkchoice_store`
+/// asks the same, so catching it here lets the error name the peer rather than
+/// surfacing a spec violation deeper in.
 ///
 /// Second, that `block` is the one `state.latest_block_header` names, checked
 /// on the header root rather than on `block.state_root ==
@@ -654,27 +670,46 @@ fn verify_beacon_checkpoint_state(state: &BeaconState) -> Result<(), CheckpointS
 /// the state has advanced one slot past its own `latest_block_header` (the
 /// header still names the last block that actually existed, not the empty
 /// boundary slot), so the state's own root no longer matches what the header
-/// committed to. The header is unaffected by that advance, since
-/// `latest_block_header.state_root` is left zero only for the duration of
-/// the block's own slot and is filled in with the real root the moment the
-/// slot moves past it (`process_slot`). So the zero is substituted with the
-/// state's current root only when the header still carries the placeholder;
-/// once the slot has advanced, the header already carries the real value and
-/// that value is trusted as-is.
+/// committed to. Which `state_root` the header is checked with depends on
+/// where the state's slot sits against the header's:
+///
+/// - Same slot: the state is the block's own post-state, and the
+///   specification leaves `latest_block_header.state_root` zero for the
+///   whole slot. The root is always recomputed from the state with that
+///   field cleared, never read from it, so a provider-supplied non-zero
+///   value cannot vouch for a state whose other fields differ.
+/// - State past the header: `process_slot` filled the field in with the
+///   block's real post-state root when the slot moved on, so that
+///   historical root is the one the header carries and the block commits
+///   to. A zero there is a shape the state transition never produces, and
+///   is refused as a mismatch.
+/// - Header past the state: refused with
+///   [`CheckpointSyncError::BlockHeaderSlotExceedsState`], as
+///   [`verify_beacon_checkpoint_state`] refuses it.
 fn verify_beacon_anchor_pairing(
     state: &BeaconState,
     block: &SignedBeaconBlock,
+    config: &Config,
 ) -> Result<(), CheckpointSyncError> {
-    if block.fork_name() != state.fork_name() {
-        return Err(CheckpointSyncError::AnchorForkMismatch {
+    fork_choice::verify_anchor_forks(state, block, config).map_err(|_| {
+        CheckpointSyncError::AnchorForkMismatch {
             state: state.fork_name(),
             block: block.fork_name(),
-        });
-    }
+        }
+    })?;
 
     let mut header = state.latest_block_header().clone();
-    if header.state_root == H256::ZERO {
-        header.state_root = state.hash_tree_root();
+    match state.slot().cmp(&header.slot) {
+        std::cmp::Ordering::Less => return Err(CheckpointSyncError::BlockHeaderSlotExceedsState),
+        std::cmp::Ordering::Equal => {
+            let canonical = state.to_canonical();
+            header.state_root = canonical.as_ref().unwrap_or(state).hash_tree_root();
+        }
+        std::cmp::Ordering::Greater => {
+            if header.state_root == H256::ZERO {
+                return Err(CheckpointSyncError::AnchorPairingMismatch);
+            }
+        }
     }
     if header.hash_tree_root() != block.message_hash_tree_root() {
         return Err(CheckpointSyncError::AnchorPairingMismatch);
@@ -706,7 +741,7 @@ pub async fn fetch_beacon_anchor(
     let block_slot = state.latest_block_header().slot;
     let block = fetch_beacon_block(&client, base_url, config, block_slot).await?;
 
-    verify_beacon_anchor_pairing(&state, &block)?;
+    verify_beacon_anchor_pairing(&state, &block, config)?;
 
     Ok((state, block))
 }
@@ -1235,6 +1270,7 @@ mod tests {
 
     // --- beacon anchor pairing ---
 
+    use ethlambda_state_transition::beacon::stf;
     use ethlambda_types::beacon::containers::{BeaconBlockHeader, altair, phase0};
     use ethlambda_types::beacon::fork::ForkName;
 
@@ -1271,7 +1307,11 @@ mod tests {
     /// then computed against that and written back into the block, so the
     /// header root and the block root agree once that zero is substituted.
     fn beacon_anchor_pair() -> (BeaconState, SignedBeaconBlock) {
-        let mut state = beacon_anchor_state();
+        beacon_anchor_pair_from(beacon_anchor_state())
+    }
+
+    /// [`beacon_anchor_pair`] over a caller-built phase0 `state`.
+    fn beacon_anchor_pair_from(mut state: BeaconState) -> (BeaconState, SignedBeaconBlock) {
         let parent_root = state.latest_block_header().parent_root;
         let mut signed = phase0_block(state.slot(), parent_root);
 
@@ -1308,7 +1348,7 @@ mod tests {
     #[test]
     fn an_exact_anchor_pair_passes_pairing() {
         let (state, block) = beacon_anchor_pair();
-        assert!(verify_beacon_anchor_pairing(&state, &block).is_ok());
+        assert!(verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()).is_ok());
     }
 
     /// The whole point of the deviation from pairing on `block.state_root ==
@@ -1319,7 +1359,78 @@ mod tests {
         let (mut state, block) = beacon_anchor_pair();
         advance_one_empty_slot(&mut state);
 
-        assert!(verify_beacon_anchor_pairing(&state, &block).is_ok());
+        assert!(verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()).is_ok());
+    }
+
+    /// Point `block` at `state_root`, the way a peer serving a forged pair
+    /// would make the block commit to whatever state it sends alongside.
+    fn commit_block_to(block: &mut SignedBeaconBlock, state_root: H256) {
+        let SignedBeaconBlock::Phase0(inner) = block else {
+            unreachable!("beacon_anchor_pair builds a phase0 signed block");
+        };
+        inner.message.state_root = state_root;
+    }
+
+    /// A state inside its block's slot may arrive with the header's
+    /// `state_root` already filled in with its real root (a node that cached
+    /// it). Recomputing the root with that field cleared gives the same
+    /// value, so the pair still passes.
+    #[test]
+    fn a_same_slot_state_with_its_real_root_cached_still_passes_pairing() {
+        let (mut state, block) = beacon_anchor_pair();
+        state.latest_block_header_mut().state_root = block.state_root();
+
+        assert!(verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()).is_ok());
+    }
+
+    /// Inside the block's slot the header's `state_root` must be this
+    /// state's own root, so it is recomputed rather than read: a non-zero
+    /// value there cannot vouch for a state whose fields were changed.
+    #[test]
+    fn a_same_slot_state_carrying_the_authentic_root_but_altered_is_rejected() {
+        let (mut state, block) = beacon_anchor_pair();
+        state.finalized_checkpoint_mut().root = H256::repeat_byte(0xBB);
+        state.latest_block_header_mut().state_root = block.state_root();
+
+        assert!(matches!(
+            verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()),
+            Err(CheckpointSyncError::AnchorPairingMismatch)
+        ));
+    }
+
+    /// Advancing past the block's slot fills in the header's `state_root`
+    /// (`process_slot`), so a state past its block whose header still holds
+    /// zero was never produced by the state transition, even when the block
+    /// commits to that state's own root, or to the zero the header holds.
+    #[test]
+    fn a_state_past_its_block_with_an_unfilled_header_root_is_rejected() {
+        let (mut state, mut block) = beacon_anchor_pair();
+        *state.slot_mut() += 1;
+
+        for committed in [state.hash_tree_root(), H256::ZERO] {
+            commit_block_to(&mut block, committed);
+            assert!(
+                matches!(
+                    verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()),
+                    Err(CheckpointSyncError::AnchorPairingMismatch)
+                ),
+                "a block committing to {committed}"
+            );
+        }
+    }
+
+    /// A header can never lead its state, even when the block commits to
+    /// that state's root.
+    #[test]
+    fn a_header_ahead_of_its_state_is_rejected_in_pairing() {
+        let (mut state, mut block) = beacon_anchor_pair();
+        *state.slot_mut() -= 1;
+        commit_block_to(&mut block, state.hash_tree_root());
+
+        assert!(matches!(
+            verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()),
+            Err(CheckpointSyncError::BlockHeaderSlotExceedsState)
+        ));
     }
 
     #[test]
@@ -1333,8 +1444,72 @@ mod tests {
         inner.message.parent_root = H256::repeat_byte(0xAA);
 
         assert!(matches!(
-            verify_beacon_anchor_pairing(&state, &block),
+            verify_beacon_anchor_pairing(&state, &block, &Config::mainnet()),
             Err(CheckpointSyncError::AnchorPairingMismatch)
+        ));
+    }
+
+    /// A phase0 block at slot 31 and the state it leaves, moved on by the state
+    /// transition into slot 32, the empty first slot of epoch 1, where
+    /// `config` activates altair.
+    fn cross_fork_anchor_pair(config: &Config) -> (BeaconState, SignedBeaconBlock) {
+        let boundary = preset::slots_per_epoch();
+        let mut state = crate::beacon::mainnet_genesis_state().expect("the fixture decodes");
+        *state.slot_mut() = boundary - 1;
+        let (mut state, block) = beacon_anchor_pair_from(state);
+        stf::process_slots(&mut state, boundary, config)
+            .expect("the state advances into the next epoch");
+        (state, block)
+    }
+
+    /// A finalized state sits at an epoch's first slot, and when that slot is a
+    /// fork's activation and was empty, the state is on the new fork and the
+    /// block it names is on the old one.
+    #[test]
+    fn a_state_upgraded_past_its_block_passes_pairing() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Altair, 1);
+        let (state, block) = cross_fork_anchor_pair(&config);
+        assert_eq!((block.fork_name(), block.slot()), (ForkName::Phase0, 31));
+        assert_eq!((state.fork_name(), state.slot()), (ForkName::Altair, 32));
+
+        assert!(verify_beacon_anchor_pairing(&state, &block, &config).is_ok());
+    }
+
+    /// The same pair under a schedule that puts either slot on another fork is
+    /// one the chain never produced, whatever its header names.
+    #[test]
+    fn a_cross_fork_pair_the_schedule_does_not_explain_is_rejected() {
+        let config = Config::mainnet().with_fork_epoch(ForkName::Altair, 1);
+        let (state, block) = cross_fork_anchor_pair(&config);
+
+        for other in [
+            config.clone().with_fork_epoch(ForkName::Altair, 0),
+            config.clone().with_fork_epoch(ForkName::Altair, 2),
+            config.clone().with_fork_epoch(ForkName::Bellatrix, 1),
+        ] {
+            assert!(matches!(
+                verify_beacon_anchor_pairing(&state, &block, &other),
+                Err(CheckpointSyncError::AnchorForkMismatch {
+                    state: ForkName::Altair,
+                    block: ForkName::Phase0,
+                })
+            ));
+        }
+    }
+
+    /// A lean state or block is no beacon anchor, and is refused rather than
+    /// reaching a beacon accessor, which would panic on it.
+    #[test]
+    fn a_lean_anchor_is_rejected_in_pairing() {
+        let lean = BeaconState::Lean(create_test_state(100, vec![create_test_validator()], 1000));
+        let (_, block) = beacon_anchor_pair();
+
+        assert!(matches!(
+            verify_beacon_anchor_pairing(&lean, &block, &Config::mainnet()),
+            Err(CheckpointSyncError::AnchorForkMismatch {
+                state: ForkName::Lean,
+                block: ForkName::Phase0,
+            })
         ));
     }
 
@@ -1363,7 +1538,7 @@ mod tests {
         });
 
         assert!(matches!(
-            verify_beacon_anchor_pairing(&state, &altair_block),
+            verify_beacon_anchor_pairing(&state, &altair_block, &Config::mainnet()),
             Err(CheckpointSyncError::AnchorForkMismatch {
                 state: ForkName::Phase0,
                 block: ForkName::Altair,

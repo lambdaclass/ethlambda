@@ -1,0 +1,16 @@
+# Planted bug: a lean snapshot read directly is taken whatever block its header is of, so the state of another block, stored under the finalized block's key, is served as the finalized one
+# Invariant: SYNC-002
+# Expect: tests::test_get_latest_finalized_state_over_the_snapshot_of_a_sibling_block_is_a_500
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index fb9605e..64fdf07 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -510,8 +510,6 @@ fn rebuild_state(
+             };
+             let state = match snapshot {
+                 Some(mut state) => {
+-                    lean_snapshot_matches_block_header(&state, &header)
+-                        .map_err(|reason| corrupt_state(root, reason))?;
+                     // Zero in a snapshot stored without it. A child's diff is
+                     // written over the root this header hashes to, which has to
+                     // be the block's.

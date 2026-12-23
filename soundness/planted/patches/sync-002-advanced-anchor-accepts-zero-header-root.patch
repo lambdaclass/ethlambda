@@ -1,0 +1,16 @@
+# Planted bug: an anchor past its block with a zero header root has the state's own root filled in, so it pairs with a block committing to that state
+# Invariant: SYNC-002
+# Expect: checkpoint_sync::tests::a_state_past_its_block_with_an_unfilled_header_root_is_rejected
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+index 290e2d94..9a239770 100644
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -698,7 +698,7 @@ fn verify_beacon_anchor_pairing(
+         }
+         std::cmp::Ordering::Greater => {
+             if header.state_root == H256::ZERO {
+-                return Err(CheckpointSyncError::AnchorPairingMismatch);
++                header.state_root = state.hash_tree_root();
+             }
+         }
+     }

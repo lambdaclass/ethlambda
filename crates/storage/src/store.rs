@@ -2454,6 +2454,67 @@ impl Default for FinalizedAncestryCache {
     }
 }
 
+/// The anchor [`Store::init_beacon_anchor`] builds a beacon store at, as the
+/// beacon fork choice's `get_forkchoice_store` worked it out.
+pub struct BeaconAnchor {
+    /// `block`'s root, which every row of the anchor is keyed by.
+    pub root: H256,
+    pub block: SignedBeaconBlock,
+    /// The state paired with `block`: its post-state, or that state some empty
+    /// slots later.
+    pub state: BeaconState,
+    /// What all four of the store's checkpoints, and the anchor's own
+    /// unrealized justification, start at.
+    pub checkpoint: BeaconCheckpoint,
+    /// The store clock, as [`Store::time_ms`] reads it back.
+    pub time_ms: u64,
+    /// The anchor's two timeliness deadlines, `None` for a block of a fork
+    /// before gloas, which records none.
+    pub gloas_timeliness: Option<[bool; NUM_BLOCK_TIMELINESS_DEADLINES]>,
+}
+
+/// The `Metadata` rows every beacon directory starts with: the format, chain
+/// and preset tags, the config, the clock, the head, the four checkpoints and
+/// the anchor's slot.
+///
+/// `KEY_HEAD`, `KEY_LATEST_JUSTIFIED` and `KEY_LATEST_FINALIZED` are seeded for
+/// the same reason `init_store` seeds them on a lean directory:
+/// `update_checkpoints` reads the head it is moving *from* and the finalized
+/// slot it is advancing *past*, so both chains have to start with those rows
+/// present rather than have that one writer grow an absent-key branch.
+fn beacon_metadata_entries(
+    config: &Config,
+    time_ms: u64,
+    anchor_block_root: H256,
+    anchor_checkpoint: Checkpoint,
+    unrealized: BeaconCheckpoint,
+    anchor_slot: u64,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut entries = vec![
+        (KEY_DB_VERSION.to_vec(), DB_VERSION.to_ssz()),
+        (KEY_CHAIN.to_vec(), vec![Chain::Beacon.selector()]),
+        (KEY_PRESET.to_vec(), vec![Preset::active().selector()]),
+        (KEY_TIME.to_vec(), time_ms.to_ssz()),
+        (KEY_HEAD.to_vec(), anchor_block_root.to_ssz()),
+        (KEY_LATEST_JUSTIFIED.to_vec(), anchor_checkpoint.to_ssz()),
+        (KEY_LATEST_FINALIZED.to_vec(), anchor_checkpoint.to_ssz()),
+        (
+            KEY_BEACON_UNREALIZED_JUSTIFIED.to_vec(),
+            unrealized.to_ssz(),
+        ),
+        (
+            KEY_BEACON_UNREALIZED_FINALIZED.to_vec(),
+            unrealized.to_ssz(),
+        ),
+        (KEY_ANCHOR_SLOT.to_vec(), anchor_slot.to_ssz()),
+        // A new directory: every block it parks gets a parked-proposer
+        // row, so a resume has no older build's blocks to distrust.
+        crate::beacon_api_index::pending_proposer_tracked_entry(),
+    ];
+    entries.extend(config_entries(config));
+    entries
+}
+
 /// Fork choice store backed by a pluggable storage backend.
 ///
 /// The Store maintains all state required for fork choice and block processing:
@@ -2936,13 +2997,12 @@ impl Store {
     /// in that same batch), so the walk always reaches a persisted state
     /// before it could reach a root with no block entry at all.
     ///
-    /// On the beacon arm this is not guaranteed the same way: the anchor
-    /// insertion that follows [`Store::init_beacon`] now enqueues its state
-    /// like any other (`insert_state` no longer writes synchronously on
-    /// either arm), so the same unclean-shutdown window that motivates this
-    /// method can also catch the anchor itself without a state. Two
-    /// independent bounds cover this instead of trusting synchronous writes
-    /// that no longer happen, checked together since
+    /// On the beacon arm [`Store::init_beacon_anchor`] gives the same
+    /// guarantee, but only to the directories it bootstrapped: earlier builds
+    /// queued the anchor's state behind the metadata like any other, so the
+    /// same unclean-shutdown window that motivates this method could catch the
+    /// anchor itself without a state. Two independent bounds cover such a
+    /// directory, checked together since
     /// [`Store::anchor_slot`] `<=` [`Store::latest_finalized`]'s slot always
     /// holds and the two therefore coincide on a fresh checkpoint-sync
     /// anchor with no finalization progress yet:
@@ -2979,10 +3039,10 @@ impl Store {
     /// [`Error::UnexpectedMissingBlockHeader`].
     ///
     /// On a beacon directory this can be legitimate: [`Store::init_beacon`]
-    /// alone seeds `KEY_HEAD` at the checkpoint root before the anchor block
-    /// and state that pair with it have been inserted (a separate step,
-    /// taken by the caller once checkpoint sync or the genesis path completes
-    /// it), and `from_db_state`'s contract is to load that directory anyway.
+    /// alone seeds `KEY_HEAD` at the checkpoint root without the anchor block
+    /// and state that pair with it, which is also what a bootstrap by an
+    /// earlier build left when it was cut short, and `from_db_state`'s
+    /// contract is to load that directory anyway.
     /// The writer-outran-the-head race this method repairs cannot produce
     /// that shape on its own: it requires the head's own block to already be
     /// on disk, only its state to be missing. So this bails out untouched,
@@ -3208,9 +3268,9 @@ impl Store {
     ///
     /// Writes only what every later read assumes exists: the format version,
     /// the chain tag, the config, a zero clock and zeroed checkpoints. The
-    /// anchor block and state are written by the beacon fork choice's own
-    /// `get_forkchoice_store`, which is where the specification's construction
-    /// rules live and which needs beacon helpers this crate cannot call.
+    /// store has no anchor block or state: a node's is built by
+    /// [`Store::init_beacon_anchor`], and a caller of this one writes whatever
+    /// rows it needs itself.
     ///
     /// `anchor_slot` is that caller's `anchor_state.slot()`, taken as its own
     /// argument rather than read off `anchor_checkpoint`: the stored checkpoint
@@ -3229,40 +3289,15 @@ impl Store {
             genesis_time,
             ..config
         });
-
-        let zero_checkpoint = BeaconCheckpoint::default();
-        // `KEY_HEAD`, `KEY_LATEST_JUSTIFIED` and `KEY_LATEST_FINALIZED` are
-        // seeded here for the same reason `init_store` seeds them on a lean
-        // directory: `update_checkpoints` reads the head it is moving *from*
-        // and the finalized slot it is advancing *past*, so both chains have
-        // to start with those rows present rather than have that one writer
-        // grow an absent-key branch.
-        let mut metadata_entries = vec![
-            (KEY_DB_VERSION.to_vec(), DB_VERSION.to_ssz()),
-            (KEY_CHAIN.to_vec(), vec![Chain::Beacon.selector()]),
-            (KEY_PRESET.to_vec(), vec![Preset::active().selector()]),
+        let metadata_entries = beacon_metadata_entries(
+            &runtime_config,
             // Genesis rather than zero, for the reason `init_store` gives.
-            // `get_forkchoice_store` overwrites this immediately with the
-            // anchor's own time; the seed matters only for the window before
-            // it does.
-            (KEY_TIME.to_vec(), runtime_config.genesis_time_ms().to_ssz()),
-            (KEY_HEAD.to_vec(), anchor_block_root.to_ssz()),
-            (KEY_LATEST_JUSTIFIED.to_vec(), anchor_checkpoint.to_ssz()),
-            (KEY_LATEST_FINALIZED.to_vec(), anchor_checkpoint.to_ssz()),
-            (
-                KEY_BEACON_UNREALIZED_JUSTIFIED.to_vec(),
-                zero_checkpoint.to_ssz(),
-            ),
-            (
-                KEY_BEACON_UNREALIZED_FINALIZED.to_vec(),
-                zero_checkpoint.to_ssz(),
-            ),
-            (KEY_ANCHOR_SLOT.to_vec(), anchor_slot.to_ssz()),
-            // A new directory: every block it parks gets a parked-proposer
-            // row, so a resume has no older build's blocks to distrust.
-            crate::beacon_api_index::pending_proposer_tracked_entry(),
-        ];
-        metadata_entries.extend(config_entries(&runtime_config));
+            runtime_config.genesis_time_ms(),
+            anchor_block_root,
+            anchor_checkpoint,
+            BeaconCheckpoint::default(),
+            anchor_slot,
+        );
 
         let mut batch = backend.begin_write().expect("write batch");
         batch
@@ -3275,14 +3310,118 @@ impl Store {
         Self::from_parts(backend, runtime_config, Chain::Beacon, anchor_slot)
     }
 
+    /// Initialize a beacon-chain store at `anchor`, whole or not at all.
+    ///
+    /// Every row the anchor needs goes into one batch, the ones
+    /// [`Store::init_beacon`] writes included, so a failed write or a crash
+    /// leaves the directory as it was: a directory holding the metadata alone
+    /// would be resumed as a chain whose head has neither block nor state. The
+    /// in-memory copies are filled in only once that batch has committed.
+    ///
+    /// The construction rules (which pairs are an anchor, what the clock and
+    /// checkpoints start at) are the beacon fork choice's
+    /// `get_forkchoice_store`, which needs helpers this crate cannot call and
+    /// hands their results over in [`BeaconAnchor`].
+    ///
+    /// The state is written here rather than through the state writer, whose
+    /// commit is its own. It is a full snapshot, having no parent to be
+    /// diffed against, and keyed by its block's slot, as the writer keys one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Storage`] when the backend refuses the batch or its commit.
+    pub fn init_beacon_anchor(
+        backend: Arc<dyn StorageBackend>,
+        config: Config,
+        anchor: BeaconAnchor,
+    ) -> Result<Self, Error> {
+        let BeaconAnchor {
+            root,
+            block,
+            mut state,
+            checkpoint,
+            time_ms,
+            gloas_timeliness,
+        } = anchor;
+        // A cached `Arc` cannot be flushed later; see `insert_state`.
+        state.apply_pending_mutations();
+        let runtime_config = Arc::new(Config {
+            genesis_time: state.genesis_time(),
+            ..config
+        });
+        let anchor_slot = state.slot();
+        let block_slot = block.slot();
+        let slot_root_key = encode_slot_root_key(block_slot, &root);
+
+        let mut metadata_entries = beacon_metadata_entries(
+            &runtime_config,
+            time_ms,
+            root,
+            Self::beacon_checkpoint_as_stored(checkpoint),
+            checkpoint,
+            anchor_slot,
+        );
+        metadata_entries.extend(crate::beacon_api_index::block_entries(&root, &block));
+        let (state_root, location) = StateLocation::of(root, &state);
+        metadata_entries.push(crate::beacon_api_index::state_entry(&state_root, &location));
+
+        let block_entries = vec![(root.to_ssz(), encode_beacon_block_value(&block))];
+        let live_chain_entries = vec![(slot_root_key.clone(), block.parent_root().to_ssz())];
+        // The head-diff that maintains the canonical index never writes the
+        // block it starts from; see `index_beacon_anchor`.
+        let block_root_entries = vec![(encode_block_root_key(block_slot), root.to_ssz())];
+        let unrealized_entries = vec![(
+            root.to_ssz(),
+            encode_unrealized_justification_value(block_slot, checkpoint),
+        )];
+
+        let mut batch = backend.begin_write()?;
+        batch.put_batch(Table::Metadata, metadata_entries)?;
+        batch.put_batch(Table::BlockHeaders, block_entries)?;
+        batch.put_batch(Table::LiveChain, live_chain_entries)?;
+        batch.put_batch(Table::BlockRoots, block_root_entries)?;
+        // A directory being re-anchored may hold this state as a diff, and a
+        // root with a diff row does not read as a snapshot to the state writer
+        // (`nearest_snapshot_root`).
+        batch.delete_batch(Table::StateDiffs, vec![slot_root_key.clone()])?;
+        batch.put_batch(
+            Table::States,
+            vec![(slot_root_key, encode_state_value(&state))],
+        )?;
+        batch.put_batch(Table::BeaconUnrealizedJustifications, unrealized_entries)?;
+        if let Some(timely) = gloas_timeliness {
+            let timeliness_entries = vec![(root.to_ssz(), timely.map(u8::from).to_vec())];
+            batch.put_batch(Table::BlockTimeliness, timeliness_entries)?;
+        }
+        batch.commit()?;
+
+        info!(
+            genesis_time = runtime_config.genesis_time,
+            anchor_slot, "Initialized beacon store"
+        );
+
+        let mut store = Self::from_parts(backend, runtime_config, Chain::Beacon, anchor_slot);
+        store.cache_state(CacheKey::BlockState(root), Arc::new(state));
+        store
+            .beacon
+            .lock()
+            .unwrap()
+            .unrealized_justifications
+            .insert(root, checkpoint);
+        if let Some(timely) = gloas_timeliness {
+            store.set_block_timeliness(root, timely);
+        }
+        Ok(store)
+    }
+
     /// Assembles a `Store` from the fields that vary across constructors,
     /// filling in the rest with fresh, empty buffers shared by every bootstrap
     /// path: [`Store::init_store`] (used by both [`Store::from_anchor_state`]
-    /// and [`Store::get_forkchoice_store`]), [`Store::init_beacon`] and
-    /// [`Store::from_db_state`].
+    /// and [`Store::get_forkchoice_store`]), [`Store::init_beacon`],
+    /// [`Store::init_beacon_anchor`] and [`Store::from_db_state`].
     ///
     /// `anchor_slot` is the one field the resume path cannot derive, which is
-    /// why the two `init_*` paths persist it under [`KEY_ANCHOR_SLOT`] for
+    /// why the `init_*` paths persist it under [`KEY_ANCHOR_SLOT`] for
     /// [`Store::from_db_state`] to read back.
     fn from_parts(
         backend: Arc<dyn StorageBackend>,
@@ -3665,9 +3804,9 @@ impl Store {
     /// path's genesis check, needs no chain-specific branch at all.
     ///
     /// Every initialized directory has one: `init_store` anchors at the
-    /// genesis or checkpoint block, and `init_beacon` takes its anchor as an
-    /// argument and writes it in the same atomic batch as the rest of the
-    /// metadata. A zero root is therefore not a state either bootstrap path
+    /// genesis or checkpoint block, and `init_beacon_anchor` takes its anchor
+    /// as an argument and writes it in the same atomic batch as the rest of
+    /// the metadata. A zero root is therefore not a state either bootstrap path
     /// can produce; see [`Error::UnanchoredDirectory`] for what it takes to
     /// reach one.
     pub fn finalized_state_root(&self) -> Result<H256, Error> {
@@ -5266,6 +5405,11 @@ impl Store {
 
     /// Write a beacon anchor's own slot into the canonical `BlockRoots` index.
     ///
+    /// For a caller that wrote its anchor block with
+    /// [`insert_signed_block`](Self::insert_signed_block):
+    /// [`init_beacon_anchor`](Self::init_beacon_anchor) writes this row in the
+    /// batch that writes the block.
+    ///
     /// [`update_checkpoints`](Self::update_checkpoints), the index's other
     /// writer, records the blocks between the old head and the new one but
     /// never their common ancestor, and at bootstrap the head *is* the anchor.
@@ -5883,7 +6027,8 @@ impl Store {
     /// Lean: a parent-linked diff, snapshotting at anchors. Every non-genesis
     /// state gets a `StateDiffs` entry. A full snapshot is written to `States`
     /// only when the block crosses a [`ForkName::snapshot_interval`] boundary;
-    /// these anchors bound the reconstruction walk. Both tables are keyed by
+    /// these anchors bound the reconstruction walk. The first child of a state
+    /// past its own block is a snapshot with no diff. Both tables are keyed by
     /// the slot of the state's own block, then its root, and are pruned below
     /// finality by [`prune_finalized_states`](Self::prune_finalized_states). The
     /// state is also inserted into the in-memory cache so the immediate next
@@ -10344,6 +10489,89 @@ mod tests {
         );
     }
 
+    /// Every row of `backend`, table by table.
+    fn all_rows(backend: &dyn StorageBackend) -> Vec<(Table, crate::api::Entry)> {
+        let view = backend.begin_read().expect("read view");
+        crate::api::ALL_TABLES
+            .into_iter()
+            .flat_map(|table| {
+                let rows = view.prefix_iterator(table, &[]).expect("iterator");
+                rows.map(move |row| (table, row.expect("row")))
+            })
+            .collect()
+    }
+
+    /// The anchor's one batch holds what the separate writers put down for the
+    /// same block and state, row for row, so everything that reads a directory
+    /// reads an anchored one the same way. That stays true over a directory
+    /// that already held the state as a diff: the diff goes, or the anchor
+    /// would not be the snapshot its descendants are diffed against.
+    #[test]
+    fn an_anchor_batch_writes_the_rows_the_separate_writers_do() {
+        let config = gloas_config_from(0);
+        let block = gloas_test_block(70, H256::repeat_byte(0xbb));
+        let root = block.message_hash_tree_root();
+        // Past its block, so that the two slots cannot be mixed up.
+        let mut state = beacon_test_state_with_parent(70, H256::repeat_byte(0xbb));
+        state.latest_block_header_mut().state_root = H256::repeat_byte(0xcc);
+        *state.slot_mut() = 96;
+        *state.genesis_time_mut() = 1_000;
+        let checkpoint = BeaconCheckpoint { epoch: 3, root };
+        let time_ms = 2_152_000;
+
+        let separate = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            separate.clone(),
+            1_000,
+            config.clone(),
+            root,
+            Store::beacon_checkpoint_as_stored(checkpoint),
+            96,
+        );
+        store.set_time_ms(time_ms).expect("set time");
+        store.set_beacon_unrealized_checkpoints(Some(checkpoint), Some(checkpoint));
+        store
+            .insert_signed_block(root, block.clone())
+            .expect("insert block");
+        store.index_beacon_anchor(root).expect("index anchor");
+        store
+            .insert_state(root, state.clone())
+            .expect("insert state");
+        store.set_unrealized_justification(root, 70, checkpoint);
+        store.set_gloas_block_timeliness(root, [true, true]);
+        // Joins the state writer, so the state's rows are down too.
+        drop(store);
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut batch = backend.begin_write().expect("write batch");
+        let stale_diff = vec![(encode_slot_root_key(70, &root), vec![0xff])];
+        batch
+            .put_batch(Table::StateDiffs, stale_diff)
+            .expect("put stale diff");
+        batch.commit().expect("commit");
+        let anchor = BeaconAnchor {
+            root,
+            block,
+            state: state.clone(),
+            checkpoint,
+            time_ms,
+            gloas_timeliness: Some([true, true]),
+        };
+        let store = Store::init_beacon_anchor(backend.clone(), config, anchor)
+            .expect("the backend takes the batch");
+
+        assert_eq!(all_rows(backend.as_ref()), all_rows(separate.as_ref()));
+
+        // In memory it holds what a store built by the separate writers does.
+        assert_eq!(store.time_ms().expect("time"), time_ms);
+        assert_eq!(store.beacon_head(), Some((70, root)));
+        assert_eq!(store.anchor_slot(), 96);
+        assert_eq!(store.unrealized_justification(&root), Some(checkpoint));
+        assert_eq!(store.block_timeliness(&root), Some([true, true]));
+        let cached = store.cached_state(CacheKey::BlockState(root));
+        assert_eq!(cached.as_deref(), Some(&state));
+    }
+
     /// `repair_head` works the same way on a beacon directory with a real
     /// chain behind it, not just at `init_beacon`'s bare bootstrap (see
     /// `from_db_state_loads_a_beacon_directory_as_beacon` for that case).
@@ -10870,7 +11098,8 @@ mod tests {
             slot,
             proposer_index: 0,
             parent_root,
-            state_root: H256::ZERO,
+            // Any root but zero, which no block with a state commits to.
+            state_root: root(901),
             body_root: H256::ZERO,
         }
     }
@@ -17020,14 +17249,15 @@ mod tests {
     }
 
     /// Writes a lean block's header row and a snapshot for it, so a state
-    /// exists at `slot` and a reader can find its key.
-    fn seed_lean_snapshot(backend: &dyn StorageBackend, block_root: H256, slot: u64) -> State {
+    /// exists at `slot` and a reader can find its key. Returns the block's root.
+    fn seed_lean_snapshot(backend: &dyn StorageBackend, slot: u64) -> H256 {
         // `historical_block_hashes` is one entry per slot, which is what a
         // child's diff is checked against.
         let state = sample_state(slot, root(900), vec![H256::ZERO; slot as usize]);
+        let block_root = state.latest_block_header.hash_tree_root();
         insert_header(backend, block_root, slot, root(900));
         insert_snapshot(backend, block_root, &state);
-        state
+        block_root
     }
 
     fn set_finalized(store: &Store, block_root: H256, slot: u64) {
@@ -17054,8 +17284,7 @@ mod tests {
 
         // Below the cut: an old snapshot, and a diff row (a junk value is fine,
         // since it is only ever deleted).
-        let old = root(1);
-        seed_lean_snapshot(backend.as_ref(), old, 100);
+        let old = seed_lean_snapshot(backend.as_ref(), 100);
         let junk_diff = root(2);
         let mut batch = backend.begin_write().expect("write batch");
         batch
@@ -17082,7 +17311,7 @@ mod tests {
         let mut child_hbh = finalized_state.historical_block_hashes.to_vec();
         child_hbh.push(finalized_root);
         let child_state = sample_state(finalized_slot + 1, finalized_root, child_hbh);
-        let child_root = root(4);
+        let child_root = child_state.latest_block_header.hash_tree_root();
         insert_header(
             backend.as_ref(),
             child_root,
@@ -17147,9 +17376,8 @@ mod tests {
         // Finality still inside the anchor's own interval: nothing to prune.
         assert_eq!(store.prune_finalized_states().expect("prune"), None);
 
-        let first = root(1);
         let first_slot = 2 * interval + 1;
-        seed_lean_snapshot(backend.as_ref(), first, first_slot);
+        let first = seed_lean_snapshot(backend.as_ref(), first_slot);
         set_finalized(&store, first, first_slot);
         assert_eq!(
             store.prune_finalized_states().expect("prune"),
@@ -17158,9 +17386,8 @@ mod tests {
         // Unchanged finality: the watermark answers without a second delete.
         assert_eq!(store.prune_finalized_states().expect("prune"), None);
 
-        let second = root(2);
         let second_slot = 5 * interval + 7;
-        seed_lean_snapshot(backend.as_ref(), second, second_slot);
+        let second = seed_lean_snapshot(backend.as_ref(), second_slot);
         set_finalized(&store, second, second_slot);
         assert_eq!(
             store.prune_finalized_states().expect("prune"),
@@ -17174,9 +17401,8 @@ mod tests {
             .expect("restore store")
             .expect("store exists");
         assert_eq!(reopened.prune_finalized_states().expect("prune"), None);
-        let third = root(3);
         let third_slot = 6 * interval;
-        seed_lean_snapshot(backend.as_ref(), third, third_slot);
+        let third = seed_lean_snapshot(backend.as_ref(), third_slot);
         set_finalized(&reopened, third, third_slot);
         assert_eq!(
             reopened.prune_finalized_states().expect("prune"),
@@ -17214,17 +17440,13 @@ mod tests {
         // the proof retention window for block proofs to be pruned from slot 0.
         let last_slot = 25 * interval;
         assert!(last_slot > BLOCK_PROOF_PRUNING_RANGE + 2 * interval + 1);
-        let finalized = [
-            (root(1), 2 * interval + 1),
-            (root(2), 5 * interval + 7),
-            (root(3), last_slot),
-        ];
-        for (block_root, slot) in finalized {
-            seed_lean_snapshot(backend.as_ref(), block_root, slot);
+        let finalized = [2 * interval + 1, 5 * interval + 7, last_slot].map(|slot| {
+            let block_root = seed_lean_snapshot(backend.as_ref(), slot);
             store.set_metadata(KEY_HEAD, &block_root);
             set_finalized(&store, block_root, slot);
             store.prune_old_data().expect("prune");
-        }
+            block_root
+        });
         assert_eq!(store.states_pruned_below().expect("watermark"), last_slot);
         drop(store);
 
@@ -17233,12 +17455,9 @@ mod tests {
             .expect("store exists");
         // The prunes did run: the first finalized block's state and proof are
         // gone.
-        assert!(reopened.get_state(&root(1)).expect("get").is_none());
-        assert!(!has_block_proof(
-            backend.as_ref(),
-            2 * interval + 1,
-            &root(1)
-        ));
+        let first = finalized[0];
+        assert!(reopened.get_state(&first).expect("get").is_none());
+        assert!(!has_block_proof(backend.as_ref(), 2 * interval + 1, &first));
         let state = reopened
             .get_state(&genesis_root)
             .expect("get")
@@ -17267,9 +17486,8 @@ mod tests {
         insert_snapshot(backend.as_ref(), parent_root, &parent_state);
         let child_state = sample_state(2, parent_root, vec![H256::ZERO, parent_root]);
 
-        let finalized = root(1);
         let finalized_slot = 3 * interval + 1;
-        seed_lean_snapshot(backend.as_ref(), finalized, finalized_slot);
+        let finalized = seed_lean_snapshot(backend.as_ref(), finalized_slot);
 
         // Park the writer, then queue the child's write behind it. The parent
         // is read first so it is cached: its snapshot is about to be pruned,
@@ -19410,12 +19628,16 @@ mod tests {
             Chain::Lean,
             0,
         );
-        let roots: Vec<H256> = (1..=CALLERS as u8).map(|byte| H256([byte; 32])).collect();
-        let state = State::from_genesis(0, vec![]);
-        for root in &roots {
-            insert_header(backend.as_ref(), *root, 0, H256::ZERO);
-            insert_snapshot(backend.as_ref(), *root, &state);
-        }
+        // Six blocks at one slot, each on a parent of its own.
+        let roots: Vec<H256> = (1..=CALLERS as u64)
+            .map(|index| {
+                let state = sample_state(0, root(index), vec![]);
+                let block_root = state.latest_block_header.hash_tree_root();
+                insert_header(backend.as_ref(), block_root, 0, root(index));
+                insert_snapshot(backend.as_ref(), block_root, &state);
+                block_root
+            })
+            .collect();
         let busy = std::sync::atomic::AtomicUsize::new(0);
 
         let answers: Vec<RationedState> = std::thread::scope(|scope| {

@@ -1,0 +1,18 @@
+# Planted bug: a lean anchor state is paired with its block whatever its slot, so one past its block with no root in its header is taken beside a block that commits to the advanced state
+# Invariant: SYNC-002
+# Expect: state::tests::an_anchor_pair_is_refused_when_the_state_is_not_at_its_blocks_slot
+diff --git a/crates/common/types/src/state.rs b/crates/common/types/src/state.rs
+index c361d5f..5d711c4 100644
+--- a/crates/common/types/src/state.rs
++++ b/crates/common/types/src/state.rs
+@@ -161,10 +161,6 @@ pub struct StateConfig {
+ /// historical roots can be hundreds of KB). The original `state_root` is
+ /// restored before the function returns.
+ pub fn anchor_pair_is_consistent(state: &mut State, block: &Block) -> bool {
+-    if state.slot != block.slot {
+-        return false;
+-    }
+-
+     let mut state_header = state.latest_block_header.clone();
+     let mut block_header = block.header();
+     state_header.state_root = H256::ZERO;

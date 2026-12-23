@@ -16,7 +16,8 @@
 # Shared.
 #
 # `tests` groups test names by binary: `crate` is the package, `target` is
-# `lib` or `test:<file>`, and `names` are full paths inside that binary.
+# `lib`, `bin:<name>` or `test:<file>`, and `names` are full paths inside that
+# binary.
 # `covers` entries are tracked paths or globs (`*` within a segment, `**`
 # across segments).
 #
@@ -1279,7 +1280,10 @@ names = [
 # matches what the network was given. What finality prunes never takes what
 # the node must still serve. A network's gloas schedule is the one it names,
 # never mainnet's. What this node asks of a peer stays within the
-# specification's limit on concurrent requests.
+# specification's limit on concurrent requests. An anchor state and an exported
+# finalized state keep the header root the state transition gives them, a beacon
+# anchor is written whole or not at all, and damaged lean state rows are an
+# error.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -2083,4 +2087,191 @@ names = [
     "swarm_adapter::tests::a_request_waiting_past_its_timeout_is_failed_back",
     "swarm_adapter::tests::a_request_whose_turn_comes_too_late_is_failed_back_not_sent",
     "swarm_adapter::tests::a_third_request_waits_and_goes_out_when_one_of_the_two_ends",
+]
+
+[[invariant]]
+id = "SYNC-002"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Anchor pairing and finalized state export preserve canonical header roots"
+summary = """
+A state leaves `latest_block_header.state_root` zero for the rest of its
+block's slot, and `process_slot` fills in the block's post-state root once the
+slot moves on. A beacon anchor is held to that by both checks it passes:
+`verify_beacon_anchor_pairing`, for a pair a checkpoint provider serves, and
+`get_forkchoice_store`, for every anchor. At the block's own slot the root is
+always recomputed from the state with that field zeroed, never read from it, so
+a state whose other fields were changed is refused even when its header caches
+the block's authentic root, and one caching its own real root is accepted. Past
+that slot the header's historical root is used unchanged, and a zero one is
+refused, whatever the block commits to. A header ahead of its state is refused.
+Both checks refuse a lean state or block, and forks that differ unless the
+state was upgraded over the empty slots past its block: the state later than
+the block, on a later fork, and each on the fork the schedule gives its slot.
+The anchor is then recorded under its block's fork.
+
+`get_forkchoice_store` checks everything before it touches the backend, the
+anchor's genesis and clock fitting in milliseconds included, and
+`Store::init_beacon_anchor` writes the metadata, block, state and indexes in one
+batch: a refused anchor or a write the backend fails is an error, not a panic,
+and leaves the backend's rows as they were. Startup reports a refused write, a
+time that does not fit and a pair that does not match as three errors.
+
+A lean anchor state pairs with a block at its own slot alone
+(`anchor_pair_is_consistent`): one that has moved past its block is refused
+whatever root its header holds, a zero one beside a block that commits to the
+advanced state included.
+
+Lean's `GET /lean/v0/states/finalized` serves the finalized state in the same
+form: it clears `latest_block_header.state_root` only when `state.slot ==
+state.latest_block_header.slot`, and serves the historical root of a state past
+its block as stored. A finalized state the store does not hold is a `404`. One
+that cannot be read, is not a lean state, has a header ahead of it or is past
+its block with a zero root is a `500`, never a panic. So is one stored under a
+header, its own or that of a block it is rebuilt from, that does not hash to the
+root it is kept under. So is one whose stored snapshot is another block's, any
+field of its `latest_block_header` differing from the header stored for the block
+it is under, or is no state of that block: before its slot, past it with a zero
+`state_root`, or of a block whose own `state_root` is zero. A `state_root` still
+zero at the block's own slot is allowed in a snapshot that hashes to the one the
+block commits to, which is filled in before the state is cached or returned: a
+child's diff is based on the root that header hashes to, and the state writer
+panics on a wrong one. And so is one whose stored diffs do not add up to a state:
+a diff whose slot or `base_root` is not its block header's slot and
+`parent_root`, a diff of a block whose header has a zero `state_root`, a snapshot
+below them that is another block's or at another slot than its block's, blocks
+that do not go down in slot along the `base_root` links, and a history past
+`HISTORICAL_ROOTS_LIMIT`, refused before anything is allocated for it and before
+the walk reads further back. Links that form a cycle are links between headers
+that cannot all hash to their roots. A block with a header and no state row, as
+one waiting for its parent, has no state whatever root its header names: that is
+a peer's word, and no damaged row.
+
+The state writer writes the first child of a lean state past its own block as a
+snapshot with no diff. The child's history grew from that block's slot, so a diff
+over the advanced state would not hold it, and planning one panics.
+"""
+covers = [
+    "bin/ethlambda/src/checkpoint_sync.rs",
+    "bin/ethlambda/src/main.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/common/types/src/beacon/config.rs",
+    "crates/common/types/src/state.rs",
+    "crates/net/rpc/src/base.rs",
+    "crates/storage/src/state_diff.rs",
+    "crates/storage/src/state_writer.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 54
+planted_patches = [
+    "sync-002-same-slot-anchor-trusts-cached-header-root.patch",
+    "sync-002-advanced-anchor-accepts-zero-header-root.patch",
+    "sync-002-header-ahead-of-state-accepted-in-pairing.patch",
+    "sync-002-forkchoice-store-accepts-header-ahead.patch",
+    "sync-002-forkchoice-store-accepts-zero-historical-root.patch",
+    "sync-002-forkchoice-store-panics-on-a-lean-anchor.patch",
+    "sync-002-anchor-forks-must-be-equal.patch",
+    "sync-002-cross-fork-anchor-ignores-the-schedule.patch",
+    "sync-002-anchor-rules-follow-the-upgraded-state.patch",
+    "sync-002-forkchoice-store-saturates-its-clock.patch",
+    "sync-002-beacon-anchor-written-in-two-batches.patch",
+    "sync-002-beacon-anchor-write-failure-panics.patch",
+    "sync-002-lean-anchor-pairing-accepts-advanced-state.patch",
+    "sync-002-lean-finalized-state-clears-historical-root.patch",
+    "sync-002-lean-finalized-state-exports-inconsistent-header.patch",
+    "sync-002-lean-header-root-mismatch-accepted.patch",
+    "sync-002-lean-snapshot-skips-header-slot-check.patch",
+    "sync-002-lean-diff-base-skips-header-check.patch",
+    "sync-002-lean-diff-ignores-header-parent-or-slot.patch",
+    "sync-002-lean-diff-walk-accepts-a-base-not-older.patch",
+    "sync-002-lean-diff-history-grows-unchecked.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/Transition/StateTransition.lean#processSlot",
+    "EthLib/Consensus/Transition/Block.lean#processBlockHeader",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "checkpoint_sync::tests::an_exact_anchor_pair_passes_pairing",
+    "checkpoint_sync::tests::a_state_advanced_past_its_block_still_passes_pairing",
+    "checkpoint_sync::tests::a_same_slot_state_with_its_real_root_cached_still_passes_pairing",
+    "checkpoint_sync::tests::a_same_slot_state_carrying_the_authentic_root_but_altered_is_rejected",
+    "checkpoint_sync::tests::a_state_past_its_block_with_an_unfilled_header_root_is_rejected",
+    "checkpoint_sync::tests::a_header_ahead_of_its_state_is_rejected_in_pairing",
+    "checkpoint_sync::tests::a_block_the_state_does_not_name_is_rejected",
+    "checkpoint_sync::tests::a_state_upgraded_past_its_block_passes_pairing",
+    "checkpoint_sync::tests::a_cross_fork_pair_the_schedule_does_not_explain_is_rejected",
+    "checkpoint_sync::tests::a_fork_mismatch_between_state_and_block_is_rejected",
+    "checkpoint_sync::tests::a_lean_anchor_is_rejected_in_pairing",
+    "tests::anchor_store_error_tells_a_write_a_clock_and_a_pairing_apart",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_an_exact_anchor_pair",
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_a_state_advanced_past_its_anchor_block",
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_a_same_slot_state_caching_its_real_root",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_an_altered_same_slot_state_caching_the_authentic_root",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_an_advanced_state_with_an_unfilled_header_root",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_a_header_ahead_of_its_state",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_a_block_the_state_does_not_name",
+    "beacon::fork_choice::tests::get_forkchoice_store_refuses_a_lean_anchor",
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_a_state_upgraded_past_its_anchor_block",
+    "beacon::fork_choice::tests::get_forkchoice_store_refuses_forks_the_schedule_does_not_explain",
+    "beacon::fork_choice::tests::get_forkchoice_store_refuses_a_time_past_the_millisecond_range",
+    "beacon::fork_choice::tests::get_forkchoice_store_writes_the_whole_anchor_or_nothing",
+    "beacon::fork_choice::tests::get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-types"
+target = "lib"
+names = [
+    "beacon::config::tests::genesis_time_ms_saturates_past_the_millisecond_range",
+    "state::tests::an_anchor_pair_is_refused_when_the_state_is_not_at_its_blocks_slot",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "state_diff::tests::reconstruct_refuses_a_slot_that_does_not_advance",
+    "state_diff::tests::reconstruct_bounds_the_history_before_allocating_it",
+    "state_writer::tests::a_lean_walk_ends_at_the_history_limit",
+    "state_writer::tests::a_lean_walk_ends_at_a_block_that_is_not_older",
+    "state_writer::tests::a_lean_walk_refuses_a_base_that_does_not_fit_its_block",
+    "state_writer::tests::a_lean_walk_refuses_a_base_with_another_blocks_header",
+    "state_writer::tests::a_lean_snapshot_is_held_to_every_field_of_its_blocks_header",
+    "state_writer::tests::a_lean_snapshot_its_block_cannot_have_is_refused_before_it_is_cached",
+    "state_writer::tests::a_lean_header_that_does_not_hash_to_its_root_is_refused",
+    "state_writer::tests::a_lean_header_with_no_state_root_is_refused_on_every_diff_hop",
+    "state_writer::tests::a_child_is_written_over_a_snapshot_stored_with_no_root_in_its_header",
+    "state_writer::tests::the_first_child_of_an_advanced_snapshot_is_written_as_a_snapshot",
+    "store::tests::an_anchor_batch_writes_the_rows_the_separate_writers_do",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "tests::test_get_latest_finalized_state",
+    "tests::test_get_latest_finalized_state_past_its_block_keeps_the_header_root",
+    "tests::test_get_latest_finalized_state_with_an_inconsistent_header_is_a_500",
+    "tests::test_get_latest_finalized_state_missing_from_the_store_is_a_404",
+    "tests::test_get_latest_finalized_state_that_fails_to_read_is_a_500",
+    "tests::test_get_latest_finalized_state_that_is_not_lean_is_a_500",
+    "tests::test_get_latest_finalized_state_over_the_snapshot_of_another_block_is_a_500",
+    "tests::test_get_latest_finalized_state_over_the_snapshot_of_a_sibling_block_is_a_500",
+    "tests::test_get_latest_finalized_state_is_rebuilt_from_its_diffs",
+    "tests::test_get_latest_finalized_state_over_a_diff_that_skips_its_parent_is_a_500",
+    "tests::test_get_latest_finalized_state_over_a_diff_at_another_slot_is_a_500",
+    "tests::test_get_latest_finalized_state_over_a_diff_at_an_impossible_slot_is_a_500",
+    "tests::test_get_latest_finalized_state_over_a_header_that_is_not_its_blocks_is_a_500",
+    "tests::test_get_latest_finalized_state_over_cyclic_diffs_is_a_500",
 ]

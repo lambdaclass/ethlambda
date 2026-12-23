@@ -180,7 +180,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 
 ### `GET /lean/v0/states/finalized`
 
-SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`). The served state has its `latest_block_header.state_root` zeroed to match the canonical post-state representation the state transition produces, so checkpoint-sync peers reconstruct an identical state root. See [Checkpoint Sync](./checkpoint_sync.md).
+SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`). The served state has its `latest_block_header.state_root` zeroed only when `state.slot == state.latest_block_header.slot`. Once the state has advanced past the header's slot, the historical root is preserved. This matches the canonical state the state transition produces, so checkpoint-sync peers reconstruct an identical state root. Returns `404` when the store holds no state for the finalized checkpoint, and `500` when reading it fails, it is not a lean state, or its header is one the state transition never produces: ahead of the state, or behind it with no root filled in. See [Checkpoint Sync](./checkpoint_sync.md).
 
 ### `GET /lean/v0/blocks/finalized`
 

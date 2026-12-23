@@ -1,0 +1,19 @@
+# Planted bug: an anchor state upgraded over the empty first slots of a fork is refused beside its block, which is still on the older fork
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_accepts_a_state_upgraded_past_its_anchor_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..e164b817 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1258,10 +1258,7 @@ pub fn verify_anchor_forks(
+         return Ok(());
+     }
+     verify(
+-        block.slot() < state.slot()
+-            && block_fork < state_fork
+-            && fork_at_slot(block.slot(), config) == block_fork
+-            && fork_at_slot(state.slot(), config) == state_fork,
++        false,
+         "anchor_block's fork matches anchor_state's, or anchor_state was upgraded past it",
+     )
+ }

@@ -3,6 +3,167 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Anchor pairing and finalized state export
+
+`SYNC-002` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- Checkpoint sync's `verify_beacon_anchor_pairing` read the header's
+  `state_root` whenever it was not zero, and filled a zero one in with the
+  state's own root, whatever the two slots. It now follows the slots. At the
+  block's own slot the root is recomputed from the state with that field
+  zeroed, so a block's authentic root cached in the header no longer vouches
+  for a state whose other fields were changed. Past it the historical root is
+  used unchanged and a zero one is refused. A header ahead of its state is
+  refused here too, not only by `verify_beacon_checkpoint_state`, which runs
+  before it.
+- `get_forkchoice_store` already recomputed the root at the block's own slot,
+  but took a state past its block with a zero header root, and a header ahead
+  of its state, as long as the block committed to that same header. Both are a
+  `SpecAssert` naming the condition.
+- Both checks refused every pair whose forks differ. When the slots from a
+  fork's activation epoch on are empty, the finalized state has been upgraded
+  and its latest block is still on the older fork, so a node could not
+  checkpoint-sync there. `verify_anchor_forks`, which both now call, accepts
+  such a pair when the state is past the block, its fork is the later one, and
+  the schedule gives each slot the fork found there. The anchor's fork-choice
+  records follow the block's fork, not the state's.
+- `get_forkchoice_store` panicked on a lean state with a lean block. A lean
+  state or block is a `SpecAssert` there, and an `AnchorForkMismatch` in
+  checkpoint sync.
+- `get_forkchoice_store` wrote the anchor in seven commits, eight for a gloas
+  one, the state's on the writer thread, and panicked when one failed, so a
+  crash or a full disk could leave metadata naming a head with no block or
+  state. `Store::init_beacon_anchor` writes everything in one batch, the delete
+  of a diff an earlier chain left under the anchor state's key included, and a
+  write the backend refuses is `Error::Storage`, which startup reports as
+  `CheckpointSyncError::AnchorWrite` rather than as a mismatched pair.
+- `get_forkchoice_store` saturated a clock that does not fit in milliseconds,
+  and `Config::genesis_time_ms` wrapped a genesis that does not (or panicked,
+  where overflow checks are on). Both are an `ArithmeticOverflow`, returned
+  before anything is written, and `genesis_time_ms` saturates. Startup reports
+  it as `CheckpointSyncError::AnchorClockOverflow`, naming what overflowed.
+- `GET /lean/v0/states/finalized` zeroed `latest_block_header.state_root`
+  whatever the state's slot. Past the block's slot that root is part of the
+  state, so what was served merkleized to another root than the state's. It is
+  cleared only when `state.slot == state.latest_block_header.slot`. A state
+  whose header is ahead of it, or that is past its block with a zero root, is a
+  `500`.
+- The same route panicked when the store held no state for the finalized
+  checkpoint, failed to read the checkpoint or the state, or held a state that
+  is not lean's. The first is a `404`, the others a `500`, logged.
+- `anchor_pair_is_consistent`, which holds a lean anchor to its block in
+  checkpoint sync, in the Hive test driver and in `Store::get_forkchoice_store`,
+  did not look at the state's slot. A state past its block whose header never got
+  the block's root paired with a block that committed to the advanced state. It
+  requires `state.slot == block.slot`.
+- Rebuilding a lean state from its diffs trusted the rows. `base_root` links
+  that form a cycle were followed until memory ran out, a diff whose slot did
+  not advance, or was far ahead, panicked, and one naming an older ancestor than
+  its block's parent, or another slot than its block's, rebuilt a state the
+  chain never had. `reconstruct_state` reads each block's header once and
+  requires it to hash to the root it is kept under, a diff to have its slot and
+  its `parent_root`, a snapshot under a diff to have its slot, each hop to go
+  down in slot, and none to be more than `HISTORICAL_ROOTS_LIMIT` slots before
+  the target. The first of those alone refuses a cycle, and a header damaged in a
+  field no diff repeats, such as its `body_root`. It keeps the slot and base root
+  of the diffs before the target's, not their justification fields.
+  `state_diff::reconstruct` returns an error for a slot that does not advance
+  and for a history longer than the limit, before growing it. They are
+  `Error::CorruptState`, as is a header on the way that does not decode.
+- A lean snapshot was taken for its block's state whatever block it was of, read
+  directly or as the base of a diff, so another block's stored under the
+  finalized block's key was served as the finalized state, and an older block's
+  state advanced to the base's slot gave a history the chain never had.
+  `rebuild_state`, before the state is cached or returned, and
+  `reconstruct_state` both require every field of the snapshot's
+  `latest_block_header` to be the header stored for the block, a zero
+  `state_root` at the block's own slot aside, and are `Error::CorruptState`
+  otherwise. With no diff over it the state can be past its block, as an anchor
+  state can, but not with a zero root, and never before it. A lean header that
+  does not decode is `Error::CorruptState` there too, no longer a failed read, and
+  so is one that does not hash to its root.
+- A lean snapshot read back with a zero `state_root` in its header at its block's
+  own slot was handed on like that. The next child's diff is based on the root
+  that header hashes to, which was then not the block's, and the state writer
+  panicked on the child's history. The snapshot now has to hash to the
+  `state_root` of the header stored for its block, and gets it before it is cached
+  or returned. No block with a state has a zero `state_root`, so a snapshot under
+  a stored header with one is `Error::CorruptState`. The export clears the root
+  again at the block's own slot, so what is served is unchanged.
+- A diff under such a header was still rebuilt and served. It is
+  `Error::CorruptState` too, for the target and for every block on the way to the
+  snapshot. The header alone is not refused: one of a block waiting for its
+  parent is what a peer sent, and an error there would reach the attestation
+  checks, which expect a target's state to read, where `None` is a vote refused.
+- The state writer panicked on the first child of a lean state past its own
+  block. The child's history grows from that block's slot, and
+  `StateDiff::from_states` measures it from the state's. `plan_lean_state_write`
+  writes that child as a snapshot with no diff.
+- A test group's `target` may be `bin:<name>`, for the unit tests of a binary
+  target: `ethlambda` has no library, so its tests could not be registered.
+  The registry crate refuses a `bin:` or `test:` name that is empty, starts
+  with `-`, or holds anything but ASCII letters, digits, `_` and `-`. The drift
+  guard finds the binary's crate root from the crate's `Cargo.toml` as cargo
+  does, a `path` spelled `./src/main.rs` included, and refuses one that is not
+  there or that leaves the package. It looks for the tests only in the files the
+  root's `mod` declarations reach, so a test in a library's module beside the
+  binary, which `--bin` never runs, does not count as the binary's. The shell
+  that runs a group passes its arguments as an array, quoted.
+- A `lib` target is found the same way, from the `[lib]` table or `src/lib.rs`,
+  and refused for a package with no library. It used to stand for every file
+  under `src`, so a `lib` group on `ethlambda`, or one naming a test in the
+  package's binary or in a file no module declares, passed the guard.
+- The walk along `mod` declarations passes over the tokens of a macro, so
+  `stringify!(mod name;)` declares nothing, and takes the `path` of an inline
+  module for the directory its own modules are in. A module named by a raw
+  identifier has its files under the bare name, and in its tests' names keeps the
+  `r#` only in front of one of Rust 2024's strict or reserved keywords, as the
+  test harness prints them. Two files that would each define one binary are
+  refused for that binary alone.
+- The guard looks for a registered test among the same tokens, in the inline
+  modules its name gives and no others. It used to read lines, so a `mod` and a
+  `#[test]` function inside a `stringify!` or a string literal of several lines
+  passed for a test, and it asked for the modules and the function apart, so a
+  test in a sibling module, or in a module of the same names nested otherwise,
+  passed for one that was gone.
+- Both walks take a `mod` for one only where a module's items are, so a module in
+  the body of a function neither declares a file nor holds a registered test,
+  and a `#[path]` on it is not the next module's. Both pass over an attribute
+  whole, `#[...]` or `#![...]`, so a `mod` or a `#[test]` function among the
+  tokens of a `cfg_attr` is not one either.
+
+Fifty-four tests, twenty-one patches.
+
+### Remaining limitations
+
+- Past its block's slot an anchor state is tied to the block by its header
+  alone: the block commits to its own post-state, not to the state some empty
+  slots later, so nothing here checks the advanced state's other fields. They
+  rest on the checkpoint provider, as the choice of anchor does
+  (`docs/checkpoint_sync.md`, "Trust model").
+- `Store::init_store` on lean takes an anchor state to be at its block's own
+  slot, and recomputes the header's `state_root` from the state whatever its
+  slot. `anchor_pair_is_consistent` refuses any other state before it gets
+  there, but `Store::from_anchor_state`, which the node calls with a genesis
+  state, has no block to ask about: a state past its block panics there on its
+  historical root, and with a zero root has the advanced state's own filled in.
+  Lean's finalized state is its finalized block's post-state, at that slot.
+- A lean state read back is hashed against its block's `state_root` only when it
+  is a snapshot whose header has a zero one. A snapshot with the root filled in,
+  or a diff, that is damaged in a field its block's header does not repeat (a
+  checkpoint, the justification fields) and still decodes is taken as it is.
+- The beacon walk back to a snapshot (`reconstruct_beacon_state_bytes`,
+  `nearest_snapshot_root`) follows its frames' `base_root` links without asking
+  that they go down in slot, so rows damaged into a cycle would still be
+  followed for ever there.
+- `GET /lean/v0/blocks/finalized` and `GET /lean/v0/checkpoints/justified`
+  still expect their checkpoint to read, and the first a lean block, and panic
+  otherwise.
+- `GET /eth/v2/debug/beacon/states/{state_id}`, the route beacon checkpoint
+  sync reads, is not covered here: it exports every state through
+  `BeaconState::to_canonical`, which clears the root on the same condition.
+
 ## S2 — outbound request cap
 
 `NET-005` joins S2. Its row is in the `S2 invariants` table under "Foundation,
@@ -1347,6 +1508,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids. A directory anchored at a checkpoint answers the `genesis` block and state ids with a 404, never with its anchor |
 | `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
 | `NET-005` | Shared | Requests went to libp2p as they were asked for, with no count of what a peer already had open. The specification allows two concurrent requests per protocol ID, and a responder may penalise a third: Lighthouse refuses it with `RateLimited` and lowers the requester's score until it disconnects and bans it. One data column lookup per held block, all to the same custodian, passes that limit in ordinary operation. | At most two requests open per peer and beacon protocol, versions counted together, on every path that asks; lean's protocols are uncapped. The rest wait oldest first, at most 256 per peer and protocol and no longer than the protocol's response timeout, and each ends exactly once under the id its caller was given. A place frees once per request, and only for a request of the present stay. |
+| `SYNC-002` | Shared | `verify_beacon_anchor_pairing` trusted any non-zero `state_root` in the state's `latest_block_header` and filled a zero one in with the state's own root, whatever the slots, so a same-slot state with changed fields passed beside the genuine block when its header cached that block's root, and a state past its block with an unfilled header passed beside a block committing to it. `get_forkchoice_store` took a zero historical root, and a header ahead of its state, when the block committed to that header. Both refused the genuine pair of a fork's empty first slot, whose state is on the new fork and block on the old one, and `get_forkchoice_store` panicked on a lean pair. It wrote the anchor in seven commits or more, panicking when one failed, and saturated a clock past the millisecond range. `GET /lean/v0/states/finalized` zeroed the header's root whatever the state's slot, so a state past its block was served with its historical root gone, and panicked on a finalized state that was missing, unreadable or not lean's. The lean rebuild from diffs followed cyclic links for ever, rebuilt a state from a diff that names another base or slot than its block's header, and panicked on a slot that did not advance or outgrew the history's limit; another block's snapshot was served as the finalized block's state, or taken for the base of its diffs, a damaged block header was taken for the block's, and a snapshot with no root in its header was handed on without it, over which the state writer panicked on the next child, as it did on the first child of a state past its block. A state was rebuilt from a diff under a header with a zero `state_root`. `anchor_pair_is_consistent` paired a lean state past its block with a block committing to that state | Both beacon checks recompute the root at the block's own slot from the state with the field zeroed, use the historical root past it, and refuse a zero historical root (checked with a block committing to zero in both, and to the state's own root in the pairing check) and a header ahead of its state. A same-slot state caching its real root is accepted, and the store keeps the recomputed one. A phase0 block at the last slot of epoch 0 pairs with the altair state at the first of epoch 1 when the schedule activates altair there, and with none of three other schedules; a fulu block under a gloas state gets no gloas records; two forks at one slot, and a lean state or block, are refused. Times past `u64::MAX` milliseconds are refused with nothing written, up to the last that fits. The anchor goes in as one commit, holding row for row what the separate writers put down, and with the backend refusing the batch, the write to any one of its seven tables, the delete of a stale diff or the commit, the error is returned and the rows there before are there unchanged, with none added. The lean export clears the root only when `state.slot == state.latest_block_header.slot` and serves a state advanced by `process_slots` byte for byte as stored, its historical root distinct from its own; a missing finalized state is a `404`, and a checkpoint or state row that does not decode, a state that is not lean's, a header ahead of its state, a zero root past the block, a diff that skips its block's parent, one at another slot than its block's, a block at an impossible slot, a header whose `body_root` changed (the finalized block's or its parent's), a cycle of one or two and the sound snapshot of the block one slot later, or of a sibling at the same slot, are each a `500`, the last two on a second request too. A diff over an older block's state advanced to its base's slot is refused, and a snapshot whose header differs from the stored one in any one field is refused at and past the block's slot, as every snapshot is before it. A zero `state_root` is taken at that slot alone and in the state the block commits to, and a child is written and read back over such a snapshot. The child at slot 6 of a block at slot 3, over that block's state advanced to slot 4 and read from cold, is written as a snapshot with no diff, its own child at slot 7 as a diff, and both read back whole. A diff under a header with a zero `state_root` is refused, the target's own or its parent's, while the same header with no state row is a block with no state. What is refused is not cached. A lean state one slot before its block, or one or four past it, is not paired with a block that commits to it |
 
 ### Evidence
 

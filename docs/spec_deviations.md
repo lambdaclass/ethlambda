@@ -542,9 +542,9 @@ when the head lags a period boundary, from a copy advanced across it.
 `Store::update_checkpoints` is its only writer. That writer computes its delta
 by walking from the old head to the new one (`block_root_index_changes`,
 `crates/storage/src/store.rs`) and returns early when the two are the same
-root, which is exactly the situation at bootstrap: `Store::init_beacon` seeds
-`KEY_HEAD` with the anchor. `Store::index_beacon_anchor` writes the anchor's
-row at bootstrap now, but a directory bootstrapped before it existed has none.
+root, which is exactly the situation at bootstrap: `Store::init_beacon_anchor`
+seeds `KEY_HEAD` with the anchor. It writes the anchor's row as well now, but a
+directory bootstrapped by a build from before that has none.
 
 That slot is the one `checkpoint_sync.rs` asks a peer for immediately after
 reading that peer's finalized state, so a `404` there would make this node

@@ -1733,10 +1733,11 @@ from. So once every column of the window is held, `Status` names the anchor
 again, and pruning columns that have left the window does not move it, while
 `data_column_sidecars_by_range` still refuses below the column floor. Naming
 that slot tells a peer not to ask for anything older; naming zero
-would claim genesis is in reach. There is one window where `beacon_head` answers
-`None`, between `init_beacon` seeding `KEY_HEAD` and fork choice inserting the
-block that root names, and every field but the fork digest falls back to zero
-there. That stays honest: lighthouse's relevance check exempts a zero
+would claim genesis is in reach. A store whose head names no stored block has no
+`beacon_head`, and every field but the fork digest falls back to zero for it. No
+node runs on one, since its anchor block is written in the batch that seeds
+`KEY_HEAD`; a store built by `init_beacon` alone is one. That stays honest:
+lighthouse's relevance check exempts a zero
 `finalized_root` from its finalized-root comparison, reading it as "this peer is
 syncing" rather than as a conflicting chain.
 
