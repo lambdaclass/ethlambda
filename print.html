@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cf8011d9.js";
+            window.path_to_searchindex_js = "searchindex-c73c09e8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -2548,15 +2548,21 @@ PTC endpoints (<code>ptc.rs</code>), is described in
 <a href="#payload-timeliness-committee">Payload timeliness committee</a>, and the
 builder market in <a href="#builder-market">Builder market</a>.</p>
 <h3 id="progressive-lists-and-the-registry"><a class="header" href="#progressive-lists-and-the-registry">Progressive lists and the registry</a></h3>
-<p>EIP-7688 makes most lists in the gloas state and body unbounded, merkleized as a
-chain of growing subtrees (EIP-7916), and makes the big containers progressive
-(EIP-7495); a progressive container has no fixed depth. The other progressive
-lists are libssz’s <code>ProgressiveList</code>. The exceptions stay tree-backed, through
+<p>EIP-7688 merkleizes most lists in the gloas state and body as a chain of growing
+subtrees (EIP-7916), and makes the big containers progressive (EIP-7495); a
+progressive container has no fixed depth. Such a list may still have a limit,
+which changes neither its root nor its encoding: a longer encoding does not
+decode. The ones the specification limits (a body’s operations, an attestation’s
+bits and indices, a payload’s withdrawals, the execution requests) are
+<code>PresetProgressiveList</code> and <code>PresetProgressiveBitlist</code> (<code>beacon::preset_sized</code>),
+and the state transition and gossip count none of them again. <code>deposits</code>, which
+gloas no longer takes, has a limit of zero. The other progressive lists are
+libssz’s <code>ProgressiveList</code>. The exceptions stay tree-backed, through
 <code>ethlambda_ssz_tree::ProgressiveList</code>, which has the same persistent nodes,
 update buffer and rebase as the bounded <code>List</code> and the same method set, so a
-gloas state shares subtrees with its parent the way earlier ones do: <code>validators</code>
-and <code>balances</code>, the two participation lists, the inactivity scores and
-<code>pending_deposits</code>.</p>
+gloas state shares subtrees with its parent the way earlier ones do:
+<code>validators</code> and <code>balances</code>, the two participation lists, the inactivity scores
+and <code>pending_deposits</code>.</p>
 <p>The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
 element-level ones on <code>BeaconState</code>: <code>validator_count</code>, <code>validator</code>,
@@ -2647,7 +2653,7 @@ the pinned release. Its <code>fast_confirmation</code> fixtures (minimal only, a
 through gloas) are collected by <code>tests/beacon_spec/fast_confirmation.rs</code>, which
 would replay them with the fork-choice runner and, at each <code>checks</code> step
 naming a <code>confirmed_root</code>, run <code>on_fast_confirmation</code> and compare every FCR
-variable and <code>safe_execution_block_hash</code>. Every v1.7.0-beta.5 vector is
+variable and <code>safe_execution_block_hash</code>. Every v1.7.1 vector is
 generated with BLS ignored (<code>bls_setting: 2</code>), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -2943,12 +2949,12 @@ that is not ignored passes on both presets:</p>
 <tr><th>Preset</th><th>Fixture cases passed</th><th>Ignored</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>7842</td><td>727</td></tr>
-<tr><td>minimal</td><td>54139</td><td>2021</td></tr>
+<tr><td>mainnet</td><td>7928</td><td>752</td></tr>
+<tr><td>minimal</td><td>54238</td><td>2046</td></tr>
 </tbody>
 </table>
 </div>
-<p>These are the counts at <code>v1.7.0-beta.5</code>, each the spec binary’s own run
+<p>These are the counts at <code>v1.7.1</code>, each the spec binary’s own run
 (<code>make test-beacon-mainnet</code> also runs the lib tests, which are not counted
 here).</p>
 <p>Minimal runs more cases because the release ships more fixtures for it, and it
@@ -2976,7 +2982,7 @@ head), and the vectors in <code>SKIPPED</code>, which assume a bad-block cache.<
 <li>The <code>heze</code> fixture tree, one ignored entry. See “Accounting for every fork
 directory” below.</li>
 <li>Cases generated with BLS ignored (<code>bls_setting: 2</code>), whose stub signatures
-are not curve points: every <code>fast_confirmation</code> case at v1.7.0-beta.5.
+are not curve points: every <code>fast_confirmation</code> case at v1.7.1.
 Signature checks are never switched off to run them, since a switch like
 that could easily skip checks in a production build (see
 <a href="#cryptography">Cryptography</a>).</li>
@@ -2987,10 +2993,11 @@ a name that does not parse is skipped. That skip is silent in a way the
 <code>HIGHEST_IMPLEMENTED_FORK</code> gate is not: the cases never become tests, so they are
 not counted as ignored either, and nothing in the output says they exist.</p>
 <p><code>gloas</code> does not take this silent path: <code>ForkName::parse("gloas")</code> succeeds, so
-its cases become ordinary tests, individually named and run. <code>heze</code>, the one
-fork after gloas, is still unparseable and would be silently skipped without
-this section’s own accounting.</p>
-<p>So <code>UNMODELED_FORKS</code> names <code>heze</code> alone, it reports as one ignored test, and
+its cases become ordinary tests, individually named and run. <code>heze</code> and <code>izar</code>,
+the forks after gloas, are still unparseable and would be silently skipped
+without this section’s own accounting.</p>
+<p>So <code>UNMODELED_FORKS</code> names both. <code>v1.7.1</code> ships a <code>heze</code> directory, which
+reports as one ignored test, and none for <code>izar</code>, and
 <code>fixture_forks/every_directory_is_accounted_for</code> fails if the tree holds a fork
 directory that is neither parseable nor listed. A release that adds a fork
 forces a decision instead of quietly widening the gap.</p>
@@ -3013,14 +3020,14 @@ forces a decision instead of quietly widening the gap.</p>
 </table>
 </div>
 <h3 id="fork-choice-is-fixture-verified"><a class="header" href="#fork-choice-is-fixture-verified">Fork choice is fixture-verified</a></h3>
-<p>205 mainnet <code>fork_choice</code> cases pass, covering bellatrix’s <code>on_merge_block</code>/
+<p>223 mainnet <code>fork_choice</code> cases pass, covering bellatrix’s <code>on_merge_block</code>/
 terminal-PoW validation, the <code>v1.7.0</code> proposer-boost dependent-root gate and
 <code>get_proposer_head</code>’s proposer-equivocation branch, deneb’s blob data
 availability, fulu’s column data availability, and gloas’s payload-aware
 suites: <code>get_head</code>, <code>get_parent_payload_status</code>, <code>on_block</code>, <code>on_attestation</code>,
 <code>on_execution_payload_envelope</code>, <code>on_payload_attestation_message</code>,
 <code>payload_data_availability</code>, <code>payload_timeliness</code> and <code>ex_ante</code>. Gloas
-accounts for 54 of the 205.</p>
+accounts for 58 of the 223.</p>
 <p>The release still ships no phase0 <code>fork_choice</code> suite: the earliest is
 altair’s, built from altair-shaped states even though altair changes nothing
 about fork choice itself (<code>Store</code> accepts a block from any fork this module
@@ -3360,14 +3367,14 @@ columns or the execution client. The vote itself is not queued (a MAY). Gloas is
 a gloas slot that fails to decode is REJECTed like one at any other followed
 fork; <code>unsupported_fork</code> is kept for a fork the node does not follow
 (<code>ForkName::is_followed</code>), none today. A gloas aggregate’s aggregation bits are
-an unbounded progressive bitlist, so one longer than electra’s type bound is
-REJECTed first, reading its length without expanding it, since expanding is
-what the seen-set check does before any other.</p>
-<p>EIP-7688 makes the lists of four gloas messages progressive, which have no SSZ
-limit, so <code>gloas/p2p-interface.md</code> gives their byte bounds as numbers instead:
+a progressive bitlist with the limit electra’s type has
+(<code>MAX_VALIDATORS_PER_SLOT</code>), so a longer one fails to decode and is REJECTed
+as malformed.</p>
+<p>EIP-7688 makes the lists of four gloas messages progressive. The specification
+gives each a limit, so each message has a largest encoding:
 <code>MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE</code>, <code>MAX_ATTESTER_SLASHING_SIZE</code> and
-<code>MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE</code> (preset values, each the largest
-encoding of the bounded type it replaces) and
+<code>MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE</code> (constants of <code>beacon::preset</code>, as
+large as the bounded types they replace) and
 <code>compute_max_data_column_sidecar_size</code> (the largest blob count in the schedule).
 On a gloas digest’s topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (<code>oversized</code>) before it is decompressed
@@ -3410,7 +3417,7 @@ the fulu specification asks for neither.</p>
 <p><code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code> and
 <code>bls_to_execution_change</code> are validated in p2p like aggregates, by
 <code>gossip::operations</code>: the specification’s <code>validate_*_gossip</code> functions
-(consensus-specs v1.7.0-beta.5), run against the fork-choice head’s post-state
+(consensus-specs v1.7.1), run against the fork-choice head’s post-state
 as it is, with no state advance and no <code>process_*</code>. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -3432,20 +3439,40 @@ goes to the chain actor, as one submitted to the Beacon API’s pool does, and
 fork choice runs <code>on_attester_slashing</code> on it at once: the validators on both
 halves stop counting towards any block’s weight before a block includes it.
 The rules run against an electra, fulu
-or gloas head; an older head IGNOREs (<code>state_unavailable</code>). Gloas changes none
-of the four rules, only the attester slashing’s container: EIP-7688 makes
-<code>IndexedAttestation</code> progressive, which changes its merkle root and drops the
-indices’ SSZ bound, but no field and no byte of the encoding. An
+or gloas head; an older head IGNOREs (<code>state_unavailable</code>). Gloas changes one
+of the four rules, ignoring attester slashings from its fork on (EIP-8560,
+below), and otherwise only that operation’s container: EIP-7688 makes <code>IndexedAttestation</code> progressive, which
+changes its merkle root, but no field, no limit and no byte of the encoding. An
 <code>attester_slashing</code> payload is decoded in the container of its topic digest’s
 fork, not the fork of its votes’ slot (evidence about an old vote is still the
 current fork’s payload type), then held in electra’s shape by the rules, the
 pool and block production (<code>BeaconOperation</code>), and converted to gloas’s
-container only for a gloas block’s body. Every valid gloas slashing fits that shape, since
-gloas’s <code>is_valid_indexed_attestation</code> bounds the indices by
-<code>MAX_VALIDATORS_PER_SLOT</code> as electra’s container does; one that does not is
-REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
+container only for a gloas block’s body. Every gloas slashing fits that shape, since
+both containers limit the indices to <code>MAX_VALIDATORS_PER_SLOT</code>; one with more
+is REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (<code>no_consumer</code>). Publishing sends the same bytes under any digest from electra
 on.</p>
+<p>EIP-8560 (temporarily disable attester slashings) changes two topics from
+<code>GLOAS_FORK_EPOCH</code> on, and is enforced unless the node runs with
+<code>--disable-eip-8560</code> (see <a href="#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a>):</p>
+<ul>
+<li><code>attester_slashing</code>: from <code>MAXIMUM_GOSSIP_CLOCK_DISPARITY</code> (500 ms) before
+<code>GLOAS_FORK_EPOCH</code> starts on the wall clock, the specification’s
+<code>is_future_epoch</code>, every message is IGNOREd (<code>attester_slashings_disabled</code>)
+before anything else, under any digest. p2p answers it before the payload is
+decompressed or decoded, so an oversized or undecodable payload is ignored too,
+and nothing reaches the seen records, the operation pool or the chain actor.
+Nothing is relayed. The clock is read again when a slashing’s checks finish,
+which can be seconds later, so one that arrived before the rule applied is
+IGNOREd too if they end after.</li>
+<li><code>beacon_block</code>: a block whose slot is in an epoch at or past
+<code>GLOAS_FORK_EPOCH</code> and whose body carries any attester slashing is REJECTed
+(<code>attester_slashings_disabled</code>), after the future-slot, finalized-slot and
+already-seen IGNOREs. It runs with the blob count, the other body rule that
+needs no state, before the parent is looked up, so such a block with an
+unknown parent is REJECTed rather than queued. A block from an earlier epoch is
+never subject, whenever it arrives.</li>
+</ul>
 <p><code>sync_committee_contribution_and_proof</code> and the <code>sync_committee_{subnet_id}</code>
 messages are validated in p2p on their own permit pool
 (<code>gossip::sync_committee</code>, <code>p2p/src/beacon/sync_committee.rs</code>), and accepted
@@ -5874,6 +5901,7 @@ from a normal build.</p>
 <tr><td><code>--ethrex.*</code></td><td>see <a href="#flags">Embedded ethrex</a></td><td>Only in a build with the <code>include-ethrex</code> feature: configure the ethrex that build runs in-process when <code>--execution-endpoint</code> is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it</td></tr>
 <tr><td><code>--safe-slots-to-import-optimistically</code></td><td>the specification’s own value</td><td>How far behind the wall clock a block must be before it may be imported optimistically on age alone</td></tr>
 <tr><td><code>--always-prepare-payload</code></td><td>off</td><td>Publish the <code>payload_attributes</code> event for every slot, not only for proposers a validator client registered through <code>prepare_beacon_proposer</code>. For an external block builder reading this node’s event stream (ethereum-package’s buildoor). With <code>--execution-endpoint</code> it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer’s signed preferences on gloas, else <code>--fallback-fee-recipient</code>, else the zero address. Lighthouse’s flag of the same name</td></tr>
+<tr><td><code>--disable-eip-8560</code></td><td>off (EIP-8560 enforced)</td><td>Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from <code>GLOAS_FORK_EPOCH</code> on: a block carrying an attester slashing fails import, is REJECTed on <code>beacon_block</code> gossip and refused by <code>POST /eth/v2/beacon/blocks</code>; produced blocks carry none; <code>attester_slashing</code> gossip is IGNOREd and not relayed; and <code>POST /eth/v2/beacon/pool/attester_slashings</code> answers <code>400</code>. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See <a href="#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a></td></tr>
 <tr><td><code>--fallback-fee-recipient</code></td><td>none</td><td>Execution address (20 bytes of hex, <code>0x</code> optional) a locally built payload pays when no validator client named a fee recipient for the proposer through <code>prepare_beacon_proposer</code> or a builder registration (and, on gloas, no signed proposer preferences name one). Without it such a payload pays the zero address and its fees are lost. The zero address itself is accepted but reported at error at startup, since a proposal that falls back to it logs only at debug. It does not register the proposer: <code>payload_attributes</code> events still need <code>prepare_beacon_proposer</code> or <code>--always-prepare-payload</code>. Lighthouse’s beacon-node <code>--suggested-fee-recipient</code></td></tr>
 <tr><td><code>--builder</code></td><td>none</td><td>Base URL of a builder API endpoint, normally MEV-Boost (e.g. <code>http://127.0.0.1:18550</code>). Without it every block is built locally</td></tr>
 <tr><td><code>--builder-header-timeout</code></td><td><code>1000</code></td><td>Milliseconds block production waits for the builder’s bid; also sent to the builder as <code>X-Timeout-Ms</code>. Requires <code>--builder</code></td></tr>
@@ -5976,8 +6004,9 @@ permissively: absent keys fall back to mainnet’s values, except
 <code>GLOAS_FORK_EPOCH</code> and <code>GAS_LIMIT_SCHEDULE</code>, which fall back to unscheduled
 and empty (a file that names no gloas has not scheduled it, whatever mainnet
 has), numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the keys of forks this build does not model: heze’s schedule and its
-inclusion-list keys, such as <code>INCLUSION_LIST_DUE_BPS</code>) are dropped
+config, the keys of forks this build does not model: heze’s and izar’s
+schedules, and EIP-7805’s inclusion-list keys, such as
+<code>INCLUSION_LIST_DUE_BPS</code>) are dropped
 with one warning line naming each. Its <code>PRESET_BASE</code> (<code>mainnet</code> or <code>minimal</code>)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts
@@ -8510,7 +8539,7 @@ state has made pointless are pruned.</p>
 <p><strong><code>pool/proposer_slashings</code>, <code>pool/attester_slashings</code>, <code>pool/voluntary_exits</code>
 and <code>pool/bls_to_execution_changes</code></strong>: <code>GET</code> lists the pool. <code>POST</code> runs the
 specification’s <code>validate_*_gossip</code> rule for the topic against the head’s
-post-state as it is (consensus-specs v1.7.0-beta.5; no <code>process_*</code> and no
+post-state as it is (consensus-specs v1.7.1; no <code>process_*</code> and no
 state advance, and an attester slashing’s range and slashability checks run
 before its BLS checks), pools the operation and gossips it on the topic. The
 rules apply under an electra, fulu or gloas head. An attester slashing’s JSON
@@ -8519,6 +8548,24 @@ and SSZ bytes are the same from electra on (gloas’s progressive
 rejected operation is a <code>400</code>. <code>bls_to_execution_changes</code> takes an array: on
 partial failure the response is a <code>400</code> listing the failures by index, and
 the valid entries are still pooled and published.</p>
+</li>
+<li>
+<p><strong>EIP-8560</strong> (temporarily disable attester slashings; on unless the node runs
+with <code>--disable-eip-8560</code>, see
+<a href="#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a>)
+changes three routes from <code>GLOAS_FORK_EPOCH</code> on:</p>
+<ul>
+<li><code>POST pool/attester_slashings</code>, from the moment gossip ignores one (500 ms
+before the fork on the wall clock), answers <code>400</code> with <code>attester slashing refused: ignore: attester_slashings_disabled</code> before anything else: an attester
+slashing already pooled is refused too, rather than answered <code>200</code>, and nothing is
+pooled, gossiped, emitted or given to fork choice. <code>GET</code> still lists what
+the pool held before the fork.</li>
+<li>Block production (<code>produceBlockV3</code> and <code>V4</code>) packs no attester slashing
+into a block whose slot is at or past the fork, whatever the pool holds.</li>
+<li><code>POST beacon/blocks</code> refuses a block at or past the fork that carries an
+attester slashing at every <code>broadcast_validation</code> level, with <code>400</code> (<code>the block fails gossip validation: reject: attester_slashings_disabled</code>), and
+broadcasts nothing.</li>
+</ul>
 </li>
 </ul>
 <h3 id="gloas-block-production"><a class="header" href="#gloas-block-production">Gloas block production</a></h3>
@@ -9126,23 +9173,25 @@ its own, and treats an absent key as a mismatch.</p>
 <code>MAX_PAYLOAD_ATTESTATIONS</code>, <code>MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD</code>,
 <code>MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD</code>, <code>MAX_BUILDERS_PER_WITHDRAWALS_SWEEP</code>,
 the four gloas domains (<code>DOMAIN_BEACON_BUILDER</code>, <code>DOMAIN_PTC_ATTESTER</code>,
-<code>DOMAIN_PROPOSER_PREFERENCES</code>, <code>DOMAIN_BUILDER_DEPOSIT</code>), the builder
-withdrawal prefix and request types, and the <code>BUILDER_INDEX_*</code>,
+<code>DOMAIN_PROPOSER_PREFERENCES</code>, <code>DOMAIN_BUILDER_DEPOSIT</code>), the builder withdrawal
+prefix and request types, and the <code>BUILDER_INDEX_*</code>,
 <code>BUILDER_PAYMENT_THRESHOLD_*</code> and <code>PAYLOAD_BUILDER_VERSION</code> constants. Gloas’s
 schedule, timing and churn keys are <code>Config</code> fields, so they were already
-reported. Three keys are left out because the specification does not define
-them (<code>GAS_LIMIT_ADJUSTMENT_FACTOR</code>, <code>RESP_TIMEOUT</code>, <code>TTFB_TIMEOUT</code>), and so are
-gloas’s <code>MAX_*_SIZE</code> preset keys, which bound gossip message sizes the node does
-not run on. Domain types and withdrawal prefixes are <code>0x</code>-prefixed hex;
+reported. Six keys are left out because the specification does not define them:
+<code>GAS_LIMIT_ADJUSTMENT_FACTOR</code>, <code>RESP_TIMEOUT</code> and <code>TTFB_TIMEOUT</code>, and the gossip
+size bounds that were gloas preset keys until v1.7.1 gave the lists they follow
+from a limit (<code>MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE</code>,
+<code>MAX_ATTESTER_SLASHING_SIZE</code>, <code>MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE</code>). Domain
+types and withdrawal prefixes are <code>0x</code>-prefixed hex;
 <code>VERSIONED_HASH_VERSION_KZG</code> is a decimal, as lighthouse reports it.
 <code>GENESIS_TIME</code> is absent: <code>/eth/v1/beacon/genesis</code> reports it.
 <code>GAS_LIMIT_SCHEDULE</code> (gloas, EIP-8261) is a list of <code>{"EPOCH", "GAS_LIMIT"}</code>
 entries with quoted values, ascending by epoch, as <code>BLOB_SCHEDULE</code> is and as
 lighthouse reports it, and <code>[]</code> on a network that schedules nothing (lighthouse
 leaves the key out while gloas is unscheduled). Validator clients, this one’s
-included, take their default gas limit from it. The data directory stores it,
-in a row of its own; a directory written before that row existed takes the
-network <code>config.yaml</code>’s on its next start.</p>
+included, take their default gas limit from it. The data directory stores it, in
+a row of its own; a directory written before that row existed takes the network
+<code>config.yaml</code>’s on its next start.</p>
 <p>The configuration keys come from the <code>Config</code> the data directory was
 initialized with. Some of them (the custody and subnet counts, the
 <code>MAX_REQUEST_*</code> limits, <code>MAX_PAYLOAD_SIZE</code>, the snappy message domains,
@@ -10508,7 +10557,13 @@ reject side. The builder market topics add, on the ignore side,
 <code>impossible_dependent_root</code>, and on the reject side <code>execution_payment_nonzero</code>,
 <code>block_hash_equals_parent</code>, <code>prev_randao</code>, <code>unknown_builder</code>,
 <code>not_payload_builder</code>, <code>inactive_builder</code> and <code>dependent_root_too_late</code>; a bid
-over its size cap is <code>malformed</code>.
+over its size cap is <code>malformed</code>.</p>
+<p>EIP-8560 adds <code>attester_slashings_disabled</code> on both sides: <code>outcome="ignore"</code>
+on <code>kind="attester_slashing"</code> for every slashing gossiped from the gossip clock
+disparity (500 ms) before <code>GLOAS_FORK_EPOCH</code> on, and <code>outcome="reject"</code> on
+<code>kind="beacon_block"</code> for a block at or past that epoch that carries one (see
+<a href="#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a>).
+Neither is counted with <code>--disable-eip-8560</code>.
 The sync committee topics add <code>sync_committee_unavailable</code> (the head
 state’s committees cannot answer for the message’s period) on the ignore side
 and <code>subcommittee_index</code> (contribution only) on the reject side; they reuse
@@ -15281,6 +15336,84 @@ the leak once per epoch as well (<code>process_epoch_single_pass</code>), failin
 same <code>safe_sub</code>. The randomized equivalence tests keep the finalized epoch
 behind the previous one for this reason: past it, the fast path and the
 specification-shaped reference fail at different points.</li>
+</ul>
+<h2 id="eip-8560-attester-slashings-disabled-from-gloas"><a class="header" href="#eip-8560-attester-slashings-disabled-from-gloas">EIP-8560: attester slashings disabled from gloas</a></h2>
+<p>EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
+gloas’s fork choice, gossip and validator rules in the pinned consensus-specs
+release (v1.7.1, #6043). ethlambda enforces it by default. It departs from the
+specification in the order of two checks, in having no Izar bound yet, and in
+the opt-out the EIP asks for.</p>
+<ul>
+<li><strong>When it applies:</strong> from <code>GLOAS_FORK_EPOCH</code> up to, but not including,
+<code>IZAR_FORK_EPOCH</code>. Izar is not scheduled here, so today the end is open. The
+bound lives in one place, <code>Store::eip_8560_applies(epoch)</code>, where the Izar
+bound will go. A block is subject when its own slot’s epoch is at or past
+<code>GLOAS_FORK_EPOCH</code>, whenever it is processed, so a fulu block carrying a
+slashing still imports after the fork. No clock is read for a block.</li>
+<li><strong>A standalone attester slashing</strong> is subject once <code>is_future_epoch(store, GLOAS_FORK_EPOCH, current_time_ms)</code> is false, as in the specification’s
+<code>validate_attester_slashing_gossip</code>: the wall clock plus
+<code>MAXIMUM_GOSSIP_CLOCK_DISPARITY</code> (500 ms) has reached the fork’s first slot,
+so the rule starts 500 ms before it. On a chain that is gloas from genesis
+that is 500 ms before genesis, and nothing is disabled earlier. One function
+reads it, <code>gossip::operations::attester_slashings_disabled</code>, for gossip and
+the Beacon API’s pool alike, when a slashing arrives and again when its
+checks finish. The chain actor’s last guard reads the store’s
+own clock through <code>get_current_store_epoch</code>, with no disparity, as the rest
+of fork choice does: it covers a slashing validated before the rule started
+and delivered after the fork.</li>
+<li><strong>What it changes:</strong>
+<ul>
+<li><code>on_block</code> fails for a subject block whose body carries an attester
+slashing, before the parent lookup and before the state transition, so
+<code>on_attester_slashing</code> never runs for its slashings. The speculative
+transition that warms the next block’s state skips such a block too.</li>
+<li><code>beacon_block</code> gossip REJECTs it (<code>attester_slashings_disabled</code>) unless an
+IGNORE condition applies.</li>
+<li>Block production packs no attester slashing into a subject block, and
+<code>POST /eth/v2/beacon/blocks</code> refuses one.</li>
+<li><code>attester_slashing</code> gossip is IGNOREd before every other rule, decode and
+the seen records included, is not relayed, and never reaches the pool or
+fork choice. <code>POST /eth/v2/beacon/pool/attester_slashings</code> refuses the
+slashing with a <code>400</code> before any other check, and the chain actor’s
+<code>on_wire_attester_slashing</code> drops one as a last guard.</li>
+<li>Other operations are unchanged.</li>
+</ul>
+</li>
+<li><strong>The state transition is unchanged.</strong> <code>state_transition</code> and gloas’s
+<code>process_attester_slashing</code> still process a slashing exactly as the
+specification writes them; EIP-8560 is enforced around them, in fork
+choice, gossip, block production and the Beacon API. A block refused by
+fork choice simply never reaches the transition.</li>
+<li><strong><code>--disable-eip-8560</code></strong> turns all of it off: the node then behaves as one
+that does not implement EIP-8560, including for a block it refused earlier,
+since no invalid-block record is kept and the block can arrive again. A node
+running with it forks off a network that enforces EIP-8560 the first time a
+block carrying an attester slashing is proposed, and is logged at <code>warn</code> at
+startup. The setting is per process: it is not stored in the database or in
+<code>Config</code>, and a block imported while enforcement was off stays imported after
+a restart with it on.</li>
+<li><strong>Spec tests:</strong> the gossip, fork-choice and sync harnesses
+(<code>tests/beacon_spec/{gossip,fork_choice,sync}.rs</code>) run with enforcement on,
+as the node does by default.</li>
+<li><strong>Order of the block checks:</strong> the specification checks a block’s attester
+slashings after everything it asks about the parent, in both places.
+<ul>
+<li><code>beacon_block</code> gossip: ethlambda runs the rule with the blob count, the
+other body rule that needs no state, before the parent is looked up. A
+subject block carrying an attester slashing whose parent is unknown, or
+whose parent’s payload is not verified yet, is therefore REJECTed where
+the specification IGNOREs it: its body is invalid whatever its parent
+turns out to be, so there is nothing to queue it for.</li>
+<li><code>on_block</code>: ethlambda checks before it reads the parent’s state. Both
+orders fail the block, on a different assertion.</li>
+</ul>
+</li>
+<li><strong>Pool:</strong> attester slashings pooled before the fork are not purged; block
+production just stops packing them, and <code>GET pool/attester_slashings</code> still
+lists them. The pool drops a slashing only once no validator it names is
+slashable any more, and with no block able to include it that means once
+each has been slashed some other way or become withdrawable, so in practice
+they stay until a restart empties the in-memory pool.</li>
 </ul>
 <h2 id="the-fulu-to-gloas-fork-choice-boundary"><a class="header" href="#the-fulu-to-gloas-fork-choice-boundary">The fulu-to-gloas fork-choice boundary</a></h2>
 <p>The gloas fork-choice text describes only a store anchored at a gloas block, so

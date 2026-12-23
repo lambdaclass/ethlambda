@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cf8011d9.js";
+            window.path_to_searchindex_js = "searchindex-c73c09e8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -825,15 +825,21 @@ PTC endpoints (<code>ptc.rs</code>), is described in
 <a href="rpc.html#payload-timeliness-committee">Payload timeliness committee</a>, and the
 builder market in <a href="rpc.html#builder-market">Builder market</a>.</p>
 <h3 id="progressive-lists-and-the-registry"><a class="header" href="#progressive-lists-and-the-registry">Progressive lists and the registry</a></h3>
-<p>EIP-7688 makes most lists in the gloas state and body unbounded, merkleized as a
-chain of growing subtrees (EIP-7916), and makes the big containers progressive
-(EIP-7495); a progressive container has no fixed depth. The other progressive
-lists are libssz’s <code>ProgressiveList</code>. The exceptions stay tree-backed, through
+<p>EIP-7688 merkleizes most lists in the gloas state and body as a chain of growing
+subtrees (EIP-7916), and makes the big containers progressive (EIP-7495); a
+progressive container has no fixed depth. Such a list may still have a limit,
+which changes neither its root nor its encoding: a longer encoding does not
+decode. The ones the specification limits (a body’s operations, an attestation’s
+bits and indices, a payload’s withdrawals, the execution requests) are
+<code>PresetProgressiveList</code> and <code>PresetProgressiveBitlist</code> (<code>beacon::preset_sized</code>),
+and the state transition and gossip count none of them again. <code>deposits</code>, which
+gloas no longer takes, has a limit of zero. The other progressive lists are
+libssz’s <code>ProgressiveList</code>. The exceptions stay tree-backed, through
 <code>ethlambda_ssz_tree::ProgressiveList</code>, which has the same persistent nodes,
 update buffer and rebase as the bounded <code>List</code> and the same method set, so a
-gloas state shares subtrees with its parent the way earlier ones do: <code>validators</code>
-and <code>balances</code>, the two participation lists, the inactivity scores and
-<code>pending_deposits</code>.</p>
+gloas state shares subtrees with its parent the way earlier ones do:
+<code>validators</code> and <code>balances</code>, the two participation lists, the inactivity scores
+and <code>pending_deposits</code>.</p>
 <p>The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
 element-level ones on <code>BeaconState</code>: <code>validator_count</code>, <code>validator</code>,
@@ -924,7 +930,7 @@ the pinned release. Its <code>fast_confirmation</code> fixtures (minimal only, a
 through gloas) are collected by <code>tests/beacon_spec/fast_confirmation.rs</code>, which
 would replay them with the fork-choice runner and, at each <code>checks</code> step
 naming a <code>confirmed_root</code>, run <code>on_fast_confirmation</code> and compare every FCR
-variable and <code>safe_execution_block_hash</code>. Every v1.7.0-beta.5 vector is
+variable and <code>safe_execution_block_hash</code>. Every v1.7.1 vector is
 generated with BLS ignored (<code>bls_setting: 2</code>), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1220,12 +1226,12 @@ that is not ignored passes on both presets:</p>
 <tr><th>Preset</th><th>Fixture cases passed</th><th>Ignored</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>7842</td><td>727</td></tr>
-<tr><td>minimal</td><td>54139</td><td>2021</td></tr>
+<tr><td>mainnet</td><td>7928</td><td>752</td></tr>
+<tr><td>minimal</td><td>54238</td><td>2046</td></tr>
 </tbody>
 </table>
 </div>
-<p>These are the counts at <code>v1.7.0-beta.5</code>, each the spec binary’s own run
+<p>These are the counts at <code>v1.7.1</code>, each the spec binary’s own run
 (<code>make test-beacon-mainnet</code> also runs the lib tests, which are not counted
 here).</p>
 <p>Minimal runs more cases because the release ships more fixtures for it, and it
@@ -1253,7 +1259,7 @@ head), and the vectors in <code>SKIPPED</code>, which assume a bad-block cache.<
 <li>The <code>heze</code> fixture tree, one ignored entry. See “Accounting for every fork
 directory” below.</li>
 <li>Cases generated with BLS ignored (<code>bls_setting: 2</code>), whose stub signatures
-are not curve points: every <code>fast_confirmation</code> case at v1.7.0-beta.5.
+are not curve points: every <code>fast_confirmation</code> case at v1.7.1.
 Signature checks are never switched off to run them, since a switch like
 that could easily skip checks in a production build (see
 <a href="#cryptography">Cryptography</a>).</li>
@@ -1264,10 +1270,11 @@ a name that does not parse is skipped. That skip is silent in a way the
 <code>HIGHEST_IMPLEMENTED_FORK</code> gate is not: the cases never become tests, so they are
 not counted as ignored either, and nothing in the output says they exist.</p>
 <p><code>gloas</code> does not take this silent path: <code>ForkName::parse("gloas")</code> succeeds, so
-its cases become ordinary tests, individually named and run. <code>heze</code>, the one
-fork after gloas, is still unparseable and would be silently skipped without
-this section’s own accounting.</p>
-<p>So <code>UNMODELED_FORKS</code> names <code>heze</code> alone, it reports as one ignored test, and
+its cases become ordinary tests, individually named and run. <code>heze</code> and <code>izar</code>,
+the forks after gloas, are still unparseable and would be silently skipped
+without this section’s own accounting.</p>
+<p>So <code>UNMODELED_FORKS</code> names both. <code>v1.7.1</code> ships a <code>heze</code> directory, which
+reports as one ignored test, and none for <code>izar</code>, and
 <code>fixture_forks/every_directory_is_accounted_for</code> fails if the tree holds a fork
 directory that is neither parseable nor listed. A release that adds a fork
 forces a decision instead of quietly widening the gap.</p>
@@ -1290,14 +1297,14 @@ forces a decision instead of quietly widening the gap.</p>
 </table>
 </div>
 <h3 id="fork-choice-is-fixture-verified"><a class="header" href="#fork-choice-is-fixture-verified">Fork choice is fixture-verified</a></h3>
-<p>205 mainnet <code>fork_choice</code> cases pass, covering bellatrix’s <code>on_merge_block</code>/
+<p>223 mainnet <code>fork_choice</code> cases pass, covering bellatrix’s <code>on_merge_block</code>/
 terminal-PoW validation, the <code>v1.7.0</code> proposer-boost dependent-root gate and
 <code>get_proposer_head</code>’s proposer-equivocation branch, deneb’s blob data
 availability, fulu’s column data availability, and gloas’s payload-aware
 suites: <code>get_head</code>, <code>get_parent_payload_status</code>, <code>on_block</code>, <code>on_attestation</code>,
 <code>on_execution_payload_envelope</code>, <code>on_payload_attestation_message</code>,
 <code>payload_data_availability</code>, <code>payload_timeliness</code> and <code>ex_ante</code>. Gloas
-accounts for 54 of the 205.</p>
+accounts for 58 of the 223.</p>
 <p>The release still ships no phase0 <code>fork_choice</code> suite: the earliest is
 altair’s, built from altair-shaped states even though altair changes nothing
 about fork choice itself (<code>Store</code> accepts a block from any fork this module

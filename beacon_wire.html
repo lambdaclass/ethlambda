@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cf8011d9.js";
+            window.path_to_searchindex_js = "searchindex-c73c09e8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-056f9efa.js"></script>
@@ -443,14 +443,14 @@ columns or the execution client. The vote itself is not queued (a MAY). Gloas is
 a gloas slot that fails to decode is REJECTed like one at any other followed
 fork; <code>unsupported_fork</code> is kept for a fork the node does not follow
 (<code>ForkName::is_followed</code>), none today. A gloas aggregate’s aggregation bits are
-an unbounded progressive bitlist, so one longer than electra’s type bound is
-REJECTed first, reading its length without expanding it, since expanding is
-what the seen-set check does before any other.</p>
-<p>EIP-7688 makes the lists of four gloas messages progressive, which have no SSZ
-limit, so <code>gloas/p2p-interface.md</code> gives their byte bounds as numbers instead:
+a progressive bitlist with the limit electra’s type has
+(<code>MAX_VALIDATORS_PER_SLOT</code>), so a longer one fails to decode and is REJECTed
+as malformed.</p>
+<p>EIP-7688 makes the lists of four gloas messages progressive. The specification
+gives each a limit, so each message has a largest encoding:
 <code>MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE</code>, <code>MAX_ATTESTER_SLASHING_SIZE</code> and
-<code>MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE</code> (preset values, each the largest
-encoding of the bounded type it replaces) and
+<code>MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE</code> (constants of <code>beacon::preset</code>, as
+large as the bounded types they replace) and
 <code>compute_max_data_column_sidecar_size</code> (the largest blob count in the schedule).
 On a gloas digest’s topic, a payload whose snappy header declares more bytes
 than its bound is REJECTed (<code>oversized</code>) before it is decompressed
@@ -493,7 +493,7 @@ the fulu specification asks for neither.</p>
 <p><code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code> and
 <code>bls_to_execution_change</code> are validated in p2p like aggregates, by
 <code>gossip::operations</code>: the specification’s <code>validate_*_gossip</code> functions
-(consensus-specs v1.7.0-beta.5), run against the fork-choice head’s post-state
+(consensus-specs v1.7.1), run against the fork-choice head’s post-state
 as it is, with no state advance and no <code>process_*</code>. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -515,20 +515,40 @@ goes to the chain actor, as one submitted to the Beacon API’s pool does, and
 fork choice runs <code>on_attester_slashing</code> on it at once: the validators on both
 halves stop counting towards any block’s weight before a block includes it.
 The rules run against an electra, fulu
-or gloas head; an older head IGNOREs (<code>state_unavailable</code>). Gloas changes none
-of the four rules, only the attester slashing’s container: EIP-7688 makes
-<code>IndexedAttestation</code> progressive, which changes its merkle root and drops the
-indices’ SSZ bound, but no field and no byte of the encoding. An
+or gloas head; an older head IGNOREs (<code>state_unavailable</code>). Gloas changes one
+of the four rules, ignoring attester slashings from its fork on (EIP-8560,
+below), and otherwise only that operation’s container: EIP-7688 makes <code>IndexedAttestation</code> progressive, which
+changes its merkle root, but no field, no limit and no byte of the encoding. An
 <code>attester_slashing</code> payload is decoded in the container of its topic digest’s
 fork, not the fork of its votes’ slot (evidence about an old vote is still the
 current fork’s payload type), then held in electra’s shape by the rules, the
 pool and block production (<code>BeaconOperation</code>), and converted to gloas’s
-container only for a gloas block’s body. Every valid gloas slashing fits that shape, since
-gloas’s <code>is_valid_indexed_attestation</code> bounds the indices by
-<code>MAX_VALIDATORS_PER_SLOT</code> as electra’s container does; one that does not is
-REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
+container only for a gloas block’s body. Every gloas slashing fits that shape, since
+both containers limit the indices to <code>MAX_VALIDATORS_PER_SLOT</code>; one with more
+is REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (<code>no_consumer</code>). Publishing sends the same bytes under any digest from electra
 on.</p>
+<p>EIP-8560 (temporarily disable attester slashings) changes two topics from
+<code>GLOAS_FORK_EPOCH</code> on, and is enforced unless the node runs with
+<code>--disable-eip-8560</code> (see <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a>):</p>
+<ul>
+<li><code>attester_slashing</code>: from <code>MAXIMUM_GOSSIP_CLOCK_DISPARITY</code> (500 ms) before
+<code>GLOAS_FORK_EPOCH</code> starts on the wall clock, the specification’s
+<code>is_future_epoch</code>, every message is IGNOREd (<code>attester_slashings_disabled</code>)
+before anything else, under any digest. p2p answers it before the payload is
+decompressed or decoded, so an oversized or undecodable payload is ignored too,
+and nothing reaches the seen records, the operation pool or the chain actor.
+Nothing is relayed. The clock is read again when a slashing’s checks finish,
+which can be seconds later, so one that arrived before the rule applied is
+IGNOREd too if they end after.</li>
+<li><code>beacon_block</code>: a block whose slot is in an epoch at or past
+<code>GLOAS_FORK_EPOCH</code> and whose body carries any attester slashing is REJECTed
+(<code>attester_slashings_disabled</code>), after the future-slot, finalized-slot and
+already-seen IGNOREs. It runs with the blob count, the other body rule that
+needs no state, before the parent is looked up, so such a block with an
+unknown parent is REJECTed rather than queued. A block from an earlier epoch is
+never subject, whenever it arrives.</li>
+</ul>
 <p><code>sync_committee_contribution_and_proof</code> and the <code>sync_committee_{subnet_id}</code>
 messages are validated in p2p on their own permit pool
 (<code>gossip::sync_committee</code>, <code>p2p/src/beacon/sync_committee.rs</code>), and accepted
