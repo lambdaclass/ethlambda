@@ -3388,7 +3388,7 @@ impl BlockChainServer {
 
         // Beacon: a block whose post-state is already here needs no work.
         // `fork_choice::on_block` also returns early on a root that already
-        // has a post-state now (`Store::has_state`, the specification's own
+        // has a post-state now (`Store::has_state_at`, the specification's own
         // `store.blocks` guard, mapped onto what that membership means here;
         // see that call site's own doc for why `has_block` alone is the
         // wrong check), so calling it again costs little more than that one

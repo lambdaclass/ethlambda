@@ -666,7 +666,7 @@ fn on_block_core(
 
     // Skip duplicate blocks (idempotent operation)
     if store
-        .has_state(&block_root)
+        .has_state_at(slot, &block_root)
         .expect("DB read should succeed")
     {
         timing.discard();

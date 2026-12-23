@@ -5865,13 +5865,13 @@ pub fn on_block_speculative(
     // not re-run `set_block_timeliness`/`update_proposer_boost_root` below
     // on a block already fully imported. The chain actor's own import cascade
     // already deduplicates a known root before ever reaching here
-    // (`Store::has_state`, which also skips re-running `state_transition`;
+    // (`Store::has_state_at`, which also skips re-running `state_transition`;
     // see its own call site's documentation for the cost of not having that
     // check), so in practice this rarely fires from that path; it is the
     // specification's own guard, for every caller, mapped onto what
     // `store.blocks` membership means here.
     //
-    // `Store::has_state`, not `Store::has_block`: the specification's
+    // `Store::has_state_at`, not `Store::has_block`: the specification's
     // `store.blocks` only gains a root at the very end of `on_block`, once a
     // post-state has been computed for it, so membership there is really "has
     // been imported". This store's own `blocks` table does not line up with

@@ -5889,7 +5889,11 @@ impl Store {
     }
 
     /// [`Self::has_state`] for a block whose slot the caller knows, as an
-    /// importer does. `slot` has to be the block's own.
+    /// importer does.
+    ///
+    /// `slot` has to be the block's own. The memory lookups are by root alone
+    /// and do not check it, so with another slot a state held in memory is
+    /// still found while one on disk is not.
     ///
     /// The answer is the same and the cost is not, for a block not imported
     /// yet. `has_state` first looks up the block row for the slot, by root
@@ -5898,6 +5902,11 @@ impl Store {
     /// disk. The state tables are keyed by slot first: a new block's key lies
     /// past the last one written, which RocksDB tells from the key ranges it
     /// holds in memory.
+    ///
+    /// Not looking the block row up also means not noticing a corrupt one: for
+    /// a block with no state this answers `false` where `has_state` answers
+    /// [`Error::CorruptBlock`]. With a state row on record the block row is
+    /// read, and a corrupt one is that error here too.
     pub fn has_state_at(&self, slot: u64, root: &H256) -> Result<bool, Error> {
         if self.holds_state_in_memory(root) {
             return Ok(true);
@@ -11284,6 +11293,48 @@ mod tests {
             let at = store.has_state_at(1, &root).expect("read");
             assert_eq!(at, expected, "{case}, by slot");
         }
+    }
+
+    /// A slot that is not the block's own finds no state on disk, not even
+    /// under a stray state row at that slot: the block row has the last word.
+    /// The memory lookups go by root and do not look at the slot.
+    #[test]
+    fn has_state_at_finds_a_stored_state_only_at_its_blocks_slot() {
+        let (store, _counts) = counting_store();
+        let root = H256::from([6u8; 32]);
+        put_raw(&store, Table::StateDiffs, root);
+        assert!(store.has_state_at(1, &root).expect("read"));
+        assert!(!store.has_state_at(2, &root).expect("read"));
+
+        let mut batch = store.backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(2, &root), vec![1, 2, 3])];
+        batch.put_batch(Table::StateDiffs, rows).expect("put");
+        batch.commit().expect("commit");
+        assert!(!store.has_state_at(2, &root).expect("read"));
+
+        let state = BeaconState::Lean(sample_state(1, H256::ZERO, vec![]));
+        store.cache_state(CacheKey::BlockState(root), Arc::new(state));
+        assert!(store.has_state_at(2, &root).expect("read"));
+    }
+
+    /// A block row that names no slot is an error once there is a state it
+    /// should vouch for. With no state it is not read, so `has_state_at`
+    /// answers that there is none where `has_state` reports the row.
+    #[test]
+    fn has_state_at_reports_a_corrupt_block_row_only_beside_a_state() {
+        let (store, _counts) = counting_store();
+        let root = H256::from([6u8; 32]);
+        put_raw_block_row(&store, root, Some(vec![1, 2, 3]));
+        let corrupt = |answer| matches!(answer, Err(Error::CorruptBlock(at)) if at == root);
+        assert!(corrupt(store.has_state(&root)));
+        assert!(!store.has_state_at(1, &root).expect("read"));
+
+        let mut batch = store.backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(1, &root), vec![1, 2, 3])];
+        batch.put_batch(Table::States, rows).expect("put");
+        batch.commit().expect("commit");
+        assert!(corrupt(store.has_state(&root)));
+        assert!(corrupt(store.has_state_at(1, &root)));
     }
 
     /// A state that only the handoff buffer holds is still readable. The LRU
@@ -19133,6 +19184,10 @@ mod tests {
                 Err(Error::Storage(_))
             ));
             assert!(matches!(store.has_state(&root), Err(Error::Storage(_))));
+            assert!(matches!(
+                store.has_state_at(9, &root),
+                Err(Error::Storage(_))
+            ));
             assert!(matches!(store.try_has_block(&root), Err(Error::Storage(_))));
             assert!(matches!(
                 store.get_execution_payload_envelope(&root),
