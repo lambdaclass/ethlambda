@@ -180,13 +180,28 @@ impl Coverage {
         self.status.remove(peer);
     }
 
+    /// What `peer` has joined under `digest`, out of `digests`, its entry in
+    /// `joined`, or `None` unless its last accepted `Status` was on `digest`
+    /// too. Every question about which subnets a peer covers goes through here,
+    /// so the two conditions are checked in one place. The entry is passed in
+    /// so that a walk over `joined` does not look each peer up again.
+    fn joined_on<'a>(
+        &self,
+        peer: &PeerId,
+        digests: &'a HashMap<ForkDigest, Joined>,
+        digest: ForkDigest,
+    ) -> Option<&'a Joined> {
+        if !self.has_status_on(peer, digest) {
+            return None;
+        }
+        digests.get(&digest)
+    }
+
     fn is_on(&self, peer: &PeerId, digest: ForkDigest, subnet: Subnet) -> bool {
-        self.status.get(peer) == Some(&digest)
-            && self
-                .joined
-                .get(peer)
-                .and_then(|digests| digests.get(&digest))
-                .is_some_and(|joined| joined.has(subnet))
+        self.joined
+            .get(peer)
+            .and_then(|digests| self.joined_on(peer, digests, digest))
+            .is_some_and(|joined| joined.has(subnet))
     }
 
     /// Whether `peer`'s last accepted `Status` was on `digest`.
@@ -207,17 +222,16 @@ impl Coverage {
         // Each peer is looked up once and its bits walked, not asked about
         // subnet by subnet: the dial loop calls this on the P2P actor up to
         // twice a tick, for every connected peer.
-        let mut peers = [0; ATTESTATION_SUBNET_COUNT as usize];
+        let mut peers = [0usize; ATTESTATION_SUBNET_COUNT as usize];
         for (peer, digests) in &self.joined {
-            let Some(joined) = digests.get(&digest) else {
+            let Some(joined) = self.joined_on(peer, digests, digest) else {
                 continue;
             };
-            if !self.has_status_on(peer, digest) {
-                continue;
-            }
             let mut subnets = joined.attestation;
             while subnets != 0 {
-                peers[subnets.trailing_zeros() as usize] += 1;
+                if let Some(count) = peers.get_mut(subnets.trailing_zeros() as usize) {
+                    *count = count.saturating_add(1);
+                }
                 subnets &= subnets - 1;
             }
         }
