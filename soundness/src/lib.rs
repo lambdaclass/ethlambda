@@ -1825,8 +1825,9 @@ fn read_without_following(root: &Path, path: &str, size: u64) -> Result<Vec<u8>,
 /// scan does not read as Lean does ([`lean_unsupported_syntax`]: an escaped
 /// identifier, an interpolating form other than `s!`, `m!` and `f!` or after a
 /// number's point, a comment or literal glued to the token before it, a name
-/// glued to a number, a doc comment that starts with a comment marker, or an
-/// `#exit`), which refuses the file whether or not it holds a `sorry`.
+/// glued to a number, a name right after a `#`, a doc comment that starts with a
+/// comment marker, or an `#exit`), which refuses the file whether or not it
+/// holds a `sorry`.
 pub fn lean_file_problems(
     path: &str,
     source: &str,
@@ -2560,6 +2561,18 @@ const COMMENT_IN_DOC_COMMENT: &str = "/-- --";
 /// and `(x)#exit` hold it too.
 const EXIT_COMMAND: &str = "#exit";
 
+/// What [`lean_unsupported_syntax`] reports for any other `#` right before a
+/// character an identifier can start with, but in a [`VECTOR_LITERAL`]. Lean's
+/// `#` commands are tokens that end where they do whatever is glued to them, so
+/// `#eval1axiom` is `#eval`, `1` and `axiom`, and `#whereaxiom` is `#where` and
+/// `axiom`; and a `grind` anchor ends at its last hexadecimal digit, so
+/// `#ab12sorry` is `#ab12` and `sorry`.
+const NAME_AFTER_HASH: &str = "#name";
+
+/// How a vector literal starts (`#v[1, 2]`): one token, `[` included, so
+/// nothing after it is glued to its name.
+const VECTOR_LITERAL: &str = "#v[";
+
 /// What is wrong with one [`lean_unsupported_syntax`] finding.
 /// `check_ethlib_diff.py` says it in the same words.
 fn unsupported_syntax_message(what: &str) -> String {
@@ -2584,6 +2597,11 @@ fn unsupported_syntax_message(what: &str) -> String {
         format!(
             "`{what}`, after which Lean reads nothing more of the file, is not supported by the \
              source-level scanner"
+        )
+    } else if what == NAME_AFTER_HASH {
+        format!(
+            "a name right after a `#` (`{what}`), which Lean may read as more than one token, is \
+             not supported by the source-level scanner"
         )
     } else if GLUED_OPENERS.contains(&what) {
         format!(
@@ -2660,8 +2678,9 @@ fn starts_with_comment_in_doc_comment(source: &str) -> bool {
 /// none), any interpolating form right after a number's point
 /// ([`INTERPOLATING_AFTER_NUMBER`]), any of [`GLUED_OPENERS`], a name glued to
 /// a number or an exponent right after its point ([`GLUED_NUMBER`]), a doc
-/// comment that starts with a comment marker ([`COMMENT_IN_DOC_COMMENT`]), and
-/// an [`EXIT_COMMAND`]. A file holding any is refused rather than scanned for
+/// comment that starts with a comment marker ([`COMMENT_IN_DOC_COMMENT`]), an
+/// [`EXIT_COMMAND`], and a name right after any other `#`
+/// ([`NAME_AFTER_HASH`]). A file holding any is refused rather than scanned for
 /// `sorry`.
 pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
     let (code, refused) = scan_lean(source);
@@ -2689,10 +2708,16 @@ pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
         if let Some(column) = line.find(['«', '»']) {
             hits.push((column, ESCAPED_IDENTIFIER));
         }
-        hits.extend(
-            line.match_indices(EXIT_COMMAND)
-                .map(|(column, _)| (column, EXIT_COMMAND)),
-        );
+        for (column, _) in line.match_indices('#') {
+            let text = &line[column..];
+            if text.starts_with(EXIT_COMMAND) {
+                hits.push((column, EXIT_COMMAND));
+            } else if text[1..].starts_with(is_lean_ident_first)
+                && !text.starts_with(VECTOR_LITERAL)
+            {
+                hits.push((column, NAME_AFTER_HASH));
+            }
+        }
         for &word in INTERPOLATING_PREFIXES.iter().chain(UNSUPPORTED_WORDS) {
             for (column, _) in line.match_indices(word) {
                 let end = column + word.len();
@@ -4870,9 +4895,85 @@ mod ghost {
             "-- #exit",
             "/-- see eip-8282#exit-requests -/",
             "def x := \"#exit\"",
-            "#eval exit",
+            "def x := exit",
         ] {
             assert!(lean_unsupported_syntax(source).is_empty(), "{source}");
+        }
+    }
+
+    /// Lean ends a `#` command's token where it does whatever is glued to it:
+    /// Lean 4.36 compiles each of the first four, axiom and all, and no word of
+    /// theirs is `axiom` to the scan.
+    #[test]
+    fn a_name_right_after_a_hash_refuses_the_file() {
+        for source in [
+            "#eval1.e5axiom bad : 1 = 2",
+            "#eval1axiom bad : 1 = 2",
+            "#whereaxiom bad : 1 = 2",
+            "#versionaxiom bad : 1 = 2",
+            // A `grind` anchor and a term.
+            "#ab12sorry",
+            // No vector literal without its `[`.
+            "#vsorry",
+            "#v1",
+            "#v [1, 2]",
+            "def x := s!\"{#ab12sorry}\"",
+            "#ℕ",
+            "#_x",
+            // One token and a term or a name, refused all the same.
+            "#eval 1",
+            "#check x",
+            "#print axioms x",
+            "#guard_msgs in",
+            "def x := 0#w",
+        ] {
+            assert_eq!(
+                lean_unsupported_syntax(source),
+                vec![(1, NAME_AFTER_HASH)],
+                "{source}"
+            );
+            assert!(lean_forbidden_tokens(source).is_empty(), "{source}");
+        }
+        // A digit after the `#` starts a number, and a name glued to that one.
+        for source in ["#0ab1sorry", "def x := 0#256sorry"] {
+            assert_eq!(
+                lean_unsupported_syntax(source),
+                vec![(1, GLUED_NUMBER)],
+                "{source}"
+            );
+        }
+        assert_eq!(
+            lean_file_problems("A.lean", "def f := 1\n#eval1axiom bad : 1 = 2\n", &[]),
+            vec![
+                "A.lean:2: a name right after a `#` (`#name`), which Lean may read as more than one \
+                 token, is not supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+        for source in [
+            "def x := #[1, 2]",
+            "def x := #[a, b]",
+            "def x := #v[1, 2]",
+            "def x := #v[a, b]",
+            "def x := 0#256",
+            "def x := 0#32",
+            "def x := 0#(w)",
+            "-- #eval",
+            "/- #eval -/",
+            "def x := \"#eval\"",
+            "def x := r#\"#eval\"#",
+            "def x := s!\"#eval{y}\"",
+        ] {
+            assert!(lean_unsupported_syntax(source).is_empty(), "{source}");
+            assert!(lean_forbidden_tokens(source).is_empty(), "{source}");
+        }
+        // What a literal's brackets hold is read.
+        for source in ["def x := #[sorry]", "def x := #v[sorry]"] {
+            assert_eq!(
+                lean_forbidden_tokens(source),
+                vec![(1, "sorry".to_owned())],
+                "{source}"
+            );
         }
     }
 

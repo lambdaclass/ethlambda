@@ -1093,6 +1093,15 @@ DOC_COMMENT_COMMENT = re.compile(r"/-[-!][^\S\x1c-\x1f]*(?:--|/-)")
 # declaration there is none. It is a token whatever is glued to it: `#exitx`
 # and `(x)#exit` hold it too.
 EXIT_COMMAND = "#exit"
+# What unsupported_syntax reports for any other `#` right before a character an
+# identifier can start with, but in a vector literal (`#v[1, 2]`), whose `#v[`
+# is one token. Lean's `#` commands are tokens that end where they do whatever
+# is glued to them, so `#eval1axiom` is `#eval`, `1` and `axiom`, and
+# `#whereaxiom` is `#where` and `axiom`; and a `grind` anchor ends at its last
+# hexadecimal digit, so `#ab12sorry` is `#ab12` and `sorry`.
+NAME_AFTER_HASH = "#name"
+# Either: a `#` and that character, the `e` of EXIT_COMMAND among them.
+HASH_AND_NAME = re.compile(rf"#(?!v\[)[{LEAN_IDENT_FIRST_CLASS}]")
 # The identifiers by which a Lean file takes a statement its kernel did not
 # check: LEAN_FORBIDDEN_TOKENS in `soundness/src/lib.rs` is the same list and
 # says what each is. `check-ethlib` looks for them in the files the manifest
@@ -1339,9 +1348,9 @@ def unsupported_syntax(source: str) -> list:
     interpolating form right after a number's point
     (INTERPOLATING_AFTER_NUMBER), any of GLUED_OPENERS, a name glued to a
     number or an exponent right after its point (GLUED_NUMBER), a doc comment
-    that starts with a comment marker (COMMENT_IN_DOC_COMMENT), and an
-    EXIT_COMMAND. `lean_unsupported_syntax` in `soundness/src/lib.rs` reads the
-    same."""
+    that starts with a comment marker (COMMENT_IN_DOC_COMMENT), an
+    EXIT_COMMAND, and a name right after any other `#` (NAME_AFTER_HASH).
+    `lean_unsupported_syntax` in `soundness/src/lib.rs` reads the same."""
     found, line_start = [], 0
     code, refused = scan(source)
     refused = collections.deque(refused)
@@ -1360,7 +1369,10 @@ def unsupported_syntax(source: str) -> list:
         guillemets = [column for column in (line.find("«"), line.find("»")) if column >= 0]
         if guillemets:
             hits.append((min(guillemets), ESCAPED_IDENTIFIER))
-        hits += [(match.start(), EXIT_COMMAND) for match in re.finditer(EXIT_COMMAND, line)]
+        hits += [
+            (match.start(), EXIT_COMMAND if line.startswith(EXIT_COMMAND, match.start()) else NAME_AFTER_HASH)
+            for match in HASH_AND_NAME.finditer(line)
+        ]
         for word in INTERPOLATING_PREFIXES + UNSUPPORTED_WORDS:
             for match in re.finditer(re.escape(word), line):
                 end = match.end()
@@ -1404,6 +1416,11 @@ def unsupported_syntax_message(what: str) -> str:
         return (
             f"`{what}`, after which Lean reads nothing more of the file, is not supported by the "
             "source-level scanner"
+        )
+    if what == NAME_AFTER_HASH:
+        return (
+            f"a name right after a `#` (`{what}`), which Lean may read as more than one token, is not "
+            "supported by the source-level scanner"
         )
     if what in GLUED_OPENERS:
         return (
@@ -1664,9 +1681,10 @@ def declaration_text(source: str, symbol: str) -> str:
     does not read as Lean does (unsupported_syntax: an escaped identifier, an
     interpolating form other than `s!`, `m!` and `f!` or after a number's
     point, a comment or literal glued to the token before it, a name glued to a
-    number, a doc comment that starts with a comment marker, or an `#exit`), or
-    one of FORBIDDEN_TOKENS, is a LookupError before any declaration is looked
-    for, so fingerprint, config_value and declaration_value refuse it too."""
+    number, a name right after a `#`, a doc comment that starts with a comment
+    marker, or an `#exit`), or one of FORBIDDEN_TOKENS, is a LookupError before
+    any declaration is looked for, so fingerprint, config_value and
+    declaration_value refuse it too."""
     refuse_source(source)
     return text_from(source, declaration_start(source, symbol), symbol)
 

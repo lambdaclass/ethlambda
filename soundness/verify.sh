@@ -173,6 +173,7 @@ tests::a_malformed_reference_is_refused_before_any_checkout_io
 tests::a_malformed_test_target_is_refused
 tests::a_name_glued_to_a_number_refuses_the_file
 tests::a_name_literal_is_no_interpolating_prefix
+tests::a_name_right_after_a_hash_refuses_the_file
 tests::a_raw_module_name_keeps_its_prefix_only_in_the_module_path
 tests::a_raw_name_that_is_no_keyword_loses_its_prefix_in_the_module_path_too
 tests::a_reference_resolves_to_one_public_declaration_of_its_kind
@@ -224,7 +225,7 @@ stf_block_fuzz
 stf_forkchoice_diff
 "
 # How many tests scripts/test_check_ethlib_diff.py holds, for the same reason.
-ETHLIB_SCRIPT_TESTS=90
+ETHLIB_SCRIPT_TESTS=91
 
 # Fail unless the tests `cargo test ... -- --list` prints (its arguments) are
 # exactly the names in $2. Prints how many there are.

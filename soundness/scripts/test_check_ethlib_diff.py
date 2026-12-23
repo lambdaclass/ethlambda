@@ -1316,12 +1316,14 @@ class ColumnZeroContinuations(unittest.TestCase):
 
     def test_a_command_in_column_0_ends_the_declaration(self):
         for command in (
-            "def g := 2", "theorem t : True := trivial", "example : True := trivial", "#eval 1", "@[simp] def g := 2",
+            "def g := 2", "theorem t : True := trivial", "example : True := trivial", "@[simp] def g := 2",
             "private def g := 2", "open Foo in", "set_option x true in", "deriving instance Repr for Foo",
             "instance : LT Foo := ⟨fun _ _ => True⟩", "end Config",
         ):
             source = f"def f : Nat :=\n  1\n{command}\n"
             self.assertEqual(checker.declaration_text(source, "f"), "def f : Nat :=\n  1", command)
+        # So does a `#` command, though declaration_text refuses a file with one.
+        self.assertEqual(checker.text_from("def f : Nat :=\n  1\n#eval 1\n", 0, "f"), "def f : Nat :=\n  1")
         # `deriving` alone is the clause of the inductive above it.
         source = "inductive T where\n  | a\nderiving Repr\ndef g := 1\n"
         with self.assertRaisesRegex(LookupError, "starts no Lean command"):
@@ -1655,8 +1657,63 @@ end
             "line 15: `#exit`, after which Lean reads nothing more of the file, is not supported by "
             "the source-level scanner",
         )
-        for source in ("-- #exit", "/-- see eip-8282#exit-requests -/", 'def x := "#exit"', "#eval exit"):
+        for source in ("-- #exit", "/-- see eip-8282#exit-requests -/", 'def x := "#exit"', "def x := exit"):
             self.assertEqual(checker.unsupported_syntax(source), [], source)
+
+    def test_a_name_right_after_a_hash_refuses_the_file(self):
+        # Lean ends a `#` command's token where it does whatever is glued to
+        # it: Lean 4.36 compiles each of the first four, axiom and all, and no
+        # word of theirs is `axiom` to the scan.
+        for source in (
+            "#eval1.e5axiom bad : 1 = 2",
+            "#eval1axiom bad : 1 = 2",
+            "#whereaxiom bad : 1 = 2",
+            "#versionaxiom bad : 1 = 2",
+            # A `grind` anchor and a term.
+            "#ab12sorry",
+            # No vector literal without its `[`.
+            "#vsorry",
+            "#v1",
+            "#v [1, 2]",
+            'def x := s!"{#ab12sorry}"',
+            "#ℕ",
+            "#_x",
+            # One token and a term or a name, refused all the same.
+            "#eval 1",
+            "#check x",
+            "#print axioms x",
+            "#guard_msgs in",
+            "def x := 0#w",
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), [(1, checker.NAME_AFTER_HASH)], source)
+            self.assertEqual(checker.forbidden_tokens(source), [], source)
+        # A digit after the `#` starts a number, and a name glued to that one.
+        for source in ("#0ab1sorry", "def x := 0#256sorry"):
+            self.assertEqual(checker.unsupported_syntax(source), [(1, checker.GLUED_NUMBER)], source)
+        self.assert_refused(
+            CONFIG.replace("end Config", "#eval1axiom bad : 1 = 2\nend Config"),
+            "line 15: a name right after a `#` (`#name`), which Lean may read as more than one token, "
+            "is not supported by the source-level scanner",
+        )
+        for source in (
+            "def x := #[1, 2]",
+            "def x := #[a, b]",
+            "def x := #v[1, 2]",
+            "def x := #v[a, b]",
+            "def x := 0#256",
+            "def x := 0#32",
+            "def x := 0#(w)",
+            "-- #eval",
+            "/- #eval -/",
+            'def x := "#eval"',
+            'def x := r#"#eval"#',
+            'def x := s!"#eval{y}"',
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), [], source)
+            self.assertEqual(checker.forbidden_tokens(source), [], source)
+        # What a literal's brackets hold is read.
+        for source in ("def x := #[sorry]", "def x := #v[sorry]"):
+            self.assertEqual(checker.forbidden_tokens(source), [(1, "sorry")], source)
 
     def test_an_interpolating_form_after_a_number_s_point_refuses_the_file(self):
         # Lean takes a decimal number's point with it and refuses a name right
