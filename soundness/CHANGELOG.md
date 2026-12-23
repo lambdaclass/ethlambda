@@ -175,6 +175,57 @@ epoch: it refuses the record, or the fork recheck it schedules is due. The
 test checks that decision; it does not show a connected peer's transport
 being closed.
 
+### Evidence
+
+All results are for the clean commit `197fd1878bb63ff44d5fbf483ac94e9fdfefe561`,
+whose tree is `cb36f89b02b3ef81375edfc185b0ab18ab5d9efb` and parent is
+`24437336`. The working tree was clean before and after the run. The same patch
+now sits on `b79007b0`, which adds #1169 (the era replay, its docs, two
+workflows and one built-in network file) and #1168 (the release workflow and
+`RELEASE.md`), none of them covered by an invariant; this run included neither
+commit.
+
+`ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --full` exited 0 in
+`7371` s: 13 of 13 gates passed, none skipped or not run. It is the first full
+run recorded with all 34 invariants, the seven the sections from "S2 — outbound
+request cap" to "S2 — Sync contribution submissions" add among them.
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 38 of 38 passed (30 unit, 8 drift guard) |
+| Lockfile parity | pass: `soundness/` shares 18 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 34 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 8 and 12 enforced invariants |
+| EthLib references and vectors | pass: the reference and vector checks below, and 81 of 81 tests in `test_check_ethlib_diff.py` |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 338 passed, by exact name, in 51 groups: 79 of S0 in 23, 126 of S1 in 10, 133 of S2 in 18 |
+| Update ranking vectors, minimal preset | 1 of 1 passed |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 277 of 277 killed, 57 of S0, 90 of S1, 130 of S2, every test of each invariant run for each patch (baseline: the same 338 tests passed in the disposable worktree first) |
+
+`soundness-registry check-ethlib` checked 73 references (46 definitions, 27
+theorems) of 15 invariants in 30 files, each byte for byte its blob at the
+pinned commit.
+
+`check_ethlib_diff.py` checked 127 vectors: 9 `custody_columns`, 20
+`custody_groups`, 18 `enr_fork_id`, 4 `gindex_constant`, 16 `may_disconnect`, 7
+`sampling`, 7 `state_gindices` and 46 `update_ranking`. 38 of 38 fingerprints
+matched (36 declarations and `Fork`'s `LT` and `LE` instances), as did 15 of 15
+constants, and 32 consensus-specs custody vectors were replayed.
+
+The four invariants the vectors are registered under (Tests: the invariant's
+registered tests, all of them run for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `PEER-002` | S1 | 16 | 10 | 10 |
+| `DA-003` | S1 | 26 | 17 | 17 |
+| `LC-001` | S2 | 2 | 1 | 1 |
+| `LC-002` | S2 | 2 | 1 | 1 |
+
 ### Remaining limitations
 
 - The vectors' EthLib side is a transliteration, not a Lean evaluation. Its
@@ -845,8 +896,8 @@ S0 network and Beacon API bounds, S2 light client and rewards".
   `# Expect:` line names, and so does each of the 5 rewritten ones.
 - The `soundness/` tests pass, 13 of 13: every one of the 277 planted patches
   is registered once and still applies.
-- `./soundness/verify.sh --full` has not been recorded with `NET-005` in the
-  registry; the last full run is the one at `1b39b5cf` below.
+- `./soundness/verify.sh --full` with `NET-005` in the registry is the run at
+  `197fd187` above.
 
 ### Remaining limitations
 
