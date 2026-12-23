@@ -9,7 +9,7 @@
 //! and its block through accessors both forks' blocks answer.
 //!
 //! The rules are the specification's `validate_execution_payload_envelope_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.6; #5821,
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.2; #5821,
 //! #5770 and #5802 hold the payload to its bid, its block's post-state and its
 //! own block hash), split the way [`super::column`]'s are:
 //! [`cheap_checks`] reads only the message, the seen cache and the store's

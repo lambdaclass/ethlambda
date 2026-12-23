@@ -162,7 +162,7 @@ pub fn case_config(case: &Case) -> Config {
 /// is one line.
 ///
 /// Heze is the last fork [`ForkName`] models, so every fork directory the
-/// pinned release ships is in scope. Its `heze` tree is the heze this crate
+/// pinned release ships but `izar` ([`UNMODELED_FORKS`]) is in scope. Its `heze` tree is the heze this crate
 /// follows from `v1.7.0-beta.6` on: EIP-7805's inclusion lists moved back to a
 /// feature fork (consensus-specs #5927) and EIP-8483 moved in (#5933).
 pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Heze;
@@ -425,12 +425,14 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 
 /// Fixture fork directories this crate deliberately does not model.
 ///
-/// Empty today. `gloas` and then `heze` moved out of this list once
+/// `izar` alone today: the fork after heze, whose vectors `v1.7.2` is the first
+/// release to ship. hegota-devnet-1 ends at heze, and this crate has no `izar`
+/// fork. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.0-beta.6` the release
-/// ships no directory under either preset tree that `ForkName::parse` does not
-/// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.2` the release
+/// ships no other directory under either preset tree that `ForkName::parse`
+/// does not know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release
 /// that ships that directory needs it named here.
 ///
@@ -442,7 +444,7 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// matching fails rather than reporting green, and an unparsed fork slips past
 /// [`HIGHEST_IMPLEMENTED_FORK`] entirely because the gate never sees the case.
 /// So [`fixture_fork_trials`] checks this list against the tree instead.
-pub const UNMODELED_FORKS: &[&str] = &[];
+pub const UNMODELED_FORKS: &[&str] = &["izar"];
 
 /// Panics: a fixture case cannot be a lean case.
 ///

@@ -221,7 +221,7 @@ impl GossipMessage {
     ///
     /// A message whose specification rule takes no time (the envelope, the
     /// proposer slashing, and before gloas the attester slashing, as of
-    /// v1.7.1) names none, yet every rule here takes one, so it arrives at
+    /// v1.7.2) names none, yet every rule here takes one, so it arrives at
     /// `store_ms`, the clock [`build_store`] left the store at. Nothing that
     /// rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {

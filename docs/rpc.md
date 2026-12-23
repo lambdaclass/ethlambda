@@ -1440,7 +1440,7 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
 `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
-consensus-specs `v1.7.0-beta.6`.
+consensus-specs `v1.7.2`.
 
 Gloas's schedule, timing and churn keys are `Config` fields, so they were
 already reported. Three keys are left out because the specification does not

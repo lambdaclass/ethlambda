@@ -52,11 +52,8 @@
 //! ([`super::electra::process_unfused_steps`]): the genesis epoch (no
 //! participation to account for), any state whose registry-sized lists
 //! disagree in length, where the specification's per-step errors depend on
-//! which step reads which list, and every heze state. Heze (EIP-8483) drops
-//! an ejected validator's post-quantum registration by swap-and-pop, an
-//! order-dependent write the loop below does not make, and has no eth1 data
-//! votes to reset (EIP-8015); the step-by-step path reaches
-//! `initiate_validator_exit`, which does the first, and leaves out the second.
+//! which step reads which list, and every heze state. Heze has no eth1
+//! data votes to reset (EIP-8015); the step-by-step path leaves that step out.
 //!
 //! In debug builds (`release-fast` keeps debug assertions) a registry small
 //! enough to afford it is also run through the specification-shaped steps on

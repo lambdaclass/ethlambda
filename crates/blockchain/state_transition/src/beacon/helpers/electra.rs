@@ -795,11 +795,6 @@ pub fn initiate_validator_exit(
     let validator = state.validator_mut(index)?;
     validator.exit_epoch = exit_queue_epoch;
     validator.withdrawable_epoch = withdrawable;
-
-    // [New in Heze:EIP8483] An exiting validator's post-quantum registration
-    // goes with it. Nothing to do on a state before heze, which is what lets
-    // this one copy keep serving electra, fulu and gloas unchanged.
-    super::mutators::remove_validator_pq_registration(state, index);
     Ok(())
 }
 

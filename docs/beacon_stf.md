@@ -652,7 +652,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.1 vector is
+variable and `safe_execution_block_hash`. Every v1.7.2 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -874,7 +874,7 @@ that is not ignored passes on both presets:
 | `make test-beacon-mainnet` | 11,184 | 0 | 768 | 1,715 | 13 |
 | `make test-beacon-minimal` | 64,831 | 0 | 2,254 | 10,575 | 209 |
 
-These are the full target counts at `v1.7.1`, pinned by
+These are the full target counts at `v1.7.2`, pinned by
 `CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,643 spec
 cases, 953 state-transition `--lib` tests and 588 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
@@ -911,7 +911,7 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   ones, and electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.1.
+  are not curve points: every `fast_confirmation` case at v1.7.2.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build.
 
@@ -938,6 +938,18 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   in `create_light_client_update`, `validate_light_client_update`, gloas's
   `get_lc_execution_root`, and the collector, whose finalized checkpoint also
   moves on to a later epoch that names the same block.
+
+`v1.7.2` changes these rules through heze:
+
+- Heze keeps a PQ registration when its validator exits or consolidates and
+  when its builder exits, and ignores a PQ consolidation into a target that has
+  initiated an exit (#6050).
+- `beacon_block` gossip rejects a block carrying an attester slashing right
+  after the already-seen check (#6057).
+
+It is also the first release to ship `izar` vectors. This branch does not model
+that fork, so its tree is reported as one ignored trial,
+`fixture_forks/unmodeled/izar`.
 
 `v1.7.1` changes these rules:
 
@@ -968,12 +980,12 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.1` fixtures match the implemented fork.
+the pinned `v1.7.2` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.
 
-`UNMODELED_FORKS` is empty at the pinned release, and
+`UNMODELED_FORKS` names `izar` alone at the pinned release, and
 `fixture_forks/every_directory_is_accounted_for` fails if the tree holds a fork
 directory that is neither parseable nor listed. Although #5927 made EIP-7805
 a feature fork again, this release ships no `eip7805` directory. A release

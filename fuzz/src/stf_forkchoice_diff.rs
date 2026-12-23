@@ -634,7 +634,7 @@ fn store_for(scenario: &Scenario) -> Store {
 
 // The specification's pre-gloas fork choice, transcribed over the scenario:
 // consensus-specs' phase0 fork choice at the pinned release,
-// <https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md>
+// <https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/phase0/fork-choice.md>
 // (a file of that repository, not of this one). Recursive and quadratic on
 // purpose: it reads like the text, which is what makes it a reference.
 
@@ -728,8 +728,8 @@ fn get_attestation_score(scenario: &Scenario, root: Root) -> Gwei {
 
 /// `compute_proposer_score`, which is `calculate_committee_fraction` with
 /// `PROPOSER_SCORE_BOOST` (consensus-specs'
-/// [phase0 fork choice](https://github.com/ethereum/consensus-specs/blob/v1.7.0-beta.5/specs/phase0/fork-choice.md)
-/// at the pinned release, v1.7.0-beta.5): a share of the active,
+/// [phase0 fork choice](https://github.com/ethereum/consensus-specs/blob/v1.7.2/specs/phase0/fork-choice.md)
+/// at the pinned release, v1.7.2): a share of the active,
 /// **unslashed** balance of the justified state, floored at one
 /// `EFFECTIVE_BALANCE_INCREMENT` as `get_total_balance` floors it.
 fn compute_proposer_score(scenario: &Scenario) -> Gwei {

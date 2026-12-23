@@ -797,9 +797,8 @@ existing once per chain.
   fork timeline. `Lean` is declared *last* so the derived `Ord` puts it after
   every beacon fork, which is what `fork >= ForkName::X` gating reads.
 - **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-  `containers/heze.rs` has its containers at consensus-specs `v1.7.1`
-  (the same heze rules as `v1.7.0` and master's `a59b16b37`, which hegota-devnet-1 first
-  followed), with #5987's
+  `containers/heze.rs` has its containers at consensus-specs `v1.7.2`
+  (hegota-devnet-1), with #5987's
   post-quantum material sizes (80 bytes for a validator, 40 for a builder,
   the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
   `target_index`, and #5990's `slot` (EIP-8015, EIP-8365, EIP-8483): the
@@ -1097,12 +1096,9 @@ transitions are in `ethlambda-types`, per the section above. Nothing above
   - EIP-8483: the parent payload's two registration lists are bounded and
     processed in `stf::heze::apply_parent_execution_payload`. A full parent
     from before the fork is verified against gloas's `ExecutionRequests`
-    (`process_parent_execution_payload`). A registration is removed where an
-    exit starts: at the end of `helpers::electra::initiate_validator_exit`,
-    in `process_consolidation_request`, and in `process_builder_exit_request`
-    (`helpers::mutators::remove_{validator,builder}_pq_registration`, which do
-    nothing before heze).
-  - The rules follow consensus-specs `v1.7.1`: a
+    (`process_parent_execution_payload`). Nothing removes a registration: an
+    exit or a consolidation keeps it, and its key stays taken (#6050).
+  - The rules are consensus-specs `v1.7.2`'s: a
     validator with `0x01` credentials may register (#5975), and may replace
     the rest of its material under its own key (#5956). A request whose
     `pq_data` starts with 32 zero bytes is a consolidation into the validator
