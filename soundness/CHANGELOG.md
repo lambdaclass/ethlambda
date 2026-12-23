@@ -14,18 +14,19 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 - `gossip::operations::attester_slashings_disabled` is the one reading of the
   clock for a slashing outside a block, shared by the p2p actor, the topic's
   checks and the Beacon API. It allows `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, as
-  the specification's `is_future_epoch` does.
+  the specification's `is_future_epoch` does. The p2p actor and the Beacon API
+  read it when a slashing arrives and again when its checks finish.
 - The pinned specification is v1.7.1, whose fork choice and gossip vectors
   include EIP-8560's own, and the spec test harnesses run with enforcement on.
 
-22 tests, ten patches.
+24 tests, twelve patches.
 
 ### Evidence
 
-- The 22 tests registered for `FC-001` pass by exact name:
-  `ethlambda-state-transition` 14, `ethlambda-blockchain` 2, `ethlambda-p2p` 2
-  and `ethlambda-rpc` 4.
-- `soundness/planted/run.sh`, given the ten `FC-001` patches, killed 10 of 10,
+- The 24 tests registered for `FC-001` pass by exact name:
+  `ethlambda-state-transition` 14, `ethlambda-blockchain` 2, `ethlambda-p2p` 3
+  and `ethlambda-rpc` 5.
+- `soundness/planted/run.sh`, given the twelve `FC-001` patches, killed 12 of 12,
   each with its expected test:
 
 | Patch | Expected failure |
@@ -33,15 +34,17 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 | `fc-001-block-gossip-accepts-attester-slashing.patch` | `beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing` |
 | `fc-001-gossip-clock-disparity-dropped.patch` | `beacon::gossip::operations::tests::eip_8560_starts_a_clock_disparity_before_the_fork` |
 | `fc-001-import-accepts-attester-slashing.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-late-gossip-verdict-accepted.patch` | `beacon::verdict::tests::eip_8560_ignores_an_attester_slashing_accepted_after_it_applies` |
 | `fc-001-opt-out-ignored.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
 | `fc-001-pre-genesis-read-as-gloas.patch` | `beacon::gossip::operations::tests::eip_8560_does_not_apply_before_genesis` |
 | `fc-001-proposal-packs-attester-slashings.patch` | `beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block` |
 | `fc-001-speculation-skips-the-check.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-submission-checked-across-the-fork.patch` | `beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork` |
 | `fc-001-submission-not-refused.patch` | `beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check` |
 | `fc-001-topic-read-before-the-rule.patch` | `gossipsub::handler::tests::eip_8560_ignores_the_attester_slashing_topic_before_reading_it` |
 | `fc-001-wire-slashing-reaches-fork-choice.patch` | `tests::a_wire_attester_slashing_is_not_applied_while_eip_8560_applies` |
 
-- The `soundness/` tests pass, 13 of 13: every one of the 287 planted patches
+- The `soundness/` tests pass, 13 of 13: every one of the 289 planted patches
   is registered once and still applies, none of the earlier 277 rewritten.
 - `soundness-registry check-roadmap`: 35 invariants match; `check-changelog`
   for S0, S1 and S2: the tables match the registry's 14, 8 and 13 enforced

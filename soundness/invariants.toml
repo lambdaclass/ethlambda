@@ -2105,9 +2105,10 @@ held. A standalone attester slashing is judged by the wall clock with
 `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowed, as the specification's
 `is_future_epoch` reads it, so from 500 ms before the fork and never before
 genesis: gossip ignores it, on the p2p actor without decompressing it, and the
-Beacon API refuses it, neither pooling nor relaying it. One validated before
-that and delivered once the store's clock is in gloas is dropped by the chain
-actor. A pre-gloas block carrying one still imports after the fork, and with
+Beacon API refuses it, neither pooling nor relaying it. Both ask again when its
+checks finish, so one that arrived before the fork is ignored or refused too
+if they end after. One validated before that and delivered once the store's
+clock is in gloas is dropped by the chain actor. A pre-gloas block carrying one still imports after the fork, and with
 enforcement off every one of these paths behaves as before EIP-8560.
 """
 covers = [
@@ -2116,20 +2117,23 @@ covers = [
     "crates/blockchain/state_transition/src/beacon/gossip/block.rs",
     "crates/blockchain/state_transition/src/beacon/gossip/mod.rs",
     "crates/blockchain/state_transition/src/beacon/gossip/operations.rs",
+    "crates/net/p2p/src/beacon/verdict.rs",
     "crates/net/p2p/src/gossipsub/handler.rs",
     "crates/net/rpc/src/beacon/operations.rs",
     "crates/net/rpc/src/beacon/proposal.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 22
+min_executed = 24
 planted_patches = [
     "fc-001-block-gossip-accepts-attester-slashing.patch",
     "fc-001-gossip-clock-disparity-dropped.patch",
     "fc-001-import-accepts-attester-slashing.patch",
+    "fc-001-late-gossip-verdict-accepted.patch",
     "fc-001-opt-out-ignored.patch",
     "fc-001-pre-genesis-read-as-gloas.patch",
     "fc-001-proposal-packs-attester-slashings.patch",
     "fc-001-speculation-skips-the-check.patch",
+    "fc-001-submission-checked-across-the-fork.patch",
     "fc-001-submission-not-refused.patch",
     "fc-001-topic-read-before-the-rule.patch",
     "fc-001-wire-slashing-reaches-fork-choice.patch",
@@ -2167,6 +2171,7 @@ names = [
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "beacon::verdict::tests::eip_8560_ignores_an_attester_slashing_accepted_after_it_applies",
     "gossipsub::handler::tests::eip_8560_ignores_the_attester_slashing_topic_before_reading_it",
     "gossipsub::handler::tests::eip_8560_leaves_the_attester_slashing_topic_alone_before_the_fork_or_when_off",
 ]
@@ -2177,6 +2182,7 @@ target = "lib"
 names = [
     "beacon::operations::tests::eip_8560_disabled_takes_a_submitted_attester_slashing",
     "beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check",
+    "beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork",
     "beacon::proposal::tests::a_gloas_block_carrying_an_attester_slashing_is_refused_unpublished_under_eip_8560",
     "beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block",
 ]
