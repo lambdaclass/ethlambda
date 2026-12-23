@@ -51,11 +51,9 @@ crates/
     ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
     ├─ telemetry/           # ClickHouse block_events rows (opt-in)
     └─ test-fixtures/       # Spec-fixture loading (a production dependency of rpc's Hive test driver)
-  execution/
-    └─ ethrex/              # [include-ethrex] ethrex in-process: bootstrap, --ethrex.* flags, eth_ server
   net/
     ├─ api/                 # Actor protocol traits wiring BlockChain <-> P2P, plus the shared sync-gate thresholds (sync.rs)
-    ├─ engine/              # Engine API client: JSON-RPC over HTTP, or typed in-process ethrex calls (include-ethrex)
+    ├─ engine/              # Engine API client: JSON-RPC over HTTP
     ├─ p2p/                 # libp2p: gossipsub + req/resp (Status, BlocksByRoot, BlocksByRange, gloas envelopes), discv5
     │   ├─ src/gossipsub/   # Topic encoding, message handling
     │   ├─ src/req_resp/    # Request/response codec and handlers
@@ -73,39 +71,31 @@ crates/
 ```bash
 make fmt     # cargo fmt --all
 make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
-make test    # test-consensus + test-node + test-ethrex
+make test    # test-consensus + test-node
 ```
 
 `make lint` runs clippy over the whole workspace several times, because one pass
 cannot see everything: once with `--all-targets`; once naming the lean
 spec-test targets, which are `test = false` (see [Test
-categories](#test-categories)) and so skipped by `--all-targets`; once with
-`ethlambda/include-ethrex`, whose code is compiled out of the other passes; and
-once over `ethlambda-storage` alone, with its `rocksdb` feature off (see
+categories](#test-categories)) and so skipped by `--all-targets`; and once
+over `ethlambda-storage` alone, with its `rocksdb` feature off (see
 [RocksDB is a feature](#rocksdb-is-a-feature)).
 
 ### The test halves
 
-`make test` is three parts, which CI runs as three jobs so they build and run in
+`make test` is two halves, which CI runs as two jobs so they build and run in
 parallel:
 
 - **`test-consensus`**: the crates named in `CONSENSUS_CRATES` in the
   `Makefile` (types, fork choice, state transition, blockchain, crypto,
   ssz-tree).
-- **`test-node`**: the workspace minus `CONSENSUS_CRATES` and `ETHREX_CRATES`,
-  plus the validator client's EIP-3076 interchange vectors. Because it is
+- **`test-node`**: the workspace minus `CONSENSUS_CRATES`, plus the validator client's EIP-3076 interchange vectors. Because it is
   defined as "everything else", a crate added later cannot silently go
   untested. It includes the benchmark smoke test
   (`bin/ethlambda/tests/benchmark_smoke.rs`), which drives the built binary.
-- **`test-ethrex`**: the embedded execution client (`ethlambda-ethrex`), plus
-  the engine and the binary again with `ethlambda/include-ethrex` on, for their
-  in-process transport and `--ethrex.*` flags. ethrex's RPC and node crates are
-  a large build neither half otherwise needs, which is why it is a part of its
-  own and why `test-node` excludes it.
 
-The split between the first two was first forced by a runner's disk, which no
-longer binds; it stays because the halves build in parallel. Keep them roughly
-even by build weight; the boundary means nothing else. Run one part directly
+The split was first forced by a runner's disk, which no longer binds; it stays because the halves build in parallel. Keep them roughly
+even by build weight; the boundary means nothing else. Run one half directly
 when iterating on it.
 
 Tests run under the `release-fast` profile (`cargo test --profile
@@ -437,8 +427,8 @@ The validator keys themselves come from [`ethlambda keygen`](./keygen.md).
   appends its own `[patch.crates-io]` table (`shadow/cargo-patch.toml`) to the
   workspace manifest, which a second table would collide with. Return them to a
   crates.io version once a release carries #33 and #37.
-- **`ethrex`**: one pin for the whole workspace, shared by the embedded
-  execution client and p2p's discovery; see [Embedded ethrex](./ethrex.md#lifecycle).
+- **`ethrex`**: one pin for its three crates, which p2p's discovery runs on; see
+  [Peer discovery](./discovery.md).
 - **`spawned-concurrency`**: the actor (GenServer) framework behind the chain
   and P2P actors.
 - **`libp2p`**: the upstream crates.io release.

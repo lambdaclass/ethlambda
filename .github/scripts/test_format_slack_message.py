@@ -355,7 +355,7 @@ class ReleaseCards(unittest.TestCase):
     def test_prerelease(self):
         payload = fsm.release_prerelease(
             tag="v3.0.0-rc.4", image_tag="3.0.0-rc.4", sha=SHA, repository="lambdaclass/ethlambda",
-            server_url="https://github.com", run_url=RUN_URL, binaries=6,
+            server_url="https://github.com", run_url=RUN_URL, binaries=3,
         )
         fsm.check_limits(payload)
         self.assertEqual(payload["blocks"][0]["text"]["text"], "🧪 [ethlambda] Pre-release v3.0.0-rc.4")
@@ -363,11 +363,10 @@ class ReleaseCards(unittest.TestCase):
         fields = field_map(payload)
         self.assertEqual(fields["Release"], f"<{REPO_URL}/releases/tag/v3.0.0-rc.4|GitHub Pre-release>")
         self.assertEqual(fields["Commit"], f"<{REPO_URL}/commit/{SHA}|`0123456`>")
-        self.assertEqual(fields["Docker (default)"], "`ghcr.io/lambdaclass/ethlambda:3.0.0-rc.4`")
-        self.assertEqual(fields["Docker (minimal)"], "`ghcr.io/lambdaclass/ethlambda:3.0.0-rc.4-minimal`")
+        self.assertEqual(fields["Docker"], "`ghcr.io/lambdaclass/ethlambda:3.0.0-rc.4`")
         self.assertEqual(
             context_text(payload),
-            f"Multi-arch (amd64/arm64) + 6 attested binaries &amp; SHA256SUMS · <{RUN_URL}|Build run>",
+            f"Multi-arch (amd64/arm64) + 3 attested binaries &amp; SHA256SUMS · <{RUN_URL}|Build run>",
         )
         self.assertEqual(payload["text"], "[ethlambda] 🧪 Pre-release v3.0.0-rc.4 · ghcr.io/lambdaclass/ethlambda:3.0.0-rc.4")
 
@@ -377,7 +376,7 @@ class ReleaseCards(unittest.TestCase):
             server_url="https://github.com/", run_url=RUN_URL,
         )
         self.assertIn("+ attested binaries", context_text(payload))
-        self.assertEqual(field_map(payload)["Docker (default)"], "`ghcr.io/lambdaclass/ethlambda:3.0.0-rc.4`")
+        self.assertEqual(field_map(payload)["Docker"], "`ghcr.io/lambdaclass/ethlambda:3.0.0-rc.4`")
         self.assertEqual(payload["blocks"][0]["text"]["text"], "🧪 [ethlambda] Pre-release v3.0.0-rc.4")
 
     def test_final_release(self):
@@ -392,8 +391,7 @@ class ReleaseCards(unittest.TestCase):
             fields = field_map(payload)
             self.assertEqual(fields["Release"], f"<{REPO_URL}/releases/tag/v3.0.0|GitHub Release>")
             self.assertEqual(fields["Promoted from"], "`v3.0.0-rc.4`")
-            self.assertEqual(fields["Docker (default)"], "`:3.0.0`, `:latest`")
-            self.assertEqual(fields["Docker (minimal)"], "`:3.0.0-minimal`, `:latest-minimal`")
+            self.assertEqual(fields["Docker"], "`:3.0.0`, `:latest`")
             self.assertEqual(
                 context_text(payload),
                 f"`ghcr.io/lambdaclass/ethlambda` · Attested &amp; verified on GHCR (amd64/arm64) · <{RUN_URL}|Promotion run>",
@@ -720,7 +718,7 @@ def every_card(run: dict, jobs: list[dict]) -> list[dict]:
         cards = [
             fsm.workflow_failure(run, jobs, NOW, details=["a detail"]),
             fsm.workflow_success({**run, "conclusion": "success"}, jobs, NOW, note="a note"),
-            fsm.release_prerelease(tag="v3.0.0-rc.4", image_tag="3.0.0-rc.4", sha=SHA, binaries=6, **repo),
+            fsm.release_prerelease(tag="v3.0.0-rc.4", image_tag="3.0.0-rc.4", sha=SHA, binaries=3, **repo),
             fsm.release_final(version="3.0.0", rc_tag="3.0.0-rc.4", **repo),
             fsm.daily_perf(results_dir=results, sha=SHA, now=NOW, **repo),
             json.loads(loc_files["loc_report_slack.json"]),

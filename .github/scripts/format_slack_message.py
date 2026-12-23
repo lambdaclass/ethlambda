@@ -613,8 +613,7 @@ def release_prerelease(
     blocks = fields_blocks([
         ("Release", link(release_url, "GitHub Pre-release")),
         ("Commit", link(commit_url, f"`{sha[:7]}`")),
-        ("Docker (default)", code(f"{image}:{image_tag}")),
-        ("Docker (minimal)", code(f"{image}:{image_tag}-minimal")),
+        ("Docker", code(f"{image}:{image_tag}")),
     ])
     assets = f"{binaries} attested binaries" if binaries else "attested binaries"
     blocks.append(context_block([
@@ -634,8 +633,7 @@ def release_final(*, version: str, rc_tag: str, repository: str, server_url: str
     blocks = fields_blocks([
         ("Release", link(release_url, "GitHub Release")),
         ("Promoted from", code(with_v(rc_tag))),
-        ("Docker (default)", f"{code(':' + plain)}, {code(':latest')}"),
-        ("Docker (minimal)", f"{code(':' + plain + '-minimal')}, {code(':latest-minimal')}"),
+        ("Docker", f"{code(':' + plain)}, {code(':latest')}"),
     ])
     blocks.append(context_block([
         code(image),

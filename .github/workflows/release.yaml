@@ -3,24 +3,17 @@ name: Release
 # Publishes every image built from this repository's history, and cuts release
 # candidates:
 #
-#   push to main         -> `unstable`, `unstable-minimal` and `unstable-shadow`,
-#                           plus the immutable `sha-<7>` of each. The three
-#                           `unstable` tags only move forward, and together, to
-#                           a commit newer than the ones they serve (see
-#                           publish-docker). Also builds the
+#   push to main         -> `unstable` and `unstable-shadow`, plus the immutable
+#                           `sha-<7>` of each. The two `unstable` tags only move
+#                           forward, and together, to a commit newer than the
+#                           ones they serve (see publish-docker). Also builds the
 #                           release binaries and the changelog without publishing
 #                           them, so a break in that path shows up on the commit
 #                           that caused it (or, when that commit's run was
 #                           replaced while it waited, on the push that replaced
 #                           it: see `concurrency`) rather than on the next tag.
-#   push tag vX.Y.Z-rc.N -> `X.Y.Z-rc.N` and `X.Y.Z-rc.N-minimal`, the release
-#                           binaries, and a GitHub pre-release with those
-#                           binaries attached.
-#
-# Every artifact embeds ethrex as the beacon node's execution client
-# (`include-ethrex`, see docs/ethrex.md) except the `-minimal` ones, which are
-# the build without it, and the `-shadow` image, which is the Shadow
-# simulator's.
+#   push tag vX.Y.Z-rc.N -> `X.Y.Z-rc.N`, the release binaries, and a GitHub
+#                           pre-release with those binaries attached.
 #   workflow_dispatch    -> a dry run of the `rc_tag` input on the chosen ref:
 #                           everything a push of that tag would run, version
 #                           check and release notes included, publishing nothing.
@@ -92,10 +85,6 @@ env:
     FEATURES=shadow-integration
     NO_DEFAULT_FEATURES=--no-default-features
     LOCKED=
-  # The default image's build args: ethrex embedded, as in every release binary
-  # but the -minimal ones. The minimal image takes no extra build args.
-  ETHREX_BUILD_ARGS: |
-    FEATURES=include-ethrex
 
 jobs:
   meta:
@@ -156,7 +145,7 @@ jobs:
 
             image_tag="$tag"
             arch_tag="$tag"
-            variants='["default","minimal"]'
+            variants='["default"]'
           else
             version="dev-${SHA::7}"
             channel="$REF_NAME"
@@ -165,7 +154,7 @@ jobs:
             # commit, not `unstable`, so a later push cannot replace them
             # before a re-run of this commit's publish-docker reads them.
             arch_tag="sha-${SHA::7}"
-            variants='["default","minimal","shadow"]'
+            variants='["default","shadow"]'
           fi
 
           publish=$([ "$EVENT_NAME" = "push" ] && echo true || echo false)
@@ -196,10 +185,8 @@ jobs:
         variant: ${{ fromJSON(needs.meta.outputs.variants) }}
     runs-on: ${{ matrix.arch.runner }}
     env:
-      # `default` has no suffix and every other variant its own name (`-minimal`,
-      # `-shadow`). Must match the suffix publish-docker and attest-image derive
-      # from the same variant name.
-      SUFFIX: ${{ matrix.variant != 'default' && format('-{0}', matrix.variant) || '' }}
+      # Must match the suffix publish-docker derives from the same variant name.
+      SUFFIX: ${{ matrix.variant == 'shadow' && '-shadow' || '' }}
 
     steps:
       - name: Checkout repository
@@ -225,7 +212,6 @@ jobs:
             GIT_COMMIT=${{ github.sha }}
             GIT_BRANCH=${{ needs.meta.outputs.channel }}
             VERSION=${{ needs.meta.outputs.version }}
-            ${{ matrix.variant == 'default' && env.ETHREX_BUILD_ARGS || '' }}
             ${{ matrix.variant == 'shadow' && env.SHADOW_BUILD_ARGS || '' }}
           push: ${{ needs.meta.outputs.publish == 'true' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.arch_tag }}${{ env.SUFFIX }}-${{ matrix.arch.name }}
@@ -278,7 +264,7 @@ jobs:
           variant_names=$(jq -r '.[]' <<< "$VARIANTS")
 
           # Whether this run moves the floating tags (`unstable`,
-          # `unstable-minimal`, ...). A candidate's tags are its own, so they
+          # `unstable-shadow`). A candidate's tags are its own, so they
           # always go out. `unstable` only moves forward, and all its variants
           # move together: each variant's tag is compared with the commit its
           # published image was built from, which the image names in its
@@ -289,7 +275,7 @@ jobs:
           # variant moves to this run's commit, which also brings back
           # together variants a run that failed partway through publishing
           # left on different commits. Deciding per variant could leave
-          # `unstable` on a newer commit and `unstable-minimal` on an older
+          # `unstable` on a newer commit and `unstable-shadow` on an older
           # one. Nothing else is waited for, so a newer push whose run has not
           # published, or never will (it failed, or a later push replaced it
           # while it waited), does not hold `unstable` back. Main's runs
@@ -302,7 +288,7 @@ jobs:
           served=()
           for variant in $variant_names; do
             suffix=""
-            if [ "$variant" != "default" ]; then suffix="-$variant"; fi
+            if [ "$variant" = "shadow" ]; then suffix="-shadow"; fi
             floating="$IMAGE:$TAG$suffix"
 
             if [ "$REF_TYPE" != "branch" ] || [ "$TAG" != "unstable" ]; then
@@ -388,7 +374,7 @@ jobs:
 
           for variant in $variant_names; do
             suffix=""
-            if [ "$variant" != "default" ]; then suffix="-$variant"; fi
+            if [ "$variant" = "shadow" ]; then suffix="-shadow"; fi
 
             tags=()
             if [ "$move_floating" = true ]; then
@@ -412,13 +398,9 @@ jobs:
   # A job of its own so the OIDC and attestation permissions are granted only
   # where a release asset is published, not on every push to main.
   attest-image:
-    name: Attest the candidate image (${{ matrix.variant }})
+    name: Attest the candidate image
     needs: [meta, publish-docker]
     if: needs.meta.outputs.publish == 'true' && needs.meta.outputs.candidate != ''
-    # A candidate publishes these two images (meta's candidate `variants`).
-    strategy:
-      matrix:
-        variant: [default, minimal]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -439,7 +421,7 @@ jobs:
       - name: Resolve the image digest
         id: image
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.image_tag }}${{ matrix.variant != 'default' && format('-{0}', matrix.variant) || '' }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.meta.outputs.image_tag }}
         run: |
           set -euo pipefail
           digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{.Manifest.Digest}}')
@@ -454,7 +436,7 @@ jobs:
           push-to-registry: true
 
   build-binaries:
-    name: Build binary (${{ matrix.target.name }}, ${{ matrix.variant.name }})
+    name: Build binary (${{ matrix.target.name }})
     needs: meta
     strategy:
       matrix:
@@ -467,21 +449,7 @@ jobs:
             name: linux-aarch64
           - runner: macos-latest
             name: macos-aarch64
-        # Every platform ships twice: `ethlambda`, with ethrex embedded as the
-        # beacon node's execution client (`include-ethrex`, see docs/ethrex.md),
-        # and `ethlambda-minimal`, without it. Both asset names start with
-        # `ethlambda-`, which is what github-release downloads, checksums and
-        # verifies by.
-        variant:
-          - name: ethrex
-            asset: ethlambda
-            features: ethlambda/include-ethrex
-          - name: minimal
-            asset: ethlambda-minimal
-            features: ""
     runs-on: ${{ matrix.target.runner }}
-    env:
-      ASSET: ${{ matrix.variant.asset }}-${{ matrix.target.name }}
 
     steps:
       - name: Checkout repository
@@ -502,36 +470,19 @@ jobs:
         env:
           # A tag checkout is detached, so vergen would report "HEAD".
           VERGEN_GIT_BRANCH: ${{ needs.meta.outputs.channel }}
-          FEATURES: ${{ matrix.variant.features }}
-        run: cargo build --release --locked --bin ethlambda --features "$FEATURES"
+        run: cargo build --release --locked --bin ethlambda
 
       - name: Package binary
-        env:
-          EMBEDS_ETHREX: ${{ matrix.variant.name == 'ethrex' }}
         run: |
-          set -euo pipefail
           mkdir -p dist
-          cp target/release/ethlambda "dist/$ASSET"
-          "dist/$ASSET" --version
-
-          # Both builds report the same version, so a feature that did not take
-          # would ship two identical binaries under different names. Only a
-          # build with ethrex embedded takes the `--ethrex.*` flags. The help
-          # text is captured first: `grep -q` stops reading at the first match,
-          # and under pipefail the writer's SIGPIPE would fail the pipe.
-          help=$("dist/$ASSET" beacon --help)
-          embeds=false
-          if grep -q -- '--ethrex\.' <<< "$help"; then embeds=true; fi
-          if [ "$embeds" != "$EMBEDS_ETHREX" ]; then
-            echo "::error::$ASSET: takes --ethrex.* flags: $embeds, expected $EMBEDS_ETHREX"
-            exit 1
-          fi
+          cp target/release/ethlambda "dist/ethlambda-${{ matrix.target.name }}"
+          "dist/ethlambda-${{ matrix.target.name }}" --version
 
       - name: Upload binary
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ env.ASSET }}
-          path: dist/${{ env.ASSET }}
+          name: ethlambda-${{ matrix.target.name }}
+          path: dist/ethlambda-${{ matrix.target.name }}
           if-no-files-found: error
 
   changelog:
@@ -677,35 +628,21 @@ jobs:
           > [!NOTE]
           > This is a Release Candidate for ethlambda \`${VERSION}\`. It becomes the final release once promoted; see [RELEASE.md](${REPO_URL}/blob/main/RELEASE.md) for the release process.
 
-          Every binary and image comes in two builds. The default one embeds [ethrex](https://github.com/lambdaclass/ethrex) as the beacon node's execution client, and the \`-minimal\` one is ethlambda without ethrex. Both accept \`--execution-endpoint\` to use an external execution client.
-
           ## Quick Upgrade
-
-          Default (ethrex embedded):
 
           \`\`\`bash
           docker pull ${IMAGE}
-          \`\`\`
-
-          Minimal (external execution client):
-
-          \`\`\`bash
-          docker pull ${IMAGE}-minimal
           \`\`\`
 
           ## Binaries, Images & Verification
 
           | Artifact | Platform | Download |
           | --- | --- | --- |
-          | Default binary | Linux x86_64 (x86-64-v3, needs AVX2) | [\`ethlambda-linux-x86_64\`](${DOWNLOAD_URL}/ethlambda-linux-x86_64) |
-          | Default binary | Linux aarch64 | [\`ethlambda-linux-aarch64\`](${DOWNLOAD_URL}/ethlambda-linux-aarch64) |
-          | Default binary | macOS aarch64 | [\`ethlambda-macos-aarch64\`](${DOWNLOAD_URL}/ethlambda-macos-aarch64) |
-          | Minimal binary | Linux x86_64 (x86-64-v3, needs AVX2) | [\`ethlambda-minimal-linux-x86_64\`](${DOWNLOAD_URL}/ethlambda-minimal-linux-x86_64) |
-          | Minimal binary | Linux aarch64 | [\`ethlambda-minimal-linux-aarch64\`](${DOWNLOAD_URL}/ethlambda-minimal-linux-aarch64) |
-          | Minimal binary | macOS aarch64 | [\`ethlambda-minimal-macos-aarch64\`](${DOWNLOAD_URL}/ethlambda-minimal-macos-aarch64) |
+          | Binary | Linux x86_64 (x86-64-v3, needs AVX2) | [\`ethlambda-linux-x86_64\`](${DOWNLOAD_URL}/ethlambda-linux-x86_64) |
+          | Binary | Linux aarch64 | [\`ethlambda-linux-aarch64\`](${DOWNLOAD_URL}/ethlambda-linux-aarch64) |
+          | Binary | macOS aarch64 | [\`ethlambda-macos-aarch64\`](${DOWNLOAD_URL}/ethlambda-macos-aarch64) |
           | Checksums | Any | [\`SHA256SUMS\`](${DOWNLOAD_URL}/SHA256SUMS) |
-          | Default Docker image | Linux amd64, arm64 | \`${IMAGE}\` |
-          | Minimal Docker image | Linux amd64, arm64 | \`${IMAGE}-minimal\` |
+          | Docker image | Linux amd64, arm64 | \`${IMAGE}\` |
 
           <details><summary>Verify downloads (SHA-256 and build provenance)</summary>
 
