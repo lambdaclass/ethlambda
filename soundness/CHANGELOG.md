@@ -3,6 +3,41 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — known blocks found without a disk read
+
+`STORE-003` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- Import asks whether it already holds a block's post-state by slot and root, so
+  a new block is answered from the state tables' keys. The block's own row,
+  keyed by root alone, is read only when a state row exists.
+
+4 tests, three patches.
+
+### Evidence
+
+- The 4 tests registered for `STORE-003`, all in `ethlambda-storage`, pass by
+  exact name.
+- `soundness/planted/run.sh`, given the three `STORE-003` patches and
+  `fc-001-speculation-skips-the-check.patch`, killed 4 of 4, each with its
+  expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `store-003-block-row-not-consulted.patch` | `store::tests::has_state_at_finds_a_stored_state_only_at_its_blocks_slot` |
+| `store-003-block-row-read-first.patch` | `store::tests::has_state_at_never_looks_up_the_block_row_of_an_absent_state` |
+| `store-003-write-buffer-not-consulted.patch` | `store::tests::has_state_at_agrees_with_has_state` |
+
+- The `soundness/` tests pass, 13 of 13: every one of the 303 planted patches
+  is registered once and still applies. Of the earlier 300,
+  `fc-001-speculation-skips-the-check.patch` was refreshed for the lines around
+  it, planting the same bug.
+- `soundness-registry check-roadmap`: 37 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 15 enforced
+  invariants.
+- `./soundness/verify.sh --full` has not been recorded with `STORE-003` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
 ## S2 — attestation pool aggregates
 
 `POOL-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
