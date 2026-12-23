@@ -112,7 +112,8 @@ impl<T: Clone + Send + Sync> UpdateMap<T> for VecMap<T> {
 
     fn insert(&mut self, index: usize, value: T) {
         if index >= self.slots.len() {
-            self.slots.resize_with(index + 1, || None);
+            let slots = index.checked_add(1).expect("an index below usize::MAX");
+            self.slots.resize_with(slots, || None);
         }
         if self.slots[index].replace(value).is_none() {
             self.len += 1;
@@ -121,13 +122,17 @@ impl<T: Clone + Send + Sync> UpdateMap<T> for VecMap<T> {
 
     fn get_or_insert_with(&mut self, index: usize, value: impl FnOnce() -> T) -> &mut T {
         if index >= self.slots.len() {
-            self.slots.resize_with(index + 1, || None);
+            let slots = index.checked_add(1).expect("an index below usize::MAX");
+            self.slots.resize_with(slots, || None);
         }
         let slot = &mut self.slots[index];
         if slot.is_none() {
+            // Built before it is counted, so a `value` that panics leaves
+            // `len` equal to the number of filled slots.
+            *slot = Some(value());
             self.len += 1;
         }
-        slot.get_or_insert_with(value)
+        slot.as_mut().expect("filled just above")
     }
 
     fn len(&self) -> usize {
@@ -223,6 +228,9 @@ impl<T: Clone + Send + Sync> UpdateMap<T> for SparseMap<T> {
 /// high bits, which the table's control bytes read; folding them back down
 /// spreads it over the low bits too, which pick the bucket, so indices that
 /// share their low bits (a stride) still land apart.
+///
+/// Unseeded, so the table's iteration order is the same in every process.
+/// Nothing reads that order: both ways out of a [`SparseMap`] sort by index.
 #[derive(Default, Clone, Copy)]
 struct IndexHasher(u64);
 
@@ -268,6 +276,18 @@ mod tests {
         assert_eq!(map.len(), 3);
         assert_eq!(map.sorted_refs(), vec![(2, &21), (5, &56), (7, &71)]);
         assert_eq!(map.into_sorted_vec(), vec![(2, 21), (5, 56), (7, 71)]);
+    }
+
+    #[test]
+    fn a_vec_map_does_not_count_a_write_whose_value_panicked() {
+        let mut map = VecMap::<u64>::default();
+        let write = std::panic::AssertUnwindSafe(|| {
+            map.get_or_insert_with(3, || panic!("no value"));
+        });
+        assert!(std::panic::catch_unwind(write).is_err());
+        assert_eq!(map.len(), 0);
+        assert!(map.is_empty());
+        assert!(map.sorted_refs().is_empty());
     }
 
     #[test]

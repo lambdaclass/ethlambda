@@ -78,6 +78,10 @@ pub(crate) struct Node<T> {
 /// What a rebuilt node needs to rehash only what changed: the levels of the
 /// node it was rebuilt from, which had as many children, and the slots of
 /// the children that differ from that node's.
+///
+/// Kept for as long as the rebuilt node is. It holds that node's levels and not
+/// the node, so a chain of rebuilds keeps one generation of levels per live
+/// node, never its whole history.
 #[derive(Debug)]
 pub(crate) struct Base {
     pub(crate) levels: Arc<[Hash256]>,

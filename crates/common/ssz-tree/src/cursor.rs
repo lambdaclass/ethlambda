@@ -513,19 +513,21 @@ mod tests {
             .try_update_each(|_| -> Result<(), ()> { unreachable!("no elements") })
             .unwrap();
 
-        // 513 u64s: a full leaf and a one-element leaf.
-        let mut list = List::<u64, 4096>::try_from((0..513u64).collect::<Vec<_>>()).unwrap();
+        // Full leaves and a last one of one element.
+        let len = 4 * per_leaf() as u64 + 1;
+        let mut list = List::<u64, 4096>::try_from((0..len).collect::<Vec<_>>()).unwrap();
         list.try_update_each(|e| -> Result<(), ()> {
             e.set(**e + 1);
             Ok(())
         })
         .unwrap();
-        assert_eq!(list.to_vec(), (1..514u64).collect::<Vec<_>>());
+        assert_eq!(list.to_vec(), (1..=len).collect::<Vec<_>>());
     }
 
     #[test]
     fn a_registry_depth_list_updates_across_inner_nodes() {
-        let boundary = 512 * 512;
+        // The first element under the second bottom inner node.
+        let boundary = per_leaf() << crate::NODE_LEVELS;
         let len = boundary + 1000;
         let values: Vec<u64> = (0..len as u64).collect();
         let mut list = List::<u64, { 1 << 40 }>::try_from(values.clone()).unwrap();
