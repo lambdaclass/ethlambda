@@ -124,7 +124,7 @@ use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope, altair, bellatrix,
-    capella, deneb, electra, fulu, gloas, heze, phase0,
+    capella, deneb, electra, fulu, gloas, heze, phase0, pq,
 };
 use ethlambda_state_transition::beacon::fast_confirmation::{
     self, FastConfirmationStore, FastConfirmationVariables,
@@ -140,9 +140,7 @@ use libssz::SszDecode;
 use libssz_types::SszList;
 use libtest_mimic::Trial;
 
-use super::{
-    Case, collect_all_handlers, lean_is_not_a_fixture_fork, pq_is_not_a_fixture_fork, preset,
-};
+use super::{Case, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
 
 // ---------------------------------------------------------------------------
 // `steps.yaml` deserialization
@@ -375,7 +373,10 @@ pub(super) fn decode_anchor_block(case: &Case) -> Result<SignedBeaconBlock, Stri
             message: decode(case, "anchor_block")?,
             signature: Default::default(),
         })),
-        ForkName::Pq => pq_is_not_a_fixture_fork("fork_choice"),
+        ForkName::Pq => Ok(SignedBeaconBlock::Pq(Box::new(pq::SignedBeaconBlock {
+            message: decode(case, "anchor_block")?,
+            signature: Default::default(),
+        }))),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -407,7 +408,7 @@ fn decode_attestation(case: &Case, name: &str) -> Result<fork_choice::Attestatio
         ForkName::Gloas | ForkName::Heze => {
             Ok(fork_choice::Attestation::Gloas(decode(case, name)?))
         }
-        ForkName::Pq => pq_is_not_a_fixture_fork("fork_choice"),
+        ForkName::Pq => Ok(fork_choice::Attestation::Pq(decode(case, name)?)),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -431,7 +432,7 @@ fn decode_attester_slashing(
         ForkName::Gloas | ForkName::Heze => {
             Ok(fork_choice::AttesterSlashing::Gloas(decode(case, name)?))
         }
-        ForkName::Pq => pq_is_not_a_fixture_fork("fork_choice"),
+        ForkName::Pq => Ok(fork_choice::AttesterSlashing::Pq(decode(case, name)?)),
         ForkName::Lean => lean_is_not_a_fixture_fork("fork_choice"),
     }
 }
@@ -659,6 +660,17 @@ fn apply_execution_step(
                 &[],
                 &ExecutionEngine::valid(),
             ),
+            step.valid,
+        );
+    }
+
+    if let Some(name) = &step.payload_attestation_message
+        && case.fork == ForkName::Pq
+    {
+        let ptc_message: pq::PayloadAttestationMessage = decode(case, name)?;
+        return expect_outcome(
+            name,
+            fork_choice::on_pq_payload_attestation_message(store, &ptc_message, config),
             step.valid,
         );
     }

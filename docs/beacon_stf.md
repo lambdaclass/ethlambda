@@ -1395,18 +1395,18 @@ Two things that arrangement has to be careful about:
 
 ## Status
 
-All nine forks, phase0 through heze, have containers, fork upgrades, state
+All ten forks, phase0 through PQ (`izar`), have containers, fork upgrades, state
 transitions, and epoch processing. At the pinned fixture release every case
 that is not ignored passes on both presets:
 
-| Command | Passed | Failed | Ignored | Heze passed | Heze ignored |
-|---------|--------|--------|---------|-------------|--------------|
-| `make test-beacon-mainnet` | 11,403 | 0 | 2,154 | 1,710 | 13 |
-| `make test-beacon-minimal` | 64,995 | 0 | 10,427 | 10,570 | 209 |
+| Command | Passed | Failed | Ignored | Heze passed | Heze ignored | PQ passed | PQ ignored |
+|---------|--------|--------|---------|-------------|--------------|-----------|------------|
+| `make test-beacon-mainnet` | 12,668 | 0 | 789 | 1,710 | 13 | 1,395 | 20 |
+| `make test-beacon-minimal` | 72,802 | 0 | 2,476 | 10,570 | 209 | 7,975 | 222 |
 
 These are the full target counts at `v1.7.2`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,799 spec
-cases, 1,010 state-transition `--lib` tests and 594 blockchain `--lib` tests.
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 11,034 spec
+cases, 1,037 state-transition `--lib` tests and 597 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
 ship for minimal alone. Its heze count is lower than at `v1.7.0-beta.6`, which
@@ -1415,15 +1415,15 @@ removes (#6001).
 
 Heze's 209 ignored minimal cases are 196 `fast_confirmation` cases with
 `bls_setting: 2` and 13 gossip skips. Its 13 ignored mainnet cases are the
-gossip skips. The other ignored cases are mostly PQ's (`izar`), of which 169
-run on minimal and 161 on mainnet (see below). Heze's `LightClient*` cases run: heze keeps gloas's light client
+gossip skips. PQ's are the same 196 and 12 gossip skips, and 14 more unsigned
+cases on minimal (8 on mainnet). Heze's `LightClient*` cases run: heze keeps gloas's light client
 containers.
 
 Minimal runs more cases because the release ships more fixtures for it, and it
 runs two runners mainnet does not. `genesis`'s `initialization` and `validity`:
 the release ships no mainnet `genesis` fixtures, so that whole runner is added
 to minimal runs only (`tests/beacon_spec/genesis.rs`). And `fast_confirmation`,
-from altair through heze, which the release likewise ships for minimal alone,
+from altair through PQ, which the release likewise ships for minimal alone,
 all of them ignored (see below). Three of the `light_client` runner's four
 handlers (`sync`, `update_ranking`, `data_collection`) are minimal-only too;
 `single_merkle_proof` ships for both.
@@ -1434,25 +1434,24 @@ the same tree as every other suite. The node validates the topics in
 ignored by name rather than left unmatched.
 
 Nothing is ignored for being unimplemented in the state transition or fork
-choice: `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, and every case through
-heze that is not ignored runs. The ignored cases are deliberate exclusions:
+choice: `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Pq`, and every case that is
+not ignored runs. The ignored cases are deliberate exclusions:
 
 - `networking/gossip_*` cases outside what the node validates: every fork's
   cases for topics it has no validator for (`IGNORED_HANDLERS`), cases from
-  forks a validated topic's rules do not cover (`validated_forks`: fulu,
-  gloas and heze for every validated topic except the four gloas-and-later
-  ones, and electra too for the four operation topics), and the vectors in
+  forks a validated topic's rules do not cover (`validated_forks`: fulu and
+  later for every validated topic except the four gloas-and-later ones, and
+  electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.2.
+  are not curve points: every `fast_confirmation` case at v1.7.2, and PQ's
+  unsigned `sanity`, `operations/attestation` and `transition` cases.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
-- PQ's (`izar`) cases outside `PQ_RUNNERS` (`tests/beacon_spec/mod.rs`):
-  `fork`, `transition`, `sanity`, `finality` and `random` run, less the ones
-  generated with BLS ignored; the other runners are not wired up for PQ yet,
-  and each of their handlers is named by a `fixture_forks/izar_not_wired`
-  trial.
+
+The Beacon API's attestation rewards refuse PQ, so PQ's `rewards` cases check
+the state transition's deltas only, and that the API still refuses.
 
 The release also changes the following rules:
 

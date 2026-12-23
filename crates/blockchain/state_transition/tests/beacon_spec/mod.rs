@@ -168,19 +168,27 @@ pub fn case_config(case: &Case) -> Config {
 /// right function, since that mapping is specific to each runner; only the gate
 /// is one line.
 ///
-/// PQ (the specification's Izar) is past it, although the pinned release ships
-/// an `izar` tree: only the runners in [`PQ_RUNNERS`] take its cases.
-pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Heze;
+/// PQ is the specification's Izar, whose cases sit under `izar`. Those generated
+/// with BLS ignored (`bls_setting: 2`) are ignored: see [`case_trial`].
+pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Pq;
 
-/// The runners that run PQ's (`izar`) cases: the ones that only drive the
-/// state transition, with no per-fork mapping of their own to write. A case
-/// generated with BLS ignored (`bls_setting: 2`) is ignored there too: its stub
-/// signatures would get it rejected whatever rule it is about.
-///
-/// The rest of the `izar` tree is not wired up yet. [`fixture_fork_trials`]
-/// names every handler left out as an ignored test, so the gap shows in the
-/// output.
-pub const PQ_RUNNERS: &[&str] = &["fork", "transition", "sanity", "finality", "random"];
+/// The runners that take PQ's (`izar`) cases: every one the release ships.
+/// [`fixture_fork_trials`] fails on a runner directory that is not here, so a
+/// new one cannot go unnoticed.
+pub const PQ_RUNNERS: &[&str] = &[
+    "epoch_processing",
+    "fast_confirmation",
+    "finality",
+    "fork",
+    "fork_choice",
+    "networking",
+    "operations",
+    "random",
+    "rewards",
+    "sanity",
+    "ssz_static",
+    "transition",
+];
 
 /// The root of the extracted fixture tree.
 ///
@@ -483,16 +491,16 @@ pub fn lean_is_not_a_fixture_fork(handler: &str) -> ! {
 
 /// Panics, naming the fixture handler [`ForkName::Pq`] reached.
 ///
-/// PQ parses as a fork, so its `izar` directory collects cases, but only the
-/// runners in [`PQ_RUNNERS`] run them: [`case_trial`] reports every other one
-/// as ignored, so no handler with such an arm runs one. Named arms rather than a catch-all, for
-/// the reason [`lean_is_not_a_fixture_fork`] gives.
+/// For the handlers PQ has no cases of, since it removes what they test (the
+/// eth1 deposit, the signed voluntary exit, the embedded execution payload).
+/// Named arms rather than a catch-all, for the reason
+/// [`lean_is_not_a_fixture_fork`] gives.
 #[cold]
 #[track_caller]
 pub fn pq_is_not_a_fixture_fork(handler: &str) -> ! {
     unreachable!(
         "ForkName::Pq reached the {handler} fixture handler; \
-         its runner is not in PQ_RUNNERS, so its cases are never run"
+         PQ removes what it tests, so the release should ship no such case"
     )
 }
 
@@ -537,19 +545,25 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
         })
         .collect();
 
-    // PQ's handlers no runner takes: a handler PQ adds is collected by nobody,
-    // so without this it would leave no trace.
-    for runner in read_dir_sorted(&fixture_root().join(preset()).join(ForkName::Pq.as_str())) {
-        let runner_name = runner.file_name().to_string_lossy().into_owned();
-        if PQ_RUNNERS.contains(&runner_name.as_str()) {
-            continue;
-        }
-        for handler in read_dir_sorted(&runner.path()) {
-            let handler_name = handler.file_name().to_string_lossy().into_owned();
-            let name = format!("fixture_forks/izar_not_wired/{runner_name}/{handler_name}");
-            trials.push(Trial::test(name, || Ok(())).with_ignored_flag(true));
-        }
-    }
+    // PQ's runner directories nobody takes: without this, a runner a release
+    // adds would leave no trace.
+    let unwired: Vec<String> = read_dir_sorted(&fixture_root().join(preset()).join("izar"))
+        .into_iter()
+        .map(|runner| runner.file_name().to_string_lossy().into_owned())
+        .filter(|runner| !PQ_RUNNERS.contains(&runner.as_str()))
+        .collect();
+    trials.push(Trial::test(
+        "fixture_forks/every_izar_runner_is_wired",
+        move || {
+            if unwired.is_empty() {
+                return Ok(());
+            }
+            Err(Failed::from(format!(
+                "the fixture release ships izar runners no runner here takes: {}",
+                unwired.join(", ")
+            )))
+        },
+    ));
 
     trials.push(Trial::test(
         "fixture_forks/every_directory_is_accounted_for",
@@ -584,8 +598,9 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 /// is repeated here.
 ///
 /// A case whose fork this crate does not implement is marked ignored rather than
-/// run, which is what [`Case::in_scope`] gates, and so is a PQ case of a
-/// runner outside [`PQ_RUNNERS`], or an unsigned one. The harness used to tally those
+/// run, which is what [`Case::in_scope`] gates, and so is an unsigned PQ case
+/// (`bls_setting: 2`): its stub signatures would get it rejected whatever rule
+/// it is about. The harness used to tally those
 /// itself and print the count; the test harness counts ignored tests already,
 /// and names each one, which is strictly more than the tally said.
 ///
@@ -596,10 +611,8 @@ pub fn case_trial(
     case: Case,
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
-    let wired_pq = case.fork == ForkName::Pq
-        && PQ_RUNNERS.contains(&runner)
-        && !fork_choice::bls_ignored(&case);
-    let ignored = !case.in_scope() && !wired_pq;
+    let unsigned_pq = case.fork == ForkName::Pq && fork_choice::bls_ignored(&case);
+    let ignored = !case.in_scope() || unsigned_pq;
     let name = format!("{runner}/{}", case.id());
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }

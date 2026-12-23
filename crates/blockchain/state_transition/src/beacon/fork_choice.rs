@@ -1850,6 +1850,17 @@ pub(crate) fn build_justified_balances(
     )
 }
 
+/// The validators whose latest messages the reference weights count: the
+/// active ones, or from PQ (EIP-8558) the core of the state's epoch
+/// (`get_fork_choice_indices`), as [`build_justified_balances`] counts them.
+fn fork_choice_indices(state: &BeaconState, epoch: Epoch) -> Result<Vec<ValidatorIndex>> {
+    if state.fork_name() == ForkName::Pq {
+        let set = pq_helpers::get_attesting_set(state, epoch)?;
+        return Ok(set.core.iter().copied().collect());
+    }
+    Ok(get_active_validator_indices(state, epoch))
+}
+
 /// The effective balance of every non-equivocating, active, unslashed
 /// validator in `state` whose latest vote descends through `root`: the
 /// attestation half of [`get_weight`], without the proposer boost.
@@ -1892,7 +1903,7 @@ pub fn get_attestation_score(
         .0;
 
     let mut attestation_score: Gwei = 0;
-    for validator_index in get_active_validator_indices(state, current_epoch) {
+    for validator_index in fork_choice_indices(state, current_epoch)? {
         let validator = state.validator(validator_index)?;
         if validator.slashed || store.is_equivocating(validator_index) {
             continue;
@@ -4453,7 +4464,7 @@ fn gloas_get_attestation_score(
 ) -> Result<Gwei> {
     let current_epoch = get_current_epoch(state);
     let mut attestation_score: Gwei = 0;
-    for validator_index in get_active_validator_indices(state, current_epoch) {
+    for validator_index in fork_choice_indices(state, current_epoch)? {
         let validator = state.validator(validator_index)?;
         if validator.slashed || store.is_equivocating(validator_index) {
             continue;

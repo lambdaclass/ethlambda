@@ -677,8 +677,7 @@ are its own.
   `Config`, and a block imported while enforcement was off stays imported after
   a restart with it on.
 - **Spec tests:** the harnesses run with enforcement on, as the node does; the
-  `v1.7.2` vectors cover gloas's and heze's half. Izar's fork choice and gossip
-  vectors are not wired up yet, so its half is covered by unit tests alone.
+  `v1.7.2` vectors cover gloas's, heze's and Izar's halves.
 - **Unknown parent:** the `beacon_block` rule runs right after the seen check,
   as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
   unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid

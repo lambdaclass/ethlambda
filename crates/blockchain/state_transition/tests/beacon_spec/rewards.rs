@@ -58,9 +58,10 @@ use ethlambda_state_transition::beacon::helpers::altair as altair_helpers;
 use ethlambda_state_transition::beacon::preset;
 use ethlambda_state_transition::beacon::primitives::{Gwei, ValidatorIndex};
 use ethlambda_state_transition::beacon::rewards::{
-    AttestationRewardComponents, EpochRewardSnapshot,
+    AttestationRewardComponents, EpochRewardSnapshot, RewardsError,
     compute_attestation_rewards_from_pre_epoch_state,
 };
+use ethlambda_state_transition::beacon::stf::epoch::pq as pq_epoch;
 use ethlambda_state_transition::beacon::stf::epoch::{
     get_matching_source_attestations, get_unslashed_attesting_indices, rewards,
 };
@@ -69,7 +70,7 @@ use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::SszList;
 use libtest_mimic::Trial;
 
-use super::{collect_all_handlers, lean_is_not_a_fixture_fork, pq_is_not_a_fixture_fork, preset};
+use super::{collect_all_handlers, lean_is_not_a_fixture_fork, preset};
 
 /// One component's reward and penalty per validator, as the fixtures encode it.
 ///
@@ -178,7 +179,26 @@ fn components(
                 altair_helpers::get_inactivity_penalty_deltas(state, config),
             ),
         ],
-        ForkName::Pq => pq_is_not_a_fixture_fork("rewards"),
+        // PQ scales the flag rewards for the orbit and pays only the attesting
+        // sets (EIP-8558), so both functions are its own; the files are the same.
+        ForkName::Pq => vec![
+            (
+                "source_deltas",
+                pq_epoch::get_flag_index_deltas(state, TIMELY_SOURCE_FLAG_INDEX),
+            ),
+            (
+                "target_deltas",
+                pq_epoch::get_flag_index_deltas(state, TIMELY_TARGET_FLAG_INDEX),
+            ),
+            (
+                "head_deltas",
+                pq_epoch::get_flag_index_deltas(state, TIMELY_HEAD_FLAG_INDEX),
+            ),
+            (
+                "inactivity_penalty_deltas",
+                pq_epoch::get_inactivity_penalty_deltas(state, config),
+            ),
+        ],
         ForkName::Lean => lean_is_not_a_fixture_fork("rewards"),
     };
 
@@ -348,6 +368,16 @@ pub fn trials() -> Vec<Trial> {
                 fixture.push((name, expected));
             }
 
+            // The Beacon API's attestation rewards do not cover PQ yet: they
+            // refuse the fork. Asserted, so that support cannot land without
+            // being compared here.
+            if case.fork == ForkName::Pq {
+                return match compute_attestation_rewards_from_pre_epoch_state(&state, &config) {
+                    Err(RewardsError::UnsupportedFork { .. }) => Ok(()),
+                    Err(err) => Err(format!("reward snapshot: {err}")),
+                    Ok(_) => Err("the snapshot covers PQ now: compare it here".to_string()),
+                };
+            }
             compare_snapshot(&state, &config, &fixture)
         }));
     }
