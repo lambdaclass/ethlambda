@@ -273,6 +273,21 @@ const _: () = assert!(
 /// `lean_beacon_gossip_validation_seconds` has data from a follower.
 const GOSSIP_VALIDATION_PERMITS: usize = 128;
 
+/// How many gossiped data column sidecars may be waiting for their stateful
+/// checks or in them. They are checked in batches ([`beacon::batched`]) by a
+/// few workers, so this bounds what waits, not what runs: four blocks' worth
+/// for a node that custodies every column, at up to about 45 KiB each with 21
+/// blobs. One arriving with none free goes on to the chain checks instead (see
+/// [`beacon::verdict::spawn_stateful_checks`]).
+const COLUMN_VALIDATION_PERMITS: usize = 512;
+
+/// How many `sync_committee_{subnet_id}` messages may be waiting for their
+/// stateful checks or in them. Like [`COLUMN_VALIDATION_PERMITS`], a bound on
+/// what waits: the committee's 512 members all send at about the same moment,
+/// so a pool smaller than that drops honest messages on a node subscribed to
+/// every subnet. Four committees' worth.
+const SYNC_MESSAGE_VALIDATION_PERMITS: usize = 2048;
+
 /// How many blocking threads the chain checks of fetched and parked data
 /// column sidecars, and of fetched execution payload envelopes, may occupy at
 /// once (see [`beacon::column_checks`] and [`beacon::envelope_checks`]). A
@@ -346,8 +361,8 @@ const BUILDER_VALIDATION_PERMITS: usize = 32;
 /// gossiped by many peers and packed by the next proposer that has it.
 const ATTESTER_SLASHING_VALIDATION_PERMITS: usize = 2;
 
-/// How many `sync_committee_{subnet_id}` and
-/// `sync_committee_contribution_and_proof` stateful checks may run at once.
+/// How many `sync_committee_contribution_and_proof` stateful checks may run at
+/// once. The messages have [`SYNC_MESSAGE_VALIDATION_PERMITS`].
 ///
 /// A pool of its own: the sync committee's burst comes a third of the way into
 /// the slot, where the attestations' does, so sharing
@@ -1913,6 +1928,13 @@ impl P2P {
                 SEEN_SYNC_DATA_CAPACITY,
             )
             .with_shared_pool(sync_committee_pool.clone()),
+            column_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::COLUMN_VALIDATION_PERMITS,
+            )),
+            sync_message_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SYNC_MESSAGE_VALIDATION_PERMITS,
+            )),
+            batched_checks: Default::default(),
             gossip_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 GOSSIP_VALIDATION_PERMITS,
             )),
@@ -2198,9 +2220,17 @@ pub struct P2PServer {
     /// the bits seen for `(slot, root, subcommittee)`. Beside the pool's
     /// record, like [`Self::seen_sync_messages`].
     pub(crate) seen_sync_contributions: SeenSyncContributions,
-    /// Permits for block and column stateful gossip checks in flight on
+    /// Permits for block and envelope stateful gossip checks in flight on
     /// blocking threads.
     pub(crate) gossip_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for data columns waiting for their stateful gossip checks or in
+    /// them; see [`COLUMN_VALIDATION_PERMITS`].
+    pub(crate) column_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for sync committee messages waiting for their stateful gossip
+    /// checks or in them; see [`SYNC_MESSAGE_VALIDATION_PERMITS`].
+    pub(crate) sync_message_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// The queues those two kinds are checked through, many at a time.
+    pub(crate) batched_checks: beacon::batched::BatchedChecks,
     /// Permits for data column chain checks in flight on blocking threads.
     pub(crate) column_check_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for beacon by-root answers being hashed on blocking threads;
@@ -2214,9 +2244,9 @@ pub struct P2PServer {
     /// Permits for batches of parked votes checked again once their block's
     /// post-state is ready. See [`RECHECK_PERMITS`].
     pub(crate) recheck_permits: Arc<tokio::sync::Semaphore>,
-    /// Permits for sync committee message and contribution stateful gossip
-    /// checks in flight on blocking threads. Separate from the other two
-    /// pools; see [`SYNC_VALIDATION_PERMITS`].
+    /// Permits for sync committee contribution stateful gossip checks in
+    /// flight on blocking threads. Separate from the other pools; see
+    /// [`SYNC_VALIDATION_PERMITS`].
     pub(crate) sync_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted `payload_attestation_message` votes, shared with the Beacon
@@ -4976,6 +5006,13 @@ pub(crate) mod test_support {
                     crate::seen_attestations_capacity(backbone_attestation_subnets),
                 ),
             seen_operations: Default::default(),
+            column_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::COLUMN_VALIDATION_PERMITS,
+            )),
+            sync_message_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SYNC_MESSAGE_VALIDATION_PERMITS,
+            )),
+            batched_checks: Default::default(),
             gossip_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::GOSSIP_VALIDATION_PERMITS,
             )),

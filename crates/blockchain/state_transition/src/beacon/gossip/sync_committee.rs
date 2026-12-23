@@ -26,7 +26,7 @@ use std::sync::MutexGuard;
 use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
-use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow, settle};
 use super::{IgnoreReason, Outcome, RejectReason, is_current_slot};
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -415,6 +415,49 @@ pub fn message_stateful_checks(
 ) -> Result<Vec<(u64, usize)>, Outcome> {
     let state = head_state(store)?;
     check_message(&state, &store.config(), message, Some(subnet_id))
+}
+
+/// [`message_stateful_checks`] over several messages, each with the subnet it
+/// came on: the same verdicts, in order, from one read of the head state and
+/// one signature batch ([`settle`]). For the gossip queue, since a slot's
+/// messages all arrive at about the same moment.
+pub fn message_stateful_checks_batch(
+    store: &Store,
+    messages: &[(&SyncCommitteeMessage, u64)],
+) -> Vec<Result<Vec<(u64, usize)>, Outcome>> {
+    let state = match head_state(store) {
+        Ok(state) => state,
+        Err(outcome) => return vec![Err(outcome); messages.len()],
+    };
+    let config = store.config();
+    // The signature is the rule's one check and its last, so an `Err` here is
+    // the exact verdict, an undecodable signature's included.
+    let mut unverified = Vec::with_capacity(messages.len());
+    let refused: Vec<Option<Outcome>> = messages
+        .iter()
+        .map(|&(message, subnet_id)| {
+            let mut signatures = Collect::default();
+            let subnet_id = Some(subnet_id);
+            match check_message_with(&state, &config, message, subnet_id, &mut signatures) {
+                Ok(seats) => {
+                    unverified.push(signatures.hold(seats));
+                    None
+                }
+                Err(outcome) => Some(outcome),
+            }
+        })
+        .collect();
+    let mut settled = settle(unverified).into_iter();
+    refused
+        .into_iter()
+        .map(|refused| match refused {
+            Some(outcome) => Err(outcome),
+            // One answer per message held, in order.
+            None => settled
+                .next()
+                .unwrap_or(Err(Outcome::Ignore(IgnoreReason::Internal))),
+        })
+        .collect()
 }
 
 /// The state-dependent rules for one message. With `subnet_id`, the seats kept
@@ -854,6 +897,52 @@ mod tests {
         assert_eq!(
             message_stateful_checks(&store, &message_from(0, 0), 0),
             Err(Outcome::Ignore(IgnoreReason::StateUnavailable))
+        );
+    }
+
+    /// Every way a message can end, judged together: each gets the verdict it
+    /// gets alone, the good ones accepted beside a forged one.
+    #[test]
+    fn a_batch_gives_each_message_the_verdict_it_gets_alone() {
+        let (store, _) = store_with_head();
+        let mut undecodable = message_from(4, 4);
+        undecodable.signature = BlsSignature([0xff; 96]);
+        let mut unknown = message_from(5, 5);
+        unknown.validator_index = 100_000;
+        let messages = [
+            (message_from(1, 1), subnet_of(1)),
+            // Signed by someone else.
+            (message_from(2, 3), subnet_of(2)),
+            (message_from(3, 3), (subnet_of(3) + 1) % 4),
+            (undecodable, subnet_of(4)),
+            (unknown, 0),
+            (message_from(6, 6), subnet_of(6)),
+        ];
+        let batch: Vec<_> = messages
+            .iter()
+            .map(|(message, on)| (message, *on))
+            .collect();
+        let together = message_stateful_checks_batch(&store, &batch);
+        let alone: Vec<_> = messages
+            .iter()
+            .map(|(message, on)| message_stateful_checks(&store, message, *on))
+            .collect();
+        assert_eq!(together, alone);
+        let bad_signature = Err(Outcome::Reject(RejectReason::BadSignature));
+        assert!(together[0].is_ok() && together[5].is_ok());
+        assert_eq!(together[1], bad_signature);
+        assert_eq!(together[2], Err(Outcome::Reject(RejectReason::WrongSubnet)));
+        assert_eq!(together[3], bad_signature);
+        assert_eq!(
+            together[4],
+            Err(Outcome::Reject(RejectReason::UnknownValidator))
+        );
+
+        // With no head state to read, every one of them is.
+        let no_state = super::super::test_support::store(0);
+        assert_eq!(
+            message_stateful_checks_batch(&no_state, &batch),
+            vec![Err(Outcome::Ignore(IgnoreReason::StateUnavailable)); batch.len()]
         );
     }
 

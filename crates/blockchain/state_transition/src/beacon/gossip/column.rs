@@ -98,6 +98,85 @@ pub fn cheap_checks(
 /// storage, so a bad proof costs this path no cold read. The chain checks are
 /// the ones that may rebuild a parent state, and bound how many at once.
 pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
+    match fulu_before_kzg(store, sidecar) {
+        Err(outcome) => outcome,
+        Ok(if_proven) => after_kzg(
+            &fork_choice::ColumnCells {
+                index: sidecar.index,
+                column: &sidecar.column,
+                commitments: &sidecar.kzg_commitments,
+                proofs: &sidecar.kzg_proofs,
+            },
+            if_proven,
+        ),
+    }
+}
+
+/// [`stateful_checks`] or [`stateful_checks_gloas`], by fork, over several
+/// sidecars: each gets the verdict it would get alone, in order.
+///
+/// What several of them share is done once: one lookup (and decode) of a gloas
+/// block however many of its columns are here, and one KZG batch over every
+/// sidecar that reaches its proofs, whichever block it is of, with a failed
+/// batch checked again column by column ([`proofs_hold`]). For the gossip
+/// queue, which takes at most [`KZG_BATCH_COLUMNS`] at a time.
+pub fn stateful_checks_batch(store: &Store, sidecars: &[&AnyDataColumnSidecar]) -> Vec<Outcome> {
+    let mut blocks: HashMap<Root, Result<GloasBlock, Outcome>> = HashMap::new();
+    for sidecar in sidecars {
+        if let AnyDataColumnSidecar::Gloas(sidecar) = sidecar {
+            let root = sidecar.beacon_block_root;
+            blocks
+                .entry(root)
+                .or_insert_with(|| gloas_block(store, &root));
+        }
+    }
+    // The cells to prove and the verdict they lead to, or the verdict of the
+    // rules before them.
+    let mut cells = Vec::with_capacity(sidecars.len());
+    let before_kzg: Vec<Result<Outcome, Outcome>> = sidecars
+        .iter()
+        .map(|sidecar| {
+            let (commitments, if_proven): (&[KzgCommitment], Outcome) = match sidecar {
+                AnyDataColumnSidecar::Fulu(sidecar) => {
+                    let if_proven = fulu_before_kzg(store, sidecar)?;
+                    (&sidecar.kzg_commitments, if_proven)
+                }
+                AnyDataColumnSidecar::Gloas(sidecar) => {
+                    let block = blocks
+                        .get(&sidecar.beacon_block_root)
+                        .ok_or(Outcome::Ignore(IgnoreReason::Internal))?;
+                    (gloas_before_kzg(sidecar, block)?, Outcome::Accept)
+                }
+            };
+            cells.push(ColumnRef::from(*sidecar).cells(commitments));
+            Ok(if_proven)
+        })
+        .collect();
+    let mut proven = proofs_hold(&cells).into_iter();
+    before_kzg
+        .into_iter()
+        .map(|before| match before {
+            Err(outcome) => outcome,
+            // One answer per `Ok`, in order: `cells` was filled beside it.
+            Ok(if_proven) if proven.next() == Some(true) => if_proven,
+            Ok(_) => Outcome::Reject(RejectReason::Kzg),
+        })
+        .collect()
+}
+
+/// `if_proven` when `cells` match their commitments and proofs.
+fn after_kzg(cells: &fork_choice::ColumnCells<'_>, if_proven: Outcome) -> Outcome {
+    // [REJECT] Every cell matches its commitment and proof.
+    if proof_holds(cells) {
+        if_proven
+    } else {
+        Outcome::Reject(RejectReason::Kzg)
+    }
+}
+
+/// Every rule of [`stateful_checks`] but the KZG proofs. An `Err` is the
+/// verdict whatever the proofs say; an `Ok` is the verdict if they hold.
+fn fulu_before_kzg(store: &Store, sidecar: &DataColumnSidecar) -> Result<Outcome, Outcome> {
     let signed_header = &sidecar.signed_block_header;
     let header = &signed_header.message;
     let parent_known = store.has_block(&header.parent_root);
@@ -118,35 +197,24 @@ pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
         } else {
             QueueReason::ParentUnknown
         };
-        return match recent_signature(store, signed_header) {
+        return Err(match recent_signature(store, signed_header) {
             RecentSignature::Verified => Outcome::Queue(reason),
             RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
             RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
-        };
+        });
     };
-    if let Err(outcome) =
-        judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Queue)
-    {
-        return outcome;
-    }
+    judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Queue)?;
     // [REJECT] The commitments are the ones the block committed to.
     if !fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar) {
-        return Outcome::Reject(RejectReason::InclusionProof);
-    }
-    // [REJECT] Every cell matches its commitment and proof.
-    let kzg = {
-        let _timing = metrics::time_data_column_kzg_verify();
-        fork_choice::verify_data_column_sidecar_kzg_proofs(sidecar)
-    };
-    if !matches!(kzg, Ok(true)) {
-        return Outcome::Reject(RejectReason::Kzg);
+        return Err(Outcome::Reject(RejectReason::InclusionProof));
     }
     // [IGNORE] The sidecar's slot is outside the parent state's proposer
-    // lookahead window (MAY queue).
-    if let Err(outcome) = lookahead_covers(&parent_state, header.slot) {
-        return outcome;
-    }
-    Outcome::Accept
+    // lookahead window (MAY queue). Only once the proofs hold: a sidecar whose
+    // proofs fail is a REJECT whatever its slot.
+    Ok(match lookahead_covers(&parent_state, header.slot) {
+        Ok(()) => Outcome::Accept,
+        Err(outcome) => outcome,
+    })
 }
 
 /// What the chain may do with a sidecar [`chain_checks`] judged.
@@ -606,6 +674,16 @@ pub struct PendingKzg {
 }
 
 impl PendingKzg {
+    /// The verdict, given whether the proofs verified.
+    fn verdict(&self, proven: bool) -> ChainVerdict {
+        // [REJECT] Every cell matches its commitment and proof.
+        if proven {
+            self.proven()
+        } else {
+            ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg))
+        }
+    }
+
     /// The verdict of a sidecar whose proofs verified.
     fn proven(&self) -> ChainVerdict {
         match self.awaits_parent {
@@ -659,16 +737,40 @@ pub fn kzg_verdict(sidecar: &AnyDataColumnSidecar, pending: &PendingKzg) -> Chai
 }
 
 fn kzg_verdict_ref(sidecar: &ColumnRef<'_>, pending: &PendingKzg) -> ChainVerdict {
-    let kzg = {
-        let _timing = metrics::time_data_column_kzg_verify();
-        fork_choice::verify_column_cells_batch(&[sidecar.cells(&pending.commitments)])
-    };
-    // [REJECT] Every cell matches its commitment and proof.
-    if matches!(kzg, Ok(true)) {
-        pending.proven()
-    } else {
-        ChainVerdict::Drop(Outcome::Reject(RejectReason::Kzg))
+    pending.verdict(proof_holds(&sidecar.cells(&pending.commitments)))
+}
+
+/// Whether `cells` verify against their commitments and proofs, on their own.
+fn proof_holds(cells: &fork_choice::ColumnCells<'_>) -> bool {
+    let _timing = metrics::time_data_column_kzg_verify();
+    matches!(
+        fork_choice::verify_column_cells_batch(std::slice::from_ref(cells)),
+        Ok(true)
+    )
+}
+
+/// [`proof_holds`] for each of `columns`, in order, from one
+/// `verify_cell_kzg_proof_batch` call over all their cells.
+///
+/// When that call fails it cannot say which column is at fault, so each is
+/// verified again on its own: the answers are always what each column would
+/// get alone.
+fn proofs_hold(columns: &[fork_choice::ColumnCells<'_>]) -> Vec<bool> {
+    match columns {
+        // Nothing to verify, and nothing to time: an empty call must not add
+        // an observation to the KZG histogram.
+        [] => return Vec::new(),
+        [only] => return vec![proof_holds(only)],
+        _ => {}
     }
+    let batch = {
+        let _timing = metrics::time_data_column_kzg_verify();
+        fork_choice::verify_column_cells_batch(columns)
+    };
+    if matches!(batch, Ok(true)) {
+        return vec![true; columns.len()];
+    }
+    columns.iter().map(proof_holds).collect()
 }
 
 /// The KZG verdicts of several pending sidecars, one per entry and in order,
@@ -685,29 +787,16 @@ fn kzg_verdict_ref(sidecar: &ColumnRef<'_>, pending: &PendingKzg) -> ChainVerdic
 /// sidecar. How many go in one call is the caller's to bound, since the
 /// cells are copied into it and a failed batch is re-run one by one.
 pub fn kzg_verdicts(items: &[(&AnyDataColumnSidecar, &PendingKzg)]) -> Vec<ChainVerdict> {
-    match items {
-        // Nothing to verify, and nothing to time: an empty call must not add
-        // an observation to the KZG histogram.
-        [] => return Vec::new(),
-        [(sidecar, pending)] => return vec![kzg_verdict(sidecar, pending)],
-        _ => {}
-    }
     let refs: Vec<ColumnRef<'_>> = items.iter().map(|(sidecar, _)| (*sidecar).into()).collect();
     let columns: Vec<fork_choice::ColumnCells<'_>> = refs
         .iter()
         .zip(items)
         .map(|(sidecar, (_, pending))| sidecar.cells(&pending.commitments))
         .collect();
-    let batch = {
-        let _timing = metrics::time_data_column_kzg_verify();
-        fork_choice::verify_column_cells_batch(&columns)
-    };
-    if matches!(batch, Ok(true)) {
-        return items.iter().map(|(_, pending)| pending.proven()).collect();
-    }
-    refs.iter()
-        .zip(items)
-        .map(|(sidecar, (_, pending))| kzg_verdict_ref(sidecar, pending))
+    items
+        .iter()
+        .zip(proofs_hold(&columns))
+        .map(|((_, pending), proven)| pending.verdict(proven))
         .collect()
 }
 
@@ -996,14 +1085,13 @@ pub fn stateful_checks_gloas(store: &Store, sidecar: &gloas::DataColumnSidecar) 
         Err(outcome) => return outcome,
     };
     // [REJECT] The sidecar's column data passes KZG verification.
-    let kzg = {
-        let _timing = metrics::time_data_column_kzg_verify();
-        fork_choice::gloas_verify_data_column_sidecar_kzg_proofs(sidecar, kzg_commitments)
+    let cells = fork_choice::ColumnCells {
+        index: sidecar.index,
+        column: &sidecar.column,
+        commitments: kzg_commitments,
+        proofs: &sidecar.kzg_proofs,
     };
-    if !matches!(kzg, Ok(true)) {
-        return Outcome::Reject(RejectReason::Kzg);
-    }
-    Outcome::Accept
+    after_kzg(&cells, Outcome::Accept)
 }
 
 /// What a gloas sidecar's rules read of the block it names: its slot, and the
@@ -3028,6 +3116,19 @@ mod tests {
         );
         // The block's own signature, and the other validator's.
         assert_eq!(prechecks.headers.len(), 2);
+
+        // Gossip's batch gives each the verdict gossip gives it alone too.
+        let refs: Vec<_> = group.iter().collect();
+        let gossip_alone: Vec<Outcome> = group
+            .iter()
+            .map(|sidecar| match sidecar {
+                AnyDataColumnSidecar::Fulu(sidecar) => stateful_checks(&store, sidecar),
+                AnyDataColumnSidecar::Gloas(_) => unreachable!("a fulu group"),
+            })
+            .collect();
+        assert_eq!(stateful_checks_batch(&store, &refs), gossip_alone);
+        assert_eq!(gossip_alone[0], Outcome::Accept);
+        assert_eq!(gossip_alone[6], Outcome::Reject(RejectReason::Kzg));
     }
 
     /// A gloas group: the block it names is looked up and decoded once, each
@@ -3113,6 +3214,26 @@ mod tests {
             .map(|sidecar| chain_checks_for(&store, sidecar, now))
             .collect();
         assert_eq!(together, alone);
+
+        // Gossip's batch, with a sidecar of a block not seen yet among them.
+        let unknown = AnyDataColumnSidecar::Gloas(gloas_sidecar(slot, 3));
+        let mixed = [&group[0], &unknown, &group[1], &group[2]];
+        let verdicts = stateful_checks_batch(&store, &mixed);
+        assert_eq!(
+            verdicts,
+            vec![
+                Outcome::Accept,
+                Outcome::Queue(QueueReason::BlockUnknown),
+                Outcome::Reject(RejectReason::Kzg),
+                Outcome::Accept,
+            ]
+        );
+        let alone = mixed.map(|sidecar| match sidecar {
+            AnyDataColumnSidecar::Gloas(sidecar) => stateful_checks_gloas(&store, sidecar),
+            AnyDataColumnSidecar::Fulu(_) => unreachable!("a gloas group"),
+        });
+        assert_eq!(verdicts, alone);
+        assert!(stateful_checks_batch(&store, &[]).is_empty());
     }
 
     /// Prints the time of one batch over `k` columns against `k` separate
