@@ -162,6 +162,7 @@ tests::a_commit_mismatch_is_all_the_flag_lets_pass
 tests::a_declared_binary_path_is_normalized_or_refused
 tests::a_declared_binary_target_resolves_to_its_path
 tests::a_discovered_binary_target_has_only_its_own_sources
+tests::a_doc_comment_starting_with_a_comment_refuses_the_file
 tests::a_fifo_or_a_directory_is_refused_without_blocking
 tests::a_forbidden_word_starts_at_an_identifier_s_first_character
 tests::a_library_target_is_the_one_its_manifest_gives
@@ -181,7 +182,9 @@ tests::a_symbolic_link_is_refused_even_to_identical_bytes
 tests::a_test_is_found_only_in_its_own_inline_module
 tests::a_test_target_selects_its_own_binary
 tests::an_escaped_identifier_refuses_the_file
+tests::an_exit_command_refuses_the_file
 tests::an_inline_modules_path_is_its_directory
+tests::an_interpolating_form_after_a_number_s_point_refuses_the_file
 tests::an_invariant_names_one_of_the_three_chains
 tests::an_opener_glued_to_a_token_refuses_the_file
 tests::autobins_false_leaves_only_the_declared_binary_targets
@@ -220,7 +223,7 @@ stf_block_fuzz
 stf_forkchoice_diff
 "
 # How many tests scripts/test_check_ethlib_diff.py holds, for the same reason.
-ETHLIB_SCRIPT_TESTS=85
+ETHLIB_SCRIPT_TESTS=89
 
 # Fail unless the tests `cargo test ... -- --list` prints (its arguments) are
 # exactly the names in $2. Prints how many there are.

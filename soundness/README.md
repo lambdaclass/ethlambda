@@ -44,7 +44,7 @@ order:
 | Feature graph | `cargo tree -e features` on this crate | this crate lifts prost's or serde_json's nesting limit |
 | Roadmap sync | `soundness-registry check-roadmap` | `ROADMAP.md`'s registry table disagrees with `invariants.toml` |
 | Changelog sync | `soundness-registry check-changelog CHANGELOG.md S0 S1 S2` | one of `CHANGELOG.md`'s milestone tables misses an enforced invariant of its milestone, names another, or gives one another chain, or a milestone with enforced invariants is not checked |
-| EthLib references and vectors | `scripts/test_check_ethlib_diff.py`, `scripts/check_ethlib_diff.py`; with `ETHLIB_ROOT` also `soundness-registry check-ethlib --ethlib-root "$ETHLIB_ROOT"` and the script's `--ethlib-root` | the script's own tests fail, or not exactly as many ran as `verify.sh` names, none skipped; a vector in `ethlib_vectors.txt` breaks the file's schema (an unknown component or field, a repeated or missing one, not exactly one answer, a value out of its form, more update participants than the preset's sync committee seats) or its coverage (a component without vectors, a light client fork or execution gindex constant without exactly one row, a preset without update ranking vectors), disagrees with the transliterated EthLib definitions, or names a reason for a difference that is not defined, does not fit its inputs, or comes with an `ethlambda_` answer equal to EthLib's; with a checkout, the manifest is malformed (checked before anything in the checkout is read), its `HEAD` is not the pinned commit (`ETHLIB_ALLOW_COMMIT_MISMATCH=1` warns instead), a file read is not a regular file reached through no symbolic link and byte for byte its blob at the pinned commit, a reference does not name one declaration of its kind not marked private, a referenced file holds `sorry`, `axiom`, `native_decide` or another word that takes what Lean's kernel did not check outside its comments and literal text, or syntax the scan does not read as Lean does, a transliterated definition, ordering instance or pinned value changed or cannot be read, or EthLib's own anchor vectors disagree. Without `ETHLIB_ROOT` that half is reported as not run: `--structural` still passes, and `--full` refuses to start |
+| EthLib references and vectors | `scripts/test_check_ethlib_diff.py`, `scripts/check_ethlib_diff.py`; with `ETHLIB_ROOT` also `soundness-registry check-ethlib --ethlib-root "$ETHLIB_ROOT"` and the script's `--ethlib-root` | the script's own tests fail, or not exactly as many ran as `verify.sh` names, none skipped; a vector in `ethlib_vectors.txt` breaks the file's schema (an unknown component or field, a repeated or missing one, not exactly one answer, a value out of its form, more update participants than the preset's sync committee seats) or its coverage (a component without vectors, a light client fork or execution gindex constant without exactly one row, a preset without update ranking vectors), disagrees with the transliterated EthLib definitions, or names a reason for a difference that is not defined, does not fit its inputs, or comes with an `ethlambda_` answer equal to EthLib's; with a checkout, the manifest is malformed (checked before anything in the checkout is read), its `HEAD` is not the pinned commit (`ETHLIB_ALLOW_COMMIT_MISMATCH=1` warns instead), a file read is not a regular file reached through no symbolic link and byte for byte its blob at the pinned commit, a reference does not name one declaration of its kind not marked private, a file read for Lean text holds `sorry`, `axiom`, `native_decide` or another word that takes what Lean's kernel did not check outside its comments and literal text, or syntax the scan does not read as Lean does, a transliterated definition, ordering instance or pinned value changed or cannot be read, or EthLib's own anchor vectors disagree. Without `ETHLIB_ROOT` that half is reported as not run: `--structural` still passes, and `--full` refuses to start |
 | Spec refs | `.github/scripts/check_specrefs.py` | a `spec-ref:` anchor no longer resolves (`SKIP_SPEC_REFS=1` skips it, reported as skipped, outside `--full` only) |
 | Invariant tests | `cargo test -p <crate> <target> -- --exact <names>` per group, then the update ranking vector test under `--features preset-minimal` | a registered test is missing, filtered out or failing, or the minimal preset's ranking vectors fail |
 | Fuzz corpus replay | `cargo test --manifest-path fuzz/Cargo.toml --test corpus_replay`, exactly the tests `verify.sh` lists | a committed fuzz seed regressed |
@@ -143,7 +143,9 @@ name it, and a sentence saying what it states. Three checks hold it:
   comments and literal text: an unproved step (`sorry`, `sorryAx`, `admit`,
   and `stop`, which is `repeat sorry`), an assumption (`axiom`, and the
   tactics that take compiled code's answer as one: `native_decide`,
-  `decide`'s `native` option, `bv_decide`, `bv_decide?` and `bv_check`) or a
+  `decide`'s `native` option, `bv_decide`, `bv_decide?` and `bv_check`, with
+  the axioms `ofReduceBool`, `ofReduceNat` and `trustCompiler` of earlier
+  versions, which 4.36 does not define) or a
   `debug.` option that puts `sorry` for a proof or skips the kernel
   (`byAsSorry`, `proofAsSorry`, `terminalTacticsAsSorry`, `skipKernelTC`). A
   word is refused whatever it names, so a variable called `stop` is too. The
@@ -172,7 +174,18 @@ name it, and a sentence saying what it states. Three checks hold it:
   so `x--y` and `(/- c -/ x)` are refused too; and a name glued to a number,
   which Lean reads as two tokens (`0x1sorry`), with every number but a
   decimal or `0x` one. After such a `--` or `/-` the scan reads on as code,
-  so it hides nothing. No file the checks read at the pin holds any of these.
+  so it hides nothing. Three other forms refuse the file. One is a doc comment
+  (`/--` or `/-!`) whose text starts with `--` or `/-`, after whitespace or
+  not: Lean 4.35 skips that as a comment of its own before it reads the text
+  and 4.36 does not, so the comment `/-- -- /-` opens ends at another `-/` in
+  each. Another is `#exit`, after which Lean reads nothing more of the file and
+  still exits 0, so a declaration there does not exist. The last is an
+  interpolating form right after a number's point (`1.s!"{x}"`): Lean refuses
+  it after a decimal number, and the scan would otherwise take it for a field,
+  as in `a.s!`. No file the checks read at the pin holds any of these.
+  `check_ethlib_diff.py` reads Lean text by the same rules and refuses the
+  same words and syntax in every file it reads a definition or a value from,
+  the seven that no reference names included.
   User-defined or imported
   macros taking `interpolatedStr` (a `syntax` or `macro` in the file itself
   or in a library it imports) are unknown to this source-level scanner,

@@ -1579,13 +1579,161 @@ end
         for source in (
             "/--/ sorry -/ def x := 1",
             "/-!/ sorry -/ def x := 1",
-            '/-- -- " -/ def x := 1',
+            '/-- - -- " -/ def x := 1',
             "/-",
             "def x := 1 /-/",
         ):
             self.assertEqual(checker.unsupported_syntax(source), [], source)
             self.assertNotIn("sorry", checker.code_only(source), source)
             self.assertEqual(len(checker.code_only(source)), len(source), source)
+
+    def test_a_doc_comment_starting_with_a_comment_refuses_the_file(self):
+        # Lean 4.35 compiles the first three with the `sorry` in them, and 4.36
+        # reads each of those as one comment to its end: 4.35 skips the `-- /-`
+        # after a doc comment's opener as a comment of its own. The two agree
+        # on every other doc comment, `/---` (the opener and a `-`) among them,
+        # and on a plain comment, whose `/-` is no token.
+        refused = [(1, checker.COMMENT_IN_DOC_COMMENT)]
+        for source in (
+            "/-- -- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/-! -- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/--\n-- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/--\r\n \t-- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/---- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/-- /- -/ -/\ntheorem t : 1 = 2 := sorry",
+            "/-! /- -/ -/\ntheorem t : 1 = 2 := sorry",
+            "/--/- -/ -/\ntheorem t : 1 = 2 := sorry",
+            '/-- -- " -/ def x := 1',
+            "/--\u00a0-- -/ def x := 1",
+            "/-- --",
+        ):
+            self.assertEqual(checker.unsupported_syntax(source), refused, source)
+        # On the line of its opener, inside an interpolation too, and once
+        # however many comments it nests.
+        self.assertEqual(
+            checker.unsupported_syntax('def x := s!"{\n/--\n/- /-- -- -/ -/ -/ y}"'),
+            [(2, checker.COMMENT_IN_DOC_COMMENT)],
+        )
+        self.assert_refused(
+            CONFIG.replace("end Config", "/-! -- a -/\nend Config"),
+            "line 15: a doc comment that starts with a comment marker (`/-- --`), which may end elsewhere "
+            "in Lean 4.35 than in 4.36, is not supported by the source-level scanner",
+        )
+        for source in (
+            "/-- doc -/",
+            "/-! module doc -/",
+            "/--doc -- /- nested -/ -/",
+            "/-!\n# Title\n-- a line\n-/",
+            "/-- - -- a list -/",
+            "/-- -/",
+            "/---/",
+            "/--- doc -/",
+            "/--",
+            "/- -- plain -/",
+            "/- /- plain -/ -/",
+            "/- /-- -- nested -/ -/",
+            "-- /-- -- text",
+        ):
+            self.assertEqual(checker.unsupported_syntax(source + "\n"), [], source)
+            self.assertEqual(checker.code_only(source + "\n").strip(), "", source)
+        self.assertEqual(checker.unsupported_syntax('def x := "/-- -- "'), [])
+
+    def test_an_exit_command_refuses_the_file(self):
+        # Lean 4.36 reads nothing after an `#exit`, and exits 0: a declaration
+        # there is none, whatever its text. The token ends where it does
+        # whatever is glued to it.
+        for source in (
+            "#exit",
+            "theorem a : 1 = 1 := rfl\n#exit\ntheorem t : 1 = 2 := garbage",
+            "theorem a : 1 = 1 := (rfl)#exit theorem t : 1 = 2 := garbage",
+            "theorem a : 1 = 1 := rfl\n  #exitfoo",
+        ):
+            line = 1 + source.count("\n", 0, source.index("#exit"))
+            self.assertEqual(checker.unsupported_syntax(source), [(line, checker.EXIT_COMMAND)], source)
+        self.assert_refused(
+            CONFIG.replace("end Config", "#exit\nend Config"),
+            "line 15: `#exit`, after which Lean reads nothing more of the file, is not supported by "
+            "the source-level scanner",
+        )
+        for source in ("-- #exit", "/-- see eip-8282#exit-requests -/", 'def x := "#exit"', "#eval exit"):
+            self.assertEqual(checker.unsupported_syntax(source), [], source)
+
+    def test_an_interpolating_form_after_a_number_s_point_refuses_the_file(self):
+        # Lean takes a decimal number's point with it and refuses a name right
+        # after the two, so an interpolating form there is no field, whose
+        # string would be a plain one.
+        for text in (
+            '1.s!"{sorry}"',
+            '1.m!"{sorry}"',
+            '1.f!"{sorry}"',
+            '1.dbg_trace "{sorry}"',
+            '1.println! "{sorry}"',
+            '1.trace[a] "{sorry}"',
+            '1.s! "{x}"',
+            '1_0.s!"{sorry}"',
+            '!1.s!"{sorry}"',
+            'f 1.5.s!"{sorry}"',
+            's!"{1.s!"{sorry}"}"',
+            # A field after a `0x` number or a field's index in Lean, refused
+            # all the same.
+            '0x1.s!"{sorry}"',
+            'a.1.s!"{sorry}"',
+        ):
+            found = checker.unsupported_syntax(f"def x := {text}")
+            self.assertEqual(found, [(1, checker.INTERPOLATING_AFTER_NUMBER)], text)
+        self.assert_refused(
+            CONFIG.replace("end Config", 'def x := 1.s!"a"\nend Config'),
+            "line 15: an interpolating form right after a number's point (`1.s!`) is not supported by "
+            "the source-level scanner",
+        )
+        # A field of a name that ends in a digit or a subscript, a longer
+        # name, a range, and a prefix apart from the number.
+        for text in (
+            'x1.s!"{y}"',
+            'h₁.dbg_trace "{y}"',
+            "a.1.s!x",
+            "a.1.length",
+            '1..s!"{y}"',
+            '1. s!"{y}"',
+            "1.5 + y",
+        ):
+            self.assertEqual(checker.unsupported_syntax(f"def x := {text}"), [], text)
+        # Apart from the number, the string is interpolated, as in Lean.
+        self.assertIn("sorry", checker.code_only('def x := f 1. s!"{sorry}"'))
+
+    def test_a_step_the_kernel_does_not_check_refuses_the_file(self):
+        # The script reads files the manifest does not name, which
+        # `check-ethlib` does not look in.
+        for text, word in (
+            ("theorem t : p := by sorry", "sorry"),
+            ("axiom t : p", "axiom"),
+            ("theorem t : p := by native_decide", "native_decide"),
+            ("theorem t : p := by bv_decide?", "bv_decide?"),
+            ("theorem t : p := Lean.ofReduceBool b true rfl", "ofReduceBool"),
+            ("theorem t : p := (ofReduceBool b true rfl)", "ofReduceBool"),
+            ("theorem t : p := Lean.ofReduceNat m n rfl", "ofReduceNat"),
+            ("def t : True := Lean.trustCompiler", "trustCompiler"),
+            ("def t : Bool := !sorry", "sorry"),
+            ('def t := s!"{sorry}"', "sorry"),
+        ):
+            self.assertEqual(checker.forbidden_tokens(f"\n{text}\n"), [(2, word)], text)
+            self.assert_refused(
+                CONFIG.replace("end Config", f"{text}\nend Config"),
+                f"line 15: `{word}` (a file read here must hold no unproved step, assumed axiom or "
+                "skipped kernel check)",
+            )
+        for word in checker.FORBIDDEN_TOKENS:
+            self.assertEqual(checker.forbidden_tokens(f"def x := a.{word}\n"), [(1, word)], word)
+        for text in (
+            "def x := 1 -- Lean.trustCompiler",
+            'def x := "sorry"',
+            "def ofReduceBoolean := trustCompilers",
+            "def sorry_free := ℘sorry",
+            "theorem t : p := by decide +kernel",
+        ):
+            self.assertEqual(checker.forbidden_tokens(text), [], text)
+            source = CONFIG.replace("end Config", f"{text}\nend Config")
+            self.assertEqual(checker.config_value(source, "minimal", "SAMPLES_PER_SLOT"), 8, text)
 
     def test_a_name_glued_to_a_number_refuses_the_file(self):
         # Lean ends a number at its last digit and reads what follows as

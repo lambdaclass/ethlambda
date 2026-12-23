@@ -42,7 +42,9 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   text: `sorry`, `sorryAx`, `admit`, `stop` (`repeat sorry`), `axiom`,
   `native_decide`, `native` (`decide +native`), `bv_decide`, `bv_decide?`,
   `bv_check` and the options `debug.skipKernelTC`, `debug.byAsSorry`,
-  `debug.proofAsSorry` and `debug.terminalTacticsAsSorry`; an interpolated
+  `debug.proofAsSorry` and `debug.terminalTacticsAsSorry`, and the axioms
+  `ofReduceBool`, `ofReduceNat` and `trustCompiler` of earlier versions, which
+  4.36 does not define; an interpolated
   string's `{...}` after `s!`, `m!` or `f!` is code, with whitespace or
   comments between the prefix and its string or a range's `..` or `...` before
   it too, while `panic!`'s and
@@ -60,7 +62,10 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   same), a `--`, `/-`, character literal or raw string right after anything
   but whitespace, a comment or a literal, which Lean may read as the end of
   the token before it (`{x : Int //-1 < x}`, `\/-1`, `x <--1`, `xs[i]'h'`),
-  and a name glued to a number, two tokens to Lean (`iterate 0x1sorry`); no
+  a name glued to a number, two tokens to Lean (`iterate 0x1sorry`), a doc
+  comment whose text starts with `--` or `/-` (`/-- -- /-`), which may end
+  elsewhere in Lean 4.35 than in 4.36, `#exit`, after which Lean reads nothing
+  more, and an interpolating form right after a number's point (`1.s!"{x}"`); no
   file the checks read at the pin uses any. A comment takes the character
   after its `/-`, so `/-/-/` is a whole one, a character literal is one of
   Lean's, and no identifier reaches back into a literal (`'a's!"{x}"`).
@@ -154,13 +159,16 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   `where` structure, any `,`. Brackets are paired by kind, so one closed by another kind's
   (`{ mainnet with Y := 1 ]`) refuses the declaration. A file holding an escaped identifier or an interpolating form
   `check-ethlib` refuses is refused before any declaration in it is looked
-  for, so no fingerprint or value is read from it. A string
+  for, so no fingerprint or value is read from it, and so is one holding any
+  other syntax or word `check-ethlib` refuses: seven of the 14 files the
+  script reads are named by no reference, so `check-ethlib` does not look for
+  a `sorry` in them. A string
   or character literal is read as text where it stands, only its contents
   blanked: a brace, comma
   or field inside one is not code, and one before or after the record or after
   a value, on its line or alone on the next (in column 0 too), is refused, not
   read as nothing. `scripts/test_check_ethlib_diff.py` holds the script to
-  what it refuses, and `verify.sh` fails unless all 85 of its tests ran, none
+  what it refuses, and `verify.sh` fails unless all 89 of its tests ran, none
   skipped.
 
 ### Differential results
@@ -278,11 +286,12 @@ On the clean commit `2a67d72c8325d96d481ffe8a882baf61d7fb035c`, parent
   by iterate 0x1sorry`.
 - Both scans were compared with Lean 4.36.0's own lexer (`tokenFn`,
   `whitespace`, `finishCommentBlock` and `interpolatedStrFn`, with the tokens
-  of `Lean` and `Std`) on 150000 texts put together at random from operators,
-  delimiters and these words. Lean read 74027 of them; the scans agreed with
-  each other on all of those, refused 19188, and on the 54839 others blanked
-  exactly Lean's comments and literals and found the forbidden word in each of
-  the 6774 that hold one. The comparison is not in the repository.
+  of `Lean` and `Std`) on 150,000 texts put together at random from operators,
+  delimiters and these words. Of those, Lean read 74,027. The scans agreed
+  with each other on all 74,027 and refused 19,188 of them; the remaining
+  54,839 were compared against Lean, with 0 misreads: on each the scans blanked
+  exactly Lean's comments and literals, and they found the forbidden word in
+  each of the 6,774 that hold one. The comparison is not in the repository.
 
 On the clean commit `3e87e60bc820435648262bd30ce833056fe62da3`, the same change
 on `61feea24` with 35 invariants and 291 patches:
@@ -296,6 +305,24 @@ on `61feea24` with 35 invariants and 291 patches:
   changes.
 - The two patches were not run again: #1161 changes no file that `PEER-002` or
   `DA-003` covers.
+
+For the refusals added after that commit (a doc comment that starts with a
+comment marker, `#exit`, an interpolating form after a number's point,
+`ofReduceBool`, `ofReduceNat` and `trustCompiler`, and every forbidden word in
+the files the script reads):
+
+- `cargo test --manifest-path soundness/Cargo.toml` passed 45 of 45 tests (37
+  unit, 8 drift guard), and `test_check_ethlib_diff.py` 89 of 89. Against
+  EthLib at `762332b7`, `check-ethlib` and `check_ethlib_diff.py` printed the
+  counts above.
+- Lean 4.35.0 compiles `/-- -- /-`, `-/`, `theorem t : 1 = 2 := sorry` and
+  `-- -/`, each on its own line, with the `sorry`, and so it does with `/-!`
+  or with the `-- /-` on the next line; so do 4.31.0 and 4.32.2. Lean 4.36.0,
+  EthLib's version, reads all of it as one comment, as the scans do, so there
+  the refusal closes no gap.
+- Lean 4.36.0 exits 0 on a file whose text after an `#exit` is no Lean at all,
+  so a reference could have named a declaration there. It refuses
+  `1.s!"{x}"` and `1.dbg_trace "{x}"`, as 4.31.0, 4.32.2 and 4.35.0 do.
 
 ### Remaining limitations
 
@@ -322,9 +349,10 @@ on `61feea24` with 35 invariants and 291 patches:
   Mathlib or Batteries) is not known to the scan: its string is read as a
   plain one. Nor is a token declared there that holds a `"` or ends in a
   letter: after `infixl " →r " => f`, the `sorry` of `→rsorry` is not found.
-- The scan refuses more than Lean does: `x--y`, `(/- c -/ x)`, `('a')`, `1e5`
-  and a variable named `stop` or `native` refuse a file, though none of them
-  leaves anything unproved.
+- The scan refuses more than Lean does: `x--y`, `(/- c -/ x)`, `('a')`, `1e5`,
+  a doc comment that starts with a row of dashes (`/------ a ------/`) and a
+  variable named `stop` or `native` refuse a file, though none of them leaves
+  anything unproved.
 - A `partial def` refuses nothing. Lean checks no termination for it and keeps
   its value opaque, so nothing false follows from it, but no theorem can rest
   on what it computes. No referenced file declares one at the pin.

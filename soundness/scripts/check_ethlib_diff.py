@@ -1073,6 +1073,35 @@ ESCAPED_IDENTIFIER = "«...»"
 GLUED_OPENERS = ("--", "/-", "'", 'r"')
 # What unsupported_syntax reports for a number with a name glued to it.
 GLUED_NUMBER = "0x1name"
+# What unsupported_syntax reports for an interpolating form right after a
+# number's point (after_number_point).
+INTERPOLATING_AFTER_NUMBER = "1.s!"
+# What unsupported_syntax reports for a doc comment (`/--` or `/-!`) whose text
+# starts with `--` or `/-`, whitespace before it or not. The opener is a token
+# to Lean. Up to 4.35 Lean skips the whitespace after it, comments included,
+# before it reads the text, so the `/-` of `/-- -- /-` opens nothing and the
+# next `-/` ends the doc comment; 4.36 reads that `/-` as a nested comment. A
+# file whose comments may end in different places from one version to the next
+# is refused.
+COMMENT_IN_DOC_COMMENT = "/-- --"
+# One, at its start. Any Unicode whitespace may lie between the opener and the
+# marker, though Lean skips only ASCII whitespace: Python's `\s` but U+001C to
+# U+001F, which are no whitespace to Unicode, nor to `soundness/src/lib.rs`.
+DOC_COMMENT_COMMENT = re.compile(r"/-[-!][^\S\x1c-\x1f]*(?:--|/-)")
+# The command after which Lean reads nothing more of the file, so that a
+# declaration there is none. It is a token whatever is glued to it: `#exitx`
+# and `(x)#exit` hold it too.
+EXIT_COMMAND = "#exit"
+# The identifiers by which a Lean file takes a statement its kernel did not
+# check: LEAN_FORBIDDEN_TOKENS in `soundness/src/lib.rs` is the same list and
+# says what each is. `check-ethlib` looks for them in the files the manifest
+# names, and forbidden_tokens in the ones this script reads, not all of which
+# are among those.
+FORBIDDEN_TOKENS = (
+    "sorry", "sorryAx", "admit", "stop", "axiom", "native_decide", "native", "bv_decide", "bv_decide?",
+    "bv_check", "ofReduceBool", "ofReduceNat", "trustCompiler", "skipKernelTC", "byAsSorry",
+    "proofAsSorry", "terminalTacticsAsSorry",
+)
 IDENTIFIER_RUN = re.compile(rf"[{LEAN_WORD_CLASS}'!?]+")
 
 
@@ -1082,8 +1111,28 @@ def is_glued_number(run: str) -> bool:
     rest as another token, so `0x1sorry` is `0x1` and `sorry`. Only decimal and
     `0x` numbers are read as numbers alone; `0b1`, `0o7` and `1e5` count as
     glued."""
+    run = number_in(run)
+    return run is not None and not re.fullmatch(r"0x[0-9a-fA-F_]*|[0-9_]+", run)
+
+
+def number_in(run: str):
+    """`run`, a whole run of identifier characters, from the digit Lean starts
+    a number at, or None if it starts none: `1` in `!1`, and none in `x1`."""
     run = re.sub(rf"\A[^{LEAN_IDENT_FIRST_CLASS}0-9]+", "", run)
-    return run[:1] in set("0123456789") and not re.fullmatch(r"0x[0-9a-fA-F_]*|[0-9_]+", run)
+    return run if run[:1] in set("0123456789") else None
+
+
+def after_number_point(line: str, end: int) -> bool:
+    """Whether `line` up to `end` ends with a number and one point, `1.`. Lean
+    takes the point with the number and refuses a name right after the two, so
+    a name there is no field as it is in `a.s!`. A field's index (`a.1.`) and a
+    `0x` number, after which it is one, count as numbers too."""
+    if not line.endswith(".", 0, end):
+        return False
+    start = end - 1
+    while start > 0 and is_lean_ident_char(line[start - 1]):
+        start -= 1
+    return number_in(line[start : end - 1]) is not None
 
 
 def opens_interpolated_string(source: str, code_end: int, literal_end: int) -> bool:
@@ -1147,9 +1196,12 @@ def scan(source: str, keep_literal_delimiters: bool = False) -> tuple:
     or `/-` opens a comment here only where no token can reach it: at the
     start of the source, after whitespace, or after a comment or a literal.
     Anywhere else it is kept as code, and unsupported_syntax refuses the file.
+    It also refuses one with a doc comment whose text starts with a comment
+    marker (COMMENT_IN_DOC_COMMENT), which is read here as Lean 4.36 reads it.
 
-    Returned with each of GLUED_OPENERS met where a token before it may reach
-    it, as `(index, opener)`."""
+    Returned with what unsupported_syntax refuses of what only the scan sees,
+    as `(index, what)`: each of GLUED_OPENERS met where a token before it may
+    reach it, and each COMMENT_IN_DOC_COMMENT."""
     out = list(source)
     size = len(source)
 
@@ -1167,7 +1219,7 @@ def scan(source: str, keep_literal_delimiters: bool = False) -> tuple:
     # string's text ends, and `boundary` where that or the last comment does:
     # Lean starts a new token there whatever comes next, and no identifier
     # reaches back past `literal_end`.
-    interpolations, in_text, index, glued = [], False, 0, []
+    interpolations, in_text, index, refused = [], False, 0, []
     code_end = literal_end = boundary = 0
     while index < size:
         char = source[index]
@@ -1201,7 +1253,7 @@ def scan(source: str, keep_literal_delimiters: bool = False) -> tuple:
         opener = source.startswith(("--", "/-"), index)
         comment = opener and separated
         if opener and not separated:
-            glued.append((index, source[index : index + 2]))
+            refused.append((index, source[index : index + 2]))
             index = code_end = index + 1
             continue
         if comment and char == "-":
@@ -1211,6 +1263,8 @@ def scan(source: str, keep_literal_delimiters: bool = False) -> tuple:
             # Lean takes the character after the `/-` with it, the third of
             # `/--` and `/-!` or any other, so it opens and closes nothing:
             # `/-/-/` is a whole comment, and `/--/` an open one.
+            if DOC_COMMENT_COMMENT.match(source, index):
+                refused.append((index, COMMENT_IN_DOC_COMMENT))
             depth, end = 1, min(index + 3, size)
             while end < size and depth:
                 if source.startswith("/-", end):
@@ -1255,14 +1309,14 @@ def scan(source: str, keep_literal_delimiters: bool = False) -> tuple:
         # A string's `"` is in no token of Lean's, a `'` or `r` is
         # (`xs[i]'h`): the literal may start inside the one before it.
         if char in "'r" and not separated:
-            glued.append((index, 'r"' if char == "r" else "'"))
+            refused.append((index, 'r"' if char == "r" else "'"))
         if not keep_literal_delimiters:
             opening = closing = 0
         blank(index + opening, end - closing)
         index = boundary = max(end, index + 1)
         if not comment:
             code_end = literal_end = index
-    return "".join(out), glued
+    return "".join(out), refused
 
 
 def unsupported_syntax(source: str) -> list:
@@ -1272,17 +1326,20 @@ def unsupported_syntax(source: str) -> list:
     (ESCAPED_IDENTIFIER, once per line, for any `«` or `»`), any of
     UNSUPPORTED_WORDS or UNSUPPORTED_BRACKETED as a whole identifier (not the
     end of a longer one nor a field or qualified name, so `xdbg_trace`,
-    `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are none), any of
-    GLUED_OPENERS, and a name glued to a number (GLUED_NUMBER).
-    `lean_unsupported_syntax` in `soundness/src/lib.rs` reads the same."""
+    `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are none), any
+    interpolating form right after a number's point
+    (INTERPOLATING_AFTER_NUMBER), any of GLUED_OPENERS, a name glued to a
+    number (GLUED_NUMBER), a doc comment that starts with a comment marker
+    (COMMENT_IN_DOC_COMMENT), and an EXIT_COMMAND. `lean_unsupported_syntax` in
+    `soundness/src/lib.rs` reads the same."""
     found, line_start = [], 0
-    code, glued = scan(source)
-    glued = collections.deque(glued)
+    code, refused = scan(source)
+    refused = collections.deque(refused)
     for number, line in enumerate(code.split("\n"), 1):
         hits = []
-        while glued and glued[0][0] < line_start + len(line):
-            index, opener = glued.popleft()
-            hits.append((index - line_start, opener))
+        while refused and refused[0][0] < line_start + len(line):
+            index, what = refused.popleft()
+            hits.append((index - line_start, what))
         line_start += len(line) + 1
         hits += [
             (run.start(), GLUED_NUMBER) for run in IDENTIFIER_RUN.finditer(line) if is_glued_number(run.group())
@@ -1290,15 +1347,21 @@ def unsupported_syntax(source: str) -> list:
         guillemets = [column for column in (line.find("«"), line.find("»")) if column >= 0]
         if guillemets:
             hits.append((min(guillemets), ESCAPED_IDENTIFIER))
-        for word in UNSUPPORTED_WORDS:
+        hits += [(match.start(), EXIT_COMMAND) for match in re.finditer(EXIT_COMMAND, line)]
+        for word in INTERPOLATING_PREFIXES + UNSUPPORTED_WORDS:
             for match in re.finditer(re.escape(word), line):
                 end = match.end()
-                continues = end < len(line) and is_lean_ident_char(line[end])
-                if not continues and ends_with_word(line, end, word):
+                if end < len(line) and is_lean_ident_char(line[end]):
+                    continue
+                if after_number_point(line, match.start()):
+                    hits.append((match.start(), INTERPOLATING_AFTER_NUMBER))
+                elif word in UNSUPPORTED_WORDS and ends_with_word(line, end, word):
                     hits.append((match.start(), word))
         for token in UNSUPPORTED_BRACKETED:
             for match in re.finditer(re.escape(token), line):
-                if ends_with_word(line, match.end() - 1, token[:-1]):
+                if after_number_point(line, match.start()):
+                    hits.append((match.start(), INTERPOLATING_AFTER_NUMBER))
+                elif ends_with_word(line, match.end() - 1, token[:-1]):
                     hits.append((match.start(), token))
         found += [(number, what) for _, what in sorted(hits, key=lambda hit: hit[0])]
     return found
@@ -1314,6 +1377,21 @@ def unsupported_syntax_message(what: str) -> str:
             f"a name glued to a number (`{what}`), which Lean reads as two tokens, is not supported "
             "by the source-level scanner"
         )
+    if what == INTERPOLATING_AFTER_NUMBER:
+        return (
+            f"an interpolating form right after a number's point (`{what}`) is not supported by the "
+            "source-level scanner"
+        )
+    if what == COMMENT_IN_DOC_COMMENT:
+        return (
+            f"a doc comment that starts with a comment marker (`{what}`), which may end elsewhere in "
+            "Lean 4.35 than in 4.36, is not supported by the source-level scanner"
+        )
+    if what == EXIT_COMMAND:
+        return (
+            f"`{what}`, after which Lean reads nothing more of the file, is not supported by the "
+            "source-level scanner"
+        )
     if what in GLUED_OPENERS:
         return (
             f"`{what}` glued to the token before it, which Lean may read as part of that token, is "
@@ -1322,14 +1400,36 @@ def unsupported_syntax_message(what: str) -> str:
     return f"`{what}` takes an interpolated string, which the source-level scanner does not follow"
 
 
-def refuse_unsupported_syntax(source: str):
+def forbidden_tokens(source: str) -> list:
+    """Every FORBIDDEN_TOKENS word in `source` outside its comments and
+    strings, as `(line, word)`, 1-based: a whole identifier, or a whole
+    component of a dotted one. `lean_forbidden_tokens` in
+    `soundness/src/lib.rs` reads the same."""
+    return [
+        (number, name.group())
+        for number, line in enumerate(code_only(source).split("\n"), 1)
+        for name in FIELD_NAME.finditer(line)
+        if name.group() in FORBIDDEN_TOKENS
+    ]
+
+
+def refuse_source(source: str):
     """LookupError for the first unsupported_syntax finding in `source`: a
     file the scan cannot read as Lean does is read for nothing, since the
-    declarations it finds and the text it blanks need not be Lean's."""
+    declarations it finds and the text it blanks need not be Lean's. Then for
+    the first of its forbidden_tokens, as `check-ethlib` refuses a file the
+    manifest names."""
     found = unsupported_syntax(source)
     if found:
         line, what = found[0]
         raise LookupError(f"line {line}: {unsupported_syntax_message(what)}")
+    found = forbidden_tokens(source)
+    if found:
+        line, word = found[0]
+        raise LookupError(
+            f"line {line}: `{word}` (a file read here must hold no unproved step, assumed axiom or "
+            "skipped kernel check)"
+        )
 
 
 def strip_attributes(line: str, depth: int) -> tuple:
@@ -1549,18 +1649,19 @@ def declaration_text(source: str, symbol: str) -> str:
     """The Lean text (text_from) of the one declaration whose full name is
     `symbol` or ends with `.` and `symbol`. A file holding syntax the scan
     does not read as Lean does (unsupported_syntax: an escaped identifier, an
-    interpolating form other than `s!`, `m!` and `f!`, a comment or literal
-    glued to the token before it, or a name glued to a number) is a LookupError
-    before any declaration is looked for, so fingerprint, config_value and
-    declaration_value refuse it too."""
-    refuse_unsupported_syntax(source)
+    interpolating form other than `s!`, `m!` and `f!` or after a number's
+    point, a comment or literal glued to the token before it, a name glued to a
+    number, a doc comment that starts with a comment marker, or an `#exit`), or
+    one of FORBIDDEN_TOKENS, is a LookupError before any declaration is looked
+    for, so fingerprint, config_value and declaration_value refuse it too."""
+    refuse_source(source)
     return text_from(source, declaration_start(source, symbol), symbol)
 
 
 def instance_text(source: str, header: str) -> str:
     """The Lean text (text_from) of the one instance `header` names, refused
     as declaration_text refuses a file."""
-    refuse_unsupported_syntax(source)
+    refuse_source(source)
     return text_from(source, instance_start(source, header), header)
 
 

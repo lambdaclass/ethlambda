@@ -1823,9 +1823,10 @@ fn read_without_following(root: &Path, path: &str, size: u64) -> Result<Vec<u8>,
 /// private, and the file may hold no [`LEAN_FORBIDDEN_TOKENS`] word outside
 /// its comments and strings ([`lean_forbidden_tokens`]), nor any syntax that
 /// scan does not read as Lean does ([`lean_unsupported_syntax`]: an escaped
-/// identifier, an interpolating form other than `s!`, `m!` and `f!`, a comment
-/// or literal glued to the token before it, or a name glued to a number),
-/// which refuses the file whether or not it holds a `sorry`.
+/// identifier, an interpolating form other than `s!`, `m!` and `f!` or after a
+/// number's point, a comment or literal glued to the token before it, a name
+/// glued to a number, a doc comment that starts with a comment marker, or an
+/// `#exit`), which refuses the file whether or not it holds a `sorry`.
 pub fn lean_file_problems(
     path: &str,
     source: &str,
@@ -2233,7 +2234,11 @@ fn ends_with_word(before: &str, word: &str) -> bool {
 /// `stop`, which is `repeat sorry`), an assumption (an `axiom` declaration, or
 /// the one compiled code's answer is taken as by `native_decide`, `decide`'s
 /// `native` option and the `bv_decide` tactics), and the `debug.` options that
-/// put `sorry` for a proof or add a declaration without the kernel.
+/// put `sorry` for a proof or add a declaration without the kernel. The axioms
+/// `Lean.ofReduceBool`, `Lean.ofReduceNat` and `Lean.trustCompiler`, by which
+/// earlier versions (4.32 among them) take compiled code's answer, are refused
+/// too, though 4.36 defines none of them. `check_ethlib_diff.py`'s
+/// `FORBIDDEN_TOKENS` is the same list.
 pub const LEAN_FORBIDDEN_TOKENS: &[&str] = &[
     "sorry",
     "sorryAx",
@@ -2245,6 +2250,9 @@ pub const LEAN_FORBIDDEN_TOKENS: &[&str] = &[
     "bv_decide",
     "bv_decide?",
     "bv_check",
+    "ofReduceBool",
+    "ofReduceNat",
+    "trustCompiler",
     "skipKernelTC",
     "byAsSorry",
     "proofAsSorry",
@@ -2316,13 +2324,16 @@ pub fn lean_forbidden_tokens(source: &str) -> Vec<(usize, String)> {
 /// or `/-` opens a comment here only where no token can reach it: at the
 /// start of the source, after whitespace, or after a comment or a literal.
 /// Anywhere else it is kept as code, and [`lean_unsupported_syntax`] refuses
-/// the file.
+/// the file. It also refuses one with a doc comment whose text starts with a
+/// comment marker ([`COMMENT_IN_DOC_COMMENT`]), which is read here as Lean
+/// 4.36 reads it.
 pub fn lean_code_only(source: &str) -> String {
     scan_lean(source).0
 }
 
-/// [`lean_code_only`]'s text, and each of [`GLUED_OPENERS`] the scan met where
-/// a token before it may reach it, with its byte offset.
+/// [`lean_code_only`]'s text, and what [`lean_unsupported_syntax`] refuses of
+/// what only the scan sees, with its byte offset: each of [`GLUED_OPENERS`] met
+/// where a token before it may reach it, and each [`COMMENT_IN_DOC_COMMENT`].
 fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
@@ -2348,7 +2359,7 @@ fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
     // whatever comes next, and no identifier reaches back past `literal_end`.
     let mut literal_end = 0;
     let mut boundary = 0;
-    let mut glued = Vec::new();
+    let mut refused = Vec::new();
     while index < bytes.len() {
         let byte = bytes[index];
         if in_text {
@@ -2405,7 +2416,7 @@ fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
         let opener = matches!((byte, next), (b'-' | b'/', Some(b'-')));
         let comment = opener && separated;
         let end = if opener && !separated {
-            glued.push((index, if byte == b'-' { "--" } else { "/-" }));
+            refused.push((index, if byte == b'-' { "--" } else { "/-" }));
             None
         } else if comment && byte == b'-' {
             let line_end = bytes[index..]
@@ -2414,6 +2425,9 @@ fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
                 .map_or(bytes.len(), |offset| index + offset);
             Some(line_end)
         } else if comment {
+            if starts_with_comment_in_doc_comment(&source[index..]) {
+                refused.push((index, COMMENT_IN_DOC_COMMENT));
+            }
             Some(skip_lean_block_comment(bytes, index))
         } else if byte == b'"' && opens_interpolated_string(&source[literal_end..code_end]) {
             blank(&mut out, index, index + 1);
@@ -2438,7 +2452,7 @@ fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
                 // A string's `"` is in no token of Lean's, a `'` or `r` is
                 // (`xs[i]'h`): the literal may start inside the one before it.
                 if !separated && matches!(byte, b'\'' | b'r') {
-                    glued.push((index, if byte == b'r' { "r\"" } else { "'" }));
+                    refused.push((index, if byte == b'r' { "r\"" } else { "'" }));
                 }
                 blank(&mut out, index, end);
                 index = end.max(index + 1);
@@ -2472,7 +2486,7 @@ fn scan_lean(source: &str) -> (String, Vec<(usize, &'static str)>) {
     }
     let code =
         String::from_utf8(out).expect("only whole UTF-8 sequences are blanked, byte by byte");
-    (code, glued)
+    (code, refused)
 }
 
 /// The prefixes whose string right after them Lean 4.36 reads as an
@@ -2527,6 +2541,24 @@ const GLUED_OPENERS: &[&str] = &["--", "/-", "'", "r\""];
 /// it ([`is_glued_number`]).
 const GLUED_NUMBER: &str = "0x1name";
 
+/// What [`lean_unsupported_syntax`] reports for an interpolating form right
+/// after a number's point ([`after_number_point`]).
+const INTERPOLATING_AFTER_NUMBER: &str = "1.s!";
+
+/// What [`lean_unsupported_syntax`] reports for a doc comment (`/--` or `/-!`)
+/// whose text starts with `--` or `/-`, whitespace before it or not. The opener
+/// is a token to Lean. Up to 4.35 Lean skips the whitespace after it, comments
+/// included, before it reads the text, so the `/-` of `/-- -- /-` opens nothing
+/// and the next `-/` ends the doc comment; 4.36 reads that `/-` as a nested
+/// comment. A file whose comments may end in different places from one version
+/// to the next is refused.
+const COMMENT_IN_DOC_COMMENT: &str = "/-- --";
+
+/// The command after which Lean reads nothing more of the file, so that a
+/// declaration there is none. It is a token whatever is glued to it: `#exitx`
+/// and `(x)#exit` hold it too.
+const EXIT_COMMAND: &str = "#exit";
+
 /// What is wrong with one [`lean_unsupported_syntax`] finding.
 /// `check_ethlib_diff.py` says it in the same words.
 fn unsupported_syntax_message(what: &str) -> String {
@@ -2536,6 +2568,21 @@ fn unsupported_syntax_message(what: &str) -> String {
         format!(
             "a name glued to a number (`{what}`), which Lean reads as two tokens, is not supported \
              by the source-level scanner"
+        )
+    } else if what == INTERPOLATING_AFTER_NUMBER {
+        format!(
+            "an interpolating form right after a number's point (`{what}`) is not supported by the \
+             source-level scanner"
+        )
+    } else if what == COMMENT_IN_DOC_COMMENT {
+        format!(
+            "a doc comment that starts with a comment marker (`{what}`), which may end elsewhere \
+             in Lean 4.35 than in 4.36, is not supported by the source-level scanner"
+        )
+    } else if what == EXIT_COMMAND {
+        format!(
+            "`{what}`, after which Lean reads nothing more of the file, is not supported by the \
+             source-level scanner"
         )
     } else if GLUED_OPENERS.contains(&what) {
         format!(
@@ -2554,13 +2601,44 @@ fn unsupported_syntax_message(what: &str) -> String {
 /// another token, so `0x1sorry` is `0x1` and `sorry`. Only decimal and `0x`
 /// numbers are read as numbers alone; `0b1`, `0o7` and `1e5` count as glued.
 fn is_glued_number(run: &str) -> bool {
-    let run = run.trim_start_matches(|c: char| !c.is_ascii_digit() && !is_lean_ident_first(c));
+    let Some(run) = number_in(run) else {
+        return false;
+    };
     let hex = run.strip_prefix("0x");
-    run.starts_with(|c: char| c.is_ascii_digit())
-        && !hex
-            .unwrap_or(run)
-            .chars()
-            .all(|c| c == '_' || c.is_ascii_digit() || (hex.is_some() && c.is_ascii_hexdigit()))
+    !hex.unwrap_or(run)
+        .chars()
+        .all(|c| c == '_' || c.is_ascii_digit() || (hex.is_some() && c.is_ascii_hexdigit()))
+}
+
+/// `run`, a whole run of identifier characters, from the digit Lean starts a
+/// number at, if it does: `1` in `!1`, and none in `x1`.
+fn number_in(run: &str) -> Option<&str> {
+    let run = run.trim_start_matches(|c: char| !c.is_ascii_digit() && !is_lean_ident_first(c));
+    run.starts_with(|c: char| c.is_ascii_digit()).then_some(run)
+}
+
+/// Whether `before` ends with a number and one point, `1.`. Lean takes the
+/// point with the number and refuses a name right after the two, so a name
+/// there is no field as it is in `a.s!`. A field's index (`a.1.`) and a `0x`
+/// number, after which it is one, count as numbers too.
+fn after_number_point(before: &str) -> bool {
+    before.strip_suffix('.').is_some_and(|before| {
+        let run = before.rsplit(|c| !is_lean_ident_char(c)).next();
+        run.and_then(number_in).is_some()
+    })
+}
+
+/// Whether `source` starts with a [`COMMENT_IN_DOC_COMMENT`]. Any Unicode
+/// whitespace may lie between the opener and the marker, though Lean skips
+/// only ASCII whitespace.
+fn starts_with_comment_in_doc_comment(source: &str) -> bool {
+    ["/--", "/-!"]
+        .iter()
+        .filter_map(|opener| source.strip_prefix(opener))
+        .any(|text| {
+            let text = text.trim_start();
+            text.starts_with("--") || text.starts_with("/-")
+        })
 }
 
 /// The syntax in `source`'s code (outside its comments and literal text, an
@@ -2570,20 +2648,22 @@ fn is_glued_number(run: &str) -> bool {
 /// [`UNSUPPORTED_WORDS`] or [`UNSUPPORTED_BRACKETED`] as a whole identifier
 /// (not the end of a longer one nor a field or qualified name, so
 /// `xdbg_trace`, `a.dbg_trace`, `℘dbg_trace`, `xtrace[a]` and `trace [a]` are
-/// none), any of [`GLUED_OPENERS`], and a name glued to a number
-/// ([`GLUED_NUMBER`]). A file holding any is refused rather than scanned for
-/// `sorry`.
+/// none), any interpolating form right after a number's point
+/// ([`INTERPOLATING_AFTER_NUMBER`]), any of [`GLUED_OPENERS`], a name glued to
+/// a number ([`GLUED_NUMBER`]), a doc comment that starts with a comment marker
+/// ([`COMMENT_IN_DOC_COMMENT`]), and an [`EXIT_COMMAND`]. A file holding any is
+/// refused rather than scanned for `sorry`.
 pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
-    let (code, glued) = scan_lean(source);
-    let mut glued = glued.into_iter().peekable();
+    let (code, refused) = scan_lean(source);
+    let mut refused = refused.into_iter().peekable();
     let mut line_start = 0;
     let mut found = Vec::new();
     for (index, line) in code.split('\n').enumerate() {
         let mut hits: Vec<(usize, &'static str)> = Vec::new();
-        while let Some((offset, opener)) =
-            glued.next_if(|&(offset, _)| offset < line_start + line.len())
+        while let Some((offset, what)) =
+            refused.next_if(|&(offset, _)| offset < line_start + line.len())
         {
-            hits.push((offset - line_start, opener));
+            hits.push((offset - line_start, what));
         }
         line_start += line.len() + 1;
         let mut column = 0;
@@ -2596,11 +2676,19 @@ pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
         if let Some(column) = line.find(['«', '»']) {
             hits.push((column, ESCAPED_IDENTIFIER));
         }
-        for &word in UNSUPPORTED_WORDS {
+        hits.extend(
+            line.match_indices(EXIT_COMMAND)
+                .map(|(column, _)| (column, EXIT_COMMAND)),
+        );
+        for &word in INTERPOLATING_PREFIXES.iter().chain(UNSUPPORTED_WORDS) {
             for (column, _) in line.match_indices(word) {
                 let end = column + word.len();
-                let continues = line[end..].chars().next().is_some_and(is_lean_ident_char);
-                if !continues && ends_with_word(&line[..end], word) {
+                if line[end..].starts_with(is_lean_ident_char) {
+                    continue;
+                }
+                if after_number_point(&line[..column]) {
+                    hits.push((column, INTERPOLATING_AFTER_NUMBER));
+                } else if UNSUPPORTED_WORDS.contains(&word) && ends_with_word(&line[..end], word) {
                     hits.push((column, word));
                 }
             }
@@ -2608,7 +2696,9 @@ pub fn lean_unsupported_syntax(source: &str) -> Vec<(usize, &'static str)> {
         for &token in UNSUPPORTED_BRACKETED {
             let name = &token[..token.len() - 1];
             for (column, _) in line.match_indices(token) {
-                if ends_with_word(&line[..column + name.len()], name) {
+                if after_number_point(&line[..column]) {
+                    hits.push((column, INTERPOLATING_AFTER_NUMBER));
+                } else if ends_with_word(&line[..column + name.len()], name) {
                     hits.push((column, token));
                 }
             }
@@ -4546,6 +4636,13 @@ mod ghost {
             ("theorem t : p := by bv_decide", "bv_decide"),
             ("theorem t : p := by bv_decide?", "bv_decide?"),
             ("theorem t : p := by bv_check \"t.lrat\"", "bv_check"),
+            (
+                "theorem t : p := Lean.ofReduceBool b true rfl",
+                "ofReduceBool",
+            ),
+            ("theorem t : p := (ofReduceBool b true rfl)", "ofReduceBool"),
+            ("theorem t : p := Lean.ofReduceNat m n rfl", "ofReduceNat"),
+            ("def t : True := Lean.trustCompiler", "trustCompiler"),
             ("set_option debug.skipKernelTC true in", "skipKernelTC"),
             ("set_option debug.byAsSorry true", "byAsSorry"),
             ("set_option debug.proofAsSorry true", "proofAsSorry"),
@@ -4561,7 +4658,8 @@ mod ghost {
             );
         }
         let checked = "theorem stopped : p := by decide +kernel -- native_decide\n\
-            def nativeSize := \"stop\"\n";
+            def nativeSize := \"stop\"\n\
+            def ofReduceBoolean := trustCompilers -- Lean.trustCompiler\n";
         assert!(lean_forbidden_tokens(checked).is_empty());
     }
 
@@ -4656,12 +4754,112 @@ mod ghost {
         for hidden in [
             "/--/ sorry -/ def x := 1",
             "/-!/ sorry -/ def x := 1",
-            "/-- -- \" -/ def x := 1",
+            "/-- - -- \" -/ def x := 1",
             "/-",
             "def x := 1 /-/",
         ] {
             assert!(lean_unsupported_syntax(hidden).is_empty(), "{hidden}");
             assert!(lean_forbidden_tokens(hidden).is_empty(), "{hidden}");
+        }
+    }
+
+    /// Lean 4.35 compiles the first three with the `sorry` in them, and 4.36
+    /// reads each of those as one comment to its end: 4.35 skips the `-- /-`
+    /// after a doc comment's opener as a comment of its own. The two agree on
+    /// every other doc comment, `/---` (the opener and a `-`) among them, and
+    /// on a plain comment, whose `/-` is no token.
+    #[test]
+    fn a_doc_comment_starting_with_a_comment_refuses_the_file() {
+        for source in [
+            "/-- -- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/-! -- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/--\n-- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/--\r\n \t-- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/---- /-\n-/\ntheorem t : 1 = 2 := sorry\n-- -/",
+            "/-- /- -/ -/\ntheorem t : 1 = 2 := sorry",
+            "/-! /- -/ -/\ntheorem t : 1 = 2 := sorry",
+            "/--/- -/ -/\ntheorem t : 1 = 2 := sorry",
+            "/-- -- \" -/ def x := 1",
+            "/--\u{a0}-- -/ def x := 1",
+            "/-- --",
+        ] {
+            assert_eq!(
+                lean_unsupported_syntax(source),
+                vec![(1, COMMENT_IN_DOC_COMMENT)],
+                "{source}"
+            );
+        }
+        // On the line of its opener, inside an interpolation too, and once
+        // however many comments it nests.
+        assert_eq!(
+            lean_unsupported_syntax("def x := s!\"{\n/--\n/- /-- -- -/ -/ -/ y}\""),
+            vec![(2, COMMENT_IN_DOC_COMMENT)]
+        );
+        assert_eq!(
+            lean_file_problems("A.lean", "\n/-! -- a -/\n", &[]),
+            vec![
+                "A.lean:2: a doc comment that starts with a comment marker (`/-- --`), which may end \
+                 elsewhere in Lean 4.35 than in 4.36, is not supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+        for source in [
+            "/-- doc -/",
+            "/-! module doc -/",
+            "/--doc -- /- nested -/ -/",
+            "/-!\n# Title\n-- a line\n-/",
+            "/-- - -- a list -/",
+            "/-- -/",
+            "/---/",
+            "/--- doc -/",
+            "/--",
+            "/- -- plain -/",
+            "/- /- plain -/ -/",
+            "/- /-- -- nested -/ -/",
+            "-- /-- -- text",
+        ] {
+            let source = format!("{source}\n");
+            assert!(lean_unsupported_syntax(&source).is_empty(), "{source}");
+            assert!(lean_code_only(&source).trim().is_empty(), "{source}");
+        }
+        assert!(lean_unsupported_syntax("def x := \"/-- -- \"").is_empty());
+    }
+
+    /// Lean 4.36 reads nothing after an `#exit`, and exits 0: a declaration
+    /// there is none, whatever its text. The token ends where it does whatever
+    /// is glued to it.
+    #[test]
+    fn an_exit_command_refuses_the_file() {
+        for source in [
+            "#exit",
+            "theorem a : 1 = 1 := rfl\n#exit\ntheorem t : 1 = 2 := garbage",
+            "theorem a : 1 = 1 := (rfl)#exit theorem t : 1 = 2 := garbage",
+            "theorem a : 1 = 1 := rfl\n  #exitfoo",
+        ] {
+            let line = 1 + source[..source.find("#exit").unwrap()]
+                .matches('\n')
+                .count();
+            assert_eq!(
+                lean_unsupported_syntax(source),
+                vec![(line, EXIT_COMMAND)],
+                "{source}"
+            );
+        }
+        assert_eq!(
+            lean_file_problems("A.lean", "def f := 1\n#exit\n", &[]),
+            vec![
+                "A.lean:2: `#exit`, after which Lean reads nothing more of the file, is not \
+                 supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+        for source in [
+            "-- #exit",
+            "/-- see eip-8282#exit-requests -/",
+            "def x := \"#exit\"",
+            "#eval exit",
+        ] {
+            assert!(lean_unsupported_syntax(source).is_empty(), "{source}");
         }
     }
 
@@ -4698,6 +4896,63 @@ mod ghost {
                  not supported by the source-level scanner"
                     .to_owned()
             ]
+        );
+    }
+
+    /// Lean takes a decimal number's point with it and refuses a name right
+    /// after the two, so an interpolating form there is no field, whose string
+    /// would be a plain one.
+    #[test]
+    fn an_interpolating_form_after_a_number_s_point_refuses_the_file() {
+        for text in [
+            "1.s!\"{sorry}\"",
+            "1.m!\"{sorry}\"",
+            "1.f!\"{sorry}\"",
+            "1.dbg_trace \"{sorry}\"",
+            "1.println! \"{sorry}\"",
+            "1.trace[a] \"{sorry}\"",
+            "1.s! \"{x}\"",
+            "1_0.s!\"{sorry}\"",
+            "!1.s!\"{sorry}\"",
+            "f 1.5.s!\"{sorry}\"",
+            "s!\"{1.s!\"{sorry}\"}\"",
+            // A field after a `0x` number or a field's index in Lean, refused
+            // all the same.
+            "0x1.s!\"{sorry}\"",
+            "a.1.s!\"{sorry}\"",
+        ] {
+            assert_eq!(
+                lean_unsupported_syntax(&format!("def x := {text}")),
+                vec![(1, INTERPOLATING_AFTER_NUMBER)],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            lean_file_problems("A.lean", "def x := 1.s!\"a\"\n", &[]),
+            vec![
+                "A.lean:1: an interpolating form right after a number's point (`1.s!`) is not \
+                 supported by the source-level scanner"
+                    .to_owned()
+            ]
+        );
+        // A field of a name that ends in a digit or a subscript, a longer
+        // name, a range, and a prefix apart from the number.
+        for text in [
+            "x1.s!\"{y}\"",
+            "h₁.dbg_trace \"{y}\"",
+            "a.1.s!x",
+            "a.1.length",
+            "1..s!\"{y}\"",
+            "1. s!\"{y}\"",
+            "1.5 + y",
+        ] {
+            let source = format!("def x := {text}");
+            assert!(lean_unsupported_syntax(&source).is_empty(), "{text}");
+        }
+        // Apart from the number, the string is interpolated, as in Lean.
+        assert_eq!(
+            lean_forbidden_tokens("def x := f 1. s!\"{sorry}\""),
+            vec![(1, "sorry".to_owned())]
         );
     }
 
