@@ -43,7 +43,14 @@ const PARALLEL_PAIRS: usize = 4096;
 const PARALLEL_BLOCK: usize = 1024;
 
 /// [`hash_pairs_into`], split over rayon when there are many pairs.
+///
+/// # Panics
+///
+/// If `pairs.len() != 2 * hashes.len()`. Checked here as well as per block:
+/// `zip` stops at the shorter side, so a split call could otherwise leave
+/// hashes unwritten without any block seeing a mismatch.
 pub(crate) fn hash_pairs(pairs: &[Hash256], hashes: &mut [Hash256]) {
+    assert_eq!(pairs.len(), 2 * hashes.len(), "a pair per hash");
     if hashes.len() >= PARALLEL_PAIRS && rayon::current_num_threads() > 1 {
         pairs
             .par_chunks(2 * PARALLEL_BLOCK)
@@ -102,6 +109,34 @@ mod tests {
                 assert_eq!(*got, want, "pairs {pairs}, pair {i}");
             }
         }
+    }
+
+    #[test]
+    fn split_pairs_match_one_call() {
+        // Around the threshold for splitting, and around a block's end.
+        for pairs in [
+            PARALLEL_PAIRS - 1,
+            PARALLEL_PAIRS,
+            PARALLEL_PAIRS + 1,
+            5 * PARALLEL_BLOCK - 1,
+            5 * PARALLEL_BLOCK + 1,
+            10_000,
+        ] {
+            let input = nodes(pairs as u64, 2 * pairs);
+            let mut whole = vec![[0u8; 32]; pairs];
+            hash_pairs_into(&input, &mut whole);
+            let mut split = vec![[0u8; 32]; pairs];
+            hash_pairs(&input, &mut split);
+            assert!(whole == split, "pairs {pairs}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a pair per hash")]
+    fn split_pairs_refuse_a_mismatched_output() {
+        // A whole block short: every block that runs is well formed.
+        let input = nodes(1, 2 * (PARALLEL_PAIRS + PARALLEL_BLOCK));
+        hash_pairs(&input, &mut vec![[0u8; 32]; PARALLEL_PAIRS]);
     }
 
     /// Validator-sized composite: public key, credentials and four more words.

@@ -426,8 +426,10 @@ below): persistent Merkle trees in the shape of the SSZ one, modeled on the
   elements it did not change, so one changed validator costs one validator
   hash plus a fold of the cached roots. A hashed inner node likewise keeps its
   binary levels, so its rebuilt successor rehashes only the paths of the
-  children that changed. Layers are hashed by libssz's SHA-256 kernel, up to
-  four pairs at a time (`batch.rs`).
+  children that changed. A bottom inner node and its leaves hash level by
+  level, one call per level across all of them (`Tree::hash`); above them,
+  changed subtrees hash in parallel. Each call goes to libssz's SHA-256
+  kernel, up to four pairs at a time (`batch.rs`).
 - **Writes are buffered.** `get_mut`, `IndexMut` and `push` record the new
   value (balances and participation in a `SparseMap`, a hash table sorted when
   it is applied, so the cost follows the writes and not the list);

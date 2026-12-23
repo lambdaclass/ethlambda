@@ -755,6 +755,7 @@ enum Dirty {
 impl Job {
     /// A subtree with no levels to start from: every node is new.
     fn full(mut bottom: Vec<Hash256>, span: usize) -> Self {
+        debug_assert!(!bottom.is_empty(), "an empty subtree is a Tree::Zero");
         let size = bottom.len();
         bottom.resize(levels_len(size, span), [0; 32]);
         Self {
