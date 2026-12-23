@@ -31,9 +31,10 @@ lint: inert-paths-check prost-limit-check ## 🔍 Run clippy on all workspace cr
 # - Each macro line plus the two after it, which catches the form rustfmt
 #   produces for a long path: `include_str!(` with the path on the next line. A
 #   path assembled further away (`concat!` across many lines) or a file opened
-#   at run time still gets past it; CLAUDE.md ("Docs-only changes skip CI")
-#   states the rule for those. A line after the macro that is not its path (a
-#   comment naming `docs/`, say) can match too: a false positive, see below.
+#   at run time still gets past it; docs/development.md ("Docs-only changes
+#   skip CI") states the rule for those. A line after the macro that is not its
+#   path (a comment naming `docs/`, say) can match too: a false positive, see
+#   below.
 # - Only the source lines are matched (`grep -h`), not the file name grep would
 #   put in front of each, so a `.rs` file that itself lives under a `docs/`
 #   directory is not a hit for its own path. The second scan, run only on a
@@ -275,7 +276,7 @@ leanSpec/fixtures:
 # definition of correctness for that module, so it should move only when we choose
 # to move it. The release publishes no checksums for these assets, so unlike the
 # leanSpec bundle below there is nothing to verify against.
-CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0-beta.5
+CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.1
 CONSENSUS_SPEC_TESTS_BASE_URL ?= https://github.com/ethereum/consensus-specs/releases/download/$(CONSENSUS_SPEC_TESTS_VERSION)
 
 # Which fixture trees to fetch. A run reads its own preset's tree and nothing

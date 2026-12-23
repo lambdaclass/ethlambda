@@ -14,9 +14,11 @@ lean's own modules.
 
 The containers, presets, configuration and primitives this module transitions are
 in `ethlambda-types`, under its own `beacon` namespace, because
-`ethlambda-storage` and the networking crates need those types and must not
-depend on `blst` and `c-kzg`. What lives here is the behavior: the state
-transition, the fork choice store, the helpers, and the two cryptography modules.
+`ethlambda-storage` persists them and this crate depends on `ethlambda-storage`,
+so they cannot live here without a dependency cycle. What lives here is the
+behavior: the state transition, the fork choice store, the helpers, and the
+KZG module (`bls` is re-exported from `ethlambda-crypto`; see
+[Cryptography](#cryptography)).
 
 `blst`, `c-kzg` and `num-bigint` are therefore on the lean binary's dependency
 path, since `ethlambda-blockchain`, `ethlambda-rpc` and `ethlambda-test-fixtures`
@@ -34,14 +36,40 @@ which `ethlambda-storage` persists, and `helpers::misc` re-exports
 `compute_fork_data_root`, which the networking crate's fork digest is built on.
 
 One consequence reaches every match in the module. `ethlambda-types` gives
-`BeaconState` and `ForkName` a `Lean` variant, so that one state type can carry
-either chain, and every match on either needs an arm for it. No lean value can
+`BeaconState`, `SignedBeaconBlock` and `ForkName` a `Lean` variant, so that one
+`BlockChainServer` can dispatch on a single state type instead of existing once
+per chain (and storage can take a single block type), and every match on any of
+them needs an arm for it.
+
+In `ethlambda-types` the boundary is a convention, not a type-level guarantee.
+Every accessor that reads a beacon-only field answers the `Lean` variant with a
+panic naming the accessor. What both chains have answers it for real:
+`fork_name`, the SSZ operations (`from_ssz`, `to_ssz`, `hash_tree_root`, since
+every variant is an SSZ container whichever chain it belongs to), and the
+genesis identity (`genesis_time`, `genesis_validators_root`) that checkpoint
+sync and resume compare on either chain; the tree-backed-field plumbing is a
+no-op or `None` on lean. What keeps a lean state away from the rest is the
+single `match` on `fork_name()` at the top of each handler, so a lean state that
+slips past one fails as a named panic rather than a silent wrong answer. `ForkName::Lean` is deliberately absent from
+`ForkName::ALL`, which is what `parse`, `previous` and `next` search: that keeps
+`parse("lean")` and `Gloas.next()` at `None`, so a fork upgrade cannot walk off
+the end of the schedule into lean, which is not a point on the Beacon Chain's
+fork timeline. `Lean` is declared last, so the derived `Ord` puts it after every
+beacon fork and a `fork >= ForkName::X` gate reads as true for it; a gate that
+must be false for lean (`has_payload_envelopes`, say) is an explicit match
+instead.
+
+No lean value can
 reach this module: a fixture case's fork is parsed from a directory name and
 `ForkName::ALL` has no lean entry, and a beacon block or a deposit set produces a
 beacon state. So those arms panic and name themselves, through
-`lean_state_unreachable`/`lean_fork_unreachable` (`src/beacon/lean_boundary.rs`) and
+`lean_state_unreachable`, `lean_fork_unreachable` and `lean_block_unreachable`
+(`src/beacon/lean_boundary.rs`, worded as `ethlambda-types`' own functions of
+those names, which are `pub(crate)` there and cannot be imported) and
 `lean_is_not_a_fixture_fork` in the spec tests, rather than widening signatures to
-a `Result` no correct caller could ever see. They are named arms rather than a
+a `Result` no correct caller could ever see. They are functions rather than a
+macro, `#[cold]` and `#[track_caller]`, so the panic still reports the arm that
+reached it rather than `lean_boundary.rs`. They are named arms rather than a
 catch-all `_`, so a real fork added to the enum still breaks every match that has
 to grow an arm for it.
 
@@ -98,6 +126,21 @@ both tied to the `beacon-spec-tests` feature that `make test-beacon` turns on:
 Neither gate touches the module itself, which always compiles. What they stand
 for is the fixture tree, not the code.
 
+`ethlambda-blockchain` has a `beacon-spec-tests` feature of its own, gating the
+chain actor's fixture-driven tests: the gloas envelope cases in
+`beacon_envelope.rs`, unit tests in its `--lib` target that read
+`consensus-spec-tests`, and the `light_client_collection` target, which runs the
+`light_client/data_collection` vectors (minimal only). Without the feature the
+first report as ignored and the second is not built, so a plain `cargo test`
+still needs no download. Both `test-beacon-*` targets select both packages with
+both features (the minimal build is then a subset of the mainnet one, which the
+two CI jobs' shared cache relies on), and the preset-independent `--lib` tests
+run in `test-beacon-mainnet` alone. Selecting both packages also unifies
+`ethlambda-blockchain`'s dependency and dev-dependency features into the spec
+suite's build, so a feature that changes what the state transition or the
+crypto does (a mock, a skipped verification) must never be enabled from
+`ethlambda-blockchain`: the spec suite would run with it and still pass.
+
 ## Layout
 
 | Module | Holds |
@@ -108,7 +151,7 @@ for is the fixture tree, not the code.
 | `constants` | Values the spec fixes outright: domain types, flag weights, sentinels |
 | `fork` | `ForkName`, ordered oldest to newest |
 | `primitives` | Scalar aliases, `Root`, and the fixed-length byte strings |
-| `bls` | BLS12-381 via `blst` |
+| `bls` | BLS12-381 via `blst`, from `ethlambda-crypto` |
 | `kzg` | KZG via `c-kzg`, plus the two challenge functions c-kzg does not export |
 | `containers` | The `BeaconState` enum, fork-invariant containers, per-fork containers |
 | `helpers` | The spec's helper functions |
@@ -116,10 +159,31 @@ for is the fixture tree, not the code.
 | `genesis` | Building a genesis state from Eth1 deposits |
 | `upgrade` | Fork upgrades between per-fork state shapes |
 | `fork_choice` | The LMD GHOST store |
-| `lean_boundary` | The two `#[track_caller]` panics for the `Lean` arm of the shared enums |
+| `gossip` | The beacon topics' gossip validation rules, run by `ethlambda-p2p` |
+| `aggregate` | What the chain actor's applied-bits gate for aggregates still needs |
+| `das` | Custody groups and columns (`das-core.md`), and the validator custody requirement |
+| `block_production`, `gloas_block_production` | Block assembly: fulu's (blinded blocks included), and gloas's block with its envelope |
+| `lean_boundary` | The three `#[track_caller]` panics for the `Lean` arm of the shared enums |
 
-The first six come from `ethlambda_types::beacon` and are re-exported by
-`beacon/mod.rs`; the rest are defined here.
+The first six are `ethlambda_types::beacon`'s, and so is `containers`; all but
+`preset_sized` are re-exported by `beacon/mod.rs`. `bls` is
+`ethlambda_crypto::bls`, re-exported (see [Cryptography](#cryptography)). The
+rest are defined here.
+
+Some of these modules hold rules another crate runs. `gossip` has the beacon
+topics' gossip conditions, which `ethlambda-p2p` evaluates off the chain actor;
+aggregates and subnet attestations are judged against the vote block's own
+cached post-state (see
+[Aggregate attestations](beacon_wire.md#aggregate-attestations)). So
+`fork_choice::apply_verified_aggregate` is apply-only, with no committee lookup
+or signature check left in it, and `aggregate` keeps just the two pieces the
+actor's applied-bits gate still needs, `is_non_strict_superset` and
+`max_aggregates_per_slot()`. `das`'s custody-group functions need no state and
+could sit with p2p's wire code, but the `networking` fixture suite has handlers
+for `get_custody_groups` and `compute_columns_for_custody_group`, and that
+runner lives in this crate's `tests/beacon_spec/`, so they stay here. The
+attestation-subnet backbone's subnet selection has neither reason, so it lives
+with the wire code it serves, in `ethlambda-p2p`'s `beacon::subnets`.
 
 ## Three kinds of parameter
 
@@ -138,14 +202,50 @@ process-wide value instead (`Preset::select`, frozen by the first read), and
 only what the two presets disagree on reads it:
 
 - A value both presets share stays a constant (`preset::MAX_ATTESTATIONS`),
-  compile-asserted equal in both, and keeps bounding its containers as a
-  const generic (`SszList<Attestation, { preset::MAX_ATTESTATIONS }>`).
-- A value they disagree on is a function, `preset::slots_per_epoch()`.
+  compile-asserted equal in both by `shared!`, and keeps bounding its
+  containers as a const generic
+  (`SszList<Attestation, { preset::MAX_ATTESTATIONS }>`). A specification
+  release that makes the presets disagree on one breaks the build at that
+  assertion, and the name has to move to `per_preset!`.
+- A value they disagree on is a function, `preset::slots_per_epoch()`,
+  generated by `per_preset!`; the literals stay in `preset::mainnet` and
+  `preset::minimal`, for code such as `Config::mainnet` that wants one
+  preset's value whichever is running. Since a const context cannot read the
+  preset, anything derived from such a value is a function too
+  (`max_aggregates_per_slot()`, `sync_subcommittee_size()`).
 - A container bounded by such a value takes a `Length` marker whose `get()`
   reads the active preset: `VectorOf<Root, preset::SlotsPerHistoricalRoot>`
-  for the state's tree-backed vectors, and `preset_sized`'s `PresetList`,
-  `PresetVector`, `PresetBitlist` and `PresetBitvector` (libssz's four with
-  `N` read at runtime) for the rest.
+  for the state's tree-backed vectors (`ethlambda_ssz_tree`'s `List<T, N>`
+  and `Vector<T, N>` are `ListOf` and `VectorOf` over `Const<N>`, for bounds
+  both presets share), and `preset_sized`'s `PresetList`, `PresetVector`,
+  `PresetBitlist` and `PresetBitvector` (libssz's four with `N` read at
+  runtime, and like them without serde of their own) for the rest. The
+  `ssz_static` fixture cases are what check their encodings and roots against
+  the specification's, under both presets.
+
+Every entry point that owns its process selects the preset before anything
+decodes against it: `ethlambda beacon` from its network's `PRESET_BASE`
+(`select_preset`, during network resolution), `ethlambda validator` and
+`voluntary-exit` from their beacon node's `/eth/v1/config/spec` (`adopt_preset`,
+right after fetching it). A later select of the other preset fails rather than
+letting containers of both shapes meet. `select` does accept the preset already
+in force, so a value read ahead of the select would pass unnoticed on mainnet
+(the read froze the default, mainnet, and the select names mainnet) and fail
+only on a minimal network. Each of those entry points therefore calls
+`Preset::require_unread` just before selecting, which makes that ordering bug a
+startup failure on every network.
+
+The `preset-minimal` cargo feature (`ethlambda-types`', forwarded by
+`ethlambda-state-transition`) changes only `Preset::DEFAULT`, the preset of a
+process that never selects one. That is a unit-test binary, which has no
+network to read a preset from: CI's minimal-preset job runs both crates'
+`--lib` tests with it. The binary never enables it, and every entry point that
+touches a beacon container selects explicitly, so the default never decides
+what a node runs.
+
+Lean code reads none of the beacon preset, so the choice cannot change lean
+behavior. A lean process never selects one, and its data directory records the
+default, mainnet (the `preset` row; see [Metadata](data_storage.md#metadata)).
 
 The test target is built once; `BEACON_SPEC_PRESET` picks which fixture tree a
 run walks.
@@ -179,6 +279,33 @@ slashing gets uniformly harsher across the forks holds under mainnet and is
 false under minimal, so `preset::retuned`'s own tests pin the fork-to-constant
 mapping directly, which holds under both presets, rather than any numeric
 relationship, which does not.
+
+## Primitives
+
+`beacon::primitives::Root` *is* lean's `primitives::H256`, not a second 32-byte
+hash converted at the boundary, so a beacon block root reaches a store lookup
+unchanged, and `beacon::primitives::HashTreeRoot` re-exports lean's convenience
+trait rather than declaring its own. A beacon container needs two more types of
+that family, a 20-byte address and a 256-bit integer, so `ethlambda-types`
+declares `H160` and `U256` itself rather than depending on a crate of Ethereum
+primitives, which would bring a second `H256` that every root would have to be
+converted through. Each writes out a trait that must not be derived:
+
+- `U256` holds the 32 little-endian bytes SSZ encodes it as, so its encoding,
+  decoding and merkleization are the inner array's and cannot disagree with the
+  wire. Its stored byte order is therefore the reverse of its numeric one, and
+  `Ord` compares the most significant byte first. A derived `Ord` would compare
+  the least significant byte first and silently invert the
+  `terminal_total_difficulty` comparisons, the only thing the specification
+  does with one besides carrying it.
+- `H160` writes out `libssz_merkle::HashTreeRoot` because the derive drops
+  `is_basic_type`, and 20 bytes is the width where that answer matters: a list
+  or vector of basic elements packs them into 32-byte chunks, while one of
+  composite elements pads each to a leaf of its own. No container holds a
+  collection of addresses today, so the two answers agree everywhere the
+  question is asked; writing it out keeps the first container that does from
+  merkleizing the other way. Every other type there is 32 bytes wide, where
+  packing and padding coincide, so the derive is fine for them.
 
 ## How forks are represented
 
@@ -423,8 +550,10 @@ candidates it visits, after checking that every candidate is in the registry.
 
 ### Participation lists and pending deposits
 
-The two participation lists (one byte per validator, 2.4 MB each on mainnet)
-and `pending_deposits` are tree-backed too. As flat `SszList`s they were
+The two participation lists (`EpochParticipation`, one byte per validator,
+2.4 MB each on mainnet) and `pending_deposits` (`PendingDeposits`) are
+tree-backed too: `ethlambda_ssz_tree::List`s, and `ProgressiveList`s from gloas
+on. As flat `SszList`s they were
 re-merkleized from scratch for every state root, which profiled at most of
 `BeaconState::hash_tree_root`; a block only flips flags for the validators it
 attests for, so the tree rehashes the leaves holding those. Writes to the
@@ -492,7 +621,9 @@ a synced block may be a by-root answer (`BlockSource::ByRoot`) or a pending
 child a cascade released, so no range batch can be assumed to bring the envelope, and p2p dedups
 in-flight roots. The tick re-asks once a slot for every parent still missing
 one, which is only what recovers a fetch that gave up; catch-up does not wait
-for it.
+for it. A block held for its parent's payload has no age limit, unlike an
+envelope waiting for its block: a payload that is never revealed holds it, with
+its parent's envelope re-asked every slot, until finality sweeps it.
 
 The two envelope-before-block queues differ in who has vouched for the root.
 A range batch's envelopes arrive when all but its first block are stored and
@@ -537,17 +668,47 @@ the first three. Their behavior did not change, so
 `apply_parent_execution_payload` calls the fulu and electra processors instead
 of keeping copies.
 
+### Block production
+
+`gloas_block_production.rs` assembles a gloas block and, for a self-build, the
+envelope that fulfills it. `gloas_payload_inputs` decides which parent payload
+the build extends, `parse_gloas_execution_requests` turns the execution
+client's request list into gloas's `ExecutionRequests`, and
+`pack_gloas_attestations` and `pack_payload_attestations` fill the body
+(`aggregate_payload_attestations`, which the latter shares with the payload
+attestation pool's `GET` endpoint, groups pooled votes into the
+specification's aggregates). `assemble_gloas_block` runs the block through
+gloas's `process_block` on a copy of the state for its state root and returns
+the unsigned envelope beside it; `assemble_gloas_block_on_bid` does the same
+around a builder's bid that `bid_is_includable` passed; and
+`gloas_data_column_sidecars` builds the columns of the blobs a bid commits to.
+The PTC duties read `helpers::gloas::get_ptc_assignments`, and one
+`SharedPayloadAttestationPool` is shared by p2p, which fills it from accepted
+gossip, and the Beacon API, whose pool `POST` adds to it and whose block
+production packs from it. The serving side, `produceBlockV4`
+(`crates/net/rpc/src/beacon/gloas_proposal.rs`), the envelope endpoints and the
+PTC endpoints (`ptc.rs`), is described in
+[Gloas block production](rpc.md#gloas-block-production) and
+[Payload timeliness committee](rpc.md#payload-timeliness-committee), and the
+builder market in [Builder market](rpc.md#builder-market).
+
 ### Progressive lists and the registry
 
-EIP-7688 makes most lists in the gloas state and body unbounded, merkleized as a
-chain of growing subtrees (EIP-7916), and makes the big containers progressive
-(EIP-7495); a progressive container has no fixed depth. The other progressive
-lists are libssz's `ProgressiveList`. The exceptions stay tree-backed, through
+EIP-7688 merkleizes most lists in the gloas state and body as a chain of growing
+subtrees (EIP-7916), and makes the big containers progressive (EIP-7495); a
+progressive container has no fixed depth. Such a list may still have a limit,
+which changes neither its root nor its encoding: a longer encoding does not
+decode. The ones the specification limits (a body's operations, an attestation's
+bits and indices, a payload's withdrawals, the execution requests) are
+`PresetProgressiveList` and `PresetProgressiveBitlist` (`beacon::preset_sized`),
+and the state transition and gossip count none of them again. `deposits`, which
+gloas no longer takes, has a limit of zero. The other progressive lists are
+libssz's `ProgressiveList`. The exceptions stay tree-backed, through
 `ethlambda_ssz_tree::ProgressiveList`, which has the same persistent nodes,
 update buffer and rebase as the bounded `List` and the same method set, so a
-gloas state shares subtrees with its parent the way earlier ones do: `validators`
-and `balances`, the two participation lists, the inactivity scores and
-`pending_deposits`.
+gloas state shares subtrees with its parent the way earlier ones do:
+`validators` and `balances`, the two participation lists, the inactivity scores
+and `pending_deposits`.
 
 The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
@@ -644,7 +805,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through gloas) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.0-beta.5 vector is
+variable and `safe_execution_block_hash`. Every v1.7.1 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -655,7 +816,11 @@ checked by its unit tests only.
   store: a borrowed fork-choice `Store` plus the six variables. The variables
   live in the `Store` between runs (`Store::fast_confirmation`, beside the rest
   of the beacon fork-choice scratch), with the slot of the run that wrote
-  them; only the reported confirmed root is persisted.
+  them; only the reported confirmed root is persisted. What one run computes
+  once and every later function reads (the head and pulled-up head states,
+  committees, per-slot sums, balance sources, scores) is kept in a private
+  `RunContext`, with interior mutability so the specification's
+  `&store`-shaped functions keep a shared borrow.
 - **When it runs.** Once per slot, in the beacon actor's tick, after the clock
   advance, the deferred aggregates and the head recompute (so past slots'
   attestations are applied) and before `forkchoiceUpdated`, whose safe block it
@@ -720,21 +885,44 @@ checked by its unit tests only.
   only decides what is reported (the event and the safe block); its answer is
   never written into the rule's own `confirmed_root`, so the rule extends its
   own confirmation chain with the observed checkpoints it actually has.
-- **Tests.** No fixtures exist; the pyspec scenarios are ported as unit tests in
-  the module, on a store built directly (see the comment above them for what
-  they emulate and which scenarios are not ported).
+- **Tests.** The release's vectors are collected but ignored (see above), so
+  what checks the rule is the pyspec scenarios ported as unit tests in the
+  module, on a store built directly (see the comment above them for what they
+  emulate and which scenarios are not ported).
 
 ## Macros and traits
 
-Two `macro_rules!` in the whole crate, both local, both replacing boilerplate that
-would otherwise run to hundreds of near-identical lines: the fixed-length byte
-strings in `primitives`, and the state accessors in `containers`. No procedural
-macros beyond the SSZ derives, and no trait abstracting over BLS or KZG backends.
+The `macro_rules!` that replace boilerplate which would otherwise run to hundreds
+of near-identical lines went to `ethlambda-types` with the definitions they
+generate, among them the fork-invariant state accessors and the per-fork
+dispatch ladders in `containers`, the byte strings' hex encoding in
+`primitives`, and `preset`'s `shared!`, `per_preset!` and `length_markers!`. What is left in this module is
+a handful of local helpers. No procedural macros beyond the SSZ derives, and no
+trait abstracting over BLS or KZG backends.
 
 ## Cryptography
 
 `bls` wraps `blst`, and `kzg` wraps `c-kzg` with the `eip-7594` cell and column
-functions fulu needs, both matching the versions ethrex uses.
+functions fulu needs, both matching the versions ethrex uses. `bls` lives in
+`ethlambda-crypto` and is re-exported here as `beacon::bls`: the attestation
+pool `ethlambda-storage` keeps for `Store` aggregates signatures, and storage
+cannot depend on this crate, which depends on it.
+
+**No signature check is ever switched off, in the node or in a test.** Do not
+add a cargo feature, flag, global or thread-local that makes a check answer
+"valid" without checking, even one meant only for fixtures generated with BLS
+off (`bls_setting: 2`). Cargo unifies features across a workspace build, and a
+test-only toggle is one mistaken call away from a live code path, so such a
+switch could easily end up skipping checks in a production build, a node that
+accepts forged signatures. To test the other checks without signatures, split
+the code instead: the signature checks in one function and the rest in another,
+so a test calls the half it needs and production calls both. Fork choice's
+`verified_attesting_indices` and `attesting_indices` already work this way,
+sharing one body; block processing is not split yet, so until it is, a fixture
+that needs signatures off is reported as ignored by name (see [Status](#status)).
+The one reveal the state transition mixes in unchecked is block production's
+under the Beacon API's `skip_randao_verification` (`RandaoVerification::Skip`),
+whose reveal is the point at infinity and verifies against no key.
 
 Two details worth knowing:
 
@@ -806,8 +994,8 @@ time, on a blocking worker, and the import resumes from the result.
 | Trigger: head | An import leaves a block at the last slot of epoch `E` as head: precompute `(E+1, head_root)`. Covers a late last-slot block. |
 | Trigger: timer | Three quarters into the last slot of `E` (derived from the configured slot duration), if nothing for the current head is cached or running: precompute from the head, which is an earlier block when the last slot was skipped. |
 | Gate | Skipped while the sync tracker says syncing. The head trigger skips a head more than a slot behind the wall clock; the timer trigger skips a head before `E`'s first slot, since the tracker reports a stalled network as synced and advancing such a head would replay every epoch it missed. Either way a worker crosses one epoch boundary at most. At most one worker runs; a key already cached is not recomputed. |
-| Work | Clone the head state, `process_slots` to the first slot of `E+1`, flush pending writes, `hash_tree_root` (so the tree nodes' hashes are memoized), send the state back to the actor. |
-| Store | The store's state cache under `CacheKey::CheckpointState { epoch: E+1, root: head_root }`. `fork_choice::checkpoint_state` derives the same value for that checkpoint (the checkpoint block's post-state advanced to the epoch's first slot), so attestation targets for `E+1` hit it too. |
+| Work | Clone the head state, `process_slots` to the first slot of `E+1`, flush pending writes, `hash_tree_root` (so the tree nodes' hashes are memoized), send the state back to the actor. A state the worker joins instead (see Store) was advanced by `process_slots` alone, so the worker runs `hash_tree_root` on it before sending it: the tree nodes memoize their hashes through the shared `Arc`, so that warms the cached entry itself, and `process_slots` still runs once. The worker reports to the actor however it ends; one that panics reports a failure, which frees the actor's one worker slot for the next epoch. |
+| Store | The store's state cache under `CacheKey::CheckpointState { epoch: E+1, root: head_root }`. `fork_choice::checkpoint_state` derives the same value for that checkpoint (the checkpoint block's post-state advanced to the epoch's first slot), so attestation targets for `E+1` hit it too. The worker advances through the store's checkpoint single flight (`Store::advance_checkpoint_state_shared`), so a Beacon API duty or attestation data request for the same key joins it, or it joins theirs, rather than either running a second epoch transition. |
 | Consume | `on_block` looks up `CheckpointState { block_epoch, parent_root }` when the parent's slot is before the epoch's first slot and the block is at or after it. A hit clones the entry, advances any remaining skipped slots, and applies the block with `stf::apply_block`; the post-state is identical to the inline path's. |
 | Miss | Today's path: clone the parent state and run `stf::state_transition`. A block that arrives while the worker is still running takes this path too; the late result is stored and goes unused by it. |
 
@@ -821,7 +1009,49 @@ post-state never contains its own payload (the next block applies it inside
 per root, so the entry for `(E+1, root)` is advanced from the same state an
 import of a child of `root` would clone. Hits and misses, worker time and
 trigger counts are exported as `lean_beacon_epoch_precompute_*`; see
-[metrics](metrics.md).
+[metrics](metrics.md). The worker time (`lean_beacon_epoch_precompute_seconds`)
+covers the whole of the worker's part: its own advance and hash, or, when it
+joined another caller's advancement of the same state, the wait for that
+advancement and the hash it then runs.
+
+## Builder containers and blinded blocks
+
+`ethlambda_types::beacon::builder` holds builder-specs containers
+(`ValidatorRegistrationV1`, `BuilderBid`, `BlindedBeaconBlock` and their signed
+forms), not consensus ones: the MEV-Boost relay flow's wire types, which never
+enter a state. The relay flow's are electra and fulu shapes only, which are
+identical, as the consensus containers they extend are; gloas's own builder
+containers sit at the end of the same file. A `BlindedBeaconBlock`'s root equals
+the full block's, because a payload header's root is the root of the payload it
+summarizes, and that equality is what lets a validator sign a block whose
+payload it never sees. The tests decode builder-specs' own examples, vendored
+unchanged under `crates/common/types/tests/fixtures/builder_specs/`.
+
+`assemble_blinded_block` (`block_production.rs`) builds the blinded block on a
+builder's bid, state root included, without a blinded state transition. The
+state transition takes full payloads only, so it runs fulu's `process_block` on
+a stand-in payload built from the builder's header, then patches the two
+post-state fields that depend on the payload itself rather than on what
+`process_block` checks of it: `latest_execution_payload_header` and
+`latest_block_header.body_root`. Two details keep that sound:
+
+- The stand-in copies the three fields `process_execution_payload` checks
+  (parent hash, `prev_randao`, timestamp) from the header. Copied from the
+  state, they would let any header through.
+- The stand-in carries the state's expected withdrawals, so the state
+  transition's own withdrawals check passes trivially. That is why the function
+  checks the header's `withdrawals_root` against them itself.
+
+It is not bid validation: beyond those, the header is trusted as given, and the
+caller checks the rest of the bid first (see
+[Validator endpoints](rpc.md#validator-endpoints)). `check_blinded_block`, the
+`consensus` level of `broadcast_validation` for a published blinded block, runs
+the proposer's signed body through the same stand-in. Both are fulu only: fulu is
+the last fork with blinded blocks (gloas has none), so the `process_block` they
+mirror cannot change under them. Read `assemble_blinded_block`'s doc, which
+walks fulu's `process_block` step by step, before touching fulu's
+`process_block`; `blinded_and_full_blocks_reach_the_same_state_root` fails on
+any drift.
 
 ## One test per fixture case
 
@@ -842,6 +1072,14 @@ its runner followed by `Case::id`:
 operations/electra/attester_slashing/pyspec_tests/basic_double
 ```
 
+So this runs one handler's suites, under the mainnet preset unless
+`BEACON_SPEC_PRESET` names the other:
+
+```bash
+cargo test -p ethlambda-state-transition --test beacon_spec_tests \
+  --features beacon-spec-tests -- electra/attester_slashing
+```
+
 Two things that arrangement has to be careful about:
 
 - A case whose fork this module does not implement becomes an **ignored** test
@@ -860,10 +1098,10 @@ that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 7842 | 727 |
-| minimal | 54139 | 2021 |
+| mainnet | 7928 | 752 |
+| minimal | 54238 | 2046 |
 
-These are the counts at `v1.7.0-beta.5`, each the spec binary's own run
+These are the counts at `v1.7.1`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
 here).
 
@@ -894,9 +1132,10 @@ ignored runs. The ignored cases are deliberate exclusions:
 - The `heze` fixture tree, one ignored entry. See "Accounting for every fork
   directory" below.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.0-beta.5.
+  are not curve points: every `fast_confirmation` case at v1.7.1.
   Signature checks are never switched off to run them, since a switch like
-  that could easily skip checks in a production build.
+  that could easily skip checks in a production build (see
+  [Cryptography](#cryptography)).
 
 ## Accounting for every fork directory
 
@@ -906,11 +1145,12 @@ a name that does not parse is skipped. That skip is silent in a way the
 not counted as ignored either, and nothing in the output says they exist.
 
 `gloas` does not take this silent path: `ForkName::parse("gloas")` succeeds, so
-its cases become ordinary tests, individually named and run. `heze`, the one
-fork after gloas, is still unparseable and would be silently skipped without
-this section's own accounting.
+its cases become ordinary tests, individually named and run. `heze` and `izar`,
+the forks after gloas, are still unparseable and would be silently skipped
+without this section's own accounting.
 
-So `UNMODELED_FORKS` names `heze` alone, it reports as one ignored test, and
+So `UNMODELED_FORKS` names both. `v1.7.1` ships a `heze` directory, which
+reports as one ignored test, and none for `izar`, and
 `fixture_forks/every_directory_is_accounted_for` fails if the tree holds a fork
 directory that is neither parseable nor listed. A release that adds a fork
 forces a decision instead of quietly widening the gap.
@@ -929,14 +1169,14 @@ forces a decision instead of quietly widening the gap.
 
 ### Fork choice is fixture-verified
 
-205 mainnet `fork_choice` cases pass, covering bellatrix's `on_merge_block`/
+223 mainnet `fork_choice` cases pass, covering bellatrix's `on_merge_block`/
 terminal-PoW validation, the `v1.7.0` proposer-boost dependent-root gate and
 `get_proposer_head`'s proposer-equivocation branch, deneb's blob data
 availability, fulu's column data availability, and gloas's payload-aware
 suites: `get_head`, `get_parent_payload_status`, `on_block`, `on_attestation`,
 `on_execution_payload_envelope`, `on_payload_attestation_message`,
 `payload_data_availability`, `payload_timeliness` and `ex_ante`. Gloas
-accounts for 54 of the 205.
+accounts for 58 of the 223.
 
 The release still ships no phase0 `fork_choice` suite: the earliest is
 altair's, built from altair-shaped states even though altair changes nothing
@@ -991,7 +1231,8 @@ A case with a `post` state must succeed and land exactly on it. A case *without*
 one must be **rejected**. The second half is what keeps the suites honest: an
 implementation that accepted everything would otherwise pass every case that
 ships a post-state. That rule lives in one place, `check_transition`, and every
-state-comparing runner goes through it.
+state-comparing runner goes through it; a new runner must too, rather than
+passing a case that has no `post`.
 
 Two consequences worth knowing:
 

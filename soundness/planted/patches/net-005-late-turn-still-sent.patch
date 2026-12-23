@@ -1,0 +1,16 @@
+# Planted bug: a request whose turn comes after its deadline is sent all the same
+# Invariant: NET-005
+# Expect: swarm_adapter::tests::a_request_whose_turn_comes_too_late_is_failed_back_not_sent
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index b051ce4e..529469ab 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -1350,7 +1350,7 @@ impl OutboundRequests {
+                 let first = stay.and_then(|connections| connections.first().copied());
+                 let error = OutboundFailure::ConnectionClosed;
+                 Some(not_sent(peer, first, request_id, error))
+-            } else if item.expires_at <= now {
++            } else if item.expires_at <= now && false {
+                 Some(waited_too_long(peer, request_id, stay, live))
+             } else {
+                 None

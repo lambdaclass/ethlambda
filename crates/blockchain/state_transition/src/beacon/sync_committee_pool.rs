@@ -325,6 +325,14 @@ impl<T: Clone + PartialEq> Unbroadcast<T> {
         self.by_slot.get(&slot)?.get(&key)
     }
 
+    /// Every object held for `slot`, being published or not.
+    fn at(&self, slot: Slot) -> impl Iterator<Item = &T> {
+        self.by_slot
+            .get(&slot)
+            .into_iter()
+            .flat_map(|by_key| by_key.values().map(|held| &held.object))
+    }
+
     /// Whether `object` itself is held for `key`, being published or not.
     fn holds(&self, slot: Slot, key: (ValidatorIndex, u64), object: &T) -> bool {
         self.get(slot, key)
@@ -728,6 +736,30 @@ impl SyncCommitteePool {
     ) -> bool {
         self.unbroadcast_messages
             .holds(message.slot, (message.validator_index, subnet_id), message)
+    }
+
+    /// Whether a contribution admitted for `signed`'s slot, root and
+    /// subcommittee holds every one of its bits and is either known to the
+    /// network (one gossip admitted, or a submission a peer took) or one of
+    /// `admitted`, though no peer has it yet. Any other submission still owed
+    /// a broadcast, being published or not, covers nothing here: it may never
+    /// reach a peer. Read-only.
+    pub fn covered_by_broadcast(
+        &self,
+        signed: &SignedContributionAndProof,
+        admitted: &[SignedContributionAndProof],
+    ) -> bool {
+        let contribution = &signed.message.contribution;
+        let unbroadcast = self
+            .unbroadcast_contributions
+            .at(contribution.slot)
+            .filter(|held| {
+                let data = &held.message.contribution;
+                data.beacon_block_root == contribution.beacon_block_root
+                    && data.subcommittee_index == contribution.subcommittee_index
+                    && !admitted.contains(held)
+            });
+        self.seen_contributions.covered_except(signed, unbroadcast)
     }
 
     /// [`Self::holds_unbroadcast_message`] for a contribution.

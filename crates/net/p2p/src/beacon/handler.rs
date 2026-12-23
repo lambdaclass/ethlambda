@@ -264,7 +264,8 @@ pub(crate) fn status_protocol(version: StatusVersion) -> ReqRespProtocol {
 /// until one asks.
 ///
 /// `custody_group_count` is [`BeaconWire::custody_group_count`]: the count the
-/// ENR's `cgc` carries, unless validator custody has raised it since startup.
+/// ENR's `cgc` carries too. When validator custody raises it at runtime,
+/// `validator_custody::publish_enr_custody` republishes the record with it.
 /// It used to be `CUSTODY_REQUIREMENT` whatever `--custody-group-count` said,
 /// so a node started with a higher count told peers two different numbers.
 /// It never overstates what the node holds: `sampling_size` makes what it
@@ -489,11 +490,12 @@ pub async fn retry_status_on_other_version(server: &mut P2PServer, peer_id: Peer
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::beacon::{constants, topics};
     use ethlambda_storage::backend::InMemoryBackend;
-    use ethlambda_storage::{StorageBackend, Table};
+    use ethlambda_storage::{StorageBackend, StorageReadView, StorageWriteBatch, Table};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, phase0};
     use ethlambda_types::beacon::fork::ForkName;
@@ -534,8 +536,14 @@ mod tests {
     /// names a root no block row exists for, so `Store::beacon_head` answers
     /// `None`.
     fn store_with_no_head() -> Store {
+        store_with_no_head_on(Arc::new(InMemoryBackend::default()))
+    }
+
+    /// [`store_with_no_head`] on `backend`, for a test that writes rows the
+    /// store would not.
+    fn store_with_no_head_on(backend: Arc<dyn StorageBackend>) -> Store {
         Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             1_606_824_023,
             Config::mainnet(),
             Root::ZERO,
@@ -727,6 +735,205 @@ mod tests {
 
         wire.publish_metadata();
         assert_eq!(wire.metadata.get().custody_group_count, 32);
+    }
+
+    /// The `seq_number` every way it is served: `MetaData`, a `Ping`'s answer
+    /// and the Beacon API's copy.
+    fn served_seq_numbers(wire: &BeaconWire) -> [u64; 3] {
+        let Some(BeaconMetaData::V3(v3)) = build_metadata(wire, protocols::METADATA_V3) else {
+            panic!("v3 requested");
+        };
+        [
+            v3.seq_number,
+            wire.metadata_seq_number,
+            wire.metadata.get().seq_number,
+        ]
+    }
+
+    /// A directory that recorded nothing (a first start, or the first after
+    /// an upgrade from a build that recorded nothing) starts at 0, as the
+    /// specification does, and records that before serving it.
+    #[test]
+    fn the_metadata_seq_number_starts_at_zero_with_nothing_recorded() {
+        let store = store_with_no_head();
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
+        let mut wire = wire();
+
+        wire.resume_metadata_seq_number(&store).expect("resumes");
+
+        assert_eq!(served_seq_numbers(&wire), [0; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(0));
+    }
+
+    /// A recorded number starts the node one past it, and that start is
+    /// recorded in turn, so each restart serves a number above every one a
+    /// peer may hold.
+    #[test]
+    fn the_metadata_seq_number_starts_above_the_recorded_one() {
+        let store = store_with_no_head();
+        store.raise_p2p_metadata_seq_number(5).expect("writes");
+        let mut first = wire();
+
+        first.resume_metadata_seq_number(&store).expect("resumes");
+
+        assert_eq!(served_seq_numbers(&first), [6; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(6));
+
+        let mut restarted = wire();
+        restarted
+            .resume_metadata_seq_number(&store)
+            .expect("resumes");
+        assert_eq!(served_seq_numbers(&restarted), [7; 3]);
+    }
+
+    /// Every bump is recorded as it is served, so a restart starts above the
+    /// last one.
+    #[test]
+    fn a_bump_is_recorded_and_a_restart_starts_above_it() {
+        let store = store_with_no_head();
+        let mut first = wire();
+        first.resume_metadata_seq_number(&store).expect("resumes");
+
+        first.bump_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&first), [1; 3]);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1));
+        first.bump_metadata_seq_number(&store);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(2));
+
+        let mut restarted = wire();
+        restarted
+            .resume_metadata_seq_number(&store)
+            .expect("resumes");
+        assert_eq!(served_seq_numbers(&restarted), [3; 3]);
+    }
+
+    /// The start is 0 with nothing recorded and one past the recorded number
+    /// otherwise, and a recorded number at the top stays there rather than
+    /// wrapping to zero.
+    #[test]
+    fn the_starting_metadata_seq_number_is_zero_or_above_the_record() {
+        use crate::beacon::starting_metadata_seq_number;
+
+        assert_eq!(starting_metadata_seq_number(None), 0);
+        assert_eq!(starting_metadata_seq_number(Some(0)), 1);
+        assert_eq!(starting_metadata_seq_number(Some(5_000)), 5_001);
+        assert_eq!(starting_metadata_seq_number(Some(u64::MAX)), u64::MAX);
+    }
+
+    /// A recorded number at the top starts there, and a bump after it stays
+    /// there too, rather than wrapping to 0 below every number peers hold.
+    /// The record stays at the top.
+    #[test]
+    fn a_metadata_seq_number_at_the_top_stays_there() {
+        let store = store_with_no_head();
+        store
+            .raise_p2p_metadata_seq_number(u64::MAX)
+            .expect("writes");
+        let mut wire = wire();
+
+        wire.resume_metadata_seq_number(&store).expect("resumes");
+        assert_eq!(served_seq_numbers(&wire), [u64::MAX; 3]);
+
+        wire.bump_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&wire), [u64::MAX; 3]);
+        assert_eq!(
+            store.p2p_metadata_seq_number().expect("reads"),
+            Some(u64::MAX)
+        );
+    }
+
+    /// The key the store records the `MetaData` sequence number under, for a
+    /// test that writes the row as no `Store` method would.
+    const METADATA_SEQ_NUMBER_KEY: &[u8] = b"p2p_metadata_seq_number";
+
+    /// A recorded number that does not decode refuses the start, with the
+    /// row kept byte for byte and the wire serving what it did before: taking
+    /// the row for nothing recorded would serve 0, and recording that 0 would
+    /// carry the loss into every later start.
+    #[test]
+    fn a_corrupt_metadata_seq_number_refuses_the_start_and_is_kept() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let store = store_with_no_head_on(Arc::clone(&backend));
+        let corrupt = vec![1, 2, 3];
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(METADATA_SEQ_NUMBER_KEY.to_vec(), corrupt.clone())];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+        let mut wire = wire();
+        wire.metadata_seq_number = 17;
+        wire.publish_metadata();
+
+        let resumed = wire.resume_metadata_seq_number(&store);
+
+        assert!(
+            matches!(
+                resumed,
+                Err(ethlambda_storage::Error::CorruptMetadata(
+                    "p2p_metadata_seq_number"
+                ))
+            ),
+            "{resumed:?}"
+        );
+        let view = backend.begin_read().expect("read view");
+        let row = view
+            .get(Table::Metadata, METADATA_SEQ_NUMBER_KEY)
+            .expect("reads");
+        assert_eq!(row, Some(corrupt));
+        assert_eq!(served_seq_numbers(&wire), [17; 3]);
+    }
+
+    /// A backend whose writes can be made to fail, as a full disk would make
+    /// RocksDB's. Reads always go through.
+    struct FailingWrites {
+        inner: InMemoryBackend,
+        failing: AtomicBool,
+    }
+
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    impl StorageBackend for FailingWrites {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            if self.failing.load(Ordering::Acquire) {
+                return Err("the backend refuses writes".into());
+            }
+            self.inner.begin_write()
+        }
+    }
+
+    /// A start whose own number cannot be recorded is refused, with nothing
+    /// recorded before it or something, and leaves the record and the wire as
+    /// they were: serving a number the record does not hold would let the
+    /// next start serve it again, or one below it.
+    #[test]
+    fn a_metadata_seq_number_that_cannot_be_recorded_refuses_the_start() {
+        for recorded in [None, Some(5)] {
+            let backend = Arc::new(FailingWrites {
+                inner: InMemoryBackend::default(),
+                failing: AtomicBool::new(false),
+            });
+            // Bootstrapping writes, so the backend fails only once it is done.
+            let store = store_with_no_head_on(backend.clone());
+            if let Some(seq_number) = recorded {
+                store
+                    .raise_p2p_metadata_seq_number(seq_number)
+                    .expect("writes");
+            }
+            backend.failing.store(true, Ordering::Release);
+            let mut wire = wire();
+            wire.metadata_seq_number = 17;
+            wire.publish_metadata();
+
+            let resumed = wire.resume_metadata_seq_number(&store);
+
+            assert!(resumed.is_err(), "recorded {recorded:?}: {resumed:?}");
+            assert_eq!(store.p2p_metadata_seq_number().expect("reads"), recorded);
+            assert_eq!(wire.metadata_seq_number, 17, "recorded {recorded:?}");
+            assert_eq!(wire.metadata.get().seq_number, 17, "recorded {recorded:?}");
+        }
     }
 
     /// A custody set raised past what the directory held is complete only

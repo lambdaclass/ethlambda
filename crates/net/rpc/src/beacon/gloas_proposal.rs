@@ -139,8 +139,8 @@ use crate::beacon::{
     emit_accepted,
     graffiti::{self, OwnVersion},
     proposal::{
-        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, prepared_build, randao_verification,
-        refuse_future_slot, require_gloas_slot,
+        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, operation_candidates, prepared_build,
+        randao_verification, refuse_future_slot, require_gloas_slot,
     },
     ptc::require_gloas_or_absent,
     validator::head,
@@ -899,15 +899,8 @@ fn gather_candidates(
     // reads never wait on it.
     let snapshot = store.attestation_pool().snapshot_block_candidates();
     let attestations = snapshot.aggregate();
-    let operations = {
-        let pool = store.operation_pool();
-        Operations {
-            proposer_slashings: pool.proposer_slashings(),
-            attester_slashings: pool.attester_slashings(),
-            voluntary_exits: pool.voluntary_exits(),
-            bls_to_execution_changes: pool.bls_to_execution_changes(),
-        }
-    };
+    // Without attester slashings while EIP-8560 applies to the block.
+    let operations = operation_candidates(store, slot);
     let payload_attestations = ptc_pool
         .lock()
         .expect("payload attestation pool lock poisoned")
@@ -1950,8 +1943,10 @@ struct EnvelopeQuery {
 /// from the body (`Eth-Blob-Data-Included: true`) or from what
 /// `produceBlockV4` cached (`false`). The data columns are built from the
 /// blobs, checked against the bid's commitments, and gossiped with the
-/// envelope. Their cell proofs are verified only when the blobs came in the
-/// body: cached ones are this node's own execution client's (see the check).
+/// envelope. Their cell proofs are verified when the blobs came in the body
+/// and differ from the ones `produceBlockV4` cached for the block: cached
+/// ones, and blobs and proofs sent back byte for byte as cached, are this
+/// node's own execution client's (see the check).
 /// `broadcast_validation` adds the consensus checks, and the equivocation
 /// check after them (see [`EnvelopeValidation`]).
 // An axum handler takes each extractor as an argument.
@@ -2077,9 +2072,20 @@ async fn post_envelope_emitting(
             .into_response();
     }
 
-    let supplied_in_body = supplied.is_some();
+    // Blobs sent back byte for byte as this node's own production of the
+    // block cached them are that production's, whose proofs this node's
+    // execution client already checked (see below), so they are taken from
+    // the cache. A validator client sends them back whenever it got them,
+    // which is every self-built proposal, and verifying them again held every
+    // such envelope back 0.5 to 1.2 s on orb-devnet-0. Any other blobs are
+    // the caller's, and are verified.
     let blob_source = match supplied {
-        Some((blobs, cell_proofs)) => BlobSource::Supplied(blobs, cell_proofs),
+        Some((blobs, cell_proofs)) => match cache.get(block_slot, block_root) {
+            Some(cached) if cached.blobs == blobs && cached.cell_proofs == cell_proofs => {
+                BlobSource::Cached(cached)
+            }
+            _ => BlobSource::Supplied(blobs, cell_proofs),
+        },
         None => match cache.get(block_slot, block_root) {
             Some(cached) => BlobSource::Cached(cached),
             None if bid.blob_kzg_commitments.is_empty() => {
@@ -2097,6 +2103,7 @@ async fn post_envelope_emitting(
         return ApiError::BadRequest("the blobs do not match the bid's commitments")
             .into_response();
     }
+    let verify_cell_proofs = matches!(blob_source, BlobSource::Supplied(..));
 
     // The signature, the block hash and the columns' proofs are CPU-bound;
     // off the runtime.
@@ -2175,10 +2182,11 @@ async fn post_envelope_emitting(
                 // still verified once, after they are gossiped: p2p puts this
                 // node's own copy of each column through the chain checks, KZG
                 // proofs included, before it is stored. Blobs sent in the body
-                // come from the caller, and their proofs are verified here.
+                // that are not this node's cached ones come from the caller,
+                // and their proofs are verified here.
                 let verified = sidecars.iter().all(|sidecar| {
                     gloas_verify_data_column_sidecar(sidecar, &commitments)
-                        && (!supplied_in_body
+                        && (!verify_cell_proofs
                             || gloas_verify_data_column_sidecar_kzg_proofs(sidecar, &commitments)
                                 .unwrap_or(false))
                 });
@@ -2325,7 +2333,7 @@ mod tests {
     async fn producing_a_pre_gloas_slot_is_a_400_even_with_no_execution_client() {
         let state = with_signing_validators_at(ForkName::Fulu, 64);
         let head_slot = state.slot();
-        // The default schedule never reaches gloas.
+        // Mainnet's gloas epoch is far past this slot.
         let (store, _root) = beacon_store_with_config(state, Config::mainnet());
         let app = produce_app(store, None);
         let (status, json) = respond(
@@ -3947,7 +3955,7 @@ mod tests {
             amount: constants::FULL_EXIT_REQUEST_AMOUNT,
         };
         let requests = ExecutionRequests {
-            withdrawals: vec![full_exit].into(),
+            withdrawals: vec![full_exit].try_into().unwrap(),
             ..Default::default()
         };
 
@@ -4215,10 +4223,11 @@ mod tests {
                     address: Default::default(),
                     amount: 1,
                 }]
-                .into()
+                .try_into()
+                .unwrap()
             }),
             ("empty_transaction", |message| {
-                message.payload.transactions = vec![Vec::<u8>::new().into()].into()
+                message.payload.transactions = vec![Vec::<u8>::new().into()].try_into().unwrap()
             }),
         ];
         let state = state_to_build_on();
@@ -4837,8 +4846,216 @@ mod tests {
             ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS
         );
     }
+
+    /// A held gloas block with one blob, its signed envelope, and the blob
+    /// with its cell proofs: what the tests of blobs a body sends back
+    /// against the cached ones start from.
+    struct SentBack {
+        store: Store,
+        root: H256,
+        slot: Slot,
+        signed: SignedExecutionPayloadEnvelope,
+        envelope: ExecutionPayloadEnvelope,
+        blob: Vec<u8>,
+        proofs: Vec<KzgProof>,
+    }
+
+    impl SentBack {
+        fn new() -> Self {
+            let WithBlob {
+                state,
+                produced,
+                blob,
+                proofs,
+            } = with_blob();
+            let signature = sign_block(&state, &produced.block);
+            let (store, root, post) = store_with_block(&state, &produced, signature);
+            let signed = signed_envelope(&post, &produced);
+            Self {
+                store,
+                root,
+                slot: produced.block.slot,
+                signed,
+                envelope: produced.envelope,
+                blob,
+                proofs,
+            }
+        }
+
+        /// The blob with one byte changed, which its proofs do not fit.
+        fn tampered(&self) -> Vec<u8> {
+            let mut tampered = self.blob.clone();
+            tampered[63] ^= 1;
+            tampered
+        }
+
+        /// A cache holding `blobs` and `proofs` under each of `keys`, as this
+        /// node's own production of a block would have cached them.
+        fn cache(
+            &self,
+            keys: &[(Slot, H256)],
+            blobs: &[Vec<u8>],
+            proofs: &[KzgProof],
+        ) -> PayloadCache {
+            let cache = PayloadCache::default();
+            for &(slot, root) in keys {
+                let payload = CachedPayload {
+                    envelope: self.envelope.clone(),
+                    blobs: blobs.to_vec(),
+                    cell_proofs: proofs.to_vec(),
+                };
+                let held = cache.insert(slot, root, Arc::new(payload), true);
+                assert!(held, "room in the cache");
+            }
+            cache
+        }
+
+        /// Posts the envelope with `blobs` and `proofs` in its body
+        /// (`Eth-Blob-Data-Included: true`) against `cache`, on a network of
+        /// its own: the answer's status, and how many columns went out with
+        /// each envelope published.
+        async fn post(
+            &self,
+            cache: &PayloadCache,
+            blobs: &[Vec<u8>],
+            proofs: &[KzgProof],
+        ) -> (StatusCode, Vec<usize>) {
+            let contents = GloasSignedEnvelopeContents {
+                signed_execution_payload_envelope: self.signed.clone(),
+                kzg_proofs: CellKzgProofs::try_from(proofs.to_vec()).unwrap(),
+                blobs: blobs_list(blobs.to_vec()).unwrap(),
+            };
+            let network = Arc::new(RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let (headers, body) = envelope_request(Some("true"), contents.to_ssz());
+            let wait = Duration::from_millis(100);
+            let response =
+                post_envelope_waiting(&self.store, &p2p, cache, &headers, &body, wait).await;
+            let published = network
+                .envelopes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, columns)| columns.len())
+                .collect();
+            (response.status(), published)
+        }
+    }
+
+    /// Blobs sent back as this node's own production cached them are taken
+    /// from the cache, their proofs not verified again; blobs that differ
+    /// from the cached ones are the caller's, and are verified.
+    #[tokio::test]
+    async fn blobs_sent_back_as_cached_are_not_verified_again_and_others_are() {
+        let sent = SentBack::new();
+        let own = [(sent.slot, sent.root)];
+        let tampered = vec![sent.tampered()];
+
+        // The cache holds a blob its proofs do not fit, and the body sends
+        // that same blob and those same proofs back: accepted, every column
+        // published, so its proofs were not verified.
+        let cache = sent.cache(&own, &tampered, &sent.proofs);
+        let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            published,
+            [ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS]
+        );
+
+        // The cache holds the real blob and the body an altered one under the
+        // same proofs: the body's blob is the caller's, verified, and
+        // refused, with nothing published.
+        let cache = sent.cache(&own, std::slice::from_ref(&sent.blob), &sent.proofs);
+        let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(published.is_empty());
+    }
+
+    /// The cached blob sent back under other proofs is not what the cache
+    /// holds: the proofs are compared with the cached ones as well as the
+    /// blobs, so these are the caller's, verified, and refused.
+    #[tokio::test]
+    async fn cell_proofs_unlike_the_cached_ones_are_verified_even_with_the_cached_blob() {
+        let sent = SentBack::new();
+        // As many proofs as the cached ones, each a valid point, two of them
+        // in each other's place: only the KZG check tells them apart.
+        let mut swapped = sent.proofs.clone();
+        swapped.swap(0, 1);
+        assert_ne!(swapped, sent.proofs);
+        let blobs = [sent.blob.clone()];
+        let cache = sent.cache(&[(sent.slot, sent.root)], &blobs, &sent.proofs);
+        let (status, published) = sent.post(&cache, &blobs, &swapped).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(published.is_empty());
+    }
+
+    /// The cache is read for the envelope's own slot and block root only: the
+    /// same blob and proofs held under another slot or another block are no
+    /// production of this block, so the body's are verified, and refused.
+    #[tokio::test]
+    async fn cached_blobs_are_taken_only_for_their_own_slot_and_block_root() {
+        let sent = SentBack::new();
+        let tampered = vec![sent.tampered()];
+        let other_root = H256::repeat_byte(0xab);
+        assert_ne!(other_root, sent.root);
+
+        // Under the block's own key they are taken, proofs unverified.
+        let cache = sent.cache(&[(sent.slot, sent.root)], &tampered, &sent.proofs);
+        let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            published,
+            [ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS]
+        );
+
+        for key in [(sent.slot + 1, sent.root), (sent.slot, other_root)] {
+            let cache = sent.cache(&[key], &tampered, &sent.proofs);
+            let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "cached under {key:?}");
+            assert!(published.is_empty(), "cached under {key:?}");
+        }
+    }
+
+    /// Lists one blob or one proof longer or shorter than the cached ones are
+    /// not the cached ones, whatever they share with them: the cache is taken
+    /// only for blobs and proofs equal in full, and a body one off is refused
+    /// with nothing published.
+    #[tokio::test]
+    async fn blobs_or_proofs_more_or_fewer_than_the_cached_ones_are_refused() {
+        let sent = SentBack::new();
+        let blob = sent.blob.clone();
+        let proofs = sent.proofs.clone();
+        let cache = sent.cache(
+            &[(sent.slot, sent.root)],
+            std::slice::from_ref(&blob),
+            &proofs,
+        );
+        let cases = [
+            ("no blob", Vec::new(), Vec::new()),
+            (
+                "a blob more",
+                vec![blob.clone(), blob.clone()],
+                [proofs.clone(), proofs.clone()].concat(),
+            ),
+            (
+                "a proof fewer",
+                vec![blob.clone()],
+                proofs[..proofs.len() - 1].to_vec(),
+            ),
+            (
+                "a proof more",
+                vec![blob.clone()],
+                [proofs.clone(), vec![proofs[0]]].concat(),
+            ),
+        ];
+        for (case, blobs, body_proofs) in cases {
+            let (status, published) = sent.post(&cache, &blobs, &body_proofs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            assert!(published.is_empty(), "{case}");
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "builder_market_tests.rs"]
-mod builder_market_tests;
+pub(crate) mod builder_market_tests;

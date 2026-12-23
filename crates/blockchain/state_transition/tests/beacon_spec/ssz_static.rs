@@ -6,6 +6,11 @@
 //! right, and the round trip catches a field that decodes but encodes back
 //! differently, which a root check alone can miss.
 //!
+//! From gloas on, the `ssz_limit` suite (consensus-specs #5979) adds encodings
+//! of every list with a declared `LIMIT`, filled to that limit and to one past
+//! it. The second kind is marked `valid: false` in `meta.yaml`, ships nothing to
+//! compare against, and must not decode.
+//!
 //! The case's `value.yaml` is deliberately unused. Reading it would mean a serde
 //! implementation for every container, and it tests nothing the other two files
 //! do not already pin down. The light client containers are the exception: they
@@ -33,8 +38,16 @@ where
     T: SszDecode + SszEncode + HashTreeRoot,
 {
     let bytes = case.ssz_bytes("serialized");
+    let decoded = T::from_ssz_bytes(&bytes);
 
-    let value = T::from_ssz_bytes(&bytes).map_err(|err| format!("decode failed: {err:?}"))?;
+    // A case without `meta.yaml` is valid.
+    if case.yaml_opt("meta").is_some_and(|meta: Meta| !meta.valid) {
+        return match decoded {
+            Ok(_) => Err("an encoding marked invalid decoded".to_string()),
+            Err(_) => Ok(()),
+        };
+    }
+    let value = decoded.map_err(|err| format!("decode failed: {err:?}"))?;
 
     // Disambiguated because the generic bound brings both this crate's
     // convenience trait and libssz's underlying one into scope.
@@ -96,6 +109,11 @@ macro_rules! check_light_client {
 }
 
 #[derive(serde::Deserialize)]
+struct Meta {
+    valid: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct RootFile {
     root: String,
 }
@@ -139,10 +157,10 @@ pub fn trials() -> Vec<Trial> {
                 "SignedVoluntaryExit" => check::<shared::SignedVoluntaryExit>(case),
 
                 // Gloas (EIP-7688) widens the attestation containers again,
-                // from electra's bounded lists to unbounded progressive ones,
+                // from electra's lists to progressive ones with the same limit,
                 // so these arms have to come before the `>= Electra` arms
                 // below, which would otherwise catch a gloas case first and
-                // check it against electra's bounded shape.
+                // check it against electra's shape.
                 "Attestation" if fork == ForkName::Gloas => check::<gloas::Attestation>(case),
                 "IndexedAttestation" if fork == ForkName::Gloas => {
                     check::<gloas::IndexedAttestation>(case)
@@ -507,6 +525,28 @@ pub fn trials() -> Vec<Trial> {
                 }
                 "ProposerPreferences" => check::<gloas::ProposerPreferences>(case),
                 "SignedProposerPreferences" => check::<gloas::SignedProposerPreferences>(case),
+
+                // The progressive collections with a declared limit, which are
+                // handlers of their own for the `ssz_limit` suite.
+                "AggregationBits" => check::<gloas::AggregationBits>(case),
+                "AttestingIndices" => check::<gloas::AttestingIndices>(case),
+                "Attestations" => check::<gloas::Attestations>(case),
+                "AttesterSlashings" => check::<gloas::AttesterSlashings>(case),
+                "ProposerSlashings" => check::<gloas::ProposerSlashings>(case),
+                "Deposits" => check::<gloas::Deposits>(case),
+                "VoluntaryExits" => check::<gloas::VoluntaryExits>(case),
+                "BLSToExecutionChanges" => check::<gloas::BlsToExecutionChanges>(case),
+                "BlobKZGCommitments" => check::<gloas::BlobKzgCommitments>(case),
+                "Transactions" => check::<gloas::Transactions>(case),
+                "Withdrawals" => check::<gloas::Withdrawals>(case),
+                "WithdrawalRequests" => check::<gloas::WithdrawalRequests>(case),
+                "ConsolidationRequests" => check::<gloas::ConsolidationRequests>(case),
+                "BuilderDepositRequests" => check::<gloas::BuilderDepositRequests>(case),
+                "BuilderExitRequests" => check::<gloas::BuilderExitRequests>(case),
+                "PayloadAttestations" => check::<gloas::PayloadAttestations>(case),
+                "DataColumn" => check::<gloas::DataColumn>(case),
+                "KZGProofs" => check::<gloas::KzgProofs>(case),
+                "CellsBitList" => check::<gloas::CellsBitList>(case),
 
                 "LightClientHeader" => check_light_client!(LightClientHeader, case),
                 "LightClientBootstrap" => check_light_client!(LightClientBootstrap, case),

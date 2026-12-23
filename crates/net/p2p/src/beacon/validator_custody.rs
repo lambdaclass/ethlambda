@@ -41,10 +41,16 @@
 //! store and serve. A requirement past the custodied set is recorded and
 //! warned about; the next start applies it.
 //!
-//! The ENR's `cgc` keeps its startup value until a restart. The served record
-//! can be edited (`discovery::LocalEnrWriter` moves `eth2` at a fork boundary),
-//! but nothing writes `cgc` to it yet. That understates this node's custody to
-//! a peer reading only the record, which costs that peer nothing it relied on.
+//! The ENR's `cgc` follows `MetaData`'s count ([`publish_enr_custody`]), so a
+//! peer that reads only the record, as one picking custodians to dial does,
+//! reads the custody group count `MetaData` advertises. That is not every group
+//! held here: a default start advertises 4 and holds 8, and the count rises
+//! towards the held set only when the attached validators require it. `cgc`
+//! moves with the raise itself, as fulu's `validator.md` asks: the actor
+//! publishes it as soon as a run's outcome is applied
+//! (`ValidatorCustodyComputed`). Each slot's check publishes it again, which
+//! edits nothing while the two agree and tries an edit that failed once more.
+//! The record never overstates this node's custody, since the count only rises.
 
 use ethlambda_network_api::AttachedValidators;
 use ethlambda_state_transition::beacon::{das, fork_choice};
@@ -59,6 +65,7 @@ use tracing::{debug, info, warn};
 
 use super::BeaconWire;
 use super::transition::epoch_at_ms;
+use crate::discovery::dial::save_served_enr;
 use crate::{P2PServer, Wire, p2p_protocol};
 
 /// The validator-custody state the p2p layer keeps between runs.
@@ -134,9 +141,10 @@ pub(crate) fn decide(advertised: u64, custodied: u64, highest_required: u64) -> 
 }
 
 /// Act on `highest_required`: raise the advertised count as far as the
-/// custodied set allows, bumping the `MetaData` sequence number so peers
-/// re-read it, and warn when a restart is needed for the rest.
-pub(crate) fn apply(wire: &mut BeaconWire, highest_required: u64) -> Decision {
+/// custodied set allows, bumping the `MetaData` sequence number (recorded in
+/// `store`) so peers re-read it, and warn when a restart is needed for the
+/// rest.
+pub(crate) fn apply(wire: &mut BeaconWire, store: &Store, highest_required: u64) -> Decision {
     let custodied = wire.validator_custody.custodied_group_count;
     let decision = decide(wire.custody_group_count, custodied, highest_required);
     if let Some(count) = decision.advertise {
@@ -144,10 +152,10 @@ pub(crate) fn apply(wire: &mut BeaconWire, highest_required: u64) -> Decision {
             previous = wire.custody_group_count,
             custody_group_count = count,
             "Advertising a higher custody group count for the attached validators; the ENR's cgc \
-             keeps its startup value until a restart"
+             follows"
         );
         wire.custody_group_count = count;
-        wire.bump_metadata_seq_number();
+        wire.bump_metadata_seq_number(store);
     }
     if let Some(count) = decision.needs_restart
         && count > wire.validator_custody.warned
@@ -163,8 +171,31 @@ pub(crate) fn apply(wire: &mut BeaconWire, highest_required: u64) -> Decision {
     decision
 }
 
-/// The once-an-epoch run. Called every slot; returns at once unless the wall
-/// clock has entered an epoch not yet run and no run is in flight.
+/// Serve the custody group count `MetaData` advertises as the ENR's `cgc`
+/// entry, the one count this node may claim: `MetaData`'s never exceeds the
+/// groups held here ([`decide`]), however many the validators require.
+///
+/// Called as soon as a run's outcome is applied, so a raise is served with it,
+/// and again at every slot's check, so an edit that failed is tried once more
+/// a slot later; the writer editing nothing while the two agree is what keeps
+/// the record's `seq` still. An edited record is saved at once, as a fork
+/// boundary's is, so a node stopped before the next dial tick still restarts
+/// above the record peers hold. Only then: a save that failed is left to the
+/// dial ticks, which space their retries. Nothing to do without discovery,
+/// which has no record.
+pub(crate) fn publish_enr_custody(server: &P2PServer) {
+    let (Some(wire), Some(discovery)) = (server.wire.beacon(), &server.discovery) else {
+        return;
+    };
+    let writer = discovery.local_enr_writer();
+    if writer.publish_custody_group_count(wire.custody_group_count) {
+        save_served_enr(server);
+    }
+}
+
+/// The slot's check: serve in the ENR a raise its run's completion could not
+/// ([`publish_enr_custody`]), then start the once-an-epoch run unless the wall
+/// clock's epoch already had one or one is in flight.
 ///
 /// With no validator attached there is nothing to run, and the epoch is left
 /// unrun: the requirement applies to a node with at least one validator
@@ -175,6 +206,7 @@ pub(crate) fn apply(wire: &mut BeaconWire, highest_required: u64) -> Decision {
 /// computation go to a blocking task ([`compute`]), which sends what it
 /// concluded back as `ValidatorCustodyComputed`; [`finish`] acts on it.
 pub(crate) fn refresh(server: &mut P2PServer, ctx: &Context<P2PServer>) {
+    publish_enr_custody(server);
     let Wire::Beacon(wire) = &mut server.wire else {
         return;
     };
@@ -301,7 +333,7 @@ fn record(store: &Store, required: Option<u64>) -> CustodyRun {
 ///
 /// `Unavailable` leaves the epoch unrun, so the next slot's check starts it
 /// again; the other two complete it.
-pub(crate) fn finish(wire: &mut BeaconWire, epoch: Epoch, run: CustodyRun) {
+pub(crate) fn finish(wire: &mut BeaconWire, store: &Store, epoch: Epoch, run: CustodyRun) {
     let custody = &mut wire.validator_custody;
     custody.in_flight = None;
     match run {
@@ -311,7 +343,7 @@ pub(crate) fn finish(wire: &mut BeaconWire, epoch: Epoch, run: CustodyRun) {
                 epoch,
                 required, highest, "Computed the attached validators' custody requirement"
             );
-            apply(wire, highest);
+            apply(wire, store, highest);
         }
         CustodyRun::NoneAttached => {
             custody.last_run = Some(epoch);
@@ -329,7 +361,12 @@ mod tests {
     use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::primitives::Root;
 
+    use ethrex_p2p::types::NodeRecord;
+    use ethrex_rlp::decode::RLPDecode as _;
+
     use crate::beacon::{fork_schedule, topics};
+    use crate::discovery::enr::{CGC_ENR_KEY, EnrForkId};
+    use crate::discovery::{DiscoverySpawnConfig, SpawnedDiscovery, spawn_discovery};
 
     fn wire(custody_group_count: u64) -> BeaconWire {
         let wire = BeaconWire {
@@ -399,33 +436,37 @@ mod tests {
     }
 
     /// A raise reaches both `MetaData` and the Beacon API's copy of it, under
-    /// a new sequence number so a peer that pings sees the change.
+    /// a new sequence number so a peer that pings sees the change, and the
+    /// data directory records that number so a restart starts above it.
     #[test]
     fn a_raise_is_advertised_under_a_new_sequence_number() {
+        let store = empty_store();
         let mut wire = wire(4);
         assert_eq!(wire.metadata.get().custody_group_count, 4);
 
-        apply(&mut wire, 8);
+        apply(&mut wire, &store, 8);
 
         assert_eq!(wire.custody_group_count, 8);
         assert_eq!(wire.metadata_seq_number, 1);
         let published = wire.metadata.get();
         assert_eq!(published.custody_group_count, 8);
         assert_eq!(published.seq_number, 1);
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1));
     }
 
     /// A requirement past the custodied set raises the advertisement only to
     /// the set, and a repeat of the same requirement changes nothing more.
     #[test]
     fn a_raise_past_the_custodied_set_waits_for_a_restart() {
+        let store = empty_store();
         let mut wire = wire(4);
 
-        let decision = apply(&mut wire, 128);
+        let decision = apply(&mut wire, &store, 128);
         assert_eq!(decision.needs_restart, Some(128));
         assert_eq!(wire.custody_group_count, 8);
         assert_eq!(wire.metadata_seq_number, 1);
 
-        let again = apply(&mut wire, 128);
+        let again = apply(&mut wire, &store, 128);
         assert_eq!(again.advertise, None);
         assert_eq!(wire.metadata_seq_number, 1);
         assert_eq!(wire.validator_custody.warned, 128);
@@ -584,16 +625,17 @@ mod tests {
     /// either way the run is no longer in flight.
     #[test]
     fn finishing_a_run_completes_its_epoch_unless_the_state_was_unavailable() {
+        let store = empty_store();
         let mut wire = wire(4);
 
         wire.validator_custody.in_flight = Some(7);
-        finish(&mut wire, 7, CustodyRun::Unavailable);
+        finish(&mut wire, &store, 7, CustodyRun::Unavailable);
         assert_eq!(wire.validator_custody.in_flight, None);
         assert_eq!(wire.validator_custody.last_run, None);
         assert_eq!(wire.custody_group_count, 4);
 
         wire.validator_custody.in_flight = Some(7);
-        finish(&mut wire, 7, CustodyRun::NoneAttached);
+        finish(&mut wire, &store, 7, CustodyRun::NoneAttached);
         assert_eq!(wire.validator_custody.in_flight, None);
         assert_eq!(wire.validator_custody.last_run, Some(7));
         assert_eq!(wire.custody_group_count, 4);
@@ -601,6 +643,7 @@ mod tests {
         wire.validator_custody.in_flight = Some(8);
         finish(
             &mut wire,
+            &store,
             8,
             CustodyRun::Required {
                 required: 8,
@@ -611,5 +654,245 @@ mod tests {
         assert_eq!(wire.validator_custody.last_run, Some(8));
         assert_eq!(wire.custody_group_count, 8);
         assert_eq!(wire.metadata.get().custody_group_count, 8);
+    }
+
+    /// Discovery as a beacon node that custodies `count` groups starts it,
+    /// after `previous`.
+    async fn discovery_at(
+        node_key: &[u8],
+        count: u64,
+        previous: Option<NodeRecord>,
+    ) -> SpawnedDiscovery {
+        let config = DiscoverySpawnConfig {
+            node_key: node_key.to_vec(),
+            bind_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            discovery_port: 0,
+            p2p_port: 9001,
+            subscription_subnets: Default::default(),
+            attestation_committee_count: 64,
+            bootnodes: Vec::new(),
+            advertise_ip: None,
+            target_peers: 0,
+            fork_id: EnrForkId::local(),
+            next_fork_digest: None,
+            custody_group_count: Some(count),
+        };
+        spawn_discovery(config, 0, previous)
+            .await
+            .expect("discovery spawns")
+    }
+
+    const NODE_KEY: [u8; 32] = [7; 32];
+
+    /// A node started at the default count of 4, so holding 8 groups, whose
+    /// discovery serves that count and whose record is saved as a start saves
+    /// it.
+    async fn server_at_the_default_count() -> P2PServer {
+        let config = Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        let wire = server.wire.beacon().expect("beacon wire");
+        assert_eq!(wire.custody_group_count, 4);
+        assert_eq!(wire.validator_custody.custodied_group_count, 8);
+        server.discovery = Some(crate::discovery::dial::DiscoveryState::new(
+            discovery_at(&NODE_KEY, 4, None).await,
+            libp2p::PeerId::random(),
+        ));
+        save_served_enr(&server);
+        server
+    }
+
+    fn served_record(server: &P2PServer) -> NodeRecord {
+        let discovery = server.discovery.as_ref().expect("discovery runs");
+        discovery.local_enr_writer().served_record()
+    }
+
+    fn saved_record(store: &Store) -> Option<NodeRecord> {
+        let bytes = store.local_enr().expect("the saved ENR reads")?;
+        Some(NodeRecord::decode(&bytes).expect("what was saved decodes"))
+    }
+
+    fn cgc_of(record: &NodeRecord) -> Option<u64> {
+        record.pairs().extra_int(CGC_ENR_KEY)
+    }
+
+    /// A run that found `required` groups needed, applied to the beacon wire
+    /// alone, as the completion leaves it when the ENR edit after it failed.
+    fn finish_requiring(server: &mut P2PServer, epoch: Epoch, required: u64) {
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        let run = CustodyRun::Required {
+            required,
+            highest: required,
+        };
+        finish(wire, &server.store, epoch, run);
+    }
+
+    /// What the actor does when a run that found `required` groups needed
+    /// comes back.
+    async fn complete_requiring(
+        server: &mut P2PServer,
+        ctx: &Context<P2PServer>,
+        epoch: Epoch,
+        required: u64,
+    ) {
+        let run = CustodyRun::Required {
+            required,
+            highest: required,
+        };
+        let computed = p2p_protocol::ValidatorCustodyComputed { epoch, run };
+        server
+            .handle_validator_custody_computed(computed, ctx)
+            .await;
+    }
+
+    /// A run's completion serves in the ENR the count it raised `MetaData` to,
+    /// under one new `seq`, and saves it, with no slot's check after it. The
+    /// same count again edits nothing.
+    #[tokio::test]
+    async fn a_completed_run_serves_and_saves_its_raise_at_once() {
+        let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
+        let ctx = elsewhere.context();
+        let mut server = server_at_the_default_count().await;
+        let start = served_record(&server);
+        assert_eq!(cgc_of(&start), Some(4));
+
+        complete_requiring(&mut server, &ctx, 7, 8).await;
+        let raised = served_record(&server);
+        assert_eq!(cgc_of(&raised), Some(8));
+        assert_eq!(raised.seq, start.seq + 1);
+        let advertised = server.wire.beacon().expect("beacon wire").metadata.get();
+        assert_eq!(advertised.custody_group_count, 8);
+        assert_eq!(
+            saved_record(&server.store).map(|saved| (saved.seq, cgc_of(&saved))),
+            Some((raised.seq, Some(8)))
+        );
+
+        complete_requiring(&mut server, &ctx, 8, 8).await;
+        assert_eq!(served_record(&server), raised, "the same count again");
+    }
+
+    /// A raise its completion did not get into the ENR is served, and saved,
+    /// by the next slot's check, under one new `seq`. No other check touches
+    /// the record.
+    #[tokio::test]
+    async fn a_raise_left_unserved_reaches_the_served_enr_at_the_next_check() {
+        let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
+        let ctx = elsewhere.context();
+        let mut server = server_at_the_default_count().await;
+        let start = served_record(&server);
+        assert_eq!(cgc_of(&start), Some(4));
+
+        refresh(&mut server, &ctx);
+        assert_eq!(served_record(&server), start, "nothing was raised");
+
+        finish_requiring(&mut server, 7, 8);
+        assert_eq!(served_record(&server), start, "the wire alone moved");
+        refresh(&mut server, &ctx);
+        let raised = served_record(&server);
+        assert_eq!(cgc_of(&raised), Some(8));
+        assert_eq!(raised.seq, start.seq + 1);
+        assert_eq!(
+            saved_record(&server.store).map(|saved| (saved.seq, cgc_of(&saved))),
+            Some((raised.seq, Some(8)))
+        );
+
+        refresh(&mut server, &ctx);
+        assert_eq!(served_record(&server), raised, "already served");
+    }
+
+    /// The ENR claims only the groups held here, however many are required:
+    /// the rest waits for the restart that custodies them.
+    #[tokio::test]
+    async fn the_served_enr_never_claims_more_than_is_custodied() {
+        let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
+        let ctx = elsewhere.context();
+        let mut server = server_at_the_default_count().await;
+        let start = served_record(&server);
+
+        complete_requiring(&mut server, &ctx, 7, 128).await;
+        let raised = served_record(&server);
+        assert_eq!(cgc_of(&raised), Some(8));
+        assert_eq!(raised.seq, start.seq + 1);
+        let custody = &server.wire.beacon().expect("beacon wire").validator_custody;
+        assert_eq!(custody.warned, 128, "a restart is still asked for");
+
+        refresh(&mut server, &ctx);
+        assert_eq!(served_record(&server), raised);
+    }
+
+    /// Without discovery there is no record to move or save, and the raise
+    /// still reaches `MetaData`.
+    #[tokio::test]
+    async fn a_raise_with_discovery_off_reaches_metadata_alone() {
+        let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
+        let ctx = elsewhere.context();
+        let config = Config::mainnet();
+        let mut server = crate::test_support::unconnected_beacon_server(config, 0).await;
+        server.discovery = None;
+
+        complete_requiring(&mut server, &ctx, 7, 8).await;
+        refresh(&mut server, &ctx);
+
+        let advertised = server.wire.beacon().expect("beacon wire").metadata.get();
+        assert_eq!(advertised.custody_group_count, 8);
+        assert_eq!(saved_record(&server.store), None);
+    }
+
+    /// The whole path on a running actor: a validator client attaches after
+    /// startup, one slot's check starts a run off the actor, and the run's
+    /// completion has the record saved in the data directory carry the raised
+    /// count before the next check is due. A restart from that directory serves
+    /// the same count over the last record.
+    #[tokio::test]
+    async fn a_validator_attached_after_startup_raises_the_saved_enrs_cgc() {
+        use spawned_concurrency::tasks::ActorStart as _;
+
+        let server = server_at_the_default_count().await;
+        let store = server.store.clone();
+        let wire = server.wire.beacon().expect("beacon wire");
+        let metadata = wire.metadata.clone();
+        let attached = wire.validator_custody.attached.clone();
+        let finalized = store.beacon_finalized_checkpoint();
+        let total = 32_000_000_000 * 16;
+        store.insert_justified_balances(std::sync::Arc::new(JustifiedBalances::new(
+            finalized,
+            vec![32_000_000_000; 16].into(),
+            total,
+            vec![32; 16].into(),
+            Box::new([]),
+            total,
+        )));
+        let start = saved_record(&store).expect("saved at startup");
+        assert_eq!(cgc_of(&start), Some(4));
+
+        // The check schedules the next one a slot later, so a record saved
+        // within half a slot was saved by the run's completion.
+        let half_a_slot = std::time::Duration::from_millis(wire.config.slot_duration_ms / 2);
+        let actor = server.start();
+        attached.record([3], Epoch::MAX);
+        let check = p2p_protocol::RefreshValidatorCustody;
+        actor.context().send(check).expect("the actor runs");
+        let raised = tokio::time::timeout(half_a_slot, async {
+            loop {
+                let saved = saved_record(&store).expect("still saved");
+                if saved.seq != start.seq {
+                    break saved;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the raise reaches the saved record");
+        assert_eq!(cgc_of(&raised), Some(8));
+        assert_eq!(raised.seq, start.seq + 1);
+        assert!(raised.verify_signature());
+        assert_eq!(metadata.get().custody_group_count, 8);
+
+        let recorded = store.validator_custody_count().expect("recorded");
+        let restarted = discovery_at(&NODE_KEY, recorded, Some(raised.clone())).await;
+        let served = restarted.local_enr_writer.served_record();
+        assert_eq!(cgc_of(&served), Some(8));
+        assert!(served.seq > raised.seq);
     }
 }

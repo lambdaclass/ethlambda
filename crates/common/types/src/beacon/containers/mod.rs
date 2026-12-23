@@ -1873,18 +1873,6 @@ impl SignedAggregateAndProof {
         }
     }
 
-    /// The length of the aggregation bitfield, read without expanding it.
-    ///
-    /// For callers that must bound the bitfield before anything iterates it:
-    /// gloas's is unbounded by its type.
-    pub fn aggregation_bits_len(&self) -> usize {
-        match self {
-            Self::Phase0(signed) => signed.message.aggregate.aggregation_bits.len(),
-            Self::Electra(signed) => signed.message.aggregate.aggregation_bits.len(),
-            Self::Gloas(signed) => signed.message.aggregate.aggregation_bits.len(),
-        }
-    }
-
     /// How many attesters the aggregate covers.
     ///
     /// Counts set bits rather than reporting the bitfield's length: from
@@ -2081,6 +2069,26 @@ impl SignedBeaconBlock {
                 .message
                 .blob_kzg_commitments
                 .len(),
+        }
+    }
+
+    /// Whether this block's body carries any attester slashing: what EIP-8560
+    /// forbids in a block from `GLOAS_FORK_EPOCH` on.
+    ///
+    /// Every fork's body has the list, so each arm reads it; a lean block has
+    /// no beacon body to ask.
+    pub fn has_attester_slashings(&self) -> bool {
+        match self {
+            Self::Phase0(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Altair(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Bellatrix(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Capella(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Deneb(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Electra(block) | Self::Fulu(block) => {
+                !block.message.body.attester_slashings.is_empty()
+            }
+            Self::Gloas(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Lean(_) => lean_block_unreachable("SignedBeaconBlock::has_attester_slashings"),
         }
     }
 

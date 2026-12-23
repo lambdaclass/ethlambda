@@ -1,0 +1,16 @@
+# Planted bug: a column range answer may carry one (slot, column_index) twice
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..a2f7c7cb 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4483,7 +4483,7 @@ fn check_column_range_answer(
+             return Err(format!("two blocks' sidecars at slot {next_slot}"));
+         }
+         let (previous_index, next_index) = (previous.index(), next.index());
+-        if next_index <= previous_index {
++        if next_index < previous_index {
+             return Err(format!(
+                 "column {next_index} follows column {previous_index} at slot {next_slot}"
+             ));

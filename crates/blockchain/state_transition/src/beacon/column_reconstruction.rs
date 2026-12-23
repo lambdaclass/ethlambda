@@ -184,8 +184,8 @@ fn rebuilt_sidecar(
         DataColumnSidecar::Gloas(template) => {
             Ok(DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
                 index: index as u64,
-                column: column.into(),
-                kzg_proofs: kzg_proofs.into(),
+                column: column.try_into().map_err(|_| malformed.clone())?,
+                kzg_proofs: kzg_proofs.try_into().map_err(|_| malformed)?,
                 slot: template.slot,
                 beacon_block_root: template.beacon_block_root,
             }))
@@ -245,8 +245,8 @@ pub(crate) mod tests {
                 if gloas {
                     DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
                         index: index as u64,
-                        column: column.into(),
-                        kzg_proofs: proofs.into(),
+                        column: column.try_into().unwrap(),
+                        kzg_proofs: proofs.try_into().unwrap(),
                         slot: 77,
                         beacon_block_root: H256::repeat_byte(0x77),
                     })
@@ -359,7 +359,7 @@ pub(crate) mod tests {
             unreachable!()
         };
         let cells: Vec<fulu::Cell> = short.column.iter().take(1).cloned().collect();
-        short.column = cells.into();
+        short.column = cells.try_into().unwrap();
         assert_eq!(
             reconstruct_missing_columns(&held, &[100]),
             Err(ReconstructionError::MalformedColumn { index: 20 })

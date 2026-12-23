@@ -1,0 +1,16 @@
+# Planted bug: a slashing whose gossip checks finish after the fork keeps its accept, so it is pooled and relayed
+# Invariant: FC-001
+# Expect: beacon::verdict::tests::eip_8560_ignores_an_attester_slashing_accepted_after_it_applies
+diff --git a/crates/net/p2p/src/beacon/verdict.rs b/crates/net/p2p/src/beacon/verdict.rs
+index 51077d1c0..e08f664b6 100644
+--- a/crates/net/p2p/src/beacon/verdict.rs
++++ b/crates/net/p2p/src/beacon/verdict.rs
+@@ -745,7 +745,7 @@ fn settle(server: &mut P2PServer, outcome: Outcome, object: &Validated) -> Outco
+         && matches!(**operation, BeaconOperation::AttesterSlashing(_))
+         && gossip::operations::attester_slashings_disabled(&server.store, crate::unix_now_ms())
+     {
+-        return Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled);
++        return outcome;
+     }
+     if outcome == Outcome::Accept && !object.record_seen(server) {
+         Outcome::Ignore(IgnoreReason::AlreadySeen)

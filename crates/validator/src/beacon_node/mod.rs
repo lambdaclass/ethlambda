@@ -324,7 +324,7 @@ pub struct AggregateAttestation {
 /// The attestation container an aggregate is, by fork.
 ///
 /// Gloas's `Attestation` is not electra's: its `aggregation_bits` is the
-/// unbounded progressive bitlist, so its hash tree root differs and an
+/// progressive bitlist, so its hash tree root differs and an
 /// `AggregateAndProof` wrapping it must be signed over the gloas root.
 #[derive(Debug, Clone)]
 pub enum AggregateKind {

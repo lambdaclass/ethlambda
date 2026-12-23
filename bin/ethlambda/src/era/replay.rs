@@ -33,7 +33,7 @@ use super::report::{EraReport, Outcome};
 const PROGRESS_EVERY: u64 = 512;
 
 /// Slots per era file.
-pub(super) fn slots_per_era() -> u64 {
+fn slots_per_era() -> u64 {
     preset::slots_per_historical_root() as u64
 }
 

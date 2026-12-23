@@ -1251,7 +1251,7 @@ mod tests {
         let mut body = gloas::BeaconBlockBody::default();
         body.signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = commitments.clone().into();
+            .blob_kzg_commitments = commitments.clone().try_into().unwrap();
         let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
             message: gloas::BeaconBlock {
                 slot: SLOT,
@@ -1275,8 +1275,8 @@ mod tests {
                 .collect();
             let sidecar = DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
                 index: index as u64,
-                column: column.into(),
-                kzg_proofs: vec![Default::default(); blobs.len()].into(),
+                column: column.try_into().unwrap(),
+                kzg_proofs: vec![Default::default(); blobs.len()].try_into().unwrap(),
                 slot: SLOT,
                 beacon_block_root: root,
             });

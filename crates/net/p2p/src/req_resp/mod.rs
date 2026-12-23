@@ -1,10 +1,12 @@
 pub(crate) mod behaviour;
+pub(crate) mod bounds;
 pub(crate) mod codec;
 pub(crate) mod encoding;
 mod envelope_client;
 pub(crate) mod envelopes;
 pub mod handlers;
 pub(crate) mod messages;
+pub(crate) mod request_gate;
 
 pub(crate) use behaviour::{ReqResp, ReqRespEvent};
 pub use codec::Codec;
@@ -20,6 +22,6 @@ pub use handlers::{
 };
 pub(crate) use handlers::{
     finish_beacon_blocks_by_range_response, finish_beacon_blocks_by_root_response,
-    retry_block_fetch,
+    handle_outbound_end, retry_block_fetch,
 };
 pub use messages::{Request, Response, ResponsePayload};

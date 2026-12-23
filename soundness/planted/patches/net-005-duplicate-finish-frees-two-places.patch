@@ -1,0 +1,18 @@
+# Planted bug: a request reported ended twice, or ended before its peer came back, frees a second place
+# Invariant: NET-005
+# Expect: req_resp::request_gate::tests::a_third_request_waits_and_goes_out_when_one_of_the_two_ends
+diff --git a/crates/net/p2p/src/req_resp/request_gate.rs b/crates/net/p2p/src/req_resp/request_gate.rs
+index ab97c623..2eeab596 100644
+--- a/crates/net/p2p/src/req_resp/request_gate.rs
++++ b/crates/net/p2p/src/req_resp/request_gate.rs
+@@ -192,9 +192,7 @@ impl<T> RequestGate<T> {
+     ) -> Option<Waiting<T>> {
+         let lanes = self.lanes.get_mut(&peer)?;
+         let lane = lanes.get_mut(&protocol)?;
+-        if !lane.open.remove(&id) {
+-            return None;
+-        }
++        lane.open.remove(&id);
+         let next = lane.waiting.pop_front();
+         if let Some(next) = &next {
+             lane.open.insert(next.id);

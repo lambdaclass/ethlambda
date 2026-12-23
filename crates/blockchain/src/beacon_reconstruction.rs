@@ -1060,7 +1060,7 @@ pub(crate) mod tests {
             .body
             .signed_execution_payload_bid
             .message
-            .blob_kzg_commitments = commitments.into();
+            .blob_kzg_commitments = commitments.try_into().unwrap();
         store
             .insert_pending_block(ROOT, SignedBeaconBlock::Gloas(block))
             .expect("insert");

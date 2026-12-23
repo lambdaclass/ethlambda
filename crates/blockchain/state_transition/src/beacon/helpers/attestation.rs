@@ -110,9 +110,9 @@ pub fn indexed_attestation_signature_set(
 /// attestation is invalid without needing a pairing: an empty attester list,
 /// one longer than `MAX_VALIDATORS_PER_SLOT`, one not sorted and unique, an
 /// index outside the registry, or a key or signature that does not validate.
-/// The length bound is gloas's (EIP-7688 made its `AttestingIndices` an
-/// unbounded progressive list); every earlier fork's list type is bounded at
-/// or below it, so the check never changes an earlier fork's answer.
+/// The specification leaves the length to the list types, and every fork's is
+/// bounded at or below this one, so a decoded attestation never fails on it. It
+/// is checked because this takes a slice, which has no bound of its own.
 ///
 /// `domain` is the state's `DOMAIN_BEACON_ATTESTER` at the target epoch when
 /// `None`. Gossip passes its own, for a state that may not have reached the

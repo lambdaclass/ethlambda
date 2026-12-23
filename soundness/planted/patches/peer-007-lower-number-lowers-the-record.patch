@@ -1,0 +1,16 @@
+# Planted bug: a lower MetaData sequence number is written over the recorded one
+# Invariant: PEER-007
+# Expect: store::tests::a_lower_metadata_seq_number_never_lowers_the_record
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index a1238b3..8a38820 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -8609,7 +8609,7 @@ impl Store {
+     /// between them.
+     pub fn raise_p2p_metadata_seq_number(&self, seq_number: u64) -> Result<(), Error> {
+         match self.p2p_metadata_seq_number()? {
+-            Some(recorded) if recorded >= seq_number => Ok(()),
++            Some(recorded) if recorded == seq_number => Ok(()),
+             _ => {
+                 let mut batch = self.backend.begin_write()?;
+                 let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), seq_number.to_ssz())];

@@ -1,0 +1,16 @@
+# Planted bug: a slashing submitted before the fork is pooled and published when its checks finish after it
+# Invariant: FC-001
+# Expect: beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork
+diff --git a/crates/net/rpc/src/beacon/operations.rs b/crates/net/rpc/src/beacon/operations.rs
+index cfd28c4a4..38924f067 100644
+--- a/crates/net/rpc/src/beacon/operations.rs
++++ b/crates/net/rpc/src/beacon/operations.rs
+@@ -448,7 +448,7 @@ async fn accept(
+     if matches!(operation, BeaconOperation::AttesterSlashing(_))
+         && attester_slashings_disabled(store, unix_now_ms())
+     {
+-        return Err(refused_by_eip_8560(kind));
++        let _ = refused_by_eip_8560(kind);
+     }
+     if published {
+         return pool_published(store, operation, kind);

@@ -2,15 +2,17 @@
 //! per protocol id, plus the construction that decides which of them register
 //! a protocol at all.
 
+use std::time::Duration;
+
 use libp2p::{StreamProtocol, request_response, swarm::NetworkBehaviour};
 
 use crate::{
-    WireConfig, beacon,
+    ReqRespProtocol, WireConfig, beacon,
     lean::protocols::{
         BLOCKS_BY_RANGE_V1 as BLOCKS_BY_RANGE_PROTOCOL_V1,
         BLOCKS_BY_ROOT_V1 as BLOCKS_BY_ROOT_PROTOCOL_V1, STATUS_V1 as STATUS_PROTOCOL_V1,
     },
-    req_resp::Codec,
+    req_resp::{Codec, Request, Response},
 };
 
 /// Every request/response protocol this node can speak, one
@@ -43,7 +45,8 @@ use crate::{
 ///
 /// The fields are `pub(crate)` because picking one by
 /// [`crate::ReqRespProtocol`] is what sending a request means; see
-/// `execute_command` in `swarm_adapter.rs`.
+/// `send_on_swarm` in `swarm_adapter.rs`, which every request reaches after
+/// `request_gate` has given it a place under `MAX_CONCURRENT_REQUESTS`.
 #[derive(NetworkBehaviour)]
 pub(crate) struct ReqResp {
     pub(crate) lean_status: request_response::Behaviour<Codec>,
@@ -84,7 +87,7 @@ impl ReqResp {
                     STATUS_PROTOCOL_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::LeanStatus),
             ),
             lean_blocks_by_root: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -93,7 +96,7 @@ impl ReqResp {
                     BLOCKS_BY_ROOT_PROTOCOL_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::LeanBlocksByRoot),
             ),
             lean_blocks_by_range: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -102,7 +105,7 @@ impl ReqResp {
                     BLOCKS_BY_RANGE_PROTOCOL_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::LeanBlocksByRange),
             ),
             beacon_status_v1: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -111,7 +114,7 @@ impl ReqResp {
                     beacon::protocols::STATUS_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconStatusV1),
             ),
             beacon_status_v2: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -120,7 +123,7 @@ impl ReqResp {
                     beacon::protocols::STATUS_V2,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconStatusV2),
             ),
             beacon_ping: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -129,7 +132,7 @@ impl ReqResp {
                     beacon::protocols::PING_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconPing),
             ),
             beacon_metadata_v1: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -138,7 +141,7 @@ impl ReqResp {
                     beacon::protocols::METADATA_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconMetadataV1),
             ),
             beacon_metadata_v2: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -147,7 +150,7 @@ impl ReqResp {
                     beacon::protocols::METADATA_V2,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconMetadataV2),
             ),
             beacon_metadata_v3: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -156,7 +159,7 @@ impl ReqResp {
                     beacon::protocols::METADATA_V3,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconMetadataV3),
             ),
             beacon_goodbye: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -165,7 +168,7 @@ impl ReqResp {
                     beacon::protocols::GOODBYE_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                handshake_protocol_config(),
+                handshake_protocol_config(ReqRespProtocol::BeaconGoodbye),
             ),
             beacon_blocks_by_range: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -174,7 +177,7 @@ impl ReqResp {
                     beacon::protocols::BLOCKS_BY_RANGE_V2,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::BeaconBlocksByRange),
             ),
             beacon_blocks_by_root: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -183,7 +186,7 @@ impl ReqResp {
                     beacon::protocols::BLOCKS_BY_ROOT_V2,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::BeaconBlocksByRoot),
             ),
             data_column_sidecars_by_range: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -192,7 +195,7 @@ impl ReqResp {
                     beacon::protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::DataColumnSidecarsByRange),
             ),
             data_column_sidecars_by_root: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -201,7 +204,7 @@ impl ReqResp {
                     beacon::protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::DataColumnSidecarsByRoot),
             ),
             execution_payload_envelopes_by_range: request_response::Behaviour::with_codec(
                 codec.clone(),
@@ -210,7 +213,7 @@ impl ReqResp {
                     beacon::protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::ExecutionPayloadEnvelopesByRange),
             ),
             execution_payload_envelopes_by_root: request_response::Behaviour::with_codec(
                 codec,
@@ -219,8 +222,71 @@ impl ReqResp {
                     beacon::protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
                     request_response::ProtocolSupport::Full,
                 ),
-                fetch_protocol_config(),
+                fetch_protocol_config(ReqRespProtocol::ExecutionPayloadEnvelopesByRoot),
             ),
+        }
+    }
+}
+
+/// One field's event, as libp2p reported it.
+pub(crate) type FieldEvent = request_response::Event<Request, Response>;
+
+impl ReqRespEvent {
+    /// This event with the protocol of the field that reported it.
+    ///
+    /// Exhaustive on purpose, like [`Self::tagged`]: a field added to
+    /// [`ReqResp`] breaks the build here rather than reporting under another
+    /// field's protocol.
+    pub(crate) fn into_tagged(self) -> (ReqRespProtocol, FieldEvent) {
+        match self {
+            Self::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
+            Self::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
+            Self::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
+            Self::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
+            Self::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
+            Self::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
+            Self::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
+            Self::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
+            Self::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
+            Self::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
+            Self::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
+            Self::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
+            Self::DataColumnSidecarsByRange(e) => (ReqRespProtocol::DataColumnSidecarsByRange, e),
+            Self::DataColumnSidecarsByRoot(e) => (ReqRespProtocol::DataColumnSidecarsByRoot, e),
+            Self::ExecutionPayloadEnvelopesByRange(e) => {
+                (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
+            }
+            Self::ExecutionPayloadEnvelopesByRoot(e) => {
+                (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
+            }
+        }
+    }
+
+    /// The event `protocol`'s field reports as `event`: [`Self::into_tagged`]
+    /// undone, for the swarm adapter, which takes an event apart to read it
+    /// and passes on the ones it does not keep.
+    pub(crate) fn tagged(protocol: ReqRespProtocol, event: FieldEvent) -> Self {
+        match protocol {
+            ReqRespProtocol::LeanStatus => Self::LeanStatus(event),
+            ReqRespProtocol::LeanBlocksByRoot => Self::LeanBlocksByRoot(event),
+            ReqRespProtocol::LeanBlocksByRange => Self::LeanBlocksByRange(event),
+            ReqRespProtocol::BeaconStatusV1 => Self::BeaconStatusV1(event),
+            ReqRespProtocol::BeaconStatusV2 => Self::BeaconStatusV2(event),
+            ReqRespProtocol::BeaconPing => Self::BeaconPing(event),
+            ReqRespProtocol::BeaconMetadataV1 => Self::BeaconMetadataV1(event),
+            ReqRespProtocol::BeaconMetadataV2 => Self::BeaconMetadataV2(event),
+            ReqRespProtocol::BeaconMetadataV3 => Self::BeaconMetadataV3(event),
+            ReqRespProtocol::BeaconGoodbye => Self::BeaconGoodbye(event),
+            ReqRespProtocol::BeaconBlocksByRange => Self::BeaconBlocksByRange(event),
+            ReqRespProtocol::BeaconBlocksByRoot => Self::BeaconBlocksByRoot(event),
+            ReqRespProtocol::DataColumnSidecarsByRange => Self::DataColumnSidecarsByRange(event),
+            ReqRespProtocol::DataColumnSidecarsByRoot => Self::DataColumnSidecarsByRoot(event),
+            ReqRespProtocol::ExecutionPayloadEnvelopesByRange => {
+                Self::ExecutionPayloadEnvelopesByRange(event)
+            }
+            ReqRespProtocol::ExecutionPayloadEnvelopesByRoot => {
+                Self::ExecutionPayloadEnvelopesByRoot(event)
+            }
         }
     }
 }
@@ -253,16 +319,34 @@ const FETCH_MAX_CONCURRENT_STREAMS: usize = 32;
 
 /// The `request_response::Config` for a [`ReqResp`] field whose protocol is a
 /// once-per-connection handshake. See [`HANDSHAKE_MAX_CONCURRENT_STREAMS`].
-fn handshake_protocol_config() -> request_response::Config {
+fn handshake_protocol_config(protocol: ReqRespProtocol) -> request_response::Config {
     request_response::Config::default()
+        .with_request_timeout(request_timeout(protocol))
         .with_max_concurrent_streams(HANDSHAKE_MAX_CONCURRENT_STREAMS)
 }
 
 /// The `request_response::Config` for a [`ReqResp`] field whose protocol
 /// carries real fetch traffic. See [`FETCH_MAX_CONCURRENT_STREAMS`].
-fn fetch_protocol_config() -> request_response::Config {
-    request_response::Config::default().with_max_concurrent_streams(FETCH_MAX_CONCURRENT_STREAMS)
+fn fetch_protocol_config(protocol: ReqRespProtocol) -> request_response::Config {
+    request_response::Config::default()
+        .with_request_timeout(request_timeout(protocol))
+        .with_max_concurrent_streams(FETCH_MAX_CONCURRENT_STREAMS)
 }
+
+/// How long an outbound request on `protocol` may go unanswered once sent:
+/// libp2p's own default, the same on every field.
+///
+/// The one place a field's timeout is set, since its config reads it here. A
+/// request waiting for a place under `MAX_CONCURRENT_REQUESTS` may wait as
+/// long, and is failed back as timed out past it (see
+/// `swarm_adapter::OutboundRequests`), so a field given a longer timeout lets
+/// its requests wait longer too.
+pub(crate) fn request_timeout(_protocol: ReqRespProtocol) -> Duration {
+    REQUEST_TIMEOUT
+}
+
+/// libp2p's default response timeout, which every field keeps.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The protocol list for one [`ReqResp`] field: this protocol alone when
 /// `active` (this node speaks the wire it belongs to), or none at all

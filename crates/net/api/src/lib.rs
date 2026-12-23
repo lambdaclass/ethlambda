@@ -667,8 +667,8 @@ pub struct AdvertisedMetaData {
     /// `syncnets`: the sync committee subnets this node serves.
     pub syncnets: Vec<u8>,
     /// `custody_group_count`: how many custody groups this node advertises
-    /// (`MetaData` v3), the same count as its ENR's `cgc` until validator
-    /// custody raises it at runtime.
+    /// (`MetaData` v3). Its ENR's `cgc` carries the same count, and follows it
+    /// when validator custody raises it at runtime.
     pub custody_group_count: u64,
 }
 

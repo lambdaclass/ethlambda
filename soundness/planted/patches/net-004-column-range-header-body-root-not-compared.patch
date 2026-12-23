@@ -1,0 +1,18 @@
+# Planted bug: sidecars of one slot whose headers commit to two bodies pass for one block's
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..2dd386d5 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4501,7 +4501,9 @@ fn check_column_range_answer(
+ fn same_block(first: &DataColumnSidecar, second: &DataColumnSidecar) -> bool {
+     match (first, second) {
+         (DataColumnSidecar::Fulu(first), DataColumnSidecar::Fulu(second)) => {
+-            first.signed_block_header == second.signed_block_header
++            let mut header = second.signed_block_header.clone();
++            header.message.body_root = first.signed_block_header.message.body_root;
++            first.signed_block_header == header
+         }
+         (DataColumnSidecar::Gloas(first), DataColumnSidecar::Gloas(second)) => {
+             first.beacon_block_root == second.beacon_block_root

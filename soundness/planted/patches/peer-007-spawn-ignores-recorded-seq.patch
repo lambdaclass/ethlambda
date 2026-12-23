@@ -1,0 +1,18 @@
+# Planted bug: P2P::spawn starts a beacon node without resuming its MetaData sequence number
+# Invariant: PEER-007
+# Expect: tests::a_started_beacon_node_serves_metadata_above_the_recorded_number
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 944cf85..57a8efa 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1800,10 +1800,6 @@ impl P2P {
+         // under a number a previous run of this directory may have passed,
+         // and a record that cannot be read or written refuses the start
+         // before anything is bound or spawned.
+-        if let Wire::Beacon(wire) = &mut built.wire {
+-            wire.resume_metadata_seq_number(&store)
+-                .map_err(SpawnError::MetadataSeqNumber)?;
+-        }
+         let (discovery, local_enr) = match discovery {
+             Some(config) => {
+                 let lookup_target = lookup_target(&built.wire, config.target_peers);

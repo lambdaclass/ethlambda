@@ -37,13 +37,15 @@
 //! [`crate::slashing_protection`]), so an export lists, per validator, its
 //! highest slot and its highest source and target rather than every message.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::{Json, extract::State, extract::rejection::JsonRejection};
-use ethlambda_types::beacon::primitives::{BLS_PUBKEY_SIZE, BlsPubkey, Root};
+use axum::extract::rejection::{JsonRejection, MissingJsonContentType};
+use axum::extract::{FromRequest, Request};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, extract::State};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Root};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -57,6 +59,7 @@ use crate::keys::keystore::Keystore;
 use crate::keys::{SigningDefinition, ValidatorDefinition, ValidatorDefinitions, ValidatorStore};
 use crate::proposer_settings::Overrides;
 use crate::secure_fs;
+use crate::slashing_protection::interchange::is_pubkey_text;
 
 /// The most keystores accepted in a single import request.
 ///
@@ -259,194 +262,6 @@ impl<'de> Deserialize<'de> for ImportedHistory {
     }
 }
 
-/// Read `interchange` in the JSON shape EIP-3076 gives one, and write it again
-/// with the members the EIP defines and no others, for
-/// `SlashingProtection::stage` to read.
-///
-/// The types `stage` reads into are the ones this client's own record is read
-/// with, and they are no measure of an interchange another client wrote. They
-/// refuse any member they do not name, where the EIP defines the members an
-/// interchange must have and not the only ones it may: whatever else its
-/// writer put in it, at any level, is left out here, so the record's reader
-/// stays strict. And they take more than the EIP allows: an array holding an
-/// object's members by position, at any level, a chain root or a pubkey
-/// without its `0x` or with blanks around it, and any `signing_root`, `null`
-/// and malformed ones included. A history in such a shape is not the one its
-/// writer meant to send, so it is refused rather than read.
-///
-/// What the values say is still `stage`'s to judge: the version, whether a
-/// number fits 64 bits, and an attestation no chain has.
-fn recognized_interchange(interchange: &str) -> crate::Result<String> {
-    serde_json::from_str::<Object<RecognizedInterchange>>(interchange)
-        .and_then(|recognized| serde_json::to_string(&recognized))
-        .map_err(|err| crate::Error::SlashingProtection {
-            path: "interchange".to_string(),
-            reason: format!("malformed: {err}"),
-        })
-}
-
-/// A `T` read from a JSON object and from nothing else: a derived
-/// `Deserialize` would also take the members by position from an array.
-#[derive(Serialize)]
-#[serde(transparent)]
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
-    }
-}
-
-struct ObjectVisitor<T>(std::marker::PhantomData<T>);
-
-impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
-    type Value = Object<T>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("an object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
-        T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
-    }
-}
-
-/// An EIP-3076 interchange, as [`recognized_interchange`] reads and writes it.
-/// Its strings are borrowed from the request wherever they hold no escape: a
-/// complete-format interchange runs to tens of megabytes.
-#[derive(Serialize, Deserialize)]
-struct RecognizedInterchange<'a> {
-    #[serde(borrow)]
-    metadata: Object<RecognizedMetadata<'a>>,
-    #[serde(borrow)]
-    data: Vec<Object<RecognizedEntry<'a>>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RecognizedMetadata<'a> {
-    #[serde(borrow)]
-    interchange_format_version: Cow<'a, str>,
-    #[serde(borrow, deserialize_with = "root_text")]
-    genesis_validators_root: Cow<'a, str>,
-}
-
-/// One validator's entry of `data`.
-#[derive(Serialize, Deserialize)]
-struct RecognizedEntry<'a> {
-    #[serde(borrow, deserialize_with = "pubkey_text")]
-    pubkey: Cow<'a, str>,
-    #[serde(borrow)]
-    signed_blocks: Vec<Object<RecognizedBlock<'a>>>,
-    #[serde(borrow)]
-    signed_attestations: Vec<Object<RecognizedAttestation<'a>>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RecognizedBlock<'a> {
-    #[serde(borrow, deserialize_with = "decimal_text")]
-    slot: Cow<'a, str>,
-    #[serde(
-        borrow,
-        default,
-        deserialize_with = "present_root_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    signing_root: Option<Cow<'a, str>>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RecognizedAttestation<'a> {
-    #[serde(borrow, deserialize_with = "decimal_text")]
-    source_epoch: Cow<'a, str>,
-    #[serde(borrow, deserialize_with = "decimal_text")]
-    target_epoch: Cow<'a, str>,
-    #[serde(
-        borrow,
-        default,
-        deserialize_with = "present_root_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    signing_root: Option<Cow<'a, str>>,
-}
-
-/// A slot or an epoch: a string, which keeps a 64-bit integer whole in every
-/// language, of decimal digits as the EIP's own example writes them, with no
-/// sign, blank or leading zero. Whether it fits 64 bits is `stage`'s to judge.
-fn decimal_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Cow<'de, str>, D::Error> {
-    deserializer.deserialize_str(TextShape {
-        expected: "a string of decimal digits",
-        matches: |text| {
-            text.bytes().all(|byte| byte.is_ascii_digit())
-                && (text == "0" || (!text.is_empty() && !text.starts_with('0')))
-        },
-    })
-}
-
-/// A root, `^0x[a-fA-F0-9]{64}$`: nothing before or after it, and its `0x`
-/// there.
-fn root_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Cow<'de, str>, D::Error> {
-    deserializer.deserialize_str(TextShape {
-        expected: "a root of `0x` and 64 hex digits",
-        matches: |text| is_prefixed_hex(text, std::mem::size_of::<Root>()),
-    })
-}
-
-/// A `signing_root`, when the record has one: a [`root_text`]. The EIP lets it
-/// be left out, not be `null`.
-fn present_root_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Cow<'de, str>>, D::Error> {
-    root_text(deserializer).map(Some)
-}
-
-/// An entry's `pubkey`, written as the Keymanager API writes one
-/// ([`is_pubkey_text`]).
-fn pubkey_text<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Cow<'de, str>, D::Error> {
-    deserializer.deserialize_str(TextShape {
-        expected: "a pubkey of `0x` and 96 hex digits",
-        matches: is_pubkey_text,
-    })
-}
-
-/// Reads a string that has one form: `matches` says whether it has it, and
-/// `expected` names it when it does not.
-struct TextShape {
-    expected: &'static str,
-    matches: fn(&str) -> bool,
-}
-
-impl TextShape {
-    fn check<E: serde::de::Error>(&self, text: &str) -> Result<(), E> {
-        if (self.matches)(text) {
-            Ok(())
-        } else {
-            Err(E::custom(format_args!("expected {}", self.expected)))
-        }
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for TextShape {
-    type Value = Cow<'de, str>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.expected)
-    }
-
-    fn visit_borrowed_str<E: serde::de::Error>(self, text: &'de str) -> Result<Cow<'de, str>, E> {
-        self.check(text).map(|()| Cow::Borrowed(text))
-    }
-
-    /// A string holding an escape, which serde hands over unescaped and not
-    /// borrowed from the request.
-    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Cow<'de, str>, E> {
-        self.check(text).map(|()| Cow::Owned(text.to_string()))
-    }
-}
-
 #[derive(Debug, Serialize)]
 pub struct StatusResponse {
     pub data: Vec<KeyStatus>,
@@ -484,20 +299,24 @@ impl KeyStatus {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DeleteRequest {
+/// The body of `DELETE /eth/v1/keystores` and of `DELETE /eth/v1/remotekeys`:
+/// an object whose `pubkeys` is an array of strings, as the Keymanager API
+/// defines both requests. Read only from an object, for the reason
+/// [`ImportRequest`] is; members the request does not define are ignored.
+#[derive(Debug)]
+pub struct DeletePubkeysRequest {
     pub pubkeys: Vec<String>,
 }
 
-/// `DELETE /eth/v1/keystores`'s body: an object whose `pubkeys` is an array
-/// of strings, as the Keymanager API defines the request. Read only from an
-/// object, for the reason [`ImportRequest`] is; members the request does not
-/// define are ignored. This route's own: `/eth/v1/remotekeys` reads
-/// [`DeleteRequest`].
-#[derive(Debug)]
-pub struct DeleteKeystoresRequest {
-    pub pubkeys: Vec<String>,
-}
+/// [`DeletePubkeysRequest`] under the name `DELETE /eth/v1/keystores` read its
+/// body by, kept so code naming it still compiles: the same object-only
+/// parser.
+pub type DeleteKeystoresRequest = DeletePubkeysRequest;
+
+/// [`DeletePubkeysRequest`] under its older name, by which callers outside
+/// these routes (the parser fuzz targets) read a delete body: the same
+/// object-only parser, not one that also takes an array.
+pub type DeleteRequest = DeletePubkeysRequest;
 
 /// The members of a delete request this route reads; any other is ignored.
 #[derive(Deserialize)]
@@ -508,16 +327,16 @@ enum DeleteMember {
     Unknown,
 }
 
-impl<'de> Deserialize<'de> for DeleteKeystoresRequest {
+impl<'de> Deserialize<'de> for DeletePubkeysRequest {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(DeleteKeystoresRequestVisitor)
+        deserializer.deserialize_map(DeletePubkeysRequestVisitor)
     }
 }
 
-struct DeleteKeystoresRequestVisitor;
+struct DeletePubkeysRequestVisitor;
 
-impl<'de> serde::de::Visitor<'de> for DeleteKeystoresRequestVisitor {
-    type Value = DeleteKeystoresRequest;
+impl<'de> serde::de::Visitor<'de> for DeletePubkeysRequestVisitor {
+    type Value = DeletePubkeysRequest;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("an object with `pubkeys`")
@@ -526,7 +345,7 @@ impl<'de> serde::de::Visitor<'de> for DeleteKeystoresRequestVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(
         self,
         mut map: A,
-    ) -> Result<DeleteKeystoresRequest, A::Error> {
+    ) -> Result<DeletePubkeysRequest, A::Error> {
         use serde::de::Error as _;
 
         let mut pubkeys: Option<Vec<String>> = None;
@@ -543,37 +362,110 @@ impl<'de> serde::de::Visitor<'de> for DeleteKeystoresRequestVisitor {
                 }
             }
         }
-        Ok(DeleteKeystoresRequest {
+        Ok(DeletePubkeysRequest {
             pubkeys: pubkeys.ok_or_else(|| A::Error::missing_field("pubkeys"))?,
         })
     }
 }
 
-/// Whether `text` is written as the Keymanager API's `Pubkey`, the pattern
-/// `^0x[a-fA-F0-9]{96}$`: a lowercase `0x` and the 48 bytes in hex.
-fn is_pubkey_text(text: &str) -> bool {
-    is_prefixed_hex(text, BLS_PUBKEY_SIZE)
-}
-
-/// Whether `text` is a lowercase `0x` followed by `size` bytes in hex, in
-/// either letter case.
-fn is_prefixed_hex(text: &str, size: usize) -> bool {
-    text.strip_prefix("0x").is_some_and(|digits| {
-        digits.len() == 2 * size && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
-}
-
 /// A body one of these routes cannot read, as the `400` every keymanager route
-/// answers it with (see `ApiError`'s `From<JsonRejection>`), but naming only
-/// the shape `expected` when the body is JSON of the wrong shape: the decoder's
-/// own message quotes the value it refused, and an import's may be a password.
-fn unreadable_body(rejection: JsonRejection, expected: &str) -> ApiError {
+/// answers it with (see `ApiError`'s `From<Utf8JsonRejection>`), but naming
+/// only the shape `expected` when the body is JSON of the wrong shape: the
+/// decoder's own message quotes the value it refused, and an import's may be a
+/// password.
+fn unreadable_body(rejection: Utf8JsonRejection, expected: &str) -> ApiError {
     match rejection {
-        JsonRejection::JsonDataError(_) => {
+        Utf8JsonRejection::Json(JsonRejection::JsonDataError(_)) => {
             ApiError::BadRequest(format!("request body is not {expected}"))
         }
         other => ApiError::from(other),
     }
+}
+
+/// The JSON body of a keymanager request that changes keys or a validator's
+/// proposer settings, read as [`Json`] reads it, except that the body must be
+/// UTF-8 throughout, as RFC 8259 (section 8.1) requires of JSON exchanged
+/// between systems.
+///
+/// [`Json`] parses the body's bytes, and `serde_json` checks UTF-8 only in the
+/// strings it reads. The members a request does not define are skipped
+/// unread, so [`Json`] takes a request whose ignored member holds bytes that
+/// are not UTF-8, and the request then goes on to change keys or settings.
+///
+/// The rest is [`Json`]'s own, in [`Json`]'s order: the `Content-Type` is
+/// checked first (see `json_content_type`), the body is read under the
+/// route's `DefaultBodyLimit`, and the checked text is parsed by
+/// [`Json::from_bytes`]. So any other body is refused with the same
+/// [`JsonRejection`], and the same message, as before.
+pub struct Utf8Json<T>(pub T);
+
+/// Why [`Utf8Json`] refused a body.
+#[derive(Debug)]
+pub enum Utf8JsonRejection {
+    /// What [`Json`] refuses, refused as it refuses it.
+    Json(JsonRejection),
+    /// A body that is not UTF-8.
+    NotUtf8(std::str::Utf8Error),
+}
+
+impl<T, S> FromRequest<S> for Utf8Json<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Utf8JsonRejection;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !json_content_type(request.headers()) {
+            return Err(Utf8JsonRejection::Json(
+                MissingJsonContentType::default().into(),
+            ));
+        }
+        let bytes = axum::body::Bytes::from_request(request, state)
+            .await
+            .map_err(|rejection| Utf8JsonRejection::Json(rejection.into()))?;
+        let text = std::str::from_utf8(&bytes).map_err(Utf8JsonRejection::NotUtf8)?;
+        let Json(value) =
+            Json::<T>::from_bytes(text.as_bytes()).map_err(Utf8JsonRejection::Json)?;
+        Ok(Utf8Json(value))
+    }
+}
+
+impl From<Utf8JsonRejection> for ApiError {
+    /// A `400`, as `ApiError`'s `From<JsonRejection>` answers every body
+    /// these routes cannot read. A body that is not UTF-8 is answered by
+    /// where its bytes stop being UTF-8, never with the bytes themselves.
+    fn from(rejection: Utf8JsonRejection) -> Self {
+        match rejection {
+            Utf8JsonRejection::Json(rejection) => ApiError::from(rejection),
+            Utf8JsonRejection::NotUtf8(error) => {
+                ApiError::BadRequest(format!("request body is not UTF-8: {error}"))
+            }
+        }
+    }
+}
+
+impl IntoResponse for Utf8JsonRejection {
+    fn into_response(self) -> Response {
+        ApiError::from(self).into_response()
+    }
+}
+
+/// Whether `headers` declare a JSON body, decided as axum 0.8's [`Json`]
+/// decides it (its private `json_content_type`): `application/json` or any
+/// `application/*+json`, parameters allowed.
+fn json_content_type(headers: &axum::http::HeaderMap) -> bool {
+    let Some(content_type) = headers.get(axum::http::header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(content_type) = content_type.to_str() else {
+        return false;
+    };
+    let Ok(mime) = content_type.parse::<mime::Mime>() else {
+        return false;
+    };
+    mime.type_() == "application"
+        && (mime.subtype() == "json" || mime.suffix().is_some_and(|name| name == "json"))
 }
 
 #[derive(Debug, Serialize)]
@@ -604,18 +496,18 @@ pub async fn list(State(context): State<KeymanagerContext>) -> Json<ListResponse
 /// `POST /eth/v1/keystores`.
 ///
 /// A request the specification's import flow refuses outright is a `400`
-/// that touches nothing, judged in this order: a body that is not the
-/// request's JSON object, keystores and passwords that do not pair up, a
-/// `slashing_protection` that is present but not a string (`null` included),
-/// or one that does not parse. A request with no keystores and no passwords
-/// imports nothing and writes nothing, its history included: it is answered
-/// with no statuses before its `slashing_protection` is looked at. Past
-/// those, every keystore gets its own status.
+/// that touches nothing, judged in this order: a body that is not UTF-8 or
+/// not the request's JSON object, keystores and passwords that do not pair
+/// up, a `slashing_protection` that is present but not a string (`null`
+/// included), or one that does not parse. A request with no keystores and no
+/// passwords imports nothing and writes nothing, its history included: it is
+/// answered with no statuses before its `slashing_protection` is looked at.
+/// Past those, every keystore gets its own status.
 pub async fn import(
     State(context): State<KeymanagerContext>,
-    body: Result<Json<ImportRequest>, JsonRejection>,
+    body: Result<Utf8Json<ImportRequest>, Utf8JsonRejection>,
 ) -> Result<Json<StatusResponse>, ApiError> {
-    let Json(request) = body.map_err(|rejection| {
+    let Utf8Json(request) = body.map_err(|rejection| {
         unreadable_body(
             rejection,
             "an object with `keystores` and `passwords` arrays of strings",
@@ -660,7 +552,7 @@ pub async fn import(
     // does not read, is the request's fault: a `400`, as the specification's
     // import flow answers a history it fails to read, with nothing written.
     // Members EIP-3076 does not define are no fault: they are left out of
-    // what is parsed (see `recognized_interchange`).
+    // what is parsed (see `SlashingProtection::stage`).
     // Judged before the number of keystores below, so a request refused
     // whole is refused whole at any size. One that parses but cannot be
     // written (for another chain, or a record that cannot be saved) fails
@@ -669,10 +561,8 @@ pub async fn import(
         None => None,
         Some(interchange) => {
             let staged = tokio::task::spawn_blocking(move || {
-                let recognized = recognized_interchange(&interchange)?;
-                // Tens of megabytes at most, and no longer read.
-                drop(interchange);
-                crate::slashing_protection::SlashingProtection::stage(&recognized)
+                // By value, so the request's text is freed once it is read.
+                crate::slashing_protection::SlashingProtection::stage(interchange)
             })
             .await
             .map_err(|err| {
@@ -1567,14 +1457,15 @@ fn absolute(path: PathBuf) -> crate::Result<PathBuf> {
     })
 }
 
-/// `DELETE /eth/v1/keystores`. A body that is not the request's JSON object,
-/// or that names any key not written as the Keymanager API's `Pubkey`, is a
-/// `400` that deletes nothing; past it, every key gets its own status.
+/// `DELETE /eth/v1/keystores`. A body that is not UTF-8 or not the request's
+/// JSON object, or that names any key not written as the Keymanager API's
+/// `Pubkey`, is a `400` that deletes nothing; past it, every key gets its own
+/// status.
 pub async fn delete(
     State(context): State<KeymanagerContext>,
-    body: Result<Json<DeleteKeystoresRequest>, JsonRejection>,
+    body: Result<Utf8Json<DeletePubkeysRequest>, Utf8JsonRejection>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
-    let Json(request) = body.map_err(|rejection| {
+    let Utf8Json(request) = body.map_err(|rejection| {
         unreadable_body(rejection, "an object with a `pubkeys` array of strings")
     })?;
     // Every key is checked before any lock is taken or any key is touched: a
@@ -2058,6 +1949,27 @@ mod tests {
 
     const TOKEN: &str = "test-token";
 
+    /// Every public name of the delete body reads the same object-only shape:
+    /// `DeleteKeystoresRequest` and `DeleteRequest` stay exported for code
+    /// that names them, and neither takes the members by position.
+    #[test]
+    fn every_name_of_the_delete_body_reads_only_an_object() {
+        let pubkeys = |request: Result<Vec<String>, serde_json::Error>| request.ok();
+        let object = r#"{"pubkeys": ["0xab"], "slashing_protection": null}"#;
+        let array = r#"[["0xab"]]"#;
+        let expected = Some(vec!["0xab".to_string()]);
+
+        let read = |body: &str| {
+            [
+                pubkeys(serde_json::from_str::<DeleteKeystoresRequest>(body).map(|r| r.pubkeys)),
+                pubkeys(serde_json::from_str::<DeleteRequest>(body).map(|r| r.pubkeys)),
+                pubkeys(serde_json::from_str::<DeletePubkeysRequest>(body).map(|r| r.pubkeys)),
+            ]
+        };
+        assert_eq!(read(object), [expected.clone(), expected.clone(), expected]);
+        assert_eq!(read(array), [None, None, None]);
+    }
+
     /// The scrypt keystore from the EIP-2335 vectors, as a single-line string.
     fn keystore_json() -> String {
         serde_json::json!({
@@ -2142,6 +2054,169 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body))
             .expect("request")
+    }
+
+    /// [`authed`] with a body of raw bytes, which need not be UTF-8.
+    fn authed_bytes(method: &str, uri: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    /// Stands for bytes that are not UTF-8 in a body built with
+    /// [`with_bytes_not_utf8`].
+    const NOT_UTF8: &str = "<not UTF-8>";
+
+    /// `body`'s JSON text with each [`NOT_UTF8`] string's contents replaced by
+    /// `quoted-back`, which a refusal must not quote, and two bytes that are
+    /// not UTF-8.
+    fn with_bytes_not_utf8(body: &serde_json::Value) -> Vec<u8> {
+        let text = body.to_string();
+        let parts: Vec<&[u8]> = text.split(NOT_UTF8).map(str::as_bytes).collect();
+        assert!(parts.len() > 1, "{text} holds no {NOT_UTF8}");
+        parts.join(&b"quoted-back\xff\xfe"[..])
+    }
+
+    /// A body sent without a JSON `Content-Type`, or one past the router's
+    /// body limit, is a JSON `400` on each of the four key routes, as
+    /// `ApiError`'s `From<JsonRejection>` answers it on every keymanager
+    /// route, and not axum's own `415` or `413`.
+    #[tokio::test]
+    async fn a_key_route_answers_a_body_it_cannot_take_with_a_json_400() {
+        // `{}` padded with whitespace, which JSON allows, to one byte past
+        // the limit.
+        let limit = crate::http_api::KEYMANAGER_BODY_LIMIT;
+        let over_limit = axum::body::Bytes::from(format!("{{}}{}", " ".repeat(limit - 1)));
+        let routes = [
+            ("POST", "/eth/v1/keystores"),
+            ("DELETE", "/eth/v1/keystores"),
+            ("POST", "/eth/v1/remotekeys"),
+            ("DELETE", "/eth/v1/remotekeys"),
+        ];
+        let refusals = [
+            (None, axum::body::Bytes::from_static(b"{}"), "Content-Type"),
+            (
+                Some("text/plain"),
+                axum::body::Bytes::from_static(b"{}"),
+                "Content-Type",
+            ),
+            (Some("application/json"), over_limit, "length limit"),
+        ];
+        for (method, uri) in routes {
+            for (content_type, body, expected) in refusals.clone() {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {TOKEN}"));
+                if let Some(content_type) = content_type {
+                    request = request.header("content-type", content_type);
+                }
+                let request = request.body(Body::from(body)).expect("request");
+                let (status, body) = send(app(), request).await;
+                let case = format!("{method} {uri} with {content_type:?}");
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: got {body}");
+                let message = body["message"].as_str().expect("a JSON error message");
+                assert!(message.contains(expected), "{case}: {message}");
+            }
+        }
+    }
+
+    /// [`Utf8Json`] answers every body as [`Json`] does, but for one that is
+    /// not UTF-8: the same `Content-Type`s taken and refused (axum's own
+    /// list, others, a header that is not text, none), the same body limit,
+    /// and the same refusal of JSON that does not parse or has the wrong
+    /// shape, message for message. A body whose ignored member is not UTF-8,
+    /// which [`Json`] takes, it refuses; sent without a JSON `Content-Type`,
+    /// both refuse it for that, which is checked first.
+    #[tokio::test]
+    async fn utf8_json_answers_as_json_does_but_for_a_body_not_utf8() {
+        use axum::extract::DefaultBodyLimit;
+        use axum::http::HeaderValue;
+        use axum::routing::{MethodRouter, post};
+
+        async fn read_by_json(
+            body: Result<Json<DeletePubkeysRequest>, JsonRejection>,
+        ) -> Result<Json<Vec<String>>, ApiError> {
+            Ok(Json(body?.0.pubkeys))
+        }
+        async fn read_by_utf8_json(
+            body: Result<Utf8Json<DeletePubkeysRequest>, Utf8JsonRejection>,
+        ) -> Result<Json<Vec<String>>, ApiError> {
+            Ok(Json(body?.0.pubkeys))
+        }
+        const LIMIT: usize = 64;
+        let app = |route: MethodRouter| {
+            axum::Router::new()
+                .route("/", route)
+                .layer(DefaultBodyLimit::max(LIMIT))
+        };
+        let by_json = app(post(read_by_json));
+        let by_utf8_json = app(post(read_by_utf8_json));
+
+        let content_types = [
+            None,
+            Some(HeaderValue::from_static("application/json")),
+            Some(HeaderValue::from_static("application/json; charset=utf-8")),
+            Some(HeaderValue::from_static("application/json;charset=utf-8")),
+            Some(HeaderValue::from_static("application/cloudevents+json")),
+            Some(HeaderValue::from_static("Application/JSON")),
+            Some(HeaderValue::from_static("text/json")),
+            Some(HeaderValue::from_static("text/plain")),
+            Some(HeaderValue::from_static("application/jsonx")),
+            Some(HeaderValue::from_static("json")),
+            Some(HeaderValue::from_bytes(b"application/json\xff").expect("a header value")),
+        ];
+        let not_utf8 =
+            with_bytes_not_utf8(&serde_json::json!({ "pubkeys": ["0xab"], "note": NOT_UTF8 }));
+        let bodies = [
+            br#"{"pubkeys": ["0xab"], "note": "text"}"#.to_vec(),
+            br#"{"pubkeys": ["0xab"]"#.to_vec(),
+            br#"{"pubkeys": ["0xab"]} x"#.to_vec(),
+            br#"[["0xab"]]"#.to_vec(),
+            br#"{"pubkeys": "0xab"}"#.to_vec(),
+            format!(r#"{{"pubkeys": []}}{}"#, " ".repeat(LIMIT)).into_bytes(),
+            not_utf8.clone(),
+        ];
+        let request = |content_type: &Option<HeaderValue>, body: &[u8]| {
+            let mut request = Request::post("/");
+            if let Some(content_type) = content_type {
+                request = request.header("content-type", content_type.clone());
+            }
+            request.body(Body::from(body.to_vec())).expect("request")
+        };
+
+        let mut taken = 0;
+        let mut refused_not_utf8 = 0;
+        for content_type in &content_types {
+            for body in &bodies {
+                let answer_by_json = send(by_json.clone(), request(content_type, body)).await;
+                let answer = send(by_utf8_json.clone(), request(content_type, body)).await;
+                if *body == not_utf8 && answer_by_json.0 == StatusCode::OK {
+                    assert_eq!(answer_by_json.1, serde_json::json!(["0xab"]));
+                    assert_eq!(answer.0, StatusCode::BAD_REQUEST, "{content_type:?}");
+                    let message = answer.1["message"].as_str().expect("a JSON error message");
+                    assert!(
+                        message.starts_with("request body is not UTF-8"),
+                        "{message}"
+                    );
+                    assert!(!message.contains("quoted-back"), "{message}");
+                    refused_not_utf8 += 1;
+                    continue;
+                }
+                let case = format!("{content_type:?} {}", String::from_utf8_lossy(body));
+                assert_eq!(answer, answer_by_json, "{case}");
+                if answer.0 == StatusCode::OK {
+                    taken += 1;
+                }
+            }
+        }
+        // Axum's own four JSON `Content-Type`s and the one in other case,
+        // each with the one well-formed body and the one not UTF-8.
+        assert_eq!((taken, refused_not_utf8), (5, 5));
     }
 
     /// No token found is a `401`, with the specification's JSON error body.
@@ -3073,6 +3148,78 @@ mod tests {
         );
     }
 
+    /// A body that is not UTF-8 is a `400` that imports or deletes nothing,
+    /// and does not quote the body back, wherever its bytes sit: in a member
+    /// the request does not define too, which the parser skips unread. Each
+    /// request is one the route carries out but for those bytes.
+    #[tokio::test]
+    async fn a_body_that_is_not_utf8_is_a_bad_request_that_changes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (context, protection) = context_with_record(dir.path());
+        let importing = router(context.clone(), TOKEN.to_string());
+        let held_dir = tempfile::tempdir().expect("temp dir");
+        let (store, held) = three_held_keys(held_dir.path());
+        let deleting = router(
+            context_with_dirs(store.clone(), held_dir.path()),
+            TOKEN.to_string(),
+        );
+
+        let imports = [
+            serde_json::json!({
+                "keystores": [keystore_json()],
+                "passwords": [PASSWORD],
+                "note": NOT_UTF8,
+            }),
+            serde_json::json!({
+                "keystores": [keystore_json()],
+                "passwords": [PASSWORD],
+                "note": { "nested": [NOT_UTF8] },
+            }),
+        ];
+        let deletes = [
+            serde_json::json!({ "pubkeys": [held[0]], "note": NOT_UTF8 }),
+            serde_json::json!({ "pubkeys": [held[0]], "note": [{ "nested": NOT_UTF8 }] }),
+        ];
+        let requests = imports
+            .iter()
+            .map(|body| (&importing, "POST", body))
+            .chain(deletes.iter().map(|body| (&deleting, "DELETE", body)));
+        for (app, method, body) in requests {
+            let request = authed_bytes(method, "/eth/v1/keystores", with_bytes_not_utf8(body));
+            let (status, answer) = send(app.clone(), request).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {body}: got {answer}"
+            );
+            let message = answer["message"].as_str().expect("a JSON error message");
+            assert!(message.contains("UTF-8"), "{method} {body}: {message}");
+            assert!(
+                !message.contains("quoted-back"),
+                "{method} {body}: {message}"
+            );
+        }
+
+        assert!(context.store.read().await.is_empty(), "no key was imported");
+        assert!(
+            ValidatorDefinitions::open(dir.path())
+                .expect("opens")
+                .0
+                .is_empty(),
+            "no entry was written"
+        );
+        assert!(protection.lock().expect("not poisoned").is_empty());
+        assert_eq!(store.read().await.len(), 3, "no key was taken out");
+        assert_eq!(
+            ValidatorDefinitions::open(held_dir.path())
+                .expect("opens")
+                .0
+                .len(),
+            3,
+            "no entry came off the file"
+        );
+    }
+
     /// The Keymanager API types `slashing_protection` a string. A request
     /// with keystores whose member is present but not one, `null` included,
     /// is a `400` that imports nothing and writes no history, rather than an
@@ -3429,10 +3576,13 @@ mod tests {
         let expected: serde_json::Value =
             serde_json::from_str(&self::history(ZERO_ROOT, 100, 5, 10)).expect("valid JSON");
         assert_eq!(written, expected);
-        assert!(
-            crate::slashing_protection::SlashingProtection::stage(&history).is_err(),
-            "the record's own reader still refuses a member it does not know"
-        );
+
+        let read_record = crate::slashing_protection::file::read;
+        read_record(protection.path().expect("persisted")).expect("the record reads back");
+        let extended = dir.path().join("extended.json");
+        std::fs::write(&extended, &history).expect("writes");
+        let refusal = read_record(&extended).expect_err("a record with members it never writes");
+        assert!(refusal.to_string().contains("unknown field"), "{refusal}");
     }
 
     /// An object carrying members the request does not define is read for
@@ -4926,7 +5076,7 @@ mod tests {
             passwords: Zeroizing::new(vec![PASSWORD.to_string()]),
             slashing_protection: ImportedHistory::Absent,
         };
-        let handle = tokio::spawn(import(State(context.clone()), Ok(Json(request))));
+        let handle = tokio::spawn(import(State(context.clone()), Ok(Utf8Json(request))));
 
         // Give the spawned task every chance to run up to the point where it
         // blocks on the lock. It has no other await point before that: if it

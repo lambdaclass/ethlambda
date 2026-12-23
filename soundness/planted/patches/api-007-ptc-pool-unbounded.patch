@@ -1,0 +1,18 @@
+# Planted bug: POST /eth/v1/beacon/pool/payload_attestations takes more than PTC_SIZE messages, so a body past the SSZ list's bound is judged, pooled and published
+# Invariant: API-007
+# Expect: beacon::ptc::tests::more_votes_than_ptc_size_are_refused_whole
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..4b06793b 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -576,10 +576,6 @@ async fn post_pool_payload_attestations(
+             Ok(messages) => messages,
+             Err(err) => return err.into_response(),
+         };
+-    if messages.len() > preset::ptc_size() {
+-        return ApiError::BadRequest("more payload attestation messages than PTC_SIZE")
+-            .into_response();
+-    }
+     let ledger = SubmissionLedger::of(ledger);
+     let events = events.as_deref();
+ 

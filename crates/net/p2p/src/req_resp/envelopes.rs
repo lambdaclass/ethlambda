@@ -271,8 +271,7 @@ fn envelopes_by_range_within(
     if start_slot < earliest_servable_slot(store) {
         return Err(RangeRefusal::BeforeAnchor);
     }
-    // A window running past the last slot is attacker-supplied. It is cut at
-    // that slot, which answers it empty: no block is anywhere near there.
+    // A window running past `u64::MAX` is attacker-supplied, and ends there.
     let end_slot = start_slot.saturating_add(last_offset);
     let envelopes = store
         .canonical_execution_payload_envelopes(start_slot, end_slot)
@@ -418,8 +417,8 @@ mod tests {
         beacon_store_on(Arc::new(InMemoryBackend::new()), 0)
     }
 
-    /// Mainnet's configuration with gloas starting at `epoch`. Mainnet itself
-    /// schedules no gloas, and nothing is served from before the fork.
+    /// Mainnet's configuration with gloas starting at `epoch` instead of
+    /// mainnet's own. Nothing is served from before the fork.
     fn gloas_config_from(epoch: u64) -> Config {
         Config {
             gloas_fork_epoch: epoch,
@@ -661,12 +660,13 @@ mod tests {
         assert_eq!(served(&store, 1, first_gloas), vec![envelope]);
     }
 
-    /// A chain that never schedules gloas (mainnet today) answers every
-    /// window empty, whatever its store holds.
+    /// A chain that never schedules gloas answers every window empty,
+    /// whatever its store holds.
     #[test]
     fn by_range_answers_empty_where_gloas_is_not_scheduled() {
         let backend = Arc::new(InMemoryBackend::new());
-        let mut store = beacon_store_with(backend, Config::mainnet(), 0);
+        let config = gloas_config_from(ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH);
+        let mut store = beacon_store_with(backend, config, 0);
         let root_1 = extend_chain(&mut store, pre_gloas_block(1, H256::ZERO));
         extend_chain(&mut store, pre_gloas_block(2, root_1));
 
@@ -681,6 +681,24 @@ mod tests {
 
         assert!(served(&store, u64::MAX, 5).is_empty());
         assert!(served(&store, u64::MAX - 2, 5).is_empty());
+    }
+
+    /// A window whose `start_slot + count` is past `u64::MAX` ends there: the
+    /// slots it names up to that one, itself included, are served.
+    #[test]
+    fn by_range_serves_a_window_running_past_the_last_slot_up_to_it() {
+        let top = u64::MAX;
+        let mut store = beacon_store_on(Arc::new(InMemoryBackend::new()), top - 2);
+        let below = extend_chain(&mut store, gloas_block(top - 1, H256::ZERO, hash(0)));
+        let head = extend_chain(&mut store, gloas_block(top, below, hash(1)));
+        let envelopes = vec![
+            reveal(&mut store, top - 1, below, hash(1)),
+            reveal(&mut store, top, head, hash(2)),
+        ];
+
+        assert_eq!(served(&store, top - 1, 5), envelopes);
+        assert_eq!(served(&store, top - 2, MAX_REQUEST_PAYLOADS), envelopes);
+        assert_eq!(served(&store, top, u64::MAX), envelopes[1..]);
     }
 
     #[test]
@@ -888,7 +906,8 @@ mod tests {
         let root_2 = extend_chain(&mut store, gloas_block(2, root_1, hash(1)));
         let root_3 = extend_chain(&mut store, gloas_block(3, root_2, hash(2)));
         let mut oversized = test_support::envelope(root_1, 1, hash(1));
-        oversized.message.payload.transactions = vec![vec![0u8; MAX_PAYLOAD_SIZE].into()].into();
+        oversized.message.payload.transactions =
+            vec![vec![0u8; MAX_PAYLOAD_SIZE].into()].try_into().unwrap();
         assert!(!fits_one_chunk(oversized.to_ssz().len()));
         store.insert_verified_payload(1, &oversized);
         let sendable = vec![

@@ -42,13 +42,13 @@ pub const FILE_NAME: &str = "slashing_protection.json";
 /// The only EIP-3076 interchange version this client reads or writes.
 pub const INTERCHANGE_VERSION: &str = "5";
 
-/// An EIP-3076 version 5 interchange: the shape of this client's own record
-/// and of every file it imports. The record reader ([`read`]) and the
-/// importer ([`parse`], which `SlashingProtection::stage` calls) share these
-/// types, and both read strictly: a field the format does not define is an
-/// error rather than ignored, as it is in Lighthouse's EIP-3076 types, so a
-/// file that is not the interchange it claims to be is refused whole instead
-/// of half read.
+/// An EIP-3076 version 5 interchange: the shape of this client's own record.
+///
+/// Read strictly: a field this client never writes is an error rather than
+/// ignored, so a record that is not what it claims to be is refused whole
+/// instead of half read. That is a rule for the record alone. The EIP lets an
+/// interchange from outside carry more members than it defines, so one goes
+/// through `interchange::normalize` before it reaches these types.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Interchange {
@@ -74,8 +74,9 @@ struct Entry {
 }
 
 /// `signing_root` is optional in EIP-3076 and never written here: the minimal
-/// rule does not compare roots. It is still accepted on read, so a file another
-/// tool wrote in this shape is not rejected for carrying one.
+/// rule does not compare roots. It is still accepted on read, since an
+/// interchange keeps the ones it came with when it is normalized; whether one
+/// is well formed is judged there.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SignedBlock {
@@ -98,16 +99,25 @@ struct SignedAttestation {
     signing_root: Option<String>,
 }
 
+/// Refuse a text with nothing in it, by name: "malformed" alone would not say
+/// that the file is there and has no content.
+pub(super) fn refuse_empty(text: &str) -> std::result::Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("empty; refusing to treat it as \"nothing signed\"".to_string());
+    }
+    Ok(())
+}
+
 /// Parse an EIP-3076 version 5 interchange, complete or minimal, into its
-/// chain and each entry's watermarks, in file order.
+/// chain and each entry's watermarks, in file order: this client's own record,
+/// or an import once `interchange::normalize` has written it again in that
+/// shape.
 ///
 /// A pubkey listed more than once is returned more than once: an import merges
 /// them, while the record this client writes must never contain one twice.
 /// The error is a reason, for the caller to attach to whatever it was reading.
 pub(crate) fn parse(text: &str) -> std::result::Result<(Root, Vec<(BlsPubkey, Record)>), String> {
-    if text.trim().is_empty() {
-        return Err("empty; refusing to treat it as \"nothing signed\"".to_string());
-    }
+    refuse_empty(text)?;
     let interchange: Interchange =
         serde_json::from_str(text).map_err(|err| format!("malformed: {err}"))?;
     if interchange.metadata.interchange_format_version != INTERCHANGE_VERSION {
@@ -343,6 +353,46 @@ mod tests {
             }],
         };
         assert!(record_of(&genesis).is_ok());
+    }
+
+    /// The record holds what this client writes and nothing else, so a member
+    /// it never writes, at any level, means the file is not the record it is
+    /// taken for. An interchange from outside may carry such members, which is
+    /// why it is not read with this reader alone.
+    #[test]
+    fn a_record_with_a_member_this_client_never_writes_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(FILE_NAME);
+        let record = serde_json::json!({
+            "metadata": {
+                "interchange_format_version": INTERCHANGE_VERSION,
+                "genesis_validators_root": format!("0x{}", "42".repeat(32)),
+            },
+            "data": [{
+                "pubkey": format!("0x{}", "01".repeat(48)),
+                "signed_blocks": [{ "slot": "97" }],
+                "signed_attestations": [{ "source_epoch": "2", "target_epoch": "3" }],
+            }],
+        });
+        std::fs::write(&path, record.to_string()).expect("writes");
+        read(&path).expect("the record as this client writes it");
+
+        for level in [
+            "",
+            "/metadata",
+            "/data/0",
+            "/data/0/signed_blocks/0",
+            "/data/0/signed_attestations/0",
+        ] {
+            let mut extended = record.clone();
+            extended.pointer_mut(level).expect("an object")["extension"] = serde_json::json!({});
+            std::fs::write(&path, extended.to_string()).expect("writes");
+            let err = read(&path).expect_err(level);
+            assert!(
+                err.to_string().contains("unknown field `extension`"),
+                "{level:?}: {err}"
+            );
+        }
     }
 
     /// Several entries of a kind for one validator reduce to their maxima:

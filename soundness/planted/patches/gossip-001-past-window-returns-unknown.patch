@@ -1,0 +1,22 @@
+# Planted bug: past the block_roots window a vote is ignored as ancestry_unknown without asking the block tree
+# Invariant: GOSSIP-001
+# Expect: beacon::gossip::tests::past_the_window_the_block_tree_answers
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+index 217f44518..2aa3dadec 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -820,13 +820,7 @@ pub(crate) fn vote_descends_from_finalized(
+     let descends = match ancestor_at(state, beacon_block_root, finalized_start_slot) {
+         Some(finalized_block) => finalized_block == finalized.root,
+         None if state_records_checkpoint(state, finalized) => true,
+-        None => match finalized_ancestry(store, beacon_block_root) {
+-            FinalizedAncestry::Descends => true,
+-            FinalizedAncestry::Conflicts => false,
+-            FinalizedAncestry::Unknown => {
+-                return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
+-            }
+-        },
++        None => return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown)),
+     };
+     if descends {
+         Ok(())

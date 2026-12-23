@@ -306,7 +306,7 @@ fn join(server: &mut P2PServer, subnets: Vec<(u64, Epoch)>) -> Vec<String> {
     }
     if !joined.is_empty() {
         // The advertised `syncnets` changed.
-        wire.bump_metadata_seq_number();
+        wire.bump_metadata_seq_number(&server.store);
         publish_enr_syncnets(server);
     }
     subscribed
@@ -366,7 +366,7 @@ fn leave_expired(server: &mut P2PServer, epoch: Epoch) -> Vec<String> {
         }
     }
     if !expired.is_empty() {
-        wire.bump_metadata_seq_number();
+        wire.bump_metadata_seq_number(&server.store);
         publish_enr_syncnets(server);
     }
     unsubscribed
@@ -434,7 +434,7 @@ mod tests {
     use crate::beacon::transition::apply;
     use crate::gossipsub::decompress_message;
     use crate::swarm_adapter::{
-        OwedRelay, SwarmCommand, SwarmHandle, execute_command, publish_outcome,
+        AdapterEvent, OwedRelay, SwarmCommand, SwarmHandle, execute_command, publish_outcome,
     };
     use crate::test_support::unconnected_beacon_server;
     use crate::{Behaviour, BehaviourEvent, WrappedSwarmEvent};
@@ -578,6 +578,32 @@ mod tests {
 
         leave_expired(&mut server, 100);
         assert!(in_step(&server));
+    }
+
+    /// Joining and leaving a subnet each bump the `MetaData` sequence number
+    /// and record the new one in the data directory, so a restart starts
+    /// above it; a request that changes no bit records nothing new.
+    #[tokio::test]
+    async fn a_syncnets_change_records_its_sequence_number() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let recorded = |server: &P2PServer| {
+            server
+                .store
+                .p2p_metadata_seq_number()
+                .expect("the record reads")
+        };
+        let start = seq(&server);
+
+        join(&mut server, vec![(1, 100)]);
+        assert_eq!(seq(&server), start + 1);
+        assert_eq!(recorded(&server), Some(start + 1));
+
+        join(&mut server, vec![(1, 200)]);
+        assert_eq!(recorded(&server), Some(start + 1), "no bit changed");
+
+        leave_expired(&mut server, 200);
+        assert_eq!(seq(&server), start + 2);
+        assert_eq!(recorded(&server), Some(start + 2));
     }
 
     /// The record discovery serves.
@@ -1151,12 +1177,12 @@ mod tests {
         fn deliver_under(&self, digest: ForkDigest, submission: &Submission) -> MessageId {
             let (message_id, message) = submission.gossip(digest);
             self.actor
-                .send(WrappedSwarmEvent(SwarmEvent::Behaviour(
-                    BehaviourEvent::Gossipsub(gossipsub::Event::Message {
+                .send(WrappedSwarmEvent(AdapterEvent::Swarm(
+                    SwarmEvent::Behaviour(BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                         propagation_source: PeerId::random(),
                         message_id: message_id.clone(),
                         message,
-                    }),
+                    })),
                 )))
                 .expect("the actor runs");
             message_id

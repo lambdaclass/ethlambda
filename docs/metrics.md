@@ -498,6 +498,13 @@ reject side. The builder market topics add, on the ignore side,
 `block_hash_equals_parent`, `prev_randao`, `unknown_builder`,
 `not_payload_builder`, `inactive_builder` and `dependent_root_too_late`; a bid
 over its size cap is `malformed`.
+
+EIP-8560 adds `attester_slashings_disabled` on both sides: `outcome="ignore"`
+on `kind="attester_slashing"` for every slashing gossiped from the gossip clock
+disparity (500 ms) before `GLOAS_FORK_EPOCH` on, and `outcome="reject"` on
+`kind="beacon_block"` for a block at or past that epoch that carries one (see
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas)).
+Neither is counted with `--disable-eip-8560`.
 The sync committee topics add `sync_committee_unavailable` (the head
 state's committees cannot answer for the message's period) on the ignore side
 and `subcommittee_index` (contribution only) on the reject side; they reuse
@@ -716,7 +723,7 @@ leanMetrics spec.
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
 | `lean_beacon_epoch_precompute_lookups_total` | Counter | Epoch-crossing block transitions, by whether a precomputed boundary state was cached | On each state transition of a block whose parent is before the block's epoch start and whose block is at or after it. Usually once per import; twice when the import runs the transition again (a speculation computed during the `engine_newPayload` round trip and then discarded for an `INVALIDATED` verdict, or re-checked in a debug build), and once for a block held after its speculation ran | result=hit,miss | |
-| `lean_beacon_epoch_precompute_seconds` | Histogram | Worker time to advance, flush and hash one state | When a precompute worker finishes | | 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8 |
+| `lean_beacon_epoch_precompute_seconds` | Histogram | Worker time to advance, flush and hash one state, or to wait for the advancement of the same state it joined (a Beacon API request's or a gossip check's, through the store's checkpoint single flight) and then hash it | When a precompute worker finishes | | 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8 |
 | `lean_beacon_committee_key_sums_warm_seconds` | Histogram | Worker time to sum one epoch's committee keys, off the import path: the sums alone, not the committees they are built from | When a warm-up that built sums finishes; a warm-up that finds them resident records nothing | | 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 16 |
 | `lean_beacon_epoch_precompute_started_total` | Counter | Workers started, by trigger | When a worker is spawned | trigger=head,timer | |
 
