@@ -31,7 +31,7 @@
 //! #6050 (registrations kept across exits, and no consolidation into an
 //! exiting target). #5642 moved the request lists'
 //! bounds from assertions in `apply_parent_execution_payload` into the list
-//! types, which decoding enforces (`bounded_progressive`). The assertions
+//! types, which decoding enforces (`beacon::preset_sized`). The assertions
 //! stay, as a check on lists built in memory, which the types do not bound.
 
 use libssz::SszEncode as _;
@@ -47,7 +47,6 @@ use crate::beacon::helpers::capella::withdrawal_address;
 use crate::beacon::helpers::electra::has_execution_withdrawal_credential;
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::predicates::is_active_validator;
-use crate::beacon::preset;
 use crate::beacon::primitives::HashTreeRoot as _;
 use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
 use crate::beacon::stf::signatures::SignatureBatch;
@@ -57,7 +56,6 @@ use super::BlockCaches;
 use super::gloas::{
     GloasRequests, mark_parent_payload_available, parent_payload_context,
     process_gloas_execution_requests, settle_parent_builder_payment,
-    verify_gloas_execution_request_limits,
 };
 
 // ---------------------------------------------------------------------------
@@ -229,20 +227,6 @@ pub fn apply_parent_execution_payload(
     pubkey_indices: &PubkeyIndexCache,
 ) -> Result<()> {
     let (parent_bid, parent_slot, parent_epoch) = parent_payload_context(state)?;
-
-    verify_gloas_execution_request_limits(&requests.into())?;
-    // [New in Heze:EIP8483]
-    verify(
-        requests.validator_pq_registrations.len() as u64
-            <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.validator_pq_registrations) <= MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD",
-    )?;
-    // [New in Heze:EIP8483]
-    verify(
-        requests.builder_pq_registrations.len() as u64
-            <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
-        "apply_parent_execution_payload: len(requests.builder_pq_registrations) <= MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD",
-    )?;
 
     // Settled before the requests, so a builder exit request is rejected while
     // the payment is pending.
@@ -554,6 +538,7 @@ mod tests {
     use crate::beacon::helpers::electra::{g2_point_at_infinity, initiate_validator_exit};
     use crate::beacon::helpers::misc::{compute_deposit_domain, compute_signing_root};
     use crate::beacon::helpers::test_state::{secret_key_for, sign_for, with_validators_at};
+    use crate::beacon::preset;
     use crate::beacon::primitives::{
         BlsPubkey, BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, Gwei, Root,
     };
@@ -1253,46 +1238,11 @@ mod tests {
             .body
             .parent_execution_requests
             .builder_pq_registrations
-            .push(builder_request(1));
+            .push(builder_request(1))
+            .unwrap();
         let err =
             process_parent_execution_payload(&mut state, &block, &config, &caches.0, &caches.1);
         assert!(err.is_err());
-    }
-
-    /// The two registration lists are progressive, so nothing but this
-    /// function bounds them.
-    #[test]
-    fn a_payload_past_either_registration_limit_is_rejected() {
-        let config = Config::active();
-        let caches = (ActiveBalanceCache::default(), PubkeyIndexCache::default());
-        let validator_request = heze::ValidatorPqRegistrationRequest {
-            source_address: Default::default(),
-            validator_pubkey: BlsPubkey([0x77; 48]),
-            pq_data: pq_data(1, 1),
-            sweep_threshold: 0,
-        };
-        let apply = |requests: &heze::ExecutionRequests| {
-            let mut state = with_validators_at(ForkName::Heze, 8);
-            apply_parent_execution_payload(&mut state, requests, &config, &caches.0, &caches.1)
-        };
-
-        let limit = preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize;
-        let mut requests = heze::ExecutionRequests {
-            validator_pq_registrations: vec![validator_request.clone(); limit].try_into().unwrap(),
-            ..Default::default()
-        };
-        apply(&requests).unwrap();
-        requests.validator_pq_registrations.push(validator_request);
-        assert!(apply(&requests).is_err());
-
-        let limit = preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize;
-        let mut requests = heze::ExecutionRequests {
-            builder_pq_registrations: vec![builder_request(1); limit].try_into().unwrap(),
-            ..Default::default()
-        };
-        apply(&requests).unwrap();
-        requests.builder_pq_registrations.push(builder_request(1));
-        assert!(apply(&requests).is_err());
     }
 
     #[test]
@@ -1300,7 +1250,10 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         assert!(get_execution_requests_list(&requests).is_empty());
 
-        requests.builder_pq_registrations.push(builder_request(1));
+        requests
+            .builder_pq_registrations
+            .push(builder_request(1))
+            .unwrap();
         requests
             .validator_pq_registrations
             .push(heze::ValidatorPqRegistrationRequest {
@@ -1308,11 +1261,15 @@ mod tests {
                 validator_pubkey: BlsPubkey([7; 48]),
                 pq_data: pq_data(1, 2),
                 sweep_threshold: 0,
-            });
-        requests.builder_exits.push(gloas::BuilderExitRequest {
-            source_address: Default::default(),
-            pubkey: BlsPubkey([1; 48]),
-        });
+            })
+            .unwrap();
+        requests
+            .builder_exits
+            .push(gloas::BuilderExitRequest {
+                source_address: Default::default(),
+                pubkey: BlsPubkey([1; 48]),
+            })
+            .unwrap();
         let list = get_execution_requests_list(&requests);
         let types: Vec<u8> = list.iter().map(|element| element[0]).collect();
         assert_eq!(
@@ -1742,12 +1699,15 @@ mod tests {
             0,
             heze::ExecutionRequests::default().hash_tree_root(),
         );
-        requests.validator_pq_registrations.push(request_for(
-            &mut state,
-            4,
-            COMPOUNDING_WITHDRAWAL_PREFIX,
-            pq_data(0xa4, 2),
-        ));
+        requests
+            .validator_pq_registrations
+            .push(request_for(
+                &mut state,
+                4,
+                COMPOUNDING_WITHDRAWAL_PREFIX,
+                pq_data(0xa4, 2),
+            ))
+            .unwrap();
         // The parent's bid committed to these requests, at a heze slot.
         let parent_slot = state.slot() - 1;
         {
@@ -1805,7 +1765,10 @@ mod tests {
         // And a pre-fork parent's payload cannot carry a registration request.
         let mut state = state_with_a_full_parent(&config, fork_slot - 1, gloas_root);
         let mut requests = heze::ExecutionRequests::default();
-        requests.builder_pq_registrations.push(builder_request(1));
+        requests
+            .builder_pq_registrations
+            .push(builder_request(1))
+            .unwrap();
         let block = block_on_the_parents_payload(&state, requests);
         assert!(process(&mut state, &block, &config).is_err());
     }

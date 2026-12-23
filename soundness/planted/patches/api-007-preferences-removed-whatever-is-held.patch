@@ -1,0 +1,18 @@
+# Planted bug: BuilderMarket::remove_preferences removes whatever the market holds under the preferences' slot and dependent root, so a failed publish takes out other preferences gossip recorded there first
+# Invariant: API-007
+# Expect: beacon::builder_market::tests::preferences_are_removed_only_when_the_same_message_is_held
+diff --git a/crates/blockchain/state_transition/src/beacon/builder_market.rs b/crates/blockchain/state_transition/src/beacon/builder_market.rs
+index 99baf50f..cd260d71 100644
+--- a/crates/blockchain/state_transition/src/beacon/builder_market.rs
++++ b/crates/blockchain/state_transition/src/beacon/builder_market.rs
+@@ -482,9 +482,7 @@ impl BuilderMarket {
+     pub fn remove_preferences(&self, signed: &gloas::SignedProposerPreferences) -> bool {
+         let key = (signed.message.proposal_slot, signed.message.dependent_root);
+         let mut cache = lock(&self.preferences);
+-        let held = cache
+-            .get(&key)
+-            .is_some_and(|pooled| pooled.signed == *signed);
++        let held = cache.contains_key(&key);
+         if held {
+             cache.remove(&key);
+         }

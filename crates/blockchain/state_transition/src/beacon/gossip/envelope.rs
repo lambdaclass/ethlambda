@@ -41,10 +41,7 @@ use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
 use super::column::judgeable_block_gloas;
-use super::{
-    IgnoreReason, Outcome, QueueReason, RejectReason, execution_requests_within_limits,
-    finalized_start_slot, pq_registration_requests_within_limits,
-};
+use super::{IgnoreReason, Outcome, QueueReason, RejectReason, finalized_start_slot};
 use crate::beacon::config::Config;
 use crate::beacon::containers::gloas::BuilderIndex;
 use crate::beacon::containers::{
@@ -53,7 +50,6 @@ use crate::beacon::containers::{
 use crate::beacon::execution_block_hash::compute_execution_block_hash;
 use crate::beacon::fork_choice::{self, PayloadStatus, Store};
 use crate::beacon::lean_boundary::lean_block_unreachable;
-use crate::beacon::preset;
 use crate::beacon::primitives::Root;
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
 use crate::beacon::stf::gloas::{
@@ -112,48 +108,23 @@ pub fn cheap_checks(
     if payload.slot_number < finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    payload_within_limits(envelope).map_err(Outcome::Reject)
+    no_empty_transactions(envelope).map_err(Outcome::Reject)
 }
 
-/// The rules that read only the envelope.
-///
-/// [REJECT] The number of withdrawals is within the limit, and [REJECT] the
-/// execution request counts are within theirs. Neither depends on the block,
-/// so both run before anything can be queued: the lists are progressive, and
-/// without this only the gossip size cap would bound what a parked envelope
-/// holds. The specification checks them after the block lookups; an envelope
-/// invalid under every block is rejected either way.
-///
 /// [REJECT] The payload contains no empty transactions (consensus-specs
-/// #5821). Block-independent too, so it runs here with the limits.
-fn payload_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> Result<(), RejectReason> {
-    let payload = envelope.payload();
-    if payload.withdrawals.len() > preset::max_withdrawals_per_payload() {
-        return Err(RejectReason::TooManyWithdrawals);
-    }
-    if !requests_within_limits(envelope) {
-        return Err(RejectReason::OperationLimit);
-    }
-    if payload.transactions.iter().any(|tx| tx.is_empty()) {
+/// #5821). Independent of the block, so it runs before anything can be queued.
+/// The withdrawal and request counts are limits of their lists' own types,
+/// which decoding enforces (consensus-specs #5642).
+fn no_empty_transactions(envelope: &SignedExecutionPayloadEnvelope) -> Result<(), RejectReason> {
+    if envelope
+        .payload()
+        .transactions
+        .iter()
+        .any(|tx| tx.is_empty())
+    {
         return Err(RejectReason::EmptyTransaction);
     }
     Ok(())
-}
-
-/// `verify_execution_requests_limits` over the envelope's own requests:
-/// gloas's four bounds at either fork, and at heze the two registration
-/// lists' as well. Redundant with decoding since consensus-specs #5642.
-fn requests_within_limits(envelope: &SignedExecutionPayloadEnvelope) -> bool {
-    match envelope {
-        SignedExecutionPayloadEnvelope::Gloas(envelope) => {
-            execution_requests_within_limits(&(&envelope.message.execution_requests).into())
-        }
-        SignedExecutionPayloadEnvelope::Heze(envelope) => {
-            let requests = &envelope.message.execution_requests;
-            execution_requests_within_limits(&requests.into())
-                && pq_registration_requests_within_limits(requests)
-        }
-    }
 }
 
 /// The gas limit of `block`'s parent payload, as `get_max_payload_gas_limit`
@@ -421,7 +392,7 @@ pub fn publication_checks(
     if envelope.payload().slot_number < finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    payload_within_limits(envelope).map_err(Outcome::Reject)?;
+    no_empty_transactions(envelope).map_err(Outcome::Reject)?;
     let Some(bid) = block.execution_payload_bid() else {
         return Err(Outcome::Reject(RejectReason::BlockNotGloas));
     };
@@ -451,6 +422,7 @@ mod tests {
     use super::*;
     use crate::beacon::containers::{electra, gloas};
     use crate::beacon::gossip::test_support::{fulu_parent, seen_envelopes, store};
+    use crate::beacon::preset;
     use crate::beacon::primitives::Slot;
 
     /// A fulu block at `slot`: a block of the wrong fork for either topic.
@@ -504,8 +476,9 @@ mod tests {
             block_hash: Default::default(),
             transactions: Default::default(),
             // Unchecked, so a test can build one past the limit.
-            withdrawals: libssz_types::ProgressiveList::from(vec![withdrawal(); withdrawals])
-                .into(),
+            withdrawals: vec![withdrawal(); withdrawals]
+                .try_into()
+                .expect("within the payload limit"),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
@@ -521,39 +494,6 @@ mod tests {
             },
             signature: Default::default(),
         }
-    }
-
-    #[test]
-    fn too_many_withdrawals_are_rejected_before_any_block_lookup() {
-        let store = store(0);
-        let envelope = envelope(5, preset::max_withdrawals_per_payload() + 1);
-        assert_eq!(
-            cheap_checks(&seen_envelopes(), &store, &envelope),
-            Err(Outcome::Reject(RejectReason::TooManyWithdrawals))
-        );
-        // The block is unknown, which would queue a well-formed envelope.
-        assert_eq!(
-            validate(&seen_envelopes(), &store, &envelope),
-            Outcome::Reject(RejectReason::TooManyWithdrawals)
-        );
-    }
-
-    #[test]
-    fn too_many_requests_are_rejected_before_any_block_lookup() {
-        let store = store(0);
-        let mut envelope = gloas_envelope(5, 0);
-        envelope.message.execution_requests.builder_exits =
-            libssz_types::ProgressiveList::from(vec![
-                Default::default();
-                preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
-                    as usize
-                    + 1
-            ])
-            .into();
-        assert_eq!(
-            validate(&seen_envelopes(), &store, &envelope.into()),
-            Outcome::Reject(RejectReason::OperationLimit)
-        );
     }
 
     #[test]

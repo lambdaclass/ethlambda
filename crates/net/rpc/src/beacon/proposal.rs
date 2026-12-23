@@ -2545,18 +2545,7 @@ mod tests {
         ) -> &mut containers::gloas::ExecutionPayloadBid {
             &mut block.body.signed_execution_payload_bid.message
         }
-        let cases: [(&str, Edit); 4] = [
-            (
-                "operation_limit",
-                Box::new(|block| {
-                    let exits = preset::MAX_VOLUNTARY_EXITS + 1;
-                    let exit = containers::shared::SignedVoluntaryExit::default();
-                    // Past `VoluntaryExits`' limit, so built unchecked:
-                    // decoding refuses it.
-                    block.body.voluntary_exits =
-                        libssz_types::ProgressiveList::from(vec![exit; exits]).into();
-                }),
-            ),
+        let cases: [(&str, Edit); 3] = [
             (
                 "too_many_blobs",
                 Box::new(move |block| {
@@ -2586,18 +2575,15 @@ mod tests {
             let mut block = valid.message.clone();
             edit(&mut block);
             let signed = sign(block);
-            // This branch bounds gloas's progressive lists (consensus-specs
-            // #5642), so a body with one exit too many no longer decodes: it
-            // is refused before the gossip rule is reached, still unpublished.
-            let expected = match rule {
-                "operation_limit" => "the body is not the fork's SignedBeaconBlock".to_string(),
-                _ => format!("the block fails gossip validation: reject: {rule}"),
-            };
             for level in ["gossip", "consensus", "consensus_and_equivocation"] {
                 let network = Arc::new(RecordingNetwork::default());
                 let (status, json) = gloas_poster(store.clone(), &network)(&signed, level).await;
                 assert_eq!(status, StatusCode::BAD_REQUEST, "{rule} at {level}: {json}");
-                assert_eq!(json["message"], expected, "{rule} at {level}");
+                assert_eq!(
+                    json["message"],
+                    format!("the block fails gossip validation: reject: {rule}"),
+                    "{level}"
+                );
                 assert!(
                     network.blocks.lock().unwrap().is_empty(),
                     "{rule} at {level}"
@@ -2657,67 +2643,6 @@ mod tests {
         let (status, json) = gloas_poster(store, &network)(&signed, "gossip").await;
         assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(network.blocks.lock().unwrap().len(), 1);
-    }
-
-    /// A block subject to EIP-8560, gloas's or heze's, is built without the
-    /// pool's attester slashings, which stay pooled; a block before
-    /// `GLOAS_FORK_EPOCH`, or one built with enforcement off, packs them. The
-    /// other operations are offered either way. Both proposal paths
-    /// (`produceBlockV3`'s fulu one and `produceBlockV4`'s gloas and heze one)
-    /// take their candidates from here.
-    #[test]
-    fn eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_or_heze_block() {
-        use ethlambda_types::beacon::containers::{electra, shared};
-        use ethlambda_types::beacon::operation::BeaconOperation;
-
-        let config = Config::mainnet()
-            .with_fork_epoch(ForkName::Fulu, 0)
-            .with_fork_epoch(ForkName::Gloas, 2)
-            .with_fork_epoch(ForkName::Heze, 3);
-        let state = with_signing_validators_at(ForkName::Fulu, 8);
-        let (mut store, _root) = beacon_store_with_config(state, config);
-        let indexed = || electra::IndexedAttestation {
-            attesting_indices: vec![3u64].try_into().unwrap(),
-            data: Default::default(),
-            signature: Default::default(),
-        };
-        let slashing = electra::AttesterSlashing {
-            attestation_1: indexed(),
-            attestation_2: indexed(),
-        };
-        let exit = shared::SignedVoluntaryExit::default();
-        assert!(
-            store
-                .operation_pool()
-                .insert(BeaconOperation::AttesterSlashing(slashing.clone()))
-        );
-        assert!(
-            store
-                .operation_pool()
-                .insert(BeaconOperation::VoluntaryExit(exit.clone()))
-        );
-        let gloas_slot = 2 * preset::slots_per_epoch();
-
-        let at_gloas = operation_candidates(&store, gloas_slot);
-        assert!(at_gloas.attester_slashings.is_empty());
-        assert_eq!(at_gloas.voluntary_exits, vec![exit.clone()]);
-        assert_eq!(
-            store.operation_pool().attester_slashings(),
-            vec![slashing.clone()],
-            "still pooled"
-        );
-
-        let at_heze = operation_candidates(&store, 3 * preset::slots_per_epoch());
-        assert!(at_heze.attester_slashings.is_empty());
-        assert_eq!(at_heze.voluntary_exits, vec![exit.clone()]);
-
-        let before_gloas = operation_candidates(&store, gloas_slot - 1);
-        assert_eq!(before_gloas.attester_slashings, vec![slashing.clone()]);
-
-        store.set_enforce_eip_8560(false);
-        let off = operation_candidates(&store, gloas_slot);
-        assert_eq!(off.attester_slashings, vec![slashing]);
-        assert_eq!(off.voluntary_exits, vec![exit]);
     }
 
     /// A gloas block whose bid builds on its parent's payload is held back
@@ -2842,6 +2767,67 @@ mod tests {
             *network.blocks.lock().unwrap(),
             vec![containers::SignedBeaconBlock::Gloas(other)]
         );
+    }
+
+    /// A block subject to EIP-8560, gloas's or heze's, is built without the
+    /// pool's attester slashings, which stay pooled; a block before
+    /// `GLOAS_FORK_EPOCH`, or one built with enforcement off, packs them. The
+    /// other operations are offered either way. Both proposal paths
+    /// (`produceBlockV3`'s fulu one and `produceBlockV4`'s gloas and heze one)
+    /// take their candidates from here.
+    #[test]
+    fn eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_or_heze_block() {
+        use ethlambda_types::beacon::containers::{electra, shared};
+        use ethlambda_types::beacon::operation::BeaconOperation;
+
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_fork_epoch(ForkName::Heze, 3);
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let (mut store, _root) = beacon_store_with_config(state, config);
+        let indexed = || electra::IndexedAttestation {
+            attesting_indices: vec![3u64].try_into().unwrap(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        let exit = shared::SignedVoluntaryExit::default();
+        assert!(
+            store
+                .operation_pool()
+                .insert(BeaconOperation::AttesterSlashing(slashing.clone()))
+        );
+        assert!(
+            store
+                .operation_pool()
+                .insert(BeaconOperation::VoluntaryExit(exit.clone()))
+        );
+        let gloas_slot = 2 * preset::slots_per_epoch();
+
+        let at_gloas = operation_candidates(&store, gloas_slot);
+        assert!(at_gloas.attester_slashings.is_empty());
+        assert_eq!(at_gloas.voluntary_exits, vec![exit.clone()]);
+        assert_eq!(
+            store.operation_pool().attester_slashings(),
+            vec![slashing.clone()],
+            "still pooled"
+        );
+
+        let at_heze = operation_candidates(&store, 3 * preset::slots_per_epoch());
+        assert!(at_heze.attester_slashings.is_empty());
+        assert_eq!(at_heze.voluntary_exits, vec![exit.clone()]);
+
+        let before_gloas = operation_candidates(&store, gloas_slot - 1);
+        assert_eq!(before_gloas.attester_slashings, vec![slashing.clone()]);
+
+        store.set_enforce_eip_8560(false);
+        let off = operation_candidates(&store, gloas_slot);
+        assert_eq!(off.attester_slashings, vec![slashing]);
+        assert_eq!(off.voluntary_exits, vec![exit]);
     }
 
     /// A block the network actor did not take never went out, so it leaves

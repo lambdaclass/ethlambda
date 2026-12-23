@@ -1,0 +1,16 @@
+# Planted bug: GET /eth/v1/validator/attestation_data answers JSON whatever the Accept, so a request for application/octet-stream gets no SSZ AttestationData
+# Invariant: API-007
+# Expect: beacon::validator::tests::attestation_data_is_served_as_ssz_when_asked
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..df48e317 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -1375,7 +1375,7 @@ async fn get_attestation_data(
+     headers: HeaderMap,
+ ) -> Response {
+     let encoding = match accepted_encoding(&headers) {
+-        Ok(encoding) => encoding,
++        Ok(_) => Encoding::Json,
+         Err(err) => return err.into_response(),
+     };
+     let slot = match query_u64(&pairs, "slot") {

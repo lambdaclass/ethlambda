@@ -4,10 +4,10 @@
 
 | Milestone | Scope | Status | Evidence |
 |---|---|---|---|
-| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 25 invariants at `ff438339`, and before that with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
-| S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 78 registered tests pass by exact name, 56 of 56 planted patches killed, at `ff438339`; see `CHANGELOG.md` |
-| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `DA-003` | enforced | 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `ff438339`; see `CHANGELOG.md` |
-| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006` enforced, the rest planned | 11 registered tests pass by exact name, 11 of 11 planted patches killed, at `ff438339`; see `CHANGELOG.md` |
+| Foundation | `soundness/` workspace, invariant registry (with each invariant's chain: Beacon, Lean or Shared), drift guard, `unsafe` baseline, lockfile parity, planted-bug runner, `verify.sh` | done | `verify.sh --full` green with all 27 invariants before `API-008`, `API-009`, `PEER-007`, `GOSSIP-001`, `STORE-001`, `CFG-001`, `NET-005` and `FC-001` at `1b39b5cf` (a full run with all 35 is pending), and before that with all 26 at `cbd4ce53`, with all 25 at `8b71cb90`, with all 24 at `0d0af9cc`, with all 23 at `1a38037a` and with part of them at `903bf770`, `9e5ee06c`, `0c2fc8a6` and `a4b68e21`; see `CHANGELOG.md` |
+| S0 — Bounded network processing and Beacon API resource use | `NET-001`, `NET-002`, `NET-003`, `CPU-001`, `STATE-001`, `SYNC-001`, `DA-001`, `DA-002`, `API-001`, `API-002`, `API-003`, `API-004`, `API-005`, `LC-003` | enforced | 79 registered tests pass by exact name, 57 of 57 planted patches killed, at `1b39b5cf`; see `CHANGELOG.md` |
+| S1 — Peer lifecycle, connection admission and custody fairness | `PEER-001`, `PEER-002`, `PEER-003`, `PEER-004`, `PEER-005`, `PEER-006`, `PEER-007`, `DA-003` | enforced | `PEER-001` to `PEER-006`, `DA-003`: 108 registered tests pass by exact name, 81 of 81 planted patches killed, at `1b39b5cf`; `PEER-007`: 15 registered tests and 9 planted patches, full verification pending; see `CHANGELOG.md` |
+| S2 — Light client and rewards correctness, consensus, storage and upstream discovery hardening | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`, `GOSSIP-001`, `STORE-001`, `CFG-001`, `NET-005`, `FC-001`; discv5 `PONG` and ENR handling in the pinned ethrex discovery (upstream), the remaining req/resp and gossip bounds, lean consensus invariants as first-class registry entries | in progress: `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`, `API-008`, `API-009`, `GOSSIP-001`, `STORE-001`, `CFG-001`, `NET-005`, `FC-001` enforced, the rest planned | `LC-001`, `LC-002`, `REW-001`, `API-006`, `API-007`, `NET-004`: 74 registered tests pass by exact name, 96 of 96 planted patches killed, at `1b39b5cf`; `API-008`: 8 registered tests and 7 planted patches, `API-009`: 5 registered tests and 3 planted patches, `GOSSIP-001`: 17 registered tests and 6 planted patches, full verification of all three pending; `STORE-001`: 5 registered tests pass by exact name, 3 of 3 planted patches killed, at `c4efaad6`, full verification pending; `CFG-001`: 5 registered tests pass by exact name, and each of its 4 planted patches, applied by hand, fails its expected test; `NET-005`: 17 registered tests pass by exact name, 11 of 11 planted patches killed; `FC-001`: 24 registered tests pass by exact name, 12 of 12 planted patches killed; full verification of all three, with all 35, pending; see `CHANGELOG.md` |
 | S3 — Protocol models (TLA+) and trace refinement | `PeerLifecycle.tla`, `CustodyLookup.tla`, `RangeSync.tla`, `ColumnParking.tla`, `StateCache.tla`, `ForkChoice.tla`, each checked against traces recorded from the code | planned | |
 | S4 — Continuous resilience and interop burn-in | the soundness gates in CI, long-running multi-client devnet and mainnet follower soaks with the S0–S3 invariants watched | planned | |
 
@@ -18,8 +18,8 @@ Network processing:
 - Cap one gossipsub RPC's control section far below the frame bound, on the
   swarm both chains build (`NET-001`).
 - Stream block answers from the store one block at a time on both chains,
-  each by-root root answered once and at most its protocol's request cap
-  (`NET-002`).
+  each by-root root answered once and at most its protocol's request cap, and
+  a lean range running past `u64::MAX` served up to that slot (`NET-002`).
 - Hash gossiped blocks and beacon by-root answers off the P2P actor, and take
   a by-root answer only while its request is still the fetch's request on the
   wire (`NET-003`).
@@ -67,6 +67,9 @@ Beacon API resource use:
   (`PEER-005`).
 - Count a beacon peer toward a subnet by the gossipsub subscriptions it is
   seen to hold, not by the `attnets` it advertises (`PEER-006`).
+- Keep the beacon `MetaData` sequence number above every one served before a
+  restart, and refuse to start on a record of it that cannot be read or
+  written (`PEER-007`).
 - Have a column's custodians take turns, and count one toward the column's
   redundancy only while it serves (`DA-003`).
 
@@ -80,17 +83,70 @@ Enforced:
   as a strict weak ordering (`LC-002`).
 - Check block, attestation and sync committee reward accounting against
   independent per-component calculations in every fork (`REW-001`).
+- Check every pubkey of a remote key import or delete against the Keymanager
+  API's pattern before the definitions lock is taken, refusing the whole
+  request when one does not match; read both bodies only from JSON objects,
+  refuse a `url` that is present but not a string, and refuse a body that is
+  not UTF-8, its ignored members included, on every keymanager route that
+  reads a JSON body: the four key routes and the four proposer setting routes
+  (`API-006`).
+- Refuse an index outside the head state's registry on attester and PTC
+  duties; answer an `Accept` refusing JSON with a `406` on the validator
+  routes that answer JSON, and `attestation_data` as SSZ when asked; refuse
+  another `Content-Type` on their JSON bodies before reading them, and a body
+  that is not UTF-8, its ignored members included, there and on the payload
+  attestation and proposer preferences submissions; read subscription and
+  preparation entries, payload attestations and signed proposer preferences
+  only from JSON objects, each member named once, of quoted unsigned decimals
+  and `0x`-prefixed hex of each field's width, and the `slot` and
+  `committee_index` queries of the validator and gloas routes as one unsigned
+  decimal each; refuse an unknown validator in a committee subscription before
+  anything is recorded or joined, a second `Content-Type` line, a weight that
+  is not a `qvalue`, more than `PTC_SIZE` payload attestations and preferences
+  without `Eth-Consensus-Version`; answer a method a route does not serve with
+  a `405`; keep no preferences whose publish failed, and take nothing else
+  out with them; and take a poisoned payload attestation pool lock over
+  rather than panic (`API-007`).
+- Judge a data column or payload envelope answer whole, as received, against
+  the request it answers, before any of it is checked, forwarded or credited:
+  its count and the protocol's ceiling, the slots, columns and roots asked for,
+  no item twice, and for a range strictly ascending order, one signed block per
+  slot and one slot per block. Name a column range request's columns ascending
+  and once each, and serve a block, column or envelope range running past
+  `u64::MAX` up to that slot (`NET-004`).
 - Answer a submitted sync contribution by what the network holds: published
   at most once, a success that publishes nothing when a contribution the
   network has, or one earlier in its request, covers its bits, and a
   `covered_bits` failure when only other requests' unsent submissions do
-  (`API-006`).
+  (`API-008`).
+- Take an envelope's body blobs from the cache, their proofs unverified, only
+  when blobs and proofs both equal in full what this node's own production
+  cached for the envelope's slot and block root, and verify any other blobs
+  before anything is gossiped (`API-009`).
+- Answer a vote's finalized ancestry however far finality lags behind it,
+  past the vote state's `block_roots` window by a point walk down
+  `LiveChain` whose settled answers are cached and forgotten with any row
+  the walk could have read (`GOSSIP-001`).
+- Keep a genesis-anchored directory's genesis block and state through every
+  finality prune, on both chains, and never answer `genesis` with a
+  checkpoint anchor (`STORE-001`).
+- Read a network that does not name its gloas epoch or gas limit schedule as
+  having none, never as having mainnet's, in a `config.yaml`, a lean chain's
+  config and the validator client's reading of a beacon node's spec, which
+  refuses a gloas epoch without its version (`CFG-001`).
+- Hold outbound beacon requests to two open per peer and protocol, with the
+  ones waiting bounded in number and in time (`NET-005`).
+- Enforce EIP-8560 on every path an attester slashing takes from the gloas fork
+  on: refuse a block carrying one, produce none that does, and ignore one on
+  its own from a gossip clock disparity before the fork, unless the operator
+  opts out (`FC-001`).
 
 Planned:
 
 - discv5 in the pinned ethrex discovery: `PONG` and ENR update handling,
   bounded per peer (an upstream change, then a pin move).
-- The req/resp and gossip paths not covered by S0, each with a stated bound.
+- The req/resp and gossip paths not covered by S0, `NET-004` or `NET-005`, each
+  with a stated bound.
 - Lean consensus invariants (justification, finalization, attestation
   pipeline) registered and enforced like the beacon ones.
 
@@ -145,8 +201,18 @@ rule each chain's own path enforces).
 | `PEER-004` | S1 | Shared | enforced | Dials are budgeted by purpose, paced, and never lost to a refusal |
 | `PEER-005` | S1 | Shared | enforced | One network prefix holds a bounded share of the connections |
 | `PEER-006` | S1 | Beacon | enforced | Subnet coverage is judged by observed subscriptions |
+| `PEER-007` | S1 | Beacon | enforced | The MetaData sequence number never falls below one already served |
 | `DA-003` | S1 | Beacon | enforced | Custodians take turns, and count only while they serve |
 | `LC-001` | S2 | Beacon | enforced | Light client branches commit to their fork's generalized indices |
 | `LC-002` | S2 | Beacon | enforced | Light client update ranking is a strict weak ordering |
 | `REW-001` | S2 | Beacon | enforced | Reward accounting matches independent per-component calculations |
-| `API-006` | S2 | Beacon | enforced | A submitted sync contribution is answered by what the network holds |
+| `API-006` | S2 | Beacon | enforced | Keymanager key import and delete requests are validated whole before mutating state |
+| `API-007` | S2 | Beacon | enforced | Beacon validator and Gloas routes enforce strict input, registry and media-type rules |
+| `NET-004` | S2 | Beacon | enforced | Req/resp sidecar and envelope answers stay within request bounds and ordering |
+| `API-008` | S2 | Beacon | enforced | A submitted sync contribution is answered by what the network holds |
+| `API-009` | S2 | Beacon | enforced | Envelope blobs skip proof verification only when they are this node's own cached ones |
+| `GOSSIP-001` | S2 | Beacon | enforced | A vote's finalized ancestry is answered past the block_roots window by a cached point walk |
+| `STORE-001` | S2 | Shared | enforced | A genesis-anchored directory keeps its genesis block and state |
+| `CFG-001` | S2 | Shared | enforced | Absent GLOAS schedule keys never inherit mainnet's schedule, Config::lean() stays unscheduled, and validator spec decoding fails closed on partial GLOAS |
+| `NET-005` | S2 | Shared | enforced | Outbound beacon req/resp requests are capped at two concurrent per peer and protocol |
+| `FC-001` | S2 | Beacon | enforced | EIP-8560: from the gloas fork, attester slashings are refused in blocks and ignored outside them |

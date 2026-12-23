@@ -1,0 +1,15 @@
+# Planted bug: a refused envelope range answer leaves range sync waiting on it for good
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..af104254 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -680,7 +680,6 @@ pub(super) async fn handle_envelopes_by_range_response(
+             %reason,
+             "Refusing an ExecutionPayloadEnvelopesByRange answer"
+         );
+-        release_envelope_gate(server, ctx, session).await;
+         return;
+     }
+     if let Some((earlier_slot, later_slot)) = unlinked_neighbours(&envelopes) {

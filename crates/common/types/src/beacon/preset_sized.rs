@@ -6,10 +6,18 @@
 //! ([`Preset::active`](crate::beacon::preset::Preset::active)), so a container
 //! bound by a value the two presets disagree on (`SYNC_COMMITTEE_SIZE`,
 //! `MAX_COMMITTEES_PER_SLOT`, ...) needs a bound read at runtime instead.
-//! These four types are that: the same storage, API, SSZ encoding and
+//! The first four types here are that: the same storage, API, SSZ encoding and
 //! `hash_tree_root` as their libssz counterparts, with `N` replaced by
 //! `L::get()` for a [`Length`] marker such as
 //! [`preset::SyncCommitteeSize`](crate::beacon::preset::SyncCommitteeSize).
+//!
+//! The other two are gloas's progressive collections (EIP-7916) whose
+//! specification type declares a `LIMIT`. Unlike the bound of an `SszList`,
+//! which sets the depth of its Merkle tree, a `LIMIT` is a validity rule alone:
+//! it changes neither the encoding nor the root, and libssz's own
+//! `ProgressiveList` has none. A decoder has to refuse a longer encoding, so
+//! the limit is part of the type here too, whether or not the presets agree
+//! on it ([`Const`](crate::beacon::preset::Const) when they do).
 //!
 //! Bounds both presets agree on stay const generics on the libssz types, and
 //! the large state vectors (`block_roots`, `randao_mixes`, ...) use the
@@ -23,7 +31,10 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
 
 use libssz::{DecodeError, SszDecode, SszEncode, decode_list_with_max};
-use libssz_merkle::{HashTreeRoot, Node, Sha256Hasher, merkleize, mix_in_length, pack, pack_bits};
+use libssz_merkle::{
+    HashTreeRoot, Node, Sha256Hasher, merkleize, merkleize_progressive, mix_in_length, pack,
+    pack_bits,
+};
 use libssz_types::{IndexError, TypeError};
 use smallvec::SmallVec;
 
@@ -703,6 +714,147 @@ impl<L: Length> HashTreeRoot for PresetBitvector<L> {
     }
 }
 
+// ── Progressive collections with a declared limit ──
+
+/// `ProgressiveList[T]` with `LIMIT = L::get()`: a [`PresetList`] in every
+/// respect but its root, which is EIP-7916's.
+//
+// The derives bound `L` as well as `T`, which costs nothing here: every marker
+// this takes derives the same traits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetProgressiveList<T, L>(PresetList<T, L>);
+
+/// `ProgressiveBitList` with `LIMIT = L::get()`: a [`PresetBitlist`] in every
+/// respect but its root, which is EIP-7916's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetProgressiveBitlist<L>(PresetBitlist<L>);
+
+macro_rules! same_but_for_the_root {
+    ($ty:ident < $($param:ident),* > { $inner:ident of $item:ty }) => {
+        impl<$($param,)* L> Deref for $ty<$($param,)* L> {
+            type Target = $inner<$($param,)* L>;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl<$($param,)* L> DerefMut for $ty<$($param,)* L> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+
+        impl<$($param,)* L: Length> Default for $ty<$($param,)* L> {
+            fn default() -> Self {
+                Self($inner::new())
+            }
+        }
+
+        impl<$($param,)* L> From<$inner<$($param,)* L>> for $ty<$($param,)* L> {
+            fn from(inner: $inner<$($param,)* L>) -> Self {
+                Self(inner)
+            }
+        }
+
+        impl<$($param,)* L> From<$ty<$($param,)* L>> for $inner<$($param,)* L> {
+            fn from(outer: $ty<$($param,)* L>) -> Self {
+                outer.0
+            }
+        }
+
+        impl<$($param,)* L: Length> TryFrom<Vec<$item>> for $ty<$($param,)* L> {
+            type Error = TypeError;
+
+            fn try_from(items: Vec<$item>) -> Result<Self, Self::Error> {
+                items.try_into().map(Self)
+            }
+        }
+
+        impl<$($param: SszEncode,)* L> SszEncode for $ty<$($param,)* L> {
+            fn is_fixed_size() -> bool {
+                false
+            }
+
+            fn fixed_size() -> usize {
+                0
+            }
+
+            fn encoded_len(&self) -> usize {
+                self.0.encoded_len()
+            }
+
+            fn ssz_append(&self, buf: &mut Vec<u8>) {
+                self.0.ssz_append(buf);
+            }
+        }
+
+        impl<$($param: SszDecode,)* L: Length> SszDecode for $ty<$($param,)* L> {
+            fn is_fixed_size() -> bool {
+                false
+            }
+
+            fn fixed_size() -> usize {
+                0
+            }
+
+            fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+                $inner::from_ssz_bytes(bytes).map(Self)
+            }
+        }
+    };
+}
+
+same_but_for_the_root!(PresetProgressiveList<T> { PresetList of T });
+same_but_for_the_root!(PresetProgressiveBitlist<> { PresetBitlist of bool });
+
+impl<T, L> IntoIterator for PresetProgressiveList<T, L> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, T, L> IntoIterator for &'a PresetProgressiveList<T, L> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<L: Length> PresetProgressiveBitlist<L> {
+    /// `len` zero bits, failing past the limit.
+    pub fn with_length(len: usize) -> Result<Self, TypeError> {
+        PresetBitlist::with_length(len).map(Self)
+    }
+}
+
+impl<T: HashTreeRoot + SszEncode, L> HashTreeRoot for PresetProgressiveList<T, L> {
+    fn hash_tree_root(&self, hasher: &impl Sha256Hasher) -> Node {
+        let items = &self.0.items;
+        let chunks = if T::is_basic_type() {
+            pack(&items.to_ssz())
+        } else {
+            items
+                .iter()
+                .map(|item| item.hash_tree_root(hasher))
+                .collect()
+        };
+        mix_in_length(hasher, &merkleize_progressive(hasher, &chunks), items.len())
+    }
+}
+
+impl<L> HashTreeRoot for PresetProgressiveBitlist<L> {
+    fn hash_tree_root(&self, hasher: &impl Sha256Hasher) -> Node {
+        let chunks = pack_bits(&self.0.bytes, self.0.len);
+        mix_in_length(hasher, &merkleize_progressive(hasher, &chunks), self.0.len)
+    }
+}
+
 fn set_bit(bytes: &mut [u8], index: usize, value: bool) -> bool {
     let mask = 1 << (index % 8);
     let byte = &mut bytes[index / 8];
@@ -722,7 +874,9 @@ fn count_ones(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use libssz_merkle::Sha2Hasher;
-    use libssz_types::{SszBitlist, SszBitvector, SszList, SszVector};
+    use libssz_types::{
+        ProgressiveBitlist, ProgressiveList, SszBitlist, SszBitvector, SszList, SszVector,
+    };
 
     use super::*;
     use crate::beacon::preset::Const;
@@ -788,6 +942,46 @@ mod tests {
         );
     }
 
+    /// A limit changes neither the encoding nor the root: each limited
+    /// progressive type against libssz's, which has none.
+    #[test]
+    fn a_limited_progressive_type_matches_the_unlimited_one() {
+        for len in [0usize, 1, 5, 6, 100] {
+            let values: Vec<u64> = (0..len as u64).map(|i| i * 3 + 1).collect();
+            let list = PresetProgressiveList::<u64, Const<100>>::try_from(values.clone()).unwrap();
+            let model = ProgressiveList::from(values);
+            assert_eq!(list.to_ssz(), model.to_ssz(), "length {len}");
+            assert_eq!(root(&list), root(&model), "length {len}");
+            assert_eq!(
+                PresetProgressiveList::from_ssz_bytes(&model.to_ssz()).as_ref(),
+                Ok(&list)
+            );
+        }
+
+        let nested: Vec<SszList<u8, 10>> = (0..5u8)
+            .map(|i| vec![i; i as usize].try_into().unwrap())
+            .collect();
+        let list = PresetProgressiveList::<_, Const<5>>::try_from(nested.clone()).unwrap();
+        let model = ProgressiveList::from(nested);
+        assert_eq!(list.to_ssz(), model.to_ssz());
+        assert_eq!(root(&list), root(&model));
+
+        for len in [0usize, 1, 7, 8, 9, 300, 2048] {
+            let mut bitlist = PresetProgressiveBitlist::<Const<2048>>::with_length(len).unwrap();
+            let mut model = ProgressiveBitlist::with_length(len);
+            for index in (0..len).step_by(3) {
+                bitlist.set(index, true).unwrap();
+                model.set(index, true).unwrap();
+            }
+            assert_eq!(bitlist.to_ssz(), model.to_ssz(), "length {len}");
+            assert_eq!(root(&bitlist), root(&model), "length {len}");
+            assert_eq!(
+                PresetProgressiveBitlist::from_ssz_bytes(&model.to_ssz()).as_ref(),
+                Ok(&bitlist)
+            );
+        }
+    }
+
     #[test]
     fn bounds_are_enforced() {
         assert!(PresetList::<u64, Const<2>>::try_from(vec![1, 2, 3]).is_err());
@@ -798,5 +992,19 @@ mod tests {
         assert!(list.push(2).is_err());
         assert!(PresetVector::<u64, Const<2>>::from_ssz_bytes(&[0; 24]).is_err());
         assert!(PresetBitlist::<Const<4>>::from_ssz_bytes(&[0b0010_0000]).is_err());
+
+        type List = PresetProgressiveList<u64, Const<2>>;
+        assert!(List::try_from(vec![1, 2, 3]).is_err());
+        assert!(List::from_ssz_bytes(&[0; 16]).is_ok());
+        assert!(List::from_ssz_bytes(&[0; 24]).is_err());
+        let mut list = List::try_from(vec![1, 2]).unwrap();
+        assert!(list.push(3).is_err());
+        type Empty = PresetProgressiveList<u64, Const<0>>;
+        assert!(Empty::from_ssz_bytes(&[]).is_ok());
+        assert!(Empty::from_ssz_bytes(&[0; 8]).is_err());
+        type Bits = PresetProgressiveBitlist<Const<4>>;
+        assert!(Bits::with_length(5).is_err());
+        assert!(Bits::from_ssz_bytes(&[0b0001_0000]).is_ok());
+        assert!(Bits::from_ssz_bytes(&[0b0010_0000]).is_err());
     }
 }

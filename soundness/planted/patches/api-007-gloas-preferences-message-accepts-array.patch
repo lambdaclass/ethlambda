@@ -1,0 +1,25 @@
+# Planted bug: Signed proposer preferences' message is read through its derived Deserialize, which also takes its members by position from an array, so preferences whose message is written as an array are cached and published
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::preferences_are_read_from_strict_json_only
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index 03dab936..a051aaa8 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -62,7 +62,7 @@ fn max_entries() -> usize {
+ /// ([`strict_hex`]).
+ #[derive(Deserialize)]
+ struct SignedProposerPreferencesJson {
+-    message: JsonObject<ProposerPreferencesJson>,
++    message: ProposerPreferencesJson,
+     #[serde(deserialize_with = "strict_hex::signature")]
+     signature: BlsSignature,
+ }
+@@ -84,7 +84,7 @@ struct ProposerPreferencesJson {
+ 
+ impl From<SignedProposerPreferencesJson> for SignedProposerPreferences {
+     fn from(json: SignedProposerPreferencesJson) -> Self {
+-        let JsonObject(message) = json.message;
++        let message = json.message;
+         Self {
+             message: ProposerPreferences {
+                 dependent_root: message.dependent_root,

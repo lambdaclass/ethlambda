@@ -43,9 +43,12 @@ Two method families a full client would have are deliberately absent:
   (`produceBlockV3` for fulu, `produceBlockV4` for gloas) does:
   `forkchoiceUpdatedV3` with `PayloadAttributesV3` then `engine_getPayloadV5`
   before gloas, and `forkchoiceUpdatedV4` with `PayloadAttributesV4` (V3's fields
-  plus `slotNumber` and `targetGasLimit`, the parent bid's gas limit) then
-  `engine_getPayloadV6` (`ExecutionPayloadV4`, with `blockAccessList` and
-  `slotNumber`) from gloas on. The handshake warns when a gloas network's
+  plus `slotNumber` and `targetGasLimit`: the gas target of the proposer's
+  signed preferences when the builder market holds them, else the parent bid's
+  gas limit) then `engine_getPayloadV6` (`ExecutionPayloadV4`, with
+  `blockAccessList` and `slotNumber`) from gloas on, through the client's
+  `forkchoice_updated_v4_with_attributes` and `get_payload_v6`
+  (`BuiltGloasPayload`, in `crates/net/engine`). The handshake warns when a gloas network's
   execution client does not advertise `engine_getPayloadV6`. The chain actor
   sends that `forkchoiceUpdated` with attributes a third of a slot ahead, for
   a proposer a validator client registered (every proposer with
@@ -320,7 +323,7 @@ refuse anyway.
 | `SYNCING`, `ACCEPTED` | Applied and recorded `SYNCING` (not yet validated); a later `forkchoiceUpdated` `VALID` promotes it |
 | `INVALID` with a `latestValidHash` | The payload is invalid: not applied, so the block's FULL node never exists; the block and its EMPTY branch stay |
 | `INVALID` with a null `latestValidHash`, or `INVALID_BLOCK_HASH` | The envelope's contents do not hash to the block hash it claims: only that envelope is refused, since the builder's real one may still arrive |
-| no answer after the retry ladder | Kept (it is consensus-valid) and asked again once a slot |
+| An engine error: no answer after the retry ladder, or an RPC error (never retried) | Kept (it is consensus-valid) and asked again once a slot |
 
 The null-`latestValidHash` row exists because ethrex has no `INVALID_BLOCK_HASH`
 status: it answers a mismatch with a null hash and an executed-and-failed payload

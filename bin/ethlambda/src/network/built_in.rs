@@ -10,11 +10,12 @@
 //! No chain carries its genesis *state*, only the two values the wire is
 //! derived from (`genesis_time`, `genesis_validators_root`). A built-in network
 //! never anchors at genesis (`fetch_initial_beacon_state` refuses, since every
-//! one of them is a live chain and this follower would sit at slot 0), so those
-//! two values are all the state would be read for; mainnet's is 5 MB,
-//! Platåberget's 14 MB and Hoodi's 150 MB. A wrong constant still fails loudly
-//! rather than silently: the anchor state checkpoint sync downloads is checked
-//! against both, and so is a resumed data directory's.
+//! one of them is a live chain and this follower, importing block by block,
+//! would replay its whole history, years of it on mainnet, before reaching the
+//! head), so those two values are all the state would be read for; mainnet's is
+//! 5 MB, Platåberget's 14 MB and Hoodi's 150 MB. A wrong constant still fails
+//! loudly rather than silently: the anchor state checkpoint sync downloads is
+//! checked against both, and so is a resumed data directory's.
 
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::primitives::Root;
@@ -49,11 +50,6 @@ impl BuiltInNetwork {
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|network| network.name() == name)
-    }
-
-    /// The embedded `config.yaml`, as published.
-    pub(crate) fn config_yaml(self) -> &'static str {
-        self.chain().config_yaml
     }
 
     fn chain(self) -> &'static EmbeddedChain {
@@ -131,7 +127,9 @@ impl EmbeddedChain {
     }
 }
 
-/// Ethereum mainnet, from `eth-clients/mainnet`.
+/// Ethereum mainnet, from `eth-clients/mainnet`. The config is eth-clients/mainnet#20
+/// (head `c4fbce1b`), which schedules gloas at epoch 505600 with a 200M gas limit,
+/// as ethereum/consensus-specs#6010 does.
 ///
 /// Both genesis values are read off that repo's `metadata/genesis.ssz`, which
 /// the tests carry as a fixture and check these against.

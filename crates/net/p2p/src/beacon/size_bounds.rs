@@ -3,12 +3,11 @@
 //!
 //! A message's uncompressed size must not exceed `MAX_PAYLOAD_SIZE` or its
 //! type's largest encoding, whichever is lower (`phase0/p2p-interface.md`,
-//! "Encodings"). Through fulu every list a message holds carries a limit, so
-//! the SSZ decoder would enforce the second bound on its own, but only after
-//! the payload was decompressed in full. Gloas makes the lists of four messages
-//! progressive, which have no limit at all, so `gloas/p2p-interface.md` gives
-//! their bounds as numbers instead: three preset values and
-//! `compute_max_data_column_sidecar_size`.
+//! "Encodings"). Every list a message holds carries a limit, so the SSZ decoder
+//! would enforce the second bound on its own, but only after the payload was
+//! decompressed in full. A gloas `DataColumnSidecar` has a lower bound than its
+//! lists' limits give, `compute_max_data_column_sidecar_size`
+//! (`gloas/p2p-interface.md`).
 //!
 //! [`gossip_payload_bound`] answers for every topic the gossip handler
 //! subscribes to, at the fork of the topic's own digest, and the handler checks
@@ -516,8 +515,8 @@ mod tests {
     }
 
     /// The preset-dependent bounds follow the specification's formulas, with
-    /// `MAX_COMMITTEES_PER_SLOT` as `C`, and agree with the gloas preset
-    /// values the specification lists for the two types it bounds by number.
+    /// `MAX_COMMITTEES_PER_SLOT` as `C`, and agree with the preset module's
+    /// constants for the two gloas types it has one for.
     #[test]
     fn the_preset_dependent_bounds_follow_their_formulas() {
         for (sizes, config, aggregate, attester_slashing) in [

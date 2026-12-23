@@ -1311,6 +1311,26 @@ pub enum SwarmBuildError {
     Subscription(#[from] libp2p::gossipsub::SubscriptionError),
 }
 
+/// Why [`P2P::spawn`] could not start the P2P layer. Every variant is fatal
+/// at startup.
+#[derive(Debug, thiserror::Error)]
+pub enum SpawnError {
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    /// The beacon `MetaData` sequence number recorded in the data directory
+    /// could not be read or does not decode, or this start's own number could
+    /// not be recorded. Starting anyway could serve a number below one peers
+    /// hold, which Prysm counts against the node, so the start is refused and
+    /// the row left as it was. See
+    /// [`beacon::BeaconWire::resume_metadata_seq_number`].
+    #[error(
+        "could not resume the MetaData sequence number from the data directory's \
+         p2p_metadata_seq_number row (left as it was; a corrupt row means the data directory \
+         is damaged): {0}"
+    )]
+    MetadataSeqNumber(#[source] ethlambda_storage::Error),
+}
+
 /// Gossipsub's target mesh size, the spec's `D`. Named because beacon peer
 /// scoring sizes its first-delivery caps by it; see
 /// [`beacon::scoring::ScoreSettings`].
@@ -1841,6 +1861,10 @@ impl P2P {
     /// published mainnet bootnode ENRs carry no `quic` entry, so none of them
     /// is statically dialable. Opt-in on lean, where nothing else speaks discv5
     /// and co-located devnet nodes would otherwise all claim one UDP port.
+    ///
+    /// On beacon, the `MetaData` sequence number is resumed from `store`
+    /// before anything else ([`beacon::BeaconWire::resume_metadata_seq_number`]);
+    /// a record that cannot be read or written is [`SpawnError::MetadataSeqNumber`].
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         mut built: BuiltSwarm,
@@ -1851,7 +1875,15 @@ impl P2P {
         builder_market: SharedBuilderMarket,
         sync_committee_pool: SharedSyncCommitteePool,
         gossip_events: Option<Arc<dyn GossipEventSink>>,
-    ) -> Result<P2P, DiscoveryError> {
+    ) -> Result<P2P, SpawnError> {
+        // First, before discovery or the swarm starts, so no peer is answered
+        // under a number a previous run of this directory may have passed,
+        // and a record that cannot be read or written refuses the start
+        // before anything is bound or spawned.
+        if let Wire::Beacon(wire) = &mut built.wire {
+            wire.resume_metadata_seq_number(&store)
+                .map_err(SpawnError::MetadataSeqNumber)?;
+        }
         let (discovery, local_enr) = match discovery {
             Some(config) => {
                 let lookup_target = lookup_target(&built.wire, config.target_peers);
@@ -1878,11 +1910,6 @@ impl P2P {
                 (None, None)
             }
         };
-        // Before the swarm is first polled, below, so no peer is answered
-        // under a number a previous run of this directory may have passed.
-        if let Wire::Beacon(wire) = &mut built.wire {
-            wire.resume_metadata_seq_number(&store);
-        }
         let (swarm_stream, swarm_handle) =
             swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
 
@@ -5771,6 +5798,100 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), connected)
             .await
             .expect("the bootnode is reached within the timeout");
+    }
+
+    /// A beacon data directory's store over `backend`, as a start finds it
+    /// when `P2P::spawn` runs.
+    fn beacon_store_on(backend: Arc<dyn ethlambda_storage::StorageBackend>) -> Store {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        Store::init_beacon(
+            backend,
+            config.genesis_time,
+            config,
+            H256::ZERO,
+            ethlambda_types::checkpoint::Checkpoint::default(),
+            0,
+        )
+    }
+
+    /// A beacon node started on `store` the way the binary starts one, with
+    /// discovery off.
+    async fn spawn_beacon_node(store: Store) -> Result<P2P, SpawnError> {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let built =
+            build_swarm(test_support::beacon_test_swarm_config(&config)).expect("swarm builds");
+        P2P::spawn(
+            built,
+            store,
+            HashMap::new(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            None,
+        )
+        .await
+    }
+
+    /// A started beacon node serves `MetaData` above the number its data
+    /// directory recorded, and has recorded what it serves, by the time
+    /// `P2P::spawn` returns: before any peer can be answered. Above rather
+    /// than one past, since the actor's first fork schedule step may already
+    /// have bumped it.
+    #[tokio::test]
+    async fn a_started_beacon_node_serves_metadata_above_the_recorded_number() {
+        use ethlambda_storage::backend::InMemoryBackend;
+
+        let store = beacon_store_on(Arc::new(InMemoryBackend::new()));
+        store.raise_p2p_metadata_seq_number(41).expect("writes");
+
+        let p2p = spawn_beacon_node(store.clone())
+            .await
+            .expect("the node starts");
+
+        let served = p2p
+            .local_metadata()
+            .expect("a beacon node serves MetaData")
+            .get()
+            .seq_number;
+        assert!(served > 41, "serves {served}");
+        let recorded = store
+            .p2p_metadata_seq_number()
+            .expect("the record reads")
+            .expect("a number is recorded");
+        assert!(recorded >= served, "records {recorded}, serves {served}");
+    }
+
+    /// A beacon node whose recorded `MetaData` sequence number does not
+    /// decode refuses to start, and leaves the row as it was.
+    #[tokio::test]
+    async fn a_beacon_node_refuses_to_start_on_a_corrupt_metadata_seq_number() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend, Table};
+
+        let key: &[u8] = b"p2p_metadata_seq_number";
+        let corrupt = vec![1, 2, 3];
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_store_on(Arc::clone(&backend));
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(key.to_vec(), corrupt.clone())];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+
+        let Err(err) = spawn_beacon_node(store).await else {
+            panic!("the node started on a corrupt MetaData sequence number");
+        };
+
+        assert!(
+            matches!(
+                err,
+                SpawnError::MetadataSeqNumber(ethlambda_storage::Error::CorruptMetadata(_))
+            ),
+            "{err}"
+        );
+        let view = backend.begin_read().expect("read view");
+        let row = view.get(Table::Metadata, key).expect("reads");
+        assert_eq!(row, Some(corrupt));
     }
 
     /// What `server` sent the swarm since the last call, as each request's

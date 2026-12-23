@@ -1,0 +1,16 @@
+# Planted bug: sidecars of one slot under one header but two signatures pass for one block's
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..4c5e233e 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4501,7 +4501,7 @@ fn check_column_range_answer(
+ fn same_block(first: &DataColumnSidecar, second: &DataColumnSidecar) -> bool {
+     match (first, second) {
+         (DataColumnSidecar::Fulu(first), DataColumnSidecar::Fulu(second)) => {
+-            first.signed_block_header == second.signed_block_header
++            first.signed_block_header.message == second.signed_block_header.message
+         }
+         (DataColumnSidecar::Gloas(first), DataColumnSidecar::Gloas(second)) => {
+             first.beacon_block_root == second.beacon_block_root

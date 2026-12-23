@@ -155,7 +155,7 @@ pub(super) fn single_chunk_response(protocol: &str) -> Option<SizeBounds> {
 /// The smallest block has every list empty. Through altair each list's limit
 /// is low enough to bound the block on its own; from bellatrix on a block
 /// carries transactions, whose limits are far past `MAX_PAYLOAD_SIZE`, and
-/// gloas's lists have none.
+/// from gloas on a transaction and the deposit requests have none.
 pub(crate) fn block(fork: ForkName) -> Option<SizeBounds> {
     let empty_body = match fork {
         ForkName::Phase0 => phase0::BeaconBlockBody::default().encoded_len(),
@@ -200,8 +200,8 @@ pub(crate) fn fulu_data_column_sidecar(config: &Config) -> SizeBounds {
 }
 
 /// The bounds of a gloas `DataColumnSidecar` under `config`: one with no cell,
-/// up to [`size_bounds::max_data_column_sidecar_size`]. Its lists are
-/// progressive, so its decoder enforces no bound of its own.
+/// up to [`size_bounds::max_data_column_sidecar_size`], which the blob
+/// schedule puts far below what its lists' own limits allow.
 pub(crate) fn gloas_data_column_sidecar(config: &Config) -> SizeBounds {
     gloas::DataColumnSidecar::default().encoded_len()
         ..=size_bounds::max_data_column_sidecar_size(config)
@@ -591,10 +591,10 @@ mod tests {
         };
         let gloas = |blobs: usize| {
             gloas::DataColumnSidecar {
-                column: vec![cell.clone(); blobs].try_into().expect("within limit"),
+                column: vec![cell.clone(); blobs].try_into().unwrap(),
                 kzg_proofs: vec![KzgProof([0; KZG_POINT_SIZE]); blobs]
                     .try_into()
-                    .expect("within limit"),
+                    .unwrap(),
                 ..Default::default()
             }
             .to_ssz()

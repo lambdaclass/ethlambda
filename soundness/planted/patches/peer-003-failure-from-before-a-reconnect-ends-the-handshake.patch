@@ -2,14 +2,14 @@
 # Invariant: PEER-003
 # Expect: req_resp::handlers::tests::a_status_from_before_a_reconnect_changes_nothing
 diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
-index b13b0470..226f029c 100644
+index 85a03bd1..7a9938ab 100644
 --- a/crates/net/p2p/src/req_resp/handlers.rs
 +++ b/crates/net/p2p/src/req_resp/handlers.rs
-@@ -667,7 +667,6 @@ pub async fn handle_req_resp_message(
-                 // the swarm event's handler if another stayed, and otherwise
-                 // with everything else of that stay, so that its failure does
-                 // not end the handshake of a peer that came back.
--                None if !server.lifecycles.is_current(&peer, &connection_id) => {}
-                 None => {
-                     let unsupported = matches!(
-                         error,
+@@ -722,7 +722,6 @@ async fn handle_outbound_failure(
+         // not end the handshake of a peer that came back. A handshake is
+         // always sent over its stay's connections, so one naming none is
+         // not a handshake.
+-        None if !connection_id.is_some_and(|c| server.lifecycles.is_current(&peer, &c)) => {}
+         None => {
+             let unsupported = matches!(
+                 error,

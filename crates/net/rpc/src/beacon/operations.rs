@@ -45,11 +45,11 @@
 //! `on_attester_slashing` on it, as it does for one accepted from gossip.
 //! Nothing here touches fork choice itself.
 //!
-//! While EIP-8560 applies (once the wall clock reaches `GLOAS_FORK_EPOCH`, as
-//! gossip reads it, unless the node runs with `--disable-eip-8560`), a POSTed
-//! attester slashing is a `400`, `ignore: attester_slashings_disabled`, before
-//! any other check: it is neither pooled, published, reported on the event
-//! stream nor handed to fork choice, as gossip ignores one.
+//! While EIP-8560 applies (from `GLOAS_FORK_EPOCH` at the wall clock, unless
+//! the node runs with `--disable-eip-8560`), a POSTed attester slashing is a
+//! `400`, `ignore: attester_slashings_disabled`, before any other check: it
+//! is neither pooled, published, reported on the event stream nor handed to
+//! fork choice, as gossip ignores one.
 //!
 //! `POST /eth/v2/beacon/pool/attester_slashings` requires
 //! `Eth-Consensus-Version` (electra, fulu or gloas), as the Beacon API does.
@@ -358,9 +358,9 @@ async fn accept(
     kind: &'static str,
 ) -> Result<(), Rejection> {
     let store = submission.store;
-    // EIP-8560: once the wall clock reaches `GLOAS_FORK_EPOCH`, an attester
-    // slashing outside a block is ignored, ahead of every other rule, so it
-    // is refused before the pool, the ledger or the admission gates are
+    // EIP-8560: while it applies on the wall clock, read as gossip reads it,
+    // an attester slashing outside a block is ignored, ahead of every other
+    // rule, so it is refused before the pool, the ledger or the admission gates are
     // consulted: never pooled, published, reported or handed to fork choice,
     // even one the pool still holds from before the fork.
     if matches!(operation, BeaconOperation::AttesterSlashing(_))
@@ -446,6 +446,15 @@ async fn accept(
             "{kind} refused: {verdict}: {reason}"
         )));
     }
+    // Asked again after the wait for the gate and the checks, which can take
+    // seconds: a slashing submitted just before the rule applies is refused
+    // once it does. Nothing below waits, so this answer still holds at the
+    // publish.
+    if matches!(operation, BeaconOperation::AttesterSlashing(_))
+        && attester_slashings_disabled(store, unix_now_ms())
+    {
+        return Err(refused_by_eip_8560(kind));
+    }
     if published {
         return pool_published(store, operation, kind);
     }
@@ -513,7 +522,7 @@ async fn accept(
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -1054,6 +1063,75 @@ mod tests {
             fixture.store.operation_pool().attester_slashings(),
             vec![pooled],
             "nothing pooled"
+        );
+    }
+
+    /// A slashing submitted before EIP-8560 applies, and still waiting for its
+    /// checks when it starts to, is refused like one submitted then: neither
+    /// pooled nor published.
+    #[tokio::test]
+    async fn eip_8560_refuses_an_attester_slashing_checked_across_the_fork() {
+        use crate::beacon::admission::AdmissionLimits;
+        const GLOAS_EPOCH: u64 = 420_000;
+        let config = ethlambda_types::beacon::config::Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH);
+        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        *state.slot_mut() = compute_start_slot_at_epoch(GLOAS_EPOCH - 1);
+        // The fork starts between three and four seconds from now.
+        let fork_ms = compute_start_slot_at_epoch(GLOAS_EPOCH) * config.slot_duration_ms;
+        let genesis_time = unix_now_ms() / 1000 + 4 - fork_ms / 1000;
+        let (store, _root) =
+            crate::test_utils::beacon_store_with_genesis(state.clone(), config, genesis_time);
+        let fixture = Fixture {
+            store,
+            state,
+            network: Arc::new(RecordingNetwork::default()),
+        };
+        let slashing = double_vote_slashing(&fixture);
+        let admission = RpcAdmission::new(AdmissionLimits::default());
+        let mut held = Vec::new();
+        while let Ok(permit) = admission.attester_slashing_jobs.try_enter() {
+            held.push(permit);
+        }
+        let network: RpcToP2PRef = fixture.network.clone();
+        let app = routes()
+            .with_state(fixture.store.clone())
+            .layer(Extension(network))
+            .layer(Extension(admission.clone()));
+        let request = Request::post("/eth/v2/beacon/pool/attester_slashings")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", "fulu")
+            .body(Body::from(serde_json::to_vec(&slashing).unwrap()))
+            .unwrap();
+        let submitted = tokio::spawn(app.oneshot(request));
+        // Queued for its gate, it is past the first reading of the clock.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while admission.attester_slashing_jobs.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the slashing is submitted before the rule applies");
+        while !attester_slashings_disabled(&fixture.store, unix_now_ms()) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(held);
+
+        let response = submitted.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["message"],
+            "attester slashing refused: ignore: attester_slashings_disabled"
+        );
+        assert!(fixture.network.operations.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .store
+                .operation_pool()
+                .attester_slashings()
+                .is_empty()
         );
     }
 

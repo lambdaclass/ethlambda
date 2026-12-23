@@ -2247,7 +2247,8 @@ mod gloas {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(chain::registration_request(&state, 0xa4));
+            .push(chain::registration_request(&state, 0xa4))
+            .unwrap();
         let request_list = stf::heze::get_execution_requests_list(&requests)
             .iter()
             .map(|element| encode_hex(element))

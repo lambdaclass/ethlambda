@@ -30,6 +30,7 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via ethrex-crypto's k256/p256 0.13; fixed only in 0.7.6, blocked on ethrex; tracked in #1049" },
     { id = "RUSTSEC-2026-0183", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
     { id = "RUSTSEC-2026-0184", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); fixed only in 0.21.0; tracked in #1049" },
+    { id = "RUSTSEC-2026-0706", reason = "git2 0.20.4 build-dep (direct and via vergen-git2 9); DiffBinaryFile::data() unused; fixed only in 0.22.0; tracked in #1049" },
     { id = "RUSTSEC-2026-0253", reason = "lru 0.16.4 direct dependency; fixed only in 0.18.2; tracked in #1049" },
 ]
 # Warn on yanked crates rather than breaking unrelated PRs; vulnerabilities and

@@ -1,0 +1,18 @@
+# Planted bug: the unrequested columns of a by-root answer are dropped before it is judged, so padding hides behind the filter
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..2ade1d11 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4629,6 +4629,10 @@ fn take_column_answer(
+     let received = sidecars.len();
+     trace!(%peer, %block_root, received, "Received DataColumnsByRoot response");
+ 
++    let sidecars: Vec<_> = sidecars
++        .into_iter()
++        .filter(|sidecar| request.columns.contains(&sidecar.index()))
++        .collect();
+     // Refused whole, and settled as a failed request, so the lookup asks its
+     // columns of another peer and not of this one again.
+     if let Err(reason) = check_column_root_answer(&sidecars, block_root, &request.columns) {

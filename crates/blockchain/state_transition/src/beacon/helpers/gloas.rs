@@ -132,7 +132,7 @@ pub fn is_valid_indexed_attestation(
 /// The signature check [`is_valid_indexed_attestation`] makes, resolved but
 /// not yet run, so a block can verify every attestation's signature in one
 /// batch. See [`super::attestation::attesters_signature_set`], which holds the
-/// checks every fork shares, the length bound included.
+/// checks every fork shares.
 pub fn indexed_attestation_signature_set(
     state: &BeaconState,
     indexed_attestation: &gloas::IndexedAttestation,
@@ -147,18 +147,13 @@ pub fn indexed_attestation_signature_set(
 }
 
 /// [`super::electra::electra_attestation_signature_set`] for a gloas
-/// attestation: the same checks, plus the length bound the container no longer
-/// enforces (`MAX_VALIDATORS_PER_SLOT`), checked first as
-/// [`super::attestation::attesters_signature_set`] does.
+/// attestation: the same checks over gloas's containers.
 pub fn gloas_attestation_signature_set(
     state: &BeaconState,
     attestation: &gloas::Attestation,
     indexed_attestation: &gloas::IndexedAttestation,
     committees: &CommitteeCache,
 ) -> Option<SignatureSet> {
-    if indexed_attestation.attesting_indices.len() > preset::max_validators_per_slot() {
-        return None;
-    }
     super::electra::attestation_signature_set(
         state,
         &indexed_attestation.data,
@@ -180,7 +175,7 @@ pub fn gloas_attestation_signature_set(
 /// Not modified by gloas's own `beacon-chain.md` (which names no
 /// `get_attesting_indices` of its own): [`gloas::Attestation`]'s
 /// [`gloas::AggregationBits`] is a different Rust type from
-/// [`super::electra::get_attesting_indices`]'s bounded bitlist (EIP-7688), but
+/// [`super::electra::get_attesting_indices`]'s bitlist (EIP-7688), but
 /// that is the one thing
 /// [`super::electra::attesting_indices_from_committee_bits`] already
 /// abstracts over (see its own doc), so this is a thin wrapper over that

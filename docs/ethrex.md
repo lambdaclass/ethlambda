@@ -17,7 +17,17 @@ the binaries `ethlambda-<platform>` and `ethlambda-minimal-<platform>`, the
 images `ghcr.io/lambdaclass/ethlambda:<tag>` and `<tag>-minimal`, and the
 Homebrew formulas `ethlambda` and `ethlambda-minimal` (see
 [`RELEASE.md`](https://github.com/lambdaclass/ethlambda/blob/main/RELEASE.md#release-binaries)).
-Up to v1.0.0, every artifact was the build without ethrex.
+Up to v1.0.0, every artifact was the build without ethrex. The image workflows
+(`release.yaml`, `release_promote.yaml`, `docker_publish.yaml`) build the
+variants `default` and `minimal` (beside `shadow` where it applies), and each
+release binary is checked for the `--ethrex.*` flags, present or absent as its
+variant demands, before it is uploaded.
+
+The crate's own default features stay without ethrex, so a plain `cargo build`
+and the two halves of `make test` never compile it. `make test-node` excludes
+`ethlambda-ethrex`; `make test-ethrex`, a CI job of its own, runs it together
+with `ethlambda-engine` and the binary with the feature on (see the
+[Development Guide](./development.md#the-test-halves)).
 
 ## Choosing the execution client
 
@@ -109,7 +119,14 @@ Startup (`ethlambda_ethrex::start`) is ethrex's `init_l1` with its RPC servers
 left out: `init_l1` builds the RPC context inside `bind_api` and never returns
 it, so the steps are repeated and the context is assembled from the same parts.
 **When the ethrex pin moves, diff `init_l1`, `init_rpc_api`, `init_network`
-and the binary's `server_shutdown` against `crates/execution/ethrex/src/lib.rs`.**
+and the binary's `server_shutdown` against `crates/execution/ethrex/src/lib.rs`,
+then run `make test-ethrex`.** There is one ethrex pin for the whole workspace
+(`[workspace.dependencies]` in the root `Cargo.toml`), shared by the embedded
+client, the in-process Engine API transport and p2p's discv5, which runs on
+ethrex's discovery server (see [Peer discovery](./discovery.md)), so the graph
+holds a single copy of ethrex. The pin is a commit of an ethrex branch while
+that branch carries discovery work no release has yet (the manifest says which
+pull requests), and a release tag otherwise.
 `init_network` is inlined so that a devp2p socket that cannot bind is a startup
 error rather than its `expect` panic. A startup step that fails once ethrex is
 running, in `start` or later in `run_node`, still stops it and flushes its

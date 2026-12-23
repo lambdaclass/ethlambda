@@ -1358,7 +1358,8 @@ pub(crate) mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(chain::registration_request(&anchor.state, 0xa4));
+            .push(chain::registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = chain::build_on(&anchor.state, Parent::Empty, requests);
         let child = chain::build_on(
             &first.post,

@@ -29,7 +29,7 @@ use ethlambda_types::{
     },
     beacon::{
         config::{Config, GasLimitSchedule, HezeForkEpoch, HezeForkVersion, MinTransactionGas},
-        constants::NUM_BLOCK_TIMELINESS_DEADLINES,
+        constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
             BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
             SignedExecutionPayloadEnvelope,
@@ -297,7 +297,8 @@ const KEY_ANCHOR_SLOT: &[u8] = b"anchor_slot";
 const KEY_BEACON_FAST_CONFIRMED_ROOT: &[u8] = b"beacon_fast_confirmed_root";
 /// The exclusive upper bound of every slot [`Store::prune_finalized_states`]
 /// has already deleted from `States` and `StateDiffs`, which is also the start
-/// of the next range it will delete. Its value has type [`u64`] and it's
+/// of the next range it will delete. Slot 0, the genesis state's, is never
+/// deleted, whatever the watermark. Its value has type [`u64`] and it's
 /// SSZ-encoded; absent means nothing has been pruned yet, i.e. zero.
 ///
 /// Written in the same atomic batch as the range deletes it describes, so the
@@ -343,9 +344,10 @@ const KEY_LOCAL_ENR: &[u8] = b"local_enr";
 ///
 /// Read once per start, which serves a number above it, since a peer that
 /// is told a number lower than the one it last saw counts it against the node
-/// (Prysm disconnects after five). Not the `Metadata` table this row is in:
-/// `MetaData` is the p2p specification's message. Adding it did not bump
-/// [`DB_VERSION`]: an older directory simply has no row.
+/// (Prysm disconnects after five). Never lowered, and never written over when
+/// it does not decode. Not the `Metadata` table this row is in: `MetaData` is
+/// the p2p specification's message. Adding it did not bump [`DB_VERSION`]: an
+/// older directory simply has no row.
 const KEY_P2P_METADATA_SEQ_NUMBER: &[u8] = b"p2p_metadata_seq_number";
 /// The slot below which `Table::DataColumns` has been pruned: every verified
 /// sidecar of an earlier slot is gone. Its value has type [`u64`] and it's
@@ -2443,6 +2445,61 @@ pub(crate) fn beacon_block_link_in(
     }
 }
 
+/// Where a [`Store::live_chain_ancestor`] walk ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveChainAncestor {
+    /// The first block at or below the slot asked for, every block on the way
+    /// to it, it included, having a `LiveChain` row.
+    Found(H256),
+    /// The walk reached `root`, which has no `LiveChain` row: finality pruned
+    /// it, `delete_live_chain_entries` removed it, or it was never indexed.
+    /// `slot` is its block's own slot, `None` when no block is stored under
+    /// it, which leaves nothing to place it by.
+    Missing { root: H256, slot: Option<u64> },
+    /// The walk cannot be trusted past `root`: a row on the way could not be
+    /// read or decoded, or a parent link does not go down in slot, which no
+    /// chain of blocks can hold. Never a verdict about forks.
+    Broken(H256),
+}
+
+/// How many settled finalized-ancestry verdicts [`FinalizedAncestryCache`]
+/// keeps: far more distinct roots than votes name in a slot, at 73 bytes of
+/// key and value each.
+const FINALIZED_ANCESTRY_CACHE_CAPACITY: usize = 4096;
+
+/// Settled answers to "is the finalized checkpoint an ancestor of this
+/// block", so a root asked about again does not walk `LiveChain` again. See
+/// [`Store::settled_finalized_ancestry`].
+///
+/// Keyed by the finalized checkpoint (epoch and root) and the block root, so
+/// a finality advance never reads a verdict given for the checkpoint before
+/// it. A settled verdict follows from parent links, which a block's content
+/// fixes, and from where those links lead relative to the finalized block, so
+/// a new block's row can neither make nor unmake one. Only a `LiveChain` row
+/// going can: every delete of one forgets the whole cache
+/// ([`Store::forget_finalized_ancestry`]).
+#[derive(Debug)]
+struct FinalizedAncestryCache {
+    /// Moved by every forget. A verdict is kept only if no forget came
+    /// between the lookup that missed and the walk's end, since the walk may
+    /// have read a row the forget's delete removed.
+    generation: u64,
+    /// `(finalized epoch, finalized root, block root)` to whether the block
+    /// descends from that checkpoint.
+    verdicts: LruCache<(u64, H256, H256), bool>,
+}
+
+impl Default for FinalizedAncestryCache {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            verdicts: LruCache::new(
+                NonZeroUsize::new(FINALIZED_ANCESTRY_CACHE_CAPACITY).expect("non-zero capacity"),
+            ),
+        }
+    }
+}
+
 /// Fork choice store backed by a pluggable storage backend.
 ///
 /// The Store maintains all state required for fork choice and block processing:
@@ -2643,6 +2700,10 @@ pub struct Store {
     /// Held by whoever changes the light client rows. See
     /// [`Store::light_client_writer`].
     pub(crate) light_client_turn: Arc<Mutex<()>>,
+    /// Settled finalized-ancestry verdicts, shared by every clone: p2p's
+    /// gossip checks read them, and the chain actor's `LiveChain` deletes
+    /// forget them. See [`Store::settled_finalized_ancestry`].
+    finalized_ancestry: Arc<Mutex<FinalizedAncestryCache>>,
     /// Whether this node enforces EIP-8560 (temporarily disable attester
     /// slashings). See [`Store::eip_8560_applies`].
     ///
@@ -3166,7 +3227,9 @@ impl Store {
             // the base of every diff chain: store it as a full snapshot in
             // `States` so reconstruction always terminates here. It is only
             // removed by `prune_finalized_states`, once a later snapshot
-            // interval is finalized and no kept state's walk reaches it.
+            // interval is finalized and no kept state's walk reaches it, and
+            // never when it is the genesis state at slot 0, which that prune
+            // keeps for good.
             let state_entries = vec![(
                 encode_slot_root_key(anchor_slot, &anchor_block_root),
                 encode_state_value(&BeaconState::Lean(anchor_state.clone())),
@@ -3332,6 +3395,7 @@ impl Store {
             genesis_validators_root: Default::default(),
             latest_light_client: Default::default(),
             light_client_turn: Default::default(),
+            finalized_ancestry: Default::default(),
             enforce_eip_8560: true,
         }
     }
@@ -3520,7 +3584,7 @@ impl Store {
         Arc::clone(&self.config)
     }
 
-    // ============ EIP-8560 (consensus-specs v1.7.1, gloas) ============
+    // ============ EIP-8560 ============
 
     /// Whether this node enforces EIP-8560 (temporarily disable attester
     /// slashings) at all. `true` unless the operator turned it off.
@@ -3543,14 +3607,13 @@ impl Store {
     /// at or after `GLOAS_FORK_EPOCH`, heze's epochs included.
     ///
     /// `epoch` is a block's own slot's epoch for the block and the attester
-    /// slashings it carries, and the store's current epoch for one about to
-    /// reach fork choice on its own. A block from before the fork is never
-    /// subject to it, whenever it is processed. Gossip and the Beacon API ask
-    /// `gossip::operations::attester_slashings_disabled` instead, which reads
-    /// the wall clock as the specification's gossip rule does.
+    /// slashings it carries, and the clock's epoch for an attester slashing
+    /// that arrives on its own, read with the gossip clock disparity allowance
+    /// where gossip and the Beacon API validate it. A block from before the
+    /// fork is never subject to it, whenever it is processed.
     ///
-    /// The specification lifts the rule at `IZAR_FORK_EPOCH`, which this
-    /// build has no fork for yet; once it does, the upper bound `&& epoch <
+    /// EIP-8560 ends at `IZAR_FORK_EPOCH`, which this build has no fork for
+    /// yet; once it does, the upper bound `&& epoch <
     /// self.config.izar_fork_epoch` goes here.
     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
         self.enforce_eip_8560 && epoch >= self.config.gloas_fork_epoch
@@ -4005,6 +4068,7 @@ impl Store {
             .delete_batch(Table::LiveChain, keys_to_delete)
             .expect("delete non-finalized chain entries");
         batch.commit().expect("commit");
+        self.forget_finalized_ancestry();
         // The cached fork-choice weights drop the same blocks by rebuilding.
         self.beacon
             .lock()
@@ -4018,7 +4082,9 @@ impl Store {
     ///
     /// `insert_signed_block` writes these as part of a block's own batch; this
     /// is the standalone form, for tests and for any caller that needs to put a
-    /// row back.
+    /// row back. Unlike a block's own row, this one can replace a row with
+    /// another parent, so it forgets the settled finalized-ancestry verdicts
+    /// ([`Self::settled_finalized_ancestry`]) as a delete does.
     pub fn insert_live_chain_entry(&mut self, slot: u64, root: H256, parent_root: H256) {
         let entries = vec![(encode_slot_root_key(slot, &root), parent_root.to_ssz())];
         let mut batch = self.backend.begin_write().expect("write batch");
@@ -4026,6 +4092,7 @@ impl Store {
             .put_batch(Table::LiveChain, entries)
             .expect("put live chain entry");
         batch.commit().expect("commit");
+        self.forget_finalized_ancestry();
     }
 
     /// Deletes the named live-chain index rows.
@@ -4037,11 +4104,15 @@ impl Store {
     /// the blocks either side of them at the same slots must survive.
     ///
     /// Dropping the row is the whole of "remove this block from fork choice":
-    /// [`block_index`](Self::block_index) is the only block source
-    /// `filter_block_tree`, `compute_node_weights` and `walk_head` read, so a
-    /// root with no row contributes no weight to any ancestor and can never be
-    /// walked to. The cached fork-choice weights are marked stale here, so the
-    /// next head computation rebuilds them from the index without the rows.
+    /// `LiveChain` is the only block source `filter_block_tree`,
+    /// `compute_node_weights` and `walk_head` read (through
+    /// [`block_index`](Self::block_index)), and the gossip finalized-ancestry
+    /// walk reads it too ([`live_chain_ancestor`](Self::live_chain_ancestor)),
+    /// so a root with no row contributes no weight to any ancestor and can
+    /// never be walked to. The cached fork-choice weights are marked stale
+    /// here, so the next head computation rebuilds them from the index
+    /// without the rows, and the settled finalized-ancestry verdicts are
+    /// forgotten, so none given through a removed row outlives it.
     ///
     /// The block and its state stay in their own tables. Nothing reads them
     /// once the index row is gone, and keeping them means an operator can still
@@ -4059,6 +4130,7 @@ impl Store {
             .delete_batch(Table::LiveChain, keys)
             .expect("delete live chain entries");
         batch.commit().expect("commit");
+        self.forget_finalized_ancestry();
         // A removed block's votes must stop counting for its ancestors. The
         // cached fork-choice weights drop them by rebuilding, which also
         // forgets the node indices the removal invalidates.
@@ -4149,6 +4221,12 @@ impl Store {
     /// the last one ended and never overlap, even across a restart, and a
     /// repeated call with unchanged finality is a single metadata read.
     ///
+    /// Slot 0 is never in the range: the first call deletes from slot 1. The
+    /// genesis state is the one state below finality the node is still asked
+    /// for (the Beacon API's `genesis` state id, a tool reading the chain from
+    /// its start), so a directory anchored at genesis keeps it for good, like
+    /// its genesis block. One anchored past genesis holds nothing at slot 0.
+    ///
     /// `cut` is the start of the snapshot interval that holds the finalized
     /// **block**, `b / interval * interval`, where `b` is that block's own slot
     /// taken from its `BlockHeaders` row. It is not
@@ -4205,7 +4283,11 @@ impl Store {
         };
         let interval = self.snapshot_interval_at(block_slot);
         let cut = block_slot / interval * interval;
-        if cut <= watermark {
+        // The genesis state at slot 0 is kept: see the doc above. The range is
+        // checked against `from`, not the watermark, so an empty one (a cut of
+        // 1, under an interval of 1) is never flushed for or returned.
+        let from = watermark.max(GENESIS_SLOT + 1);
+        if cut <= from {
             return Ok(None);
         }
 
@@ -4215,7 +4297,7 @@ impl Store {
         let mut batch = self.backend.begin_write().expect("write batch");
         for table in [Table::States, Table::StateDiffs] {
             batch
-                .delete_range(table, &watermark.to_be_bytes(), &cut.to_be_bytes())
+                .delete_range(table, &from.to_be_bytes(), &cut.to_be_bytes())
                 .expect("delete finalized states");
         }
         let watermark_entries = vec![(KEY_STATES_PRUNED_BELOW.to_vec(), cut.to_ssz())];
@@ -4224,11 +4306,13 @@ impl Store {
             .expect("put states pruned below");
         batch.commit().expect("commit");
 
-        Ok(Some(watermark..cut))
+        Ok(Some(from..cut))
     }
 
     /// The slot below which finalized states have already been deleted; zero
-    /// before the first prune.
+    /// before the first prune. Slot 0 is the one exception: the genesis state
+    /// is never deleted, whatever the watermark (see
+    /// [`prune_finalized_states`](Self::prune_finalized_states)).
     pub fn states_pruned_below(&self) -> Result<u64, Error> {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         match view
@@ -6582,12 +6666,11 @@ impl Store {
         }
     }
 
-    /// The first slot of the gloas fork, `u64::MAX` when the configuration
-    /// does not schedule it.
-    fn first_gloas_slot(&self) -> u64 {
-        self.config
-            .gloas_fork_epoch
-            .saturating_mul(slots_per_epoch())
+    /// The first slot of the gloas fork, or `None` when no slot is one: the
+    /// configuration schedules the fork at an epoch that starts past
+    /// `u64::MAX`, as `FAR_FUTURE_EPOCH`, which stands for not scheduled, does.
+    fn first_gloas_slot(&self) -> Option<u64> {
+        self.config.gloas_fork_epoch.checked_mul(slots_per_epoch())
     }
 
     /// Gloas: the stored envelopes of payloads on the canonical chain, for the
@@ -6643,12 +6726,16 @@ impl Store {
         // its whole execution payload, so a window down there would cost a
         // peer one request and this node megabytes of decoding per slot, to
         // answer nothing. From gloas on a block holds a bid instead.
-        let start_slot = start_slot.max(self.first_gloas_slot());
+        let nothing = || CanonicalEnvelopes {
+            backend: self.backend.clone(),
+            candidates: VecDeque::new(),
+        };
+        let Some(first_gloas_slot) = self.first_gloas_slot() else {
+            return Ok(nothing());
+        };
+        let start_slot = start_slot.max(first_gloas_slot);
         if start_slot > end_slot {
-            return Ok(CanonicalEnvelopes {
-                backend: self.backend.clone(),
-                candidates: VecDeque::new(),
-            });
+            return Ok(nothing());
         }
         // One snapshot for every row, the head and its status
         // ([`Self::snapshot_with_head_status`]): a plain RocksDB view reads
@@ -8307,7 +8394,7 @@ impl Store {
         Ok(indices)
     }
 
-    /// The canonical chain's sidecars in `[start_slot, end_slot)` whose column
+    /// The canonical chain's sidecars in `start_slot..=end_slot` whose column
     /// is in `columns`, in slot then column order, at most `limit` of them:
     /// what the `DataColumnSidecarsByRange` handler serves, planned here and
     /// read as the answer is written ([`StoredDataColumns`]).
@@ -8367,7 +8454,7 @@ impl Store {
         let mut blocks = VecDeque::new();
         if !columns.is_empty() {
             let mut window = Vec::new();
-            for slot in start_slot..end_slot {
+            for slot in start_slot..=end_slot {
                 let Some(root) = view.get(Table::BlockRoots, &encode_block_root_key(slot))? else {
                     continue;
                 };
@@ -8397,8 +8484,8 @@ impl Store {
         ))
     }
 
-    /// `window` (canonical blocks in ascending slot order, every one before
-    /// `after`) less its gloas blocks whose payload is not on the canonical
+    /// `window` (canonical blocks in ascending slot order, none past
+    /// `end_slot`) less its gloas blocks whose payload is not on the canonical
     /// chain, read from `view`, whose head is `head_root`. Every block before
     /// gloas stays, and a window with no gloas block reads nothing more.
     ///
@@ -8407,8 +8494,8 @@ impl Store {
     /// `block_hash`. A row past the head's slot is not on the head's chain (a
     /// stale index row), so it is dropped before any block is paired with its
     /// successor, and never decides the payload of the block before it. The
-    /// successor of the window's last block may lie at or past `after`, so
-    /// the index is sought once for the next row from `after`, up to the head
+    /// successor of the window's last block may lie past `end_slot`, so the
+    /// index is sought once for the next row after it, up to the head
     /// ([`next_canonical_block`]). A block with no successor is on the chain
     /// only as the head on its FULL node (`head_is_full`, for `head_root`).
     ///
@@ -8420,11 +8507,13 @@ impl Store {
         &self,
         view: &dyn StorageReadView,
         mut window: Vec<(u64, H256)>,
-        after: u64,
+        end_slot: u64,
         head_root: Option<H256>,
         head_is_full: bool,
     ) -> Result<Vec<(u64, H256)>, Error> {
-        let first_gloas_slot = self.first_gloas_slot();
+        let Some(first_gloas_slot) = self.first_gloas_slot() else {
+            return Ok(window);
+        };
         if window
             .last()
             .is_none_or(|&(slot, _)| slot < first_gloas_slot)
@@ -8438,7 +8527,10 @@ impl Store {
         let successor = match head_slot {
             Some(head_slot) => {
                 window.retain(|&(slot, _)| slot <= head_slot);
-                next_canonical_block(view, after, head_slot)?
+                match end_slot.checked_add(1) {
+                    Some(after) => next_canonical_block(view, after, head_slot)?,
+                    None => None,
+                }
             }
             None => None,
         };
@@ -8548,6 +8640,129 @@ impl Store {
             .flatten()
             .flatten()?;
         Some((slot, parent))
+    }
+
+    /// `root`'s ancestor at `slot` along `LiveChain`: the first block at or
+    /// below `slot` down `root`'s parent links, every block on the way, that
+    /// one included, having a `LiveChain` row. The answer
+    /// `fork_choice::get_ancestor_or_missing` gives over
+    /// [`Self::block_index`], except that a corrupt row ends the walk as
+    /// [`LiveChainAncestor::Broken`] rather than panicking or looping.
+    ///
+    /// By point reads, never that scan: each hop reads the block's slot (off
+    /// its ~200-byte Beacon API summary, or, for a block parked before
+    /// import, out of its block row without decoding it) and then its
+    /// `LiveChain` row, all through one read view. A gossip rule an
+    /// unauthenticated message reaches must not cost a pass over every
+    /// unfinalized block, which a stalled finality makes long. The walk costs
+    /// the blocks between `root` and `slot` instead, and
+    /// [`Self::settled_finalized_ancestry`] spares a root asked about again
+    /// even that.
+    ///
+    /// A parent whose block slot is not below its child's ends the walk as
+    /// [`LiveChainAncestor::Broken`], so rows that link back on themselves
+    /// stop it rather than loop it; so does a row that does not read or
+    /// decode. Beacon only: the rows it reads a slot from are a beacon
+    /// block's.
+    pub fn live_chain_ancestor(&self, root: H256, slot: u64) -> LiveChainAncestor {
+        assert!(
+            self.chain == Chain::Beacon,
+            "Store::live_chain_ancestor is beacon-only and was called on a lean store"
+        );
+        let Ok(view) = self.backend.begin_read() else {
+            return LiveChainAncestor::Broken(root);
+        };
+        let mut current = root;
+        let mut child_slot: Option<u64> = None;
+        loop {
+            let block_slot = match crate::beacon_api_index::block_link_in(view.as_ref(), &current) {
+                Ok(Some((block_slot, _))) => block_slot,
+                Ok(None) => {
+                    return LiveChainAncestor::Missing {
+                        root: current,
+                        slot: None,
+                    };
+                }
+                Err(_) => return LiveChainAncestor::Broken(current),
+            };
+            if child_slot.is_some_and(|child_slot| block_slot >= child_slot) {
+                return LiveChainAncestor::Broken(current);
+            }
+            let key = encode_slot_root_key(block_slot, &current);
+            let parent = match view.read_with(Table::LiveChain, &key, |bytes| {
+                H256::from_ssz_bytes(bytes).ok()
+            }) {
+                Ok(Some(Some(parent))) => parent,
+                Ok(None) => {
+                    return LiveChainAncestor::Missing {
+                        root: current,
+                        slot: Some(block_slot),
+                    };
+                }
+                Ok(Some(None)) | Err(_) => return LiveChainAncestor::Broken(current),
+            };
+            if block_slot <= slot {
+                return LiveChainAncestor::Found(current);
+            }
+            child_slot = Some(block_slot);
+            current = parent;
+        }
+    }
+
+    /// Whether `root` descends from the checkpoint `finalized`, as `judge`
+    /// settles it, remembered so the same question asked again is answered
+    /// without calling `judge`: `Some(true)` descends, `Some(false)` does not.
+    ///
+    /// `judge` answering `None` (cannot tell yet) is passed on and never
+    /// kept, so a block whose ancestry a later row settles is judged again.
+    /// A verdict is kept only when no `LiveChain` row was deleted while
+    /// `judge` ran (see [`FinalizedAncestryCache`]), and every such delete
+    /// forgets every verdict kept before it, so none read through a row
+    /// outlives that row. The lock is held for the lookup and the insertion,
+    /// never across `judge`, which may walk thousands of rows.
+    ///
+    /// Bounded to the [`FINALIZED_ANCESTRY_CACHE_CAPACITY`] most recently used
+    /// verdicts, shared by every clone of this store.
+    pub fn settled_finalized_ancestry(
+        &self,
+        finalized: BeaconCheckpoint,
+        root: H256,
+        judge: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        let key = (finalized.epoch, finalized.root, root);
+        let generation = {
+            let mut cache = self
+                .finalized_ancestry
+                .lock()
+                .expect("finalized ancestry cache lock poisoned");
+            if let Some(&descends) = cache.verdicts.get(&key) {
+                return Some(descends);
+            }
+            cache.generation
+        };
+        let verdict = judge();
+        if let Some(descends) = verdict {
+            let mut cache = self
+                .finalized_ancestry
+                .lock()
+                .expect("finalized ancestry cache lock poisoned");
+            if cache.generation == generation {
+                cache.verdicts.put(key, descends);
+            }
+        }
+        verdict
+    }
+
+    /// Forgets every settled finalized-ancestry verdict, and keeps any walk
+    /// under way from storing the one it settles. Called after every commit
+    /// that deletes or replaces a `LiveChain` row.
+    fn forget_finalized_ancestry(&self) {
+        let mut cache = self
+            .finalized_ancestry
+            .lock()
+            .expect("finalized ancestry cache lock poisoned");
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.verdicts.clear();
     }
 
     /// The slot below which every verified sidecar has been pruned
@@ -8687,12 +8902,13 @@ impl Store {
     }
 
     /// The highest beacon `MetaData` sequence number recorded by
-    /// [`Self::set_p2p_metadata_seq_number`]. `None` until one was, including
-    /// in a directory written before the row existed.
+    /// [`Self::raise_p2p_metadata_seq_number`]. `None` until one was,
+    /// including in a directory written before the row existed.
     ///
-    /// Read and written by the P2P actor, so a failed read, or a row that
-    /// does not decode, is an error for it to log and do without, never a
-    /// panic.
+    /// A failed read, or a row that does not decode
+    /// ([`Error::CorruptMetadata`]), is an error and never `None`: the P2P
+    /// layer refuses to start on one, since a start that took it for nothing
+    /// recorded would serve a number below one peers may hold.
     pub fn p2p_metadata_seq_number(&self) -> Result<Option<u64>, Error> {
         let view = self.backend.begin_read()?;
         let decode = |bytes: &[u8]| u64::from_ssz_bytes(bytes).ok();
@@ -8704,14 +8920,27 @@ impl Store {
     }
 
     /// Record `seq_number` as the highest beacon `MetaData` sequence number
-    /// served, replacing the last one. A failed write leaves the last
-    /// recorded number in place.
-    pub fn set_p2p_metadata_seq_number(&self, seq_number: u64) -> Result<(), Error> {
-        let mut batch = self.backend.begin_write()?;
-        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), seq_number.to_ssz())];
-        batch.put_batch(Table::Metadata, entries)?;
-        batch.commit()?;
-        Ok(())
+    /// served.
+    ///
+    /// Never lowers the row: a number at or below the recorded one leaves it
+    /// as it is, so a restart always starts above the highest number served.
+    /// A row that cannot be read, or does not decode, is the error
+    /// [`Self::p2p_metadata_seq_number`] gives and is left as it is, never
+    /// written over. Writes only when the number rises, and a failed write
+    /// leaves the last recorded number in place. One writer (the P2P actor,
+    /// and its startup before it), so the read and the write need no lock
+    /// between them.
+    pub fn raise_p2p_metadata_seq_number(&self, seq_number: u64) -> Result<(), Error> {
+        match self.p2p_metadata_seq_number()? {
+            Some(recorded) if recorded >= seq_number => Ok(()),
+            _ => {
+                let mut batch = self.backend.begin_write()?;
+                let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), seq_number.to_ssz())];
+                batch.put_batch(Table::Metadata, entries)?;
+                batch.commit()?;
+                Ok(())
+            }
+        }
     }
 
     /// An SSZ `u64` metadata row that may be absent.
@@ -9328,20 +9557,92 @@ mod tests {
         let store = beacon_test_store(Arc::clone(&backend));
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
 
-        store.set_p2p_metadata_seq_number(7).expect("writes");
-        store.set_p2p_metadata_seq_number(8).expect("writes");
+        store.raise_p2p_metadata_seq_number(7).expect("writes");
+        store.raise_p2p_metadata_seq_number(8).expect("writes");
 
         let reopened = beacon_test_store(Arc::clone(&backend));
         assert_eq!(reopened.p2p_metadata_seq_number().expect("reads"), Some(8));
 
-        let mut batch = backend.begin_write().expect("write batch");
-        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), vec![1, 2, 3])];
-        batch.put_batch(Table::Metadata, entries).expect("put");
-        batch.commit().expect("commit");
+        write_metadata_seq_number_row(&backend, vec![1, 2, 3]);
         assert!(matches!(
             reopened.p2p_metadata_seq_number(),
             Err(Error::CorruptMetadata(_))
         ));
+    }
+
+    /// Writes `bytes` as the `MetaData` sequence number row, as no `Store`
+    /// method would.
+    fn write_metadata_seq_number_row(backend: &Arc<dyn StorageBackend>, bytes: Vec<u8>) {
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(KEY_P2P_METADATA_SEQ_NUMBER.to_vec(), bytes)];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+    }
+
+    /// The `MetaData` sequence number row as it is stored, decoded or not.
+    fn metadata_seq_number_row(backend: &Arc<dyn StorageBackend>) -> Option<Vec<u8>> {
+        let view = backend.begin_read().expect("read view");
+        view.get(Table::Metadata, KEY_P2P_METADATA_SEQ_NUMBER)
+            .expect("reads")
+    }
+
+    /// The recorded `MetaData` sequence number only ever rises: a lower
+    /// number, or the same one, leaves it as it is, at the top of the range
+    /// too, so a restart never starts below a number already served.
+    #[test]
+    fn a_lower_metadata_seq_number_never_lowers_the_record() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+
+        store.raise_p2p_metadata_seq_number(9).expect("writes");
+        store
+            .raise_p2p_metadata_seq_number(3)
+            .expect("a lower number is no error");
+        store
+            .raise_p2p_metadata_seq_number(0)
+            .expect("a lower number is no error");
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(9));
+        store
+            .raise_p2p_metadata_seq_number(9)
+            .expect("the same number is no error");
+        assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(9));
+
+        store
+            .raise_p2p_metadata_seq_number(u64::MAX)
+            .expect("writes");
+        store
+            .raise_p2p_metadata_seq_number(u64::MAX)
+            .expect("the top again is no error");
+        store
+            .raise_p2p_metadata_seq_number(10)
+            .expect("a lower number is no error");
+        assert_eq!(
+            store.p2p_metadata_seq_number().expect("reads"),
+            Some(u64::MAX)
+        );
+    }
+
+    /// A row that does not decode is refused by the write as by the read, and
+    /// kept byte for byte: writing over it would take whatever it held for
+    /// nothing recorded, and a later start could serve a number below one
+    /// peers hold.
+    #[test]
+    fn a_corrupt_metadata_seq_number_row_is_refused_and_kept() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_test_store(Arc::clone(&backend));
+        let corrupt = vec![1, 2, 3];
+        write_metadata_seq_number_row(&backend, corrupt.clone());
+
+        assert!(matches!(
+            store.p2p_metadata_seq_number(),
+            Err(Error::CorruptMetadata("p2p_metadata_seq_number"))
+        ));
+        for seq_number in [0, 1, u64::MAX] {
+            assert!(matches!(
+                store.raise_p2p_metadata_seq_number(seq_number),
+                Err(Error::CorruptMetadata("p2p_metadata_seq_number"))
+            ));
+            assert_eq!(metadata_seq_number_row(&backend), Some(corrupt.clone()));
+        }
     }
 
     /// What a restart does: the `Store` and the database it held are closed,
@@ -13120,9 +13421,11 @@ mod tests {
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(filled.gas_limit_schedule, scheduled.gas_limit_schedule);
 
-        // An empty schedule (mainnet's) is written as a row too, so every
-        // later resume finds it rather than adding it again.
-        let unscheduled = Store::from_db_state(beacon_directory(Config::mainnet()))
+        // An empty schedule is written as a row too, so every later resume
+        // finds it rather than adding it again.
+        let mut empty = Config::mainnet();
+        empty.gas_limit_schedule = Default::default();
+        let unscheduled = Store::from_db_state(beacon_directory(empty))
             .unwrap()
             .unwrap();
         let (filled, missing) = unscheduled.fill_missing_config_keys(&scheduled);
@@ -13419,9 +13722,8 @@ mod tests {
         );
     }
 
-    /// Mainnet's configuration with gloas starting at `epoch`. Mainnet itself
-    /// does not schedule gloas, and the envelope planner serves nothing
-    /// before the fork.
+    /// Mainnet's configuration with gloas starting at `epoch` instead of
+    /// mainnet's own. The envelope planner serves nothing before the fork.
     fn gloas_config_from(epoch: u64) -> Config {
         Config {
             gloas_fork_epoch: epoch,
@@ -13846,11 +14148,13 @@ mod tests {
             .collect();
         assert_eq!(slots, vec![first_gloas, first_gloas + 1, first_gloas + 2]);
 
-        // Mainnet schedules no gloas: every window is before the fork.
+        // A chain that schedules no gloas: every window is before the fork.
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH;
         let unscheduled = Store::init_beacon(
             Arc::new(InMemoryBackend::new()),
             0,
-            Config::mainnet(),
+            config,
             H256::ZERO,
             Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
             0,
@@ -14410,6 +14714,186 @@ mod tests {
 
         assert_eq!(store.live_chain_entry(&indexed), Some((11, parent)));
         assert_eq!(store.live_chain_entry(&H256::repeat_byte(4)), None);
+    }
+
+    /// The walk by point reads finds the first block at or below the slot,
+    /// stops where a row is missing (with the block's slot when a block is
+    /// stored, read off its block row when it has no summary), and ends as
+    /// broken, rather than looping or answering, where a parent link does not
+    /// go down in slot or a row does not decode.
+    #[test]
+    fn the_live_chain_walk_stops_where_a_link_does_not_go_down() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(Arc::clone(&backend));
+        let [genesis, middle, tip, parked, unknown] = [1, 2, 3, 4, 5].map(H256::repeat_byte);
+        for (root, slot, parent) in [
+            (genesis, 0, H256::ZERO),
+            (middle, 4, genesis),
+            (tip, 9, middle),
+        ] {
+            store
+                .insert_signed_block(root, beacon_test_block(slot, parent))
+                .expect("insert block");
+        }
+        assert_eq!(
+            store.live_chain_ancestor(tip, 9),
+            LiveChainAncestor::Found(tip)
+        );
+        assert_eq!(
+            store.live_chain_ancestor(tip, 8),
+            LiveChainAncestor::Found(middle)
+        );
+        assert_eq!(
+            store.live_chain_ancestor(tip, 0),
+            LiveChainAncestor::Found(genesis)
+        );
+
+        store
+            .insert_pending_block(parked, beacon_test_block(7, middle))
+            .expect("insert pending block");
+        assert_eq!(
+            store.live_chain_ancestor(parked, 0),
+            LiveChainAncestor::Missing {
+                root: parked,
+                slot: Some(7)
+            }
+        );
+        assert_eq!(
+            store.live_chain_ancestor(unknown, 0),
+            LiveChainAncestor::Missing {
+                root: unknown,
+                slot: None
+            }
+        );
+
+        // Two blocks naming each other as parent, and one naming itself.
+        let [up, down, looped] = [6, 7, 8].map(H256::repeat_byte);
+        for (root, slot, parent) in [(down, 10, up), (up, 12, down), (looped, 5, looped)] {
+            store
+                .insert_signed_block(root, beacon_test_block(slot, parent))
+                .expect("insert block");
+        }
+        assert_eq!(
+            store.live_chain_ancestor(up, 0),
+            LiveChainAncestor::Broken(up)
+        );
+        assert_eq!(
+            store.live_chain_ancestor(looped, 0),
+            LiveChainAncestor::Broken(looped)
+        );
+
+        // A row that is not a root.
+        let mut batch = backend.begin_write().expect("write batch");
+        let corrupt = vec![(encode_slot_root_key(4, &middle), vec![0xff; 3])];
+        batch.put_batch(Table::LiveChain, corrupt).expect("put row");
+        batch.commit().expect("commit");
+        assert_eq!(
+            store.live_chain_ancestor(tip, 0),
+            LiveChainAncestor::Broken(middle)
+        );
+    }
+
+    /// A settled finalized-ancestry verdict is answered again without
+    /// judging, under the same checkpoint only; an unsettled one is never
+    /// kept; and a `LiveChain` row deleted (by root or by finality pruning)
+    /// or replaced forgets every kept verdict.
+    #[test]
+    fn a_settled_finalized_ancestry_is_kept_until_a_live_chain_row_goes() {
+        let mut store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let finalized = BeaconCheckpoint {
+            epoch: 1,
+            root: H256::repeat_byte(0xf0),
+        };
+        let [root, unsettled] = [1, 2].map(H256::repeat_byte);
+        let judged = std::cell::Cell::new(0);
+        let ask = |store: &Store, checkpoint: BeaconCheckpoint, root, verdict: Option<bool>| {
+            store.settled_finalized_ancestry(checkpoint, root, || {
+                judged.set(judged.get() + 1);
+                verdict
+            })
+        };
+
+        assert_eq!(ask(&store, finalized, root, Some(true)), Some(true));
+        assert_eq!(ask(&store, finalized, root, Some(false)), Some(true));
+        assert_eq!(judged.get(), 1, "the second answer came from the cache");
+        let next = BeaconCheckpoint {
+            epoch: 2,
+            ..finalized
+        };
+        assert_eq!(ask(&store, next, root, Some(false)), Some(false));
+        assert_eq!(judged.get(), 2, "another checkpoint is another question");
+        assert_eq!(ask(&store, finalized, unsettled, None), None);
+        assert_eq!(ask(&store, finalized, unsettled, None), None);
+        assert_eq!(judged.get(), 4, "an unsettled verdict is never kept");
+
+        let forgets: [&dyn Fn(&mut Store); 3] = [
+            &|store| store.insert_live_chain_entry(9, root, H256::ZERO),
+            &|store| store.delete_live_chain_entries(&[(9, root)]),
+            &|store| {
+                store.insert_live_chain_entry(9, root, H256::ZERO);
+                assert_eq!(store.prune_live_chain(10).expect("prune"), 1);
+            },
+        ];
+        for forget in forgets {
+            assert_eq!(ask(&store, finalized, root, Some(true)), Some(true));
+            let before = judged.get();
+            forget(&mut store);
+            assert_eq!(ask(&store, finalized, root, Some(true)), Some(true));
+            assert_eq!(
+                judged.get(),
+                before + 1,
+                "the row change forgot the verdict"
+            );
+        }
+    }
+
+    /// The cache keeps at most its capacity, dropping the least recently
+    /// used verdict first, and keeps no verdict whose judgment a `LiveChain`
+    /// delete overlapped, since the judgment may have read the deleted row.
+    #[test]
+    fn the_finalized_ancestry_cache_is_bounded_and_skips_judgments_a_delete_overlapped() {
+        let store = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let finalized = BeaconCheckpoint {
+            epoch: 1,
+            root: H256::repeat_byte(0xf0),
+        };
+        let nth = |n: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            H256(bytes)
+        };
+        let judged = std::cell::Cell::new(0);
+        let ask = |root| {
+            store.settled_finalized_ancestry(finalized, root, || {
+                judged.set(judged.get() + 1);
+                Some(true)
+            })
+        };
+
+        for n in 0..=FINALIZED_ANCESTRY_CACHE_CAPACITY {
+            assert_eq!(ask(nth(n)), Some(true));
+        }
+        assert_eq!(
+            store.finalized_ancestry.lock().unwrap().verdicts.len(),
+            FINALIZED_ANCESTRY_CACHE_CAPACITY
+        );
+        let before = judged.get();
+        assert_eq!(ask(nth(FINALIZED_ANCESTRY_CACHE_CAPACITY)), Some(true));
+        assert_eq!(judged.get(), before, "the newest verdict is kept");
+        assert_eq!(ask(nth(0)), Some(true));
+        assert_eq!(judged.get(), before + 1, "the oldest verdict was dropped");
+
+        // The chain actor deletes a row, on its own clone, while the walk runs.
+        let overlapped = H256::repeat_byte(0xee);
+        let mut actor = store.clone();
+        let verdict = store.settled_finalized_ancestry(finalized, overlapped, || {
+            actor.delete_live_chain_entries(&[(9, overlapped)]);
+            Some(true)
+        });
+        assert_eq!(verdict, Some(true), "the judgment is still answered");
+        let before = judged.get();
+        assert_eq!(ask(overlapped), Some(true));
+        assert_eq!(judged.get(), before + 1, "but it was not kept");
     }
 
     /// Only a read that finds a state spends the pace: a refused root does
@@ -15497,10 +15981,12 @@ mod tests {
                 .put_data_column_sidecar(slot, &root, 0, sidecar_bytes(slot as u8))
                 .unwrap();
         }
-        let found = range_ssz(&store, 1, 3, &[0], usize::MAX);
-        assert_eq!(found.len(), 2, "the range is half open: [1, 3)");
-        assert_eq!(found[0], sidecar_bytes(1));
-        assert_eq!(found[1], sidecar_bytes(2));
+        let found = range_ssz(&store, 1, 2, &[0], usize::MAX);
+        assert_eq!(
+            found,
+            vec![sidecar_bytes(1), sidecar_bytes(2)],
+            "slot 2 is in the window and slot 3 is not"
+        );
     }
 
     #[test]
@@ -15516,7 +16002,7 @@ mod tests {
                 .unwrap();
         }
 
-        let found = range_ssz(&store, 9, 10, &[2, 1, 2], usize::MAX);
+        let found = range_ssz(&store, 9, 9, &[2, 1, 2], usize::MAX);
 
         // Columns 0 and 3 must not appear at all, and the requested ones come
         // back ascending and once each, whatever order and repeats asked.
@@ -15557,7 +16043,7 @@ mod tests {
             .put_data_column_sidecar(9, &sibling_root, 1, sidecar_bytes(0xbb))
             .unwrap();
 
-        let found = range_ssz(&store, 9, 10, &[1], usize::MAX);
+        let found = range_ssz(&store, 9, 9, &[1], usize::MAX);
         assert_eq!(found, vec![sidecar_bytes(0xaa)]);
     }
 
@@ -15624,18 +16110,18 @@ mod tests {
 
         let served = |store: &Store, start, end| range_ssz(store, start, end, &[0], usize::MAX);
         assert_eq!(
-            served(&store, 1, 5),
+            served(&store, 1, 4),
             vec![sidecar_bytes(2), sidecar_bytes(3)]
         );
         // Slot 1 alone, its successor at slot 2 past the window.
-        assert!(served(&store, 1, 2).is_empty());
-        assert_eq!(served(&store, 2, 3), vec![sidecar_bytes(2)]);
-        assert!(served(&store, 4, 5).is_empty(), "an EMPTY head");
+        assert!(served(&store, 1, 1).is_empty());
+        assert_eq!(served(&store, 2, 2), vec![sidecar_bytes(2)]);
+        assert!(served(&store, 4, 4).is_empty(), "an EMPTY head");
 
         store.set_head_payload_status(head_4, PayloadStatus::Full);
-        assert_eq!(served(&store, 4, 5), vec![sidecar_bytes(4)]);
+        assert_eq!(served(&store, 4, 4), vec![sidecar_bytes(4)]);
         assert_eq!(
-            served(&store, 1, 5),
+            served(&store, 1, 4),
             vec![sidecar_bytes(2), sidecar_bytes(3), sidecar_bytes(4)]
         );
     }
@@ -15676,7 +16162,7 @@ mod tests {
             .put_data_column_sidecar(last_before + 1, &first_gloas, 0, sidecar_bytes(2))
             .unwrap();
 
-        let found = range_ssz(&store, last_before, last_before + 2, &[0], usize::MAX);
+        let found = range_ssz(&store, last_before, last_before + 1, &[0], usize::MAX);
         assert_eq!(found, vec![sidecar_bytes(1)]);
     }
 
@@ -15721,7 +16207,7 @@ mod tests {
             batch.commit().unwrap();
         };
         let assert_both_refused = |store: &Store, case: &str| {
-            match store.canonical_data_column_sidecars(1, 4, &[0], usize::MAX) {
+            match store.canonical_data_column_sidecars(1, 3, &[0], usize::MAX) {
                 Err(Error::CorruptBlock(root)) => assert_eq!(root, damaged, "{case}"),
                 Err(other) => panic!("{case}: not the damaged block: {other:?}"),
                 Ok(_) => panic!("{case}: the damaged block row was planned"),
@@ -15800,7 +16286,7 @@ mod tests {
                 .unwrap();
         }
         store.set_head_payload_status(old_head, PayloadStatus::Full);
-        let served = |store: &Store| range_ssz(store, 1, 3, &[0], usize::MAX);
+        let served = |store: &Store| range_ssz(store, 1, 2, &[0], usize::MAX);
         let old_branch = vec![sidecar_bytes(1), sidecar_bytes(2)];
         assert_eq!(served(&store), old_branch);
 
@@ -15903,7 +16389,7 @@ mod tests {
         }));
 
         assert_eq!(
-            range_ssz(&store, 1, 3, &[0], usize::MAX),
+            range_ssz(&store, 1, 2, &[0], usize::MAX),
             vec![sidecar_bytes(1), sidecar_bytes(3)]
         );
         assert!(
@@ -15973,7 +16459,7 @@ mod tests {
             .expect("move the head");
         reselect_a(&store, PayloadStatus::Full);
         assert_eq!(
-            range_ssz(&store, 1, 2, &[0], usize::MAX),
+            range_ssz(&store, 1, 1, &[0], usize::MAX),
             vec![sidecar_bytes(1)]
         );
         assert!(backend.hook.lock().unwrap().is_none(), "reselected");
@@ -16111,7 +16597,7 @@ mod tests {
         write_index(3, Some(on_head));
         store.set_head_payload_status(head, PayloadStatus::Empty);
         assert!(canonical_envelopes(&store, 2, 3).is_empty());
-        assert!(range_ssz(&store, 2, 4, &[0], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 2, 3, &[0], usize::MAX).is_empty());
 
         // One that builds on another payload does not take it off a FULL
         // head, and is not served itself.
@@ -16119,17 +16605,17 @@ mod tests {
         store.set_head_payload_status(head, PayloadStatus::Full);
         assert_eq!(canonical_envelopes(&store, 2, 3), vec![test_envelope(head)]);
         assert_eq!(
-            range_ssz(&store, 2, 4, &[0], usize::MAX),
+            range_ssz(&store, 2, 3, &[0], usize::MAX),
             vec![sidecar_bytes(2)]
         );
         assert!(canonical_envelopes(&store, 3, 3).is_empty());
-        assert!(range_ssz(&store, 3, 4, &[0], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 3, 3, &[0], usize::MAX).is_empty());
 
         // The head's own row missing: slot 1 ends the window with no
         // successor, and is not the head.
         write_index(2, None);
         assert!(canonical_envelopes(&store, 1, 1).is_empty());
-        assert!(range_ssz(&store, 1, 2, &[0], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 1, 1, &[0], usize::MAX).is_empty());
     }
 
     /// Every sidecar of a [`StoredDataColumns`] answer, bytes only.
@@ -16165,7 +16651,7 @@ mod tests {
 
         // Five lookups planned (columns 1 to 5), at most three can be stored.
         let mut answer = store
-            .canonical_data_column_sidecars(9, 10, &[1, 2, 3, 4, 5], usize::MAX)
+            .canonical_data_column_sidecars(9, 9, &[1, 2, 3, 4, 5], usize::MAX)
             .unwrap();
         assert_eq!(answer.remaining(), 5);
         // A row written after the plan is still served: the plan names keys,
@@ -16192,10 +16678,10 @@ mod tests {
         // The limit counts sidecars served, not lookups: the misses before
         // it do not spend it.
         assert_eq!(
-            range_ssz(&store, 9, 10, &[0, 1, 2, 3, 4, 5], 2),
+            range_ssz(&store, 9, 9, &[0, 1, 2, 3, 4, 5], 2),
             vec![sidecar_bytes(1), sidecar_bytes(2)]
         );
-        assert!(range_ssz(&store, 9, 10, &[], usize::MAX).is_empty());
+        assert!(range_ssz(&store, 9, 9, &[], usize::MAX).is_empty());
     }
 
     /// A batch holds at most its row bound, makes at most its lookup bound
@@ -16212,7 +16698,7 @@ mod tests {
         }
         let all: Vec<u64> = (0..128).collect();
         let mut answer = store
-            .canonical_data_column_sidecars(9, 10, &all, usize::MAX)
+            .canonical_data_column_sidecars(9, 9, &all, usize::MAX)
             .unwrap();
 
         let indices = |batch: Vec<Result<StoredDataColumn, Error>>| -> Vec<u64> {
@@ -16237,6 +16723,58 @@ mod tests {
         assert!(answer.next_batch(16, 10).is_empty());
     }
 
+    /// A window ending at `u64::MAX` holds that slot. The block there is a
+    /// gloas one only when the fork's first slot is one a `u64` holds: on a
+    /// chain that never schedules gloas, or schedules it at an epoch starting
+    /// past `u64::MAX`, its columns are served though its node is not the FULL
+    /// head, which a gloas block's need.
+    #[test]
+    fn a_column_range_ending_at_the_last_slot_serves_it() {
+        let top = u64::MAX;
+        let store_with = |config: Config, block: &SignedBeaconBlock, status: PayloadStatus| {
+            let mut store = Store::init_beacon(
+                Arc::new(InMemoryBackend::new()),
+                0,
+                config,
+                H256::ZERO,
+                Checkpoint::default(),
+                top - 1,
+            );
+            store
+                .insert_signed_block(H256::ZERO, beacon_test_block(top - 1, H256::ZERO))
+                .expect("insert anchor");
+            let root = make_canonical(&mut store, block.clone());
+            store.set_head_payload_status(root, status);
+            store
+                .put_data_column_sidecar(top, &root, 0, sidecar_bytes(1))
+                .unwrap();
+            store
+        };
+
+        let fulu = fulu_test_block(top, H256::ZERO, H256::repeat_byte(0xcc));
+        let gloas = gloas_bid_block(top, H256::ZERO, H256::ZERO, H256::repeat_byte(1));
+        // The epoch `top` is in, the last one to start at a slot at all.
+        let last_epoch = top / slots_per_epoch();
+        let never = gloas_config_from(ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH);
+        let past_the_end = gloas_config_from(last_epoch + 1);
+        assert!(past_the_end.gloas_fork_epoch < never.gloas_fork_epoch);
+        for store in [
+            store_with(never, &fulu, PayloadStatus::Empty),
+            store_with(past_the_end, &fulu, PayloadStatus::Empty),
+            store_with(gloas_config_from(last_epoch), &gloas, PayloadStatus::Full),
+            store_with(gloas_config_from(0), &gloas, PayloadStatus::Full),
+        ] {
+            for start in [top - 1, top] {
+                assert_eq!(
+                    range_ssz(&store, start, top, &[0], usize::MAX),
+                    vec![sidecar_bytes(1)]
+                );
+            }
+        }
+        let empty_head = store_with(gloas_config_from(last_epoch), &gloas, PayloadStatus::Empty);
+        assert!(range_ssz(&empty_head, top, top, &[0], usize::MAX).is_empty());
+    }
+
     /// `take` hands the rest of the answer over and leaves an exhausted one,
     /// so a caller can read it elsewhere and put back what is left.
     #[test]
@@ -16247,7 +16785,7 @@ mod tests {
             .put_data_column_sidecar(9, &root, 4, sidecar_bytes(4))
             .unwrap();
         let mut answer = store
-            .canonical_data_column_sidecars(9, 10, &[4], usize::MAX)
+            .canonical_data_column_sidecars(9, 9, &[4], usize::MAX)
             .unwrap();
         let mut taken = answer.take_remaining();
         assert!(answer.is_exhausted());
@@ -16768,15 +17306,16 @@ mod tests {
         set_finalized(&store, finalized_root, finalized_slot);
 
         let pruned = store.prune_finalized_states().expect("prune");
-        assert_eq!(pruned, Some(0..2 * interval));
+        assert_eq!(pruned, Some(1..2 * interval));
         assert_eq!(
             store.get_metadata::<u64>(KEY_STATES_PRUNED_BELOW),
             2 * interval
         );
 
-        // The deleted rows are gone, from both tables.
+        // The deleted rows are gone, from both tables, but not the genesis
+        // state, which is kept for good.
         let b = backend.as_ref();
-        assert!(!has_state_row(b, Table::States, 0, &genesis_root));
+        assert!(has_state_row(b, Table::States, 0, &genesis_root));
         assert!(!has_state_row(b, Table::States, 100, &old));
         assert!(!has_state_row(b, Table::StateDiffs, 101, &junk_diff));
         assert!(has_state_row(
@@ -16821,7 +17360,7 @@ mod tests {
         set_finalized(&store, first, first_slot);
         assert_eq!(
             store.prune_finalized_states().expect("prune"),
-            Some(0..2 * interval)
+            Some(1..2 * interval)
         );
         // Unchanged finality: the watermark answers without a second delete.
         assert_eq!(store.prune_finalized_states().expect("prune"), None);
@@ -16850,6 +17389,73 @@ mod tests {
             reopened.prune_finalized_states().expect("prune"),
             Some(5 * interval..6 * interval)
         );
+    }
+
+    /// A directory anchored at genesis keeps its genesis block and state
+    /// however far finality moves: every prune deletes the finalized intervals
+    /// below it but leaves slot 0 alone. Read back through a reopened store,
+    /// whose empty cache sends both reads to the tables.
+    #[test]
+    fn finality_never_prunes_the_genesis_block_or_state() {
+        let interval = ForkName::Lean.snapshot_interval();
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend.clone(),
+            State::from_genesis(1_000, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let genesis_root = store.head().expect("head");
+        let genesis_state = store
+            .get_state(&genesis_root)
+            .expect("get")
+            .expect("genesis state")
+            .to_ssz();
+        let genesis_block = store
+            .get_signed_block(&genesis_root)
+            .expect("get")
+            .expect("genesis block")
+            .to_ssz();
+
+        // Finality moves three times, each move past another interval, through
+        // the call site lean prunes from. The last one is also far enough past
+        // the proof retention window for block proofs to be pruned from slot 0.
+        let last_slot = 25 * interval;
+        assert!(last_slot > BLOCK_PROOF_PRUNING_RANGE + 2 * interval + 1);
+        let finalized = [
+            (root(1), 2 * interval + 1),
+            (root(2), 5 * interval + 7),
+            (root(3), last_slot),
+        ];
+        for (block_root, slot) in finalized {
+            seed_lean_snapshot(backend.as_ref(), block_root, slot);
+            store.set_metadata(KEY_HEAD, &block_root);
+            set_finalized(&store, block_root, slot);
+            store.prune_old_data().expect("prune");
+        }
+        assert_eq!(store.states_pruned_below().expect("watermark"), last_slot);
+        drop(store);
+
+        let reopened = Store::from_db_state(backend.clone())
+            .expect("restore store")
+            .expect("store exists");
+        // The prunes did run: the first finalized block's state and proof are
+        // gone.
+        assert!(reopened.get_state(&root(1)).expect("get").is_none());
+        assert!(!has_block_proof(
+            backend.as_ref(),
+            2 * interval + 1,
+            &root(1)
+        ));
+        let state = reopened
+            .get_state(&genesis_root)
+            .expect("get")
+            .expect("the genesis state is kept");
+        assert_eq!(state.to_ssz(), genesis_state);
+        let block = reopened
+            .get_signed_block(&genesis_root)
+            .expect("get")
+            .expect("the genesis block is kept");
+        assert_eq!(block.to_ssz(), genesis_block);
     }
 
     /// `insert_state` only queues its write, so finality can move past a state
@@ -16896,7 +17502,7 @@ mod tests {
         let _ = done_rx.recv_timeout(std::time::Duration::from_millis(500));
         drop(resume);
         let pruned = prune.join().expect("prune thread");
-        assert_eq!(pruned, Some(0..3 * interval));
+        assert_eq!(pruned, Some(1..3 * interval));
         // Dropping the last clone joins the writer, so every write has landed.
         drop(store);
 
@@ -16947,7 +17553,7 @@ mod tests {
         assert!(3 * interval > c_slot);
 
         let pruned = cold.prune_finalized_states().expect("prune");
-        assert_eq!(pruned, Some(0..2 * interval));
+        assert_eq!(pruned, Some(1..2 * interval));
 
         assert!(cold.get_state(&a).expect("get").is_none());
         for (block_root, slot) in [(b, b_slot), (c, c_slot)] {

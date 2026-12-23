@@ -644,9 +644,15 @@ mod tests {
             schedule.digest_at(next)
         };
         assert_eq!(params.next_fork_digest, Some(pointed_at));
-        // Mainnet's wall clock is past fulu and no later fork is defined, so
-        // fulu is the only fork the wire can name.
-        assert_eq!(params.wire.fork, ForkName::Fulu);
+        // The fork is whichever one the wall clock lands in too (fulu until
+        // gloas's epoch 505600, then gloas), so it is not pinned either: it is
+        // the fork the schedule files under the wire's own digest.
+        let entry = schedule
+            .entries()
+            .iter()
+            .find(|entry| entry.digest == params.wire.fork_digest)
+            .expect("the wire's digest is on the schedule");
+        assert_eq!(params.wire.fork, entry.fork);
     }
 
     /// Two node ids sampling the same size select different columns: this is
@@ -746,9 +752,14 @@ mod tests {
         let config = Config::mainnet();
         let fork_id = enr_fork_id(&config, mainnet_gvr(), 419_072);
         assert_eq!(fork_id.fork_digest, [0x8c, 0x9f, 0x62, 0xfe]);
-        // Nothing is scheduled past the last blob-schedule entry.
+        // Past the last blob-schedule entry, gloas is next.
+        assert_eq!(fork_id.next_fork_epoch, 505_600);
+        assert_eq!(fork_id.next_fork_version, config.gloas_fork_version);
+
+        // Nothing is scheduled past gloas.
+        let fork_id = enr_fork_id(&config, mainnet_gvr(), 505_600);
         assert_eq!(fork_id.next_fork_epoch, FAR_FUTURE_EPOCH);
-        assert_eq!(fork_id.next_fork_version, config.fulu_fork_version);
+        assert_eq!(fork_id.next_fork_version, config.gloas_fork_version);
     }
 
     #[test]

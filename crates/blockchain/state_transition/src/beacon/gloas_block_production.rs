@@ -473,7 +473,8 @@ pub struct GloasBidBlockInputs {
 
 impl Operations {
     /// The four lists in a gloas body's progressive containers, attester
-    /// slashings converted to gloas's `AttesterSlashing`.
+    /// slashings converted to gloas's `AttesterSlashing`. Fails when a list is
+    /// past its limit.
     fn into_gloas_lists(
         self,
     ) -> Result<(

@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/validator/beacon_committee_selections loses the json_only layer, so a request whose Accept refuses JSON gets the JSON 501 rather than a 406
+# Invariant: API-007
+# Expect: beacon::validator::tests::an_accept_refusing_json_is_a_406
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..54db2b96 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -97,7 +97,7 @@ pub(crate) fn routes() -> Router<Store> {
+         )
+         .route(
+             "/eth/v1/validator/beacon_committee_selections",
+-            post(post_beacon_committee_selections).route_layer(json_answer()),
++            post(post_beacon_committee_selections),
+         )
+         .route(
+             "/eth/v1/validator/sync_committee_selections",

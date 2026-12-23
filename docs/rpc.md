@@ -21,13 +21,42 @@ carry. Roots are serialized as `0x`-prefixed hex strings on both.
 | `--api-port` | `5052` | API server port |
 | `--metrics-port` | `5054` | Metrics & debug server port |
 
-If `--api-port` and `--metrics-port` are equal, all routers are merged onto a single port.
+If `--api-port` and `--metrics-port` are equal, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind.
 
 Both servers speak HTTP/1.1, and HTTP/2 over cleartext (`h2c`) to a client
 that opens with HTTP/2's preface (prior knowledge, e.g. `curl
 --http2-prior-knowledge`); there is no TLS and no `Upgrade: h2c`. Every
 accepted connection has `TCP_NODELAY` set, so a small answer is not held back
 by Nagle's algorithm waiting for the client's delayed ACK.
+
+### Wiring
+
+Both sub-commands bind from one site in `run_node` (`bin/ethlambda/src/main.rs`),
+which picks the API router by `Store::chain()`, never by sub-command, so the
+surface and the data behind it cannot disagree: a lean store gets
+`start_rpc_server` (`/lean/v0`), a beacon store `start_beacon_rpc_server` (the
+Beacon API, `crates/net/rpc/src/beacon/`, one file per endpoint group). Both are
+handed the DB-backed, anchored `Store` the `P2PServer` already holds and a clone
+of the `SyncStatusController` the chain actor writes to. The lean arm also takes
+the `AggregatorController` and the `EventBus`. The beacon arm takes no
+`AggregatorController`, since a follower has no aggregator duty to toggle, but
+takes the same `EventBus` (for `/eth/v1/events`), shares its `FeeRecipients` map
+with the chain actor (which reads it to publish `payload_attributes`, from the
+same preparation `produceBlockV3`/`V4` use, `ethlambda_blockchain::payload_attributes`),
+and takes the P2P actor's `RpcToP2PRef` (`crates/net/api`), the one path by
+which the HTTP API publishes on the beacon wire: `POST /eth/v2/beacon/pool/attestations`,
+for one, validates a validator client's attestations and publishes them through
+it, as every endpoint that gossips does.
+
+The two API routers are never merged: serving the lean handlers off a beacon
+store would answer lean questions with beacon data, or panic the request, which
+is what a beacon node's `/lean/v0` did before it had a surface of its own.
+`start_http_servers(config, api_router, shutdown)` takes the API router as an
+`Option`; `None` serves only the metrics and debug routers, on `--metrics-port`,
+and leaves `--api-port` unbound. No startup path passes `None` any more.
+`crates/net/rpc/tests/http_servers.rs` pins both halves: with no API router,
+metrics and debug answer and a `/lean/v0` path is a `404`; the beacon router
+answers `/eth/v1` and is a `404` on `/lean/v0`.
 
 ### What the servers trust
 
@@ -155,7 +184,7 @@ SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: applicati
 
 ### `GET /lean/v0/blocks/finalized`
 
-SSZ-encoded `SignedBlock` at the latest finalized checkpoint. The genesis/anchor block has no stored signature, so a placeholder blank proof is synthesized and the endpoint still returns `200`. Returns `404` only in the rare case where a non-genesis finalized block's signature has been pruned below the finalized boundary and can no longer be served.
+SSZ-encoded `SignedBlock` at the latest finalized checkpoint, or JSON when the `Accept` header names `application/json`. SSZ stays the default, the opposite of the Beacon API's, deliberately: `bin/ethlambda/src/checkpoint_sync.rs` and other clients' lean checkpoint sync read these bytes and may send no `Accept` at all, so moving the default would break every one of them. The same holds for `/lean/v0/states/finalized`, which is SSZ only, and the lean surface's JSON keeps bare integers (see [Encoding](#encoding) for the Beacon API's). The genesis/anchor block has no stored signature, so a placeholder blank proof is synthesized and the endpoint still returns `200`. Returns `404` only in the rare case where a non-genesis finalized block's signature has been pruned below the finalized boundary and can no longer be served.
 
 ### `GET /lean/v0/checkpoints/justified`
 
@@ -290,7 +319,7 @@ curl -X POST http://127.0.0.1:5052/lean/v0/admin/aggregator \
 | `400` | Missing/malformed body, missing `enabled`, or `enabled` not a JSON boolean (integers `0`/`1` and strings are rejected) |
 | `503` | Aggregator controller not wired (does not occur in normal `main.rs` boot) |
 
-> **Note:** Runtime toggles do **not** resubscribe gossip subnets, which are frozen at startup. A standby aggregator should boot with `--is-aggregator=true` (so subscriptions are in place), then use this endpoint to rotate duties. See the CLAUDE.md "Runtime Aggregator Toggle" notes for the operational model.
+> **Note:** `--is-aggregator` only seeds the initial value. A toggle lives in process memory and is not persisted: a restart is back at the flag's value. A toggle does **not** resubscribe gossip subnets either; those are computed once at startup and subscribed by `build_swarm`, so switching aggregation on aggregates only the subnets the node already subscribes to. A node booted with `--is-aggregator=false` holds only its own validators' committee subnets, without the `--aggregate-subnet-ids` subnets (or the subnet-0 fallback) an aggregator boot adds, so turning it on later gives it no extra subnets to aggregate, and a node with no validators nothing at all. Standby aggregators therefore boot with `--is-aggregator=true`, so the subscriptions are in place, and rotate duties through this endpoint. At least one node must hold the role for the chain to justify and finalize (see [Slots and Intervals](./slots_and_intervals.md#interval-1-vote-propagation) and [Architecture](./architecture.md)).
 
 ## Beacon API Server (`:5052`, on `ethlambda beacon`)
 
@@ -353,7 +382,7 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/validator/duties/sync/{epoch}` | JSON | Sync committee seats for the given indices, up to the wall clock's current period plus one |
 | `POST` | `/eth/v1/validator/liveness/{epoch}` | JSON | Whether this node saw each validator act in the epoch (doppelganger protection) |
 | `POST` | `/eth/v1/validator/duties/ptc/{epoch}` | JSON | Payload timeliness committee seats for the given indices (gloas) |
-| `GET` | `/eth/v1/validator/attestation_data` | JSON | What to attest to at `slot` |
+| `GET` | `/eth/v1/validator/attestation_data` | JSON or SSZ | What to attest to at `slot` |
 | `GET` | `/eth/v1/validator/payload_attestation_data` | JSON or SSZ | What a committee member signs for `slot` (gloas) |
 | `POST` | `/eth/v2/beacon/pool/attestations` | *(status only)* | Validate and gossip `SingleAttestation`s (JSON or SSZ body) |
 | `GET` | `/eth/v2/beacon/pool/attestations` | JSON | The pool's best aggregate per data and committee, by `?slot` and `?committee_index`, versioned (see below) |
@@ -363,7 +392,7 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `GET`, `POST` | `/eth/v1/beacon/pool/bls_to_execution_changes` | JSON | The pool's `SignedBLSToExecutionChange`s; POST takes an array |
 | `POST` | `/eth/v1/beacon/pool/payload_attestations` | *(status only)* | Validate, pool and gossip `PayloadAttestationMessage`s (gloas; JSON or SSZ body) |
 | `GET` | `/eth/v1/beacon/pool/payload_attestations` | JSON / SSZ | The pool's votes as aggregated `PayloadAttestation`s (gloas) |
-| `POST` | `/eth/v1/validator/beacon_committee_subscriptions` | *(status only)* | Aggregators' entries join their committee's subnet, for at most the epochs duties are served for; every entry's known validator counts as attached, for validator custody |
+| `POST` | `/eth/v1/validator/beacon_committee_subscriptions` | *(status only)* | Aggregators' entries join their committee's subnet, for at most the epochs duties are served for; every entry's validator counts as attached, for validator custody; an unknown validator is a `400` for the whole request |
 | `GET` | `/eth/v2/validator/aggregate_attestation` | JSON or SSZ | The pooled votes for a data root and committee, aggregated |
 | `POST` | `/eth/v1/validator/beacon_committee_selections` | *(status only)* | Distributed-validator middleware's endpoint: always `501` |
 | `POST` | `/eth/v1/validator/sync_committee_selections` | *(status only)* | Distributed-validator middleware's endpoint: always `501` |
@@ -381,9 +410,9 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/beacon/execution_payload_bids` | *(status only)* | Validate, pool and gossip a builder's `SignedExecutionPayloadBid` (gloas; JSON or SSZ body) |
 | `POST` | `/eth/v1/validator/proposer_preferences` | *(status only)* | Validate, cache and gossip `SignedProposerPreferences` (gloas; JSON or SSZ body) |
 | `POST` | `/eth/v1/validator/builder_preferences` | *(status only)* | Forward each entry's `BuilderPreferencesRequest` to the builder its `url` names (gloas and heze; JSON or SSZ body; see [Builder preferences](#builder-preferences)) |
-| `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root`, versioned `gloas` |
+| `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root` (each at most once, `slot` an unsigned decimal; else a `400`), versioned `gloas` |
 | `POST` | `/eth/v1/beacon/states/{state_id}/builders` | JSON | The gloas builder registry, filtered by id and status |
-| `GET` | `/eth/v1/beacon/states/{state_id}/ptc` | JSON / SSZ | The payload timeliness committee of `?slot` (default: the state's slot), from the state's `ptc_window`; a slot before gloas or outside the window is a `400` |
+| `GET` | `/eth/v1/beacon/states/{state_id}/ptc` | JSON / SSZ | The payload timeliness committee of `?slot` (default: the state's slot), from the state's `ptc_window`; a slot before gloas or outside the window, or one that is not an unsigned decimal named once, is a `400` |
 | `GET` | `/eth/v1/beacon/states/{state_id}/builder_pending_payments` | JSON / SSZ | The gloas state's `builder_pending_payments`, versioned |
 | `GET` | `/eth/v1/beacon/states/{state_id}/builder_pending_withdrawals` | JSON / SSZ | The gloas state's `builder_pending_withdrawals`, versioned |
 | `POST` | `/eth/v1/validator/prepare_beacon_proposer` | *(status only)* | Record each known validator's fee recipient for block production (see below), and that it is attached, for validator custody |
@@ -419,7 +448,10 @@ the chain actor writes, so no request waits on the actor.
   request and evicted with the shuffling), so a request costs what it names
   rather than a walk over every committee; a validator named twice has one
   duty, and the duties are listed by slot, committee and position. An empty
-  list of indices is a `400`, here and for sync duties and liveness. Gloas
+  list of indices, or an index the head state's registry does not hold, is a
+  `400`, here and for sync duties, liveness and PTC duties. An epoch in the
+  path and every index in the body is an unsigned decimal: a sign (`+1`), a
+  space or anything past `u64::MAX` is a `400`. Gloas
   epochs are served like fulu ones: gloas keeps fulu's `proposer_lookahead` and
   `upgrade_to_gloas` carries it over, so a fulu head already answers proposer
   duties (v1 and v2) for the first gloas epoch, and a gloas head answers from
@@ -465,9 +497,13 @@ the chain actor writes, so no request waits on the actor.
   on such a node, from records a run with an execution client left: a
   persisted `INVALID` verdict or one that cannot be read, or a pre-gloas
   block's `NOT_VALIDATED` one (a restart puts such a block in the unfinalized
-  window back in the optimistic set). A query without a `slot`, or with a value
-  that is not an unsigned integer, is a `400` in the Beacon API's
-  `{code, message}` shape. A node with no head block yet answers `503`.
+  window back in the optimistic set). A query without a `slot`, or naming
+  `slot` or `committee_index` twice, empty or as anything but an unsigned
+  decimal (a sign, `%2B` included, or a space), is a `400` in the Beacon API's
+  `{code, message}` shape. A node with no head block yet answers `503`. The
+  answer is `{data}` as JSON, or the SSZ `AttestationData` on `Accept:
+  application/octet-stream` with `Eth-Consensus-Version` naming the slot's
+  fork; an `Accept` refusing both is a `406`, before any other check.
   Those checks need no state and run first. The answer is computed on a
   blocking thread, since a slot in an epoch the head has not reached advances
   the head state across the boundary, and every validator client asks for the
@@ -522,8 +558,11 @@ the chain actor writes, so no request waits on the actor.
   custody by the attached validators' effective balance once an epoch, and
   forgets a validator not named again for two epochs (see
   [Validator custody](./beacon_wire.md#validator-custody)). An index the head
-  state's registry does not hold is skipped, silently, so the record never
-  grows past the registry with indices a caller made up.
+  state's registry does not hold is a `400` for the whole request, judged
+  before anything is recorded or joined: unlike `prepare_beacon_proposer`'s,
+  the endpoint's specification has no rule accepting an unknown validator, and
+  an aggregator's entry for one would otherwise join a subnet for a duty no
+  validator has.
 
   How long a subscription holds is bounded: the subnet is the one the entry's
   own slot names, but the node stays on it until at most the last slot of the
@@ -646,7 +685,9 @@ the chain actor writes, so no request waits on the actor.
   asks once its slot has started, and a block further ahead would be ignored on
   gossip anyway.
 
-  **The builder path** is taken only when `--builder` is set, the proposer
+  **The builder path** (`beacon/builder_flow/`: bid checks, circuit breaker,
+  boost-factor choice; registrations are forwarded by `beacon/registrations.rs`
+  through the client in `beacon/builder_client/`) is taken only when `--builder` is set, the proposer
   registered through this node (`register_validator`, remembered for two
   epochs after it was last sent), and the circuit breaker is quiet: it keeps
   the builder out while the node is syncing, the head is optimistic, finality
@@ -795,7 +836,7 @@ the chain actor writes, so no request waits on the actor.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
-  post-state as it is (consensus-specs v1.7.0-beta.5; no `process_*` and no
+  post-state as it is (consensus-specs v1.7.1; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
   before its BLS checks), pools the operation and gossips it on the topic. The
   rules apply under an electra, fulu or gloas head. An attester slashing's JSON
@@ -804,16 +845,16 @@ the chain actor writes, so no request waits on the actor.
   rejected operation is a `400`. `bls_to_execution_changes` takes an array: on
   partial failure the response is a `400` listing the failures by index, and
   the valid entries are still pooled and published.
-- **EIP-8560** (temporarily disable attester slashings, part of gloas since
-  consensus-specs v1.7.1; on unless the node runs with `--disable-eip-8560`, see
-  [spec_deviations.md](./spec_deviations.md#eip-8560-enforced-as-specified-with-an-off-switch))
+- **EIP-8560** (temporarily disable attester slashings; on unless the node runs
+  with `--disable-eip-8560`, see
+  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas))
   changes three routes from `GLOAS_FORK_EPOCH` on:
-  - `POST pool/attester_slashings`, once the wall clock (with gossip's 500 ms
-    disparity allowance) has reached the fork, answers `400` with `attester
-    slashing refused: ignore: attester_slashings_disabled` before anything else:
-    an attester slashing already pooled is refused too, rather than answered
-    `200`, and nothing is pooled, gossiped, emitted or given to fork choice.
-    `GET` still lists what the pool held before the fork.
+  - `POST pool/attester_slashings`, from the moment gossip ignores one (500 ms
+    before the fork on the wall clock), answers `400` with `attester slashing
+    refused: ignore: attester_slashings_disabled` before anything else: an attester
+    slashing already pooled is refused too, rather than answered `200`, and nothing is
+    pooled, gossiped, emitted or given to fork choice. `GET` still lists what
+    the pool held before the fork.
   - Block production (`produceBlockV3` and `V4`) packs no attester slashing
     into a block whose slot is at or past the fork, whatever the pool holds.
   - `POST beacon/blocks` refuses a block at or past the fork that carries an
@@ -825,7 +866,7 @@ the chain actor writes, so no request waits on the actor.
 
 A gloas proposer signs two things on their own, the block and the envelope that
 reveals its payload, and this node serves both halves for a block it builds
-itself. It may instead build on a builder's bid it holds in the shared builder
+itself (`beacon/gloas_proposal.rs`: `produceBlockV4` and the envelope endpoints). It may instead build on a builder's bid it holds in the shared builder
 market (see [Builder market](#builder-market)); then the builder, not this node,
 reveals the payload. The builder-API path (a bid requested from a builder's URL
 through the `BuilderConfig`'s `builders` entries) is not implemented yet
@@ -1014,15 +1055,36 @@ message accepted from either side is seen by both.
   `500` when the network actor is down.
 - **`POST /eth/v1/validator/proposer_preferences`** takes a list of
   `SignedProposerPreferences` (at most `(MIN_SEED_LOOKAHEAD + 1) *
-  SLOTS_PER_EPOCH`, 64 on mainnet), as a JSON array or an SSZ list.
-  `Eth-Consensus-Version` is optional and may be `fulu` or `gloas`. Validator
+  SLOTS_PER_EPOCH`, 64 on mainnet), as a JSON array or an SSZ list, a JSON
+  entry read strictly (see
+  [Admission and bounds](#admission-and-bounds)
+  below). `Eth-Consensus-Version` is required (a missing one is a `400`) and
+  may be `fulu` or `gloas`. It and then `Content-Type` are judged on the
+  headers before any of the body is read, so a body past the size limit is a
+  `400` or `415` for them rather than a `413`. Validator
   clients name `gloas` even during the epoch before the fork (the fork of the
   preference's slot); `fulu` is accepted as leniency towards one that names its
   wall clock's fork. Each entry runs the gossip rules in order; an entry already
   cached, identical, succeeds without a republish, including one gossip cached
   while this copy was being validated. Accepted entries are cached
-  (the first per `(proposal slot, dependent root)` wins) and gossiped. If any
-  entry fails the answer is `400`
+  (the first per `(proposal slot, dependent root)` wins) and gossiped; an
+  entry whose publish the network actor does not take is taken back out of
+  the cache (only if the cache still holds that very message) and fails, so
+  a retry is published rather than answered as cached. Requests submitting
+  preferences under the same `(proposal slot, dependent root)` take turns at
+  caching them and handing them to the network actor, an entry at a time
+  (validation runs outside the turns), and every check of whether an
+  entry is already cached waits for a turn under way at its key to end (at
+  most two seconds, else the entry fails with a message to retry), so a
+  request never answers as cached preferences whose publish could still fail
+  and be taken back. The gossip rules' own already-seen check does not wait,
+  so a request racing a handoff that then fails can get `ignore:
+  already_seen` for that entry once the turn has ended, or the message to
+  retry while it outlasts the wait. An unresolved or failed handoff alone
+  never justifies a cached `200`: once a failed one has taken the preferences
+  back, a request that waited answers `200` only by publishing them itself,
+  or once a later successful handoff or gossip has cached the identical
+  message. If any entry fails the answer is `400`
   `{code, message, failures: [{index, message}]}` and the others were still
   published. The endpoint is not gated on the sync status. A node whose
   dependent block is unknown answers `ignore: unknown_block` for that entry.
@@ -1176,15 +1238,16 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
 ### Payload timeliness committee
 
 - **`POST /eth/v1/validator/duties/ptc/{epoch}`** takes a JSON array of quoted
-  validator indices (an empty array, a bad index or a repeated one is a `400`)
-  and answers
+  validator indices (an empty array, a bad index or a repeated one is a `400`,
+  and so is an index the head state's registry does not hold, before an epoch
+  without a committee is answered) and answers
   `{dependent_root, execution_optimistic, data: [{pubkey, validator_index,
   slot}]}`: one duty per validator, the first slot of the epoch whose committee
-  seats it. An index with no seat, or unknown, gets none. The epoch may be at
+  seats it. An index with no seat gets none. The epoch may be at
   most one past the later of the head state's and the wall clock's epoch (else
   `400`). An epoch before the gloas fork answers `200` with an empty `data`, so
   a client can ask every epoch. A gloas head state answers from its
-  `ptc_window`; an epoch the head has not caught up to, or the first gloas epoch
+  `ptc_window` (`helpers::gloas::get_ptc_assignments`); an epoch the head has not caught up to, or the first gloas epoch
   under a fulu head, is answered from a copy of the head state advanced only to
   the first epoch whose window covers it, `epoch - MIN_SEED_LOOKAHEAD` or the
   gloas fork epoch when that is later, crossing the gloas upgrade where it
@@ -1206,7 +1269,9 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   blocking pool under the duty gate (`duty_jobs`), as the other duties are: a
   `503` when it and its queue are full, a malformed body's too. A node that is
   syncing answers `503` before the gate.
-- **`GET /eth/v1/validator/payload_attestation_data?slot=`** answers
+- **`GET /eth/v1/validator/payload_attestation_data?slot=`** takes `slot` as
+  one unsigned decimal, named once (missing, repeated, empty or signed is a
+  `400`), and answers
   `{version: "gloas", data: {beacon_block_root, slot, payload_present,
   blob_data_available}}` as JSON, or the SSZ `PayloadAttestationData` on
   `Accept: application/octet-stream`, with `Eth-Consensus-Version: gloas`. The
@@ -1222,8 +1287,16 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   `blob_data_available` is true when the bid commits to no blobs, the payload is
   verified, or every column this node custodies for the block is stored.
 - **`POST /eth/v1/beacon/pool/payload_attestations`** takes a JSON array of
-  `PayloadAttestationMessage`s; `Eth-Consensus-Version` is optional and must be
-  `gloas` when present. Each message passes the checks gossip applies to a
+  `PayloadAttestationMessage`s or the SSZ `List[PayloadAttestationMessage,
+  PTC_SIZE]`; `Eth-Consensus-Version` is required and must be `gloas` (missing
+  or anything else is a `400`). It and then `Content-Type` are judged on the
+  headers before any of the body is read, so a body past the size limit is a
+  `400` or `415` for them rather than a `413`; the `GET` on the same path is
+  served whatever they say. More than `PTC_SIZE` messages, in either
+  encoding, is a `400` before any is judged or the pool or the ledger is read.
+  A JSON message is read strictly (see
+  [Admission and bounds](#admission-and-bounds)
+  below). Each message passes the checks gossip applies to a
   peer's (the current slot, a known block at the slot, committee membership,
   signature) against a fresh seen-cache. A valid one is pooled and gossiped; one
   already pooled or already published through the API is neither pooled nor
@@ -1232,7 +1305,8 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   it goes out. A rejected one comes back in an `IndexedErrorMessage` (`400`) as
   `{outcome}: {reason}` with its position, and the rest still go out; a
   head-state cache miss is a per-item `ignore: state_unavailable`.
-- **`GET /eth/v1/beacon/pool/payload_attestations?slot=`** answers `{version:
+- **`GET /eth/v1/beacon/pool/payload_attestations?slot=`** (`slot` optional,
+  one unsigned decimal named once when given, else a `400`) answers `{version:
   "gloas", data}` with the pool's votes as the specification's
   `PayloadAttestation`s, those of `slot` only when given: one aggregate per slot
   and `PayloadAttestationData`, a bit per seat of that slot's committee
@@ -1245,8 +1319,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   gate, and the body held under the medium-response gate until sent, a chunk
   the connection still holds included: a `503` when either is full.
 
-The payload attestation pool is shared with P2P, which fills it from accepted
-gossip, so a block this node builds carries the votes its peers sent too.
+The payload attestation pool (one `SharedPayloadAttestationPool`) is shared
+with P2P, which fills it from accepted gossip, so a block this node builds
+carries the votes its peers sent too. The endpoints above are in
+`beacon/ptc.rs`.
 
 A `cl_type: ethlambda` participant in
 [`ethpandaops/ethereum-package`](https://github.com/ethpandaops/ethereum-package)
@@ -1430,9 +1506,17 @@ read from `beacon::preset` and `beacon::constants` rather than typed here:
 `MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`,
 `MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD`, `MAX_BUILDERS_PER_WITHDRAWALS_SWEEP`,
 the four gloas domains (`DOMAIN_BEACON_BUILDER`, `DOMAIN_PTC_ATTESTER`,
-`DOMAIN_PROPOSER_PREFERENCES`, `DOMAIN_BUILDER_DEPOSIT`), the builder
-withdrawal prefix and request types, and the `BUILDER_INDEX_*`,
-`BUILDER_PAYMENT_THRESHOLD_*` and `PAYLOAD_BUILDER_VERSION` constants.
+`DOMAIN_PROPOSER_PREFERENCES`, `DOMAIN_BUILDER_DEPOSIT`), the builder withdrawal
+prefix and request types, and the `BUILDER_INDEX_*`,
+`BUILDER_PAYMENT_THRESHOLD_*` and `PAYLOAD_BUILDER_VERSION` constants. Gloas's
+schedule, timing and churn keys are `Config` fields, so they were already
+reported. Six keys are left out because the specification does not define them:
+`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT` and `TTFB_TIMEOUT`, and the gossip
+size bounds that were gloas preset keys until v1.7.1 gave the lists they follow
+from a limit (`MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE`,
+`MAX_ATTESTER_SLASHING_SIZE`, `MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE`). Domain
+types and withdrawal prefixes are `0x`-prefixed hex;
+`VERSIONED_HASH_VERSION_KZG` is a decimal, as lighthouse reports it.
 
 Heze's `MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` and
 `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD` are both `"1024"` in the
@@ -1441,22 +1525,14 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
 consensus-specs `v1.7.2`.
-
-Gloas's schedule, timing and churn keys are `Config` fields, so they were
-already reported. Three keys are left out because the specification does not
-define them (`GAS_LIMIT_ADJUSTMENT_FACTOR`, `RESP_TIMEOUT`, `TTFB_TIMEOUT`),
-and so are gloas's `MAX_*_SIZE` preset keys, which bound gossip message sizes
-the node does not run on. Domain types, withdrawal prefixes and request types
-are `0x`-prefixed hex; `VERSIONED_HASH_VERSION_KZG` remains the decimal string
-`"1"`, as lighthouse reports it.
 `GENESIS_TIME` is absent: `/eth/v1/beacon/genesis` reports it.
 `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261) is a list of `{"EPOCH", "GAS_LIMIT"}`
 entries with quoted values, ascending by epoch, as `BLOB_SCHEDULE` is and as
 lighthouse reports it, and `[]` on a network that schedules nothing (lighthouse
 leaves the key out while gloas is unscheduled). Validator clients, this one's
-included, take their default gas limit from it. The data directory stores it,
-in a row of its own; a directory written before that row existed takes the
-network `config.yaml`'s on its next start.
+included, take their default gas limit from it. The data directory stores it, in
+a row of its own; a directory written before that row existed takes the network
+`config.yaml`'s on its next start.
 
 The configuration keys come from the `Config` the data directory was
 initialized with. Some of them (the custody and subnet counts, the
@@ -1531,7 +1607,13 @@ another branch still describes one chain.
 Only an imported block is served, by these routes and by every other taking a
 `block_id`. A block that waits for its parent or its data columns is stored,
 but no state transition has run on it, so its root is a `404` until it is
-imported.
+imported. A handler given a block root by its caller therefore reads the block
+through `Store::get_admitted_block` (or `blocks::load`/`blocks::locate` in
+`beacon/blocks.rs`), never `Store::get_signed_block`: a parked block has the
+same `BlockHeaders` row an imported one has, and `get_signed_block` would hand
+it out. (The envelope publish's wait for its block reads `get_signed_block`
+together with the block's post-state, which only an import writes, so it cannot
+find a parked block either.)
 
 `GET /eth/v2/beacon/blocks/{block_id}` with `Accept:
 application/octet-stream` serves the block's SSZ as it is stored, never
@@ -1683,8 +1765,11 @@ responses carries `execution_optimistic` or `finalized`.
 
 **`finality_update`** and **`optimistic_update`** are the latest of the canonical
 chain, held in memory in both encodings. A request picks one and is answered
-with those bytes: no storage read, no hashing, no encoding. Both follow a
-reorg. A `404` until there is one; there is no finality update while the
+with those bytes: no storage read, no hashing, no encoding. The two handlers
+take nothing of the store but its `LatestLightClientHandle`
+(`Store::latest_light_client`, one `ArcSwap` over the pair of updates, each
+`Bytes` encoded once when collected), so they can reach neither storage nor an
+admission gate; keep it that way. Both follow a reorg. A `404` until there is one; there is no finality update while the
 finalized block itself is not stored, for the first epochs after a checkpoint
 sync.
 
@@ -1732,7 +1817,10 @@ epoch 412672 and `0x8c9f62fe` from 419072, never the version's own
 What the consensus layer paid, in Gwei, as quoted decimals, negative for a
 penalty. Execution fees, builder payments and withdrawals are not part of it.
 JSON only, in the usual `{"execution_optimistic", "finalized", "data"}`; those
-two flags are read for each response, never kept with the amounts.
+two flags are read for each response, never kept with the amounts. The amounts
+are shared through `RewardCache` (`beacon/rewards.rs`, on
+`coalesce::SharedCache`), keyed by block root (an epoch's accounting also by the
+slot its state is advanced to) and kept whole, never per filter.
 
 **`blocks/{block_id}`** replays the block on its parent's post-state and reports
 what each kind of operation credited the proposer, and their `total`. The answer
@@ -1946,12 +2034,53 @@ filter is a `400` before any state is loaded, and more than 64 ids in a
 `GET .../validators` query is a `414` (`POST` takes any number). Every Beacon
 route that serves SSZ answers an `Accept` that refuses both JSON and SSZ with
 a `406`, and every route that answers JSON only (the state, block, header,
-config, genesis, node, debug and pool `GET`s, and `POST .../validators` and
-`.../builders`) answers one that refuses JSON (`application/octet-stream`
-alone, `application/json;q=0`) with a `406` too. The `POST`s reading a JSON
-body (`validators`, `validator_balances`, `validator_identities`, `builders`)
-answer a `Content-Type` other than `application/json` (any letter case) with
-a `415`.
+config, genesis, node, debug and pool `GET`s, `POST .../validators` and
+`.../builders`, and the validator duty routes: proposer, attester, sync and
+PTC duties, liveness and the two selection routes) answers one that refuses
+JSON (`application/octet-stream` alone, `application/json;q=0`) with a `406`
+too. A media range's weight is its first `q` parameter, read as RFC 9110
+(12.4.2) writes a `qvalue` (`0` or `1`, then at most three decimals, nothing
+above `1`); one written any other way (`q=2`, `q=+0.5`, `q=1e0`, `q=abc`,
+`q =0`, a bare `q`) weighs its range `0`, a refusal of the types it names,
+never the default `1`. The header is split into ranges at `,`, and a range
+into its parameters at `;`, only outside a quoted string (RFC 9110, 5.6.4,
+`\` escaping the character after it inside one), so a quoted parameter value
+holding either (`profile="a;q=0,b"`) is one value, never a weight or another
+range; a quoted string left open weighs the range it opens in `0`, and
+nothing after it is read as a range. On the validator routes (`/eth/v1/validator/...`) these
+checks guard each method's own route, so a method a path does not serve is a
+`405`, whatever the request's `Accept` and `Content-Type`.
+Committee subscriptions and `prepare_beacon_proposer` answer a `200` with no
+body, so they serve whatever `Accept` names. The `POST`s reading a JSON body
+(`validators`, `validator_balances`, `validator_identities`, `builders`, and
+the attester, sync and PTC duties, liveness, committee subscriptions and
+`prepare_beacon_proposer`) answer a `Content-Type` other than
+`application/json` (any letter case) with a `415`, as every route choosing
+between JSON and SSZ by `Content-Type` answers one naming neither, and all of
+them answer a request naming `Content-Type` on more than one field line with a
+`415` too, whatever the lines say; judged on the headers
+before the body is read, so a body past the size limit is a `415` too rather
+than a `413` (as it is on `POST /eth/v1/beacon/pool/payload_attestations` and
+`POST /eth/v1/validator/proposer_preferences`, which judge
+`Eth-Consensus-Version` first, a `400`); and a body that is not JSON of the request's shape with a `400`
+in the same `{code, message}` shape, never a bare-text `422`. Committee
+subscriptions and `prepare_beacon_proposer`, and a JSON body of
+`POST /eth/v1/beacon/pool/payload_attestations` or
+`POST /eth/v1/validator/proposer_preferences`, read each entry, and the
+`data` or `message` object inside it, from a JSON object only (one written as
+an array of its members is a `400`), with every member named once (a member
+named twice is a `400`, whether the entry defines it or not; a member the
+entry does not define is otherwise ignored, its value not looked into); every
+number in them as a quoted unsigned decimal (a sign, padding or a bare number
+is a `400`); and every root, signature and fee recipient as `0x` and exactly
+the hex digits of its width (64, 192 and 40; either case; a missing prefix,
+padding or another length is a `400`). The attester, sync and PTC duty, liveness, committee
+subscription and `prepare_beacon_proposer` bodies, and a JSON body of
+`POST /eth/v1/beacon/pool/payload_attestations` or
+`POST /eth/v1/validator/proposer_preferences`, are read as text first: one
+that is not UTF-8 (RFC 8259, section 8.1) is a `400` that does not quote it,
+its bytes in a member the request does not define included, which a JSON
+parser reading bytes skips without checking them.
 
 ### Submissions
 
@@ -1988,6 +2117,13 @@ gossip fills the pool between that check and the insert, the submission is
 published but not pooled, which is logged; a retry of such an attestation,
 aggregate or operation pools it without publishing it again (an operation's
 retry is a `503` while the pool still has no room).
+Proposer preferences are cached before their publish is handed over, since
+the network actor reads them there, so requests submitting preferences under
+one `(proposal slot, dependent root)` take turns at caching and handing them
+over: no request answers an entry as cached while a turn at its key is
+under way, and a publish that failed is taken back before the next turn
+begins. Validation runs outside the turns, so a slow one (a
+checkpoint state to advance) holds no other request.
 `pool/attester_slashings`,
 `execution_payload_bids` and `pool/payload_attestations` require
 `Eth-Consensus-Version`, as the Beacon API specifies.
@@ -2007,7 +2143,11 @@ IP and the multiaddrs are empty until IP voting supplies one. `metadata` is the
 `syncnets` and `seq_number` follow the sync committee subnets a validator client
 asks for. That `seq_number` versions `MetaData` alone: the p2p specification
 counts it separately from the ENR's `seq`. A data directory's first start
-serves `0`, and each later start one past the last number it served (see
+serves `0`, and each later start one past the last number it served, staying at
+`u64::MAX` once there rather than wrapping. A start that cannot read or write
+that number (a storage error, or a row that does not decode) refuses to start,
+leaving the row as it was, rather than serve a number peers may hold above it
+(see
 [The MetaData sequence number](./beacon_wire.md#the-metadata-sequence-number)).
 `metadata.custody_group_count` is `MetaData` v3's: the count the node started
 with, or higher once validator custody has raised it at runtime. The ENR's

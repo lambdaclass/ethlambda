@@ -1208,7 +1208,7 @@ fn placeholder_pending_deposit(validator: &Validator, amount: Gwei) -> electra::
 /// gloas (`crate::beacon::containers::gloas::PendingDeposits`). Neither has a
 /// slice, so it is reached only through `push_pending_deposit` and
 /// `take_pending_deposits`/`set_pending_deposits`. The other two are the
-/// bounded `SszList` on electra and fulu and EIP-7688's unbounded
+/// bounded `SszList` on electra and fulu and EIP-7688's
 /// [`libssz_types::ProgressiveList`] on gloas, which both deref to `[T]`, so
 /// their slice views serve all three forks. Either way one match per method
 /// covers every fork, rather than a gloas copy of every caller.

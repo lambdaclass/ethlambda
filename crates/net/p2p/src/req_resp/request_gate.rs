@@ -15,14 +15,15 @@
 //! sees it: a request that waits here has no stream and no response timer
 //! yet, so the wait does not count against libp2p's timeout.
 //!
-//! The queue has no size bound. Its producers bound it: every fetch path
-//! dedupes by root and retries on a ladder, and a request waits only behind
-//! two that each end within libp2p's timeouts. The one case they do not
-//! bound, a peer that answers pings but lets one protocol's streams time out
-//! (the lifecycle never closes it), is closed by time instead: the adapter
-//! takes out, through [`RequestGate::expire`] or when its turn comes, a
-//! request that has waited its protocol's response timeout and fails it back
-//! as a timeout, which every caller already retries on.
+//! The queue is bounded in time and in size. In time: the adapter takes out,
+//! through [`RequestGate::expire`] or when its turn comes, a request that has
+//! waited its protocol's response timeout, and fails it back as a timeout,
+//! which every caller already retries on. That ends the queue to a peer that
+//! answers pings, so is never closed for silence, but lets one protocol's
+//! streams time out. In size: a lane holds at most [`MAX_WAITING_PER_LANE`]
+//! waiting requests, and one past that is handed straight back
+//! ([`Admission::Full`]) and failed the same way. Honest traffic stays far
+//! below it, since every fetch path dedupes by root and retries on a ladder.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -33,6 +34,15 @@ use crate::{ReqRespProtocol, RequestId};
 /// The most requests this node has open with one peer on one protocol
 /// (consensus-specs' `MAX_CONCURRENT_REQUESTS`).
 pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 2;
+
+/// The most requests waiting for a place with one peer on one protocol, so
+/// that no producer can grow a lane without limit while its peer stalls.
+///
+/// Column lookups by root are the one producer that queues in practice, one
+/// request per held block root per custodian, and a request waits no longer
+/// than its response timeout: a lane that reaches this is one whose peer is
+/// not keeping up, and the request is better asked of another.
+pub(crate) const MAX_WAITING_PER_LANE: usize = 256;
 
 /// A protocol as the cap counts it: its versions together.
 ///
@@ -100,6 +110,9 @@ pub(crate) enum Admission<T> {
     /// It waits for a place. [`RequestGate::finished`] hands it back when one
     /// frees, or [`RequestGate::peer_left`] when its peer goes first.
     Queued,
+    /// No place was free and [`MAX_WAITING_PER_LANE`] requests wait already:
+    /// the request is not held, and the caller fails it.
+    Full(T),
 }
 
 /// One peer's requests on one protocol.
@@ -136,8 +149,9 @@ impl<T> Default for RequestGate<T> {
 }
 
 impl<T> RequestGate<T> {
-    /// Take request `id` for `peer` on `protocol`: give it a place, or queue
-    /// it behind the requests already waiting.
+    /// Take request `id` for `peer` on `protocol`: give it a place, queue it
+    /// behind the requests already waiting, or hand it back when as many wait
+    /// as may.
     pub(crate) fn admit(
         &mut self,
         peer: PeerId,
@@ -156,6 +170,9 @@ impl<T> RequestGate<T> {
         if lane.open.len() < MAX_CONCURRENT_REQUESTS {
             lane.open.insert(id);
             return Admission::Send(item);
+        }
+        if lane.waiting.len() >= MAX_WAITING_PER_LANE {
+            return Admission::Full(item);
         }
         lane.waiting.push_back(Waiting { id, item });
         Admission::Queued
@@ -203,24 +220,31 @@ impl<T> RequestGate<T> {
 
     /// Take out every waiting request `expired` picks, with its peer, oldest
     /// first within each peer and protocol. They had no place, so no place
-    /// frees: a lane with requests waiting has both its places taken.
+    /// frees. `expired` is asked once of each waiting request, and a lane left
+    /// with nothing open or waiting is forgotten.
     pub(crate) fn expire(
         &mut self,
         mut expired: impl FnMut(&T) -> bool,
     ) -> Vec<(PeerId, Waiting<T>)> {
         let mut out = Vec::new();
-        for (peer, lanes) in &mut self.lanes {
-            for lane in lanes.values_mut() {
-                if !lane.waiting.iter().any(|waiting| expired(&waiting.item)) {
-                    continue;
+        self.lanes.retain(|peer, lanes| {
+            lanes.retain(|_, lane| {
+                // One turn of the queue: what stays goes to the back in the
+                // order it came off the front, so the order is kept.
+                for _ in 0..lane.waiting.len() {
+                    let Some(waiting) = lane.waiting.pop_front() else {
+                        break;
+                    };
+                    if expired(&waiting.item) {
+                        out.push((*peer, waiting));
+                    } else {
+                        lane.waiting.push_back(waiting);
+                    }
                 }
-                let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut lane.waiting)
-                    .into_iter()
-                    .partition(|waiting| expired(&waiting.item));
-                lane.waiting = kept.into();
-                out.extend(gone.into_iter().map(|waiting| (*peer, waiting)));
-            }
-        }
+                !(lane.open.is_empty() && lane.waiting.is_empty())
+            });
+            !lanes.is_empty()
+        });
         out
     }
 
@@ -284,10 +308,45 @@ mod tests {
         assert_eq!(gate.open(&peer, COLUMNS), 2);
         assert_eq!(gate.waiting(&peer, COLUMNS), 0);
 
-        // Ending one twice frees one place, not two.
+        // Ending one twice frees one place, not two, whether or not another
+        // waits for it.
         assert!(gate.finished(peer, COLUMNS, id(1)).is_none());
         assert_eq!(gate.open(&peer, COLUMNS), 2);
         queued(gate.admit(peer, COLUMNS, id(4), "d"));
+        assert!(gate.finished(peer, COLUMNS, id(1)).is_none());
+        assert_eq!(gate.open(&peer, COLUMNS), 2);
+        assert_eq!(gate.waiting(&peer, COLUMNS), 1);
+    }
+
+    /// A lane holds at most `MAX_WAITING_PER_LANE` waiting requests: one more
+    /// is handed back and leaves the lane as it was, another protocol's lane
+    /// is not affected, and there is room again once a waiting one goes out.
+    #[test]
+    fn a_full_queue_hands_the_next_request_back() {
+        let mut gate = RequestGate::default();
+        let peer = PeerId::random();
+        let last = (MAX_CONCURRENT_REQUESTS + MAX_WAITING_PER_LANE) as u64;
+        for n in 1..=last {
+            let admission = gate.admit(peer, COLUMNS, id(n), n);
+            assert!(!matches!(admission, Admission::Full(_)), "request {n}");
+        }
+        assert_eq!(gate.waiting(&peer, COLUMNS), MAX_WAITING_PER_LANE);
+
+        for n in [last + 1, last + 2] {
+            let admission = gate.admit(peer, COLUMNS, id(n), n);
+            assert!(
+                matches!(admission, Admission::Full(item) if item == n),
+                "expected request {n} back, got {admission:?}"
+            );
+            assert_eq!(gate.waiting(&peer, COLUMNS), MAX_WAITING_PER_LANE);
+            assert_eq!(gate.open(&peer, COLUMNS), MAX_CONCURRENT_REQUESTS);
+        }
+        sent(gate.admit(peer, CappedProtocol::BlocksByRoot, id(last + 3), 0));
+
+        let next = gate.finished(peer, COLUMNS, id(1)).expect("others wait");
+        assert_eq!(next.id, id(3), "still the oldest first");
+        queued(gate.admit(peer, COLUMNS, id(last + 4), 0));
+        assert_eq!(gate.waiting(&peer, COLUMNS), MAX_WAITING_PER_LANE);
     }
 
     #[test]
@@ -323,24 +382,29 @@ mod tests {
         assert!(gate.lanes.is_empty());
     }
 
-    /// Expiry takes out only the waiting requests it picks, frees no place,
-    /// and leaves the rest waiting in their order.
+    /// Expiry takes out only the waiting requests it picks, asking once of
+    /// each, frees no place, and leaves the rest waiting in their order.
     #[test]
     fn expiry_takes_out_only_what_waited_too_long() {
         let mut gate = RequestGate::default();
         let peer = PeerId::random();
-        for (n, deadline) in [(1, 0), (2, 0), (3, 5), (4, 20), (5, 7)] {
+        for (n, deadline) in [(1, 0), (2, 0), (3, 5), (4, 20), (5, 7), (6, 30)] {
             gate.admit(peer, COLUMNS, id(n), deadline);
         }
-        let gone = gate.expire(|deadline| *deadline <= 10);
+        let mut asked = Vec::new();
+        let gone = gate.expire(|deadline| {
+            asked.push(*deadline);
+            *deadline <= 10
+        });
+        assert_eq!(asked, [5, 20, 7, 30], "once each, oldest first");
         let gone: Vec<_> = gone.into_iter().map(|(at, w)| (at, w.id)).collect();
         assert_eq!(gone, [(peer, id(3)), (peer, id(5))]);
         assert_eq!(gate.open(&peer, COLUMNS), 2);
-        assert_eq!(gate.waiting(&peer, COLUMNS), 1);
-        let next = gate
-            .finished(peer, COLUMNS, id(1))
-            .expect("one still waits");
-        assert_eq!(next.id, id(4));
+        assert_eq!(gate.waiting(&peer, COLUMNS), 2);
+        for (ended, waiting) in [(1, 4), (2, 6)] {
+            let next = gate.finished(peer, COLUMNS, id(ended));
+            assert_eq!(next.map(|w| w.id), Some(id(waiting)));
+        }
         assert!(gate.expire(|_| true).is_empty(), "nothing waits now");
     }
 

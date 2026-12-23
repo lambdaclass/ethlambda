@@ -503,7 +503,7 @@ EIP-8560 adds `attester_slashings_disabled` on both sides: `outcome="ignore"`
 on `kind="attester_slashing"` for every slashing gossiped from
 `GLOAS_FORK_EPOCH` on, and `outcome="reject"` on `kind="beacon_block"` for a
 block at or past that epoch that carries one (see
-[spec_deviations.md](./spec_deviations.md#eip-8560-enforced-as-specified-with-an-off-switch)).
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas)).
 Neither is counted with `--disable-eip-8560`.
 The sync committee topics add `sync_committee_unavailable` (the head
 state's committees cannot answer for the message's period) on the ignore side

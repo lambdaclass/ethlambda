@@ -1217,7 +1217,8 @@ mod tests {
     use crate::beacon::containers::{SignedBeaconBlock, electra, fulu, shared};
     use crate::beacon::fork::ForkName;
     use crate::beacon::gossip::test_support::{
-        GENESIS_TIME, fulu_parent, seen_columns, slot_start_ms, store, store_with_config,
+        GENESIS_TIME, fulu_parent, insert_indexed_block, seen_columns, slot_start_ms, store,
+        store_with_config,
     };
     use crate::beacon::gossip::{IgnoreReason, Outcome, QueueReason, RejectReason};
     use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
@@ -1569,7 +1570,7 @@ mod tests {
         // (slot 0, since the store is finalized at slot 0) at `fork_root`
         // rather than the store's finalized root (`Root::ZERO`): a fork.
         store.insert_live_chain_entry(parent.slot(), parent_root, fork_root);
-        store.insert_live_chain_entry(0, fork_root, fork_root);
+        insert_indexed_block(&mut store, 0, fork_root, fork_root);
 
         let mut card = sidecar(parent.slot() + 1, proposer, 0);
         card.signed_block_header.message.parent_root = parent_root;
@@ -1853,7 +1854,7 @@ mod tests {
             .expect("insert the parent");
         store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
         store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
-        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        insert_indexed_block(&mut store, 0, Root::ZERO, Root::ZERO);
         assert_eq!(
             chain_checks(&store, &authentic, now),
             ChainVerdict::Keep,
@@ -2251,7 +2252,7 @@ mod tests {
         // The parent's own parent is the finalized root (`Root::ZERO`, at
         // slot 0), where the walk stops.
         store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
-        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        insert_indexed_block(&mut store, 0, Root::ZERO, Root::ZERO);
         let config = store.config();
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
@@ -2423,7 +2424,7 @@ mod tests {
         let parent_root = Root::repeat_byte(0xbd);
         let mut store = store_with_parent(&parent, parent_root);
         store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
-        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        insert_indexed_block(&mut store, 0, Root::ZERO, Root::ZERO);
         let config = store.config();
         let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
         let beyond = window_start + preset::proposer_lookahead_length() as Slot;
@@ -2987,7 +2988,7 @@ mod tests {
         // The parent's own parent is the finalized root (`Root::ZERO`, at
         // slot 0), so the finalized-ancestry walk passes.
         store.insert_live_chain_entry(parent.slot(), parent_root, Root::ZERO);
-        store.insert_live_chain_entry(0, Root::ZERO, Root::ZERO);
+        insert_indexed_block(&mut store, 0, Root::ZERO, Root::ZERO);
         let config = store.config();
         let now = slot_start_ms(&store, parent.slot() + 1);
         let all: Vec<u64> = (0..8).collect();

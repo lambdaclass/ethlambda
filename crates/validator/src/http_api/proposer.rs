@@ -50,7 +50,7 @@ use tracing::{info, warn};
 use crate::Error;
 use crate::beacon_node::dto::{encode_hex, parse_pubkey};
 use crate::http_api::KeymanagerContext;
-use crate::http_api::keystores::save_definitions;
+use crate::http_api::keystores::{Utf8Json, Utf8JsonRejection, save_definitions};
 use crate::keys::{ValidatorDefinitions, ValidatorStore};
 use crate::proposer_settings::{
     GRAFFITI_BYTES, SettingChange, fee_recipient_from_text, graffiti_from_text, graffiti_to_text,
@@ -327,10 +327,10 @@ pub async fn get_fee_recipient(
 pub async fn set_fee_recipient(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<ObjectBody<SetFeeRecipientRequest>>, JsonRejection>,
+    body: Result<Utf8Json<ObjectBody<SetFeeRecipientRequest>>, Utf8JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(ObjectBody(request)) = body?;
+    let Utf8Json(ObjectBody(request)) = body?;
     let address = fee_recipient_from_text(&request.ethaddress)
         .map_err(|why| ApiError::BadRequest(format!("ethaddress {why}")))?;
 
@@ -384,10 +384,10 @@ pub async fn get_graffiti(
 pub async fn set_graffiti(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<ObjectBody<SetGraffitiRequest>>, JsonRejection>,
+    body: Result<Utf8Json<ObjectBody<SetGraffitiRequest>>, Utf8JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(ObjectBody(request)) = body?;
+    let Utf8Json(ObjectBody(request)) = body?;
     let Some(graffiti) = graffiti_from_text(&request.graffiti) else {
         return Err(ApiError::BadRequest(format!(
             "graffiti is {} bytes encoded as UTF-8; the field holds {GRAFFITI_BYTES}",
@@ -434,10 +434,10 @@ pub async fn get_gas_limit(
 pub async fn set_gas_limit(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<ObjectBody<SetGasLimitRequest>>, JsonRejection>,
+    body: Result<Utf8Json<ObjectBody<SetGasLimitRequest>>, Utf8JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(ObjectBody(request)) = body?;
+    let Utf8Json(ObjectBody(request)) = body?;
     let gas_limit = parse_uint64("gas_limit", &request.gas_limit)?;
     // Refused as `--gas-limit` refuses it. From gloas this value is signed
     // into the proposer preferences, which cannot be replaced for their
@@ -590,6 +590,31 @@ mod tests {
             None => builder.body(Body::empty()),
         }
         .expect("request")
+    }
+
+    /// [`request`] with a JSON body of raw bytes, which need not be UTF-8.
+    fn request_with_bytes(method: &str, uri: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    /// Stands for bytes that are not UTF-8 in a body built with
+    /// [`with_bytes_not_utf8`].
+    const NOT_UTF8: &str = "<not UTF-8>";
+
+    /// `body`'s JSON text with each [`NOT_UTF8`] string's contents replaced by
+    /// `quoted-back`, which a refusal must not quote, and two bytes that are
+    /// not UTF-8.
+    fn with_bytes_not_utf8(body: &serde_json::Value) -> Vec<u8> {
+        let text = body.to_string();
+        let parts: Vec<&[u8]> = text.split(NOT_UTF8).map(str::as_bytes).collect();
+        assert!(parts.len() > 1, "{text} holds no {NOT_UTF8}");
+        parts.join(&b"quoted-back\xff\xfe"[..])
     }
 
     async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -1461,6 +1486,71 @@ mod tests {
                 let after = (harness.entry(), harness.settings.overrides(&harness.pubkey));
                 assert_eq!(after, before, "{setting}: {body}");
             }
+        }
+    }
+
+    /// A body that is not UTF-8 is a JSON `400` on each setting route that
+    /// does not quote it back and changes nothing, in the definitions file or
+    /// in memory, wherever its bytes sit: in a member the request does not
+    /// define too, which the parser skips unread. With text in their place,
+    /// each request is carried out, and its setting is then deleted for the
+    /// next one.
+    #[tokio::test]
+    async fn a_body_that_is_not_utf8_is_refused_without_changing_settings() {
+        let harness = harness(None);
+        let address = format!("0x{}", "11".repeat(ADDRESS_BYTES));
+        let builder_url = format!("https://builder.example.com/{NOT_UTF8}");
+        let bodies = [
+            (
+                "feerecipient",
+                serde_json::json!({ "ethaddress": address, "note": NOT_UTF8 }),
+            ),
+            (
+                "feerecipient",
+                serde_json::json!({ "ethaddress": address, "note": { "nested": [NOT_UTF8] } }),
+            ),
+            (
+                "graffiti",
+                serde_json::json!({ "graffiti": "hello", "note": NOT_UTF8 }),
+            ),
+            (
+                "gas_limit",
+                serde_json::json!({ "gas_limit": "30000000", "note": NOT_UTF8 }),
+            ),
+            (
+                "builder_config",
+                serde_json::json!({ "builders": [builder(&builder_url)] }),
+            ),
+        ];
+        for (setting, body) in &bodies {
+            let path = uri(&harness.pubkey, setting);
+            let before = (harness.entry(), harness.settings.overrides(&harness.pubkey));
+            let refused = request_with_bytes("POST", &path, with_bytes_not_utf8(body));
+            let (status, answer) = send(&harness.app, refused).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{setting}: {body}: got {answer}"
+            );
+            let message = answer["message"].as_str().expect("a JSON error message");
+            assert!(message.contains("UTF-8"), "{setting}: {body}: {message}");
+            assert!(
+                !message.contains("quoted-back"),
+                "{setting}: {body}: {message}"
+            );
+            let after = (harness.entry(), harness.settings.overrides(&harness.pubkey));
+            assert_eq!(after, before, "{setting}: {body}");
+
+            let text = body.to_string().replace(NOT_UTF8, "quoted-back");
+            let carried_out = request_with_bytes("POST", &path, text.as_bytes().to_vec());
+            let (status, answer) = send(&harness.app, carried_out).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "{setting}: {text}: got {answer}"
+            );
+            let (status, _) = send(&harness.app, request("DELETE", &path, None)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "DELETE {setting}");
         }
     }
 

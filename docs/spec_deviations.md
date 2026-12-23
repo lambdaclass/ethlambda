@@ -599,56 +599,67 @@ processing here even where the specification never reaches the failing check.
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
 
-## EIP-8560: enforced as specified, with an off switch
+## EIP-8560: attester slashings disabled from gloas
 
-EIP-8560 (temporarily disable attester slashings) is part of the pinned
-consensus-specs release: v1.7.1 added it to gloas (#6043), and heze keeps
-gloas's rules. ethlambda follows that text, and the release's vectors run with
-enforcement on:
+EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
+gloas's fork choice, gossip and validator rules in the pinned consensus-specs
+release (since v1.7.1, #6043), which heze keeps. ethlambda enforces it by default. It departs from the
+specification in the order of one check, in having no Izar bound yet, and in
+the opt-out the EIP asks for.
 
-- `on_block` (`specs/gloas/fork-choice.md`) refuses a block whose slot is in
-  an epoch at or past `GLOAS_FORK_EPOCH` and whose body carries an attester
-  slashing. The state transition is unchanged, and an earlier block carrying
-  one still imports, whenever it arrives.
-- `beacon_block` gossip (`specs/gloas/p2p-interface.md`) REJECTs such a block.
-- `attester_slashing` gossip IGNOREs every slashing, ahead of the topic's
-  other rules, once `not is_future_epoch(store, GLOAS_FORK_EPOCH,
-  current_time_ms)`. `is_future_epoch` allows for the gossip clock disparity, so
-  that starts 500 ms ahead of the fork's first slot.
-- Proposers include none (`specs/gloas/validator.md`): block production packs
-  no attester slashing into a gloas or heze block.
-
-The specification lifts the rule at Izar, a fork this build does not have. The
-end bound will go in the two places that hold the start:
-`Store::eip_8560_applies` for blocks and `attester_slashings_disabled`
-(`gossip/operations.rs`) for slashings on their own.
-
-What the specification does not say, or says differently:
-
-- **`--disable-eip-8560`** turns all of it off. The EIP requires such an option;
-  consensus-specs has none. The node then behaves as one that does not
-  implement EIP-8560, including for a block it refused earlier, since no
-  invalid-block record is kept and the block can arrive again. A node running
-  with it forks off a network that enforces EIP-8560 the first time a block
-  carrying an attester slashing is proposed, and says so at `warn` at startup.
-  The setting is per process: it is not stored in the database or in `Config`,
-  and a block imported while enforcement was off stays imported after a
-  restart with it on.
-- **Unknown parent:** the `beacon_block` rule runs right after the seen check,
-  as the specification's does (#6057), before the parent is looked up. A block
-  carrying a slashing whose parent is unknown is REJECTed, not IGNOREd and
-  queued: its body is invalid whatever its parent turns out to be.
-- **A standalone slashing is IGNOREd before it is decoded.** p2p answers without
-  decompressing the message, so one that would not decode is IGNOREd too,
-  where it would otherwise be REJECTed.
-- **The Beacon API and the chain actor hold the rule too.** `POST
-  /eth/v2/beacon/pool/attester_slashings` refuses a slashing with a `400` when
-  gossip would ignore it, before any other check, and `POST
-  /eth/v2/beacon/blocks` refuses a block gossip would reject. The
-  specification leaves `on_attester_slashing` as it is; the chain actor does
-  not run it on a slashing from the wire once `get_current_store_epoch` reaches
-  `GLOAS_FORK_EPOCH`, which is the EIP's own condition, for a slashing that
-  passed gossip before the rule started and was delivered after the fork.
+- **When it applies:** from `GLOAS_FORK_EPOCH` up to, but not including,
+  `IZAR_FORK_EPOCH`. Izar is not scheduled here, so today the end is open. The
+  bound lives in one place, `Store::eip_8560_applies(epoch)`, where the Izar
+  bound will go. A block is subject when its own slot's epoch is at or past
+  `GLOAS_FORK_EPOCH`, whenever it is processed, so a fulu block carrying a
+  slashing still imports after the fork. No clock is read for a block.
+- **A standalone attester slashing** is subject once `is_future_epoch(store,
+  GLOAS_FORK_EPOCH, current_time_ms)` is false, as in the specification's
+  `validate_attester_slashing_gossip`: the wall clock plus
+  `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) has reached the fork's first slot,
+  so the rule starts 500 ms before it. On a chain that is gloas from genesis
+  that is 500 ms before genesis, and nothing is disabled earlier. One function
+  reads it, `gossip::operations::attester_slashings_disabled`, for gossip and
+  the Beacon API's pool alike, when a slashing arrives and again when its
+  checks finish. The chain actor's last guard reads the store's
+  own clock through `get_current_store_epoch`, with no disparity, as the rest
+  of fork choice does: it covers a slashing validated before the rule started
+  and delivered after the fork.
+- **What it changes:**
+  - `on_block` fails for a subject block whose body carries an attester
+    slashing, before the parent lookup and before the state transition, so
+    `on_attester_slashing` never runs for its slashings. The speculative
+    transition that warms the next block's state skips such a block too.
+  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless it was
+    already seen.
+  - Block production packs no attester slashing into a subject block, and
+    `POST /eth/v2/beacon/blocks` refuses one.
+  - `attester_slashing` gossip is IGNOREd before every other rule, decode and
+    the seen records included, is not relayed, and never reaches the pool or
+    fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the
+    slashing with a `400` before any other check, and the chain actor's
+    `on_wire_attester_slashing` drops one as a last guard.
+  - Other operations are unchanged.
+- **The state transition is unchanged.** `state_transition` and gloas's
+  `process_attester_slashing` still process a slashing exactly as the
+  specification writes them; EIP-8560 is enforced around them, in fork
+  choice, gossip, block production and the Beacon API. A block refused by
+  fork choice simply never reaches the transition.
+- **`--disable-eip-8560`** turns all of it off: the node then behaves as one
+  that does not implement EIP-8560, including for a block it refused earlier,
+  since no invalid-block record is kept and the block can arrive again. A node
+  running with it forks off a network that enforces EIP-8560 the first time a
+  block carrying an attester slashing is proposed, and is logged at `warn` at
+  startup. The setting is per process: it is not stored in the database or in
+  `Config`, and a block imported while enforcement was off stays imported after
+  a restart with it on.
+- **Spec tests:** the gossip, fork-choice and sync harnesses
+  (`tests/beacon_spec/{gossip,fork_choice,sync}.rs`) run with enforcement on,
+  as the node does by default.
+- **Order of the block checks:** `beacon_block` gossip runs the rule where the
+  specification does, right after the already-seen check (#6057). `on_block`
+  runs it before it reads the parent's state, where the specification checks
+  the parent first; both orders fail the block, on a different assertion.
 - **Pool:** attester slashings pooled before the fork are not purged; block
   production just stops packing them, and `GET pool/attester_slashings` still
   lists them. The pool drops a slashing only once no validator it names is
@@ -931,6 +942,27 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
 
+## Range answers with something left out are taken
+
+- **The specification:** fulu `p2p-interface.md`,
+  "DataColumnSidecarsByRange": a server MUST include every requested sidecar
+  of each block it includes any of. Gloas `p2p-interface.md`,
+  "ExecutionPayloadEnvelopesByRange": a server answers with the payloads of the
+  chain defined by its head, each of which builds on the one before it.
+- **ethlambda, as a client:** a range answer over its request's count, out of
+  order, carrying a repeated or unrequested item, or naming one block at two
+  slots is refused whole, as the specification allows it none of these. One
+  that leaves out some of a block's requested columns is taken, and so is one
+  whose neighbouring envelopes do not build on one another, which is only
+  logged (`req_resp/envelope_client.rs`, `unlinked_neighbours`).
+- **Why:** an item left out cannot harm this node. Every sidecar and envelope
+  is checked on its own against its block, and what is missing is asked for by
+  root, of other peers. An honest server can leave one out: a column its
+  custody set does not hold yet, or an envelope whose row was deleted after the
+  answer was planned, which this node's own server passes over.
+- **Consequence:** a peer that withholds part of a range costs by-root
+  lookups, not the rest of its answer.
+
 ## `forkchoiceUpdated` for a gloas head
 
 - The head hash follows the head node: `bid.block_hash` for a FULL head,
@@ -986,7 +1018,7 @@ message's slot and the signing domain from the config's fork schedule.
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
   since neither is the sender's fault.
 
-## Sync committee subnets are joined on request, immediately, and advertised in MetaData only
+## Sync committee subnets are joined on request, immediately
 
 - **Specification:** `validator.md` ("Sync committee subnet stability") has a
   validator join its subnets a random 1 to `SYNC_COMMITTEE_SUBNET_COUNT` epochs
@@ -997,11 +1029,13 @@ message's slot and the signing domain from the config's fork schedule.
   `until_epoch` (exclusive) clamped to the end of the next period. The node
   never subscribes without a request, because validating every subnet would
   cost each follower up to `SYNC_COMMITTEE_SIZE` BLS verifications a slot.
-  `syncnets` appears in MetaData, never in the ENR: the served record can be
-  edited at runtime (`discovery::LocalEnrWriter` moves `eth2` at a fork
-  boundary), but nothing writes the subscription set to it yet. Peers
-  therefore find this node's sync subnets by chance, while
-  publishing still reaches the mesh, because a joined subnet is subscribed.
+  What is joined is advertised as the specification asks: MetaData's
+  `syncnets` and the ENR's `syncnets` entry carry the same bits, and
+  `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record
+  whenever a subnet is joined or left, so peers looking for a sync subnet
+  through discovery find this node while it is on it. Only the timing
+  departs: a subnet nobody requested is never joined or advertised ahead of
+  its period.
 - The `sync_committee_contribution_and_proof` topic is the exception: it is
   subscribed under every digest and always validated, and accepted
   contributions are relayed and pooled for block production.

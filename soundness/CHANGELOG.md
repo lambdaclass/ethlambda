@@ -3,13 +3,344 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
-## S2 — Sync contribution submissions
+## S2 — attester slashings disabled from gloas
 
-`API-006` joins S2. Its row is in the `S2 invariants` table under
+`FC-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `Store::eip_8560_applies(epoch)` is the one place that says whether EIP-8560
+  applies: enforcement is on, and the epoch is at or past `GLOAS_FORK_EPOCH`.
+  Blocks ask it with their own slot's epoch.
+- `gossip::operations::attester_slashings_disabled` is the one reading of the
+  clock for a slashing outside a block, shared by the p2p actor, the topic's
+  checks and the Beacon API. It allows `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, as
+  the specification's `is_future_epoch` does. The p2p actor and the Beacon API
+  read it when a slashing arrives and again when its checks finish.
+- The pinned specification is v1.7.1, whose fork choice and gossip vectors
+  include EIP-8560's own, and the spec test harnesses run with enforcement on.
+
+24 tests, twelve patches.
+
+### Evidence
+
+- The 24 tests registered for `FC-001` pass by exact name:
+  `ethlambda-state-transition` 14, `ethlambda-blockchain` 2, `ethlambda-p2p` 3
+  and `ethlambda-rpc` 5.
+- `soundness/planted/run.sh`, given the twelve `FC-001` patches, killed 12 of 12,
+  each with its expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `fc-001-block-gossip-accepts-attester-slashing.patch` | `beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing` |
+| `fc-001-gossip-clock-disparity-dropped.patch` | `beacon::gossip::operations::tests::eip_8560_starts_a_clock_disparity_before_the_fork` |
+| `fc-001-import-accepts-attester-slashing.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-late-gossip-verdict-accepted.patch` | `beacon::verdict::tests::eip_8560_ignores_an_attester_slashing_accepted_after_it_applies` |
+| `fc-001-opt-out-ignored.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-pre-genesis-read-as-gloas.patch` | `beacon::gossip::operations::tests::eip_8560_does_not_apply_before_genesis` |
+| `fc-001-proposal-packs-attester-slashings.patch` | `beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block` |
+| `fc-001-speculation-skips-the-check.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
+| `fc-001-submission-checked-across-the-fork.patch` | `beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork` |
+| `fc-001-submission-not-refused.patch` | `beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check` |
+| `fc-001-topic-read-before-the-rule.patch` | `gossipsub::handler::tests::eip_8560_ignores_the_attester_slashing_topic_before_reading_it` |
+| `fc-001-wire-slashing-reaches-fork-choice.patch` | `tests::a_wire_attester_slashing_is_not_applied_while_eip_8560_applies` |
+
+- The `soundness/` tests pass, 13 of 13: every one of the 289 planted patches
+  is registered once and still applies, none of the earlier 277 rewritten.
+- `soundness-registry check-roadmap`: 35 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 13 enforced
+  invariants.
+- The v1.7.1 beacon spec vectors with enforcement on: 7,928 mainnet and 54,238
+  minimal cases passed, 0 failed.
+- `./soundness/verify.sh --full` has not been recorded with `FC-001` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
+### Remaining limitations
+
+- `FC-001`: the specification ends the rule at `IZAR_FORK_EPOCH`. This build
+  models no izar, so nothing here checks that end. The `--disable-eip-8560`
+  flag is checked as parsed and through the store's setting, not by a test
+  that starts a node with it. `produceBlockV4`'s gloas path is covered through
+  the function it takes its operations from.
+
+## S2 — outbound request cap
+
+`NET-005` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- Every outbound request goes through the swarm adapter, which keeps at most
+  two open per peer and beacon protocol and holds the rest in a queue per peer
+  and protocol. The queue is bounded in time (a request's own response
+  timeout) and in number (`MAX_WAITING_PER_LANE`, 256); a request past either
+  bound is failed back as `Timeout`, so its caller retries as it does on the
+  wire's own timeouts.
+- A request about a stay that waited too long is failed back naming a
+  connection the stay still holds. One whose stay ended first is failed as
+  `ConnectionClosed`, however long it had waited.
+- Four `PEER-003` patches and one `PEER-002` patch were rewritten against the
+  code as it is now. What each plants, and the test it must fail, are
+  unchanged.
+
+### Evidence
+
+- The 17 tests registered for `NET-005` pass by exact name.
+- Each of its 11 patches, applied alone, builds and fails the test its
+  `# Expect:` line names, and so does each of the 5 rewritten ones.
+- The `soundness/` tests pass, 13 of 13: every one of the 277 planted patches
+  is registered once and still applies.
+- `./soundness/verify.sh --full` has not been recorded with `NET-005` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
+### Remaining limitations
+
+- `NET-005`: the cap counts what this node has open by its own reckoning. A
+  request libp2p has timed out here frees its place at once, while the peer may
+  still be working on it. A data column lookup replaced after 8 s leaves its
+  requests to run out their own 10 s, so for that overlap both lookups' requests
+  count against the same peer's two places and its queue. The task that owns the
+  swarm is covered through the functions it calls, not by a test that fills a
+  queue through a running swarm.
+
+## S2 — Gloas schedule defaults
+
+`CFG-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `Config::mainnet()` schedules gloas at epoch 505600, with a
+  `GAS_LIMIT_SCHEDULE` entry of 200M there. It is also what a key a
+  `config.yaml` omits falls back to, so `GLOAS_FORK_EPOCH` and
+  `GAS_LIMIT_SCHEDULE` have defaults of their own: `FAR_FUTURE_EPOCH` and an
+  empty schedule.
+- `Config::lean()` is built over `Config::mainnet()` and sets both itself. The
+  registered test now checks its gloas epoch beside its gas limit schedule.
+- The validator client sets gloas to `FAR_FUTURE_EPOCH` when a beacon node's
+  spec does not name its epoch, rather than keeping its preset's, and refuses
+  an epoch served without its version.
+- `/eth/v1/config/spec` reports the stored gas limit schedule, an empty one as
+  an empty list.
+
+Five tests, four patches.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 33 invariants: full verification
+is pending. These were run on this change:
+
+- The five registered tests by exact name (`cargo test --locked --profile
+  release-fast -p <crate> --lib -- --exact <names>`): `ethlambda-types` 2,
+  `ethlambda-validator` 1 and `ethlambda-rpc` 2 passed, 0 failed.
+- Each patch applied by hand and its expected test run by exact name: 4 of 4
+  built and failed that test.
+
+| Patch | Expected failure |
+|---|---|
+| `cfg-001-absent-gloas-epoch-inherits-mainnet.patch` | `beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets` |
+| `cfg-001-absent-gas-schedule-inherits-mainnet.patch` | `beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets` |
+| `cfg-001-lean-inherits-mainnet-gas-schedule.patch` | `beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets` |
+| `cfg-001-validator-spec-inherits-mainnet-gloas.patch` | `beacon_node::dto::tests::gloas_is_optional_but_its_epoch_needs_its_version` |
+
+- The `soundness/` tests: 13 passed, 0 failed (6 drift guard, 7 unit).
+- `soundness-registry check-roadmap`: 33 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 11 enforced
+  invariants.
+
+## S2 — the genesis block and state outlive finality
+
+`STORE-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
+and its limits under that section's "Remaining limitations".
+
+- `STORE-001`: `Store::prune_finalized_states` deleted `States` and
+  `StateDiffs` from slot 0 on its first call, so a directory anchored at
+  genesis lost its genesis state as soon as finality passed the first
+  snapshot interval, and the Beacon API answered `states/genesis` with a 404
+  (seen on a local orb-devnet-1 run). Every prune now starts at slot 1 at
+  the earliest. The genesis block was never pruned (headers and bodies are
+  kept, and lean's slot-0 block, which has no proof row, is read with an
+  empty proof); the invariant now holds both to it. The prune also refuses
+  an empty range (a cut at or below its start, slot 1 at the earliest), so
+  nothing is flushed for or reported as pruned when there is nothing to
+  delete. The invariant's other half, that a directory anchored at a
+  checkpoint never answers `genesis` with its anchor, is held by the Beacon
+  API's existing `genesis` block and state id tests, now registered, and a
+  patch that resolves `genesis` to the anchor. Five tests, three patches.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 32 invariants: full verification
+is pending. The runs below are on a base older than `API-006` to `API-009`,
+`NET-004`, `PEER-007` and `GOSSIP-001`, with 25 invariants registered.
+
+#### `STORE-001`, at `c4efaad6`
+
+All results are for the commit `c4efaad6c9f4abffec3b8fa544f14253b7701279`,
+which registers the three checkpoint-anchor tests and the third patch.
+
+`soundness/planted/run.sh store-001-genesis-block-proof-not-synthesized.patch
+store-001-state-prune-deletes-slot-zero.patch
+store-001-checkpoint-anchor-answered-as-genesis.patch` ran a green baseline of
+194 registered tests by exact name, the five `STORE-001` tests among them
+(`ethlambda-storage` lib 1 of 1, `ethlambda-rpc` lib 4 of 4), killed all three
+`STORE-001` patches with their expected test, and exited 0:
+
+| Patch | Ran | Failed | Expected failure |
+|---|---|---|---|
+| `store-001-checkpoint-anchor-answered-as-genesis.patch` | 5 | 1 | `shared::block_id::tests::genesis_is_refused_on_a_checkpoint_synced_store` |
+| `store-001-genesis-block-proof-not-synthesized.patch` | 5 | 1 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+| `store-001-state-prune-deletes-slot-zero.patch` | 5 | 2 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+
+On the same commit, the `soundness/` tests passed (7 unit, 6 drift guard),
+and `soundness-registry check-roadmap` (25 invariants) and `check-changelog`
+for S0, S1 and S2 (14, 7 and 4 enforced invariants) passed. The other
+invariants' patches were not run; `verify.sh --full` was not run.
+
+#### `STORE-001`, at `7185dcaa`
+
+All results are for the commit `7185dcaa35e595f39dbf5ef7c25b8dfb5eb4b606`.
+
+`./soundness/verify.sh --full` passed every gate before the planted run:
+`make lint`, `soundness/` fmt and clippy, 13 of 13 `soundness/` tests,
+lockfile parity, the feature graph, roadmap and changelog sync, 35 spec refs,
+191 invariant tests by exact name, 10 of 10 fuzz corpus cases, and a green
+planted baseline of the same 191 tests. Both `STORE-001` tests ran and passed
+in it (`ethlambda-storage` lib and `ethlambda-rpc` lib, one each), and both
+`STORE-001` patches were killed by their expected test:
+
+| Patch | Ran | Failed | Expected failure |
+|---|---|---|---|
+| `store-001-genesis-block-proof-not-synthesized.patch` | 2 | 1 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+| `store-001-state-prune-deletes-slot-zero.patch` | 2 | 2 | `store::tests::finality_never_prunes_the_genesis_block_or_state` |
+
+The run killed 142 of 143 patches and exited 1. The one left was
+`state-001-each-caller-advances-alone.patch`, `WRONG-TEST`: two `STATE-001`
+tests failed, but not the expected
+`store::tests::a_checkpoint_state_is_advanced_once_however_many_ask`. Docker
+builds and a local devnet were loading the machine during that run. Rerun
+alone on an idle machine (`soundness/planted/run.sh
+state-001-each-caller-advances-alone.patch`), the patch was `KILLED`, with
+3 of 15 tests failing, the expected one among them. Timing is the likely
+cause: the expected test catches the patch only when its concurrent callers
+overlap, which a loaded machine may not give it. This change does not touch
+the code that test covers.
+
+## S2 — Vote finality ancestry past the `block_roots` window
+
+`GOSSIP-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards";
+its limits are below.
+
+- The attestation and aggregate rule "[IGNORE] the finalized checkpoint is an
+  ancestor of the voted block" read the finalized block off the vote state's
+  `block_roots` alone, so once finality lagged the votes by more than
+  `SLOTS_PER_HISTORICAL_ROOT` slots (8,192 on mainnet, 64 on minimal) every
+  vote was ignored as `ancestry_unknown`: not forwarded, pooled or packed.
+  Past that window it is answered from the vote state's own finalized and
+  justified checkpoints, compared whole, then by the specification's walk,
+  whose conflicting answer is an IGNORE. The genesis placeholder (epoch 0,
+  zero root) stands for the store's genesis anchor only as the state's
+  finalized record, and only while the store is finalized at epoch 0.
+- That walk (`gossip::finalized_ancestry`, which block and column gossip take
+  too) built `Store::block_index`, a scan of every `LiveChain` row, on every
+  call, so in a long non-finality each repeated copy of a validly signed vote
+  for a block past the window, whose state does not name the store's
+  finalized checkpoint, paid a whole scan. It now goes down the parent links
+  by point reads in one read view (`Store::live_chain_ancestor`), and ends on
+  a parent link that does not go down in slot or a row that does not decode,
+  answering unknown. Its settled answers are cached per finalized checkpoint
+  and block root (`Store::settled_finalized_ancestry`, at most 4,096, shared
+  by every clone of the store), never an unknown one; every `LiveChain`
+  delete or standalone row write forgets them, and a walk a delete overlapped
+  keeps nothing.
+- Seventeen tests, six patches. Of the fourteen state-transition tests, five
+  are new, six came with the fallback, and three are the older
+  `finalized_ancestry` tests, which now run through the new walk; the three
+  storage tests are new. The block and column
+  fixtures that wrote a `LiveChain` row with no block behind it, which
+  production never writes and a walk by slot cannot place, now store the
+  block too.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 31 invariants: full verification
+is pending.
+
+### Remaining limitations
+
+- `GOSSIP-001`: the cache bounds repeated questions, not distinct ones. The
+  first question about a block far past a stalled finalized checkpoint walks
+  one hop per block between them, two point reads each, and a root evicted
+  from the 4,096 kept, or forgotten by a `LiveChain` delete (every finality
+  advance prunes), is walked again. An unknown answer is never kept, so a
+  vote whose walk falls off above the finalized block walks again each time;
+  in production that walk ends at once, since the rows a late `INVALID`
+  removes are the invalidated block's and its descendants', the vote block's
+  own included.
+
+## S1 — the MetaData sequence number across restarts
+
+`PEER-007` joins S1. Its row is in the `S1 invariants` table under "S1 — peer
+lifecycle, connection admission and custody fairness".
+
+- A beacon start serves `MetaData` `seq_number` one past the number its data
+  directory recorded (`Metadata` row `p2p_metadata_seq_number`), 0 with no
+  row, staying at `u64::MAX` with a warning rather than wrapping. `P2P::spawn`
+  resumes and records it first, before discovery or the swarm starts, and
+  every bump (digest switch, `syncnets` change, validator custody raise)
+  records the new number before it is served.
+- The start fails closed: a row that cannot be read or does not decode, or a
+  failed startup write, is `SpawnError::MetadataSeqNumber`, and the row is left
+  as it was. Taking an unreadable row for nothing recorded would serve 0 and
+  write it over the row, so every later start would begin low too.
+- `Store::raise_p2p_metadata_seq_number` (was `set_p2p_metadata_seq_number`)
+  never lowers the row and refuses to write over one that does not decode.
+- 15 tests (3 in `ethlambda-storage`, 12 in `ethlambda-p2p`) and 9 planted
+  patches.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 30 invariants: full verification
+is pending.
+
+## S2 — Envelope blobs sent back as cached
+
+`API-009` joins S2. Its row is in the `S2 invariants` table under
 "Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
 and its limits are below.
 
-- `API-006`: `contribution_and_proofs` answers a valid contribution refused
+- `API-009`: since PR 1142, `POST /eth/v1/beacon/execution_payload_envelopes`
+  takes the blobs and cell proofs a body sends back as this node's own
+  production cached them from the cache, their proofs not verified again, and
+  verifies any others. Five tests and three patches: the cache taken whatever
+  the body sent, the proofs left out of the comparison, and the caller's
+  blobs gossiped with their proofs unverified. Two of the tests predate the
+  invariant (`an_envelope_with_blobs_gossips_every_column_and_verifies_only_blobs_in_the_body`
+  and `blobs_sent_back_as_cached_are_not_verified_again_and_others_are`, the
+  latter now on a shared fixture); three are new: other proofs under the
+  cached blob, the `(slot, block_root)` key, and lists one blob or one proof
+  longer or shorter than the cached ones.
+
+### Evidence
+
+`verify.sh --full` has not been run with all 29 invariants: full verification
+is pending.
+
+### Remaining limitations
+
+- The `(slot, block_root)` key is checked by
+  `cached_blobs_are_taken_only_for_their_own_slot_and_block_root`, which a
+  lookup by either half alone fails, but no planted patch loosens it.
+- Cached blobs and proofs, and a body equal to them, are gossiped on the
+  execution client's word: a blobs bundle with a proof that does not fit gets
+  columns gossiped that peers refuse. This node's own copy of each column is
+  still verified, KZG proofs included, before it is stored. That trust
+  predates `API-009`, which bounds what may claim it.
+
+## S2 — Sync contribution submissions
+
+`API-008` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards",
+and its limits are below.
+
+- `API-008`: `contribution_and_proofs` answers a valid contribution refused
   for covered bits alone as a success that publishes nothing, when the cover
   is one the network has or one admitted earlier in the same request
   (`SyncCommitteePool::covered_by_broadcast`, over
@@ -26,14 +357,116 @@ and its limits are below.
 
 ### Evidence
 
-#### All 25 invariants, at `ff438339`
+`verify.sh --full` has not been run with all 28 invariants: full verification
+is pending.
 
-All results are for the clean commit `ff43833971ab705c60b612ba227cf40fbf3a7957`.
-Its code is `a90779d7`'s, since the two commits after that one change only
-`soundness/`. Its `target/` was warm; `fuzz/target/` and the planted run's
-`target-planted/` were created by this run.
+The rule, its eight tests and its seven patches were last run in full at
+`ff43833971ab705c60b612ba227cf40fbf3a7957`, on a base older than the
+Keymanager, validator API and req/resp response invariants below. The
+invariant was registered there as `API-006`, an id the Keymanager invariant
+holds now, and its patches were named `api-006-*`; the patches here differ from those only in their
+names and the id in their headers. At that commit `./soundness/verify.sh --full` exited 0 with no gate
+skipped, for the 25 invariants registered there: 197 invariant tests passed
+by exact name and 148 of 148 planted patches were killed, these seven among
+them (Ran: tests of the invariant run with the patch applied; Failed: how
+many of them failed):
 
-`./soundness/verify.sh --full` exited 0 in `7828` s, with no gate skipped:
+| Patch | Result | Ran | Failed | Expected failure |
+|---|---|---:|---:|---|
+| `api-008-covered-submission-refused.patch` | KILLED | 8 | 6 | `beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once` |
+| `api-008-covered-submission-reported.patch` | KILLED | 8 | 1 | `beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream` |
+| `api-008-forged-copy-covered.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature` |
+| `api-008-in-flight-copy-published-again.patch` | KILLED | 8 | 1 | `beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered` |
+| `api-008-same-request-cover-ignored.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted` |
+| `api-008-unbroadcast-cover-counted.patch` | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it` |
+| `api-008-unsent-copy-not-published-again.patch` | KILLED | 8 | 4 | `beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry` |
+
+### Remaining limitations
+
+- A covered success says the network has the contribution's bits, not that
+  this item went out: a client is not told its own signature was not
+  published. A success for an item covered by one earlier in its request
+  stands even when that one's publish fails, whose failure is in the same
+  answer.
+- `POST /eth/v1/beacon/pool/sync_committees` still answers a message already
+  seen as `already_seen`, a failure, where Lighthouse answers success. It is
+  not part of `API-008`.
+
+## S2 — Req/resp sidecar and envelope response bounds
+
+`NET-004` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- A `DataColumnSidecarsByRange` answer was filtered to the slots and columns
+  asked for, and whatever was left went to the checks, in any order and with
+  no bound but `MAX_REQUEST_DATA_COLUMN_SIDECARS`, past which the wire reader
+  fails the response. It is judged whole first, and dropped if it holds more
+  sidecars than the requested columns of the requested slots, one at a slot or
+  column nobody asked for, two out of `(slot, column_index)` order (a repeat
+  included), two of one slot that are not of one block, or a gloas one naming
+  the block of an earlier slot.
+- Two fulu sidecars are of one block when their signed headers are equal: every
+  field and the signature. Comparing them hashes nothing on the P2P actor.
+  Two gloas sidecars are when they name one block root. A gloas sidecar names
+  that root and its slot side by side, so one block could be named at two
+  slots, and a column of it handed to the checks twice. The roots of the
+  earlier slots' blocks are kept to tell; a fulu one is a header hash, computed
+  only in an answer that goes on into gloas, once a block.
+- `DataColumnSidecarsByRange` requests sort their columns and name each once,
+  since a peer may answer in the order it was asked. They relied on the custody
+  set being computed that way before.
+- A `DataColumnSidecarsByRoot` answer had its unrequested sidecars dropped and
+  the rest checked, repeats included, so a padded or repeating answer settled
+  its request like any other. It is judged as received: more sidecars than
+  columns asked for, a column or a block nobody asked for, or a column sent
+  twice fails the request, and the lookup asks another peer.
+- An `ExecutionPayloadEnvelopesByRoot` answer is held to one envelope per root
+  asked, each of a block asked for and none twice, or it spends an attempt of
+  the lookup. Unrequested envelopes were dropped before, and a repeated one was
+  checked and forwarded again.
+- An `ExecutionPayloadEnvelopesByRange` answer was cut to its span and sorted.
+  It is held to one envelope per requested slot and to `MAX_REQUEST_PAYLOADS`,
+  each at a slot asked for, in strictly ascending slot order. Any other answer
+  is settled as an empty one: nothing is forwarded, range sync goes on, and the
+  envelopes are asked for by root.
+- The wire reader (`req_resp/encoding.rs`) fails the whole response on a chunk
+  past a protocol's count ceiling, with nothing it read kept, while an envelope
+  response that reaches the byte budget ends there and returns the envelopes
+  already decoded.
+- `BeaconBlocksByRange` answered a window whose `start_slot + count` is past
+  `u64::MAX` with nothing, and `DataColumnSidecarsByRange` never served slot
+  `u64::MAX`, since its planner took the slot after the window's last and that
+  one has none after it.
+  Both serve what they hold up to `u64::MAX`, itself included, as
+  `ExecutionPayloadEnvelopesByRange` already did, and lean's `blocks_by_range`
+  does too (`NET-002`). `Store::canonical_data_column_sidecars` takes the last
+  slot of its window, as the block and envelope planners do. A chain that does
+  not schedule gloas, or schedules it at an epoch that starts past `u64::MAX`,
+  no longer reads that slot as a gloas one, whose columns are withheld unless
+  its payload is on the canonical chain.
+- The client's response checks walk neighbouring items without indexing or
+  `unreachable!`.
+- A range answer that leaves out some of a block's requested columns, or whose
+  neighbouring envelopes do not build on one another, is still taken.
+  `docs/spec_deviations.md` says why.
+- `DA-002`'s summary spoke of two copies of a column within one answer. A
+  peer's answer that holds two is refused before the checks now, so it speaks
+  of the sidecars handed to the checks together. Its tests and patches are
+  unchanged.
+
+Twenty-two tests, forty-one patches; `NET-002` gains one of each.
+
+### Evidence
+
+#### All 27 invariants, at `1b39b5cf`
+
+All results are for the clean commit `1b39b5cfb964e1bbf170cc9e19742fb207d2f9db`,
+whose tree is `9f7f8df9e86ac8672341ab472713c731e96e22c8`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from
+earlier planted runs against the same `Cargo.lock`.
+
+`./soundness/verify.sh --full` exited 0 in `5085` s, with no gate skipped:
 
 | Gate | Result |
 |---|---|
@@ -42,12 +475,253 @@ Its code is `a90779d7`'s, since the two commits after that one change only
 | `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
 | Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
 | Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
-| Roadmap sync | pass: 25 invariants, on id, milestone, chain and status |
-| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 4 enforced invariants |
+| Roadmap sync | pass: 27 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 6 enforced invariants |
 | Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
-| Invariant tests | 197 passed, by exact name, in 34 groups: 78 of S0 in 23, 108 of S1 in 7, 11 of S2 in 4 |
+| Invariant tests | 261 passed, by exact name, in 38 groups: 79 of S0 in 23, 108 of S1 in 7, 74 of S2 in 8 |
 | Fuzz corpus replay | 10 of 10 listed tests passed |
-| Planted bugs | 148 of 148 killed, 56 of S0, 81 of S1 and 11 of S2, every test of each invariant run for each patch (baseline: the same 197 tests passed in the disposable worktree first) |
+| Planted bugs | 234 of 234 killed, 57 of S0, 81 of S1, 96 of S2, every test of each invariant run for each patch (baseline: the same 261 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 14 | 8 | 8 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
+| `API-007` | S2 | 38 | 40 | 40 |
+| `NET-004` | S2 | 22 | 41 | 41 |
+
+The rows of the kill matrix for `NET-004`, and for the patch `NET-002` gained
+(Ran: tests of the invariant run with the patch applied; Failed: how many of
+them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `net-002-lean-range-past-the-last-slot-answered-empty.patch` | NET-002 | KILLED | 14 | 1 | `req_resp::handlers::tests::a_lean_block_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-block-range-end-wraps.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_block_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-column-range-ceiling-not-applied.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_is_bounded_by_the_request_ceiling` |
+| `net-004-column-range-columns-out-of-order-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-count-not-checked.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-end-wraps.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-column-range-fulu-root-named-in-gloas-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot` |
+| `net-004-column-range-gloas-start-past-the-last-slot-saturates.patch` | NET-004 | KILLED | 22 | 1 | `store::tests::a_column_range_ending_at_the_last_slot_serves_it` |
+| `net-004-column-range-header-body-root-not-compared.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header` |
+| `net-004-column-range-header-signature-not-compared.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::sidecars_of_one_slot_share_their_whole_signed_header` |
+| `net-004-column-range-last-slot-read-as-gloas.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it` |
+| `net-004-column-range-plan-leaves-out-its-last-slot.patch` | NET-004 | KILLED | 22 | 2 | `store::tests::a_column_range_ending_at_the_last_slot_serves_it` |
+| `net-004-column-range-refused-answer-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_that_breaks_its_bounds_is_never_checked` |
+| `net-004-column-range-repeated-sidecar-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-request-repeats-a-column.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once` |
+| `net-004-column-range-request-unsorted.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once` |
+| `net-004-column-range-same-root-across-slots-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot` |
+| `net-004-column-range-slots-out-of-order-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-two-blocks-in-one-slot-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot` |
+| `net-004-column-range-unrequested-column-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_held_to_the_slots_and_columns_asked_for` |
+| `net-004-column-range-unrequested-slot-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_range_answer_is_held_to_the_slots_and_columns_asked_for` |
+| `net-004-column-root-answer-filtered-before-it-is-judged.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request` |
+| `net-004-column-root-ceiling-not-applied.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_root_answer_names_each_requested_column_once` |
+| `net-004-column-root-count-not-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::handlers::tests::a_root_answer_names_each_requested_column_once` |
+| `net-004-column-root-other-block-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request` |
+| `net-004-column-root-refused-answer-spares-its-sender.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request` |
+| `net-004-column-root-repeated-column-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request` |
+| `net-004-column-root-unrequested-column-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request` |
+| `net-004-envelope-range-ceiling-not-applied.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-count-not-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-end-wraps.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelopes::tests::by_range_serves_a_window_running_past_the_last_slot_up_to_it` |
+| `net-004-envelope-range-refusal-holds-range-sync.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync` |
+| `net-004-envelope-range-refused-answer-forwarded.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync` |
+| `net-004-envelope-range-repeated-slot-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-same-root-across-slots-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_range_answer_names_each_block_at_one_slot` |
+| `net-004-envelope-range-slots-out-of-order-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending` |
+| `net-004-envelope-range-sorted-before-it-is-judged.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync` |
+| `net-004-envelope-range-unrequested-slot-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::envelope_client::tests::a_range_answer_is_held_to_the_slots_asked_for` |
+| `net-004-envelope-root-answer-filtered-before-it-is-judged.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_by_root_answer_with_more_than_was_asked_is_refused` |
+| `net-004-envelope-root-count-not-checked.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once` |
+| `net-004-envelope-root-repeated-block-taken.patch` | NET-004 | KILLED | 22 | 1 | `req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once` |
+| `net-004-envelope-root-unrequested-block-taken.patch` | NET-004 | KILLED | 22 | 2 | `req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once` |
+
+The changed crates' own tests, the planted bugs nearest the change and the
+format and lint checks at `1b39b5cf`, each exit 0:
+
+- `cargo test --locked --profile release-fast -p ethlambda-p2p --lib`:
+  973 passed, 0 failed, 1 ignored.
+- `cargo test --locked --profile release-fast -p ethlambda-storage --lib`:
+  384 passed, 0 failed, 2 ignored.
+- `./soundness/planted/run.sh` on `NET-004`'s patches: 41 of 41 killed; on
+  `NET-002`'s and `NET-003`'s: 16 of 16.
+- `cargo test --locked --manifest-path fuzz/Cargo.toml --profile release-fast
+  --test corpus_replay`: 10 passed, 0 failed.
+- `cargo fmt --all -- --check`, `./soundness/verify.sh --structural`, and
+  `cargo clippy --locked -p ethlambda-p2p -p ethlambda-storage --all-targets
+  -- -D warnings`.
+
+## S2 — Beacon validator and Gloas API conformance
+
+`API-007` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}`
+  answered an index the head state's registry does not hold with no duty.
+  Both answer it with a JSON `400` (`unknown validator index`), as sync duties
+  and liveness already did; the PTC route judges it before a pre-gloas epoch
+  is answered empty.
+- The validator routes that answer a JSON body (proposer, attester, sync and
+  PTC duties, liveness and the two selection routes) answer an `Accept` that
+  refuses JSON with a `406`. Committee subscriptions and
+  `prepare_beacon_proposer` answer a `200` with no body, and serve any
+  `Accept`. `GET /eth/v1/validator/attestation_data` answers the SSZ
+  `AttestationData` on `Accept: application/octet-stream`, tagged
+  `Eth-Consensus-Version` with the slot's fork, and a `406` only for an
+  `Accept` refusing both.
+- The JSON `POST`s among them check `Content-Type` on the headers before the
+  body is read: another type is a JSON `415` however long the body, never the
+  `413` that reading it answers first. A malformed body, or one of the wrong
+  shape, is a JSON `400`, never a bare-text `415` or `422`.
+- Those bodies, and a JSON body of
+  `POST /eth/v1/beacon/pool/payload_attestations` or
+  `POST /eth/v1/validator/proposer_preferences`, are read as UTF-8 text before
+  they are parsed. `serde_json` reading bytes skips a member the request does
+  not define without checking that it is UTF-8, so a committee subscription,
+  a proposer preparation, a payload attestation or signed proposer
+  preferences beside such a member was joined, recorded, pooled or cached and
+  published, and answered `200`. Each is a JSON `400` that does not quote the
+  bytes and changes nothing. The index lists of the duty and liveness routes
+  hold strings only, which `serde_json` checks, so they already refused such
+  a body; they read through the same path.
+- Committee subscription and proposer preparation entries are read from JSON
+  objects only (an entry written as an array of its members, or naming one
+  twice, is a `400`), and every number in them as a quoted unsigned decimal,
+  so `"+0"` and `" 1 "` are refused, as a signed path epoch or body index is.
+- `attestation_data`, `payload_attestation_data`, the payload attestation
+  pool listing, `states/{state_id}/ptc` and the proposer preferences listing
+  read their query through `query_u64` and `query_scalar`: a missing
+  required `slot`, or a value named twice, empty, padded or signed (`%2B1`,
+  a `+` once decoded), is a JSON `400`. They read it with Rust's `u64` parser
+  before, which takes a leading `+`.
+- `POST /eth/v1/validator/beacon_committee_subscriptions` recorded the
+  known validators of a request and joined the subnet of every aggregator's
+  entry, an unknown validator's included. An index the head state's registry
+  does not hold is a JSON `400` for the whole request, judged before anything
+  is recorded or joined; `prepare_beacon_proposer` still skips one, as its
+  specification requires.
+- Both media checks are route layers of each method's own handler, never a
+  layer over the whole method router: such a layer also wraps the router's
+  answer to a method it does not serve, and would turn a `GET` of a `POST`
+  route under `Accept: text/plain` into a `406`. A method a route does not
+  serve stays a `405`, whatever `Accept` and `Content-Type` say.
+- An `Accept` media range's `q` was read as an `f32`: one that did not parse
+  (`q=abc`) fell back to weight `1` (or to a later `q` that did), one out of
+  range (`q=2`) was clamped into it, and a signed one (`q=+0.5`) was read as
+  if unsigned. A weight is read as RFC 9110 writes a `qvalue`; one written any
+  other way weighs its range `0`, a refusal of the types it names.
+- `Accept` was split at every `,` and `;`, so a type written inside a quoted
+  value was read as a range. Ranges and their parameters are split only
+  outside a quoted string (RFC 9110, 5.6.4, a backslash escaping the
+  character after it inside one), so the malformed weight's `0` does not
+  turn a quoted parameter value holding `;q=` into a spurious `406`:
+  `application/json;profile="a;q=x", */*;q=0.5` still accepts JSON. A range
+  whose quoted string is left open, which takes in the rest of the header,
+  weighs `0`.
+- A request naming `Content-Type` on more than one field line was judged by
+  its first line alone. It is a `415` on every route choosing JSON or SSZ by
+  `Content-Type` and on every JSON `POST` of the validator routes.
+- A JSON body of the payload attestation or proposer preferences submission
+  was read through the containers' derived `Deserialize`, which takes an
+  entry, its `data` or its `message` as an array of its members, a number
+  with a sign or padding, and a root, signature or fee recipient without its
+  `0x`. Both are read through strict JSON forms of their entries: objects
+  only, quoted unsigned decimals, and `0x` and the exact number of hex digits
+  for every root, signature and fee recipient, as `prepare_beacon_proposer`'s
+  fee recipient is. Every object these routes read as one refuses a member
+  named twice, whether it defines the member or not; before, a repeated
+  member it does not define was skipped.
+- `POST /eth/v1/beacon/pool/payload_attestations` took any number of
+  messages. More than `PTC_SIZE`, the SSZ list's bound, is a `400` in either
+  encoding, before the pool or the ledger is read.
+- `POST /eth/v1/validator/proposer_preferences` took a request without
+  `Eth-Consensus-Version`, which its specification requires; that is a
+  `400`. Preferences whose publish the network actor did not take stayed in
+  the market, so the same preferences sent again were answered `200` and
+  never published. They are taken back out (only if the market still holds
+  that very message, so preferences gossip recorded under the same slot and
+  dependent root first stay), and the retry is published.
+- Preferences are recorded in the market before their publish is handed to
+  the network actor, which reads them there. A request for the identical
+  preferences arriving during that handoff found them held and answered
+  `200`, even when the handoff then failed and they were never published.
+  Requests submitting preferences under one `(proposal_slot,
+  dependent_root)` take turns at recording and handing them over, and a
+  request checks whether an entry is already held only once another's turn
+  at its key has published it or taken it back (a failed handoff, or a
+  panic), waiting at most two seconds before that entry fails with a
+  message to retry.
+  Validation runs outside the turns. The router the node serves carries the
+  turn table, which the route requires.
+- `POST /eth/v1/beacon/pool/payload_attestations` and
+  `POST /eth/v1/validator/proposer_preferences` read their body before they
+  judged a header, so a body past the 2 MiB limit was a `413` whatever its
+  `Content-Type` or `Eth-Consensus-Version` said. A layer of each `POST`
+  judges `Eth-Consensus-Version` (a JSON `400`) and then `Content-Type` (a
+  JSON `415`) before any of the body is read; the `GET` on the pool path is
+  served as before and another method is a `405`.
+- The payload attestation pool's lock, poisoned by a panic elsewhere, was
+  `expect`ed, so every later vote submission and pool listing panicked. It is
+  taken over: the pool's changes leave it sound wherever they are cut short.
+- Every test router of the four route modules carries its own
+  `RpcAdmission`, so no test shares the process-wide fallback gates with
+  another one running beside it.
+
+Thirty-eight tests, forty patches.
+
+### Evidence
+
+#### All 26 invariants, at `cbd4ce53`
+
+All results are for the clean commit `cbd4ce53f1e3d7d07dc4266966e8d749543f1b52`,
+whose tree is `da97ab1cb32889eda107b694ba514692b08aba86`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from
+earlier planted runs against the same `Cargo.lock`.
+
+`./soundness/verify.sh --full` exited 0 in `4232` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 26 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 5 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 238 passed, by exact name, in 36 groups: 78 of S0 in 23, 108 of S1 in 7, 52 of S2 in 6 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 192 of 192 killed, 56 of S0, 81 of S1, 55 of S2, every test of each invariant run for each patch (baseline: the same 238 tests passed in the disposable worktree first) |
 
 Kills by invariant (Tests: the invariant's registered tests, all of them run
 for each of its patches):
@@ -78,34 +752,186 @@ for each of its patches):
 | `LC-001` | S2 | 1 | 1 | 1 |
 | `LC-002` | S2 | 1 | 1 | 1 |
 | `REW-001` | S2 | 1 | 2 | 2 |
-| `API-006` | S2 | 8 | 7 | 7 |
+| `API-006` | S2 | 11 | 11 | 11 |
+| `API-007` | S2 | 38 | 40 | 40 |
+
+The `API-007` rows of the kill matrix (Ran: tests of the invariant run with
+the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `api-007-accept-malformed-weight-accepts.patch` | API-007 | KILLED | 38 | 2 | `shared::content::tests::a_malformed_weight_refuses_its_range` |
+| `api-007-accept-open-quote-weighs-one.patch` | API-007 | KILLED | 38 | 1 | `shared::content::tests::delimiters_inside_a_quoted_string_split_nothing` |
+| `api-007-accept-splits-inside-quoted-strings.patch` | API-007 | KILLED | 38 | 1 | `shared::content::tests::delimiters_inside_a_quoted_string_split_nothing` |
+| `api-007-attestation-data-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::the_attestation_data_query_is_strict` |
+| `api-007-attestation-data-skips-ssz.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::attestation_data_is_served_as_ssz_when_asked` |
+| `api-007-attester-duties-ignores-unknown-index.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_unknown_validator_index_is_a_400` |
+| `api-007-beacon-router-without-turn-table.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::the_beacon_api_router_carries_the_turn_table` |
+| `api-007-body-encoding-reads-first-content-type.patch` | API-007 | KILLED | 38 | 3 | `beacon::ptc::tests::a_content_type_named_twice_is_a_415_and_pools_nothing` |
+| `api-007-fee-recipient-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-gloas-preferences-message-accepts-array.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::preferences_are_read_from_strict_json_only` |
+| `api-007-gloas-ptc-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::gloas_states::tests::a_ptc_slot_is_one_unsigned_decimal` |
+| `api-007-gloas-vote-data-accepts-array.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_vote_is_read_from_strict_json_only` |
+| `api-007-gloas-vote-number-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_vote_is_read_from_strict_json_only` |
+| `api-007-json-content-type-reads-first-line.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_content_type_named_twice_is_a_415` |
+| `api-007-json-object-skips-repeated-unknown-member.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-payload-attestation-data-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_data_slot_is_one_unsigned_decimal` |
+| `api-007-preferences-removed-whatever-is-held.patch` | API-007 | KILLED | 38 | 1 | `beacon::builder_market::tests::preferences_are_removed_only_when_the_same_message_is_held` |
+| `api-007-proposer-preferences-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::a_body_that_is_not_utf8_is_refused_before_any_entry_is_judged` |
+| `api-007-proposer-preferences-failed-publish-cached.patch` | API-007 | KILLED | 38 | 4 | `beacon::proposer_preferences::tests::a_failed_publish_is_not_cached_and_the_retry_goes_out` |
+| `api-007-proposer-preferences-headers-read-after-body.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::the_headers_are_judged_before_an_oversized_body` |
+| `api-007-proposer-preferences-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::each_filter_is_named_once_and_slot_is_unsigned` |
+| `api-007-proposer-preferences-refusal-skips-turn-timeout.patch` | API-007 | KILLED | 38 | 1 | `beacon::proposer_preferences::tests::a_refused_entry_whose_key_a_turn_holds_past_the_wait_is_told_to_retry` |
+| `api-007-proposer-preferences-turn-does-not-wait.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::a_request_racing_a_failing_publish_of_the_same_preferences_fails_too` |
+| `api-007-proposer-preferences-version-optional.patch` | API-007 | KILLED | 38 | 2 | `beacon::proposer_preferences::tests::the_consensus_version_is_required` |
+| `api-007-ptc-duties-ignores-unknown-index.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::an_unknown_validator_index_is_a_400_whatever_the_epoch` |
+| `api-007-ptc-pool-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 2 | `beacon::ptc::tests::a_vote_body_that_is_not_utf8_is_refused_and_pools_nothing` |
+| `api-007-ptc-pool-headers-read-after-body.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_vote_headers_are_judged_before_an_oversized_body` |
+| `api-007-ptc-pool-lock-panics-when-poisoned.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::a_poisoned_pool_lock_is_taken_over` |
+| `api-007-ptc-pool-query-not-strict.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::the_pool_slot_filter_is_one_unsigned_decimal` |
+| `api-007-ptc-pool-unbounded.patch` | API-007 | KILLED | 38 | 1 | `beacon::ptc::tests::more_votes_than_ptc_size_are_refused_whole` |
+| `api-007-selection-accept-not-checked.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_accept_refusing_json_is_a_406` |
+| `api-007-strict-hex-takes-unprefixed.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing` |
+| `api-007-subscription-unknown-index-not-refused.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_unknown_subscription_index_refuses_the_whole_request` |
+| `api-007-validator-accept-not-checked.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::an_accept_refusing_json_is_a_406` |
+| `api-007-validator-body-skips-utf8-check.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::an_entry_body_that_is_not_utf8_is_refused_and_changes_nothing` |
+| `api-007-validator-content-type-not-checked.patch` | API-007 | KILLED | 38 | 2 | `beacon::validator::tests::a_body_that_is_not_json_is_a_415` |
+| `api-007-validator-entry-accepts-array.patch` | API-007 | KILLED | 38 | 4 | `beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals` |
+| `api-007-validator-entry-number-not-strict.patch` | API-007 | KILLED | 38 | 3 | `beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals` |
+| `api-007-validator-json-answer-wraps-405.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_method_a_route_does_not_serve_is_a_405_whatever_the_media_types` |
+| `api-007-validator-no-body-route-checks-accept.patch` | API-007 | KILLED | 38 | 1 | `beacon::validator::tests::a_route_answering_no_body_ignores_accept` |
+
+The changed crates' own tests and the format and lint checks at `cbd4ce53`,
+each exit 0:
+
+- `cargo test --locked --profile release-fast -p ethlambda-rpc --lib`:
+  1,034 passed, 0 failed, 4 ignored.
+- `cargo test --locked --profile release-fast -p ethlambda-state-transition --lib`:
+  870 passed, 0 failed, 19 ignored.
+- `cargo fmt --all -- --check`, `./soundness/verify.sh --structural`, and
+  `cargo clippy --locked -p ethlambda-rpc -p ethlambda-state-transition
+  --all-targets -- -D warnings`.
+
+## S2 — Keymanager key request validation
+
+`API-006` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `POST` and `DELETE /eth/v1/remotekeys` check every pubkey against the
+  Keymanager API's `^0x[a-fA-F0-9]{96}$` before the definitions lock is
+  taken, and refuse the whole request with a JSON `400` when one does not
+  match, the store and the definitions file left as they were. A delete
+  naming a held remote key and a malformed one used to delete the held key
+  and answer `200`; an import imported its well-formed keys and answered each
+  malformed one with an error status. The tests send each malformed request
+  twice, the second time while they hold the definitions lock, so a check
+  made after the lock is taken fails them within half a second.
+- `ImportRequest`, `ImportRemoteKey` and the delete body are read only from
+  JSON objects, members they do not define ignored. Both delete routes read
+  `keystores::DeletePubkeysRequest`, also exported as
+  `DeleteKeystoresRequest` and as `DeleteRequest`, the name the parser fuzz
+  targets read a delete body by.
+- A `url` that is present must be a string: `null`, a number, an array or an
+  object is refused, where `null` used to fall back to `--web3signer-url`. An
+  omitted `url` still uses it.
+- `POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys` read
+  their body through `keystores::Utf8Json`, which refuses a body that is not
+  UTF-8 with a JSON `400`. `axum::Json` parses the bytes, and `serde_json`
+  skips a member the request does not define without checking its bytes, so
+  a request with valid keys and such a member used to import or delete them.
+  Any other body is answered as `axum::Json` answers it: a missing or
+  non-JSON `Content-Type` and a body past the limit are still a JSON `400`.
+- `POST /eth/v1/validator/{pubkey}/feerecipient`, `/graffiti` and
+  `/gas_limit` read their body through `keystores::Utf8Json` too: each used
+  to set its value from a request whose ignored member was not UTF-8.
+  `/builder_config` reads its body as a `serde_json::Value`, which checks
+  every string it reads, so it already refused such a body with a JSON `400`;
+  it reads through `Utf8Json` as well, so every keymanager route with a JSON
+  body reads it the same way and answers such a body with the same message.
+
+Eleven tests, eleven patches.
+
+### Evidence
+
+#### All 25 invariants, at `8b71cb90`
+
+All results are for the clean commit `8b71cb90a73f8791607873fb4d45484c125ee8f0`,
+whose tree is `4df3638a994f8cb5349bac854e1e74ff6bb948aa`: any commit with
+that tree holds the same files. Its `target/` was warm, from builds against
+the same `Cargo.lock`, and so was the planted run's `target-planted/`, from a
+run of `API-006`'s eleven patches at the same commit.
+
+`./soundness/verify.sh --full` exited 0 in `3171` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 13 of 13 listed tests passed (6 drift guard, 7 unit) |
+| Lockfile parity | pass: `soundness/` shares 17 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 25 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 7 and 4 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 200 passed, by exact name, in 34 groups: 78 of S0 in 23, 108 of S1 in 7, 14 of S2 in 4 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 152 of 152 killed, 56 of S0, 81 of S1 and 15 of S2, every test of each invariant run for each patch (baseline: the same 200 tests passed in the disposable worktree first) |
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 13 | 7 | 7 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
 
 The `API-006` rows of the kill matrix (Ran: tests of the invariant run with
 the patch applied; Failed: how many of them failed):
 
 | Patch | Invariant | Result | Ran | Failed | Expected failure |
 |---|---|---|---:|---:|---|
-| `api-006-covered-submission-refused.patch` | API-006 | KILLED | 8 | 6 | `beacon::sync_committee::tests::gossip_and_the_api_admit_a_contribution_exactly_once` |
-| `api-006-covered-submission-reported.patch` | API-006 | KILLED | 8 | 1 | `beacon::sync_committee::tests::only_a_published_contribution_is_reported_on_the_event_stream` |
-| `api-006-forged-copy-covered.patch` | API-006 | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature` |
-| `api-006-in-flight-copy-published-again.patch` | API-006 | KILLED | 8 | 1 | `beacon::sync_committee::tests::a_copy_of_a_contribution_still_being_published_fails_as_covered` |
-| `api-006-same-request-cover-ignored.patch` | API-006 | KILLED | 8 | 2 | `beacon::sync_committee::tests::covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted` |
-| `api-006-unbroadcast-cover-counted.patch` | API-006 | KILLED | 8 | 2 | `beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it` |
-| `api-006-unsent-copy-not-published-again.patch` | API-006 | KILLED | 8 | 4 | `beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry` |
+| `api-006-delete-body-accepts-array.patch` | API-006 | KILLED | 11 | 3 | `http_api::keystores::tests::every_name_of_the_delete_body_reads_only_an_object` |
+| `api-006-json-skips-utf8-check.patch` | API-006 | KILLED | 11 | 4 | `http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole` |
+| `api-006-keystores-delete-skips-utf8-check.patch` | API-006 | KILLED | 11 | 1 | `http_api::keystores::tests::a_body_that_is_not_utf8_is_a_bad_request_that_changes_nothing` |
+| `api-006-proposer-skips-utf8-check.patch` | API-006 | KILLED | 11 | 1 | `http_api::proposer::tests::a_body_that_is_not_utf8_is_refused_without_changing_settings` |
+| `api-006-remotekeys-body-accepts-array.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_body_that_is_not_an_object_is_refused` |
+| `api-006-remotekeys-delete-checks-after-lock.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-delete-skips-precheck.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-delete-skips-utf8-check.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole` |
+| `api-006-remotekeys-import-checks-after-lock.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::an_import_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-import-skips-precheck.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::an_import_naming_a_malformed_pubkey_is_refused_whole` |
+| `api-006-remotekeys-url-null-falls-back.patch` | API-006 | KILLED | 11 | 1 | `http_api::remotekeys::tests::a_url_that_is_present_must_be_a_string` |
 
-The Makefile's test halves were not run for this change, which adds no code
-outside `soundness/`; CI runs them on the pull request.
+The changed crate's own tests and the format check at `8b71cb90`, each exit 0:
 
-### Remaining limitations
-
-- A covered success says the network has the contribution's bits, not that
-  this item went out: a client is not told its own signature was not
-  published. A success for an item covered by one earlier in its request
-  stands even when that one's publish fails, whose failure is in the same
-  answer.
-- `POST /eth/v1/beacon/pool/sync_committees` still answers a message already
-  seen as `already_seen`, a failure, where Lighthouse answers success. It is
-  not part of `API-006`.
+- `cargo test --locked --profile release-fast -p ethlambda-validator`:
+  1,124 passed, 0 failed, 2 ignored, all of them lib tests; the doc tests
+  ran none. The crate's `interchange_vectors` target is `test = false`, so it
+  is not run here.
+- `cargo fmt --all -- --check`.
 
 ## S0 — PTC duties lookahead and shared checkpoint advances
 
@@ -239,6 +1065,7 @@ The changed crates' own tests and lints at `0d0af9cc`, each exit 0:
 | `PEER-004` | Shared | `DialError::Denied` was mapped to `DialOutcome::Unreachable` and produces no swarm event. A discovered candidate it hit was dropped, with its slot in discovery's cycle spent. A bootnode it hit, at startup or on redial, was never dialed again, since the redial timer is set from events. All dials shared one budget, and outbound peers were counted by the direction each first connected in, so the loop could chase slots that were taken. | The budget is partitioned (160 ordinary, 24 targeted, 16 bootnode on beacon; 48, 8, 8 on lean), each dial charged by connection id until its own terminal event. A refusal is `DialOutcome::Denied` with its cause, counted in `lean_dials_denied_total{class,cause}` under the class the dial was submitted in, a bootnode the crawl dialed included; one made only once the connection is up, which the swarm reports as a failed dial, is recognized by its `DialError::Denied` and handled the same way, its class looked up by the dial's connection id, so the refusal of an earlier dial handled after the peer was dialed again is counted as its own and leaves the later dial its class. A candidate is held and tried again after 1 s, doubling, six times at most; a bootnode without end, at most 12 s apart, with discovery on or off. Bootnodes are dialed by the actor rather than as the swarm is built. Outbound slots are counted on open connections, nothing is dialed when none is free, and starts are 20 ms apart at least, bootnodes' included and measured from the last dial that did start, so two timers firing late do not dial together. |
 | `PEER-005` | Shared | Nothing tied connections to the host behind them, so one host, or one IPv6 /64 with as many addresses as it liked, could fill the peer table. Beacon's gossipsub scoring penalized loopback like any other address. | Per IPv4 address and per IPv6 /64, over both transports: 4 inbound handshakes, 2 dials, 8 peers, 8 inbound, 4 outbound and 12 connections. IPv4-mapped addresses count as IPv4. Each connection owns its places by id and gives them back on failure, on a later behaviour's refusal, on close and when it moves; a move onto a full prefix closes the connection, and a prefix holding nothing is forgotten. On a configured bootnode's address one of the 2 dials is kept for the bootnode, since anyone can publish records naming that address; the bootnode's own dial takes that place and leaves the other to anyone, whichever goes first. Loopback is exempt here and, as `127.0.0.1`, `::ffff:127.0.0.1` and `::1`, whitelisted in beacon's IP colocation penalty. |
 | `PEER-006` | Beacon | The subnet hunt and the ranking counted a peer on every subnet its `attnets` named, in its record or its `MetaData`, whether or not it had joined any, so three peers claiming every subnet ended the search. | Coverage is the topics gossipsub reports each peer joining and leaving, kept per peer and digest, and counted only for peers whose last accepted `Status` is on the digest asked about, which is the wall clock's and not the one this node's topics are on. Attestation, sync committee and column subnets are kept apart, a topic name is accepted only in its one spelling, for a subnet that exists, under a scheduled digest, and a switch counts what was joined under the new digest ahead of it. The target stays 3. Lean has only records to go by and is unchanged. |
+| `PEER-007` | Beacon | Every start of `ethlambda beacon` served `MetaData` `seq_number` 0, below the number Prysm peers held from before the restart, and Prysm disconnects a node after five such pings (one Prysm node did so about 650 times in 3 hours on a devnet). The first fix recorded the number, but read an unreadable or corrupt record as nothing recorded, served 0 and wrote it over the record, so every later start began low too. | The number is recorded in the `Metadata` row `p2p_metadata_seq_number`. A start serves 0 with no row and one past the row otherwise, staying at `u64::MAX` with a warning rather than wrapping, and `P2P::spawn` resumes and records it before discovery or the swarm starts. A digest switch, a `syncnets` change and a validator custody raise record their bump before it is served; a failed runtime write is logged and the number served anyway. `Store::raise_p2p_metadata_seq_number` never lowers the row and never writes over one that does not decode. A row that cannot be read or does not decode, or a failed startup write, is `SpawnError::MetadataSeqNumber`: the node does not start, and the row is left as it was. |
 | `DA-003` | Beacon | Custodians with the same load were ordered by peer id, so one of them was asked for every block, and a peer could grind an id to be it. A custodian that kept answering with nothing was asked first again for the next block. The dial loop counted every peer whose custody group count covered a column, so ten claiming all 128 ended the search with nobody to ask. | The custodian asked longest ago goes first, reconnecting or not, ties broken by a hash keyed per process and block; within a lookup one not asked yet goes before one that missed a column, and one whose `Status` starts after the block goes behind the others. A `Status` is taken at its word about where its columns start, past its head and the current slot too, as this node's own lies after its custody grew across a restart: an empty answer for an earlier block is not held against it, and it is asked for one after the others. The same goes for a peer whose custody is not known, asked for a column no known custodian covers: one whose `Status` starts after the block, or after the first slot of a range, is asked only when no other such peer can be. Three distinct blocks answered empty within 120 s put that column of that peer behind the others for 60 s, the only custodian still being asked. Both the empty answers and the cooldown outlive the connection, at most 4,096 of each. An answer counts only from a known custodian, over a held connection, for the current lookup, for a block older than the previous slot that its `Status` claims to serve, and not when it ended in an error chunk, which now makes a column or envelope answer an error as it does a block answer. A custodian counts towards the target of 10 with a `Status` on this fork, the column's topic joined or the column delivered during this stay, by root or by range and whichever of its transports the answer came over, and neither a cooldown on it nor a disconnect under way, nor a start past the next slot: a peer whose `Status` names the last slot there is serves nothing to come, and would otherwise fill a target for good. A `metadata/3` answer replaces the record's count and a record never replaces it. |
 
 ### Evidence
@@ -570,7 +1397,16 @@ The Makefile's two test halves at `9e5ee06c`:
 | `LC-001` | Beacon | Every fork moves the fields a light client branch proves (Electra's state gained a level, Gloas replaced the execution payload header and renumbered its body), so a branch built or checked at another fork's index proves the wrong field or nothing | Branches are extracted and verified at the fork's own generalized indices, Altair through Gloas, and an upgraded header's normalization padding must be zero |
 | `LC-002` | Beacon | A ranking with a misordered or reversed tiebreaker keeps the wrong best update of a period, and one that is not strict replaces an update with an equal one | `is_better_update` orders updates by every rule of the specification in turn, strictly, and prefers older attested and signature slots last |
 | `REW-001` | Beacon | Rewards reported from a fast path drift from what blocks credit: rounding once per block instead of once per attestation, or counting a validator with several sync committee seats once | Block, attestation and sync committee rewards equal independent per-component calculations in every fork, rounded per attestation and summed per seat |
-| `API-006` | Beacon | Since PR 1117, `contribution_and_proofs` submissions share gossip's seen caches, and a contribution whose bits an admitted one already held was refused as `covered_bits`. Lighthouse's validator client signs one contribution per subnet aggregator over the same aggregate and sends them in one request, so every one after the first failed. Answering every covered one as a success would also have answered for a cover no peer may ever get: another request's submission still being published, or one whose publish failed. | A contribution is published at most once, across gossip and any number of requests: a copy of one still being published is refused as covered, and one no peer took is published again when submitted again. A valid contribution refused for covered bits alone is a success that publishes nothing and is not reported on the event stream, when the cover is one the network has (admitted from gossip, or a submission a peer took) or one admitted earlier in the same request. Covered only by other requests' submissions no peer has yet, it stays a `covered_bits` failure, so its client can try another node. A forged copy and a second contribution from an aggregator already admitted stay refusals. |
+| `API-006` | Beacon | `DELETE /eth/v1/remotekeys` read its body through a derived `Deserialize` and checked no pubkey before deleting, so a request naming a held remote key and a malformed one deleted the held key from memory and disk and answered `200`. `POST` judged each pubkey on its own, importing the well-formed ones beside a malformed one, and `parse_pubkey` took 96 hex digits without their `0x`. Both bodies, and each `remote_keys` entry, were also read from a JSON array by position, and an explicit `"url": null` was read as an absent `url`, which sends the key to `--web3signer-url`. On all four key routes (`POST` and `DELETE` on `/eth/v1/keystores` and `/eth/v1/remotekeys`) `axum::Json` parsed the body's bytes, and `serde_json` skips a member a request does not define without checking that it is UTF-8, so a request whose keys were valid and whose ignored member was not UTF-8 imported or deleted them. `POST` on the fee recipient, graffiti and gas limit routes read its body the same way, and set the value from such a request. | Both routes check every pubkey with `is_pubkey_text` (`^0x[a-fA-F0-9]{96}$`) before the definitions lock is taken, and refuse the whole request with a JSON `400` naming the first that does not match; the store and the definitions file are unchanged. Checked with a well-formed key beside six malformed spellings on import (`not-a-pubkey`, `0xnope`, the 96 digits without `0x`, `0X` before them, 98 digits, `0x` and 96 characters ending in `g`) and beside four on delete (`not-a-pubkey`, `0xnothex`, the digits without `0x`, the one ending in `g`), both keys held, each request sent once with the definitions lock free and again while the test holds it. `ImportRequest`, `ImportRemoteKey` and `keystores::DeletePubkeysRequest`, which both delete routes read under all three of its names, are read only from objects, members they do not define ignored: the same members by position in an array, `null` or a string is refused. A `url` that is present is read as a string, so `null`, a number, an array or an object is refused; an omitted one still means `--web3signer-url`. Past these checks each key gets its own status, so an unusable `url` (`ftp://signer`) is an error for that key alone. The four key routes and the four `POST` setting routes (fee recipient, graffiti, gas limit and builder config) read their body through `keystores::Utf8Json`: a body that is not UTF-8 is a JSON `400` that does not quote it and changes nothing, with the bytes in an ignored member at the top, in a `remote_keys` entry or nested deeper, or in a builder's `url`; each setting request is answered `202` once text takes the bytes' place. Any other body gets `axum::Json`'s answer, compared with it for eleven `Content-Type`s and seven bodies; a missing or non-JSON `Content-Type` and a body one byte past the limit stay a JSON `400` on each route. |
+| `API-007` | Beacon | `POST /eth/v1/validator/duties/attester/{epoch}` and `.../duties/ptc/{epoch}` answered an index the head state's registry does not hold with no duty. The validator duty routes answered JSON to an `Accept` refusing it, read a body under any `Content-Type` (past the size limit, a `413` before any `415`), and took a committee subscription's or proposer preparation's members by position from an array and its numbers with a sign or padding; `attestation_data` served no SSZ. `serde_json` parsed the JSON bodies' bytes and skipped a member a request does not define without checking that it is UTF-8, so a committee subscription, a proposer preparation, a payload attestation or signed proposer preferences beside such a member took effect and was answered `200`. The `slot` and `committee_index` queries of `attestation_data`, and the `slot` queries of `payload_attestation_data`, the payload attestation pool listing, `states/{state_id}/ptc` and the proposer preferences listing, took a leading `+`, which Rust's `u64` parser accepts. `beacon_committee_subscriptions` joined an unknown aggregator's subnet. A `q` that did not parse as an `f32` fell back to weight `1` (or to a later `q` that did), and one out of range was clamped into it; a second `Content-Type` line went unread. The payload attestation and proposer preferences submissions read JSON through the containers' derived `Deserialize` (arrays for objects, signed or padded numbers, hex without `0x`), and every object skipped a repeated member it does not define; the pool took more than `PTC_SIZE` messages; the preferences route took no `Eth-Consensus-Version`, and cached preferences whose publish failed, so a retry was answered `200` unpublished; a poisoned pool lock made every later vote submission panic. | Both duty routes refuse an unknown index with a JSON `400`, the PTC route before a pre-gloas epoch is answered empty, and answer the registry's last validator. The routes answering JSON refuse an `Accept` without JSON with a `406`, before anything else; the two answering a `200` with no body serve `text/html` and `application/octet-stream` alike. `attestation_data` answers the SSZ `AttestationData` with `Eth-Consensus-Version` on `Accept: application/octet-stream`, the same data as its JSON. Every JSON `POST` answers `text/plain` with a JSON `415`, a 3 MiB body included, and a body that is not JSON, or JSON of another shape, with a JSON `400`. A body that is not UTF-8, its bytes in an ignored member at an entry's top level or nested deeper, is a JSON `400` that does not quote it, and nothing is joined, recorded, pooled, cached or published; with text in the bytes' place each body is read and answered as any other. Entries are read only from objects whose numbers are quoted unsigned decimals: `+1`, ` 1 `, a bare `1`, an array entry and a repeated member are each a `400`; a signed path epoch or body index is a `400` on every duty route. Each `slot` and `committee_index` query is one unsigned decimal named once: signed (`%2B`, a `+` once decoded), padded (a raw `+`, which decodes to a space), repeated, empty or missing where required, each is a JSON `400`. An unknown validator in a committee subscription, the aggregator's beside known entries, is a JSON `400`, and nothing is recorded or joined. Each media check is a layer of its method's route: a method a path does not serve is a `405` whatever `Accept` and `Content-Type` say, and both selection routes answer an `Accept` refusing JSON with a `406`. A `q` that is not a `qvalue` (`2`, `+1`, `1e0`, `abc`, a bare `q`) weighs `0`. `Content-Type` named on two lines, in either order or agreeing, is a `415`. Payload attestations and signed proposer preferences written with an array for an object, a signed, padded or bare number, a root, signature or fee recipient without `0x`, with another case of prefix or another length, or a member named twice (defined or not, at either level) are a JSON `400` before any entry is judged, and nothing is pooled, cached, claimed or published; so is a padded, unprefixed or wrong-length fee recipient of `prepare_beacon_proposer`. `PTC_SIZE + 1` valid votes are a `400` in JSON and SSZ alike, `PTC_SIZE` are taken. Preferences without `Eth-Consensus-Version` are a `400`, and preferences whose publish failed are not held, so the retry is published; the market takes back only that very message, never other preferences under its slot and dependent root. With the pool's lock poisoned, a vote is still pooled and published and the pool still listed. |
+| `NET-004` | Beacon | Column and envelope answers were filtered to what was asked for, and an envelope range sorted, before anything judged them, so an answer past its request's count, padded with unrequested items, repeating one, out of order, mixing two blocks at one slot or naming one block at two was used for whatever was left of it. A column range request relied on the custody set being sorted for the order the answer must keep. `BeaconBlocksByRange` answered a window past `u64::MAX` with nothing, and `DataColumnSidecarsByRange` could not serve slot `u64::MAX` | An answer is judged whole, as received, before any of it is checked, forwarded or credited: its count against the request and the protocol's ceiling, every slot, column and root against those asked for, no item twice, and for a range strictly ascending order, one signed block per slot and one slot per block. A refused column range is dropped, a refused by-root answer fails its attempt so another peer is asked, and a refused envelope range releases range sync with nothing forwarded. A range request names its columns ascending and once each, and every range is served up to `u64::MAX`, itself included |
+| `API-008` | Beacon | Since PR 1117, `contribution_and_proofs` submissions share gossip's seen caches, and a contribution whose bits an admitted one already held was refused as `covered_bits`. Lighthouse's validator client signs one contribution per subnet aggregator over the same aggregate and sends them in one request, so every one after the first failed. Answering every covered one as a success would also have answered for a cover no peer may ever get: another request's submission still being published, or one whose publish failed. | A contribution is published at most once, across gossip and any number of requests: a copy of one still being published is refused as covered, and one no peer took is published again when submitted again. A valid contribution refused for covered bits alone is a success that publishes nothing and is not reported on the event stream, when the cover is one the network has (admitted from gossip, or a submission a peer took) or one admitted earlier in the same request. Covered only by other requests' submissions no peer has yet, it stays a `covered_bits` failure, so its client can try another node. A forged copy and a second contribution from an aggregator already admitted stay refusals. |
+| `API-009` | Beacon | Since PR 1142, blobs and proofs an envelope's body sends back as this node's own production cached them are gossiped from the cache with their cell proofs unverified, which took 0.5 to 1.2 s off each self-built envelope with blobs on orb-devnet-0. The exemption rests on where the cached ones came from, this node's execution client, so it must not reach what only the caller vouches for: a guard that took the cache whenever it held an entry for the block, or compared the blobs but not the proofs, answers a body nobody verified with a `202`, and one that stopped verifying the caller's blobs gossips columns their proofs do not back. | The cache is taken, proofs unverified, only for blobs and proofs equal in full, byte for byte, to what this node's production cached under the envelope's own `(slot, block_root)`. Blobs that differ, other proofs under the same blobs, one blob or one proof more or fewer, and a match only under another slot or block root are the caller's: their cell proofs are verified against the bid's commitments before anything is gossiped, and a body that fails is a `400` that publishes nothing. |
+| `GOSSIP-001` | Beacon | The attestation and aggregate finalized-ancestry rule read the finalized block off the vote state's `block_roots` alone, so a finality lag past `SLOTS_PER_HISTORICAL_ROOT` slots ignored every vote; the block-tree walk that answers past it scanned every `LiveChain` row per call, once per repeated vote | Past the window, the vote state's own finalized or justified checkpoint answers when it equals the store's finalized one, epoch and root (the genesis placeholder only as the finalized record of a state whose store is finalized at epoch 0), else a walk by point reads down `LiveChain` whose conflicting answer is an IGNORE; it ends unknown on a link that does not go down in slot, and its settled answers are cached per finalized checkpoint and root (4,096), forgotten by every `LiveChain` delete and never kept across one |
+| `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids. A directory anchored at a checkpoint answers the `genesis` block and state ids with a 404, never with its anchor |
+| `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
+| `NET-005` | Shared | Requests went to libp2p as they were asked for, with no count of what a peer already had open. The specification allows two concurrent requests per protocol ID, and a responder may penalise a third: Lighthouse refuses it with `RateLimited` and lowers the requester's score until it disconnects and bans it. One data column lookup per held block, all to the same custodian, passes that limit in ordinary operation. | At most two requests open per peer and beacon protocol, versions counted together, on every path that asks; lean's protocols are uncapped. The rest wait oldest first, at most 256 per peer and protocol and no longer than the protocol's response timeout, and each ends exactly once under the id its caller was given. A place frees once per request, and only for a request of the present stay. |
+| `FC-001` | Beacon | EIP-8560 disables attester slashings from the gloas fork, and one reaches a node by seven paths: block import and its speculative transition, block gossip, the publish route, block production, the slashing topic, the Beacon API's pool route and the chain actor's own queue. A path that misses the rule imports, relays or proposes a block its peers refuse. A clock read without the gossip disparity, or before genesis, starts the rule at another moment than the network does. | From `GLOAS_FORK_EPOCH` a block carrying an attester slashing is refused by import, speculation, gossip and the publish route, judged by its own slot's epoch, and produced blocks carry none. A standalone slashing is ignored from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before the fork, never before genesis, without reaching the pool, a peer or fork choice. Pre-gloas blocks are unaffected, and `--disable-eip-8560` turns all of it off. |
 
 ### Evidence
 
@@ -869,4 +1705,7 @@ Additional checks on the same code:
   sidecar handed to parking, computed before the already-parked check and the
   per-slot root bound, so repeats and sidecars that bound then drops pay it
   too.
+- `STORE-001`: a directory whose genesis state an earlier build already
+  pruned does not get it back; only a resync from genesis restores it. A
+  directory anchored at a checkpoint has no genesis to keep.
 - No CI workflow runs the soundness gates (see `ROADMAP.md`, S4).

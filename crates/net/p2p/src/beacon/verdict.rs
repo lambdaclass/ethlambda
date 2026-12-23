@@ -35,7 +35,7 @@ use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::beacon::containers::altair::{
     SignedContributionAndProof, SyncCommitteeMessage,
 };
-use ethlambda_types::beacon::containers::electra::{self, SingleAttestation};
+use ethlambda_types::beacon::containers::electra::SingleAttestation;
 use ethlambda_types::beacon::containers::gloas::{
     PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences,
 };
@@ -631,14 +631,7 @@ fn record_liveness(server: &P2PServer, object: &Validated) {
 fn pool_gossip_aggregate(server: &P2PServer, aggregate: &SignedAggregateAndProof) {
     let pooled = match aggregate {
         SignedAggregateAndProof::Electra(signed) => signed.message.aggregate.clone(),
-        // Gloas's aggregate converts to the pool's electra shape; the bits
-        // only fail to fit electra's bound for a size no committee reaches.
-        SignedAggregateAndProof::Gloas(signed) => {
-            let Ok(converted) = electra::Attestation::try_from(&signed.message.aggregate) else {
-                return;
-            };
-            converted
-        }
+        SignedAggregateAndProof::Gloas(signed) => (&signed.message.aggregate).into(),
         SignedAggregateAndProof::Phase0(_) => return,
     };
     server.store.attestation_pool().insert_aggregate(pooled);
@@ -736,9 +729,20 @@ pub(crate) enum Check {
 /// valid". Any other outcome passes through unrecorded, since only an Accept
 /// is a candidate for the seen cache in the first place.
 ///
+/// EIP-8560 is asked again first: an attester slashing's key checks can take
+/// seconds, so one that arrived before the rule applied can be accepted after
+/// it does. It is then ignored as one arriving now is, and not recorded.
+///
 /// Not for a sync committee message or contribution, whose seen caches this
 /// actor shares with the Beacon API: [`settle_in_sync_pool`] settles those.
 fn settle(server: &mut P2PServer, outcome: Outcome, object: &Validated) -> Outcome {
+    if outcome == Outcome::Accept
+        && let Validated::Operation(operation) = object
+        && matches!(**operation, BeaconOperation::AttesterSlashing(_))
+        && gossip::operations::attester_slashings_disabled(&server.store, crate::unix_now_ms())
+    {
+        return Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled);
+    }
     if outcome == Outcome::Accept && !object.record_seen(server) {
         Outcome::Ignore(IgnoreReason::AlreadySeen)
     } else {
@@ -2146,6 +2150,37 @@ mod tests {
                 .attester_slashings()
                 .is_empty(),
             "the pool had no room for it"
+        );
+    }
+
+    /// A slashing whose checks finished once EIP-8560 applied is ignored, not
+    /// accepted: `forward` pools, reports and hands on only an `Accept`, and
+    /// gossipsub relays nothing else. It is not recorded as seen either, and
+    /// no other operation is touched.
+    #[tokio::test]
+    async fn eip_8560_ignores_an_attester_slashing_accepted_after_it_applies() {
+        let config =
+            Config::mainnet().with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0);
+        let mut server = unconnected_beacon_server(config, 0).await;
+        let slashing = Validated::Operation(Box::new(BeaconOperation::AttesterSlashing(
+            attester_slashing(&[3, 5]),
+        )));
+        assert_eq!(
+            settle(&mut server, Outcome::Accept, &slashing),
+            Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled)
+        );
+        let rejected = Outcome::Reject(RejectReason::BadSignature);
+        assert_eq!(settle(&mut server, rejected, &slashing), rejected);
+        let exit = Validated::Operation(Box::new(BeaconOperation::VoluntaryExit(
+            ethlambda_types::beacon::containers::shared::SignedVoluntaryExit::default(),
+        )));
+        assert_eq!(settle(&mut server, Outcome::Accept, &exit), Outcome::Accept);
+
+        server.store.set_enforce_eip_8560(false);
+        assert_eq!(
+            settle(&mut server, Outcome::Accept, &slashing),
+            Outcome::Accept,
+            "ignored above without being recorded"
         );
     }
 
