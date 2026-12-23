@@ -152,6 +152,71 @@ mod tests {
         effective: u64,
     }
 
+    fn validator(i: u64) -> Validator {
+        let word = nodes(i + 1, 2);
+        Validator {
+            pubkey: word.as_flattened()[..48].try_into().unwrap(),
+            credentials: word[1],
+            balance: i,
+            slashed: i.is_multiple_of(3),
+            activation: i / 2,
+            exit: u64::MAX,
+            withdrawable: u64::MAX - i,
+            effective: 32,
+        }
+    }
+
+    /// A leaf hashes its containers' own trees together. The expected root
+    /// comes from each container hashed alone, field by field.
+    #[test]
+    fn batched_element_roots_match_one_at_a_time() {
+        const LIMIT: usize = 1 << 10;
+        let per_leaf = 1 << crate::max_leaf_height::<Validator>();
+        for len in [
+            0,
+            1,
+            2,
+            per_leaf - 1,
+            per_leaf,
+            per_leaf + 1,
+            5 * per_leaf + 3,
+        ] {
+            let values: Vec<Validator> = (0..len as u64).map(validator).collect();
+            let roots: Vec<Hash256> = values
+                .iter()
+                .map(|v| {
+                    let key = digest(&v.pubkey[..32].try_into().unwrap(), &{
+                        let mut chunk = [0; 32];
+                        chunk[..16].copy_from_slice(&v.pubkey[32..]);
+                        chunk
+                    });
+                    let word = |x: u64| {
+                        let mut chunk = [0; 32];
+                        chunk[..8].copy_from_slice(&x.to_le_bytes());
+                        chunk
+                    };
+                    let left = digest(
+                        &digest(&key, &v.credentials),
+                        &digest(&word(v.balance), &word(v.slashed.into())),
+                    );
+                    let right = digest(
+                        &digest(&word(v.activation), &word(v.exit)),
+                        &digest(&word(v.withdrawable), &word(v.effective)),
+                    );
+                    digest(&left, &right)
+                })
+                .collect();
+            let want = libssz_merkle::mix_in_length(
+                &Sha2Hasher,
+                &libssz_merkle::merkleize(&Sha2Hasher, &roots, Some(LIMIT)),
+                len,
+            );
+            let list = List::<Validator, LIMIT>::try_from(values).unwrap();
+            let got = libssz_merkle::HashTreeRoot::hash_tree_root(&list, &Sha2Hasher);
+            assert_eq!(got, want, "len {len}");
+        }
+    }
+
     /// Runs `hash` on a fresh `setup()` value on each path and prints the
     /// median times of the hashing alone (setup is not timed). The two paths
     /// alternate so drift in machine load reaches both.
