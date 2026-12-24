@@ -1,0 +1,16 @@
+# Planted bug: a gloas genesis whose header commits to an empty body is rebuilt with a bid
+# Invariant: SYNC-005
+# Expect: tests::a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+index f1b1fbddd..7636d56af 100644
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2735,7 +2735,7 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
+ fn gloas_genesis_body(state: &BeaconState) -> gloas::BeaconBlockBody {
+     let mut body = gloas::BeaconBlockBody::empty();
+     if let BeaconState::Gloas(gloas) = state
+-        && gloas.latest_block_header.body_root != body.hash_tree_root()
++        && gloas.latest_block_header.slot == 0
+     {
+         body.signed_execution_payload_bid.message = gloas.latest_execution_payload_bid.clone();
+     }
