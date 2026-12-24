@@ -322,7 +322,19 @@ pub fn trials() -> Vec<Trial> {
                 .map_err(|err| format!("the fixture's pre-state does not decode: {err:?}"))?;
 
             let outcome = apply(&handler, case.fork, &mut state, &config);
-            super::check_transition(case, outcome, &state)
+            super::check_transition(case, outcome, &state)?;
+
+            // Most cases also ship the whole epoch transition around the step,
+            // which is what checks the steps' order.
+            if !case.has("pre_epoch") {
+                return Ok(());
+            }
+            let mut state = BeaconState::from_ssz(case.fork, &case.ssz_bytes("pre_epoch"))
+                .map_err(|err| format!("the fixture's pre_epoch does not decode: {err:?}"))?;
+            let outcome =
+                epoch::process_epoch(&mut state, &config).map_err(|err| format!("{err:?}"));
+            super::check_transition_to("post_epoch", case, outcome, &state)
+                .map_err(|err| format!("the whole epoch transition: {err}"))
         }));
     }
 

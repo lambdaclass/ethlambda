@@ -1,4 +1,4 @@
-.PHONY: help fmt lint inert-paths-check prost-limit-check git-deps-check bench update cooldown-check update-cargo-lock check-cargo-lock docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
+.PHONY: help fmt lint inert-paths-check prost-limit-check git-deps-check bench update cooldown-check update-cargo-lock check-cargo-lock docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-beacon test-beacon-mainnet test-beacon-minimal test-beacon-altered consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
 
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -151,6 +151,11 @@ test-beacon-mainnet: consensus-spec-tests cryptography-specs ## 🧪 Run the Bea
 
 test-beacon-minimal: consensus-spec-tests cryptography-specs ## 🧪 Run the Beacon Chain spec tests, minimal preset
 	BEACON_SPEC_PRESET=minimal $(BEACON_SPEC_TEST)
+
+# Same build as the two above, one binary of it. Minimal is the preset with
+# every handler, so one run covers them all.
+test-beacon-altered: consensus-spec-tests cryptography-specs ## 🧪 Prove the Beacon Chain spec runners fail on altered vectors
+	BEACON_SPEC_ALTERED=1 BEACON_SPEC_PRESET=minimal $(subst --test light_client_collection,,$(BEACON_SPEC_TEST))
 
 # Used ONLY to resolve dependency updates: min-publish-age (.cargo/config.toml)
 # is nightly-only, everything else runs on the stable toolchain pinned in

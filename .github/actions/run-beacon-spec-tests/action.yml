@@ -1,7 +1,8 @@
 name: "Run Beacon Chain spec tests"
 description: >-
   Fetches one preset's consensus-spec-tests tree and the BLS/KZG vectors, then
-  runs `make test-beacon-<preset>`. Assumes the repository has already been
+  runs `make test-beacon-<preset>`, and for minimal `make test-beacon-altered`
+  after it. Assumes the repository has already been
   checked out by the caller.
 
 inputs:
@@ -77,6 +78,15 @@ runs:
         CONSENSUS_SPEC_TESTS_CONFIGS: ${{ inputs.preset }}
         PRESET: ${{ inputs.preset }}
       run: make "test-beacon-$PRESET"
+
+    # The same binary again on a sample of cases with altered expectations, each
+    # of which must fail. About a minute, and minimal has every handler.
+    - name: Check that the runners fail on altered vectors
+      if: ${{ inputs.preset == 'minimal' }}
+      shell: bash
+      env:
+        CONSENSUS_SPEC_TESTS_CONFIGS: ${{ inputs.preset }}
+      run: make test-beacon-altered
 
     # See the same step in the run-fixture-tests action.
     - name: Report disk usage after the build

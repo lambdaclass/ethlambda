@@ -619,10 +619,12 @@ fn apply_execution_step(
     }
 
     if let Some(name) = &step.pow_block {
-        // No validity outcome to honor here: an `on_merge_block` step only
-        // ever adds data a fixture suite already trusts (see
-        // `fork_choice::insert_pow_block`'s own documentation), so there is
-        // nothing for `step.valid` to mean.
+        // An `on_merge_block` step only ever adds data a fixture suite already
+        // trusts (see `fork_choice::insert_pow_block`'s own documentation), so
+        // like a tick it cannot be refused.
+        if !step.valid {
+            return Err("a pow_block step expects rejection, but it cannot fail".to_string());
+        }
         let pow_block = decode_pow_block(case, name)?;
         fork_choice::insert_pow_block(store, pow_block);
         return Ok(());
