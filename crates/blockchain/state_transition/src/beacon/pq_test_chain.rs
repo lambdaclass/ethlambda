@@ -997,6 +997,118 @@ mod tests {
         assert_eq!(head.finalized_checkpoint().epoch, epochs - 2);
     }
 
+    /// orb-devnet-1's genesis: 16,000 validators in three stake tiers (3,000
+    /// at 8,192 ETH, 3,000 at 2,048 ETH, 10,000 at 32 to 100 ETH) under the
+    /// network's own `CORE_SIZE` and `ORBIT_SIZE`, read back as `genesis.ssz`
+    /// is. The core is both upper tiers and the 1,168 largest of the small
+    /// tier, and every epoch's orbit is another draw of 1,024 from the 8,832
+    /// left. Validators tied at the core's lowest balance are ranked by a hash
+    /// of the epoch, so they alone change seats while no balance moves, within
+    /// the entry churn. Genesis gives epochs 0 and 1 one core, so epoch 2's is
+    /// the first where some do.
+    #[test]
+    fn orb_devnet_1s_genesis_seats_its_core_and_draws_an_orbit_each_epoch() {
+        use std::collections::BTreeSet;
+
+        use crate::beacon::helpers::{izar::deposit_sweep_threshold, pq as pq_helpers};
+        use crate::beacon::primitives::ExecutionAddress;
+
+        const ETH: Gwei = 1_000_000_000;
+        let defaults = Config::mainnet();
+        let config = config(defaults.core_size.0, defaults.orbit_size.0);
+        assert_eq!((config.core_size.0, config.orbit_size.0), (7_168, 1_024));
+
+        // The tiers interleave, so no rule passes by reading them off the
+        // index order.
+        let effective_balance = |index: u64| match index % 16 {
+            0..3 => 8_192 * ETH,
+            3..6 => 2_048 * ETH,
+            small => (32 + (index / 16 * 10 + small - 6) % 69) * ETH,
+        };
+        // `0x02` credentials, one medium validator in three naming a sweep
+        // threshold of 2,048 ETH and the rest none.
+        let credentials = |index: u64| {
+            let mut credentials = Bytes32::ZERO;
+            credentials.0[0] = constants::COMPOUNDING_WITHDRAWAL_PREFIX;
+            if index % 16 == 3 {
+                credentials.0[1..3].copy_from_slice(&2_048u16.to_le_bytes());
+            }
+            credentials.0[12..].fill(0x42);
+            credentials
+        };
+        let keys: Vec<(XmssPubkey, VrfRoot)> = (0..16_000u64)
+            .map(|index| {
+                let mut key = [0; 40];
+                key[..8].copy_from_slice(&index.to_le_bytes());
+                (XmssPubkey(key), VrfRoot(key))
+            })
+            .collect();
+        let mut state = genesis_with_keys(&keys, &config, &[]).post;
+        for index in 0..keys.len() as ValidatorIndex {
+            let balance = effective_balance(index);
+            *state.balance_mut(index).unwrap() = balance;
+            let credentials = credentials(index);
+            let validator = state.pq_validator_mut(index).unwrap();
+            let mut record = pq::ValidatorRecord::from(&*validator);
+            record.execution_address = ExecutionAddress::from_slice(&credentials.0[12..]);
+            record.max_effective_balance = deposit_sweep_threshold(&credentials);
+            record.effective_balance = balance;
+            *validator = record.into();
+        }
+        crate::beacon::upgrade::initialize_pq_genesis(&mut state, &config).unwrap();
+        state.apply_pending_mutations();
+        for (index, threshold) in [(0, 8_192), (3, 2_048), (4, 8_192), (6, 8_192)] {
+            let validator = state.pq_validator(index).unwrap();
+            assert_eq!(validator.max_effective_balance(), threshold * ETH);
+        }
+        let address = ExecutionAddress::repeat_byte(0x42);
+        let mut validators = state.iter_pq_validators().unwrap();
+        assert!(validators.all(|validator| validator.execution_address() == address));
+
+        let loaded = BeaconState::from_ssz(ForkName::Pq, &state.to_ssz()).unwrap();
+        assert_eq!(loaded.hash_tree_root(), state.hash_tree_root());
+
+        let set = |state: &BeaconState, epoch| {
+            pq_helpers::get_attesting_set(state, epoch).unwrap().clone()
+        };
+        let genesis = set(&loaded, 0);
+        let core: BTreeSet<ValidatorIndex> = genesis.core.iter().copied().collect();
+        assert_eq!(core.len(), 7_168);
+        let (small_core, small_rest): (Vec<_>, Vec<_>) = (0..keys.len() as ValidatorIndex)
+            .filter(|index| index % 16 >= 6)
+            .partition(|index| core.contains(index));
+        assert_eq!((small_core.len(), small_rest.len()), (1_168, 8_832));
+        let balances = |indices: Vec<u64>| indices.into_iter().map(effective_balance);
+        let lowest = balances(small_core).min().unwrap();
+        assert!(lowest >= balances(small_rest).max().unwrap());
+
+        // Through a whole epoch's transition, which draws epoch 2's set.
+        let next = advance_to_slot(&loaded, preset::slots_per_epoch(), &config).unwrap();
+        let sets = [genesis, set(&loaded, 1), set(&next, 2)];
+        assert_eq!(sets[0].core, sets[1].core);
+        for (epoch, set) in sets.iter().enumerate() {
+            assert_eq!(set.orbit_candidate_count, 8_832);
+            let seated: BTreeSet<ValidatorIndex> = set.core.iter().copied().collect();
+            assert_eq!(seated.len(), 7_168);
+            let orbit: BTreeSet<ValidatorIndex> = set.orbit.iter().copied().collect();
+            assert_eq!(orbit.len(), 1_024);
+            assert!(orbit.is_disjoint(&seated));
+            // An entrant costs its balance, and twice that of whom it displaces.
+            let entered = seated.difference(&core).count() as u64;
+            let churn = pq_helpers::get_core_entry_churn_limit(&loaded, &config).unwrap();
+            assert!(entered * 3 * lowest <= churn, "{entered} entered");
+            if epoch == 2 {
+                assert!(entered > 0, "no core seat changed hands");
+                assert_ne!(seated, core);
+            }
+            for changed in seated.symmetric_difference(&core) {
+                assert_eq!(effective_balance(*changed), lowest, "{changed}");
+            }
+        }
+        assert_ne!(sets[0].orbit, sets[1].orbit);
+        assert_ne!(sets[1].orbit, sets[2].orbit);
+    }
+
     // -----------------------------------------------------------------------
     // Fork choice
     // -----------------------------------------------------------------------
@@ -2120,7 +2232,7 @@ mod tests {
         ));
     }
 
-    /// A chain crossing the upgrade, as orb-devnet-1 does: a heze anchor
+    /// A chain crossing the upgrade: a heze anchor
     /// whose validators registered `signers`' leanXMSS keys and VRF roots
     /// before its finalized slot, then PQ blocks from the upgrade epoch's
     /// first slot, each signed and revealed with the registered keys, the

@@ -1,7 +1,7 @@
 //! The files eth2-val-tools' `pq-keys` writes beside its keystores, for one
 //! seed, chain and role, named `<fingerprint>-<chain_id>-<role>` with:
 //!
-//! - `.json`, the parameters: `{"leanvm":"0.26","xmss_leaves":…,"vrf_slots":…}`,
+//! - `.json`, the parameters: `{"leanvm":"0.25","xmss_leaves":…,"vrf_slots":…}`,
 //!   the leanVM release and the ranges the keys were built over (`first:last`,
 //!   both included, or `full`). A key is only the same key over the same range.
 //! - `.bin`, 80 bytes per account at `80 * account`: the 40-byte leanXMSS
@@ -32,7 +32,7 @@ use crate::error::{Error, Result};
 
 /// The leanVM release whose keys this client signs with, as the parameters
 /// file names it.
-pub const LEANVM_RELEASE: &str = "0.26";
+pub const LEANVM_RELEASE: &str = "0.25";
 /// The release of keys whose parameters file names none.
 const LEANVM_UNNAMED: &str = "0.23";
 
@@ -128,7 +128,7 @@ impl KeyFiles {
             };
             return Err(refuse(format!(
                 "these are keys of leanVM {release}, not those of leanVM {LEANVM_RELEASE} this \
-                 client signs with: make the keys again with a current pq-keys"
+                 client signs with: make the keys again with a pq-keys of leanVM {LEANVM_RELEASE}"
             )));
         }
         let leaves = parse_range(&parsed.xmss_leaves).map_err(refuse)?;
@@ -175,10 +175,11 @@ impl KeyFiles {
                 Some(KEYS_EXT) if !file.with_extension(PARAMS_EXT).exists() => {
                     return Err(Error::PqKeys {
                         path: file.display().to_string(),
-                        reason: "a key file without its parameters file, which pq-keys has \
-                                 written since leanVM 0.24: these are keys of an earlier \
-                                 leanVM, make them again with a current pq-keys"
-                            .to_owned(),
+                        reason: format!(
+                            "a key file without its parameters file, which pq-keys has written \
+                             since leanVM 0.24: these are keys of an earlier leanVM, make them \
+                             again with a pq-keys of leanVM {LEANVM_RELEASE}"
+                        ),
                     });
                 }
                 _ => {}
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn cache_sizes_are_leanvms() {
-        for leaves in [0..=0u32, 0..=15, 0..=1023, 0..=2047, 0..=4095] {
+        for leaves in [0..=0u32, 0..=15, 5..=1023, 1000..=3000, 1024..=2047] {
             let key = lean_xmss::SecretKey::pruned(
                 &[3; 32],
                 u64::from(*leaves.start())..=u64::from(*leaves.end()),
@@ -339,7 +340,7 @@ mod tests {
         write(
             dir.path(),
             &format!("{base}.json"),
-            br#"{"leanvm":"0.26","xmss_leaves":"0:15","vrf_slots":"0:63"}"#,
+            br#"{"leanvm":"0.25","xmss_leaves":"0:15","vrf_slots":"0:63"}"#,
         );
         // Account 2 only: the file is zero below it, as pq-keys leaves it.
         let mut keys = vec![0u8; 3 * KEY_RECORD_SIZE];
@@ -350,7 +351,7 @@ mod tests {
         write(
             dir.path(),
             "fedcba9876543210-3151908-validator.json",
-            br#"{"leanvm":"0.26","xmss_leaves":"0:15"}"#,
+            br#"{"leanvm":"0.25","xmss_leaves":"0:15"}"#,
         );
         write(
             dir.path(),
@@ -393,18 +394,24 @@ mod tests {
     }
 
     #[test]
-    fn keys_of_an_earlier_leanvm_are_refused() {
+    fn keys_of_another_leanvm_are_refused() {
         let path: AccountPath = "m/5326/3600/1/0/0".parse().unwrap();
         for (params, release) in [
             (r#"{"xmss_leaves":"0:15"}"#.as_bytes(), "0.23"),
             (br#"{"leanvm":"0.23","xmss_leaves":"0:15"}"#, "0.23"),
-            (br#"{"leanvm":"0.25","xmss_leaves":"0:15"}"#, "0.25"),
+            (br#"{"leanvm":"0.24","xmss_leaves":"0:15"}"#, "0.24"),
+            (br#"{"leanvm":"0.26","xmss_leaves":"0:15"}"#, "0.26"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             write(dir.path(), "aa-1-validator.json", params);
             write(dir.path(), "aa-1-validator.bin", &[1; KEY_RECORD_SIZE]);
             match KeyFiles::find(dir.path(), &path, &XmssPubkey([1; 40])) {
-                Err(Error::PqKeys { reason, .. }) => assert!(reason.contains(release), "{reason}"),
+                Err(Error::PqKeys { reason, .. }) => assert!(
+                    reason.starts_with(&format!(
+                        "these are keys of leanVM {release}, not those of leanVM 0.25"
+                    )),
+                    "{reason}"
+                ),
                 other => panic!("{other:?}"),
             }
         }

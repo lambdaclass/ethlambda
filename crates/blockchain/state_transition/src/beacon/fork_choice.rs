@@ -14343,5 +14343,47 @@ mod tests {
                     .slashed
             );
         }
+
+        /// With Izar at genesis EIP-8560 has no epoch to apply in, not even
+        /// when `ATTESTER_SLASHINGS_DISABLED_EPOCH` is 0 too: a block carrying
+        /// an attester slashing imports with enforcement on and slashes the
+        /// validator it names.
+        #[test]
+        fn an_izar_genesis_has_attester_slashings_whatever_the_disabled_epoch() {
+            use crate::beacon::pq_test_chain::{self as chain, Contents, Signers};
+
+            let spe = preset::slots_per_epoch();
+            let config = chain::config(spe, spe / 2).with_attester_slashings_disabled_epoch(0);
+            assert_eq!(config.fork_epoch(ForkName::Pq), 0);
+            let signers = Signers::new(2 * spe as usize, 16, spe);
+            let anchor = chain::genesis(&signers, &config, &[]);
+            let mut store = chain::store(&anchor, &config);
+            assert!(store.enforce_eip_8560(), "on by default");
+            for epoch in [0, 1, u64::MAX] {
+                assert!(!store.eip_8560_applies(epoch), "{epoch}");
+            }
+
+            let contents = Contents::default();
+            let first = chain::build_block(&anchor.post, 1, &signers, &contents, &config);
+            chain::import(&mut store, &first, &config);
+            let data = chain::attestation_data(&first.post, 1, first.root);
+            let offender = 3;
+            let contents = Contents {
+                attester_slashings: vec![chain::double_vote(
+                    &first.post,
+                    data,
+                    &signers,
+                    &[offender],
+                    &[offender],
+                )],
+                ..Default::default()
+            };
+            let second = chain::build_block(&first.post, 2, &signers, &contents, &config);
+            assert!(second.block.has_attester_slashings());
+            chain::import(&mut store, &second, &config);
+            let post = store.get_state(&second.root).expect("get");
+            let post = post.expect("imported");
+            assert!(post.validator(offender).expect("in the registry").slashed);
+        }
     }
 }
