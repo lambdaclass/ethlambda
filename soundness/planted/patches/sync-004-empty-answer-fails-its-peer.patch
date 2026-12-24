@@ -1,0 +1,15 @@
+# Planted bug: an answer with no block is a failure at once, so range sync never passes a gap
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_batch
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1116,7 +1116,7 @@ impl RangeSyncState {
+         end_slot: u64,
+         wall_slot: u64,
+     ) -> bool {
+-        let Some(&head) = self.peer_set.get(peer).filter(|head| **head > end_slot) else {
++        let Some(&head) = self.peer_set.get(peer).filter(|_| end_slot == u64::MAX) else {
+             return false;
+         };
+         self.in_flight = false;

@@ -1,0 +1,15 @@
+# Planted bug: a parent in the slots answered empty proves them empty
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_parent_inside_the_gap_does_not_prove_it_empty
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1760,7 +1760,7 @@ fn proves_its_empty_answers(server: &P2PServer, peer: &PeerId, first: BatchBlock
+ fn builds_below(server: &P2PServer, parent: H256, slot: u64) -> bool {
+     server
+         .range_tail
+-        .is_some_and(|tail| tail.root == parent && tail.slot < slot)
++        .is_some_and(|tail| tail.root == parent)
+         || (peer_heads::holds_block(&server.store, &parent)
+             && server
+                 .store

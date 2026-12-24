@@ -1,0 +1,15 @@
+# Planted bug: empty answers nothing settles keep counting past the stall window
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::empty_answers_nothing_settles_are_a_failure_after_a_window
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -624,7 +624,7 @@ pub(crate) fn observe(
+ /// answered empty as slowly as it can, up to a head it does not serve, would
+ /// otherwise keep this node reading as behind for as long as that took.
+ pub(crate) fn fail_overdue_empty_answers(server: &mut P2PServer, wall_slot: u64) {
+-    let window = thresholds(&server.store).stall_window;
++    let window = u64::MAX;
+     let overdue = server
+         .range_sync_state
+         .as_ref()

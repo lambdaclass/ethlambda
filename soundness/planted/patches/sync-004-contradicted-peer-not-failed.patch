@@ -1,0 +1,15 @@
+# Planted bug: another peer's block in slots answered empty is held against nobody
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1146,7 +1146,7 @@ impl RangeSyncState {
+         self.empty_through
+             .drain()
+             .map(|(peer, empty)| (peer, empty.through))
+-            .filter(|(_, through)| *through >= first_slot)
++            .filter(|(_, through)| *through == u64::MAX && first_slot == 0)
+             .collect()
+     }
+ 
