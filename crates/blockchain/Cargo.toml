@@ -26,7 +26,7 @@ libssz.workspace = true
 
 spawned-concurrency.workspace = true
 
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 
 serde.workspace = true
@@ -61,6 +61,9 @@ serde_yaml_ng.workspace = true
 # `consensus-spec-tests`. Off by default so `cargo test` needs no fixture
 # download; `make test-beacon-mainnet` turns it on.
 beacon-spec-tests = []
+# Test-only helpers for downstream crates (for example `ForkchoiceUpdates::standalone`
+# in `ethlambda-rpc` tests).
+test-utils = []
 
 [[test]]
 name = "light_client_collection"

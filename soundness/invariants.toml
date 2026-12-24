@@ -2540,7 +2540,9 @@ execution client already answered `VALID` for the payload that request names
 and no payload the store still tracks, nor the finalized block's record, is
 waiting for a verdict. Any other head is announced once the answer is applied,
 so its `execution_optimistic`, and that of a `finalized_checkpoint` sent with
-it, is what the answer leaves. A head is announced once either way. When a
+it, is what the answer leaves; a call that failed, or one still unanswered at
+the next slot's tick, leaves what is known by then. A head is announced once
+either way. When a
 gloas head's payload arrives, or is refused after the head was announced with
 it, a `head_v2` for the same block says so.
 """
@@ -2549,7 +2551,7 @@ covers = [
     "crates/blockchain/src/events.rs",
     "crates/blockchain/src/lib.rs",
 ]
-min_executed = 7
+min_executed = 9
 planted_patches = [
     "event-001-announced-with-ancestors-undecided.patch",
     "event-001-announced-without-a-verdict.patch",
@@ -2568,4 +2570,6 @@ names = [
     "tests::a_head_announced_before_forkchoice_updated_is_not_repeated_after_it",
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
+    "tests::held_head_events_go_out_at_the_next_tick",
+    "tests::held_head_events_go_out_when_their_own_call_fails",
 ]

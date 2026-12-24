@@ -935,9 +935,11 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let rpc_builder_market = builder_market.clone();
     let rpc_fee_recipients = fee_recipients.clone();
     // The payload builds the chain actor starts ahead of their slots, which
-    // block production collects.
+    // block production collects, and the ordered forkchoice sender channel
+    // that serializes block production's on-demand builds with head updates.
     let prepared_payloads = ethlambda_blockchain::PreparedPayloads::default();
     let rpc_prepared_payloads = prepared_payloads.clone();
+    let (rpc_forkchoice, forkchoice_inbox) = ethlambda_blockchain::forkchoice_updates::channel();
     let rpc_p2p = p2p.actor_ref().to_rpc_to_p2p_ref();
     let rpc_custody_columns = match &setup.chain {
         ChainActor::Beacon {
@@ -985,6 +987,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     fee_recipients: rpc_fee_recipients,
                     attached_validators,
                     prepared_payloads: rpc_prepared_payloads,
+                    forkchoice: rpc_forkchoice,
                     custody_columns: rpc_custody_columns,
                     engine: rpc_engine,
                     events: rpc_events,
@@ -1042,6 +1045,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 events,
                 custody_columns,
                 engine,
+                Some(forkchoice_inbox),
                 safe_slots_to_import_optimistically,
                 ethlambda_blockchain::PayloadPreparation {
                     fee_recipients,
@@ -1196,6 +1200,11 @@ fn check_custody_set(custody_columns: &[u64]) -> eyre::Result<()> {
 /// unreachable one does not hold the exit up for long.
 const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// Ceiling for waiting on an in-flight `forkchoiceUpdated` call to finish
+/// after the chain actor and HTTP server have both stopped (just over one
+/// `ENGINE_TIMEOUT` attempt).
+const FCU_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Wait for ctrl-c or SIGTERM, then stop and join whatever is running.
 ///
 /// A 2nd, 3rd and 4th signal, ctrl-c or SIGTERM in any mix, escalate to
@@ -1209,7 +1218,7 @@ const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Shared by both chains. Mainnet used to park on `pending()` here, so a
 /// follower killed mid-write left recovery to do; it now tears down the same
 /// way the lean node does.
-async fn wait_for_shutdown(node: RunningNode) {
+async fn wait_for_shutdown(mut node: RunningNode) {
     let mut signals = ShutdownSignals::listen();
     info!("Node initialized");
 
@@ -1232,8 +1241,15 @@ async fn wait_for_shutdown(node: RunningNode) {
     blockchain_ref.join().await;
     p2p_ref.join().await;
     let _ = node.http.await;
+    // Both the watch channel (actor dropped) and the build-request channel
+    // (HTTP server drained) are closed now; let any single in-flight
+    // `forkchoiceUpdated` finish before flushing telemetry.
+    node.blockchain
+        .shutdown_forkchoice(FCU_SHUTDOWN_TIMEOUT)
+        .await;
 
-    // After the actors, which are the only telemetry emitters.
+    // After the actors, and the ordered forkchoice sender,
+    // which are the only telemetry emitters.
     ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT).await;
 
     info!("Shutdown complete");
