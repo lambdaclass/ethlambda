@@ -2993,8 +2993,9 @@ its target length, up to 4 GiB, was allocated before the delta was read. Each is
 now a corrupt-state error, as is a run of deltas longer than a snapshot interval,
 which no build writes, for the state read and for the snapshot lookup alike; the
 state writer, whose thread died on either, writes a state whole when its parent's
-delta or block row is corrupt. An envelope answer naming a block whose row is
-corrupt is a server error to the peer, where the lookup panicked the P2P actor.
+delta or block row is corrupt, or leads to a block with no snapshot. An envelope
+answer naming a block whose row is corrupt is a server error to the peer, where
+the lookup panicked the P2P actor.
 """
 covers = [
     "crates/net/p2p/src/req_resp/envelopes.rs",
