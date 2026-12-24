@@ -156,7 +156,8 @@ pub(crate) struct PeerHeads {
     /// answer can come for it, so the order [`Self::answered`] relies on
     /// still holds.
     awaiting_answer: HashMap<PeerId, u64>,
-    /// Each peer's failed range requests (an empty or refused answer, a
+    /// Each peer's failed range requests (a refused answer, an empty
+    /// one the peer did not bear out, a
     /// timeout) since the head last reached blocks it handed over. A peer that has just failed is
     /// cooling down (see [`Self::range_cooling_down`]): it is not synced
     /// towards, and its claim does not count towards the network head, for a
@@ -545,7 +546,7 @@ impl PeerHeads {
 /// held, which is harmless: a head that old leads this node by nothing. A
 /// pending or held block has no post-state, so it does not count, the same as
 /// a block the node has never seen.
-fn holds_block(store: &Store, root: &H256) -> bool {
+pub(crate) fn holds_block(store: &Store, root: &H256) -> bool {
     store.head().is_ok_and(|head| head == *root)
         || store
             .has_state(root)
@@ -597,6 +598,17 @@ pub(crate) fn observe(
             );
         }
     }
+    // A head at or below slots the peer answered empty takes its word back,
+    // and so does one past the clock. Counted as a failure, or a peer could
+    // answer empty, lower its claim, raise it, and take batch after batch.
+    let taken_back = server
+        .range_sync_state
+        .as_ref()
+        .and_then(|state| state.empty_through(&peer))
+        .filter(|through| report == Report::Future || head_slot <= *through);
+    if let Some(through) = taken_back {
+        fail_empty_answers(server, &peer, through);
+    }
     // Not synced from on a head it merged in before: one claiming the future
     // is not to be believed about the present, and one whose head this node
     // holds has nothing left to give it.
@@ -607,6 +619,31 @@ pub(crate) fn observe(
     report
 }
 
+/// Fail the peers whose empty range answers nothing has settled for a stall
+/// window. Their claims count towards the network head meanwhile, so one that
+/// answered empty as slowly as it can, up to a head it does not serve, would
+/// otherwise keep this node reading as behind for as long as that took.
+pub(crate) fn fail_overdue_empty_answers(server: &mut P2PServer, wall_slot: u64) {
+    let window = thresholds(&server.store).stall_window;
+    let overdue = server
+        .range_sync_state
+        .as_ref()
+        .map(|state| state.overdue_empty_answers(wall_slot, window))
+        .unwrap_or_default();
+    for (peer, through) in overdue {
+        fail_empty_answers(server, &peer, through);
+    }
+}
+
+/// Count `peer`'s empty answers through slot `through` as a failure, and take
+/// it out of the range session. Outside of any answer, so the batch in flight,
+/// which may be another peer's, stays out.
+fn fail_empty_answers(server: &mut P2PServer, peer: &PeerId, through: u64) {
+    debug!(%peer, through, "Failing a peer for empty range answers it did not bear out");
+    note_range_failure(server, peer, through);
+    leave_range_session(server, peer);
+}
+
 /// Take `peer` out of the range session, so no later batch goes to it on a
 /// head it merged in before. While other peers remain, a request of its
 /// already out stays out and answers for the session's batch. With none
@@ -615,7 +652,7 @@ pub(crate) fn observe(
 /// session's batch instead.
 fn leave_range_session(server: &mut P2PServer, peer: &PeerId) {
     let emptied = server.range_sync_state.as_mut().is_some_and(|state| {
-        state.peer_set.remove(peer);
+        state.remove_peer(peer);
         state.peer_set.is_empty()
     });
     if emptied {

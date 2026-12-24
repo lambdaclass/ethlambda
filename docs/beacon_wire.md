@@ -1804,6 +1804,25 @@ resolves a gossiped block's missing parent. Only a `ByRoot` block may be refused
 because every pending block waiting on it contradicts it (it was fetched for
 them); a range-synced one is never vetoed by its waiting children.
 
+A range answer with no block moves only its sender. An honest chain can skip
+every slot of a batch, and a peer that does not serve the head it claims answers
+the same way, so the peer is asked for the slots above on its own word
+(`RangeSyncState::note_empty_answer`), while the session's cursor and
+`range_fetched_through` stay where they are. The first block it then delivers
+has to build on one from before the slots it answered empty: the last block
+range sync handed to the actor (`P2PServer::range_tail`), or any this node has
+imported (`builds_below`). If it does, the batch is taken and the cursor moves
+past the gap. If not, none of it is forwarded, the peer is failed, and the gap
+is asked of the next peer from its start. Another peer's block inside the gap
+fails every peer that answered it empty, and so does an empty answer at the
+head a peer claims, a `Status` that lowers the claim into the gap, or a stall
+window with nothing to settle the word. The peer
+that has answered for the fewest slots is asked first (`next_batch`), so one
+answering empty takes one batch per turn of the others. The gap's columns are
+asked for once, with the first request for its blocks. Lean does the same,
+less the columns; see also the stall window in
+[spec_deviations.md](./spec_deviations.md).
+
 Range sync is paced by `P2PServer::range_fetched_through`, the highest slot
 handed to the actor, not by the store's head. Delivery is a message and import
 is work, so the store trails a delivered batch by the whole actor mailbox.
