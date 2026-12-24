@@ -836,7 +836,7 @@ the chain actor writes, so no request waits on the actor.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
-  post-state as it is (consensus-specs v1.7.1; no `process_*` and no
+  post-state as it is (consensus-specs v1.7.3; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
   before its BLS checks), pools the operation and gossips it on the topic. The
   rules apply under an electra, fulu or gloas head. An attester slashing's JSON
@@ -847,17 +847,17 @@ the chain actor writes, so no request waits on the actor.
   the valid entries are still pooled and published.
 - **EIP-8560** (temporarily disable attester slashings; on unless the node runs
   with `--disable-eip-8560`, see
-  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas))
-  changes three routes from `GLOAS_FORK_EPOCH` on:
+  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled))
+  changes three routes from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on:
   - `POST pool/attester_slashings`, from the moment gossip ignores one (500 ms
-    before the fork on the wall clock), answers `400` with `attester slashing
+    before that epoch on the wall clock), answers `400` with `attester slashing
     refused: ignore: attester_slashings_disabled` before anything else: an attester
     slashing already pooled is refused too, rather than answered `200`, and nothing is
     pooled, gossiped, emitted or given to fork choice. `GET` still lists what
-    the pool held before the fork.
+    the pool held before it.
   - Block production (`produceBlockV3` and `V4`) packs no attester slashing
-    into a block whose slot is at or past the fork, whatever the pool holds.
-  - `POST beacon/blocks` refuses a block at or past the fork that carries an
+    into a block whose slot is at or past that epoch, whatever the pool holds.
+  - `POST beacon/blocks` refuses a block at or past it that carries an
     attester slashing at every `broadcast_validation` level, with `400` (`the
     block fails gossip validation: reject: attester_slashings_disabled`), and
     broadcasts nothing.
@@ -1526,7 +1526,7 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
 `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
-consensus-specs `v1.7.2`.
+consensus-specs `v1.7.3`.
 `GENESIS_TIME` is absent: `/eth/v1/beacon/genesis` reports it.
 `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261) is a list of `{"EPOCH", "GAS_LIMIT"}`
 entries with quoted values, ascending by epoch, as `BLOB_SCHEDULE` is and as

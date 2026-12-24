@@ -26,7 +26,7 @@
 //! A validator client takes its default gas limit from it.
 //!
 //! The preset keys are every key of the specification's `presets/*/*.yaml`
-//! for phase0 through heze (consensus-specs v1.7.2), heze's EIP-8483 request
+//! for phase0 through heze (consensus-specs v1.7.3), heze's EIP-8483 request
 //! limits included, at the active preset's values; `every_preset_key_of_the_pinned_specification_is_reported`
 //! pins the set. The constant keys are the domains, prefixes, request types
 //! (heze's EIP-8483 ones included) and the other `beacon-chain.md` and
@@ -363,7 +363,7 @@ mod tests {
     }
 
     /// Every key of the specification's `presets/mainnet/{phase0,..,gloas}.yaml`
-    /// at consensus-specs v1.7.2, the release the node's fixtures are
+    /// at consensus-specs v1.7.3, the release the node's fixtures are
     /// pinned to, plus the Fast Confirmation Rule's `config.yaml` key.
     #[tokio::test]
     async fn every_preset_key_of_the_pinned_specification_is_reported() {
@@ -628,7 +628,7 @@ mod tests {
     }
 
     /// Heze's preset keys (`presets/*/heze.yaml`) and the constants
-    /// consensus-specs `v1.7.2` defines for it and for the PTC vote
+    /// consensus-specs `v1.7.3` defines for it and for the PTC vote
     /// thresholds, as the specification spells them. Both presets give each
     /// the same value, so a minimal build (`preset-minimal`) reports the same
     /// strings.

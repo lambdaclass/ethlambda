@@ -902,7 +902,9 @@ pub mod test_support {
 
     /// The schedule these fixtures assume: gloas from epoch 0.
     pub fn config() -> Config {
-        Config::mainnet().with_fork_epoch(ForkName::Gloas, 0)
+        Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0)
     }
 
     /// A gloas state at slot 32, the post-state of a parent block whose

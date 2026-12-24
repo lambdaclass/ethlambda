@@ -3,7 +3,7 @@
 //! bids on that slot are judged against.
 //!
 //! The rules are the specification's `validate_proposer_preferences_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.0-beta.6),
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.3),
 //! split like [`super::envelope`]:
 //! [`cheap_checks`] inline in the p2p actor, [`stateful_checks`] on a blocking
 //! thread, reading cached states only. The caller records the preferences in

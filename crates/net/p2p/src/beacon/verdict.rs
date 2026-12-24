@@ -2159,8 +2159,9 @@ mod tests {
     /// no other operation is touched.
     #[tokio::test]
     async fn eip_8560_ignores_an_attester_slashing_accepted_after_it_applies() {
-        let config =
-            Config::mainnet().with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0);
+        let config = Config::mainnet()
+            .with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0);
         let mut server = unconnected_beacon_server(config, 0).await;
         let slashing = Validated::Operation(Box::new(BeaconOperation::AttesterSlashing(
             attester_slashing(&[3, 5]),

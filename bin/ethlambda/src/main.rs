@@ -734,7 +734,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             if mainnet.disable_eip_8560 {
                 warn!(
                     "EIP-8560 enforcement is disabled (--disable-eip-8560): from \
-                     GLOAS_FORK_EPOCH this node imports and relays blocks carrying \
+                     ATTESTER_SLASHINGS_DISABLED_EPOCH this node imports and relays blocks carrying \
                      attester slashings, relays attester slashings on their own and \
                      packs them into the blocks it produces"
                 );
@@ -2169,6 +2169,9 @@ fn first_config_difference(
         min_epochs_for_blob_sidecars_requests: _,
         min_epochs_for_data_column_sidecars_requests: _,
         min_transaction_gas: _,
+        // EIP-8560: a soft fork no stored state depends on, so an operator who
+        // moves it (or gains it with an upgrade) keeps the directory.
+        attester_slashings_disabled_epoch: _,
         subnets_per_node: _,
 
         // Deposit contract: compared below. Never read by the state

@@ -2940,9 +2940,11 @@ impl BlockChainServer {
     ///
     /// While EIP-8560 applies at the store's current epoch, the slashing is
     /// dropped without running `on_attester_slashing`. Gossip and the Beacon
-    /// API already refuse such a slashing before it gets here; this covers
-    /// one validated just before the store's clock crossed
-    /// `GLOAS_FORK_EPOCH` and delivered just after.
+    /// API already refuse such a slashing before it gets here, from a clock
+    /// disparity ahead of `ATTESTER_SLASHINGS_DISABLED_EPOCH`; this covers one
+    /// validated before that and delivered once the store's clock had reached it. The
+    /// store's own epoch carries no disparity allowance, as everywhere in fork
+    /// choice.
     fn on_wire_attester_slashing(&mut self, slashing: electra::AttesterSlashing) {
         let config = self.store.config();
         let current_epoch = fork_choice::get_current_store_epoch(&self.store, &config);
@@ -8285,7 +8287,9 @@ mod tests {
     /// error), which is what shows the guard is what stopped it.
     #[tokio::test]
     async fn a_block_carrying_an_attester_slashing_fails_import_while_eip_8560_applies() {
-        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0);
         let import = |enforce: bool| {
             let mut server =
                 beacon_server(beacon_store_with_config(GENESIS_TIME, 0, config.clone()));
@@ -9277,19 +9281,20 @@ mod tests {
 
     /// While EIP-8560 applies at the store's current epoch, a slashing from
     /// the wire leaves fork choice alone, even one gossip or the Beacon API
-    /// let through just before the clock crossed `GLOAS_FORK_EPOCH`. Before
-    /// the fork, or with enforcement off, it is applied as ever.
+    /// let through just before the clock reached
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`. Before it, or with enforcement off, it is applied as ever.
     #[test]
     fn a_wire_attester_slashing_is_not_applied_while_eip_8560_applies() {
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Fulu, 0)
             // The fixture anchors at epoch 1, so its clock starts one epoch
-            // before the fork.
-            .with_fork_epoch(ForkName::Gloas, 2);
+            // before both.
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_attester_slashings_disabled_epoch(2);
         let (store, anchor_state, _a, _b) = forked_store_with_votes(&config);
         assert!(
             !store.eip_8560_applies(fork_choice::get_current_store_epoch(&store, &config)),
-            "the premise: the store's clock starts before GLOAS_FORK_EPOCH"
+            "the premise: the store's clock starts before the epoch"
         );
         let slashing = double_vote(&anchor_state, &[1, 2, 5], &[1, 2, 6]);
         let at_gloas_ms = |store: &Store| {

@@ -1,0 +1,15 @@
+# Planted bug: beacon_block gossip drops EIP-8560's REJECT for a fulu block, where mainnet's epoch falls
+# Invariant: FC-001
+# Expect: beacon::gossip::block::tests::eip_8560_rejects_a_fulu_block_from_its_epoch
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/block.rs b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+index 737a327..0bb6fdc 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/block.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+@@ -39,7 +39,6 @@ pub fn cheap_checks(
+         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
+     }
+     // [REJECT] [New in Fulu:EIP8560] The block contains no attester slashings.
+-    eip_8560_rule(store, slot, block.has_attester_slashings()).map_err(Outcome::Reject)?;
+     // [IGNORE] The block is not from a future slot.
+     if is_future_slot(&config, slot, now_ms) {
+         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));

@@ -616,39 +616,43 @@ processing here even where the specification never reaches the failing check.
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
 
-## EIP-8560: attester slashings disabled from gloas
+## EIP-8560: attester slashings disabled
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
-gloas's fork choice, gossip and validator rules in the pinned consensus-specs
-release (since v1.7.1, #6043), which heze keeps. ethlambda enforces it by default. It departs from the
+fulu's and gloas's fork choice, gossip and validator rules in the pinned
+consensus-specs release (v1.7.3, #6043 and #6072). ethlambda enforces it by default. It departs from the
 specification in the order of one check, in having no Izar bound yet, and in
 the opt-out the EIP asks for.
 
-- **When it applies:** from `GLOAS_FORK_EPOCH` up to, but not including,
-  `IZAR_FORK_EPOCH`. Izar is not scheduled here, so today the end is open. The
+- **When it applies:** from `ATTESTER_SLASHINGS_DISABLED_EPOCH`, a `Config`
+  key, up to, but not including, `IZAR_FORK_EPOCH`. Mainnet, Sepolia and Hoodi
+  all reach it on January 7, 2027; on mainnet that is before gloas. A
+  `config.yaml` without the key never disables attester slashings, the one key
+  whose absence does not mean mainnet's value. No fork before fulu has the
+  rule, whatever the key says. Izar is not scheduled here, so today the end is open. The
   bound lives in one place, `Store::eip_8560_applies(epoch)`, where the Izar
   bound will go. A block is subject when its own slot's epoch is at or past
-  `GLOAS_FORK_EPOCH`, whenever it is processed, so a fulu block carrying a
-  slashing still imports after the fork. No clock is read for a block.
+  the key's, whenever it is processed, so an earlier block carrying a
+  slashing still imports afterwards. No clock is read for a block.
 - **A standalone attester slashing** is subject once `is_future_epoch(store,
-  GLOAS_FORK_EPOCH, current_time_ms)` is false, as in the specification's
+  ATTESTER_SLASHINGS_DISABLED_EPOCH, current_time_ms)` is false, as in the specification's
   `validate_attester_slashing_gossip`: the wall clock plus
-  `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) has reached the fork's first slot,
-  so the rule starts 500 ms before it. On a chain that is gloas from genesis
+  `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) has reached the epoch's first
+  slot, so the rule starts 500 ms before it. On a chain that disables them from genesis
   that is 500 ms before genesis, and nothing is disabled earlier. One function
   reads it, `gossip::operations::attester_slashings_disabled`, for gossip and
   the Beacon API's pool alike, when a slashing arrives and again when its
   checks finish. The chain actor's last guard reads the store's
   own clock through `get_current_store_epoch`, with no disparity, as the rest
   of fork choice does: it covers a slashing validated before the rule started
-  and delivered after the fork.
+  and delivered after it.
 - **What it changes:**
   - `on_block` fails for a subject block whose body carries an attester
     slashing, before the parent lookup and before the state transition, so
     `on_attester_slashing` never runs for its slashings. The speculative
     transition that warms the next block's state skips such a block too.
-  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless it was
-    already seen.
+  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless its slot
+    and proposer were already seen.
   - Block production packs no attester slashing into a subject block, and
     `POST /eth/v2/beacon/blocks` refuses one.
   - `attester_slashing` gossip is IGNOREd before every other rule, decode and
@@ -673,11 +677,12 @@ the opt-out the EIP asks for.
 - **Spec tests:** the gossip, fork-choice and sync harnesses
   (`tests/beacon_spec/{gossip,fork_choice,sync}.rs`) run with enforcement on,
   as the node does by default.
-- **Order of the block checks:** `beacon_block` gossip runs the rule where the
-  specification does, right after the already-seen check (#6057). `on_block`
-  runs it before it reads the parent's state, where the specification checks
-  the parent first; both orders fail the block, on a different assertion.
-- **Pool:** attester slashings pooled before the fork are not purged; block
+- **Order of the block checks:** the specification checks a block's attester
+  slashings after everything it asks about the parent in `on_block`, and
+  ethlambda before it reads the parent's state. Both orders fail the block, on
+  a different assertion. `beacon_block` gossip follows the specification's
+  order, right after the seen check (#6057).
+- **Pool:** attester slashings pooled before the epoch are not purged; block
   production just stops packing them, and `GET pool/attester_slashings` still
   lists them. The pool drops a slashing only once no validator it names is
   slashable any more, and with no block able to include it that means once

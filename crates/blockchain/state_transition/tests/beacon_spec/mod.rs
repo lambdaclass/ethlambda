@@ -425,12 +425,12 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 
 /// Fixture fork directories this crate deliberately does not model.
 ///
-/// `izar` alone today: the fork after heze, whose vectors `v1.7.2` is the first
+/// `izar` alone today: the fork after heze, whose vectors `v1.7.2` was the first
 /// release to ship. hegota-devnet-1 ends at heze, and this crate has no `izar`
 /// fork. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.2` the release
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.3` the release
 /// ships no other directory under either preset tree that `ForkName::parse`
 /// does not know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release

@@ -231,7 +231,7 @@ pub enum IgnoreReason {
     /// The head state's sync committees cannot answer for the message's period.
     SyncCommitteeUnavailable,
     /// An attester slashing on its own (gossip or the Beacon API) once the
-    /// clock has reached `GLOAS_FORK_EPOCH` (EIP-8560): ignored before any
+    /// clock has reached `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560): ignored before any
     /// other rule of the topic, never applied to fork choice, never relayed.
     AttesterSlashingsDisabled,
 }
@@ -398,7 +398,7 @@ pub enum RejectReason {
     /// `SYNC_COMMITTEE_SUBNET_COUNT`.
     SubcommitteeIndex,
     /// A block subject to EIP-8560 (its slot's epoch at or after
-    /// `GLOAS_FORK_EPOCH`) whose body carries an attester slashing.
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`) whose body carries an attester slashing.
     AttesterSlashingsDisabled,
 }
 

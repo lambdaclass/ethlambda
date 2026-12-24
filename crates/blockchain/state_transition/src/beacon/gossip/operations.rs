@@ -4,10 +4,11 @@
 //! The rules are the specification's `validate_voluntary_exit_gossip`
 //! (`phase0/p2p-interface.md`, modified in `deneb/p2p-interface.md` to pin the
 //! signature domain to the capella fork version), `validate_proposer_slashing_gossip`,
-//! `validate_attester_slashing_gossip` (phase0; electra and gloas change only
-//! the `AttesterSlashing` type) and `validate_bls_to_execution_change_gossip`
-//! (`capella/p2p-interface.md`), as of consensus-specs v1.7.0-beta.6, which is
-//! what the conformance vectors are generated from. Electra modifies the exit
+//! `validate_attester_slashing_gossip` (phase0; electra changes only the
+//! `AttesterSlashing` type, and gloas ignores every one from its fork on,
+//! EIP-8560) and `validate_bls_to_execution_change_gossip`
+//! (`capella/p2p-interface.md`), as of consensus-specs v1.7.3, which is what
+//! the conformance vectors are generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
 //! withdrawals is ignored. They apply under an electra, fulu, gloas or heze
 //! head.
@@ -226,23 +227,23 @@ impl SeenOperations {
     }
 }
 
-/// [New in Gloas:EIP8560] Whether an attester slashing that arrives on its own
-/// (gossip or the Beacon API) at `now_ms` is ignored: this node enforces
-/// EIP-8560 and, as gloas's `validate_attester_slashing_gossip` has it,
-/// `not is_future_epoch(store, GLOAS_FORK_EPOCH, current_time_ms)`.
+/// Whether EIP-8560 applies to an attester slashing that arrives on its own
+/// (gossip or the Beacon API) at `now_ms`: enforcement is on and
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` has come ([`Store::eip_8560_applies`]).
 ///
-/// `is_future_epoch` allows for the gossip clock disparity, so the rule starts
-/// `MAXIMUM_GOSSIP_CLOCK_DISPARITY` ahead of the fork's first slot, and never
-/// applies before genesis, when every epoch is in the future. Heze keeps the
-/// rule.
+/// The clock is read as `validate_attester_slashing_gossip` reads it (fulu
+/// `p2p-interface.md`), through `not is_future_epoch(store,
+/// ATTESTER_SLASHINGS_DISABLED_EPOCH, current_time_ms)`: with the gossip clock disparity allowance, so the rule
+/// starts that much before the epoch's first slot. On a chain that disables them
+/// from genesis that slot is genesis itself, and before it nothing is disabled.
 ///
 /// The one reading of the clock for this rule: the topic's gossip checks
 /// ([`cheap_checks`]), the p2p actor (ahead of decompressing a message on the
 /// `attester_slashing` topic) and the Beacon API's pool submission all ask
 /// it, so the three cannot disagree about when the rule starts.
 pub fn attester_slashings_disabled(store: &Store, now_ms: u64) -> bool {
-    let config = store.config();
-    store.enforce_eip_8560() && !is_future_epoch(&config, config.gloas_fork_epoch, now_ms)
+    slot_with_disparity(&store.config(), now_ms)
+        .is_some_and(|slot| store.eip_8560_applies(compute_epoch_at_slot(slot)))
 }
 
 /// Everything the specification checks before it reads the head state: the
@@ -291,9 +292,9 @@ pub fn cheap_checks(
             }
         }
         BeaconOperation::AttesterSlashing(slashing) => {
-            // [New in Gloas:EIP8560]
-            // [IGNORE] The current epoch is before `GLOAS_FORK_EPOCH`, or
-            // enforcement is off. First, ahead of every other rule.
+            // [IGNORE] (EIP-8560) EIP-8560 does not apply at the wall clock's
+            // epoch: it is before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or enforcement is off.
+            // First, ahead of every other rule of the topic.
             if attester_slashings_disabled(store, now_ms) {
                 return Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
             }
@@ -722,33 +723,35 @@ mod tests {
         assert!(seen.new_indices(&exit_for(3)).is_empty());
     }
 
-    /// A store fulu from genesis and gloas from epoch 2, so a clock reading
-    /// can be put on either side of `GLOAS_FORK_EPOCH`.
-    fn gloas_at_epoch_2() -> Store {
+    /// A store fulu from genesis, with attester slashings disabled from epoch
+    /// 2 and gloas only later, so a clock reading can be put on either side of
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`.
+    fn disabled_at_epoch_2() -> Store {
         crate::beacon::gossip::test_support::store_with_config(
             0,
             crate::beacon::config::Config::mainnet()
                 .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 2),
+                .with_fork_epoch(ForkName::Gloas, 4)
+                .with_attester_slashings_disabled_epoch(2),
         )
     }
 
-    /// From `GLOAS_FORK_EPOCH`, EIP-8560 ignores an attester slashing ahead
+    /// From `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 ignores an attester slashing ahead
     /// of every other rule of the topic: one whose every validator was seen
     /// slashed, which `AlreadySeen` would answer, and one whose data is no
     /// double or surround vote, which `InvalidOperation` would reject.
     #[test]
     fn eip_8560_ignores_an_attester_slashing_before_every_other_rule() {
-        let store = gloas_at_epoch_2();
+        let store = disabled_at_epoch_2();
         assert!(store.enforce_eip_8560(), "on by default");
-        let at_gloas = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        let at_epoch_2 = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
         let disabled = Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
 
         let mut seen = SeenOperations::default();
         let seen_slashing = slashing_over(&[1, 2], &[1, 2]);
         assert!(seen.record(&seen_slashing));
         assert_eq!(
-            cheap_checks(&seen, &store, &seen_slashing, at_gloas),
+            cheap_checks(&seen, &store, &seen_slashing, at_epoch_2),
             disabled
         );
 
@@ -756,71 +759,29 @@ mod tests {
         let not_slashable = slashing_over(&[3], &[3]);
         let fresh = SeenOperations::default();
         assert_eq!(
-            cheap_checks(&fresh, &store, &not_slashable, at_gloas),
+            cheap_checks(&fresh, &store, &not_slashable, at_epoch_2),
             disabled
         );
-        assert!(attester_slashings_disabled(&store, at_gloas));
+        assert!(attester_slashings_disabled(&store, at_epoch_2));
         assert_eq!(
             IgnoreReason::AttesterSlashingsDisabled.label(),
             "attester_slashings_disabled"
         );
 
         // Every other operation is unchanged.
-        assert_eq!(cheap_checks(&fresh, &store, &exit_for(3), at_gloas), Ok(()));
-    }
-
-    /// The rule starts where the specification's `is_future_epoch` stops
-    /// calling `GLOAS_FORK_EPOCH` future: the gossip clock disparity ahead of
-    /// the fork's first slot, to the millisecond. Before genesis every epoch is
-    /// in the future, a fork at epoch zero included.
-    #[test]
-    fn eip_8560_starts_the_clock_disparity_ahead_of_the_fork() {
-        let store = gloas_at_epoch_2();
-        let fork_ms = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
-        let starts_ms = fork_ms - crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
-        assert!(attester_slashings_disabled(&store, starts_ms));
-        assert!(!attester_slashings_disabled(&store, starts_ms - 1));
-
-        let from_genesis = crate::beacon::gossip::test_support::store_with_config(
-            0,
-            crate::beacon::config::Config::mainnet()
-                .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 0),
-        );
-        let genesis_ms = slot_start_ms(&from_genesis, 0);
-        assert!(attester_slashings_disabled(&from_genesis, genesis_ms));
-        assert!(!attester_slashings_disabled(&from_genesis, 0));
-    }
-
-    /// Heze keeps the rule: a slashing under a schedule past heze is ignored
-    /// like one at gloas.
-    #[test]
-    fn eip_8560_still_applies_at_heze() {
-        let store = crate::beacon::gossip::test_support::store_with_config(
-            0,
-            crate::beacon::config::Config::mainnet()
-                .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 1)
-                .with_fork_epoch(ForkName::Heze, 2),
-        );
-        let at_heze = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
         assert_eq!(
-            cheap_checks(
-                &SeenOperations::default(),
-                &store,
-                &slashing_over(&[3], &[3]),
-                at_heze
-            ),
-            Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
+            cheap_checks(&fresh, &store, &exit_for(3), at_epoch_2),
+            Ok(())
         );
     }
 
-    /// Before `GLOAS_FORK_EPOCH` the topic's own rules answer, as ever.
+    /// Before `ATTESTER_SLASHINGS_DISABLED_EPOCH` the topic's own rules answer, as ever, up to
+    /// the last millisecond the gossip clock disparity allowance leaves out.
     #[test]
     fn eip_8560_leaves_an_attester_slashing_before_the_fork_to_its_rules() {
-        let store = gloas_at_epoch_2();
-        let fork_ms = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
-        let before = fork_ms - crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY - 1;
+        let store = disabled_at_epoch_2();
+        let epoch_2_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        let before = epoch_2_start - DISPARITY - 1;
         assert!(!attester_slashings_disabled(&store, before));
 
         let mut seen = SeenOperations::default();
@@ -841,60 +802,17 @@ mod tests {
         );
     }
 
-    /// With enforcement off, the topic's own rules answer at
-    /// `GLOAS_FORK_EPOCH` too.
-    #[test]
-    fn eip_8560_disabled_leaves_an_attester_slashing_to_its_rules() {
-        let mut store = gloas_at_epoch_2();
-        store.set_enforce_eip_8560(false);
-        let at_gloas = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
-        assert!(!attester_slashings_disabled(&store, at_gloas));
-        assert_eq!(
-            cheap_checks(
-                &SeenOperations::default(),
-                &store,
-                &slashing_over(&[3], &[3]),
-                at_gloas
-            ),
-            Err(Outcome::Reject(RejectReason::InvalidOperation))
-        );
-    }
-
-    /// On a chain that is gloas from genesis every epoch is still in the
-    /// future until the allowance reaches genesis, so the rule does not apply
-    /// before that.
-    #[test]
-    fn eip_8560_does_not_apply_before_genesis() {
-        let mut store = crate::beacon::gossip::test_support::store_with_config(
-            0,
-            crate::beacon::config::Config::mainnet()
-                .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 0),
-        );
-        let genesis = slot_start_ms(&store, 0);
-        assert!(!attester_slashings_disabled(&store, 0));
-        assert!(!attester_slashings_disabled(
-            &store,
-            genesis - DISPARITY - 1
-        ));
-        assert!(attester_slashings_disabled(&store, genesis - DISPARITY));
-        assert!(attester_slashings_disabled(&store, genesis));
-
-        store.set_enforce_eip_8560(false);
-        assert!(!attester_slashings_disabled(&store, genesis));
-    }
-
     /// The rule starts at the first clock reading the gossip clock disparity
-    /// allowance places in `GLOAS_FORK_EPOCH`, as `is_future_epoch` does.
+    /// allowance places in `ATTESTER_SLASHINGS_DISABLED_EPOCH`, as `is_future_epoch` does.
     #[test]
     fn eip_8560_starts_a_clock_disparity_before_the_fork() {
-        let mut store = gloas_at_epoch_2();
-        let gloas_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        let mut store = disabled_at_epoch_2();
+        let epoch_2_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
         for (now_ms, disabled) in [
-            (gloas_start - DISPARITY - 1, false),
-            (gloas_start - DISPARITY, true),
-            (gloas_start - 1, true),
-            (gloas_start, true),
+            (epoch_2_start - DISPARITY - 1, false),
+            (epoch_2_start - DISPARITY, true),
+            (epoch_2_start - 1, true),
+            (epoch_2_start, true),
             (u64::MAX, true),
         ] {
             assert_eq!(
@@ -910,9 +828,77 @@ mod tests {
         }
 
         store.set_enforce_eip_8560(false);
-        for now_ms in [gloas_start - DISPARITY, gloas_start, u64::MAX] {
+        for now_ms in [epoch_2_start - DISPARITY, epoch_2_start, u64::MAX] {
             assert!(!attester_slashings_disabled(&store, now_ms), "{now_ms}");
         }
+    }
+
+    /// On a chain that disables them from genesis every epoch is still in the
+    /// future until the allowance reaches genesis, so the rule does not apply
+    /// before that.
+    #[test]
+    fn eip_8560_does_not_apply_before_genesis() {
+        let mut store = crate::beacon::gossip::test_support::store_with_config(
+            0,
+            crate::beacon::config::Config::mainnet()
+                .with_fork_epoch(ForkName::Fulu, 0)
+                .with_fork_epoch(ForkName::Gloas, 0)
+                .with_attester_slashings_disabled_epoch(0),
+        );
+        let genesis = slot_start_ms(&store, 0);
+        assert!(!attester_slashings_disabled(&store, 0));
+        assert!(!attester_slashings_disabled(
+            &store,
+            genesis - DISPARITY - 1
+        ));
+        assert!(attester_slashings_disabled(&store, genesis - DISPARITY));
+        assert!(attester_slashings_disabled(&store, genesis));
+
+        store.set_enforce_eip_8560(false);
+        assert!(!attester_slashings_disabled(&store, genesis));
+    }
+
+    /// With enforcement off, the topic's own rules answer at
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` too.
+    #[test]
+    fn eip_8560_disabled_leaves_an_attester_slashing_to_its_rules() {
+        let mut store = disabled_at_epoch_2();
+        store.set_enforce_eip_8560(false);
+        let at_epoch_2 = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        assert!(!attester_slashings_disabled(&store, at_epoch_2));
+        assert_eq!(
+            cheap_checks(
+                &SeenOperations::default(),
+                &store,
+                &slashing_over(&[3], &[3]),
+                at_epoch_2
+            ),
+            Err(Outcome::Reject(RejectReason::InvalidOperation))
+        );
+    }
+
+    /// Heze keeps the rule: a slashing under a schedule past heze is ignored
+    /// like one at gloas.
+    #[test]
+    fn eip_8560_still_applies_at_heze() {
+        let store = crate::beacon::gossip::test_support::store_with_config(
+            0,
+            crate::beacon::config::Config::mainnet()
+                .with_fork_epoch(ForkName::Fulu, 0)
+                .with_fork_epoch(ForkName::Gloas, 1)
+                .with_fork_epoch(ForkName::Heze, 2)
+                .with_attester_slashings_disabled_epoch(1),
+        );
+        let at_heze = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        assert_eq!(
+            cheap_checks(
+                &SeenOperations::default(),
+                &store,
+                &slashing_over(&[3], &[3]),
+                at_heze
+            ),
+            Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
+        );
     }
 
     #[test]

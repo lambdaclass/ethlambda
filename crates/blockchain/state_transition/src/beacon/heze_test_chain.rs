@@ -64,6 +64,7 @@ pub fn config() -> Config {
         .fold(Config::mainnet(), |config, fork| {
             config.with_fork_epoch(fork, 0)
         })
+        .with_attester_slashings_disabled_epoch(0)
 }
 
 /// The address [`REGISTRANT`]'s withdrawal credentials pay.
@@ -672,7 +673,7 @@ mod tests {
         );
     }
 
-    /// Heze keeps gloas's EIP-8560 rules: a heze block carrying an attester
+    /// Heze keeps the EIP-8560 rules: a heze block carrying an attester
     /// slashing, valid in every other way, is rejected on gossip, refused by
     /// the publish route's checks and by fork choice, and leaves nothing
     /// behind. The same block without the slashing passes all three, and with
