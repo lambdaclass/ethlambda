@@ -12,6 +12,7 @@
 //! | `beacon_aggregate_and_proof` | 0.5 | scored |
 //! | `beacon_attestation_{subnet_id}`, every subnet | 1/64 each | scored |
 //! | `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 0.05 each | off |
+//! | `data_column_sidecar_{subnet_id}`, every subnet | invalid messages (P4) only | off |
 //!
 //! Every subnet is given parameters, not only the backbone ones, because an
 //! aggregator joins other subnets at runtime and the parameters have to be in
@@ -19,8 +20,7 @@
 //!
 //! Nothing else this node subscribes to has topic parameters, so only the
 //! topic-independent terms (IP colocation, broken IWANT promises, slow peers)
-//! see that traffic. `data_column_sidecar_{subnet_id}` is left out, as every
-//! client but Prysm leaves it out. `sync_committee_contribution_and_proof` and
+//! see that traffic. `sync_committee_contribution_and_proof` and
 //! `bls_to_execution_change` were left out while this node had no consumer for
 //! either and `Ignore`d every message on them: a delivery is only credited once
 //! it is accepted, so mesh-delivery scoring there would have starved every mesh
@@ -33,6 +33,11 @@
 //!   lighthouse's default network load gives. It only enters the
 //!   first-message-delivery cap, which is two mesh shares of the expected
 //!   traffic.
+//! - `data_column_sidecar_{subnet_id}` is charged for invalid messages, and for
+//!   nothing else ([`ScoreSettings::column_topic_params`]). Lighthouse gives
+//!   the topic no parameters and charges an application-level peer score, which
+//!   this node does not have: without parameters gossipsub's own penalty is a
+//!   no-op, and an invalid column cost its sender nothing.
 //! - Mesh-delivery scoring also waits for this node to keep up with the chain:
 //!   see [`MeshDeliveryGate`].
 //!
@@ -81,7 +86,9 @@ use std::time::Duration;
 
 use ethlambda_state_transition::beacon::helpers::accessors::committee_count_per_slot;
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::constants::TARGET_AGGREGATORS_PER_COMMITTEE;
+use ethlambda_types::beacon::constants::{
+    DATA_COLUMN_SIDECAR_SUBNET_COUNT, TARGET_AGGREGATORS_PER_COMMITTEE,
+};
 use ethlambda_types::beacon::preset::slots_per_epoch;
 use ethlambda_types::beacon::primitives::ForkDigest;
 use libp2p::gossipsub::{IdentTopic, PeerScoreParams, PeerScoreThresholds, TopicScoreParams};
@@ -90,7 +97,7 @@ use tracing::info;
 use crate::beacon::constants::ATTESTATION_SUBNET_COUNT;
 use crate::beacon::topics::{
     ATTESTER_SLASHING, BEACON_AGGREGATE_AND_PROOF, BEACON_BLOCK, PROPOSER_SLASHING, VOLUNTARY_EXIT,
-    attestation_topic_name, topic_name,
+    attestation_topic_name, data_column_topic_name, topic_name,
 };
 use crate::gossipsub::beacon_wall_slot;
 use crate::swarm_adapter::SwarmHandle;
@@ -107,6 +114,9 @@ const BEACON_AGGREGATE_PROOF_WEIGHT: f64 = 0.5;
 const VOLUNTARY_EXIT_WEIGHT: f64 = 0.05;
 const PROPOSER_SLASHING_WEIGHT: f64 = 0.05;
 const ATTESTER_SLASHING_WEIGHT: f64 = 0.05;
+/// Only scales the invalid-message penalty, which is divided by it again, so
+/// it is not part of `max_positive_score`: a column topic earns nothing.
+const DATA_COLUMN_WEIGHT: f64 = 1.0;
 
 /// How late after the first delivery a mesh peer's copy still counts towards
 /// its mesh deliveries: the time a hostile peer would need to replay a message
@@ -329,6 +339,7 @@ impl ScoreSettings {
         };
         let mut topics = self.fixed_topic_params(fork_digest);
         topics.extend(self.dynamic_topic_params(fork_digest, inputs));
+        topics.extend(self.column_topic_params(fork_digest));
         if role == DigestRole::Previous {
             // Zeroed after the build rather than passed in as the weight:
             // the invalid-message weight divides by it.
@@ -363,6 +374,53 @@ impl ScoreSettings {
             (topic, params)
         })
         .collect()
+    }
+
+    /// Every data column subnet, scored for invalid messages (P4) alone.
+    ///
+    /// Nothing is earned or owed for deliveries: how many columns arrive
+    /// depends on how many blobs the blocks carry, which this node cannot
+    /// expect a rate of, and a reward would let a peer pay for invalid
+    /// messages elsewhere with columns.
+    ///
+    /// One invalid column costs what one invalid message costs on any other
+    /// topic, `max_positive_score` (107.5). The penalty grows with the square
+    /// of the count on one topic and adds up across topics, so against the
+    /// graylist threshold (16,000):
+    ///
+    /// - one block whose every column is invalid costs a peer that relayed all
+    ///   128 of them 13,760: short of a disconnect, for one bad block;
+    /// - a second such block, or 13 invalid columns on a single subnet,
+    ///   disconnects it.
+    ///
+    /// Every subnet gets parameters, not only the custodied ones, because
+    /// custody grows at runtime with the attached validators.
+    fn column_topic_params(&self, fork_digest: ForkDigest) -> Vec<(IdentTopic, TopicScoreParams)> {
+        let params = TopicScoreParams {
+            topic_weight: DATA_COLUMN_WEIGHT,
+            time_in_mesh_weight: 0.0,
+            time_in_mesh_quantum: self.slot,
+            time_in_mesh_cap: 0.0,
+            first_message_deliveries_weight: 0.0,
+            first_message_deliveries_decay: 0.0,
+            first_message_deliveries_cap: 0.0,
+            mesh_message_deliveries_weight: 0.0,
+            mesh_message_deliveries_decay: 0.0,
+            mesh_message_deliveries_cap: 0.0,
+            mesh_message_deliveries_threshold: 0.0,
+            mesh_message_deliveries_window: Duration::ZERO,
+            mesh_message_deliveries_activation: Duration::ZERO,
+            mesh_failure_penalty_weight: 0.0,
+            mesh_failure_penalty_decay: 0.0,
+            invalid_message_deliveries_weight: -self.max_positive_score / DATA_COLUMN_WEIGHT,
+            invalid_message_deliveries_decay: self.decay(self.epoch * 50),
+        };
+        (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
+            .map(|subnet_id| {
+                let topic = IdentTopic::new(data_column_topic_name(fork_digest, subnet_id));
+                (topic, params.clone())
+            })
+            .collect()
     }
 
     /// Blocks, aggregates and every attestation subnet: the topics whose
@@ -749,7 +807,7 @@ mod tests {
     use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::primitives::Root;
     use futures::StreamExt;
-    use libp2p::gossipsub::TopicHash;
+    use libp2p::gossipsub::{MessageAcceptance, TopicHash};
     use libp2p::swarm::SwarmEvent;
     use libssz_types::SszList;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -766,6 +824,11 @@ mod tests {
     /// Lighthouse's default network load gives `mesh_n` 5, the value every
     /// number below was computed at on lighthouse v8.2.2's formulas.
     const LIGHTHOUSE_MESH_N: usize = 5;
+
+    /// Block, aggregate, three fixed topics, and the attestation and column
+    /// subnets.
+    const SCORED_TOPICS: usize =
+        (2 + 3 + ATTESTATION_SUBNET_COUNT + DATA_COLUMN_SIDECAR_SUBNET_COUNT) as usize;
 
     fn settings(mesh_n: usize) -> ScoreSettings {
         ScoreSettings::new(&Config::mainnet(), mesh_n)
@@ -995,11 +1058,7 @@ mod tests {
                 "subnet {subnet_id}"
             );
         }
-        // Block, aggregate, three fixed topics and the 64 subnets.
-        assert_eq!(
-            params.topics.len(),
-            2 + 3 + ATTESTATION_SUBNET_COUNT as usize
-        );
+        assert_eq!(params.topics.len(), SCORED_TOPICS);
     }
 
     /// Mainnet's committees saturate at `MAX_COMMITTEES_PER_SLOT`, so about
@@ -1062,7 +1121,7 @@ mod tests {
         let previous = settings.digest_topic_params(DIGEST, DigestRole::Previous, inputs);
 
         for topics in [&current, &upcoming, &previous] {
-            assert_eq!(topics.len(), 2 + 3 + ATTESTATION_SUBNET_COUNT as usize);
+            assert_eq!(topics.len(), SCORED_TOPICS);
             for kind in [VOLUNTARY_EXIT, PROPOSER_SLASHING, ATTESTER_SLASHING] {
                 topic(topics, kind);
             }
@@ -1458,6 +1517,176 @@ mod tests {
         );
     }
 
+    /// The score a peer has for `invalid` invalid messages on each of `topics`
+    /// column subnets, by gossipsub's formula.
+    fn invalid_column_score(topics: u64, invalid: u64) -> f64 {
+        let all = settings(crate::MESH_N).digest_topic_params(
+            DIGEST,
+            DigestRole::Current,
+            inputs(1_000_000, true),
+        );
+        (0..topics)
+            .map(|subnet| {
+                let params = topic(&all, &format!("data_column_sidecar_{subnet}"));
+                let count = invalid as f64;
+                params.topic_weight * params.invalid_message_deliveries_weight * count * count
+            })
+            .sum()
+    }
+
+    /// The weight against the graylist: one block with every column bad does
+    /// not disconnect a peer that relayed them all, and the next one does. A
+    /// peer sending on one subnet alone gets 12.
+    #[test]
+    fn one_bad_block_of_columns_is_short_of_the_graylist_and_two_are_not() {
+        assert_close(invalid_column_score(1, 1), -107.5, "one invalid column");
+        let block = invalid_column_score(128, 1);
+        assert_close(block, -13_760.0, "every column of a block");
+        assert!(block > GRAYLIST_THRESHOLD);
+        assert!(invalid_column_score(128, 2) < GRAYLIST_THRESHOLD);
+        assert!(invalid_column_score(1, 12) > GRAYLIST_THRESHOLD);
+        assert!(invalid_column_score(1, 13) < GRAYLIST_THRESHOLD);
+    }
+
+    /// Columns are scored for nothing but invalid messages, under every role:
+    /// a mesh peer earns nothing on them and owes no deliveries, and the
+    /// digest left behind charges nothing.
+    #[test]
+    fn a_column_topic_scores_invalid_messages_only() {
+        for (role, charged) in [
+            (DigestRole::Upcoming, true),
+            (DigestRole::Current, true),
+            (DigestRole::Previous, false),
+        ] {
+            let all =
+                settings(crate::MESH_N).digest_topic_params(DIGEST, role, inputs(1_000_000, true));
+            for subnet in 0..DATA_COLUMN_SIDECAR_SUBNET_COUNT {
+                let params = topic(&all, &format!("data_column_sidecar_{subnet}"));
+                assert_eq!(params.time_in_mesh_weight, 0.0);
+                assert_eq!(params.first_message_deliveries_weight, 0.0);
+                assert_eq!(params.mesh_message_deliveries_weight, 0.0);
+                assert_eq!(params.mesh_failure_penalty_weight, 0.0);
+                let penalty = params.topic_weight * params.invalid_message_deliveries_weight;
+                assert_eq!(penalty < 0.0, charged, "{role:?} {subnet}");
+            }
+        }
+    }
+
+    /// On two real swarms: a column this node ignores costs its sender
+    /// nothing, and one it rejects costs it, though the verdict comes seconds
+    /// after the message, as a queued gloas column's does.
+    #[tokio::test]
+    async fn a_column_rejected_late_costs_its_sender() {
+        // One-second slots: gossipsub refreshes its scores once a slot.
+        let mut config = rollover_config();
+        config.slot_duration_ms = 1_000;
+        let digest = ForkSchedule::new(&config, Root::ZERO).digest_at(BPO - 1);
+        let build = |node_key_byte: u8, custody_columns: Vec<u64>| {
+            build_swarm(SwarmConfig {
+                node_key: vec![node_key_byte; 32],
+                bootnodes: Vec::new(),
+                listening_socket: "127.0.0.1:0".parse().expect("valid socket"),
+                target_peers: crate::discovery::DEFAULT_DISCOVERY_TARGET_PEERS,
+                agent_version: "ethlambda/test",
+                wire: WireConfig::Beacon(Box::new(BeaconWireConfig {
+                    fork_digest: digest,
+                    fork: ForkName::Fulu,
+                    config: config.clone(),
+                    genesis_time: config.genesis_time,
+                    genesis_validators_root: Root::ZERO,
+                    custody_columns,
+                    custody_group_count: ethlambda_types::beacon::constants::CUSTODY_REQUIREMENT,
+                    custody_since_slot: 0,
+                    attached_validators: Default::default(),
+                    attestation_subnets: Vec::new(),
+                })),
+            })
+            .expect("beacon swarm builds")
+        };
+        let column = IdentTopic::new(data_column_topic_name(digest, 3));
+        let mut node = build(1, vec![3]);
+        let mut peer = build(2, vec![3]);
+        let peer_id = peer.local_peer_id;
+        for swarm in [&mut node, &mut peer] {
+            let gossipsub = &mut swarm.swarm.behaviour_mut().gossipsub;
+            gossipsub.subscribe(&column).expect("subscribes");
+        }
+        let node_addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await {
+                break address
+                    .with_p2p(node.local_peer_id)
+                    .expect("failed to add peer ID to multiaddr");
+            }
+        };
+        peer.swarm.dial(node_addr).expect("dial is accepted");
+        let node_id = node.local_peer_id;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !peer
+            .swarm
+            .behaviour()
+            .gossipsub
+            .mesh_peers(&column.hash())
+            .any(|id| *id == node_id)
+        {
+            assert!(tokio::time::Instant::now() < deadline, "the mesh forms");
+            tokio::select! {
+                _ = node.swarm.select_next_some() => {}
+                _ = peer.swarm.select_next_some() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+
+        for (payload, acceptance, charged) in [
+            (vec![1u8; 32], MessageAcceptance::Ignore, false),
+            (vec![2u8; 32], MessageAcceptance::Reject, true),
+        ] {
+            let gossipsub = &mut peer.swarm.behaviour_mut().gossipsub;
+            gossipsub
+                .publish(column.clone(), payload.clone())
+                .expect("the peer publishes to its mesh");
+            let message_id = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::select! {
+                        event = node.swarm.select_next_some() => {
+                            if let SwarmEvent::Behaviour(crate::BehaviourEvent::Gossipsub(
+                                libp2p::gossipsub::Event::Message { message_id, propagation_source, .. },
+                            )) = event {
+                                assert_eq!(propagation_source, peer_id);
+                                break message_id;
+                            }
+                        }
+                        _ = peer.swarm.select_next_some() => {}
+                    }
+                }
+            })
+            .await
+            .expect("the column arrives");
+            poll_until(&mut node, &mut peer, Duration::from_millis(1_500), |_| {
+                false
+            })
+            .await;
+            let command = SwarmCommand::ReportValidation {
+                message_id,
+                propagation_source: peer_id,
+                acceptance,
+                kind: "data_column_sidecar",
+            };
+            execute_command(&mut node.swarm, command);
+            let penalized = poll_until(
+                &mut node,
+                &mut peer,
+                Duration::from_millis(2_500),
+                |gossipsub| {
+                    gossipsub
+                        .peer_score(&peer_id)
+                        .is_some_and(|score| score < 0.0)
+                },
+            )
+            .await;
+            assert_eq!(penalized, charged, "{payload:?}");
+        }
+    }
+
     /// The built beacon swarm scores peers and already has parameters for a
     /// subnet it does not subscribe to; a lean swarm scores nothing.
     #[tokio::test]
@@ -1490,11 +1719,11 @@ mod tests {
         assert!(gossipsub.peer_score(&beacon.local_peer_id).is_some());
         let unsubscribed_subnet = IdentTopic::new(attestation_topic_name(DIGEST, 40));
         assert!(gossipsub.get_topic_params(&unsubscribed_subnet).is_some());
-        let column = IdentTopic::new(crate::beacon::topics::data_column_topic_name(DIGEST, 3));
-        assert!(
-            gossipsub.get_topic_params(&column).is_none(),
-            "columns are not scored"
-        );
+        // Custodied (3) or not, since custody grows at runtime.
+        for subnet in [3, 127] {
+            let column = IdentTopic::new(data_column_topic_name(DIGEST, subnet));
+            assert!(gossipsub.get_topic_params(&column).is_some(), "{subnet}");
+        }
 
         let lean = build_swarm(swarm_config(WireConfig::Lean(LeanWireConfig {
             validator_ids: Vec::new(),

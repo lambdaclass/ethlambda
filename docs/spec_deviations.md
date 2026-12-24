@@ -919,7 +919,7 @@ verified ancestor: a gloas block's EL parent is the ancestor whose payload hash
 is its `bid.parent_block_hash`, skipping blocks it built past on their EMPTY
 node, and a pre-gloas block's is its parent. Both walks stop at finality.
 
-## A deferred gloas column is relayed only within gossipsub's cache window, and its senders are not charged
+## A deferred gloas column is relayed, and its senders charged, only within gossipsub's cache window
 
 - **The specification:** a gloas `data_column_sidecar` queued for its block
   that then fails validation MUST get its forwarding peers downscored, and one
@@ -927,21 +927,18 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **ethlambda:** the gossip verdict of a queued gloas sidecar is held until the
   chain checks decide, then reported to gossipsub
   (`p2p/src/beacon/deferred_columns.rs`). A late `Accept` relays the message.
-  A late `Reject` marks it invalid, but gossipsub's invalid-message penalty
-  counts only on topics with score parameters, and `data_column_sidecar_*` has
-  none, so no peer is charged. Gossipsub is sure to keep a message for five
+  A late `Reject` charges every peer that sent it gossipsub's invalid-message
+  penalty (see `beacon_wire.md`, "Peer scoring"). Gossipsub is sure to keep a message for five
   700 ms heartbeats, so a verdict still held at 3.5 s is reported with its
   `Queue` instead: a block that arrives later still gets the column stored, but
-  the column is not relayed.
+  the column is not relayed, or its senders are not charged.
 - **Why:** gossipsub refuses to publish bytes already in its duplicate cache, so
   a sidecar received by gossip cannot be re-broadcast any other way, and it has
-  nothing to forward once the message has left its cache. Column topics are
-  unscored as in every client but Prysm (see `beacon_wire.md`, "Peer scoring"),
-  and this node has no application-level peer score to charge instead.
-- **Consequence:** the re-broadcast holds for the usual case, a column that
+  nothing to forward, and no sender to charge, once the message has left its
+  cache.
+- **Consequence:** both hold for the usual case, a column that
   arrives a moment before its block, and lapses for a block that arrives
-  seconds late. The downscore waits on column topic score parameters, or an
-  application-level peer score.
+  seconds late.
 
 ## Columns built from the execution client's blobs are verified
 

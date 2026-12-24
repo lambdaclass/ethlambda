@@ -553,9 +553,22 @@ here as on most of mainnet.
 | `beacon_aggregate_and_proof` | 0.5 | scored |
 | `beacon_attestation_{0..63}` | 1/64 each | scored |
 | `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 0.05 each | off |
+| `data_column_sidecar_{0..127}` | invalid messages (P4) only | off |
 
-Columns, sync committee contributions and BLS changes carry no topic
-parameters. Only Prysm scores columns. Contributions and BLS changes were left
+Columns are scored for invalid messages and nothing else
+(`ScoreSettings::column_topic_params`): a mesh peer earns nothing on them and
+owes no deliveries, since how many arrive depends on the blobs in the blocks.
+One invalid column costs 107.5, what one invalid message costs on every other
+scored topic. The penalty grows with the square of the count on one subnet and
+adds up across subnets, and the count decays over 50 epochs. Relaying one block
+whose 128 columns are all invalid costs 13,760, which mutes the peer without
+disconnecting it; a second such block, or 13 invalid columns on one subnet,
+puts it below the graylist. Only a `Reject` is charged, never this node's own
+failure to judge a column, which is an `Ignore`. A gloas column rejected after
+its block imports is charged to every peer that sent it.
+
+Sync committee contributions and BLS changes carry no topic
+parameters. Contributions and BLS changes were left
 out while this node had no consumer for them and `Ignore`d every one: a
 delivery is only credited once accepted, so scoring P3 there would have
 penalized every mesh peer for this node's own gap. Both are validated and
@@ -563,8 +576,11 @@ pooled now (see [Gossip](#gossip)), and still carry no parameters. All
 64 attestation subnets get parameters, not just the backbone ones, because
 aggregator duties join others at runtime.
 
-Three differences from lighthouse:
+Four differences from lighthouse:
 
+- **Column topics have parameters**, as above. Lighthouse leaves them out and
+  charges its application-level peer score instead, which this node does not
+  have.
 - `mesh_n` is this node's `D` (8), not lighthouse's 5. It only enters the
   first-message-delivery cap.
 - **P3 waits for this node to keep up.** Lighthouse joins these topics only
