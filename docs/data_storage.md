@@ -2,7 +2,7 @@
 
 This doc explains how ethlambda saves data. Especially,
 the split between the fork choice `Store` and the `StorageBackend` trait,
-what each of the thirteen tables holds, and which data is in-memory only.
+what each of the fourteen tables holds, and which data is in-memory only.
 
 ## Overview
 
@@ -109,7 +109,8 @@ is built from it, and clones are handed to the BlockChain and P2P actors.
    │   │ DataColumns                    │         │ awaiting             │    │
    │   │ PendingDataColumns             │         │ aggregation)         │    │
    │   │ ExecutionPayloadEnvelopes      │         │ state_cache (LRU)    │    │
-   │   │ BlockTimeliness                │         └──────────────────────┘    │
+   │   │ BlindedPayloadEnvelopes        │         └──────────────────────┘    │
+   │   │ BlockTimeliness                │                                     │
    │   │ BeaconUnrealizedJustifications │                                     │
    │   └────────────────────────────────┘                                     │
    │   Survives restarts, except                                              │
@@ -120,7 +121,7 @@ is built from it, and clones are handed to the BlockChain and P2P actors.
 
 ## The Tables
 
-The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
+The fourteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 
 | Table              | Key                        | Value                                     | Pruned?                          |
 | ------------------ | --------------------------- | ----------------------------------------- | --------------------------------- |
@@ -134,7 +135,8 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `LiveChain`        | slot ‖ root                 | `parent_root`                             | yes: below finalized             |
 | `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | yes: below the retention window, at finality (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
-| `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no: beacon block rows are kept too |
+| `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no, but a finalized row moves to `BlindedPayloadEnvelopes` |
+| `BlindedPayloadEnvelopes` | slot ‖ root            | `BlindedEnvelope` (SSZ): a finalized envelope without its transactions and withdrawals | no: beacon block rows are kept too |
 | `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
 | `BeaconUnrealizedJustifications` | root | `(slot, Checkpoint)` (beacon only) | yes: below the finalized block's own slot (see [below](#beaconunrealizedjustifications)) |
 
@@ -388,8 +390,10 @@ validator custody rows, `beacon_fast_confirmed_root`, `local_enr`,
 `data_columns_pruned_below`, the
 [Beacon API indexes](#beacon-api-indexes) and the
 [light client data](#light-client-data) were all added that way. The
-`ExecutionPayloadEnvelopes` and `BlockTimeliness` tables were added without a
-bump too.
+`ExecutionPayloadEnvelopes`, `BlindedPayloadEnvelopes` and `BlockTimeliness`
+tables were added without a bump too. A new table is one way, though: RocksDB
+refuses to open a directory holding a column family the build does not name, so
+a build from before a table cannot open a directory a later one has opened.
 
 `config` and `chain` are the odd ones out among the mutable rows: written at
 bootstrap (`init_store` for lean, `init_beacon_anchor` for beacon) and not mutated as
@@ -810,6 +814,18 @@ finalized block's slot, and reseeds the in-memory payload-committee vote
 vectors empty for each gloas block in that window. The votes themselves are not
 persisted: the next block's payload attestations refill them. Neither table is
 pruned; rows outside the window are simply not read.
+
+`BlindedPayloadEnvelopes` holds what is left of an envelope once its payload is
+final and the execution client has shown it can give the body back: the envelope
+with empty transactions and withdrawals, the original's hash tree root and its
+SSZ length. The key is the same, and the row moves between the two tables in one
+atomic batch, so a verified envelope is always in one of them. Every reader looks
+in the full table first and in the blinded one after, and an existence check
+counts either. Only rows below the finalized block's own slot are moved, so the
+window a restart reloads is never blinded; the reload accepts both forms all the
+same. When rows move and how they are completed is in
+[beacon_engine.md](./beacon_engine.md#payload-bodies). Pre-gloas blocks carry
+their payload in the block's own row, which is kept whole.
 
 The execution client's verdict on each reloaded payload is in-memory scratch
 too, so the chain actor seeds one at startup: `SYNCING` when an execution
@@ -1291,7 +1307,7 @@ pools.
 
 After a restart these buffers start empty: pending attestations and
 un-aggregated gossip signatures are lost and must be re-collected from the
-network. Everything persisted in the thirteen tables survives, except `PendingDataColumns`, which is cleared outright: its only index is in memory.
+network. Everything persisted in the fourteen tables survives, except `PendingDataColumns`, which is cleared outright: its only index is in memory.
 
 ## Startup and Restore
 

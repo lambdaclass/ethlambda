@@ -84,8 +84,16 @@ pub enum Table {
     /// the block the envelope fulfills (the envelope carries none itself), so
     /// a by-range handler can scan a slot window, like `DataColumns`.
     ///
-    /// Never pruned, as beacon block rows are not either.
+    /// Never pruned, as beacon block rows are not either. A finalized row the
+    /// execution client can give back moves to `BlindedPayloadEnvelopes`.
     ExecutionPayloadEnvelopes,
+    /// Finalized gloas envelopes without their payload's transactions and
+    /// withdrawals: (slot || beacon_block_root) -> `BlindedEnvelope`
+    ///
+    /// Same key as `ExecutionPayloadEnvelopes`. A row moves here in one batch
+    /// (`Store::blind_envelopes`), so a verified envelope is always in one of
+    /// the two; where both hold a key the full row is the one read.
+    BlindedPayloadEnvelopes,
     /// Block timeliness: beacon_block_root -> one byte per deadline (0 or 1)
     ///
     /// The durable form of the store's `block_timeliness` map. Fork choice
@@ -133,7 +141,7 @@ pub enum Table {
 }
 
 /// All table variants.
-pub const ALL_TABLES: [Table; 13] = [
+pub const ALL_TABLES: [Table; 14] = [
     Table::BlockHeaders,
     Table::BlockBodies,
     Table::BlockProof,
@@ -145,6 +153,7 @@ pub const ALL_TABLES: [Table; 13] = [
     Table::DataColumns,
     Table::PendingDataColumns,
     Table::ExecutionPayloadEnvelopes,
+    Table::BlindedPayloadEnvelopes,
     Table::BlockTimeliness,
     Table::BeaconUnrealizedJustifications,
 ];
@@ -164,6 +173,7 @@ impl Table {
             Table::DataColumns => "data_columns",
             Table::PendingDataColumns => "pending_data_columns",
             Table::ExecutionPayloadEnvelopes => "execution_payload_envelopes",
+            Table::BlindedPayloadEnvelopes => "blinded_payload_envelopes",
             Table::BlockTimeliness => "block_timeliness",
             Table::BeaconUnrealizedJustifications => "beacon_unrealized_justifications",
         }

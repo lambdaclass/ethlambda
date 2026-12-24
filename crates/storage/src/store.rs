@@ -28,6 +28,7 @@ use ethlambda_types::{
         bits_is_subset, validator_indices,
     },
     beacon::{
+        blinded_envelope::BlindedEnvelope,
         config::{Config, GasLimitSchedule, MinTransactionGas},
         constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
@@ -1610,14 +1611,98 @@ fn decode_stored_envelope(
     })
 }
 
-/// One envelope out of [`CanonicalEnvelopes`], as it goes on the wire.
+/// A verified envelope as this node holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldEnvelope {
+    Full(gloas::SignedExecutionPayloadEnvelope),
+    /// Finalized, and stored without its payload's transactions and
+    /// withdrawals: only the execution client can complete it.
+    Blinded(BlindedEnvelope),
+}
+
+impl HeldEnvelope {
+    /// The payload's gas limit, which either form has.
+    pub fn gas_limit(&self) -> u64 {
+        self.message().payload.gas_limit
+    }
+
+    /// The payload's block hash, which either form has.
+    pub fn block_hash(&self) -> ExecutionBlockHash {
+        self.message().payload.block_hash
+    }
+
+    /// The envelope's execution requests, which either form has.
+    pub fn execution_requests(&self) -> &gloas::ExecutionRequests {
+        &self.message().execution_requests
+    }
+
+    /// Private, because a blinded envelope's payload reads as one with no
+    /// transactions: a caller takes a field above, or handles both forms.
+    fn message(&self) -> &gloas::ExecutionPayloadEnvelope {
+        match self {
+            Self::Full(envelope) => &envelope.message,
+            Self::Blinded(blinded) => blinded.message_without_body(),
+        }
+    }
+}
+
+/// One envelope out of [`CanonicalEnvelopes`] or [`EnvelopesOfBlocks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEnvelope {
     /// The slot of the block the envelope fulfills, which is also its
     /// payload's `slot_number`.
     pub slot: u64,
-    /// The `SignedExecutionPayloadEnvelope`'s SSZ encoding, exactly as stored.
-    pub ssz: Vec<u8>,
+    pub row: EnvelopeRow,
+}
+
+/// The form a [`StoredEnvelope`] is stored in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvelopeRow {
+    /// The `SignedExecutionPayloadEnvelope`'s SSZ encoding, exactly as stored
+    /// and as it goes on the wire.
+    Full(Vec<u8>),
+    /// To be completed by the execution client before it goes anywhere.
+    Blinded(Box<BlindedEnvelope>),
+}
+
+/// Reads the envelope of the block `root` at `slot`, in whichever form it is
+/// stored, with the `block_hash` its payload has. `None` when there is none.
+///
+/// The full row is looked for first: a row being blinded meanwhile is gone
+/// from there only once the blinded one is in place, so it cannot be missed.
+fn read_stored_envelope(
+    view: &dyn StorageReadView,
+    slot: u64,
+    root: &H256,
+) -> Result<Option<(StoredEnvelope, ExecutionBlockHash)>, Error> {
+    let key = encode_slot_root_key(slot, root);
+    if let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? {
+        let envelope = decode_stored_envelope(slot, root, &ssz)?;
+        let row = EnvelopeRow::Full(ssz);
+        let block_hash = envelope.message.payload.block_hash;
+        return Ok(Some((StoredEnvelope { slot, row }, block_hash)));
+    }
+    let Some(blinded) = read_blinded_envelope(view, &key, root)? else {
+        return Ok(None);
+    };
+    let block_hash = blinded.message_without_body().payload.block_hash;
+    let row = EnvelopeRow::Blinded(Box::new(blinded));
+    Ok(Some((StoredEnvelope { slot, row }, block_hash)))
+}
+
+/// The row of `Table::BlindedPayloadEnvelopes` under `key`, the block `root`'s.
+fn read_blinded_envelope(
+    view: &dyn StorageReadView,
+    key: &[u8],
+    root: &H256,
+) -> Result<Option<BlindedEnvelope>, Error> {
+    view.read_with(
+        Table::BlindedPayloadEnvelopes,
+        key,
+        BlindedEnvelope::from_ssz_bytes,
+    )?
+    .transpose()
+    .map_err(|_| Error::CorruptEnvelope(*root))
 }
 
 /// The canonical chain's envelopes for a slot window, in ascending slot order,
@@ -1661,21 +1746,17 @@ impl CanonicalEnvelopes {
     /// payload it carries is not the one the chain went on to build on.
     fn read(&self, candidate: EnvelopeCandidate) -> Result<Option<StoredEnvelope>, Error> {
         let EnvelopeCandidate { slot, root, link } = candidate;
-        let key = encode_slot_root_key(slot, &root);
         let view = self.backend.begin_read()?;
-        let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
-            return Ok(None);
-        };
         // Every row is decoded, the head's too, though only a successor's bid
         // needs a field out of it; see `decode_stored_envelope`.
-        let envelope = decode_stored_envelope(slot, &root, &ssz)?;
+        let Some((envelope, block_hash)) = read_stored_envelope(view.as_ref(), slot, &root)? else {
+            return Ok(None);
+        };
         let on_chain = match link {
             PayloadLink::FullHead => true,
-            PayloadLink::BuiltOnBy(parent_block_hash) => {
-                envelope.message.payload.block_hash == parent_block_hash
-            }
+            PayloadLink::BuiltOnBy(parent_block_hash) => block_hash == parent_block_hash,
         };
-        Ok(on_chain.then_some(StoredEnvelope { slot, ssz }))
+        Ok(on_chain.then_some(envelope))
     }
 }
 
@@ -1724,12 +1805,8 @@ impl EnvelopesOfBlocks {
 
     fn read(&self, slot: u64, root: &H256) -> Result<Option<StoredEnvelope>, Error> {
         let view = self.backend.begin_read()?;
-        let key = encode_slot_root_key(slot, root);
-        let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
-            return Ok(None);
-        };
-        decode_stored_envelope(slot, root, &ssz)?;
-        Ok(Some(StoredEnvelope { slot, ssz }))
+        let read = read_stored_envelope(view.as_ref(), slot, root)?;
+        Ok(read.map(|(envelope, _)| envelope))
     }
 }
 
@@ -6780,9 +6857,14 @@ impl Store {
         if let Some(slot) = beacon_block_slot(self.backend.as_ref(), root) {
             let keys = vec![encode_slot_root_key(slot, root)];
             let mut batch = self.backend.begin_write().expect("write batch");
-            batch
-                .delete_batch(Table::ExecutionPayloadEnvelopes, keys)
-                .expect("delete execution payload envelope");
+            for table in [
+                Table::ExecutionPayloadEnvelopes,
+                Table::BlindedPayloadEnvelopes,
+            ] {
+                batch
+                    .delete_batch(table, keys.clone())
+                    .expect("delete execution payload envelope");
+            }
             batch.commit().expect("commit");
         }
         was_verified
@@ -6799,29 +6881,115 @@ impl Store {
             .collect()
     }
 
-    /// Gloas: the verified envelope stored for `root`, if any.
+    /// Gloas: the verified envelope stored for `root`, if any, in the form it
+    /// is stored in. Either form means the node holds the envelope.
     pub fn get_execution_payload_envelope(
         &self,
         root: &H256,
-    ) -> Result<Option<gloas::SignedExecutionPayloadEnvelope>, Error> {
+    ) -> Result<Option<HeldEnvelope>, Error> {
         // Every failure is an error for the caller, never a panic: the Beacon
         // API reads envelopes through here and answers one with a 500.
         let Some(slot) = try_block_slot(self.backend.as_ref(), Chain::Beacon, root)? else {
             return Ok(None);
         };
         let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let key = encode_slot_root_key(slot, root);
         let bytes = view
-            .get(
-                Table::ExecutionPayloadEnvelopes,
-                &encode_slot_root_key(slot, root),
-            )
+            .get(Table::ExecutionPayloadEnvelopes, &key)
             .map_err(Error::Storage)?;
-        bytes
-            .map(|bytes| {
-                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
-                    .map_err(|_| Error::CorruptEnvelope(*root))
-            })
-            .transpose()
+        if let Some(bytes) = bytes {
+            return gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
+                .map(|envelope| Some(HeldEnvelope::Full(envelope)))
+                .map_err(|_| Error::CorruptEnvelope(*root));
+        }
+        let blinded = read_blinded_envelope(view.as_ref(), &key, root)?;
+        Ok(blinded.map(HeldEnvelope::Blinded))
+    }
+
+    /// Gloas: the slot below which a payload is final and nothing on this node
+    /// reads its body again: the finalized block's own. `None` when that block
+    /// is not on record.
+    ///
+    /// The finalized block's payload is not included. Whether the chain keeps
+    /// it is decided by the first block after it, a restart reloads it
+    /// ([`Self::restore_beacon_scratch`]), and a node syncing from this one
+    /// asks for it.
+    pub fn envelope_blinding_floor(&self) -> Result<Option<u64>, Error> {
+        let finalized = self.latest_finalized()?;
+        try_block_slot(self.backend.as_ref(), Chain::Beacon, &finalized.root)
+    }
+
+    /// Gloas: the full envelopes stored after the row `after` (from the first
+    /// row when `None`) and below slot `below`, oldest first: at most `limit`,
+    /// and no more once `max_bytes` of SSZ is reached.
+    ///
+    /// Read by the blinding job. A row that does not decode is passed over
+    /// with a warning, so one bad row does not end the job.
+    pub fn full_envelopes_after(
+        &self,
+        after: Option<(u64, H256)>,
+        below: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(u64, H256, gloas::SignedExecutionPayloadEnvelope)>, Error> {
+        /// The first key past the row `(slot, root)`.
+        fn past((slot, root): (u64, H256)) -> Vec<u8> {
+            let mut key = encode_slot_root_key(slot, &root);
+            key.push(0);
+            key
+        }
+        let view = self.backend.begin_read()?;
+        let mut from = after.map(past).unwrap_or_default();
+        let mut envelopes = Vec::new();
+        let mut bytes = 0;
+        while envelopes.len() < limit && bytes < max_bytes {
+            let next = view.first_at_or_after(Table::ExecutionPayloadEnvelopes, &from)?;
+            let Some((key, value)) = next else {
+                break;
+            };
+            let (slot, root) = decode_slot_root_key(&key);
+            if slot >= below {
+                break;
+            }
+            from = past((slot, root));
+            match decode_stored_envelope(slot, &root, &value) {
+                Ok(envelope) => {
+                    bytes += value.len();
+                    envelopes.push((slot, root, envelope));
+                }
+                Err(err) => warn!(%err, "Not blinding a stored envelope"),
+            }
+        }
+        Ok(envelopes)
+    }
+
+    /// Gloas: replaces each block's full envelope row by its blinded one, in
+    /// one atomic batch, so a crash leaves every envelope in one form or the
+    /// other. Returns how many were replaced.
+    ///
+    /// The caller has checked that the execution client gives back each body
+    /// and that each block is below [`Self::envelope_blinding_floor`]. A row
+    /// deleted since the caller read it stays deleted.
+    pub fn blind_envelopes(
+        &self,
+        envelopes: Vec<(u64, H256, BlindedEnvelope)>,
+    ) -> Result<usize, Error> {
+        let view = self.backend.begin_read()?;
+        let mut rows = Vec::with_capacity(envelopes.len());
+        for (slot, root, blinded) in envelopes {
+            let key = encode_slot_root_key(slot, &root);
+            if view.contains(Table::ExecutionPayloadEnvelopes, &key)? {
+                rows.push((key, blinded.to_ssz()));
+            }
+        }
+        drop(view);
+        let count = rows.len();
+        let keys = rows.iter().map(|(key, _)| key.clone()).collect();
+        let mut batch = self.backend.begin_write()?;
+        batch.put_batch(Table::BlindedPayloadEnvelopes, rows)?;
+        batch.delete_batch(Table::ExecutionPayloadEnvelopes, keys)?;
+        batch.commit()?;
+        Ok(count)
     }
 
     /// Gloas: the stored envelopes of the blocks `roots` names, in that order.
@@ -7099,11 +7267,10 @@ impl Store {
             } else if unvalidated_pre_gloas_payload(view.as_ref(), &root) {
                 optimistic.push((root, slot));
             }
-            if view
-                .get(Table::ExecutionPayloadEnvelopes, &key)
-                .expect("get")
-                .is_some()
-            {
+            // Blinding stops below this window, but a payload is held in
+            // either form, and dropping one here would drop its branch.
+            let held = |table| view.contains(table, &key).expect("contains");
+            if held(Table::ExecutionPayloadEnvelopes) || held(Table::BlindedPayloadEnvelopes) {
                 payloads.insert(root);
             }
         }
@@ -9466,6 +9633,7 @@ mod tests {
     use super::*;
     use crate::backend::InMemoryBackend;
     use crate::committee_cache::{Lookup, ShufflingKey};
+    use ethlambda_types::beacon::blinded_envelope::PayloadBody;
     use ethlambda_types::beacon::committees::EpochCommittees;
     use ethlambda_types::beacon::containers::Checkpoint as BeaconCheckpoint;
     // Only the tests name a status variant: the store itself stores and hands
@@ -14020,6 +14188,14 @@ mod tests {
         }
     }
 
+    /// The bytes of an envelope stored whole.
+    fn full_ssz(stored: &StoredEnvelope) -> &[u8] {
+        match &stored.row {
+            EnvelopeRow::Full(ssz) => ssz,
+            EnvelopeRow::Blinded(_) => panic!("slot {} is blinded", stored.slot),
+        }
+    }
+
     /// Every envelope [`Store::canonical_execution_payload_envelopes`] yields
     /// for the window, decoded.
     fn canonical_envelopes(
@@ -14032,7 +14208,8 @@ mod tests {
             .expect("plan")
             .map(|stored| {
                 let stored = stored.expect("read");
-                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&stored.ssz).expect("decode")
+                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(full_ssz(&stored))
+                    .expect("decode")
             })
             .collect()
     }
@@ -14140,7 +14317,7 @@ mod tests {
 
         let first = envelopes.next().expect("slot 1").expect("reads");
         assert_eq!(first.slot, 1);
-        assert_eq!(first.ssz, test_envelope(roots[0]).to_ssz());
+        assert_eq!(full_ssz(&first), test_envelope(roots[0]).to_ssz());
         assert_eq!(envelopes.remaining(), 2);
         // One step, one row.
         assert_eq!(envelope_reads(), reads_before + 1);
@@ -14202,16 +14379,16 @@ mod tests {
 
         let first = envelopes.next().expect("slot 3").expect("reads");
         assert_eq!(
-            (first.slot, &first.ssz),
-            (3, &test_envelope(roots[2]).to_ssz())
+            (first.slot, full_ssz(&first)),
+            (3, test_envelope(roots[2]).to_ssz().as_slice())
         );
         assert_eq!(envelope_reads(), reads_before + 1);
 
         // Slot 2's missing row is passed over on the way to slot 1's.
         let second = envelopes.next().expect("slot 1").expect("reads");
         assert_eq!(
-            (second.slot, &second.ssz),
-            (1, &test_envelope(roots[0]).to_ssz())
+            (second.slot, full_ssz(&second)),
+            (1, test_envelope(roots[0]).to_ssz().as_slice())
         );
         assert!(envelopes.next().is_none());
     }
@@ -14492,8 +14669,127 @@ mod tests {
             reopened
                 .get_execution_payload_envelope(&root)
                 .expect("read"),
-            Some(envelope)
+            Some(HeldEnvelope::Full(envelope))
         );
+    }
+
+    /// An envelope with a transaction and a block access list in its payload.
+    fn test_envelope_with_body(root: H256) -> gloas::SignedExecutionPayloadEnvelope {
+        let mut envelope = test_envelope(root);
+        let payload = &mut envelope.message.payload;
+        payload.transactions = vec![vec![2u8; 1000].into()].try_into().expect("fits");
+        payload.block_access_list = vec![7u8; 50].into();
+        envelope
+    }
+
+    /// The rows are walked oldest first from the cursor, stop below the given
+    /// slot and at either limit, and pass over one that does not decode.
+    #[test]
+    fn full_envelopes_are_walked_oldest_first_within_their_bounds() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(backend.clone());
+        let roots: Vec<H256> = (1..=4u8).map(H256::repeat_byte).collect();
+        for (slot, root) in (1..).zip(&roots) {
+            store
+                .insert_signed_block(*root, gloas_test_block(slot, H256::ZERO))
+                .expect("insert block");
+            store.insert_verified_payload(slot, &test_envelope(*root));
+        }
+        let slots = |after, below, limit, max_bytes| -> Vec<u64> {
+            store
+                .full_envelopes_after(after, below, limit, max_bytes)
+                .expect("read")
+                .into_iter()
+                .map(|(slot, _, _)| slot)
+                .collect()
+        };
+        assert_eq!(slots(None, 4, 32, usize::MAX), vec![1, 2, 3]);
+        assert_eq!(slots(Some((1, roots[0])), 9, 2, usize::MAX), vec![2, 3]);
+        assert_eq!(slots(None, 9, 32, 1), vec![1]);
+
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(encode_slot_root_key(2, &roots[1]), vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+        assert_eq!(slots(None, 9, 32, usize::MAX), vec![1, 3, 4]);
+    }
+
+    /// A blinded envelope is still a held one: it is read in its blinded form,
+    /// a restart reloads its block as verified, and it rebuilds to the
+    /// original with the right body only. The full row is gone, and removing
+    /// the payload removes the blinded row too.
+    #[test]
+    fn a_blinded_envelope_is_held_across_reopen_and_rebuilds() {
+        let root = H256::from([1u8; 32]);
+        let backend = beacon_backend_finalized_at(root);
+        let mut store = reopen(backend.clone());
+        let slot = slots_per_epoch();
+        store
+            .insert_signed_block(root, gloas_test_block(slot, H256::ZERO))
+            .expect("insert block");
+        let envelope = test_envelope_with_body(root);
+        store.insert_verified_payload(slot, &envelope);
+        assert_eq!(store.envelope_blinding_floor().unwrap(), Some(slot));
+
+        let row = (slot, root, BlindedEnvelope::from(envelope.clone()));
+        assert_eq!(store.blind_envelopes(vec![row]).unwrap(), 1);
+
+        let mut reopened = reopen(backend.clone());
+        assert!(reopened.has_verified_payload(&root));
+        assert!(
+            reopened
+                .full_envelopes_after(None, u64::MAX, 32, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        let served = reopened.execution_payload_envelopes_of([root]).next();
+        assert!(matches!(
+            served,
+            Some(Ok(StoredEnvelope { slot: at, row: EnvelopeRow::Blinded(_) })) if at == slot
+        ));
+        let held = reopened.get_execution_payload_envelope(&root).unwrap();
+        let Some(HeldEnvelope::Blinded(blinded)) = held else {
+            panic!("expected a blinded envelope, got {held:?}");
+        };
+        assert_eq!(blinded.full_ssz_len(), envelope.to_ssz().len());
+        let kept = &blinded.message_without_body().payload;
+        assert!(kept.transactions.is_empty());
+        assert_eq!(
+            kept.block_access_list,
+            envelope.message.payload.block_access_list
+        );
+
+        let body = |transaction: Vec<u8>| PayloadBody {
+            transactions: vec![transaction.into()].try_into().expect("fits"),
+            withdrawals: Default::default(),
+        };
+        assert_eq!(blinded.clone().rebuild(body(vec![3u8; 1000])), None);
+        let rebuilt = blinded.rebuild(body(vec![2u8; 1000])).expect("same body");
+        assert_eq!(rebuilt.to_ssz(), envelope.to_ssz());
+
+        assert!(reopened.remove_verified_payload(&root));
+        assert_eq!(
+            reopened.get_execution_payload_envelope(&root).unwrap(),
+            None
+        );
+    }
+
+    /// A row deleted between the read and the write is not brought back.
+    #[test]
+    fn blinding_does_not_resurrect_a_deleted_envelope() {
+        let root = H256::from([1u8; 32]);
+        let backend = beacon_backend_finalized_at(root);
+        let mut store = reopen(backend);
+        store
+            .insert_signed_block(root, gloas_test_block(slots_per_epoch(), H256::ZERO))
+            .expect("insert block");
+        let blinded = BlindedEnvelope::from(test_envelope_with_body(root));
+        let rows = vec![(slots_per_epoch(), root, blinded)];
+
+        assert_eq!(store.blind_envelopes(rows).unwrap(), 0);
+        assert_eq!(store.get_execution_payload_envelope(&root).unwrap(), None);
     }
 
     #[test]

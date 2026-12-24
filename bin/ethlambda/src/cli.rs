@@ -425,6 +425,22 @@ pub(crate) struct MainnetOptions {
     #[arg(long)]
     pub(crate) disable_eip_8560: bool,
 
+    /// Keep the whole execution payload of every finalized gloas block in the
+    /// data directory.
+    ///
+    /// Without it, once a payload is final, its transactions and withdrawals
+    /// are dropped from this node's database and asked back from the execution
+    /// client when a peer or an API caller wants them. That happens only for a
+    /// body the execution client has shown it can return, and only with one
+    /// that offers `engine_getPayloadBodiesByHashV2`. What it costs is that old
+    /// payloads can be served only while that execution client keeps them:
+    /// after a move to a freshly synced one, or to one that prunes history,
+    /// they may be gone.
+    ///
+    /// Bodies dropped by an earlier run are not fetched back.
+    #[arg(long)]
+    pub(crate) keep_full_payloads: bool,
+
     /// Execution address a locally built payload pays when no validator
     /// client has named a fee recipient for the proposer (through
     /// `prepare_beacon_proposer` or a builder registration), and, on gloas,
@@ -1315,6 +1331,16 @@ mod tests {
             args.extend(["--fallback-fee-recipient", value]);
             assert_eq!(parse_beacon(args).mainnet.fallback_fee_recipient, expected);
         }
+    }
+
+    /// Finalized payload bodies are left to the execution client unless the
+    /// operator asks to keep them.
+    #[test]
+    fn full_payloads_are_kept_only_on_request() {
+        assert!(!parse_beacon(beacon_args()).mainnet.keep_full_payloads);
+        let mut args = beacon_args();
+        args.push("--keep-full-payloads");
+        assert!(parse_beacon(args).mainnet.keep_full_payloads);
     }
 
     /// EIP-8560 enforcement is on unless the operator turns it off.

@@ -10,6 +10,7 @@ use std::time::Duration;
 use ethlambda_types::beacon::containers::{deneb, gloas};
 use ethlambda_types::beacon::primitives::{Bytes32, Root};
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
 use crate::auth::JwtSecret;
@@ -83,6 +84,9 @@ pub struct EngineClient {
     /// What the most recent call learned about the execution client's
     /// reachability, shared by every clone of the client.
     connectivity: Arc<AtomicU8>,
+    /// Bounds the payload bodies asked for on behalf of peers and API callers,
+    /// over every clone of the client (see [`crate::bodies`]).
+    pub(crate) serve_permits: Arc<Semaphore>,
 }
 
 /// [`EngineClient::connectivity`]: no call has finished yet.
@@ -105,6 +109,7 @@ impl EngineClient {
             endpoint,
             secret,
             connectivity: Arc::new(AtomicU8::new(CONNECTIVITY_UNKNOWN)),
+            serve_permits: Arc::new(Semaphore::new(crate::bodies::SERVE_PERMITS)),
         })
     }
 
@@ -460,7 +465,7 @@ impl EngineClient {
         self.connectivity.store(state, Ordering::Release);
     }
 
-    async fn call_once<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn call_once<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: &serde_json::Value,
