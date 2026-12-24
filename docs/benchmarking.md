@@ -8,7 +8,10 @@ chain, each against a reproducible offline workload, with no devnet running:
 - **`import`**: Beacon Chain block import, replaying a corpus of real blocks
   through `ethlambda beacon`'s own import path. See [Import workload](#import-workload) below.
 
-Both are otherwise only observable through the Prometheus histograms a live
+A third tool, [`tooling/side-by-side`](#side-by-side-with-other-clients), is not
+part of the binary: it compares whole running clients on a live network.
+
+Both workloads are otherwise only observable through the Prometheus histograms a live
 node exports. Those are noisy, depend on whatever the network happened to be
 doing, and cannot be diffed against a baseline, which makes them a poor
 instrument for tracking performance. Each benchmark trades some realism for
@@ -469,3 +472,55 @@ in the same order. Each sample's `block_root` is a per-block checksum for
 exactly that: if a change alters the sequence of roots a corpus produces, it
 changed what got imported, not just how fast, and a timing comparison against
 that run means something different than intended.
+
+## Side by side with other clients
+
+`tooling/side-by-side` runs several Beacon clients on one machine, following the
+same public network without validators, and compares CPU, memory, disk, traffic,
+and how late in its slot each one announced every block, head and payload. The
+offline workloads above say whether one path got faster; this one says what the
+whole node costs while it follows a chain, including what no benchmark covers:
+gossip, discovery, column checks, timers. A node that burns half a core between
+blocks looks fine in both workloads.
+
+Use it to compare a pull request that touches networking, gossip validation or
+background work with `main` (two ethlambda images in one run), or to see where
+ethlambda stands next to other clients, for instance before a release.
+
+```bash
+cd tooling/side-by-side
+cp example.toml my.toml        # pick the network, clients and images
+./side_by_side.py start --config my.toml
+./side_by_side.py measure --config my.toml --seconds 3600
+./side_by_side.py stop --config my.toml
+./side_by_side.py report side-by-side-*.json
+```
+
+`sync` instead times each client on its own, from an empty directory to the
+head. The README in that directory covers the config, the metrics, and which
+client templates have been tried.
+
+### Limits
+
+- **It is not reproducible.** The network decides the input. Compare clients
+  within one run, never numbers from two runs, and repeat a run before believing
+  a small difference.
+- **One host.** The clients share CPU, disk, bandwidth and one public address,
+  so each slows the others, and a peer that limits connections per address may
+  serve one and not another. More clients make each number less like the one it
+  would have alone.
+- **Peers differ.** Each client finds its own, and CPU follows the number of
+  peers and what they send. The report gives the counts and warns when they are
+  far apart.
+- **Start-up work lasts.** After checkpoint sync, clients backfill blocks and
+  columns for minutes to hours, each by its own policy. A client receiving much
+  more traffic than the others is still at it, and needs a longer `--warmup`.
+- **An event is each client's own claim.** The specification leaves room in when
+  `block` and `head` are sent, and a client can only announce what it finished
+  importing. Lateness includes that import, not just gossip.
+- **Without execution clients** (the quick way to run it) no payload is
+  validated and some clients cannot take part. The report says so.
+
+Nothing in CI runs it: a shared runner is too noisy, and a useful window is too
+long for one. A scheduled run on a dedicated machine would be the way to track
+these numbers over time.

@@ -1,0 +1,61 @@
+# Example run: ethlambda from main against another build of it and two other
+# clients on Sepolia, all without an execution client. Copy it and edit.
+
+name = "sepolia"        # prefixes and labels every container, volume and network
+network = "sepolia"     # each client's own name for the network
+checkpoint_sync_url = "https://checkpoint-sync.sepolia.ethpandaops.io"
+
+# A synced beacon node whose head `sync` measures against. Without it, the
+# reference is the wall clock's slot. A checkpoint provider will not do: the head
+# it reports is the finalized checkpoint's.
+# reference_url = "http://127.0.0.1:5052"
+
+# Publish each client's P2P ports on all interfaces so that peers can dial in.
+# Off, clients only dial out. APIs are published on 127.0.0.1 either way.
+# publish_p2p = true
+# p2p_port_base = 19000   # ten ports per client from here
+
+[[client]]
+name = "main"
+kind = "ethlambda"
+image = "ghcr.io/lambdaclass/ethlambda:unstable"
+
+# The usual comparison: the same client from a local build of a pull request.
+[[client]]
+name = "pr"
+kind = "ethlambda"
+image = "ethlambda:local"
+# extra_args = ["--discovery.target-peers", "100"]   # appended to the template
+# env = { RUST_LOG = "info" }
+
+[[client]]
+name = "nimbus"
+kind = "nimbus"
+image = "statusim/nimbus-eth2:multiarch-v26.12.0"
+
+[[client]]
+name = "grandine"
+kind = "grandine"
+image = "sifrai/grandine:3.0.0-rc.5"
+
+# Lighthouse, Teku, Lodestar and Prysm need an execution client. It belongs to
+# its beacon node alone: every other client that should have one declares its own.
+# Give all clients one, or none, or the comparison is not fair.
+# [[client]]
+# name = "lighthouse"
+# kind = "lighthouse"
+# image = "sigp/lighthouse:v8.3.3"
+# [client.execution]
+# kind = "geth"           # or "ethrex", or "custom" with `args`
+# image = "ethereum/client-go:stable"
+
+# A client without a template: give all its arguments. Placeholders: {network},
+# {checkpoint_sync_url}, {data_dir}, {api_port}, {p2p_port}, {quic_port}, and in
+# `engine_args` {engine_url} and {jwt}. The Beacon API must listen on
+# 0.0.0.0:{api_port} inside the container.
+# [[client]]
+# name = "other"
+# kind = "custom"
+# image = "example/client:tag"
+# args = ["--network", "{network}", "--datadir", "{data_dir}", "--http-port", "{api_port}"]
+# engine_args = ["--engine", "{engine_url}", "--jwt", "{jwt}"]

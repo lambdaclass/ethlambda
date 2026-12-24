@@ -151,6 +151,9 @@ The kurtosis + assertoor battery, which runs `ethlambda beacon` and
 `ethlambda validator` next to lighthouse on every push to `main`, is described in
 `tooling/kurtosis-assertoor/README.md`. [Era Replay](./era_replay.md) replays real
 mainnet, Sepolia and Hoodi blocks through the beacon state transition.
+`tooling/side-by-side` compares running clients on a public network (see
+[Benchmarking](./benchmarking.md#side-by-side-with-other-clients)); its unit tests
+are not in CI: `python3 -m unittest discover tooling/side-by-side`.
 
 ## Docs-only changes skip CI
 
