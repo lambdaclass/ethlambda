@@ -1664,6 +1664,12 @@ peer may hold more than it custodies. At mainnet's `CUSTODY_REQUIREMENT` a peer
 holds 8 of 128 columns, so this is the difference between a request that can be
 answered and one that usually cannot.
 
+A column with nobody left to ask for it, as for the first lookups after a start,
+is remembered (`P2PServer::unasked_columns`) for 30 s or until the chain actor's
+next per-slot re-ask. A `metadata/3` answer that shows a peer to keep it has it
+asked for at once (`ask_new_custodian`), so the wait is for a custodian and not
+for the next slot. A peer sets this off once per column it announces.
+
 Several custodians usually hold a column, and which of them is asked is settled
 (`CustodyLedger::turn`, in `beacon/coverage.rs`) in this order: one not asked for this column yet, one the column is not cooling
 down for, one this lookup has heard no miss from, the one given the fewest of
