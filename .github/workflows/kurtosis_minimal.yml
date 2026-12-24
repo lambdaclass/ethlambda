@@ -47,14 +47,9 @@ jobs:
         uses: $/.github/actions/free-disk
 
       - name: Install kurtosis
-        run: |
-          set -euo pipefail
-          echo "deb [trusted=yes] https://sdk.kurtosis.com/kurtosis-cli-release-artifacts/ /" \
-            | sudo tee /etc/apt/sources.list.d/kurtosis.list
-          sudo apt-get update
-          sudo apt-get install -y "kurtosis-cli=$KURTOSIS_VERSION"
-          kurtosis analytics disable
-          kurtosis version
+        uses: $/.github/actions/install-kurtosis
+        with:
+          version: ${{ env.KURTOSIS_VERSION }}
 
       - name: Fetch ethereum-package at the pinned commit
         run: |
