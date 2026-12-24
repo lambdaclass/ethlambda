@@ -503,9 +503,11 @@ async fn post_produce_block(
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
-    // Without an execution client a block can only be built on a bid, so a node
-    // holding none for the slot has nothing to offer.
-    if engine.is_none() && !market.has_bids_for_slot(slot) {
+    // Whatever bids it holds for the slot: a node without an execution client
+    // has validated no payload of the chain it would propose on, and imports
+    // its blocks as if there were nothing to validate, so nothing later in the
+    // production tells the two apart.
+    if engine.is_none() {
         return ApiError::ServiceUnavailable(
             "no execution client configured to build a payload with",
         )
@@ -2344,16 +2346,34 @@ mod tests {
         assert_eq!(json["message"], "this endpoint serves gloas slots only");
     }
 
+    /// Whatever the market holds for the slot: a bid brings a payload, not a
+    /// verdict on the chain the block would be built on.
     #[tokio::test]
     async fn producing_without_an_execution_client_is_a_503() {
         let (store, head_slot) = gloas_scheduled_store();
-        let app = produce_app(store, None);
-        let (status, _) = respond(
-            app,
-            produce_request(head_slot + 1, "&include_payload=true", EMPTY_CONFIG),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let slot = head_slot + 1;
+        let market = SharedBuilderMarket::default();
+        for holds_a_bid in [false, true] {
+            if holds_a_bid {
+                let mut bid = SignedExecutionPayloadBid::default();
+                bid.message.slot = slot;
+                assert!(market.record_bid(bid));
+            }
+            assert_eq!(market.has_bids_for_slot(slot), holds_a_bid);
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(market.clone()));
+            let (status, json) = respond(
+                with_node_extensions(app, None, SyncStatus::Synced),
+                produce_request(slot, "&include_payload=true", EMPTY_CONFIG),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                json["message"],
+                "no execution client configured to build a payload with"
+            );
+        }
     }
 
     /// The syncing refusal precedes the execution-client one, so the message

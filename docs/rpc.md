@@ -887,7 +887,7 @@ configuration (see the keymanager's `builder_config` in [CLI](./cli.md)).
 | `200` JSON | `{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `data` is the same container as the SSZ body |
 | Response headers | `Eth-Consensus-Version: gloas`, `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
 | `400` | A slot the schedule does not place at gloas or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
-| `503` | The node is syncing (checked before the head is read), no execution client and no viable pooled bid for the slot, the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
+| `503` | The node is syncing (checked before the head is read), it has no execution client, whatever bids it holds (nothing has validated the chain it would propose on), the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
 
 The node advances the head state to the slot, and decides which parent payload
 to build on with `should_build_on_full` over the payload status fork choice
@@ -938,7 +938,7 @@ whose `value + execution_payment` is at least the config's `min_bid`. It wins if
 specification's weighting of the local value by 100, in integers), and the local
 payload wins a tie, so a factor of `0` prefers it and `2^64 - 1` prefers the bid.
 An engine that sets `shouldOverrideBuilder` keeps the local payload. Without a
-local payload (no engine, or the build failed) the best bid is taken whatever its
+local payload (the build failed) the best bid is taken whatever its
 weight. A bid-won block caches nothing, so the envelope `GET` below answers
 `404` for it, and `POST /eth/v1/beacon/execution_payload_envelopes` refuses a
 proposer-signed (self-build) envelope for it because the builder index differs
@@ -1173,11 +1173,11 @@ sync committee votes have no fork-choice effect.
   contribution for the key, extended by every pooled direct message at a
   position it does not cover. `404` when the pool holds nothing for it, `400`
   when `subcommittee_index` is not below `SYNC_COMMITTEE_SUBNET_COUNT`, and
-  `503` while the node is syncing or when the block is optimistic or unknown
-  (an aggregator must not sign over a root this node cannot vouch for), and
-  when the duty gate is full: the pool's lock is held only to copy the
-  subcommittee's signatures out, and they are aggregated after it is
-  released, on the blocking pool under that gate.
+  `503` while the node is syncing, when it has no execution client, or when the
+  block is optimistic or unknown (an aggregator must not sign over a root this
+  node cannot vouch for), and when the duty gate is full: the pool's lock is
+  held only to copy the subcommittee's signatures out, and they are aggregated
+  after it is released, on the blocking pool under that gate.
 - **`POST /eth/v1/validator/contribution_and_proofs`** takes a JSON array of
   `SignedContributionAndProof`s. Each passes the checks
   `sync_committee_contribution_and_proof` gossip applies (current slot,
