@@ -51,7 +51,8 @@ impl BlockChainServer {
     ///
     /// On the blocking pool, since finding the blocks reads a row for each:
     /// the store holds the cutoff below everything finality still needs, and
-    /// nothing else writes the rows it deletes, so nothing here waits for it.
+    /// serializes this with a backfill writing history, so nothing here waits
+    /// for it.
     /// A run takes [`MAX_PRUNED_SLOTS_PER_RUN`] slots at most, in smaller
     /// batches. An epoch's own 32 slots are all there is to do normally; a
     /// backlog (the first run over an old directory, or the gloas fork, which

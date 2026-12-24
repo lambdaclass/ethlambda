@@ -879,6 +879,25 @@ column answer is planned off the canonical index.
 RocksDB gives the space back as compaction reaches the deleted rows, not at
 once.
 
+### Block history backfill
+
+`Store::insert_block_history` writes the blocks a
+[backfill](./beacon_wire.md#block-backfill) fetched from below the oldest one
+held, with their envelopes, in one batch: `BlockHeaders`, `BlockRoots`,
+`ExecutionPayloadEnvelopes` and the Beacon API's summary, slot and parent rows.
+Those last two kinds of row are what marks any finalized block as admitted, so
+`Store::get_admitted_block` serves the new ones without a case of their own.
+They get no `LiveChain` row and no state: fork choice never sees them.
+
+Where the backfill stands has no row either. `Store::oldest_linked_block` walks
+parent by parent from the finalized block to the last one held, once per start,
+at one small read per block. It is not simply the lowest row of `BlockRoots`: a
+directory given a new checkpoint after a long stop also holds the chain from
+before the stop, with a gap in between, which a backfill then closes.
+
+A prune and a backfill write are serialized, and a write that reaches below
+`block_history_pruned_below` is dropped, since no later prune looks there.
+
 ### PendingDataColumns
 
 Same key and same encoding as `DataColumns`, holding sidecars that have **not
