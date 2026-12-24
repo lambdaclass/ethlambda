@@ -505,10 +505,11 @@ Everything is swept at finality, except the finalized block's own envelope.
 Fork-choice events are timed at their arrival: the store clock is advanced to
 the moment an envelope, block or payload vote reached the node before its
 handler runs, because the tick fires once per slot and the timeliness deadlines
-would otherwise be judged at the slot's start. Payload votes already verified
-in p2p are applied without a second signature check
-(`apply_verified_payload_attestation`). The PTC vote vectors are not persisted
-and are reseeded empty on resume; see [data_storage.md](./data_storage.md).
+would otherwise be judged at the slot's start. Payload votes, whose signatures
+p2p (gossip) or the Beacon API (submissions) already verified, are applied
+without a second signature check (`apply_verified_payload_attestation`). The PTC
+vote vectors are not persisted and are reseeded empty on resume; see
+[data_storage.md](./data_storage.md).
 
 ### The deferred payload
 
