@@ -136,10 +136,18 @@ mod tests {
     use crate::subscription_filter::Allowlist;
 
     fn node(topics: &[IdentTopic]) -> (Swarm<Gossipsub>, GossipBytes) {
+        node_knowing(topics, topics)
+    }
+
+    /// A node that joins `topics` and hears of its peers' interest in `known`.
+    fn node_knowing(
+        known: &[IdentTopic],
+        topics: &[IdentTopic],
+    ) -> (Swarm<Gossipsub>, GossipBytes) {
         let gossipsub = Gossipsub::new_with_subscription_filter(
             MessageAuthenticity::Anonymous,
             crate::gossipsub_config(Duration::from_secs(60), false),
-            Allowlist::of(topics.iter().cloned()),
+            Allowlist::of(known.iter().cloned()),
         )
         .unwrap();
         let (mut gossipsub, bytes) = instrument(gossipsub);
@@ -177,26 +185,21 @@ mod tests {
             .collect()
     }
 
-    /// Two subnets add up under one label, on both ends of the connection, and
-    /// to at least the payloads: gossipsub counts the topic name with each.
-    #[tokio::test]
-    async fn bytes_on_the_wire_are_summed_by_topic_kind() {
-        const REPEATS: usize = 200;
-        let subnets = [1, 2].map(|subnet| {
-            IdentTopic::new(format!(
-                "/eth2/aaaaaaaa/beacon_attestation_{subnet}/ssz_snappy"
-            ))
-        });
-        let (mut sender, sent) = node(&subnets);
-        let (mut receiver, received) = node(&subnets);
+    const REPEATS: usize = 200;
+
+    /// Connect the two and send one message on each of `topics`.
+    async fn exchange(
+        sender: &mut Swarm<Gossipsub>,
+        receiver: &mut Swarm<Gossipsub>,
+        topics: &[IdentTopic],
+    ) {
         receiver
             .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
             .unwrap();
-
         let exchange = async {
-            let mut unsent = subnets.to_vec();
+            let mut unsent = topics.to_vec();
             let mut arrived = 0;
-            while arrived < subnets.len() {
+            while arrived < topics.len() {
                 // Refused until the peers have told each other their topics.
                 unsent.retain(|topic| {
                     // Its own bytes, so that neither passes for a copy.
@@ -216,7 +219,21 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(10), exchange)
             .await
-            .expect("both messages arrive");
+            .expect("every message arrives");
+    }
+
+    /// Two subnets add up under one label, on both ends of the connection, and
+    /// to at least the payloads: gossipsub counts the topic name with each.
+    #[tokio::test]
+    async fn bytes_on_the_wire_are_summed_by_topic_kind() {
+        let subnets = [1, 2].map(|subnet| {
+            IdentTopic::new(format!(
+                "/eth2/aaaaaaaa/beacon_attestation_{subnet}/ssz_snappy"
+            ))
+        });
+        let (mut sender, sent) = node(&subnets);
+        let (mut receiver, received) = node(&subnets);
+        exchange(&mut sender, &mut receiver, &subnets).await;
 
         let sent = totals(&sent, "gossipsub_topic_msg_sent_bytes_total");
         let payload = |topic: &IdentTopic| topic.hash().as_str().len() * REPEATS;
@@ -231,6 +248,22 @@ mod tests {
             totals(&received, "gossipsub_topic_msg_recv_bytes_unfiltered_total"),
             sent
         );
+    }
+
+    /// A topic outside the node's own subscriptions, as every topic a peer makes
+    /// up is, gets no series, though its bytes went over the wire.
+    #[tokio::test]
+    async fn a_topic_this_node_never_joined_is_not_counted() {
+        let topics = ["beacon_attestation_1", "data_column_sidecar_7"]
+            .map(|kind| IdentTopic::new(format!("/eth2/aaaaaaaa/{kind}/ssz_snappy")));
+        let (mut sender, sent) = node_knowing(&topics, &topics[..1]);
+        let (mut receiver, received) = node(&topics);
+        exchange(&mut sender, &mut receiver, &topics).await;
+
+        let sent = totals(&sent, "gossipsub_topic_msg_sent_bytes_total");
+        assert_eq!(sent.keys().collect::<Vec<_>>(), ["beacon_attestation"]);
+        let received = totals(&received, "gossipsub_topic_msg_recv_bytes_total");
+        assert_eq!(received.len(), 2);
     }
 
     #[test]
