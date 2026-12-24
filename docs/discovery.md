@@ -151,6 +151,20 @@ discovery offered it from then on. A node evicted while discovery still holds it
 is filed again, from discovery's own copy of its record, the next time discovery
 offers it.
 
+Discovery offers its nodes in passes: each one once, then nothing, then all of
+them again. Its pool also keeps nodes whose contact it has dropped, those of
+other networks among them, and on a small network nearly every draw is one of
+those, with no record to be found for it. So the contact poll
+(`dial::spawn_contact_poll`) waits after each pass: 250 ms, doubled up to 2 s
+(`CONTACT_POLL_IDLE_MAX`) for each pass in a row that had next to nobody to dial.
+A pass puts the wait back to 250 ms if it offered a peer the poll had not handed
+to the dial loop in about the last minute, or if it offered enough peers
+(`DISCOVERY_CANDIDATE_BATCH`) that the dial loop's own rate paces it. The longest
+wait is also the most the poll can delay a peer the crawl has just found. For
+about a minute, too, the poll does not search discovery's contacts again for a
+node it found no record for (`dial::ContactPasses`); a record that arrives
+meanwhile is filed by the filter as usual.
+
 A peer's dial list carries every address it advertises, `quic` and `tcp` both,
 in one dial attempt, `quic` first. libp2p walks that list `dial_concurrency_factor`
 addresses at a time, and ethlambda pins the factor to one, so the `tcp` address is
