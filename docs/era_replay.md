@@ -88,12 +88,13 @@ whole; only the one state being decoded is.
 
 ## CI
 
-`.github/workflows/era_replay.yml` runs on pushes to `main` that touch the
-state transition, the types, the ssz-tree or the era module, and on manual
-dispatch. It builds nothing: it waits for `release.yaml`'s
+`.github/workflows/era_replay.yml` runs every four hours on the latest `main`
+commit, and on manual dispatch. It does not run per push, since a full replay
+takes hours; a scheduled run still in progress finishes before the next starts.
+It builds nothing: it waits for `release.yaml`'s
 `ghcr.io/lambdaclass/ethlambda:sha-<7>` tag and runs `replay-era` in it, one job
 per entry. A commit whose release run was replaced while queued never gets an
-image, so a push run falls back to the first later commit on `main` that has one:
+image, so a scheduled run falls back to the first later commit on `main` that has one:
 
 | Network | Entries |
 |---|---|
@@ -106,7 +107,7 @@ our closing `process_slots`; `198+199` is the fulu upgrade (epoch 50688) plus
 the first fulu era, and `561+562` is the same for gloas (epoch 143616). Sepolia
 1379 and 1380 are not chained, see Known limits.
 
-Each job uploads its `report.json`. A push run's result goes to Slack through
+Each job uploads its `report.json`. A scheduled run's result goes to Slack through
 `ci_slack_notifications.yml`: a failure lists the commit, each failing entry
 with the step it failed at, and the run URL. Manual dispatch takes an `image` and
 an `eras` override of space-separated `network:era[+era...][@K]` entries, where
