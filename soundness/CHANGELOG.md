@@ -3,6 +3,20 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — gossip byte counters
+
+`NET-006` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `/metrics` serves gossip traffic in bytes by topic kind, read from
+  gossipsub's own counters, which count only the topics this node joined.
+
+3 tests, three patches.
+
+### Evidence
+
+EVIDENCE
+
 ## S2 — era downloads resumed
 
 `ERA-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
@@ -1739,6 +1753,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `EVENT-001` | Beacon | A head's events waited for the `forkchoiceUpdated` answer even when its payload was already `VALID`. Sent before the answer on that payload's verdict alone, they can report the head or the finalized block optimistic for good, or not optimistic when nothing vouched for it, and a gloas head whose payload was then refused stayed announced as full. | A head is announced early only when its payload is `VALID` on record and nothing else the store tracks, the finalized block's record included, is waiting for a verdict. Any other waits for the answer. A gloas head that gains or loses its payload gets another `head_v2`. |
 | `FC-002` | Beacon | The chain actor verified the signature of every payload attestation again, a BLS verification per vote on the thread that imports blocks, though gossip and the Beacon API had each verified it. Dropping that check leaves the actor counting whatever a sender hands it. | Each sender hands over a vote only after its signature verified: gossip on `Accept` alone, the API after its own checks. The actor counts it with no second verification, and refuses one for another slot or from outside the committee. |
 | `ERA-001` | Beacon | An era download that stalled or was cut short failed the whole replay. Resuming one can join parts of two files, or leave a gap or an overlap where the host sends another part than the one asked for. | A resumed request names the file its first bytes came from. A whole file sent instead replaces them, and a part is appended only when it runs from where the download stopped to the file's end. Attempts are bounded, and a file the host does not have is not asked for again. |
+| `NET-006` | Shared | Gossipsub counts bytes per full topic name, and by default counts up to 50 topics this node never joined. A topic name is the sender's to write, so serving those counters as they are lets a peer add series and choose their labels. | Bytes are summed by topic kind under a fixed set of labels, a topic of no known kind has none, and only topics this node joined are counted, up to a fixed number. |
 
 ### Evidence
 

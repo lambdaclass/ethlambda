@@ -1,0 +1,18 @@
+# Planted bug: a kind's bytes are those of one of its subnets, not their sum
+# Invariant: NET-006
+# Expect: gossipsub::byte_metrics::tests::bytes_on_the_wire_are_summed_by_topic_kind
+diff --git a/crates/net/p2p/src/gossipsub/byte_metrics.rs b/crates/net/p2p/src/gossipsub/byte_metrics.rs
+index ea1029170..0d11f4cb2 100644
+--- a/crates/net/p2p/src/gossipsub/byte_metrics.rs
++++ b/crates/net/p2p/src/gossipsub/byte_metrics.rs
+@@ -115,7 +115,9 @@ impl Collector for GossipBytes {
+                 .and_then(topic_label);
+             let bytes = series.rsplit(' ').next().and_then(|n| n.parse().ok());
+             if let (Some(label), Some(bytes)) = (label, bytes) {
+-                counters[index].with_label_values(&[label]).inc_by(bytes);
++                let counter = counters[index].with_label_values(&[label]);
++                counter.reset();
++                counter.inc_by(bytes);
+             }
+         }
+         counters.iter().flat_map(Collector::collect).collect()
