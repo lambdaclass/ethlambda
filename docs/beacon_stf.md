@@ -613,7 +613,7 @@ sidecars of the same fork.
 |---|---|---|
 | `awaiting_import` | an envelope whose block is stored but has no post-state (pending on a parent, held for columns or for its parent's payload), checked against the stored block's bid | the block imports; evicted with the block when it is discarded and at finality; bounded by the stored blocks, not by arrival slot |
 | `awaiting_block` | an envelope whose block is not stored at all | the block imports; evicted after `ENVELOPE_AWAITING_BLOCK_TTL_SLOTS`, capped per slot and per root |
-| `awaiting_columns` | a consensus-checked envelope whose bid has commitments and whose sampled columns are not all stored | the last column is stored |
+| `awaiting_columns` | an envelope only its columns can still refuse: its bid has commitments and the sampled columns are not all stored, and it passed `verify_execution_payload_envelope`, hashes to its block hash and breaks no gossip rule. One per block, so a builder signing a second envelope over the same block hash cannot shut the real one out | the last column is stored |
 | `awaiting_engine` | a consensus-valid envelope the execution client gave no answer for | the per-slot redrive gets an answer (see [beacon_engine.md](./beacon_engine.md#gloas)) |
 | `blocks_awaiting_parent_payload` | a block whose parent is FULL with a payload not yet verified, capped per parent | that parent's envelope verifies |
 

@@ -62,7 +62,7 @@ use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_state_transition::beacon::stf::gloas as stf_gloas;
 use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_types::ShortRoot;
-use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
+use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use ethlambda_types::beacon::primitives::KzgCommitment;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use tracing::{debug, error, info, trace, warn};
@@ -628,43 +628,29 @@ impl BlockChainServer {
     /// recorded changes nothing either.
     fn record_envelope_seen(&mut self, block: &SignedBeaconBlock, held: &HeldEnvelope) {
         let root = held.envelope.message.beacon_block_root;
-        let slot = block.slot();
-        let config = self.store.config();
-        let seen_ms = held.event_ms.saturating_sub(config.genesis_time_ms());
-        if seen_ms >= fork_choice::payload_due_ms_since_genesis(slot, &config) {
+        if self.unrecorded_arrival_ms(block.slot(), held).is_none() {
             return;
         }
-        if self
-            .store
-            .beacon_envelope_seen_ms(&root)
-            .is_some_and(|recorded| recorded <= seen_ms)
-        {
-            return;
-        }
-        let SignedBeaconBlock::Gloas(inner) = block else {
-            return;
-        };
         let Some(state) = self.store.get_state(&root).ok().flatten() else {
             return;
         };
-        let message = &held.envelope.message;
-        let refusal = gossip_envelope::publication_checks(
-            &self.store,
-            &inner.message,
-            &state,
-            &held.envelope,
-        )
-        .err()
-        .or_else(|| {
-            let computed = compute_execution_block_hash(
-                &message.payload,
-                message.parent_beacon_block_root,
-                &message.execution_requests,
-            );
-            (computed != message.payload.block_hash)
-                .then_some(Outcome::Reject(RejectReason::BlockHashIncorrect))
-        });
-        if let Some(outcome) = refusal {
+        let verdict = self.envelope_gossip_verdict(block, &state, &held.envelope);
+        self.record_judged_envelope_seen(block.slot(), held, verdict);
+    }
+
+    /// [`Self::record_envelope_seen`] for an envelope whose
+    /// [`Self::envelope_gossip_verdict`] the caller already has.
+    fn record_judged_envelope_seen(
+        &mut self,
+        slot: u64,
+        held: &HeldEnvelope,
+        verdict: Result<(), Outcome>,
+    ) {
+        let root = held.envelope.message.beacon_block_root;
+        let Some(seen_ms) = self.unrecorded_arrival_ms(slot, held) else {
+            return;
+        };
+        if let Err(outcome) = verdict {
             let (_, reason) = outcome.labels();
             warn!(
                 %slot,
@@ -675,6 +661,44 @@ impl BlockChainServer {
             return;
         }
         self.store.insert_beacon_envelope_seen(root, slot, seen_ms);
+    }
+
+    /// When `held` reached this node, in milliseconds since genesis, if that is
+    /// worth recording: before `slot`'s payload deadline, and earlier than any
+    /// arrival on record for its block.
+    fn unrecorded_arrival_ms(&self, slot: u64, held: &HeldEnvelope) -> Option<u64> {
+        let root = held.envelope.message.beacon_block_root;
+        let config = self.store.config();
+        let seen_ms = held.event_ms.saturating_sub(config.genesis_time_ms());
+        let on_time = seen_ms < fork_choice::payload_due_ms_since_genesis(slot, &config);
+        let recorded = self.store.beacon_envelope_seen_ms(&root);
+        (on_time && recorded.is_none_or(|recorded| seen_ms < recorded)).then_some(seen_ms)
+    }
+
+    /// The gossip rules for `envelope` against its imported `block` and that
+    /// block's post-state, `state`, the signature apart. The block hash is
+    /// recomputed first: it needs neither, and it is what ties every other
+    /// field of the payload to the bid, so an envelope altered anywhere is a
+    /// `Reject` even when a later rule cannot be answered (an `Ignore`).
+    fn envelope_gossip_verdict(
+        &self,
+        block: &SignedBeaconBlock,
+        state: &BeaconState,
+        envelope: &gloas::SignedExecutionPayloadEnvelope,
+    ) -> Result<(), Outcome> {
+        let message = &envelope.message;
+        let computed = compute_execution_block_hash(
+            &message.payload,
+            message.parent_beacon_block_root,
+            &message.execution_requests,
+        );
+        if computed != message.payload.block_hash {
+            return Err(Outcome::Reject(RejectReason::BlockHashIncorrect));
+        }
+        let SignedBeaconBlock::Gloas(block) = block else {
+            return Err(Outcome::Reject(RejectReason::BlockNotGloas));
+        };
+        gossip_envelope::publication_checks(&self.store, &block.message, state, envelope)
     }
 
     /// Keep a consensus-valid envelope until the execution client answers.
@@ -813,25 +837,25 @@ impl BlockChainServer {
         self.publish_envelope_queues();
     }
 
-    /// Whether `envelope`'s builder signature holds against the post-state of
-    /// the block `root`, which must be imported. A state that cannot be read,
-    /// or a builder the state does not know, reads as an invalid signature.
-    fn envelope_signature_holds(
-        &self,
-        root: H256,
-        envelope: &gloas::SignedExecutionPayloadEnvelope,
-    ) -> bool {
-        let Some(state) = self.store.get_state(&root).ok().flatten() else {
-            return false;
-        };
-        stf_gloas::verify_execution_payload_envelope_signature(&state, envelope).unwrap_or(false)
-    }
-
     /// Park `held`, an envelope for the imported `block` (at `root`) that
-    /// matches its bid, until every sampled column is stored. Its signature
-    /// is checked first, and a parked envelope counts as seen
-    /// ([`Self::record_envelope_seen`]) from then on: the columns are the
-    /// committee's `blob_data_available`, not its `payload_present`.
+    /// matches its bid, until every sampled column is stored.
+    ///
+    /// Only an envelope that nothing but its columns can still refuse is
+    /// parked: it passes every check it is applied under
+    /// (`verify_execution_payload_envelope`, the signature included), its
+    /// payload hashes to the block hash the bid committed to, and no gossip
+    /// rule rejects it. The root has one slot, so one that failed any of them
+    /// would shut the honest envelope out until the columns came in. The
+    /// builder's signature alone does not settle it: the builder that won the
+    /// bid can sign any number of envelopes naming the bid's block hash.
+    ///
+    /// A gossip rule that cannot be answered (an `Ignore`) refuses nothing,
+    /// since it says nothing about the envelope: the finalized block's own is
+    /// one, which its children may still wait for.
+    ///
+    /// A parked envelope counts as seen ([`Self::record_envelope_seen`]) from
+    /// then on: the columns are the committee's `blob_data_available`, not its
+    /// `payload_present`.
     fn hold_envelope_awaiting_columns(
         &mut self,
         root: H256,
@@ -846,16 +870,39 @@ impl BlockChainServer {
             return;
         }
         // Gossip validation answered `Queue` for an envelope whose block it
-        // had not seen, before it reached the signature, so nothing has
-        // checked this one yet. A forged copy carrying the honest payload and
-        // a bad signature would otherwise take the root's one slot here and
-        // shut the honest envelope out. One BLS verification per root, against
-        // the state of the block it names.
-        if !self.envelope_signature_holds(root, &held.envelope) {
+        // had not seen, before it reached any rule about the two, so nothing
+        // has checked this one yet.
+        let Some(state) = self.store.get_state(&root).ok().flatten() else {
             warn!(
                 %slot,
                 block_root = %ShortRoot(&root.0),
-                "Dropping an envelope with an invalid signature"
+                "Not holding an envelope for its columns: its block's state cannot be read"
+            );
+            self.refetch_envelope_if_children_wait(root);
+            return;
+        };
+        if let Err(err) = stf_gloas::verify_execution_payload_envelope(
+            &state,
+            &held.envelope,
+            &self.store.config(),
+            &ExecutionEngine::valid(),
+        ) {
+            warn!(
+                %slot,
+                block_root = %ShortRoot(&root.0),
+                ?err,
+                "Not holding an envelope for its columns: it fails verification"
+            );
+            self.refetch_envelope_if_children_wait(root);
+            return;
+        }
+        let verdict = self.envelope_gossip_verdict(block, &state, &held.envelope);
+        if let Err(Outcome::Reject(reason)) = verdict {
+            warn!(
+                %slot,
+                block_root = %ShortRoot(&root.0),
+                reason = reason.label(),
+                "Not holding an envelope for its columns: it fails the gossip rules"
             );
             self.refetch_envelope_if_children_wait(root);
             return;
@@ -866,7 +913,7 @@ impl BlockChainServer {
             ?missing,
             "Holding an envelope: its sampled columns have not all arrived yet"
         );
-        self.record_envelope_seen(block, &held);
+        self.record_judged_envelope_seen(slot, &held, verdict);
         self.envelopes.awaiting_columns.insert(root, held);
         if !missing.is_empty() {
             self.request_missing_columns(root, missing);
@@ -1039,10 +1086,11 @@ impl BlockChainServer {
         loop {
             if let Some(root) = self.envelopes.work.pop_front() {
                 // The first that verifies wins; the rest are forgeries or
-                // duplicates of it. One parked for columns is enough too: it
-                // matched the bid, whose block hash commits to the whole
-                // payload, so a second bid-consistent candidate differs only
-                // in a signature, which a parked one has had checked.
+                // duplicates of it. One parked for columns is enough too: only
+                // the columns can still refuse it, and its payload hashes to
+                // the bid's block hash, so any other candidate that would park
+                // carries the same payload. One refused there leaves the slot
+                // to the next.
                 for held in self.take_ready_envelopes(root) {
                     if self.apply_or_hold_envelope(held).await {
                         break;
@@ -1334,7 +1382,6 @@ pub(crate) mod tests {
 
     use ethlambda_state_transition::beacon::config::Config;
     use ethlambda_storage::backend::InMemoryBackend;
-    use ethlambda_types::beacon::containers::BeaconState;
     use libssz::SszDecode as _;
 
     use super::*;
@@ -1897,16 +1944,16 @@ pub(crate) mod tests {
     }
 
     /// Envelopes the builder signed, matching the bid, whose payload breaks a
-    /// gossip rule the parking check does not read (the post-state's parent
-    /// hash, timestamp or withdrawals, the block's parent root, and with any
-    /// of them the block hash): parked, since only the signature gates that,
-    /// but not seen.
+    /// rule the bid does not settle (the post-state's parent hash, timestamp
+    /// or withdrawals, the block's parent root, and with any of them the block
+    /// hash): neither parked, since each would hold the root's one slot against
+    /// the honest envelope until the columns came in, nor seen.
     #[tokio::test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),
         ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
     )]
-    async fn a_signed_envelope_that_fails_the_gossip_rules_is_parked_but_not_seen() {
+    async fn a_signed_envelope_that_fails_the_gossip_rules_is_neither_parked_nor_seen() {
         for (case_name, envelope_hex) in [
             (
                 "on_execution_payload_envelope_wrong_withdrawals",
@@ -1940,19 +1987,191 @@ pub(crate) mod tests {
                 vec![],
             );
 
-            assert!(
-                server
-                    .envelopes
-                    .awaiting_columns
-                    .contains_key(&root(FULL_PARENT)),
-                "{case_name}: the builder signed it, so it parks"
-            );
+            assert!(server.envelopes.awaiting_columns.is_empty(), "{case_name}");
             assert_eq!(
                 server.store.beacon_envelope_seen_ms(&root(FULL_PARENT)),
                 None,
                 "{case_name}"
             );
         }
+    }
+
+    /// The builder that won the bid signs a second envelope with the bid's
+    /// block hash over another payload, and it arrives first, while the columns
+    /// are in flight. Every check but the block hash's own computation passes,
+    /// so parking on the signature alone gave it the block's one slot, and the
+    /// honest envelope was dropped. It is refused there, on time or late, and
+    /// the honest one behind it is held, then applied once the columns are in.
+    #[tokio::test]
+    async fn a_builders_second_envelope_does_not_take_the_parking_slot() {
+        for late in [false, true] {
+            let (mut server, root, honest, equivocation) = with_equivocating_builder(false);
+            let slot = honest.message.payload.slot_number;
+            let offset_ms = if late { payload_due(&server) } else { 0 };
+            let arrival = ms_into_slot(&server, slot, offset_ms);
+
+            // The premise: only the recomputed hash tells the two apart.
+            let state = server.store.get_state(&root).unwrap().expect("imported");
+            let config = server.store.config();
+            for envelope in [&honest, &equivocation] {
+                stf_gloas::verify_execution_payload_envelope(
+                    &state,
+                    envelope,
+                    &config,
+                    &ExecutionEngine::valid(),
+                )
+                .expect("signed by the builder, and passes every consensus check");
+            }
+
+            for (envelope, parked) in [(&equivocation, None), (&honest, Some(&honest))] {
+                server.receive_envelope(envelope.clone(), arrival).await;
+                let held = server.envelopes.awaiting_columns.get(&root);
+                assert_eq!(held.map(|held| &held.envelope), parked, "late: {late}");
+            }
+            assert_eq!(
+                server.store.beacon_envelope_seen_ms(&root),
+                (!late).then(|| since_genesis(&server, arrival))
+            );
+
+            server.custody_columns.clear();
+            let held = server.take_ready_envelopes(root).pop().expect("ready");
+            assert!(server.apply_or_hold_envelope(held).await);
+            assert_eq!(
+                server.store.get_execution_payload_envelope(&root).unwrap(),
+                Some(honest),
+                "late: {late}"
+            );
+        }
+    }
+
+    /// A rule that cannot be answered refuses nothing. The finalized block's
+    /// own envelope is before the finalized epoch's first slot when the block
+    /// sits before it, which the gossip rules ignore, and its children still
+    /// wait for it: it parks. One altered behind the same `Ignore` does not.
+    #[tokio::test]
+    async fn the_finalized_blocks_own_envelope_parks_and_an_altered_one_does_not() {
+        let (mut server, root, honest, equivocation) = with_equivocating_builder(true);
+        let finalized = server.store.latest_finalized().unwrap();
+        assert!(finalized.root == root && honest.message.payload.slot_number < finalized.slot);
+        let state = server.store.get_state(&root).unwrap().expect("imported");
+        let block = server.store.get_signed_block(&root).unwrap().expect("held");
+        assert!(matches!(
+            server.envelope_gossip_verdict(&block, &state, &honest),
+            Err(Outcome::Ignore(_))
+        ));
+
+        for (envelope, parked) in [(&equivocation, None), (&honest, Some(&honest))] {
+            server.receive_envelope(envelope.clone(), 0).await;
+            let held = server.envelopes.awaiting_columns.get(&root);
+            assert_eq!(held.map(|held| &held.envelope), parked);
+        }
+    }
+
+    /// A server that samples a column it does not hold and has imported one
+    /// self-built gloas block whose bid commits to a blob; that block's root;
+    /// its envelope; and a second one the same builder signed, which differs
+    /// only in the execution state root, a field nothing but the block hash
+    /// covers. With `finalized`, the block is the finalized one, an epoch before
+    /// its checkpoint's slot.
+    fn with_equivocating_builder(
+        finalized: bool,
+    ) -> (
+        BlockChainServer,
+        H256,
+        gloas::SignedExecutionPayloadEnvelope,
+        gloas::SignedExecutionPayloadEnvelope,
+    ) {
+        use ethlambda_state_transition::beacon::constants::{
+            BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER,
+        };
+        use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+        use ethlambda_state_transition::beacon::helpers::misc::compute_signing_root;
+        use ethlambda_state_transition::beacon::helpers::test_state;
+        use ethlambda_state_transition::beacon::stf::bellatrix::compute_timestamp_at_slot;
+        use ethlambda_storage::Store;
+        use ethlambda_types::checkpoint::Checkpoint;
+
+        const PROPOSER: u64 = 2;
+        let config = fixture_config();
+        let mut state = test_state::with_signing_validators_at(ForkName::Gloas, 8);
+        let slot = state.slot();
+        let mut message = crate::beacon_payloads::tests::zero_envelope(H256::ZERO, slot).message;
+        message.builder_index = BUILDER_INDEX_SELF_BUILD;
+        message.parent_beacon_block_root = H256::repeat_byte(0x99);
+        message.payload.gas_limit = 30_000_000;
+        message.payload.timestamp = compute_timestamp_at_slot(&state, slot, &config);
+        let BeaconState::Gloas(inner) = &mut state else {
+            unreachable!("built as gloas");
+        };
+        message.payload.parent_hash = inner.latest_block_hash;
+        message.payload.block_hash = compute_execution_block_hash(
+            &message.payload,
+            message.parent_beacon_block_root,
+            &message.execution_requests,
+        );
+
+        let mut block = gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot,
+                proposer_index: PROPOSER,
+                parent_root: message.parent_beacon_block_root,
+                state_root: H256::ZERO,
+                body: Default::default(),
+            },
+            signature: Default::default(),
+        };
+        let bid = &mut block.message.body.signed_execution_payload_bid.message;
+        bid.slot = slot;
+        bid.builder_index = message.builder_index;
+        bid.gas_limit = message.payload.gas_limit;
+        bid.block_hash = message.payload.block_hash;
+        bid.execution_requests_root = message.execution_requests.hash_tree_root();
+        bid.blob_kzg_commitments = vec![KzgCommitment::default()].try_into().expect("one");
+        inner.latest_execution_payload_bid = bid.clone();
+        let header = state.latest_block_header_mut();
+        header.slot = slot;
+        header.proposer_index = PROPOSER;
+        header.parent_root = block.message.parent_root;
+        header.body_root = block.message.body.hash_tree_root();
+        header.state_root = H256::ZERO;
+        state.apply_pending_mutations();
+        block.message.state_root = state.compute_state_root();
+        let block = SignedBeaconBlock::Gloas(block);
+        let root = block.message_hash_tree_root();
+        message.beacon_block_root = root;
+
+        let domain = get_domain(&state, DOMAIN_BEACON_BUILDER, None);
+        let sign = |message: gloas::ExecutionPayloadEnvelope| {
+            let signing_root = compute_signing_root(message.hash_tree_root(), domain);
+            gloas::SignedExecutionPayloadEnvelope {
+                message,
+                signature: test_state::sign_for(PROPOSER as usize, signing_root),
+            }
+        };
+        let honest = sign(message.clone());
+        message.payload.state_root = H256::repeat_byte(0x42);
+        let equivocation = sign(message);
+
+        let anchor = if finalized {
+            let slot = slot + ethlambda_types::beacon::preset::slots_per_epoch();
+            Checkpoint { root, slot }
+        } else {
+            Checkpoint::default()
+        };
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::init_beacon(
+            backend,
+            GENESIS_TIME,
+            config,
+            anchor.root,
+            anchor,
+            anchor.slot,
+        );
+        store.insert_signed_block(root, block).expect("insert");
+        store.insert_state(root, state).expect("insert");
+        let mut server = beacon_server(store);
+        server.custody_columns = vec![3];
+        (server, root, honest, equivocation)
     }
 
     /// The same envelope waiting in both pre-import queues: the earlier
