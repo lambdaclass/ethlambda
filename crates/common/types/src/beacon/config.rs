@@ -999,9 +999,9 @@ pub struct Config {
     /// transaction count on gossip (consensus-specs #5802). Zero bytes in
     /// `Metadata["config"]`, with a row of its own: see [`MinTransactionGas`].
     pub min_transaction_gas: MinTransactionGas,
-    /// Fulu (EIP-8560): the epoch attester slashings are disabled from. Unlike
-    /// every other key, one the file leaves out is not mainnet's value but
-    /// "never": see [`AttesterSlashingsDisabledEpoch`].
+    /// Fulu (EIP-8560): the epoch attester slashings are disabled from. When
+    /// the file leaves it out it is not mainnet's value but "never": see
+    /// [`AttesterSlashingsDisabledEpoch`].
     #[serde(default)]
     pub attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
@@ -1073,14 +1073,16 @@ fn unscheduled() -> Epoch {
 }
 
 /// Mainnet's values, which is what an absent key in a `config.yaml` falls back
-/// to, except `GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to
-/// unscheduled and empty.
+/// to, except `GLOAS_FORK_EPOCH`, `GAS_LIMIT_SCHEDULE` and
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH`, which fall back to unscheduled, empty
+/// and never.
 ///
 /// Deserialization is deliberately permissive: no client surveyed rejects a
 /// configuration for a missing key, and a network that predates a field should
 /// still load. Mainnet is the right fallback because every other network is
-/// described as a deviation from it. The two exceptions are mainnet's own
-/// fork date: a file that does not name gloas has not scheduled it.
+/// described as a deviation from it. The three exceptions are mainnet's own
+/// dates: a file that does not name gloas has not scheduled it, and one that
+/// does not name EIP-8560's epoch does not activate it.
 impl Default for Config {
     fn default() -> Self {
         Self::mainnet()

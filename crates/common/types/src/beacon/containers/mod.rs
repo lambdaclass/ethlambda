@@ -2073,7 +2073,7 @@ impl SignedBeaconBlock {
     }
 
     /// Whether this block's body carries any attester slashing: what EIP-8560
-    /// forbids in a block from `GLOAS_FORK_EPOCH` on.
+    /// forbids in a block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on.
     ///
     /// Every fork's body has the list, so each arm reads it; a lean block has
     /// no beacon body to ask.

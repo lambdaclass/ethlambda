@@ -219,8 +219,9 @@ of being separate operator input, and `beacon`'s `--bootnodes` only adds entries
 to the network's list (see [Bootnodes on `beacon`](#bootnodes-on-beacon)). A
 `config.yaml` (a directory's, or a built-in network's embedded one) is read
 permissively: absent keys fall back to mainnet's values, except
-`GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to unscheduled
-and empty (a file that names no gloas has not scheduled it, whatever mainnet
+`GLOAS_FORK_EPOCH`, `GAS_LIMIT_SCHEDULE` and
+`ATTESTER_SLASHINGS_DISABLED_EPOCH`, which fall back to unscheduled, empty and
+never (a file that names no gloas has not scheduled it, whatever mainnet
 has), numbers are accepted quoted or bare, and unrecognised keys (on a current
 config, the keys of forks this build does not model: heze's and izar's
 schedules, and EIP-7805's inclusion-list keys, such as

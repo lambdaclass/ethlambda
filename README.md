@@ -34,7 +34,7 @@ Running Ethereum consensus typically forces a trade-off between legacy codebases
 
 - **Built-in networks & custom devnets:** Supports `mainnet`, `sepolia`, `hoodi`, and `plataberget` (Glamsterdam/Gloas testnet) out of the box, plus any custom network directory (`--network <dir>`).
 - **Fulu PeerDAS & `--supernode` mode:** Custodies its slice of the data column matrix by default (validator custody scales at 1 group per 32 ETH up to 128, taking effect above the startup sampling size at the next restart), or pass `--supernode` to subscribe to all 128 custody subnets, serve every column, and reconstruct missing columns from half of them.
-- **Gloas ePBS ready:** Accepts Gloas checkpoint anchors, imports execution payload envelopes, handles builder bids, proposer preferences, and Payload Timeliness Committee (PTC) duties, and enforces EIP-8560 from `GLOAS_FORK_EPOCH` (opt-out via `--disable-eip-8560`).
+- **Gloas ePBS ready:** Accepts Gloas checkpoint anchors, imports execution payload envelopes, handles builder bids, proposer preferences, and Payload Timeliness Committee (PTC) duties, and enforces EIP-8560 from the network's `ATTESTER_SLASHINGS_DISABLED_EPOCH`, on mainnet before Gloas (opt-out via `--disable-eip-8560`).
 - **Verified against specs & real history:** Checked against official Ethereum Foundation `consensus-specs` (`v1.7.3`, both `mainnet` and `minimal` presets), BLS/KZG `cryptography-specs`, and real Mainnet, Sepolia, and Hoodi `.era` files via [`ethlambda replay-era`](./docs/era_replay.md).
 
 ---
