@@ -69,7 +69,7 @@ use crate::beacon::containers;
 use crate::beacon::containers::{BeaconState, phase0};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::helpers::accessors::{
-    ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_domain,
+    ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_beacon_proposer_index, get_domain,
 };
 use crate::beacon::helpers::misc::compute_signing_root;
 use crate::beacon::lean_state_unreachable;
@@ -244,6 +244,28 @@ pub fn apply_block(
     )
 }
 
+pub(crate) const NEW_PAYLOAD_BELLATRIX: &str =
+    "verify_and_notify_new_payload(NewPayloadRequest(execution_payload=payload))";
+pub(crate) const NEW_PAYLOAD_DENEB: &str = "verify_and_notify_new_payload(NewPayloadRequest(execution_payload=payload, versioned_hashes=versioned_hashes, parent_beacon_block_root=state.latest_block_header.parent_root))";
+pub(crate) const NEW_PAYLOAD_ELECTRA: &str = "verify_and_notify_new_payload(NewPayloadRequest(execution_payload=payload, versioned_hashes=versioned_hashes, parent_beacon_block_root=state.latest_block_header.parent_root, execution_requests=body.execution_requests))";
+
+/// Whether `err` is the pre-gloas execution-layer payload rejection inside
+/// `process_execution_payload` (`verify(engine.execution_valid, ...)`).
+///
+/// Reaching that assertion proves the block passed `process_slots`, fork
+/// matching, expected-proposer and signature verification, block header
+/// validation, withdrawals, and `payload.parent_hash` matching against the
+/// parent's execution payload header.
+pub(crate) fn is_execution_payload_invalid(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::SpecAssert(what)
+            if *what == NEW_PAYLOAD_BELLATRIX
+                || *what == NEW_PAYLOAD_DENEB
+                || *what == NEW_PAYLOAD_ELECTRA
+    )
+}
+
 /// [`apply_block`] with explicit [`block::BlockProcessingOptions`].
 #[allow(clippy::too_many_arguments)]
 pub fn apply_block_with_options(
@@ -302,10 +324,17 @@ pub fn apply_block_with_rewards(
     // the ones that slash, exit, redirect or feed the RANDAO mix before they
     // write; see `signatures`).
     if validate_result {
+        verify(
+            signed_block.proposer_index() == get_beacon_proposer_index(state)?,
+            "block proposer",
+        )?;
         let signature_valid = timed(StfPhase::BlockSignature, || {
             verify_block_signature(state, signed_block)
         });
         verify(signature_valid, "block signature")?;
+        if let Some(proposer_verified) = options.proposer_verified {
+            let _ = proposer_verified.set(());
+        }
     }
 
     block::process_block_with_rewards(

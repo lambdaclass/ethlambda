@@ -2871,6 +2871,11 @@ pub(crate) async fn retry_block_fetch(server: &mut P2PServer, root: H256, after:
         trace!(%root, "Block fetch completed or asked again during backoff, skipping retry");
         return;
     }
+    if server.store.bad_blocks().contains(&root) {
+        server.pending_root_requests.remove(&root);
+        debug!(%root, "Retiring block fetch retry for a block that failed validation");
+        return;
+    }
 
     trace!(%root, "Retrying block fetch after backoff");
 
@@ -3371,6 +3376,14 @@ pub(crate) async fn retry_column_lookup(server: &mut P2PServer, block_root: H256
 pub(crate) async fn retry_column_lookups(server: &mut P2PServer, lookups: Vec<(H256, u64)>) {
     let mut batch = ColumnBatch::default();
     for (block_root, lookup) in lookups {
+        if server.store.bad_blocks().contains(&block_root) {
+            server.pending_column_requests.remove(&block_root);
+            debug!(
+                %block_root,
+                "Retiring data column retry for a block that failed validation"
+            );
+            continue;
+        }
         let Some(pending) = server
             .pending_column_requests
             .get_mut(&block_root)
