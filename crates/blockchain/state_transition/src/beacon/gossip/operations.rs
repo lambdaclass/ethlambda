@@ -5,10 +5,11 @@
 //! (`phase0/p2p-interface.md`, modified in `deneb/p2p-interface.md` to pin the
 //! signature domain to the capella fork version), `validate_proposer_slashing_gossip`,
 //! `validate_attester_slashing_gossip` (phase0; electra changes only the
-//! `AttesterSlashing` type, and gloas ignores every one from its fork on,
-//! EIP-8560) and `validate_bls_to_execution_change_gossip`
-//! (`capella/p2p-interface.md`), as of consensus-specs v1.7.3, which is what
-//! the conformance vectors are generated from. Electra modifies the exit
+//! `AttesterSlashing` type, and fulu ignores every one from
+//! `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, EIP-8560) and
+//! `validate_bls_to_execution_change_gossip` (`capella/p2p-interface.md`), as
+//! of consensus-specs v1.7.3, which is what the conformance vectors are
+//! generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
 //! withdrawals is ignored. They apply under an electra, fulu or gloas head.
 //!
@@ -1142,7 +1143,11 @@ mod tests {
             Outcome::Reject(RejectReason::InvalidOperation)
         );
         // The head's own epoch is electra's either way.
-        assert_eq!(verdict(double_proposal(3, 40, electra)), Outcome::Accept);
+        let (at_head, _) = epoch_start(&store, 1);
+        assert_eq!(
+            verdict(double_proposal(3, at_head, electra)),
+            Outcome::Accept
+        );
         assert_eq!(verdict(double_vote(3, 1, electra)), Outcome::Accept);
     }
 
@@ -1188,7 +1193,7 @@ mod tests {
                 .expect("in the registry")
                 .activation_epoch = 2;
         });
-        let (_, at_head) = epoch_start(&store, 1);
+        let (head_slot, at_head) = epoch_start(&store, 1);
         let (_, ahead) = epoch_start(&store, 2);
         let version = [0; 4];
         let change = BeaconOperation::BlsToExecutionChange(capella::SignedBLSToExecutionChange {
@@ -1218,12 +1223,12 @@ mod tests {
             ),
             (
                 "proposer slashing, unknown",
-                double_proposal(UNKNOWN, 40, version),
+                double_proposal(UNKNOWN, head_slot, version),
                 RejectReason::UnknownValidator,
             ),
             (
                 "proposer slashing, not active yet",
-                double_proposal(NEW, 40, version),
+                double_proposal(NEW, head_slot, version),
                 RejectReason::InvalidOperation,
             ),
             (
@@ -1268,16 +1273,20 @@ mod tests {
             state.validator_mut(4).expect("in the registry").slashed = true;
         });
         let electra = store.config().electra_fork_version;
+        let (head_slot, _) = epoch_start(&store, 1);
         let (_, ahead) = epoch_start(&store, 2);
         let verdict = |operation| stateful_checks(&store, &operation, ahead);
 
-        for slashed in [double_proposal(4, 40, electra), double_vote(4, 1, electra)] {
+        for slashed in [
+            double_proposal(4, head_slot, electra),
+            double_vote(4, 1, electra),
+        ] {
             assert_eq!(
                 verdict(slashed),
                 Outcome::Reject(RejectReason::InvalidOperation)
             );
         }
-        let mut forged = double_proposal(3, 40, electra);
+        let mut forged = double_proposal(3, head_slot, electra);
         if let BeaconOperation::ProposerSlashing(slashing) = &mut forged {
             slashing.signed_header_2.signature = slashing.signed_header_1.signature;
         }

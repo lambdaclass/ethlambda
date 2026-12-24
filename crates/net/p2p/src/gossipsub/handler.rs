@@ -2193,7 +2193,10 @@ mod tests {
     #[tokio::test]
     async fn a_gloas_attester_slashing_is_decoded_by_the_topics_fork() {
         use ethlambda_types::beacon::containers::{electra, gloas};
-        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        // Never disabled, or EIP-8560 would ignore the slashing once the wall
+        // clock has reached mainnet's epoch.
+        let config = Config::mainnet().with_attester_slashings_disabled_epoch(u64::MAX);
+        let server = unconnected_beacon_server(config, 0).await;
         let wire = server
             .wire
             .beacon()

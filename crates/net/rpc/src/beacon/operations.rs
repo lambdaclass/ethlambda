@@ -660,9 +660,16 @@ mod tests {
         fixture_at(ForkName::Fulu)
     }
 
-    /// [`fixture`] with a head state of `fork`.
+    /// [`fixture`] with a head state of `fork`, on a network that never
+    /// disables attester slashings: the clock here is mainnet's real one, so
+    /// under mainnet's own epoch every test that submits one would fail once
+    /// that epoch has come.
     fn fixture_at(fork: ForkName) -> Fixture {
-        fixture_under(fork, ethlambda_types::beacon::config::Config::mainnet())
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        fixture_under(
+            fork,
+            config.with_attester_slashings_disabled_epoch(u64::MAX),
+        )
     }
 
     /// [`fixture_at`] under the schedule `config`.
