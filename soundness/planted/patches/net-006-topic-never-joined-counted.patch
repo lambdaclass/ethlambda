@@ -1,0 +1,16 @@
+# Planted bug: gossipsub counts topics this node never joined, which are a peer's to name
+# Invariant: NET-006
+# Expect: gossipsub::byte_metrics::tests::a_topic_this_node_never_joined_is_not_counted
+diff --git a/crates/net/p2p/src/gossipsub/byte_metrics.rs b/crates/net/p2p/src/gossipsub/byte_metrics.rs
+index ea1029170..803fb4015 100644
+--- a/crates/net/p2p/src/gossipsub/byte_metrics.rs
++++ b/crates/net/p2p/src/gossipsub/byte_metrics.rs
+@@ -57,7 +57,7 @@ pub(crate) fn instrument(gossipsub: Gossipsub) -> (Gossipsub, GossipBytes) {
+     let config = MetricsConfig {
+         max_topics: MAX_TOPICS,
+         // A topic this node never joined is one a peer named.
+-        max_never_subscribed_topics: 0,
++        max_never_subscribed_topics: 50,
+         ..Default::default()
+     };
+     let gossipsub = gossipsub.with_metrics(&mut registry, config);

@@ -2569,3 +2569,35 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "NET-006"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Gossip byte counters hold one series per known topic kind, whatever peers name"
+summary = """
+Gossip traffic in bytes is served by topic kind: the subnets of a family and
+the fork digests of a topic add up under one label out of a fixed set, and a
+topic of no known kind has none. Only topics this node joined are counted, so
+no topic a peer names adds a series, or bytes to one, and the number of topics
+gossipsub keeps counters for is bounded.
+"""
+covers = [
+    "crates/net/p2p/src/gossipsub/byte_metrics.rs",
+]
+min_executed = 3
+planted_patches = [
+    "net-006-last-subnet-stands-for-its-kind.patch",
+    "net-006-topic-never-joined-counted.patch",
+    "net-006-unknown-topic-labelled.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "gossipsub::byte_metrics::tests::a_topic_is_labelled_by_its_kind_on_either_wire",
+    "gossipsub::byte_metrics::tests::a_topic_this_node_never_joined_is_not_counted",
+    "gossipsub::byte_metrics::tests::bytes_on_the_wire_are_summed_by_topic_kind",
+]
