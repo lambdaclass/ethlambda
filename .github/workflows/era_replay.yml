@@ -2,20 +2,17 @@ name: Era replay
 
 # Replays real chain history from nimbus .era files through the beacon state
 # transition and checks the result against the states stored in the files.
-# Nothing is built here: it runs the image release.yaml pushes for the same
-# commit, or for the first later one on main that has an image. See
-# docs/era_replay.md. A push run's result, with every failed
+# Nothing is built here: it runs the image release.yaml pushes for the latest
+# commit on main, or for the first later one that has an image. See
+# docs/era_replay.md. A scheduled run's result, with every failed
 # entry, is posted to Slack by ci_slack_notifications.yml.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/blockchain/state_transition/**"
-      - "crates/common/types/**"
-      - "crates/common/ssz-tree/**"
-      - "bin/ethlambda/src/era/**"
-      - ".github/workflows/era_replay.yml"
+  # Not on every push: a replay takes hours, so on a busy day each push would
+  # cancel the previous one's before it finished. Off the hour, when GitHub
+  # delays or drops the most scheduled runs.
+  schedule:
+    - cron: "17 */4 * * *"
   workflow_dispatch:
     inputs:
       image:
@@ -34,9 +31,11 @@ on:
 permissions:
   contents: read
 
+# A scheduled run that is still going when the next one starts finishes first.
+# Dispatches have a group of their own, so they do not wait for it.
 concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event_name }}
+  cancel-in-progress: false
 
 jobs:
   wait-for-image:
@@ -54,8 +53,8 @@ jobs:
         run: |
           echo "image=${INPUT_IMAGE:-ghcr.io/lambdaclass/ethlambda:sha-${SHA::7}}" >> "$GITHUB_OUTPUT"
 
-      # A push whose release.yaml run is replaced while it waits in the queue
-      # never gets an image, so a push run also takes the image of a later
+      # A commit whose release.yaml run is replaced while it waits in the queue
+      # never gets an image, so a scheduled run also takes the image of a later
       # commit on main that descends from this one (main can list side-branch
       # commits that do not). The oldest available wins. A dispatch runs exactly
       # the image it names. The deadline covers a release run in progress plus
@@ -71,7 +70,7 @@ jobs:
             candidates=("$IMAGE")
             # Full SHA behind each candidate, empty for $IMAGE itself.
             shas=("")
-            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
               # Oldest first. Empty unless main is strictly ahead of this
               # commit; a failed request is retried on the next round.
               later=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" \
@@ -99,11 +98,12 @@ jobs:
                 fi
                 echo "$candidate is available"
                 echo "image=$candidate" >> "$GITHUB_OUTPUT"
+                echo "${sha:-$GITHUB_SHA}" > "$RUNNER_TEMP/replayed-commit"
                 exit 0
               fi
             done
             if (( SECONDS >= deadline )); then
-              if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
                 echo "::error::neither $IMAGE nor a later main image was published within 110 minutes"
               else
                 echo "::error::$IMAGE was not published within 110 minutes"
@@ -113,6 +113,18 @@ jobs:
             echo "$IMAGE not published yet, retrying in 60 s"
             sleep 60
           done
+
+      # Read by ci_slack_notifications.yml, so its card names the commit that
+      # was replayed, which the fallback above can make a later one than the
+      # run's own.
+      - name: Record the replayed commit
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: replayed-commit
+          path: ${{ runner.temp }}/replayed-commit
+          overwrite: true
 
   matrix:
     name: Select eras
