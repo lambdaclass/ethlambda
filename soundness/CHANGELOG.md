@@ -15,7 +15,10 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 
 ### Evidence
 
-EVIDENCE
+- The 3 tests registered for `NET-006`, in `ethlambda-p2p`, pass by exact name.
+- Each of its 3 planted patches, applied by hand, fails its expected test.
+- `./soundness/verify.sh --full` has not been recorded with `NET-006` in the
+  registry.
 
 ## S1, S2 — four invariants enforced together
 
