@@ -32,15 +32,12 @@ pub fn trials() -> Vec<Trial> {
 
     for (_handler, case) in cases {
         let unsigned = super::fork_choice::bls_ignored(&case);
-        let trial = super::case_trial("fast_confirmation", case, |case| {
-            super::fork_choice::run_case(case, &super::case_config(case))
-        });
-        // `case_trial` already ignores a fork past the implemented one.
-        trials.push(if unsigned {
-            trial.with_ignored_flag(true)
-        } else {
-            trial
-        });
+        trials.push(super::case_trial_unless(
+            unsigned,
+            "fast_confirmation",
+            case,
+            |case| super::fork_choice::run_case(case, &super::case_config(case)),
+        ));
     }
 
     trials

@@ -37,6 +37,7 @@
     reason = "each runner uses a different part of this harness"
 )]
 
+pub mod altered;
 pub mod bls;
 pub mod epoch_processing;
 pub mod fast_confirmation;
@@ -228,6 +229,7 @@ pub fn collect_crypto(kind: &str, fork_of: impl Fn(&str) -> ForkName) -> Vec<(St
                     fork,
                     suite: handler.clone(),
                     name: case_entry.file_name().to_string_lossy().into_owned(),
+                    altered: None,
                 },
             ));
         }
@@ -246,6 +248,9 @@ pub struct Case {
     pub suite: String,
     /// The case directory name, which is what test output should identify.
     pub name: String,
+    /// The one change an altered run makes to what this case expects, applied
+    /// as the runner reads it. `None` in every normal run; see [`altered`].
+    pub altered: Option<altered::Alteration>,
 }
 
 impl Case {
@@ -254,14 +259,27 @@ impl Case {
     /// Includes the two directory levels above the case, since case names repeat
     /// across handlers and a bare name would not say which one failed.
     pub fn id(&self) -> String {
-        let handler = self
-            .path
+        let handler = self.handler_dir();
+        format!("{}/{}/{}/{}", self.fork, handler, self.suite, self.name)
+    }
+
+    /// The name of the directory two levels above the case.
+    fn handler_dir(&self) -> String {
+        self.path
             .parent()
             .and_then(|suite| suite.parent())
             .and_then(|handler| handler.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        format!("{}/{}/{}/{}", self.fork, handler, self.suite, self.name)
+            .unwrap_or_default()
+    }
+
+    /// The handler the case belongs to. A crypto case keeps it in
+    /// [`Case::suite`]; see [`collect_crypto`].
+    fn handler(&self) -> String {
+        match self.handler_dir().as_str() {
+            "bls" | "kzg" => self.suite.clone(),
+            handler => handler.to_string(),
+        }
     }
 
     /// Whether the case carries the named file.
@@ -269,7 +287,8 @@ impl Case {
     /// Absence is meaningful: an operations case with no `post` expects the
     /// operation to be rejected.
     pub fn has(&self, name: &str) -> bool {
-        self.path.join(format!("{name}.ssz_snappy")).is_file()
+        self.altered.as_ref().is_some_and(|it| it.supplies(name))
+            || self.path.join(format!("{name}.ssz_snappy")).is_file()
             || self.path.join(format!("{name}.yaml")).is_file()
     }
 
@@ -278,12 +297,17 @@ impl Case {
     /// Containers whose shape depends on the fork are decoded by the caller,
     /// which knows the fork, so this stops at the bytes.
     pub fn ssz_bytes(&self, name: &str) -> Vec<u8> {
-        let path = self.path.join(format!("{name}.ssz_snappy"));
+        let file = self.altered.as_ref().map_or(name, |it| it.redirect(name));
+        let path = self.path.join(format!("{file}.ssz_snappy"));
         let compressed =
             fs::read(&path).unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
-        snap::raw::Decoder::new()
+        let mut bytes = snap::raw::Decoder::new()
             .decompress_vec(&compressed)
-            .unwrap_or_else(|err| panic!("decompressing {}: {err}", path.display()))
+            .unwrap_or_else(|err| panic!("decompressing {}: {err}", path.display()));
+        if let Some(alteration) = &self.altered {
+            alteration.edit_ssz(name, &mut bytes);
+        }
+        bytes
     }
 
     /// Decodes `<name>.ssz_snappy` into a fork-independent container.
@@ -300,11 +324,19 @@ impl Case {
 
     /// Parses `<name>.yaml`.
     pub fn yaml<T: DeserializeOwned>(&self, name: &str) -> T {
+        serde_yaml_ng::from_str(&self.yaml_text(name))
+            .unwrap_or_else(|err| panic!("parsing {name}.yaml of {}: {err}", self.path.display()))
+    }
+
+    /// `<name>.yaml` as text, for a runner that deserializes it itself.
+    pub fn yaml_text(&self, name: &str) -> String {
         let path = self.path.join(format!("{name}.yaml"));
         let text = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
-        serde_yaml_ng::from_str(&text)
-            .unwrap_or_else(|err| panic!("parsing {}: {err}", path.display()))
+        match &self.altered {
+            Some(alteration) => alteration.edit_yaml(name, text),
+            None => text,
+        }
     }
 
     /// Parses `<name>.yaml` if it exists.
@@ -402,6 +434,7 @@ fn collect_suites(handler_dir: &Path, fork: ForkName, emit: &mut impl FnMut(Case
                 fork,
                 suite: suite.clone(),
                 name: case_entry.file_name().to_string_lossy().into_owned(),
+                altered: None,
             });
         }
     }
@@ -540,13 +573,31 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 ///
 /// A panic inside `run` fails this case alone: the harness catches it per test.
 /// So a fixture that will not decode takes its own case down and no other.
+///
+/// In an [`altered`] run a sampled case becomes the test that its alterations
+/// fail, and every other case is ignored.
 pub fn case_trial(
     runner: &str,
     case: Case,
-    run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
+    run: impl Fn(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
-    let ignored = !case.in_scope();
+    case_trial_unless(false, runner, case, run)
+}
+
+/// [`case_trial`] for a runner with cases of its own to ignore, besides those
+/// out of scope.
+pub fn case_trial_unless(
+    ignored: bool,
+    runner: &str,
+    case: Case,
+    run: impl Fn(&Case) -> Result<(), String> + Send + 'static,
+) -> Trial {
+    let ignored = ignored || !case.in_scope();
     let name = format!("{runner}/{}", case.id());
+    if altered::enabled() {
+        return altered::trial(ignored, runner, case, run)
+            .unwrap_or_else(|| Trial::test(name, || Ok(())).with_ignored_flag(true));
+    }
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }
 
@@ -592,9 +643,20 @@ pub fn check_transition(
     outcome: Result<(), String>,
     state: &BeaconState,
 ) -> Result<(), String> {
-    match (case.has("post"), outcome) {
+    check_transition_to("post", case, outcome, state)
+}
+
+/// [`check_transition`] against the state the case names `post` instead of
+/// `post.ssz_snappy`.
+pub fn check_transition_to(
+    post: &str,
+    case: &Case,
+    outcome: Result<(), String>,
+    state: &BeaconState,
+) -> Result<(), String> {
+    match (case.has(post), outcome) {
         (true, Ok(())) => {
-            let expected = BeaconState::from_ssz(case.fork, &case.ssz_bytes("post"))
+            let expected = BeaconState::from_ssz(case.fork, &case.ssz_bytes(post))
                 .map_err(|err| format!("the fixture's post-state does not decode: {err:?}"))?;
             let actual_root = state.hash_tree_root();
             let expected_root = expected.hash_tree_root();

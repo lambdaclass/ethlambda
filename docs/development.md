@@ -122,6 +122,7 @@ state transition chapter.
 | `make consensus-spec-tests` | Download the pinned consensus-specs fixtures (`CONSENSUS_SPEC_TESTS_CONFIGS` narrows it to one preset) |
 | `make cryptography-specs` | Download the pinned BLS and KZG vectors |
 | `make test-beacon` | Beacon Chain spec tests, both presets (`test-beacon-mainnet`, `test-beacon-minimal` for one) |
+| `make test-beacon-altered` | Check that the Beacon Chain spec runners fail when a vector's expected result is changed |
 | `make update UPDATE_ARGS="-p <crate>"` | Bump dependencies under the 14-day publish-age cooldown (nightly resolver) |
 | `make cooldown-check` | Fail if a lockfile pins crates younger than the cooldown (same check as CI) |
 | `make git-deps-check` | Fail if cargo reads a git dependency's crate differently on its own than `Cargo.lock` records it (part of `make lint`) |
@@ -216,9 +217,16 @@ What gets past the check, and therefore has to be caught in review:
    compiling.
 3. **Beacon Chain spec tests**, from the pinned consensus-specs release, behind
    the `beacon-spec-tests` feature (see [Running the
-   tests](./beacon_stf.md#running-the-tests)).
+   tests](./beacon_stf.md#running-the-tests)), and a run of them with altered
+   vectors that must fail ([Proving the runners can
+   fail](./beacon_stf.md#proving-the-runners-can-fail)).
 4. **Slow crypto tests**, the leanVM proving and aggregation tests in
    `ethlambda-crypto`, are `#[ignore]`d; run them with `-- --ignored`.
+5. **Crash tests**, `crates/storage/tests/crash.rs`: a beacon directory cut at
+   every commit, and one whose writer is killed (feature `rocksdb`, Unix), must
+   reopen and continue (see [Crash tests](./data_storage.md#crash-tests)). A
+   failed kill run prints the `CRASH_TEST_SEED` that repeats its delays, though
+   not the exact commit each kill lands on.
 
 Signature checks are never switched off, in the node or in a test: no cargo
 feature, flag or thread-local may skip them, since feature unification or one
