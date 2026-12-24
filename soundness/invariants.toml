@@ -2215,8 +2215,9 @@ block is judged by its own slot's epoch, whenever it arrives: one carrying an
 attester slashing fails `on_block` before its state transition, gets no
 speculative transition, is a REJECT on `beacon_block` gossip unless its
 slot and proposer were already seen, and is refused by the
-publish route; one this node produces carries none, and the pool keeps what it
-held. A standalone attester slashing is judged by the wall clock with
+publish route and, blinded, before the builder sees it; one this node produces
+carries none, and the pool keeps what it held. A standalone attester slashing is
+judged by the wall clock with
 `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowed, as the specification's
 `is_future_epoch` reads it, so from 500 ms before that epoch and never before
 genesis: gossip ignores it, on the p2p actor without decompressing it, and the
@@ -2234,13 +2235,15 @@ covers = [
     "crates/blockchain/state_transition/src/beacon/gossip/operations.rs",
     "crates/net/p2p/src/beacon/verdict.rs",
     "crates/net/p2p/src/gossipsub/handler.rs",
+    "crates/net/rpc/src/beacon/blinded_blocks.rs",
     "crates/net/rpc/src/beacon/operations.rs",
     "crates/net/rpc/src/beacon/proposal.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 26
+min_executed = 27
 planted_patches = [
     "fc-001-applies-from-the-gloas-fork.patch",
+    "fc-001-blinded-block-skips-the-rule.patch",
     "fc-001-block-gossip-accepts-attester-slashing.patch",
     "fc-001-fulu-block-gossip-accepts-attester-slashing.patch",
     "fc-001-gossip-clock-disparity-dropped.patch",
@@ -2299,6 +2302,7 @@ names = [
 crate = "ethlambda-rpc"
 target = "lib"
 names = [
+    "beacon::blinded_blocks::gossip_rule_tests::eip_8560_refuses_a_blinded_block_carrying_an_attester_slashing",
     "beacon::operations::tests::eip_8560_disabled_takes_a_submitted_attester_slashing",
     "beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check",
     "beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork",

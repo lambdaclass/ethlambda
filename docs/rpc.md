@@ -853,7 +853,7 @@ the chain actor writes, so no request waits on the actor.
 - **EIP-8560** (temporarily disable attester slashings; on unless the node runs
   with `--disable-eip-8560`, see
   [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled))
-  changes three routes from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on:
+  changes four routes from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on:
   - `POST pool/attester_slashings`, from the moment gossip ignores one (500 ms
     before that epoch on the wall clock), answers `400` with `attester slashing
     refused: ignore: attester_slashings_disabled` before anything else: an attester
@@ -862,10 +862,11 @@ the chain actor writes, so no request waits on the actor.
     the pool held before it.
   - Block production (`produceBlockV3` and `V4`) packs no attester slashing
     into a block whose slot is at or past that epoch, whatever the pool holds.
-  - `POST beacon/blocks` refuses a block at or past it that carries an
-    attester slashing at every `broadcast_validation` level, with `400` (`the
-    block fails gossip validation: reject: attester_slashings_disabled`), and
-    broadcasts nothing.
+  - `POST beacon/blocks` and `POST beacon/blinded_blocks` refuse a block at or
+    past it that carries an attester slashing at every `broadcast_validation`
+    level, with `400` (`the block fails gossip validation: reject:
+    attester_slashings_disabled`), and send nothing, to peers or to the
+    builder.
 
 ### Gloas block production
 

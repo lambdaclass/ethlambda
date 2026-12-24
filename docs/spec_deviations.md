@@ -645,8 +645,8 @@ the opt-out the EIP asks for.
 - **When it applies:** from `ATTESTER_SLASHINGS_DISABLED_EPOCH`, a `Config`
   key, up to, but not including, `IZAR_FORK_EPOCH`. Mainnet, Sepolia and Hoodi
   all reach it on January 7, 2027; on mainnet that is before gloas. A
-  `config.yaml` without the key never disables attester slashings, the one key
-  whose absence does not mean mainnet's value. No fork before fulu has the
+  `config.yaml` without the key never disables attester slashings, whatever
+  mainnet's value. No fork before fulu has the
   rule, whatever the key says. Izar is not scheduled here, so today the end is open. The
   bound lives in one place, `Store::eip_8560_applies(epoch)`, where the Izar
   bound will go. A block is subject when its own slot's epoch is at or past
@@ -672,7 +672,8 @@ the opt-out the EIP asks for.
   - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless its slot
     and proposer were already seen.
   - Block production packs no attester slashing into a subject block, and
-    `POST /eth/v2/beacon/blocks` refuses one.
+    `POST /eth/v2/beacon/blocks` and `POST /eth/v2/beacon/blinded_blocks`
+    refuse a subject block that carries one.
   - `attester_slashing` gossip is IGNOREd before every other rule, decode and
     the seen records included, is not relayed, and never reaches the pool or
     fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the

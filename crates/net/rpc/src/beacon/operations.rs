@@ -620,7 +620,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::test_utils::{RecordingNetwork, beacon_store_at};
+    use crate::test_utils::{RecordingNetwork, beacon_store_at, double_vote};
     use axum::{body::Body, http::Request};
     use ethlambda_state_transition::beacon::{
         hash::hash,
@@ -980,47 +980,7 @@ mod tests {
 
     /// Validator 3 voting for the blocks `blocks` names, in one epoch.
     fn double_vote_slashing_on(fixture: &Fixture, blocks: (u8, u8)) -> electra::AttesterSlashing {
-        double_vote_slashing_by(fixture, &[3], blocks)
-    }
-
-    /// `validators` (ascending) voting together for the blocks `blocks`
-    /// names, in one epoch: a valid double-vote slashing of every one.
-    fn double_vote_slashing_by(
-        fixture: &Fixture,
-        validators: &[u64],
-        blocks: (u8, u8),
-    ) -> electra::AttesterSlashing {
-        use ethlambda_types::beacon::{
-            constants::DOMAIN_BEACON_ATTESTER, containers::shared::Checkpoint, primitives::Root,
-        };
-        let slot = fixture.state.slot();
-        let epoch = compute_epoch_at_slot(slot);
-        let domain = get_domain(&fixture.state, DOMAIN_BEACON_ATTESTER, Some(epoch));
-        let vote = |block: u8| {
-            let data = shared::AttestationData {
-                slot,
-                beacon_block_root: Root::repeat_byte(block),
-                target: Checkpoint {
-                    epoch,
-                    root: Root::ZERO,
-                },
-                ..Default::default()
-            };
-            let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-            let signatures: Vec<_> = validators
-                .iter()
-                .map(|&validator| sign_for(validator as usize, signing_root))
-                .collect();
-            electra::IndexedAttestation {
-                attesting_indices: validators.to_vec().try_into().unwrap(),
-                data,
-                signature: ethlambda_state_transition::beacon::bls::aggregate(&signatures).unwrap(),
-            }
-        };
-        electra::AttesterSlashing {
-            attestation_1: vote(blocks.0),
-            attestation_2: vote(blocks.1),
-        }
+        double_vote(&fixture.state, &[3], blocks)
     }
 
     /// One router, with one ledger, over `fixture`, and a poster of
@@ -1068,7 +1028,7 @@ mod tests {
     async fn eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check() {
         let fixture = eip_8560_fixture();
         let fresh = double_vote_slashing_on(&fixture, (1, 2));
-        let pooled = double_vote_slashing_by(&fixture, &[4], (1, 2));
+        let pooled = double_vote(&fixture.state, &[4], (1, 2));
         assert!(
             fixture
                 .store
@@ -1652,7 +1612,7 @@ mod tests {
         let network: RpcToP2PRef = fixture.network.clone();
         let submission = gated_submission(&fixture, &network, &events);
         let slashing = |validators: &[u64], blocks| {
-            BeaconOperation::AttesterSlashing(double_vote_slashing_by(&fixture, validators, blocks))
+            BeaconOperation::AttesterSlashing(double_vote(&fixture.state, validators, blocks))
         };
 
         let by_api = slashing(&[3], (1, 2));

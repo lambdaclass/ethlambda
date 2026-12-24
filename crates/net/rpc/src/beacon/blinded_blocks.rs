@@ -447,10 +447,11 @@ fn check_blinded(
 /// at every `broadcast_validation` level: the builder publishes the block, and
 /// peers would penalize it, or drop it unrelayed, for breaking one.
 ///
-/// In gossip's order: the blob commitments are within the epoch's limit, the
+/// The blob commitments are within the epoch's limit, a block subject to
+/// EIP-8560 ([`Store::eip_8560_applies`]) carries no attester slashing, the
 /// parent's rules hold ([`parent_rules`]), and the payload's timestamp is the
-/// slot's. A broken rule is a `400` naming it, worded as the full-block route
-/// words it.
+/// slot's: gossip's order, except that gossip asks EIP-8560's first. A broken
+/// rule is a `400` naming it, worded as the full-block route words it.
 fn gossip_rules(
     store: &Store,
     block: &BlindedBeaconBlock,
@@ -458,9 +459,15 @@ fn gossip_rules(
 ) -> Result<(), ApiError> {
     let config = store.config();
     // [REJECT] The number of blob commitments is within the epoch's limit.
-    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(block.slot));
-    if block.body.blob_kzg_commitments.len() as u64 > max_blobs {
+    let epoch = compute_epoch_at_slot(block.slot);
+    if block.body.blob_kzg_commitments.len() as u64 > config.max_blobs_per_block(epoch) {
         return Err(gossip_refusal(Outcome::Reject(RejectReason::TooManyBlobs)));
+    }
+    // [REJECT] (EIP-8560) The block contains no attester slashings.
+    if !block.body.attester_slashings.is_empty() && store.eip_8560_applies(epoch) {
+        return Err(gossip_refusal(Outcome::Reject(
+            RejectReason::AttesterSlashingsDisabled,
+        )));
     }
     parent_rules(store, block.parent_root)?;
     // [REJECT] The execution payload's timestamp is the slot's.
@@ -854,7 +861,10 @@ mod gossip_rule_tests {
     use crate::beacon::builder_flow::Builder;
     use crate::beacon::proposal::test_support::NEVER_TRIP;
     use crate::beacon::publication::BroadcastValidation;
-    use crate::test_utils::{RecordingNetwork, finalize_at, fulu_anchor, fulu_signed_block_on};
+    use crate::test_utils::{
+        RecordingNetwork, disable_attester_slashings_from, double_vote, finalize_at, fulu_anchor,
+        fulu_signed_block_on,
+    };
 
     const LEVELS: [&str; 3] = ["gossip", "consensus", "consensus_and_equivocation"];
 
@@ -1044,6 +1054,38 @@ mod gossip_rule_tests {
             &gossip("reject: too_many_blobs"),
         )
         .await;
+    }
+
+    /// A fulu block carrying an attester slashing is refused from
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`: peers would reject the full block
+    /// the builder publishes. One in the epoch before it goes to the builder.
+    #[tokio::test]
+    async fn eip_8560_refuses_a_blinded_block_carrying_an_attester_slashing() {
+        let mut chain = Chain::new();
+        let slot = chain.anchor_slot + 1;
+        let epoch = compute_epoch_at_slot(slot);
+        assert_eq!(chain.config.fork_at_epoch(epoch), ForkName::Fulu);
+        let slashed = chain.blinded_on(chain.anchor_root, slot, |block| {
+            let slashing = double_vote(&fulu_anchor().0, &[3], (1, 2));
+            block.body.attester_slashings = vec![slashing].try_into().unwrap();
+        });
+        let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
+
+        disable_attester_slashings_from(&mut chain.store, epoch);
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &slashed,
+            &honest,
+            &gossip("reject: attester_slashings_disabled"),
+        )
+        .await;
+
+        let mut chain = Chain::new();
+        disable_attester_slashings_from(&mut chain.store, epoch + 1);
+        let (relay, app) = builder_app(&chain.store).await;
+        let (status, json) = post(&app, &slashed, "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(relay.blinded_blocks(), [slashed]);
     }
 
     /// The finalized block sits one slot past the anchor, below its epoch's
