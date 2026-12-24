@@ -1818,8 +1818,53 @@ pub(crate) fn seed_peer_custody(server: &mut P2PServer, peer: PeerId, custody_gr
     }
 }
 
-/// The peers known to custody `column`, among those currently connected and
-/// not on their way out.
+/// How long a peer that served an invalid column is not asked for any.
+///
+/// Every forged column costs this node its proof checks, so what a peer can
+/// make it spend is one answer per interval. Bounded, so that a fault on this
+/// node's side does not cost it a custodian for good.
+const BAD_COLUMN_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+/// Whether `peer` may be asked for columns: it is not on its way out, and has
+/// not served an invalid one within [`BAD_COLUMN_COOLDOWN`].
+fn may_ask_for_columns(server: &P2PServer, peer: &PeerId) -> bool {
+    let cooling_down = server
+        .bad_column_peers
+        .get(peer)
+        .is_some_and(|until| Instant::now() < *until);
+    !cooling_down && !server.lifecycles.is_closing(peer)
+}
+
+/// Stop asking `peer` for columns for [`BAD_COLUMN_COOLDOWN`] if the checks
+/// refused any it answered a request with, by root or by range.
+///
+/// Only a refusal counts, not an ignored or unjudged column: the reasons for
+/// those are this node's. Held against the peer whatever became of its
+/// connection meanwhile, unlike the credit for a delivery: an identity that
+/// served a forged column served it.
+fn hold_bad_columns_against(
+    server: &mut P2PServer,
+    peer: PeerId,
+    verdicts: &[(u64, ColumnVerdict)],
+) {
+    let refused = verdicts
+        .iter()
+        .filter(|(_, verdict)| verdict.is_rejected())
+        .count();
+    if refused == 0 {
+        return;
+    }
+    debug!(%peer, refused, "Peer answered with invalid columns; not asking it for columns for a while");
+    let now = Instant::now();
+    server.bad_column_peers.retain(|_, until| now < *until);
+    server
+        .bad_column_peers
+        .insert(peer, now + BAD_COLUMN_COOLDOWN);
+    server.refresh_custody_column_metrics();
+}
+
+/// The peers known to custody `column`, among those currently connected that
+/// may be asked for it ([`may_ask_for_columns`]).
 ///
 /// A peer with no entry is omitted rather than assumed: its custody is unknown,
 /// and [`queue_column_lookup`] asks such a peer for a column no known
@@ -1831,7 +1876,7 @@ pub(crate) fn columns_custodied_by(server: &P2PServer, column: u64) -> Vec<PeerI
         .connected_peers
         .keys()
         .filter(|peer| {
-            !server.lifecycles.is_closing(peer)
+            may_ask_for_columns(server, peer)
                 && server
                     .peer_custody
                     .get(*peer)
@@ -2429,7 +2474,7 @@ fn plan_column_requests(server: &P2PServer, block_root: H256, columns: &[u64]) -
             .connected_peers
             .keys()
             .filter(|peer| server.peer_custody.contains_key(*peer) && !failed.contains(*peer))
-            .filter(|peer| !server.lifecycles.is_closing(peer))
+            .filter(|peer| may_ask_for_columns(server, peer))
             .filter(|peer| {
                 remaining
                     .iter()
@@ -3136,6 +3181,9 @@ fn report_column_request(
 ) -> Option<ColumnAttemptOutcome> {
     let block_root = report.request.block_root;
     note_fresh_columns(server, report);
+    if let ColumnReply::Answered(verdicts) = &report.reply {
+        hold_bad_columns_against(server, report.request.peer, verdicts);
+    }
     let pending = server.pending_column_requests.get_mut(&block_root)?;
     let outcome = settle_column_report(pending, report);
     match outcome {
@@ -4413,9 +4461,7 @@ fn peers_of_unknown_custody(server: &P2PServer) -> Vec<PeerId> {
     server
         .connected_peers
         .keys()
-        .filter(|peer| {
-            !server.peer_custody.contains_key(peer) && !server.lifecycles.is_closing(peer)
-        })
+        .filter(|peer| !server.peer_custody.contains_key(peer) && may_ask_for_columns(server, peer))
         .copied()
         .collect()
 }
@@ -4692,13 +4738,15 @@ fn take_column_range_answer(
 /// the checks and were new here, if it is still in `stay`, the stay the answer
 /// came in: one of its transports closing while the checks ran leaves the
 /// credit its, and checks that finish after the peer left and came back are no
-/// credit to the peer that came back.
-pub(crate) fn credit_range_columns(
+/// credit to the peer that came back. Invalid ones are held against it either
+/// way ([`hold_bad_columns_against`]).
+pub(crate) fn settle_range_columns(
     server: &mut P2PServer,
     peer: PeerId,
     stay: Option<Stay>,
     verdicts: &[(u64, ColumnVerdict)],
 ) {
+    hold_bad_columns_against(server, peer, verdicts);
     if !stay.is_some_and(|stay| server.lifecycles.is_in_stay(&peer, stay)) {
         return;
     }
@@ -5550,6 +5598,7 @@ pub(crate) mod tests {
             lifecycles: Default::default(),
             coverage: Default::default(),
             custody_ledger: Default::default(),
+            bad_column_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
@@ -6990,11 +7039,11 @@ pub(crate) mod tests {
         let first = connection(CONNECTION);
         let stay = server.lifecycles.stay_of(&peer, &first);
         let delivered = |column| [(column, ColumnVerdict::Delivered)];
-        credit_range_columns(&mut server, peer, stay, &delivered(5));
+        settle_range_columns(&mut server, peer, stay, &delivered(5));
         assert!(server.custody_ledger.has_delivered(&peer, 5));
         let stored = GossipOutcome::Ignore(GossipIgnoreReason::AlreadyStored);
         let stored = [(6, ColumnVerdict::Dropped(stored))];
-        credit_range_columns(&mut server, peer, stay, &stored);
+        settle_range_columns(&mut server, peer, stay, &stored);
         assert!(!server.custody_ledger.has_delivered(&peer, 6));
 
         // It leaves and comes back with its answers still being checked.
@@ -7006,7 +7055,7 @@ pub(crate) mod tests {
         server
             .lifecycles
             .connected(peer, second, inbound, Instant::now());
-        credit_range_columns(&mut server, peer, stay, &delivered(6));
+        settle_range_columns(&mut server, peer, stay, &delivered(6));
         report_column_request(&mut server, &report);
         assert!(!server.custody_ledger.has_delivered(&peer, 6));
         assert!(!server.custody_ledger.has_delivered(&peer, 7));
@@ -7035,7 +7084,7 @@ pub(crate) mod tests {
         let report = reported_by(&server, peer, &[6], delivering(&[6]));
 
         server.lifecycles.disconnected(&peer, &first);
-        credit_range_columns(&mut server, peer, stay, &delivered(5));
+        settle_range_columns(&mut server, peer, stay, &delivered(5));
         report_column_request(&mut server, &report);
         assert!(server.custody_ledger.has_delivered(&peer, 5), "by range");
         assert!(server.custody_ledger.has_delivered(&peer, 6), "by root");
@@ -7046,7 +7095,7 @@ pub(crate) mod tests {
         server
             .lifecycles
             .connected(peer, connection(3), inbound, Instant::now());
-        credit_range_columns(&mut server, peer, stay, &delivered(5));
+        settle_range_columns(&mut server, peer, stay, &delivered(5));
         report_column_request(&mut server, &report);
         assert!(!server.custody_ledger.has_delivered(&peer, 5));
         assert!(!server.custody_ledger.has_delivered(&peer, 6));
@@ -9370,6 +9419,117 @@ pub(crate) mod tests {
         let pending = &server.pending_column_requests[&b];
         assert_eq!(pending.columns, vec![1, 2]);
         assert_eq!(pending.failed_peers, HashSet::from([peer]));
+    }
+
+    /// A fulu sidecar of column 1 the chain checks refuse: no commitments.
+    fn forged_sidecar() -> DataColumnSidecar {
+        let mut sidecar = crate::test_support::valid_shaped_sidecar(6, 1);
+        sidecar.kzg_commitments = Default::default();
+        DataColumnSidecar::Fulu(sidecar)
+    }
+
+    /// Whether any way of choosing a peer for `column` can pick `peer`: as a
+    /// known custodian, as one of unknown custody, or beyond its custody.
+    fn could_be_asked(server: &mut P2PServer, peer: PeerId, column: u64) -> bool {
+        let known = server.peer_custody.remove(&peer);
+        let as_unknown = peers_of_unknown_custody(server).contains(&peer);
+        server.peer_custody.insert(peer, vec![column + 1]);
+        let beyond = plan_column_requests(server, H256::repeat_byte(9), &[column])
+            .by_peer
+            .contains_key(&peer);
+        server.peer_custody.insert(peer, vec![column]);
+        let as_custodian = columns_custodied_by(server, column).contains(&peer);
+        match known {
+            Some(known) => server.peer_custody.insert(peer, known),
+            None => server.peer_custody.remove(&peer),
+        };
+        assert_eq!([as_unknown, beyond], [as_custodian; 2], "all three agree");
+        as_custodian
+    }
+
+    #[tokio::test]
+    async fn a_forged_column_by_root_keeps_its_sender_from_being_asked_again() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let (forger, honest) = (PeerId::random(), PeerId::random());
+        let peers = [(forger, Some(vec![1])), (honest, Some(vec![1]))];
+        let mut server = beacon_server_with(&peers).await;
+        let context = elsewhere().await;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let forged = forged_sidecar();
+        let root = forged.block_root();
+        let lookup = column_lookup(vec![1, 2], &[(1, forger), (2, honest)]);
+        server.pending_column_requests.insert(root, lookup);
+        assert!(columns_custodied_by(&server, 1).contains(&forger));
+
+        let (_, reports) = taken(&mut server, forger, &[ask(root, &[1])], vec![forged]).await;
+        for report in reports {
+            settle_column_request(&mut server, report, &context.context());
+        }
+
+        assert_eq!(columns_custodied_by(&server, 1), vec![honest]);
+        // Another block's lookup, which has heard nothing of the forger.
+        let plan = plan_column_requests(&server, H256::repeat_byte(7), &[1]);
+        assert_eq!(plan.by_peer, HashMap::from([(honest, vec![1])]));
+    }
+
+    /// The same by range, though the peer left while its answer was checked:
+    /// reconnecting does not clear it.
+    #[tokio::test]
+    async fn a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let (sender, _forwarded) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let (first, second) = (connection(CONNECTION), connection(2));
+        let stay = server.lifecycles.stay_of(&peer, &first);
+        let (reports, mut reported) = tokio::sync::mpsc::unbounded_channel();
+        let asked = RangeAsked {
+            peer,
+            stay,
+            start_slot: 0,
+            end_slot: 10,
+            columns: &[1],
+        };
+        take_column_range_answer(&server, asked, vec![forged_sidecar()], move |verdicts| {
+            let _ = reports.send(verdicts);
+        });
+        let verdicts = reported.recv().await.expect("checked");
+
+        server.lifecycles.disconnected(&peer, &first);
+        let inbound = ConnectionDirection::Inbound;
+        server
+            .lifecycles
+            .connected(peer, second, inbound, Instant::now());
+        settle_range_columns(&mut server, peer, stay, &verdicts);
+        assert!(!could_be_asked(&mut server, peer, 1));
+
+        server.bad_column_peers.insert(peer, Instant::now());
+        assert!(could_be_asked(&mut server, peer, 1), "for a while only");
+    }
+
+    /// What is this node's own doing, or not judged, costs a peer nothing.
+    #[tokio::test]
+    async fn only_a_refused_column_is_held_against_its_sender() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let innocent = [
+            ColumnVerdict::Delivered,
+            ColumnVerdict::Parked,
+            ColumnVerdict::Unjudged,
+            ColumnVerdict::Dropped(GossipOutcome::Ignore(GossipIgnoreReason::AlreadyStored)),
+            ColumnVerdict::Dropped(GossipOutcome::Ignore(GossipIgnoreReason::Overloaded)),
+        ];
+        settle_range_columns(
+            &mut server,
+            peer,
+            None,
+            &innocent.map(|verdict| (1, verdict)),
+        );
+        assert!(could_be_asked(&mut server, peer, 1));
     }
 
     /// A combined answer is refused whole, whichever block the fault is

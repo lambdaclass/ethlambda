@@ -1,0 +1,16 @@
+# Planted bug: a column this node ignored for its own reasons is held against its sender
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::only_a_refused_column_is_held_against_its_sender
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 78b8e2068..5491e0fb4 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1849,7 +1849,7 @@ fn hold_bad_columns_against(
+ ) {
+     let refused = verdicts
+         .iter()
+-        .filter(|(_, verdict)| verdict.is_rejected())
++        .filter(|(_, verdict)| !verdict.is_here())
+         .count();
+     if refused == 0 {
+         return;
