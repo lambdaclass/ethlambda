@@ -2105,8 +2105,8 @@ dependencies = [
  "hex",
  "libc",
  "libp2p",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "prost",
  "rayon",
  "rcgen",
@@ -2145,8 +2145,8 @@ dependencies = [
  "ethlambda-test-fixtures",
  "ethlambda-types",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "libtest-mimic",
  "serde",
  "serde_json",
@@ -2234,10 +2234,10 @@ dependencies = [
  "hex",
  "libp2p",
  "libp2p-mplex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "lru",
  "rand 0.8.6",
  "rayon",
@@ -2271,9 +2271,9 @@ dependencies = [
  "hex",
  "http-body-util",
  "itoa",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -2294,10 +2294,10 @@ dependencies = [
 name = "ethlambda-ssz-tree"
 version = "2.0.1"
 dependencies = [
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "proptest",
  "rayon",
 ]
@@ -2316,10 +2316,10 @@ dependencies = [
  "ethlambda-types",
  "foldhash 0.2.0",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "libtest-mimic",
  "lru",
  "num-bigint",
@@ -2345,9 +2345,9 @@ dependencies = [
  "ethlambda-metrics",
  "ethlambda-types",
  "foldhash 0.2.0",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "lru",
  "proptest",
  "rocksdb",
@@ -2379,8 +2379,8 @@ dependencies = [
  "ethlambda-state-transition",
  "ethlambda-types",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "serde",
  "serde_json",
 ]
@@ -2393,10 +2393,10 @@ dependencies = [
  "ethlambda-ssz-tree",
  "ethlambda-test-fixtures",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "rand 0.10.1",
  "serde",
  "serde_json",
@@ -2422,9 +2422,9 @@ dependencies = [
  "hmac 0.12.1",
  "http-body-util",
  "libc",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "mime",
  "pbkdf2",
  "reqwest",
@@ -4617,7 +4617,7 @@ dependencies = [
 [[package]]
 name = "libssz"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
+source = "git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291#70102bd65813ffa21cd33230dd579bf685275291"
 dependencies = [
  "smallvec",
 ]
@@ -4636,7 +4636,7 @@ dependencies = [
 [[package]]
 name = "libssz-derive"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
+source = "git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291#70102bd65813ffa21cd33230dd579bf685275291"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4656,9 +4656,9 @@ dependencies = [
 [[package]]
 name = "libssz-merkle"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
+source = "git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291#70102bd65813ffa21cd33230dd579bf685275291"
 dependencies = [
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "sha2 0.10.9",
 ]
 
@@ -4676,10 +4676,10 @@ dependencies = [
 [[package]]
 name = "libssz-types"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
+source = "git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291#70102bd65813ffa21cd33230dd579bf685275291"
 dependencies = [
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "smallvec",
 ]
 
