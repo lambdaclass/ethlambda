@@ -16,7 +16,11 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 
 ### Evidence
 
-EVIDENCE
+- The 5 tests registered for `FC-002`, in `ethlambda-blockchain`,
+  `ethlambda-state-transition`, `ethlambda-p2p` and `ethlambda-rpc`, pass by exact name.
+- Each of its 4 planted patches, applied by hand, fails its expected test.
+- `./soundness/verify.sh --full` has not been recorded with `FC-002` in the
+  registry.
 
 ## S1, S2 — four invariants enforced together
 
