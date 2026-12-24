@@ -6398,6 +6398,57 @@ mod tests {
         );
     }
 
+    /// The actor counts a vote its sender verified without paying for a second
+    /// signature check, which the zero signature here would fail, and still
+    /// refuses one from outside the block's committee.
+    #[tokio::test]
+    async fn a_verified_payload_attestation_is_counted_without_a_second_signature_check() {
+        use ethlambda_state_transition::beacon::helpers::test_state;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let slot_ms = config.slot_duration_ms;
+        let mut store = beacon_store_with_config(GENESIS_TIME, 0, config);
+        let root = H256::repeat_byte(9);
+        let mut state = test_state::with_validators_at(ForkName::Gloas, 4);
+        let BeaconState::Gloas(inner) = &mut state else {
+            unreachable!("with_validators_at(Gloas) builds a gloas state");
+        };
+        inner.slot = 1;
+        // The committee of slot 1, read one epoch of slots into the window:
+        // validator 3 in one seat and validator 0 in every other.
+        let mut committee = vec![0; preset::ptc_size()];
+        committee[2] = 3;
+        inner.ptc_window[preset::slots_per_epoch() as usize + 1] = committee.try_into().unwrap();
+        store.insert_state(root, state).unwrap();
+        store.set_payload_timeliness_vote(root, vec![None; preset::ptc_size()]);
+        store.set_payload_data_availability_vote(root, vec![None; preset::ptc_size()]);
+        store
+            .set_time_ms(seconds_to_milliseconds(GENESIS_TIME) + slot_ms)
+            .unwrap();
+        let mut server = beacon_server(store);
+        let mut message = gloas::PayloadAttestationMessage {
+            validator_index: 2,
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        message.data.slot = 1;
+        message.data.beacon_block_root = root;
+        message.data.payload_present = true;
+        let seats = |server: &BlockChainServer| -> Vec<usize> {
+            let votes = server.store.payload_timeliness_vote(&root).unwrap();
+            (0..votes.len())
+                .filter(|&seat| votes[seat].is_some())
+                .collect()
+        };
+
+        server.apply_payload_attestation_message(&message, &BlockArrival::now());
+        assert!(seats(&server).is_empty());
+
+        message.validator_index = 3;
+        server.apply_payload_attestation_message(&message, &BlockArrival::now());
+        assert_eq!(seats(&server), vec![2]);
+    }
+
     /// A fulu-era block arriving after the attestation deadline used to be
     /// judged against the slot-start clock the once-per-slot tick leaves the
     /// store on, so `block_timeliness` saw zero milliseconds into the slot and

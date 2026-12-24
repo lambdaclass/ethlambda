@@ -2569,3 +2569,61 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "FC-002"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A payload attestation is counted only after its sender verified it, and is verified once"
+summary = """
+A payload attestation message reaches the chain actor from two senders, and each
+verifies its signature first: gossip hands over a vote on `Accept` alone, and
+the Beacon API publishes a submitted one only once its checks, the signature
+included, passed. The actor counts it without a second signature check, which
+would cost a BLS verification per vote, and still refuses a vote outside its
+own slot or from outside the block's committee. A vote from anywhere else goes
+through `on_payload_attestation_message`, which verifies the signature.
+"""
+covers = [
+    "crates/blockchain/src/lib.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/net/p2p/src/beacon/verdict.rs",
+    "crates/net/rpc/src/beacon/ptc.rs",
+]
+min_executed = 5
+planted_patches = [
+    "fc-002-actor-checks-the-signature-again.patch",
+    "fc-002-forged-api-vote-published.patch",
+    "fc-002-refused-gossip-vote-forwarded.patch",
+    "fc-002-verified-vote-counted-in-any-slot.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "tests::a_verified_payload_attestation_is_counted_without_a_second_signature_check",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::fork_choice::tests::apply_verified_payload_attestation_skips_the_signature_but_not_the_slot",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::verdict::tests::a_payload_attestation_is_forwarded_on_accept_only",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::ptc::tests::a_bad_vote_is_reported_by_position_and_the_rest_still_go_out",
+    "beacon::ptc::tests::a_forged_vote_in_a_batch_is_refused_alone",
+]
