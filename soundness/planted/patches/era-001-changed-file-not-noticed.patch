@@ -2,10 +2,9 @@
 # Invariant: ERA-001
 # Expect: era::download::tests::an_interrupted_download_resumes_where_it_stopped
 diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
-index afd05523b..f981c4ed4 100644
 --- a/bin/ethlambda/src/era/download.rs
 +++ b/bin/ethlambda/src/era/download.rs
-@@ -184,8 +184,8 @@ impl Download {
+@@ -188,8 +188,8 @@
              && self.written > 0
          {
              request = request

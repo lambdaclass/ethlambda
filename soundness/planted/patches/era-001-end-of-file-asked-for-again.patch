@@ -2,10 +2,9 @@
 # Invariant: ERA-001
 # Expect: era::download::tests::a_download_cut_off_after_its_last_byte_starts_over
 diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
-index afd05523b..e01f0449f 100644
 --- a/bin/ethlambda/src/era/download.rs
 +++ b/bin/ethlambda/src/era/download.rs
-@@ -192,7 +192,6 @@ impl Download {
+@@ -196,7 +196,6 @@
          if let Ok(response) = &response
              && response.status() == StatusCode::RANGE_NOT_SATISFIABLE
          {
