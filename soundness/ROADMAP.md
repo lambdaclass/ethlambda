@@ -39,7 +39,7 @@ Network processing:
   its request asked for, up to a byte budget, resuming a block range cut there,
   and bound the fetch streams it may keep open (`NET-008`).
 - Drop a gossiped column the validation pool, the held verdicts or the check
-  queue has no room for, without holding back the ones asked for (`DA-005`).
+  queue has no room for, without holding back the ones asked for (`DA-008`).
 
 Beacon API resource use:
 
@@ -280,7 +280,7 @@ rule each chain's own path enforces).
 | `API-005` | S0 | Beacon | enforced | PTC duties advance at most to the lookahead boundary and run under RPC admission |
 | `LC-003` | S0 | Beacon | enforced | A warm latest light client read does no storage, hashing or encoding |
 | `NET-008` | S0 | Shared | enforced | What a peer declares or answers costs memory only for what it was asked |
-| `DA-005` | S0 | Beacon | enforced | Gossiped columns the node has no room for are dropped, not queued |
+| `DA-008` | S0 | Beacon | enforced | Gossiped columns the node has no room for are dropped, not queued |
 | `API-011` | S0 | Shared | enforced | Every heavy Beacon API route and the heap dump are admitted before their work |
 | `PEER-001` | S1 | Shared | enforced | Connections are bounded from their first byte |
 | `PEER-002` | S1 | Beacon | enforced | A peer on another fork digest is told why and disconnected |
