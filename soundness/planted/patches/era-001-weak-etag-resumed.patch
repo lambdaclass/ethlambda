@@ -1,0 +1,14 @@
+# Planted bug: a download is resumed on a weak ETag, which two different files can share
+# Invariant: ERA-001
+# Expect: era::download::tests::a_file_with_a_weak_etag_starts_over
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -218,7 +218,6 @@
+             // `If-Range` takes no weak `ETag`: two files can share one.
+             let etag = response.headers().get(ETAG);
+             self.etag = etag
+-                .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
+                 .cloned();
+             response.content_length()
+         };
