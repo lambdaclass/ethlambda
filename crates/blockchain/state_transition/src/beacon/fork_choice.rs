@@ -6378,17 +6378,18 @@ pub fn on_payload_attestation_message(
     apply_payload_attestation_message(store, &state, ptc_message, source, config)
 }
 
-/// [`on_payload_attestation_message`] for a message that
-/// `ethlambda-p2p`'s `payload_attestation_message` gossip validation already
-/// accepted: the same store-state checks (the block's state is known, the
-/// vote is for the current slot, the validator holds a seat in the block's
-/// committee, which also locates the seats to write), without the signature
-/// check and the indexed-attestation validation behind it, which cost a BLS
-/// verification per vote on the chain actor.
+/// [`on_payload_attestation_message`] for a message that the
+/// `payload_attestation_message` gossip rules already accepted, in
+/// `ethlambda-p2p` or in the Beacon API's pool endpoint: the same store-state
+/// checks (the block's state is known, the vote is for the current slot, the
+/// validator holds a seat in the block's committee, which also locates the
+/// seats to write), without the signature check and the indexed-attestation
+/// validation behind it, which cost a BLS verification per vote on the chain
+/// actor.
 ///
-/// Only a gossip-verified message may call this. A message from anywhere else
-/// (a block's payload attestations go through [`notify_ptc_messages`], which
-/// has its own verified path) would be applied unauthenticated.
+/// Only a message verified that way may be passed here. One from anywhere
+/// else (a block's payload attestations go through [`notify_ptc_messages`],
+/// which has its own verified path) would be applied unauthenticated.
 pub fn apply_verified_payload_attestation(
     store: &mut Store,
     ptc_message: &gloas::PayloadAttestationMessage,
