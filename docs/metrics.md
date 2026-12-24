@@ -501,9 +501,9 @@ over its size cap is `malformed`.
 
 EIP-8560 adds `attester_slashings_disabled` on both sides: `outcome="ignore"`
 on `kind="attester_slashing"` for every slashing gossiped from the gossip clock
-disparity (500 ms) before `GLOAS_FORK_EPOCH` on, and `outcome="reject"` on
+disparity (500 ms) before `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, and `outcome="reject"` on
 `kind="beacon_block"` for a block at or past that epoch that carries one (see
-[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas)).
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled)).
 Neither is counted with `--disable-eip-8560`.
 The sync committee topics add `sync_committee_unavailable` (the head
 state's committees cannot answer for the message's period) on the ignore side
