@@ -67,6 +67,10 @@ pub(super) fn parse_listing(page: &str, network: &str) -> BTreeMap<u64, String> 
 /// truncated body) or a server-side status, but not a 404 or a full disk.
 fn is_transient(err: &eyre::Report) -> bool {
     err.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+        // A malformed URL or a redirect loop is the same next time.
+        if err.is_builder() || err.is_redirect() {
+            return false;
+        }
         err.status().is_none_or(|status| {
             status.is_server_error()
                 || status == StatusCode::TOO_MANY_REQUESTS
@@ -211,7 +215,11 @@ impl Download {
             self.file.set_len(0)?;
             self.file.rewind()?;
             self.written = 0;
-            self.etag = response.headers().get(ETAG).cloned();
+            // `If-Range` takes no weak `ETag`: two files can share one.
+            let etag = response.headers().get(ETAG);
+            self.etag = etag
+                .filter(|etag| !etag.as_bytes().starts_with(b"W/"))
+                .cloned();
             response.content_length()
         };
         info!(%url, resumed_at = self.written, total_bytes = total, "Downloading era file");
@@ -359,6 +367,31 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(bytes, b"0123");
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_weak_etag_starts_over() {
+        let (result, bytes, requests) = download_from(&[
+            "HTTP/1.1 200 OK\r\netag: W/\"a\"\r\ncontent-length: 10\r\n\r\n0123",
+            "HTTP/1.1 200 OK\r\netag: W/\"a\"\r\ncontent-length: 10\r\n\r\nabcdefghij",
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(bytes, b"abcdefghij");
+        assert!(!requests[1].contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_url_is_not_retried() {
+        let mut attempts = 0;
+        let result = with_retries(Duration::ZERO, async || {
+            attempts += 1;
+            build_client()?.get("http://").send().await?;
+            Ok(())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 
     /// Cut off between its last byte and the end of its chunked framing, a

@@ -2,10 +2,9 @@
 # Invariant: ERA-001
 # Expect: era::download::tests::a_part_other_than_the_rest_is_refused
 diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
-index 50f544c0f..25dd07227 100644
 --- a/bin/ethlambda/src/era/download.rs
 +++ b/bin/ethlambda/src/era/download.rs
-@@ -158,8 +158,8 @@ fn size_if_rest(range: &HeaderValue, start: u64) -> Option<u64> {
+@@ -164,8 +164,8 @@
      let (bytes, size) = range.split_once('/')?;
      let (first, last) = bytes.split_once('-')?;
      let size: u64 = size.parse().ok()?;
