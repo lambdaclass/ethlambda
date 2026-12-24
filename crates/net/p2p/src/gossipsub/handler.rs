@@ -1910,6 +1910,21 @@ mod tests {
         ));
     }
 
+    /// A gloas sidecar of column 0 with one blob's cell and proof, so the rules
+    /// on its shape pass.
+    fn shaped_gloas_sidecar(
+        slot: u64,
+    ) -> ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
+        let shaped = valid_shaped_sidecar(slot, 0);
+        ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
+            index: 0,
+            slot,
+            column: shaped.column.to_vec().try_into().expect("one cell"),
+            kzg_proofs: shaped.kzg_proofs.to_vec().try_into().expect("one proof"),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn a_gloas_sidecar_decodes_by_its_topics_fork_and_is_judged_by_gloas_rules() {
         let now_ms = unix_now_ms();
@@ -1920,11 +1935,7 @@ mod tests {
         };
         let server = unconnected_beacon_server(config, 0).await;
         let wire = beacon(&server);
-        let sidecar = ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
-            index: 0,
-            slot: 4,
-            ..Default::default()
-        };
+        let sidecar = shaped_gloas_sidecar(4);
         let payload = sidecar.to_ssz();
         let gloas_topic = topic_for(wire, ForkName::Gloas, 4);
 
@@ -2785,14 +2796,7 @@ mod tests {
         let wire = beacon(&server);
         let slots_per_epoch = preset::slots_per_epoch();
         let fulu_column = |slot| valid_shaped_sidecar(slot, 0).to_ssz();
-        let gloas_column = |slot| {
-            gloas::DataColumnSidecar {
-                index: 0,
-                slot,
-                ..Default::default()
-            }
-            .to_ssz()
-        };
+        let gloas_column = |slot| shaped_gloas_sidecar(slot).to_ssz();
         let envelope = |slot| {
             let mut envelope = crate::test_support::envelope(1, 3);
             envelope.message.payload.slot_number = slot;

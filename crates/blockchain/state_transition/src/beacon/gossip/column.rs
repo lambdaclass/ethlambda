@@ -1017,6 +1017,14 @@ pub fn cheap_checks_gloas(
     if is_future_slot(&config, sidecar.slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
     }
+    // [REJECT] The sidecar passes structural validation, as far as it can be
+    // judged without the block's bid. The specification checks it once the
+    // block is known; a sidecar refused here is valid under no bid, so it
+    // takes neither a blocking-pool permit nor a place in the queue for its
+    // block.
+    if !is_well_formed_gloas(&config, sidecar) {
+        return Err(Outcome::Reject(RejectReason::Malformed));
+    }
     // [IGNORE] Already stored, fetched over req/resp before gossip delivered
     // it. Not a rule of the specification: it saves the KZG batch.
     if store.has_data_column(sidecar.slot, &sidecar.beacon_block_root, sidecar.index) {
@@ -1162,11 +1170,20 @@ pub fn is_parkable_gloas(
 ) -> bool {
     let epoch = compute_epoch_at_slot(sidecar.slot);
     config.fork_at_epoch(epoch).has_payload_envelopes()
-        && (sidecar.index as usize) < preset::NUMBER_OF_COLUMNS
+        && is_well_formed_gloas(config, sidecar)
+        && custody_columns.contains(&sidecar.index)
+}
+
+/// The rules of `verify_data_column_sidecar` (gloas) that need no bid: the
+/// column index is in range, and the sidecar carries at least one blob's cell,
+/// a proof for each, and no more of them than its epoch allows a bid to commit
+/// to.
+fn is_well_formed_gloas(config: &Config, sidecar: &gloas::DataColumnSidecar) -> bool {
+    sidecar.index < preset::NUMBER_OF_COLUMNS as u64
         && !sidecar.column.is_empty()
         && sidecar.column.len() == sidecar.kzg_proofs.len()
-        && sidecar.column.len() as u64 <= config.max_blobs_per_block(epoch)
-        && custody_columns.contains(&sidecar.index)
+        && sidecar.column.len() as u64
+            <= config.max_blobs_per_block(compute_epoch_at_slot(sidecar.slot))
 }
 
 /// [`cheap_checks_gloas`] then [`stateful_checks_gloas`], for callers with no
@@ -2677,7 +2694,8 @@ mod tests {
         );
     }
 
-    /// Empty column, so only the rules before the block lookup can be reached.
+    /// Empty column, so only the rules before the sidecar's shape is read, or
+    /// a verdict given before the KZG batch, can be reached.
     fn gloas_sidecar(slot: Slot, index: u64) -> gloas::DataColumnSidecar {
         gloas::DataColumnSidecar {
             index,
@@ -2716,7 +2734,13 @@ mod tests {
         let store = store(0);
         let now = slot_start_ms(&store, 5);
         assert_eq!(
-            validate_gloas(&block_columns(), &store, &gloas_sidecar(5, 0), 0, now),
+            validate_gloas(
+                &block_columns(),
+                &store,
+                &shaped_gloas_sidecar(5, 0),
+                0,
+                now
+            ),
             Outcome::Queue(QueueReason::BlockUnknown)
         );
     }
@@ -2750,7 +2774,7 @@ mod tests {
     #[test]
     fn an_already_stored_gloas_sidecar_is_ignored() {
         let store = store(0);
-        let card = gloas_sidecar(5, 0);
+        let card = shaped_gloas_sidecar(5, 0);
         store
             .put_data_column_sidecar(card.slot, &card.beacon_block_root, card.index, Vec::new())
             .expect("store the column");
@@ -2758,6 +2782,62 @@ mod tests {
             cheap_checks_gloas(&block_columns(), &store, &card, 0, slot_start_ms(&store, 5)),
             Err(Outcome::Ignore(IgnoreReason::AlreadyStored))
         );
+    }
+
+    /// A sidecar no bid could make valid is rejected by the inline half, ahead
+    /// of the store: its row is there, and would answer `AlreadyStored`. Each
+    /// breaks one rule, and the subnet rule passes for the index out of range
+    /// too, which is taken modulo the subnet count.
+    #[test]
+    fn a_misshapen_gloas_sidecar_is_rejected_before_the_store_is_read() {
+        let store = store(0);
+        let now = slot_start_ms(&store, 5);
+        let limit = store.config().max_blobs_per_block(0) as usize;
+        let with_cells = |cells: usize, proofs: usize| {
+            let shaped = shaped_gloas_sidecar(5, 0);
+            gloas::DataColumnSidecar {
+                column: vec![shaped.column[0].clone(); cells]
+                    .try_into()
+                    .expect("within the list bound"),
+                kzg_proofs: vec![shaped.kzg_proofs[0]; proofs]
+                    .try_into()
+                    .expect("within the list bound"),
+                ..shaped
+            }
+        };
+        let check = |sidecar: &gloas::DataColumnSidecar| {
+            store
+                .put_data_column_sidecar(
+                    sidecar.slot,
+                    &sidecar.beacon_block_root,
+                    sidecar.index,
+                    Vec::new(),
+                )
+                .expect("store the column");
+            cheap_checks_gloas(&block_columns(), &store, sidecar, 0, now)
+        };
+
+        let beyond = preset::NUMBER_OF_COLUMNS as u64;
+        for (case, sidecar) in [
+            ("no blobs", with_cells(0, 0)),
+            ("a proof short", with_cells(2, 1)),
+            ("a proof too many", with_cells(1, 2)),
+            ("over the blob limit", with_cells(limit + 1, limit + 1)),
+            ("no such column", shaped_gloas_sidecar(5, beyond)),
+        ] {
+            assert_eq!(
+                check(&sidecar),
+                Err(Outcome::Reject(RejectReason::Malformed)),
+                "{case}"
+            );
+        }
+        for cells in [1, limit] {
+            assert_eq!(
+                check(&with_cells(cells, cells)),
+                Err(Outcome::Ignore(IgnoreReason::AlreadyStored)),
+                "{cells} well-formed cells go on to the store"
+            );
+        }
     }
 
     /// A checkpoint-synced anchor is the finalized block, and its envelope
