@@ -45,6 +45,17 @@ runs:
         sha_url=$(asset_url "fixtures-prod-scheme.tar.gz.sha256") \
           || { echo "::error::Release is missing the fixtures-prod-scheme.tar.gz.sha256 asset"; exit 1; }
 
+        # Both come out of another repository's release metadata and end up in
+        # $GITHUB_OUTPUT and in later steps, so they are held to that release's
+        # download path and to the characters a URL path needs. This also
+        # refuses a line break, which would add an output of its own.
+        for url in "$fixtures_url" "$sha_url"; do
+          if [[ ! "$url" =~ ^https://github\.com/leanEthereum/leanSpec/releases/download/[A-Za-z0-9._~%+/-]+$ ]]; then
+            echo "::error::Unexpected leanSpec asset URL"
+            exit 1
+          fi
+        done
+
         sha=$(curl -sSL -f --retry 5 --retry-all-errors "$sha_url" | cut -d' ' -f1) \
           || { echo "::error::Failed to download the fixtures checksum from $sha_url"; exit 1; }
 
@@ -72,14 +83,23 @@ runs:
       id: download-fixtures
       if: steps.cache-fixtures.outputs.cache-hit != 'true'
       shell: bash
+      # Read through the environment, never spliced into the script: a release
+      # asset's name is not this repository's to trust.
+      env:
+        FIXTURES_URL: ${{ steps.fixtures-release.outputs.url }}
+        SHA_URL: ${{ steps.fixtures-release.outputs.sha_url }}
       run: |
+        for url in "$FIXTURES_URL" "$SHA_URL"; do
+          if [[ "$url" != https://github.com/leanEthereum/leanSpec/releases/download/* ]]; then
+            echo "::error::Unexpected leanSpec asset URL"
+            exit 1
+          fi
+        done
         tmpdir=$(mktemp -d)
         trap 'rm -rf "$tmpdir"' EXIT
-        fixtures_url="${{ steps.fixtures-release.outputs.url }}"
-        sha_url="${{ steps.fixtures-release.outputs.sha_url }}"
-        echo "Downloading fixtures from $fixtures_url"
-        curl -L -f --retry 5 --retry-all-errors -o "$tmpdir/fixtures-prod-scheme.tar.gz" "$fixtures_url"
-        curl -L -f --retry 5 --retry-all-errors -o "$tmpdir/fixtures-prod-scheme.tar.gz.sha256" "$sha_url"
+        echo "Downloading fixtures from $FIXTURES_URL"
+        curl -L -f --retry 5 --retry-all-errors -o "$tmpdir/fixtures-prod-scheme.tar.gz" "$FIXTURES_URL"
+        curl -L -f --retry 5 --retry-all-errors -o "$tmpdir/fixtures-prod-scheme.tar.gz.sha256" "$SHA_URL"
         expected=$(cut -d' ' -f1 "$tmpdir/fixtures-prod-scheme.tar.gz.sha256")
         actual=$(sha256sum "$tmpdir/fixtures-prod-scheme.tar.gz" | awk '{print $1}')
         if [ "$expected" != "$actual" ]; then
