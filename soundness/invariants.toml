@@ -3654,3 +3654,33 @@ names = [
     "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_sessions_range",
     "req_resp::handlers::tests::range_sync_passes_a_gap_right_above_the_head",
 ]
+
+[[invariant]]
+id = "SYNC-005"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A network whose genesis is a gloas one is anchored at its own genesis block"
+summary = """
+The genesis block rebuilt from a gloas genesis state is the one its header
+commits to: its body carries the state's own latest execution payload bid, or is
+empty when the header commits to an empty body. The node anchors there whichever
+of the two the genesis generator wrote.
+"""
+covers = [
+    "bin/ethlambda/src/main.rs",
+]
+min_executed = 3
+planted_patches = [
+    "sync-005-empty-genesis-body-given-a-bid.patch",
+    "sync-005-genesis-bid-left-out.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "tests::a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork",
+    "tests::a_gloas_genesis_becomes_an_anchor",
+    "tests::a_gloas_genesis_block_carries_the_states_latest_bid",
+]

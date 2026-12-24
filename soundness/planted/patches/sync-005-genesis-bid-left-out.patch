@@ -1,0 +1,16 @@
+# Planted bug: a gloas genesis block is rebuilt with an empty bid, so the node refuses its network's genesis
+# Invariant: SYNC-005
+# Expect: tests::a_gloas_genesis_block_carries_the_states_latest_bid
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+index f1b1fbddd..c9202eeb2 100644
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2737,7 +2737,7 @@ fn gloas_genesis_body(state: &BeaconState) -> gloas::BeaconBlockBody {
+     if let BeaconState::Gloas(gloas) = state
+         && gloas.latest_block_header.body_root != body.hash_tree_root()
+     {
+-        body.signed_execution_payload_bid.message = gloas.latest_execution_payload_bid.clone();
++        let _ = gloas;
+     }
+     body
+ }

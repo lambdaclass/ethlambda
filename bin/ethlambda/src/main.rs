@@ -2621,7 +2621,8 @@ fn anchor_store_error(err: BeaconError) -> checkpoint_sync::CheckpointSyncError 
 /// fork whose body cannot derive `Default`, in `ethlambda-types`), so
 /// rebuilding it here and letting `get_forkchoice_store` check the header
 /// hash is what proves this reconstruction matches what the state actually
-/// describes, rather than assuming it.
+/// describes, rather than assuming it. A gloas genesis body is not quite
+/// empty: see [`gloas_genesis_body`].
 fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
     let header = state.latest_block_header();
     let slot = header.slot;
@@ -2709,7 +2710,7 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
                 proposer_index,
                 parent_root,
                 state_root,
-                body: gloas::BeaconBlockBody::empty(),
+                body: gloas_genesis_body(state),
             },
             signature: Default::default(),
         }),
@@ -2721,6 +2722,24 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
             unreachable!("a beacon network's genesis state is never ForkName::Lean")
         }
     }
+}
+
+/// The body of a gloas genesis block.
+///
+/// Its bid is the state's own `latest_execution_payload_bid`, as the genesis
+/// generators build it (Ephemery's among them), after the specification's
+/// `create_signed_genesis_block` test helper. A state whose header commits to
+/// an empty body, as earlier generators wrote it, gets that body instead. The
+/// header's `body_root` says which; `get_forkchoice_store` checks the block
+/// against it either way.
+fn gloas_genesis_body(state: &BeaconState) -> gloas::BeaconBlockBody {
+    let mut body = gloas::BeaconBlockBody::empty();
+    if let BeaconState::Gloas(gloas) = state
+        && gloas.latest_block_header.body_root != body.hash_tree_root()
+    {
+        body.signed_execution_payload_bid.message = gloas.latest_execution_payload_bid.clone();
+    }
+    body
 }
 
 /// Reject an `--aggregate-subnet-ids` value that names no subnet.
@@ -4059,6 +4078,44 @@ validators:
                 "invariant broke at fork {fork:?}"
             );
         }
+    }
+
+    /// A gloas genesis block carries the state's own latest bid, and the
+    /// state's header commits to that body: the anchor block has to be that
+    /// block, or the node refuses its own network's genesis, as it did
+    /// Ephemery's. The bid here is shaped like Ephemery's, naming the execution
+    /// genesis block and no payload of its own.
+    #[test]
+    fn a_gloas_genesis_block_carries_the_states_latest_bid() {
+        let config = Config::mainnet();
+        let mut state = beacon::mainnet_genesis_state().unwrap();
+        for fork in ForkName::ALL.into_iter().skip(1) {
+            state =
+                ethlambda_state_transition::beacon::upgrade::upgrade_state(&state, fork, &config)
+                    .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
+        }
+        let bid = gloas::ExecutionPayloadBid {
+            parent_block_hash: H256::repeat_byte(0x52),
+            gas_limit: 60_000_000,
+            ..Default::default()
+        };
+        let mut body = gloas::BeaconBlockBody::empty();
+        body.signed_execution_payload_bid.message = bid.clone();
+        let BeaconState::Gloas(gloas) = &mut state else {
+            panic!("the last fork is gloas");
+        };
+        gloas.latest_execution_payload_bid = bid.clone();
+        gloas.latest_block_header.body_root = body.hash_tree_root();
+
+        let block = genesis_anchor_block(&state);
+        let mut header = state.latest_block_header().clone();
+        header.state_root = state.hash_tree_root();
+        assert_eq!(block.message_hash_tree_root(), header.hash_tree_root());
+        let SignedBeaconBlock::Gloas(block) = block else {
+            panic!("a gloas state's block is gloas");
+        };
+        let carried = block.message.body.signed_execution_payload_bid.message;
+        assert_eq!(carried, bid);
     }
 
     #[test]
