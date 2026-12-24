@@ -1399,7 +1399,7 @@ can serve every slot it has custodied:
 
 | Protocol | Served from |
 | --- | --- |
-| `data_column_sidecars_by_root/1` | a point lookup per identifier: the slot is recovered from `BlockHeaders` off the named root, then each requested column is read straight out of `Table::DataColumns` |
+| `data_column_sidecars_by_root/1` | a point lookup per identifier: the slot is recovered from `BlockHeaders` off the named root, then each requested column is read straight out of `Table::DataColumns`. A block parked before import, or whose payload the execution client refused, is left out (see [spec_deviations.md](./spec_deviations.md)) |
 | `data_column_sidecars_by_range/1` | a point lookup per requested column of each slot's canonical root (`BlockRoots`, read through one RocksDB snapshot so a reorg mid-plan cannot mix branches), every requested column inside the matrix, custodied today or not |
 
 Restricting the range answer to the canonical root matters because

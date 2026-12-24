@@ -1128,10 +1128,10 @@ mod tests {
             signature: Default::default(),
         });
         store
-            .insert_pending_block(fulu_root, fulu_block)
+            .insert_signed_block(fulu_root, fulu_block)
             .expect("block row");
         store
-            .insert_pending_block(gloas_root, gloas_block)
+            .insert_signed_block(gloas_root, gloas_block)
             .expect("block row");
         let fulu = DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), 5));
         let mut gloas_sidecar = gloas_data_column_sidecar(gloas_slot(), 2);

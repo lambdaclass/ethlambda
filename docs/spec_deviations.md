@@ -1017,6 +1017,22 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **Consequence:** behind a syncing execution client the confirmed root lags at
   an epoch's start where the specification's would not.
 
+## Data columns are served by root only once their block is imported
+
+- **The specification:** fulu `p2p-interface.md`, "DataColumnSidecarsByRoot": a
+  client SHOULD include a sidecar in the response as soon as it passes the
+  gossip validation rules, and SHOULD NOT respond with sidecars related to
+  blocks that fail those rules or the state transition.
+- **ethlambda:** `Store::data_column_sidecars_of` leaves out every column of a
+  block that is parked before import, and of one whose payload the execution
+  client found `INVALID`.
+- **Why:** a parked block's state transition has not run, so this node cannot
+  yet tell whether it is one of the blocks the second rule names.
+- **Consequence:** a block held here for some of its own sampled columns has the
+  ones already stored withheld too, until the rest arrive and it is imported. A
+  peer missing one of them has to get it from gossip or from a node that has
+  imported the block.
+
 ## `forkchoiceUpdated` for a gloas head
 
 - The head hash follows the head node: `bid.block_hash` for a FULL head,

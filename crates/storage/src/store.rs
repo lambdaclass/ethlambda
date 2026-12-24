@@ -8994,6 +8994,11 @@ impl Store {
     /// that cannot name a slot (truncated or corrupt at rest) is
     /// [`Error::CorruptBlock`] rather than a panic, since a peer's request
     /// reaches this. No `DataColumns` row is read here.
+    ///
+    /// Passed over too, as if this node held nothing for them: a block parked
+    /// before import ([`Self::has_admitted_block`]), and one whose payload the
+    /// execution client found `INVALID`. The admission check alone lets the
+    /// second through, since what an import leaves behind outlives the verdict.
     pub fn data_column_sidecars_of(
         &self,
         identifiers: impl IntoIterator<Item = (H256, Vec<u64>)>,
@@ -9008,6 +9013,12 @@ impl Store {
             let Some(slot) = checked_block_slot_in(view.as_ref(), self.chain, &root)? else {
                 continue;
             };
+            if !has_admitted_block_in(view.as_ref(), self.chain, &root)?
+                || Self::read_execution_verdict(view.as_ref(), &root)?
+                    == Some(crate::beacon_api_index::ExecutionVerdict::Invalid)
+            {
+                continue;
+            }
             blocks.push_back(BlockColumns {
                 slot,
                 root,
@@ -17862,6 +17873,60 @@ mod tests {
             store.stored_block_slot(&H256::repeat_byte(0x99)).unwrap(),
             None
         );
+    }
+
+    /// A by-root answer carries no column of a block parked before import,
+    /// nor of one whose payload the execution client refused, though both keep
+    /// their block row and their columns. Importing the parked one brings its
+    /// columns into the next answer.
+    #[test]
+    fn a_root_answer_leaves_out_the_columns_of_parked_and_refused_blocks() {
+        use crate::beacon_api_index::ExecutionVerdict;
+
+        let mut store = beacon_test_store_with_anchor();
+        let root_of = |slot: u64, parent| {
+            let block = beacon_test_block(slot, parent);
+            let root = block.message_hash_tree_root();
+            for index in [0, 7] {
+                store
+                    .put_data_column_sidecar(slot, &root, index, sidecar_bytes(slot as u8))
+                    .unwrap();
+            }
+            (root, block)
+        };
+        let (imported, imported_block) = root_of(9, H256::ZERO);
+        let (parked, parked_block) = root_of(10, H256::repeat_byte(0xee));
+        store.insert_signed_block(imported, imported_block).unwrap();
+        store
+            .insert_pending_block(parked, parked_block.clone())
+            .unwrap();
+        let served = |store: &Store| -> Vec<(u64, H256)> {
+            store
+                .data_column_sidecars_of([parked, imported].map(|root| (root, vec![0, 7])), 16)
+                .unwrap()
+                .map(|row| row.unwrap())
+                .map(|row| (row.slot, row.root))
+                .collect()
+        };
+
+        assert!(store.has_block(&parked), "the premise: its row is stored");
+        assert_eq!(served(&store), [(9, imported); 2]);
+        store.insert_signed_block(parked, parked_block).unwrap();
+        assert_eq!(
+            served(&store),
+            [(10, parked), (10, parked), (9, imported), (9, imported)]
+        );
+
+        for (verdict, columns) in [
+            (ExecutionVerdict::NotValidated, 4),
+            (ExecutionVerdict::Valid, 4),
+            (ExecutionVerdict::Invalid, 2),
+        ] {
+            store.record_execution_verdict(parked, verdict);
+            assert_eq!(served(&store).len(), columns, "{verdict:?}");
+        }
+        assert!(store.has_admitted_block(&imported).unwrap());
+        assert_eq!(served(&store), [(9, imported); 2]);
     }
 
     #[test]
