@@ -88,13 +88,20 @@ head trails the wall clock **and** its peers report a head ahead of it.
   network stall. A peer that has just failed to serve a range request, or
   whose range blocks left the head where it was for a whole window, does
   not count towards the lead for a while either. An empty range answer
-  counts as such a failure even over a span an honest chain skipped every slot
-  of (a long run of missed proposals): it cannot be told from a peer claiming
-  a head it does not serve, and excused, that peer would take a range batch
-  on every `Status` it sends. Range sync does not step past a span a whole
-  batch long with no block either way (its cursor moves only on delivered
-  blocks): the parent lookups of newer blocks fill it, and the peers serving
-  it stop counting for a while, so the node can read as synced meanwhile. The cost: if the node's own
+  is not a failure at once below the head its sender claims, since an honest
+  chain can skip every slot of a batch (a long run of missed proposals). It is
+  that peer's own word: the peer is asked for the slots above, range sync's
+  cursor stays where it is, and the word ends in a failure unless the peer then
+  delivers a block that builds on one from before the slots it answered empty
+  (`RangeSyncState::empty_through`). It fails too when another peer delivers a
+  block in those slots, when it is empty at the very head it claims, and when
+  it lowers its claim into them, or when nothing settles it within a stall
+  window. Peers that have answered for the fewest slots
+  are asked first, so one that answers empty takes one batch before every other
+  peer has been asked for the same slots. Two costs: a gap is asked of each
+  peer in the session in turn, and a peer whose blocks above the gap build on a
+  branch this node has none of is failed, leaving that branch to the parent
+  lookups of gossiped blocks. The cost: if the node's own
   import stalls for a window (an execution client down), the honest peers
   that delivered the lowest batch stop counting too, and the node reads as synced on its stale head
   until the head passes what they handed over, or for 4 stall windows at

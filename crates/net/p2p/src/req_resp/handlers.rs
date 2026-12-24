@@ -1610,12 +1610,11 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
         );
         return;
     }
-    // No block in the range asked for is as good as no answer, below the head
-    // the peer claims too, although an honest chain can skip every slot of
-    // such a span: the two cannot be told apart from here, and a peer excused
-    // for it would take a batch on every `Status` it sends, the session's
-    // cursor never moving past the span (see the stall window in
-    // `docs/spec_deviations.md`).
+    if blocks.is_empty() {
+        take_empty_range_answer(server, &peer, start_slot, end_slot);
+        request_next_range_batch(server).await;
+        return;
+    }
     let last_root = match checked {
         Ok(last_root) => last_root,
         Err(reason) => {
@@ -1631,12 +1630,6 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
             .map(|block| (block.message.slot, block.encoded_len())),
     );
 
-    let Some(ref blockchain) = server.blockchain else {
-        server.end_range_session();
-        debug!(%peer, "No blockchain handler available");
-        return;
-    };
-
     // The first block's parent links this batch to the one below it, and the
     // last one's root to the one above; see `HeadWatch::note_delivery`. The
     // check passed them in slot order.
@@ -1648,6 +1641,18 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
         slot: block.message.slot,
         root: last_root,
     });
+    if let Some(first) = first
+        && !proves_its_empty_answers(server, &peer, first)
+    {
+        fail_range_request(server, &peer, end_slot);
+        request_next_range_batch(server).await;
+        return;
+    }
+    let Some(ref blockchain) = server.blockchain else {
+        server.end_range_session();
+        debug!(%peer, "No blockchain handler available");
+        return;
+    };
     let mut handed_over_through: Option<u64> = None;
     for block in blocks {
         let slot = block.message.slot;
@@ -1684,6 +1689,8 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
     // block that never reached the actor links nothing.
     let last = last.filter(|last| last.slot == handed_over_through);
     server.head_watch.note_delivery(peer, end_slot, first, last);
+    server.range_tail = last;
+    fail_contradicted_empty_answers(server, first.slot);
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
@@ -1693,6 +1700,89 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
     }
 
     request_next_range_batch(server).await;
+}
+
+/// Take delivery of a session's range answer with no block in it, on either
+/// chain. The caller then asks for the next batch, if the session goes on.
+///
+/// An honest chain can have skipped every slot asked for, and a peer that does
+/// not serve the head it claims answers alike. So the answer is neither
+/// believed nor held against the peer yet: the peer is asked for the slots
+/// above on its own word, until it delivers a block that proves the word
+/// ([`proves_its_empty_answers`]), another peer's block contradicts it
+/// ([`fail_contradicted_empty_answers`]), or it has answered empty at the very
+/// head it claims, which is a failure at once. A word nothing settles for a
+/// stall window is one too ([`peer_heads::fail_overdue_empty_answers`]). Every
+/// way but the first ends in a failure, so a peer answering empty is never excused.
+fn take_empty_range_answer(server: &mut P2PServer, peer: &PeerId, start_slot: u64, end_slot: u64) {
+    let wall_slot = crate::wall_clock_slot(&server.store);
+    let below_head = server
+        .range_sync_state
+        .as_mut()
+        .is_some_and(|state| state.note_empty_answer(peer, end_slot, wall_slot));
+    debug!(%peer, start_slot, end_slot, below_head, "Received no block in the requested range");
+    if !below_head {
+        fail_range_request(server, peer, end_slot);
+    }
+}
+
+/// Whether a batch from `peer`, whose first block is `first`, bears out the
+/// empty answers `peer` gave for the slots below it, if any: the block builds
+/// on one from before those slots, so its chain has none in them.
+///
+/// Judged on `peer`'s own answers alone. Where one peer's batch was linked
+/// across slots another answered empty, either could be lying about the other;
+/// here the empty answers and the blocks are the same peer's.
+fn proves_its_empty_answers(server: &P2PServer, peer: &PeerId, first: BatchBlock) -> bool {
+    let Some(state) = &server.range_sync_state else {
+        return true;
+    };
+    let Some(through) = state.empty_through(peer) else {
+        return true;
+    };
+    let gap_start = state.current_range.start;
+    let proven = builds_below(server, first.root, gap_start);
+    debug!(
+        %peer,
+        gap_start,
+        gap_end = through,
+        first_slot = first.slot,
+        proven,
+        "Received the first blocks above slots answered empty"
+    );
+    proven
+}
+
+/// Whether `parent` is a block from before `slot` that this node has: the last
+/// one range sync handed to the chain actor, which may not have imported it
+/// yet, or one it has imported. Any imported one, not just the head: the head
+/// may be on a branch the network left just before the gap.
+fn builds_below(server: &P2PServer, parent: H256, slot: u64) -> bool {
+    server
+        .range_tail
+        .is_some_and(|tail| tail.root == parent && tail.slot < slot)
+        || (peer_heads::holds_block(&server.store, &parent)
+            && server
+                .store
+                .block_slot_and_state_root(&parent)
+                .is_some_and(|(parent_slot, _)| parent_slot < slot))
+}
+
+/// Settle the session's empty answers by a batch just handed over, whose first
+/// block is at `first_slot`, and fail the peers that answered that slot empty.
+///
+/// Called before the batch completes, while its sender is still in the
+/// session, so failing the others does not end it.
+fn fail_contradicted_empty_answers(server: &mut P2PServer, first_slot: u64) {
+    let contradicted = server
+        .range_sync_state
+        .as_mut()
+        .map(|state| state.settle_empty_answers(first_slot))
+        .unwrap_or_default();
+    for (peer, through) in contradicted {
+        debug!(%peer, through, first_slot, "A peer answered empty for a slot with a block");
+        fail_range_request(server, &peer, through);
+    }
 }
 
 /// Whether a range sync session has nothing left to do: either the requested
@@ -2684,6 +2774,8 @@ pub(super) async fn request_next_beacon_range_batch(
     );
 
     let session = Some(state.id);
+    let sent = planned.min(MAX_REQUEST_BLOCKS_DENEB);
+    let asked_before = state.answered_empty_through(batch.start.saturating_add(sent - 1));
     if send_beacon_blocks_by_range(server, peer, batch.start, planned, session)
         .await
         .is_none()
@@ -2703,7 +2795,12 @@ pub(super) async fn request_next_beacon_range_batch(
     // chased one root at a time after it has been held. Not gated on success:
     // a batch whose custody wait expired still syncs its blocks, and the
     // by-root path remains behind every one that turns out to be missing.
-    request_beacon_data_columns_by_range(server, batch.start, planned).await;
+    //
+    // Once for a span: one that came back empty is asked of the other peers in
+    // turn, and its columns do not depend on who is asked for the blocks.
+    if !asked_before {
+        request_beacon_data_columns_by_range(server, batch.start, planned).await;
+    }
 
     if let Some(state) = &mut server.range_sync_state {
         state.in_flight = true;
@@ -5205,6 +5302,19 @@ fn check_range_chain<B: Sync>(
     Ok(())
 }
 
+/// [`check_range_chain`] for a beacon answer, with the root of its last block,
+/// for the next batch to be linked by, as lean's `check_lean_range_answer`
+/// returns.
+fn check_beacon_range_chain(blocks: &[SignedBeaconBlock]) -> Result<H256, String> {
+    let root = SignedBeaconBlock::message_hash_tree_root;
+    let parent_root = SignedBeaconBlock::parent_root;
+    check_range_chain(blocks, SignedBeaconBlock::slot, parent_root, root)?;
+    blocks
+        .last()
+        .map(root)
+        .ok_or_else(|| "no block".to_string())
+}
+
 /// Take delivery of a range answer, checking it against what was asked for,
 /// and forward whatever passes to the chain actor.
 ///
@@ -5233,7 +5343,13 @@ async fn handle_beacon_blocks_by_range_response(
     trace!(%peer, count = blocks.len(), "Received beacon blocks response");
 
     let received = blocks.len();
-    // As on lean, an empty answer fails too.
+    // As on lean. The request's session is the one running: ending a session
+    // drops its requests.
+    if blocks.is_empty() && session.is_some() {
+        take_empty_range_answer(server, &peer, start_slot, end_slot);
+        request_next_beacon_range_batch(server, ctx).await;
+        return;
+    }
     if let Err(reason) =
         check_block_range_answer(&blocks, SignedBeaconBlock::slot, start_slot, end_slot)
     {
@@ -5255,7 +5371,7 @@ async fn handle_beacon_blocks_by_range_response(
     // block repeated, or one more that does not build on the block before
     // it, is a transition the peer gets this node to pay for nothing.
     //
-    // The check merkleizes every block but the last, execution payload
+    // The check merkleizes every block, execution payload
     // included (in parallel, see `check_range_chain`), so it runs on a
     // blocking task rather than on this actor,
     // and the batch comes back as `BeaconRangeChainChecked`
@@ -5263,12 +5379,7 @@ async fn handle_beacon_blocks_by_range_response(
     let back = ctx.clone();
     tokio::task::spawn_blocking(move || {
         let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            check_range_chain(
-                &blocks,
-                SignedBeaconBlock::slot,
-                SignedBeaconBlock::parent_root,
-                SignedBeaconBlock::message_hash_tree_root,
-            )
+            check_beacon_range_chain(&blocks)
         }))
         .unwrap_or_else(|_| Err("the chain check panicked".to_string()));
         let message = p2p_protocol::BeaconRangeChainChecked {
@@ -5311,7 +5422,7 @@ pub(crate) async fn finish_beacon_blocks_by_range_response(
     start_slot: u64,
     end_slot: u64,
     received: usize,
-    checked: Result<(), String>,
+    checked: Result<H256, String>,
     ctx: &Context<P2PServer>,
 ) {
     let next_batch = take_checked_beacon_range_answer(
@@ -5335,7 +5446,7 @@ async fn take_checked_beacon_range_answer(
     start_slot: u64,
     end_slot: u64,
     received: usize,
-    checked: Result<(), String>,
+    checked: Result<H256, String>,
 ) -> bool {
     let Some(session) = session else {
         forward_sessionless_range_answer(
@@ -5352,24 +5463,45 @@ async fn take_checked_beacon_range_answer(
         );
         return false;
     }
-    if let Err(reason) = checked {
-        debug!(
-            %peer,
-            start_slot,
-            end_slot,
-            received,
-            %reason,
-            "Refusing a BeaconBlocksByRange answer that is not one chain in slot order"
-        );
-        fail_range_request(server, &peer, end_slot);
-        return false;
-    }
+    let last_root = match checked {
+        Ok(last_root) => last_root,
+        Err(reason) => {
+            debug!(
+                %peer,
+                start_slot,
+                end_slot,
+                received,
+                %reason,
+                "Refusing a BeaconBlocksByRange answer that is not one chain in slot order"
+            );
+            fail_range_request(server, &peer, end_slot);
+            return false;
+        }
+    };
     let end_slot = last_slot_answered(
         end_slot,
         blocks
             .iter()
             .map(|block| (block.slot(), block.encoded_len())),
     );
+
+    // As on lean: the first block's parent links this batch to the one below
+    // it, and the last one's root to the one above. The check passed them in
+    // slot order.
+    let first = blocks.first().map(|block| BatchBlock {
+        slot: block.slot(),
+        root: block.parent_root(),
+    });
+    let last = blocks.last().map(|block| BatchBlock {
+        slot: block.slot(),
+        root: last_root,
+    });
+    if let Some(first) = first
+        && !proves_its_empty_answers(server, &peer, first)
+    {
+        fail_range_request(server, &peer, end_slot);
+        return server.range_sync_state.is_some();
+    }
 
     let Some(ref blockchain) = server.blockchain else {
         // No actor to forward into. A range session makes no progress either
@@ -5382,26 +5514,6 @@ async fn take_checked_beacon_range_answer(
 
     let in_range = blocks.len();
     let mut highest_forwarded_slot: Option<u64> = None;
-    // As on lean: the lowest block's parent links this batch to the one
-    // below it, and the highest block's root, when it stops short of the end
-    // asked for, to the one above. That root is a whole-block merkleization,
-    // so it is paid for a short batch alone.
-    let first = blocks
-        .iter()
-        .min_by_key(|block| block.slot())
-        .map(|block| BatchBlock {
-            slot: block.slot(),
-            root: block.parent_root(),
-        });
-    let short_tail = blocks
-        .iter()
-        .max_by_key(|block| block.slot())
-        .filter(|block| block.slot() < end_slot)
-        .map(|block| BatchBlock {
-            slot: block.slot(),
-            root: block.message_hash_tree_root(),
-        });
-
     for block in blocks {
         let slot = block.slot();
 
@@ -5454,10 +5566,10 @@ async fn take_checked_beacon_range_answer(
     // As on lean: judged by the end it was asked for, unless the next batch
     // shows the slots after its last block empty. A last block that never
     // reached the actor links nothing.
-    let short_tail = short_tail.filter(|last| last.slot == highest);
-    server
-        .head_watch
-        .note_delivery(peer, end_slot, first, short_tail);
+    let last = last.filter(|last| last.slot == highest);
+    server.head_watch.note_delivery(peer, end_slot, first, last);
+    server.range_tail = last;
+    fail_contradicted_empty_answers(server, first.slot);
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
@@ -5488,7 +5600,7 @@ fn forward_sessionless_range_answer(
     start_slot: u64,
     end_slot: u64,
     received: usize,
-    checked: Result<(), String>,
+    checked: Result<H256, String>,
 ) {
     if let Err(reason) = checked {
         debug!(
@@ -5663,6 +5775,7 @@ pub(crate) mod tests {
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through: 0,
+            range_tail: None,
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
             peer_heads: Default::default(),
@@ -8104,13 +8217,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn range_chain_check(blocks: &[SignedBeaconBlock]) -> Result<(), String> {
-        check_range_chain(
-            blocks,
-            SignedBeaconBlock::slot,
-            SignedBeaconBlock::parent_root,
-            SignedBeaconBlock::message_hash_tree_root,
-        )
+    fn range_chain_check(blocks: &[SignedBeaconBlock]) -> Result<H256, String> {
+        check_beacon_range_chain(blocks)
     }
 
     /// A beacon server on a gloas-from-genesis chain, so a session's batch
@@ -8168,7 +8276,7 @@ pub(crate) mod tests {
 
         let blocks = beacon_chain_at(&[10, 11, 13]);
         let checked = range_chain_check(&blocks);
-        assert_eq!(checked, Ok(()));
+        assert!(checked.is_ok());
         let next_batch =
             take_checked_beacon_range_answer(&mut server, peer, None, blocks, 10, 14, 3, checked)
                 .await;
@@ -8208,7 +8316,7 @@ pub(crate) mod tests {
         server.range_sync_state.as_mut().expect("running").in_flight = true;
         let blocks = beacon_chain_at(&[10, 11, 13]);
         let checked = range_chain_check(&blocks);
-        assert_eq!(checked, Ok(()));
+        assert!(checked.is_ok());
         let next_batch =
             take_checked_beacon_range_answer(&mut server, peer, None, blocks, 10, 14, 3, checked)
                 .await;
@@ -8281,7 +8389,9 @@ pub(crate) mod tests {
                     .try_into()
                     .expect("one transaction");
         }
-        take_checked_beacon_range_answer(&mut server, peer, session, heavy, 10, 137, 3, Ok(()))
+        // Filled after they were linked, so not the chain the check wants.
+        let checked = Ok(heavy[2].message_hash_tree_root());
+        take_checked_beacon_range_answer(&mut server, peer, session, heavy, 10, 137, 3, checked)
             .await;
         assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 13]);
         let state = server.range_sync_state.as_ref().expect("still running");
@@ -8295,7 +8405,7 @@ pub(crate) mod tests {
             14,
             141,
             2,
-            Ok(()),
+            range_chain_check(&beacon_chain_at(&[14, 15])),
         )
         .await;
         let state = server.range_sync_state.as_ref().expect("still running");
@@ -8354,7 +8464,7 @@ pub(crate) mod tests {
             10,
             14,
             2,
-            Ok(()),
+            range_chain_check(&beacon_chain_at(&[10, 11])),
         )
         .await;
         assert!(!next_batch);
@@ -8371,7 +8481,7 @@ pub(crate) mod tests {
             10,
             14,
             2,
-            Ok(()),
+            range_chain_check(&beacon_chain_at(&[10, 11])),
         )
         .await;
         assert!(!next_batch);
@@ -8392,7 +8502,7 @@ pub(crate) mod tests {
             10,
             14,
             2,
-            Ok(()),
+            range_chain_check(&beacon_chain_at(&[10, 11])),
         )
         .await;
         assert_eq!(forwarded_slots(&mut seen), vec![10, 11]);
@@ -10713,26 +10823,411 @@ pub(crate) mod tests {
         assert!(server.peer_heads.range_cooling_down(&peer, wall, interval));
     }
 
+    /// What a peer answers a range request with.
+    enum Serves {
+        /// Its chain, up to its head.
+        Chain(Vec<SignedBlock>),
+        /// Nothing, whatever it is asked for.
+        Nothing,
+    }
+
+    /// A lean server with a chain actor stand-in, and `peers` connected and in
+    /// a range session, each claiming the head given.
+    async fn gap_server(
+        peers: &[(PeerId, u64)],
+    ) -> (
+        P2PServer,
+        tokio::sync::mpsc::UnboundedReceiver<crate::beacon::envelope_checks::tests::Seen>,
+    ) {
+        let mut server = unconnected_server().await;
+        let (sender, seen) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = crate::beacon::envelope_checks::tests::Recorder(sender);
+        server.blockchain = Some(Arc::new(recorder));
+        for (peer, head) in peers {
+            let inbound = ConnectionDirection::Inbound;
+            server.connected_peers.insert(*peer, inbound);
+            match &mut server.range_sync_state {
+                Some(state) => state.merge_peer(*peer, *head, head + 1),
+                None => {
+                    server.range_sync_state = Some(RangeSyncState::new(1..head + 1, *peer, *head))
+                }
+            }
+        }
+        request_next_range_batch(&mut server).await;
+        (server, seen)
+    }
+
+    /// The batch in flight, and the peer asked for it.
+    fn batch_in_flight(server: &mut P2PServer) -> Option<(PeerId, std::ops::Range<u64>)> {
+        let state = server.range_sync_state.as_mut().filter(|s| s.in_flight)?;
+        state.in_flight = false;
+        let batch = state.next_batch();
+        state.in_flight = true;
+        batch
+    }
+
+    /// Answer every request of the lean session as `peers` do until it ends or
+    /// goes idle. Returns who was asked for what, in order.
+    async fn run_lean_session(
+        server: &mut P2PServer,
+        peers: &[(PeerId, Serves)],
+    ) -> Vec<(PeerId, std::ops::Range<u64>)> {
+        let mut asked = Vec::new();
+        while let Some((peer, batch)) = batch_in_flight(server) {
+            assert!(asked.len() < 200, "the session does not end");
+            let (_, serves) = peers.iter().find(|(id, _)| *id == peer).expect("known");
+            let blocks = match serves {
+                Serves::Chain(chain) => chain
+                    .iter()
+                    .filter(|block| batch.contains(&block.message.slot))
+                    .cloned()
+                    .collect(),
+                Serves::Nothing => Vec::new(),
+            };
+            asked.push((peer, batch.clone()));
+            take_lean_range_answer(server, blocks, peer, batch.start, batch.end - 1).await;
+        }
+        asked
+    }
+
+    /// Lean blocks at `slots` on top of the server's own head.
+    fn chain_on_head(server: &P2PServer, slots: impl IntoIterator<Item = u64>) -> Vec<SignedBlock> {
+        let mut parent = server.store.head().expect("a head");
+        slots
+            .into_iter()
+            .map(|slot| {
+                let block = signed_block(slot, parent);
+                parent = block.message.hash_tree_root();
+                block
+            })
+            .collect()
+    }
+
+    /// Finding (#812): an answer with no block failed its peer and moved
+    /// nothing, so range sync never passed a batch-long run of missed slots,
+    /// and every honest peer asked for it became a suspect.
     #[tokio::test]
-    async fn an_empty_answer_below_the_claimed_head_still_counts() {
-        // Excusing an empty answer below the head a peer claims (where an
-        // honest chain can have skipped every slot) let a liar claiming a
-        // high head take a batch on every `Status` it sent, with nothing held
-        // against it: the session's cursor never moves past an empty span, so
-        // the batch holding its head was never asked for.
+    async fn range_sync_passes_a_gap_longer_than_a_batch() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = gap_server(&[(peer, 5_010)]).await;
+        // None of the blocks is imported here, as when they are still queued:
+        // the block above the gap links to the last one handed over.
+        let slots: Vec<u64> = (1..=10).chain(5_001..=5_010).collect();
+        let chain = chain_on_head(&server, slots.clone());
+        run_lean_session(&mut server, &[(peer, Serves::Chain(chain))]).await;
+
+        assert_eq!(forwarded_slots(&mut seen), slots);
+        assert_eq!(server.range_fetched_through, 5_010);
+        assert!(server.range_sync_state.is_none(), "nothing left to fetch");
+        assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+    }
+
+    /// The gap starts right above the head, so nothing was handed over below
+    /// it: the block above it links to one this node has imported.
+    #[tokio::test]
+    async fn range_sync_passes_a_gap_right_above_the_head() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = gap_server(&[(peer, 3_000)]).await;
+        let chain = chain_on_head(&server, [3_000]);
+        run_lean_session(&mut server, &[(peer, Serves::Chain(chain))]).await;
+        assert_eq!(forwarded_slots(&mut seen), vec![3_000]);
+        assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+    }
+
+    #[tokio::test]
+    async fn range_sync_passes_a_gap_longer_than_a_sessions_range() {
+        let peer = PeerId::random();
+        let head = crate::MAX_SYNC_RANGE + 5_000;
+        let (mut server, mut seen) = gap_server(&[(peer, head)]).await;
+        let state = server.range_sync_state.as_mut().expect("running");
+        state.current_range.end = 1 + crate::MAX_SYNC_RANGE;
+        let chain = chain_on_head(&server, [head]);
+        run_lean_session(&mut server, &[(peer, Serves::Chain(chain))]).await;
+        assert_eq!(forwarded_slots(&mut seen), vec![head]);
+        assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+    }
+
+    /// Every honest peer asked for the gap keeps its standing, whichever of
+    /// them delivers the block above it.
+    #[tokio::test]
+    async fn a_gap_costs_no_honest_peer_its_standing() {
+        let ids: Vec<PeerId> = (0..4).map(|_| PeerId::random()).collect();
+        let claims: Vec<_> = ids.iter().map(|id| (*id, 3_010)).collect();
+        let (mut server, mut seen) = gap_server(&claims).await;
+        let slots: Vec<u64> = (1..=10).chain(3_001..=3_010).collect();
+        let chain = chain_on_head(&server, slots.clone());
+        let peers: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, Serves::Chain(chain.clone())))
+            .collect();
+        run_lean_session(&mut server, &peers).await;
+        assert_eq!(forwarded_slots(&mut seen), slots);
+        for id in &ids {
+            assert_eq!(server.peer_heads.failure_streak(id), 0);
+        }
+    }
+
+    /// A peer answering empty for slots that have blocks takes one batch, not
+    /// every one below the head it claims, and it alone is failed for it.
+    #[tokio::test]
+    async fn a_peer_answering_empty_takes_one_batch_from_an_honest_one() {
+        let (liar, honest) = (PeerId::random(), PeerId::random());
+        let (mut server, mut seen) = gap_server(&[(liar, 60_000), (honest, 2_500)]).await;
+        let chain = chain_on_head(&server, 1..=2_500);
+        let peers = [(liar, Serves::Nothing), (honest, Serves::Chain(chain))];
+        let asked = run_lean_session(&mut server, &peers).await;
+
+        assert_eq!(forwarded_slots(&mut seen), (1..=2_500).collect::<Vec<_>>());
+        let to_liar = asked.iter().filter(|(peer, _)| *peer == liar).count();
+        assert_eq!(to_liar, 1, "{asked:?}");
+        assert_eq!(server.peer_heads.failure_streak(&liar), 1);
+        assert_eq!(server.peer_heads.failure_streak(&honest), 0);
+    }
+
+    /// Alone, it is asked up to the head it claims, and failed there: a chain
+    /// has a block at its head.
+    #[tokio::test]
+    async fn a_peer_empty_at_its_own_head_is_failed() {
+        let liar = PeerId::random();
+        let (mut server, _seen) = gap_server(&[(liar, 3_000)]).await;
+        let asked = run_lean_session(&mut server, &[(liar, Serves::Nothing)]).await;
+        let batches: Vec<_> = asked.into_iter().map(|(_, batch)| batch).collect();
+        assert_eq!(batches, vec![1..1_025, 1_025..2_049, 2_049..3_001]);
+        assert!(server.range_sync_state.is_none());
+        assert_eq!(server.peer_heads.failure_streak(&liar), 1);
+        // What it answered empty was never taken for fetched.
+        assert_eq!(server.range_fetched_through, 0);
+    }
+
+    /// Blocks above the gap that do not build on one from before it show the
+    /// gap is not empty: none is forwarded, their sender is failed, and the
+    /// gap is asked of the next peer from its start.
+    #[tokio::test]
+    async fn blocks_that_do_not_link_below_the_gap_are_refused() {
+        let (liar, honest) = (PeerId::random(), PeerId::random());
+        let (mut server, mut seen) = gap_server(&[(liar, 3_000)]).await;
+        let chain = chain_on_head(&server, 1..=3_000);
+        // It has the whole chain, and leaves out the first batch.
+        let withheld = chain[1_024..].to_vec();
+        run_lean_session(&mut server, &[(liar, Serves::Chain(withheld.clone()))]).await;
+        assert!(forwarded_slots(&mut seen).is_empty());
+        assert_eq!(server.peer_heads.failure_streak(&liar), 1);
+        assert_eq!(server.range_fetched_through, 0);
+
+        // With an honest peer in the session, its blocks are what counts.
+        let (mut server, mut seen) = gap_server(&[(liar, 3_001), (honest, 3_000)]).await;
+        let peers = [
+            (liar, Serves::Chain(withheld)),
+            (honest, Serves::Chain(chain)),
+        ];
+        run_lean_session(&mut server, &peers).await;
+        assert_eq!(forwarded_slots(&mut seen), (1..=3_000).collect::<Vec<_>>());
+        assert_eq!(server.peer_heads.failure_streak(&honest), 0);
+    }
+
+    /// A parent this node has, but inside the slots answered empty, is a
+    /// contradiction too.
+    #[tokio::test]
+    async fn a_parent_inside_the_gap_does_not_prove_it_empty() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = gap_server(&[(peer, 2_000)]).await;
+        let inside = signed_block(500, server.store.head().expect("a head"));
+        let parent = inside.message.hash_tree_root();
+        // Handed over by a session since dropped, whose blocks never imported.
+        server.range_tail = Some(BatchBlock {
+            slot: 500,
+            root: parent,
+        });
+        let peers = [(peer, Serves::Chain(vec![signed_block(2_000, parent)]))];
+        run_lean_session(&mut server, &peers).await;
+        assert!(forwarded_slots(&mut seen).is_empty());
+        assert_eq!(server.peer_heads.failure_streak(&peer), 1);
+    }
+
+    /// Excusing an empty answer below the head a peer claims once let a liar
+    /// take a batch on every `Status` it sent, with nothing held against it.
+    /// Its place in the session is kept across a `Status`, and one that takes
+    /// its claim back is a failure.
+    #[tokio::test]
+    async fn a_status_does_not_reset_what_a_peer_answered_empty() {
+        let unknown = H256::repeat_byte(0x11);
+        let ours = |server: &P2PServer| server.store.head().expect("a head");
+        for taken_back in ["lowered", "held", "future"] {
+            let mut server = unconnected_server().await;
+            let liar = connected_peer(&mut server);
+            on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 5_000)).await;
+            take_lean_range_answer(&mut server, Vec::new(), liar, 1, 1_024).await;
+            on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 5_001)).await;
+            let state = server.range_sync_state.as_ref().expect("still running");
+            assert_eq!(state.empty_through(&liar), Some(1_024));
+            assert_eq!(server.peer_heads.failure_streak(&liar), 0);
+
+            let status = match taken_back {
+                "lowered" => lean_status_at(unknown, 1_000),
+                "held" => lean_status_at(ours(&server), 0),
+                _ => lean_status_at(unknown, crate::wall_clock_slot(&server.store) + 100),
+            };
+            on_lean_status_request(&mut server, liar, &status).await;
+            assert!(server.range_sync_state.is_none(), "{taken_back}");
+            assert_eq!(server.peer_heads.failure_streak(&liar), 1, "{taken_back}");
+            // Its next `Status` starts no session towards it.
+            on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 5_002)).await;
+            assert!(server.range_sync_state.is_none(), "{taken_back}");
+        }
+    }
+
+    /// Answering as slowly as it can, up to a head far above, would keep a
+    /// peer's claim counting towards the network head for the whole walk.
+    #[tokio::test]
+    async fn empty_answers_nothing_settles_are_a_failure_after_a_window() {
         let mut server = unconnected_server().await;
         let liar = connected_peer(&mut server);
         let unknown = H256::repeat_byte(0x11);
-        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 500)).await;
-        assert!(server.range_sync_state.is_some());
-        take_lean_range_answer(&mut server, Vec::new(), liar, 10, 20).await;
-        let wall = crate::wall_clock_slot(&server.store);
-        let interval = SyncThresholds::LEAN.status_refresh_slots;
-        assert!(server.peer_heads.range_cooling_down(&liar, wall, interval));
+        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 50_000)).await;
+        let window = SyncThresholds::LEAN.stall_window;
+        let first = crate::wall_clock_slot(&server.store);
+        let state = server.range_sync_state.as_mut().expect("running");
+        assert!(state.note_empty_answer(&liar, 1_024, first));
+        // A later answer does not start the window over.
+        assert!(state.note_empty_answer(&liar, 2_048, first + window));
+
+        server.expire_range_watermark(first + window);
+        assert_eq!(server.store.network_head(), Some(50_000));
+        server.expire_range_watermark(first + window + 1);
+        assert_eq!(server.store.network_head(), None);
         assert!(server.range_sync_state.is_none());
-        // Its next `Status` starts no session towards it.
-        on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 501)).await;
-        assert!(server.range_sync_state.is_none());
+        assert_eq!(server.peer_heads.failure_streak(&liar), 1);
+    }
+
+    /// The beacon wire: the empty answer comes in through its own handler, in
+    /// batches of [`MAX_REQUEST_BLOCKS_DENEB`].
+    #[tokio::test]
+    async fn beacon_range_sync_passes_a_gap_longer_than_a_batch() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+        server.range_sync_state = Some(RangeSyncState::new(10..401, peer, 400));
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
+        let chain = beacon_chain_at(&[10, 11, 400]);
+        let answer = |slots: std::ops::RangeInclusive<u64>| -> Vec<SignedBeaconBlock> {
+            chain
+                .iter()
+                .filter(|block| slots.contains(&block.slot()))
+                .cloned()
+                .collect()
+        };
+
+        let blocks = answer(10..=137);
+        let checked = range_chain_check(&blocks);
+        take_checked_beacon_range_answer(&mut server, peer, session, blocks, 10, 137, 2, checked)
+            .await;
+        server
+            .range_sync_state
+            .as_mut()
+            .expect("running")
+            .envelopes_pending = false;
+        for (start, end) in [(138, 265), (266, 393)] {
+            handle_beacon_blocks_by_range_response(
+                &mut server,
+                peer,
+                answer(start..=end),
+                start,
+                end,
+                session,
+                &ctx,
+            )
+            .await;
+            let state = server.range_sync_state.as_mut().expect("still running");
+            assert_eq!(state.empty_through(&peer), Some(end));
+            assert_eq!(state.current_range.start, 138, "only blocks move it");
+            state.in_flight = false;
+            let (_, next) = state.next_batch().expect("a batch");
+            assert_eq!(next.start, end + 1);
+        }
+        let blocks = answer(394..=400);
+        let checked = range_chain_check(&blocks);
+        take_checked_beacon_range_answer(&mut server, peer, session, blocks, 394, 400, 1, checked)
+            .await;
+
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 400]);
+        assert_eq!(server.range_fetched_through, 400);
+        assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+    }
+
+    #[tokio::test]
+    async fn beacon_blocks_that_do_not_link_below_the_gap_are_refused() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+        let mut state = RangeSyncState::new(10..401, peer, 400);
+        assert!(state.note_empty_answer(&peer, 137, 0));
+        let session = Some(state.id);
+        server.range_sync_state = Some(state);
+        // Its parent is a block this node has never seen.
+        let blocks = beacon_chain_at(&[200]);
+        let checked = range_chain_check(&blocks);
+        let next_batch = take_checked_beacon_range_answer(
+            &mut server,
+            peer,
+            session,
+            blocks,
+            138,
+            265,
+            1,
+            checked,
+        )
+        .await;
+        assert!(!next_batch, "its only peer failed");
+        assert!(forwarded_slots(&mut seen).is_empty());
+        assert_eq!(server.peer_heads.failure_streak(&peer), 1);
+        assert_eq!(server.range_fetched_through, 0);
+    }
+
+    /// The columns of a span are asked for once, with the first request for
+    /// its blocks, not again with every peer asked for the same slots.
+    #[tokio::test]
+    async fn a_gap_asked_of_several_peers_asks_for_its_columns_once() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let columns: Vec<u64> = (0..128).collect();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let custody = Some(columns);
+        let mut server = beacon_server_with(&[(first, custody.clone()), (second, custody)]).await;
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let crate::Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.config = config;
+        wire.custody_columns = vec![5];
+        let mut state = RangeSyncState::new(1..1_001, first, 1_000);
+        state.merge_peer(second, 1_000, 1_001);
+        let session = Some(state.id);
+        server.range_sync_state = Some(state);
+        let column_requests = |server: &P2PServer| {
+            server
+                .outbound_requests
+                .values()
+                .filter(|kind| matches!(kind, PendingRequestKind::ColumnRange { .. }))
+                .count()
+        };
+        request_next_beacon_range_batch(&mut server, &ctx).await;
+        let once = column_requests(&server);
+        assert!(once > 0);
+        let (asked, _) = batch_in_flight(&mut server).expect("in flight");
+        handle_beacon_blocks_by_range_response(
+            &mut server,
+            asked,
+            Vec::new(),
+            1,
+            128,
+            session,
+            &ctx,
+        )
+        .await;
+        let (other, batch) = batch_in_flight(&mut server).expect("in flight");
+        assert_ne!(other, asked, "the same slots, of the other peer");
+        assert_eq!(batch.start, 1);
+        assert_eq!(column_requests(&server), once);
     }
 
     #[tokio::test]
