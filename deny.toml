@@ -5,6 +5,7 @@
 #   cargo deny --locked check
 #   cargo deny --locked --manifest-path tooling/event-monitor/Cargo.toml check
 #   cargo deny --locked --manifest-path tooling/heap-profile/Cargo.toml check
+#   cargo deny --locked --manifest-path tooling/live-dashboard/Cargo.toml check
 #   cargo deny --locked --manifest-path fuzz/Cargo.toml check
 
 [graph]

@@ -1,0 +1,22 @@
+# live-dashboard configuration. Copy to config.toml and edit.
+
+listen = "127.0.0.1:8090"     # address the dashboard is served on
+static_dir = "web"            # frontend directory, relative to where it is run
+
+# The ethlambda node the Slots, Peers, Gossip and Data flow panes follow.
+[node]
+name = "my-node"
+api_url = "http://127.0.0.1:5052"        # Beacon API
+metrics_url = "http://127.0.0.1:5054"    # metrics server
+metrics_interval_ms = 200                # one read cost our node 0.75 ms of CPU
+
+# Optional: the Compare pane. Reads two clients' series, told apart by their
+# `client` label, from a Prometheus scraping the same exporters on both hosts.
+# Without this section the pane is hidden.
+[compare]
+prometheus_url = "http://127.0.0.1:9090"
+clients = ["ethlambda", "silver"]        # the first must be the node above
+api_url = "http://10.0.0.2:5052"         # optional: the other client's Beacon API
+telemetry_listen = "127.0.0.1:9900"      # optional: where silver_telemetry sends its feed
+# Shown above the comparison. Say only what is true of the two hosts.
+setup = "Two mainnet nodes on identical machines, each with its own ethrex execution client and no validators."

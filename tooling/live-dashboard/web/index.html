@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ethlambda live</title>
+<meta name="description" content="A live ethlambda beacon node: every block it imports, its peers, its gossip, its data flow, and how it compares with Silver.">
+<link rel="icon" href="logo.png">
+<link rel="stylesheet" href="vendor/uPlot.min.css">
+<link rel="stylesheet" href="style.css">
+<script>
+  // Before first paint, so a saved light theme never flashes dark.
+  try { if (localStorage.getItem('theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}
+</script>
+<script src="vendor/uPlot.iife.min.js" defer></script>
+</head>
+<body>
+<header>
+  <h1><a href="#home"><span>lambdaclass</span> / ethlambda</a></h1>
+  <nav id="nav" aria-label="Panes"></nav>
+  <span id="status" role="status" class="down">connecting</span>
+  <button id="theme" type="button" title="Switch theme"></button>
+</header>
+<main id="pane"></main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
