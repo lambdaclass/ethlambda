@@ -30,7 +30,7 @@
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut, Index, IndexMut};
 
-use libssz::{DecodeError, SszDecode, SszEncode, decode_list_with_max};
+use libssz::{DecodeError, SszDecode, SszEncode, decode_list_with_max, decode_vector};
 use libssz_merkle::{
     HashTreeRoot, Node, Sha256Hasher, merkleize, merkleize_progressive, mix_in_length, pack,
     pack_bits,
@@ -39,6 +39,9 @@ use libssz_types::{IndexError, TypeError};
 use smallvec::SmallVec;
 
 use crate::beacon::preset::Length;
+
+/// Bytes in one SSZ Merkle chunk.
+const BYTES_PER_CHUNK: usize = crate::primitives::HASH_SIZE;
 
 /// A bitfield's bytes, inline up to 512 bits like libssz's own bitfields, so
 /// decoding or cloning an attestation's committee or aggregation bits does not
@@ -381,15 +384,8 @@ impl<T: SszDecode, L: Length> SszDecode for PresetVector<T, L> {
     }
 
     fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let items = Vec::<T>::from_ssz_bytes(bytes)?;
-        if items.len() != L::get() {
-            return Err(DecodeError::InvalidFixedLength {
-                expected: L::get(),
-                got: items.len(),
-            });
-        }
         Ok(Self {
-            items,
+            items: decode_vector(bytes, L::get())?,
             length: PhantomData,
         })
     }
@@ -415,7 +411,8 @@ fn merkleize_elements<T: HashTreeRoot + SszEncode>(
             item.ssz_append(&mut serialized);
         }
         let chunks = pack(&serialized);
-        let max_chunks = (limit * T::fixed_size()).div_ceil(32);
+        let per_chunk = BYTES_PER_CHUNK / T::fixed_size();
+        let max_chunks = limit.div_ceil(per_chunk);
         merkleize(hasher, &chunks, Some(max_chunks))
     } else {
         let roots: Vec<Node> = items
@@ -596,7 +593,11 @@ impl<L: Length> SszDecode for PresetBitlist<L> {
 impl<L: Length> HashTreeRoot for PresetBitlist<L> {
     fn hash_tree_root(&self, hasher: &impl Sha256Hasher) -> Node {
         let chunks = pack_bits(&self.bytes, self.len);
-        let root = merkleize(hasher, &chunks, Some(L::get().div_ceil(256)));
+        let root = merkleize(
+            hasher,
+            &chunks,
+            Some(L::get().div_ceil(8 * BYTES_PER_CHUNK)),
+        );
         mix_in_length(hasher, &root, self.len)
     }
 }
@@ -710,7 +711,11 @@ impl<L: Length> SszDecode for PresetBitvector<L> {
 impl<L: Length> HashTreeRoot for PresetBitvector<L> {
     fn hash_tree_root(&self, hasher: &impl Sha256Hasher) -> Node {
         let chunks = pack_bits(&self.bytes, L::get());
-        merkleize(hasher, &chunks, Some(L::get().div_ceil(256)))
+        merkleize(
+            hasher,
+            &chunks,
+            Some(L::get().div_ceil(8 * BYTES_PER_CHUNK)),
+        )
     }
 }
 
@@ -1006,5 +1011,19 @@ mod tests {
         assert!(Bits::with_length(5).is_err());
         assert!(Bits::from_ssz_bytes(&[0b0001_0000]).is_ok());
         assert!(Bits::from_ssz_bytes(&[0b0010_0000]).is_err());
+    }
+
+    #[test]
+    fn basic_chunk_count_matches_byte_ceiling_at_32_byte_chunks() {
+        for elem_size in [1usize, 2, 4, 8, 16, 32] {
+            let per_chunk = BYTES_PER_CHUNK / elem_size;
+            for limit in [0usize, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 100, 1024] {
+                assert_eq!(
+                    limit.div_ceil(per_chunk),
+                    (limit * elem_size).div_ceil(32),
+                    "elem_size {elem_size}, limit {limit}"
+                );
+            }
+        }
     }
 }

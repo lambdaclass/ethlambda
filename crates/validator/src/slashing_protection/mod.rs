@@ -48,7 +48,7 @@
 //!
 //! - **A restart.** The record outlives the process, in a SQLite database in
 //!   the validators directory; see [`database`] for how it is written and why
-//!   reading it fails closed. Up to v3.0.0-rc.3 it was a JSON file, which the
+//!   reading it fails closed. Up to v3.0.0-rc.4 it was a JSON file, which the
 //!   first start moves into the database, leaving in its place a marker those
 //!   releases refuse (see [`file`]), so a downgrade stops rather than signs
 //!   with no record.
@@ -610,7 +610,7 @@ impl std::fmt::Display for Refusal {
 struct Storage {
     /// The database's path, whether or not it exists yet.
     path: PathBuf,
-    /// The marker's path: where the record was kept up to v3.0.0-rc.3.
+    /// The marker's path: where the record was kept up to v3.0.0-rc.4.
     marker: PathBuf,
     /// `None` until the first write, for an offline open that found no
     /// database: an open that changes nothing creates nothing. `None` again
@@ -1000,7 +1000,9 @@ impl SlashingProtection {
                  Start once with --init-slashing-protection only once they have signed \
                  nothing anywhere for at least two epochs: stop the client that last ran \
                  them and wait. That rules out a double vote, not a surround of an older \
-                 vote; a key with a history should bring it",
+                 vote, so a key with a history should bring it instead: export it from the \
+                 client that ran the key and load it with `ethlambda slashing-protection \
+                 import`",
                 missing.len()
             )));
         }
@@ -1830,7 +1832,7 @@ mod tests {
         dir.join(database::FILE_NAME)
     }
 
-    /// Where the record was kept up to v3.0.0-rc.3, and the marker is now.
+    /// Where the record was kept up to v3.0.0-rc.4, and the marker is now.
     fn marker(dir: &Path) -> PathBuf {
         dir.join(file::MARKER_NAME)
     }

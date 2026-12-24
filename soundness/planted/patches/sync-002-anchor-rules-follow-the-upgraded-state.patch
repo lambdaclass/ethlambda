@@ -1,0 +1,16 @@
+# Planted bug: the anchor is recorded under its state's fork, so a block from before gloas gets gloas's timeliness and payload votes when its state was upgraded past it
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_accepts_a_state_upgraded_past_its_anchor_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..a75890a4 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1294,7 +1294,7 @@ pub fn get_forkchoice_store(
+     let anchor_root = anchor_block.message_hash_tree_root();
+     // The block's fork, which an upgraded state can be past: what the rules
+     // record for the anchor is about the block.
+-    let anchor_rules = ForkRules::of(anchor_block.fork_name());
++    let anchor_rules = ForkRules::of(anchor_state.fork_name());
+     let anchor_slot = anchor_block.slot();
+
+     // The specification asserts `anchor_block.state_root ==

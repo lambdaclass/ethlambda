@@ -16,7 +16,8 @@
 # Shared.
 #
 # `tests` groups test names by binary: `crate` is the package, `target` is
-# `lib` or `test:<file>`, and `names` are full paths inside that binary.
+# `lib`, `bin:<name>` or `test:<file>`, and `names` are full paths inside that
+# binary.
 # `covers` entries are tracked paths or globs (`*` within a segment, `**`
 # across segments).
 #
@@ -704,7 +705,8 @@ names = [
 # S1: peer lifecycle, connection admission and custody fairness. A connection
 # slot, a subnet and a column are held by peers that show they belong there,
 # not by ones that only claim to, and no one host or peer holds more than its
-# share.
+# share. What a custodian is asked for several blocks at once is bounded, and
+# settles each of them on its own.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1268,6 +1270,114 @@ names = [
     "req_resp::handlers::tests::three_empty_answers_cool_a_custodians_column",
 ]
 
+[[invariant]]
+id = "DA-004"
+milestone = "S1"
+chain = "beacon"
+status = "enforced"
+title = "Combined column requests stay bounded and settle each block on its own"
+summary = """
+What one step asks of one peer for however many blocks goes out as one
+`DataColumnsByRoot` request: the once-a-slot re-ask of held blocks and held
+envelopes, a replay's re-ask of its contested keys, and the retries due after
+one backoff. A request names each block once, whichever lookups asked about it,
+at most `MAX_REQUEST_BLOCKS_DENEB` (128) blocks, and asks for at most
+`NUMBER_OF_COLUMNS` (128) sidecars in all, each column once. An ask past the
+bound goes alone and takes no other block with it.
+
+Each block keeps its own lookup. An answer is judged whole, and a fault in it
+about any block, or a sidecar of a block the request did not name, fails every
+block named. One that is taken is split by block before anything is checked, so
+no block's column answers for another's, a block refused by the checks leaves
+the others as they were, and a block left out is an empty answer of its own. A
+request that fails, times out or is answered with an error fails every block it
+named whose lookup is still the one that asked. Lookups that settle together
+retry together only after the same backoff, and a shared retry passes over the
+ones that ended or were replaced.
+
+A request that never went out leaves nothing behind: its columns can be asked
+for again, an ask beyond a peer's custody is not spent, a peer sent nothing
+keeps its turn, and a lookup with nothing on the wire ends. A lookup that
+replaced the one that asked is not touched.
+"""
+covers = [
+    "crates/blockchain/src/beacon_columns.rs",
+    "crates/blockchain/src/beacon_envelope.rs",
+    "crates/blockchain/src/lib.rs",
+    "crates/net/p2p/src/beacon/coverage.rs",
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 29
+planted_patches = [
+    "da-004-answer-not-split-by-block.patch",
+    "da-004-block-named-twice-across-lookups.patch",
+    "da-004-failure-settles-the-first-block-only.patch",
+    "da-004-left-out-block-not-held-against-its-custodian.patch",
+    "da-004-lookup-with-nothing-sent-kept.patch",
+    "da-004-one-request-per-block.patch",
+    "da-004-one-step-asks-not-merged-by-block.patch",
+    "da-004-oversized-ask-wraps-the-sidecar-bound.patch",
+    "da-004-redrive-asks-block-by-block.patch",
+    "da-004-redrive-asks-envelopes-apart.patch",
+    "da-004-repeated-column-kept.patch",
+    "da-004-replay-asks-block-by-block.patch",
+    "da-004-request-blocks-unbounded.patch",
+    "da-004-request-sidecars-unbounded.patch",
+    "da-004-retries-not-grouped.patch",
+    "da-004-retries-share-the-first-backoff.patch",
+    "da-004-shared-retry-stops-at-an-ended-lookup.patch",
+    "da-004-stray-sidecar-dropped.patch",
+    "da-004-unsent-ask-beyond-custody-spent.patch",
+    "da-004-unsent-ask-taken-from-a-later-lookup.patch",
+    "da-004-unsent-columns-stay-asked.patch",
+    "da-004-unsent-turn-kept.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/ReqResp/Validity.lean#isValidDataColumnSidecarsByRootResponse",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::coverage::tests::a_turn_given_back_leaves_the_peer_where_it_stood",
+    "req_resp::handlers::tests::a_block_whose_columns_fill_a_request_goes_alone",
+    "req_resp::handlers::tests::a_column_named_over_and_over_is_asked_for_once",
+    "req_resp::handlers::tests::a_combined_answer_settles_each_block_on_its_own_share",
+    "req_resp::handlers::tests::a_combined_answer_the_request_does_not_allow_fails_every_block_it_named",
+    "req_resp::handlers::tests::a_combined_answer_with_its_columns_swapped_delivers_neither",
+    "req_resp::handlers::tests::a_combined_request_that_fails_fails_every_block_it_named",
+    "req_resp::handlers::tests::a_lookup_none_of_whose_requests_went_out_ends",
+    "req_resp::handlers::tests::a_peer_is_asked_about_a_block_once_whatever_lookups_asked",
+    "req_resp::handlers::tests::a_peers_asks_for_several_blocks_go_in_one_request",
+    "req_resp::handlers::tests::a_request_asks_for_at_most_one_blocks_worth_of_sidecars",
+    "req_resp::handlers::tests::a_request_names_at_most_max_request_blocks_deneb_blocks",
+    "req_resp::handlers::tests::a_shared_retry_passes_over_lookups_that_ended_or_were_replaced",
+    "req_resp::handlers::tests::an_answer_is_split_by_the_block_each_sidecar_names",
+    "req_resp::handlers::tests::an_ask_no_identifier_can_carry_ends_its_lookup_alone",
+    "req_resp::handlers::tests::an_invalid_sidecar_writes_its_sender_off_for_its_own_block_only",
+    "req_resp::handlers::tests::an_unsent_ask_is_not_taken_back_from_a_later_lookup",
+    "req_resp::handlers::tests::lookups_that_fail_together_retry_together_only_after_the_same_backoff",
+    "req_resp::handlers::tests::one_block_asked_about_thrice_in_one_step_is_one_lookup",
+    "req_resp::handlers::tests::one_blocks_column_never_answers_for_another_blocks",
+    "req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone",
+    "req_resp::handlers::tests::retries_due_together_are_asked_in_one_request_per_peer",
+    "req_resp::handlers::tests::two_asks_of_one_peer_about_one_block_are_one_identifier",
+    "tests::a_lone_ask_goes_out_at_once_in_a_request_of_its_own",
+    "tests::held_roots_re_asked_together_cost_each_peer_one_request",
+    "tests::one_root_twice_in_one_batch_is_one_lookup_asked_once",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_columns::tests::one_replay_asks_for_every_contested_key_in_one_message",
+    "beacon_envelope::tests::the_tick_asks_for_held_blocks_and_held_envelopes_in_one_message",
+    "tests::the_tick_asks_for_every_held_block_in_one_message",
+]
+
 # ---------------------------------------------------------------------------
 # S2: light client and rewards correctness, and the gossip paths S0 left out.
 # What the Beacon API derives from consensus state (light client proofs and
@@ -1279,7 +1389,10 @@ names = [
 # matches what the network was given. What finality prunes never takes what
 # the node must still serve. A network's gloas schedule is the one it names,
 # never mainnet's. What this node asks of a peer stays within the
-# specification's limit on concurrent requests.
+# specification's limit on concurrent requests. An anchor state and an exported
+# finalized state keep the header root the state transition gives them, a beacon
+# anchor is written whole or not at all, and damaged lean state rows are an
+# error.
 # ---------------------------------------------------------------------------
 
 [[invariant]]
@@ -1647,9 +1760,11 @@ columns ascending and once each. A refused answer is dropped, and its columns
 are left to the by-root path.
 
 A `DataColumnSidecarsByRoot` answer holds at most as many sidecars as columns
-asked for, each of the block and a column asked for, and none twice. A refused
-one fails its request: its columns are free to ask of another peer, and its
-sender is not asked again in that lookup.
+asked for over all the blocks its request names, each of one of those blocks and
+of a column asked for of that block, and none twice. A refused one fails its
+request, whichever block the fault is about: the columns of every block it named
+are free to ask of another peer, and its sender is not asked again in those
+lookups (what else a request for several blocks is held to is `DA-004`).
 
 An `ExecutionPayloadEnvelopesByRoot` answer holds at most one envelope per root
 asked, each of a block asked for, and none twice; a refused one spends an
@@ -2185,4 +2300,272 @@ names = [
     "beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork",
     "beacon::proposal::tests::a_gloas_block_carrying_an_attester_slashing_is_refused_unpublished_under_eip_8560",
     "beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block",
+]
+
+[[invariant]]
+id = "SYNC-002"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Anchor pairing and finalized state export preserve canonical header roots"
+summary = """
+A state leaves `latest_block_header.state_root` zero for the rest of its
+block's slot, and `process_slot` fills in the block's post-state root once the
+slot moves on. A beacon anchor is held to that by both checks it passes:
+`verify_beacon_anchor_pairing`, for a pair a checkpoint provider serves, and
+`get_forkchoice_store`, for every anchor. At the block's own slot the root is
+always recomputed from the state with that field zeroed, never read from it, so
+a state whose other fields were changed is refused even when its header caches
+the block's authentic root, and one caching its own real root is accepted. Past
+that slot the header's historical root is used unchanged, and a zero one is
+refused, whatever the block commits to. A header ahead of its state is refused.
+Both checks refuse a lean state or block, and forks that differ unless the
+state was upgraded over the empty slots past its block: the state later than
+the block, on a later fork, and each on the fork the schedule gives its slot.
+The anchor is then recorded under its block's fork.
+
+`get_forkchoice_store` checks everything before it touches the backend, the
+anchor's genesis and clock fitting in milliseconds included, and
+`Store::init_beacon_anchor` writes the metadata, block, state and indexes in one
+batch: a refused anchor or a write the backend fails is an error, not a panic,
+and leaves the backend's rows as they were. Startup reports a refused write, a
+time that does not fit and a pair that does not match as three errors.
+
+A lean anchor state pairs with a block at its own slot alone
+(`anchor_pair_is_consistent`): one that has moved past its block is refused
+whatever root its header holds, a zero one beside a block that commits to the
+advanced state included.
+
+Lean's `GET /lean/v0/states/finalized` serves the finalized state in the same
+form: it clears `latest_block_header.state_root` only when `state.slot ==
+state.latest_block_header.slot`, and serves the historical root of a state past
+its block as stored. A finalized state the store does not hold is a `404`. One
+that cannot be read, is not a lean state, has a header ahead of it or is past
+its block with a zero root is a `500`, never a panic. So is one stored under a
+header, its own or that of a block it is rebuilt from, that does not hash to the
+root it is kept under. So is one whose stored snapshot is another block's, any
+field of its `latest_block_header` differing from the header stored for the block
+it is under, or is no state of that block: before its slot, past it with a zero
+`state_root`, or of a block whose own `state_root` is zero. A `state_root` still
+zero at the block's own slot is allowed in a snapshot that hashes to the one the
+block commits to, which is filled in before the state is cached or returned: a
+child's diff is based on the root that header hashes to, and the state writer
+panics on a wrong one. And so is one whose stored diffs do not add up to a state:
+a diff whose slot or `base_root` is not its block header's slot and
+`parent_root`, a diff of a block whose header has a zero `state_root`, a snapshot
+below them that is another block's or at another slot than its block's, blocks
+that do not go down in slot along the `base_root` links, and a history past
+`HISTORICAL_ROOTS_LIMIT`, refused before anything is allocated for it and before
+the walk reads further back. Links that form a cycle are links between headers
+that cannot all hash to their roots. A block with a header and no state row, as
+one waiting for its parent, has no state whatever root its header names: that is
+a peer's word, and no damaged row.
+
+The state writer writes the first child of a lean state past its own block as a
+snapshot with no diff. The child's history grew from that block's slot, so a diff
+over the advanced state would not hold it, and planning one panics.
+"""
+covers = [
+    "bin/ethlambda/src/checkpoint_sync.rs",
+    "bin/ethlambda/src/main.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/common/types/src/beacon/config.rs",
+    "crates/common/types/src/state.rs",
+    "crates/net/rpc/src/base.rs",
+    "crates/storage/src/state_diff.rs",
+    "crates/storage/src/state_writer.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 54
+planted_patches = [
+    "sync-002-same-slot-anchor-trusts-cached-header-root.patch",
+    "sync-002-advanced-anchor-accepts-zero-header-root.patch",
+    "sync-002-header-ahead-of-state-accepted-in-pairing.patch",
+    "sync-002-forkchoice-store-accepts-header-ahead.patch",
+    "sync-002-forkchoice-store-accepts-zero-historical-root.patch",
+    "sync-002-forkchoice-store-panics-on-a-lean-anchor.patch",
+    "sync-002-anchor-forks-must-be-equal.patch",
+    "sync-002-cross-fork-anchor-ignores-the-schedule.patch",
+    "sync-002-anchor-rules-follow-the-upgraded-state.patch",
+    "sync-002-forkchoice-store-saturates-its-clock.patch",
+    "sync-002-beacon-anchor-written-in-two-batches.patch",
+    "sync-002-beacon-anchor-write-failure-panics.patch",
+    "sync-002-lean-anchor-pairing-accepts-advanced-state.patch",
+    "sync-002-lean-finalized-state-clears-historical-root.patch",
+    "sync-002-lean-finalized-state-exports-inconsistent-header.patch",
+    "sync-002-lean-header-root-mismatch-accepted.patch",
+    "sync-002-lean-snapshot-skips-header-slot-check.patch",
+    "sync-002-lean-diff-base-skips-header-check.patch",
+    "sync-002-lean-diff-ignores-header-parent-or-slot.patch",
+    "sync-002-lean-diff-walk-accepts-a-base-not-older.patch",
+    "sync-002-lean-diff-history-grows-unchecked.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/Transition/StateTransition.lean#processSlot",
+    "EthLib/Consensus/Transition/Block.lean#processBlockHeader",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "checkpoint_sync::tests::an_exact_anchor_pair_passes_pairing",
+    "checkpoint_sync::tests::a_state_advanced_past_its_block_still_passes_pairing",
+    "checkpoint_sync::tests::a_same_slot_state_with_its_real_root_cached_still_passes_pairing",
+    "checkpoint_sync::tests::a_same_slot_state_carrying_the_authentic_root_but_altered_is_rejected",
+    "checkpoint_sync::tests::a_state_past_its_block_with_an_unfilled_header_root_is_rejected",
+    "checkpoint_sync::tests::a_header_ahead_of_its_state_is_rejected_in_pairing",
+    "checkpoint_sync::tests::a_block_the_state_does_not_name_is_rejected",
+    "checkpoint_sync::tests::a_state_upgraded_past_its_block_passes_pairing",
+    "checkpoint_sync::tests::a_cross_fork_pair_the_schedule_does_not_explain_is_rejected",
+    "checkpoint_sync::tests::a_fork_mismatch_between_state_and_block_is_rejected",
+    "checkpoint_sync::tests::a_lean_anchor_is_rejected_in_pairing",
+    "tests::anchor_store_error_tells_a_write_a_clock_and_a_pairing_apart",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_an_exact_anchor_pair",
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_a_state_advanced_past_its_anchor_block",
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_a_same_slot_state_caching_its_real_root",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_an_altered_same_slot_state_caching_the_authentic_root",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_an_advanced_state_with_an_unfilled_header_root",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_a_header_ahead_of_its_state",
+    "beacon::fork_choice::tests::get_forkchoice_store_rejects_a_block_the_state_does_not_name",
+    "beacon::fork_choice::tests::get_forkchoice_store_refuses_a_lean_anchor",
+    "beacon::fork_choice::tests::get_forkchoice_store_accepts_a_state_upgraded_past_its_anchor_block",
+    "beacon::fork_choice::tests::get_forkchoice_store_refuses_forks_the_schedule_does_not_explain",
+    "beacon::fork_choice::tests::get_forkchoice_store_refuses_a_time_past_the_millisecond_range",
+    "beacon::fork_choice::tests::get_forkchoice_store_writes_the_whole_anchor_or_nothing",
+    "beacon::fork_choice::tests::get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-types"
+target = "lib"
+names = [
+    "beacon::config::tests::genesis_time_ms_saturates_past_the_millisecond_range",
+    "state::tests::an_anchor_pair_is_refused_when_the_state_is_not_at_its_blocks_slot",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "state_diff::tests::reconstruct_refuses_a_slot_that_does_not_advance",
+    "state_diff::tests::reconstruct_bounds_the_history_before_allocating_it",
+    "state_writer::tests::a_lean_walk_ends_at_the_history_limit",
+    "state_writer::tests::a_lean_walk_ends_at_a_block_that_is_not_older",
+    "state_writer::tests::a_lean_walk_refuses_a_base_that_does_not_fit_its_block",
+    "state_writer::tests::a_lean_walk_refuses_a_base_with_another_blocks_header",
+    "state_writer::tests::a_lean_snapshot_is_held_to_every_field_of_its_blocks_header",
+    "state_writer::tests::a_lean_snapshot_its_block_cannot_have_is_refused_before_it_is_cached",
+    "state_writer::tests::a_lean_header_that_does_not_hash_to_its_root_is_refused",
+    "state_writer::tests::a_lean_header_with_no_state_root_is_refused_on_every_diff_hop",
+    "state_writer::tests::a_child_is_written_over_a_snapshot_stored_with_no_root_in_its_header",
+    "state_writer::tests::the_first_child_of_an_advanced_snapshot_is_written_as_a_snapshot",
+    "store::tests::an_anchor_batch_writes_the_rows_the_separate_writers_do",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "tests::test_get_latest_finalized_state",
+    "tests::test_get_latest_finalized_state_past_its_block_keeps_the_header_root",
+    "tests::test_get_latest_finalized_state_with_an_inconsistent_header_is_a_500",
+    "tests::test_get_latest_finalized_state_missing_from_the_store_is_a_404",
+    "tests::test_get_latest_finalized_state_that_fails_to_read_is_a_500",
+    "tests::test_get_latest_finalized_state_that_is_not_lean_is_a_500",
+    "tests::test_get_latest_finalized_state_over_the_snapshot_of_another_block_is_a_500",
+    "tests::test_get_latest_finalized_state_over_the_snapshot_of_a_sibling_block_is_a_500",
+    "tests::test_get_latest_finalized_state_is_rebuilt_from_its_diffs",
+    "tests::test_get_latest_finalized_state_over_a_diff_that_skips_its_parent_is_a_500",
+    "tests::test_get_latest_finalized_state_over_a_diff_at_another_slot_is_a_500",
+    "tests::test_get_latest_finalized_state_over_a_diff_at_an_impossible_slot_is_a_500",
+    "tests::test_get_latest_finalized_state_over_a_header_that_is_not_its_blocks_is_a_500",
+    "tests::test_get_latest_finalized_state_over_cyclic_diffs_is_a_500",
+]
+
+[[invariant]]
+id = "STORE-003"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Import finds a known block without a disk read for a new one"
+summary = """
+Import skips a block whose post-state it already holds, asking by the block's
+slot and root. The answer is `has_state`'s wherever a state can be: the cache,
+the write buffer, a diff or a snapshot, with a block stored without its state
+and a state without its block both answering no. A block with no state is
+answered from the state tables' keys, and its block row is never looked up. On
+disk a state counts only at the slot its block's own row names, and a read
+that fails, or a corrupt block row beside a state, is an error and never an
+answer.
+"""
+covers = [
+    "crates/blockchain/src/lib.rs",
+    "crates/blockchain/src/store.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 4
+planted_patches = [
+    "store-003-block-row-not-consulted.patch",
+    "store-003-block-row-read-first.patch",
+    "store-003-write-buffer-not-consulted.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::has_state_at_agrees_with_has_state",
+    "store::tests::has_state_at_finds_a_stored_state_only_at_its_blocks_slot",
+    "store::tests::has_state_at_never_looks_up_the_block_row_of_an_absent_state",
+    "store::tests::has_state_at_reports_a_corrupt_block_row_only_beside_a_state",
+]
+
+[[invariant]]
+id = "EVENT-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A head is announced early only when no verdict can change what it says"
+summary = """
+A head's events go out before its `forkchoiceUpdated` round trip only when the
+execution client already answered `VALID` for the payload that request names
+and no payload the store still tracks, nor the finalized block's record, is
+waiting for a verdict. Any other head is announced once the answer is applied,
+so its `execution_optimistic`, and that of a `finalized_checkpoint` sent with
+it, is what the answer leaves. A head is announced once either way. When a
+gloas head's payload arrives, or is refused after the head was announced with
+it, a `head_v2` for the same block says so.
+"""
+covers = [
+    "crates/blockchain/src/beacon_payloads.rs",
+    "crates/blockchain/src/events.rs",
+    "crates/blockchain/src/lib.rs",
+]
+min_executed = 7
+planted_patches = [
+    "event-001-announced-with-ancestors-undecided.patch",
+    "event-001-announced-without-a-verdict.patch",
+    "event-001-lost-payload-not-reported.patch",
+    "event-001-validated-head-waits.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "events::tests::a_full_head_that_lost_its_payload_is_reported_empty",
+    "events::tests::a_head_is_validated_only_with_nothing_below_it_undecided",
+    "events::tests::a_head_moves_events_read_a_full_heads_own_payload",
+    "events::tests::a_payload_arrival_reads_the_heads_own_payload",
+    "tests::a_head_announced_before_forkchoice_updated_is_not_repeated_after_it",
+    "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
+    "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]

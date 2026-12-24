@@ -280,6 +280,7 @@ mod tests {
             pubkey: pubkey(byte),
             status: status.to_string(),
             slashed,
+            withdrawal_prefix: None,
         }
     }
 

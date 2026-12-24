@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ethlambda_engine::{EngineClient, types::ClientVersionV1};
-use ethlambda_types::beacon::primitives::{Bytes32, H256};
+use ethlambda_types::beacon::primitives::Bytes32;
 use tracing::debug;
 
 /// A block's graffiti field is exactly this wide.
@@ -163,7 +163,7 @@ pub(crate) fn with_client_versions(
     }
     let start = text_len + separator;
     bytes[start..start + suffix.len()].copy_from_slice(suffix.as_bytes());
-    H256(bytes)
+    Bytes32::from(bytes)
 }
 
 /// The graffiti as text for a log line: the bytes before the trailing zeros,
@@ -233,7 +233,7 @@ mod tests {
     fn graffiti(text: &str) -> Bytes32 {
         let mut bytes = [0u8; GRAFFITI_BYTES];
         bytes[..text.len()].copy_from_slice(text.as_bytes());
-        H256(bytes)
+        Bytes32::from(bytes)
     }
 
     fn appended(text: &str, el: Option<&ClientVersionV1>) -> String {
@@ -335,14 +335,14 @@ mod tests {
     fn an_interior_zero_byte_is_kept() {
         let mut bytes = [0u8; GRAFFITI_BYTES];
         bytes[..3].copy_from_slice(b"a\0b");
-        let result = with_client_versions(H256(bytes), Some(&reth()), &ours());
+        let result = with_client_versions(Bytes32::from(bytes), Some(&reth()), &ours());
         assert_eq!(&result.0[..16], b"a\0b RH1a2bLA3c4d");
         assert!(result.0[16..].iter().all(|byte| *byte == 0));
     }
 
     #[test]
     fn full_graffiti_is_returned_unchanged() {
-        let full = H256([b'x'; GRAFFITI_BYTES]);
+        let full = Bytes32::from([b'x'; GRAFFITI_BYTES]);
         assert_eq!(with_client_versions(full, Some(&reth()), &ours()), full);
     }
 }

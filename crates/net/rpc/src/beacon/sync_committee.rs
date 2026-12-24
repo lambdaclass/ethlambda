@@ -95,7 +95,7 @@ use ethlambda_types::beacon::{
     },
     fork::ForkName,
     preset,
-    primitives::{Epoch, Root, Slot},
+    primitives::{Epoch, HASH_SIZE, Root, Slot},
     signing::compute_epoch_at_slot,
 };
 use futures_util::future::join_all;
@@ -526,10 +526,10 @@ async fn get_sync_committee_contribution(
     query: Result<Query<ContributionQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(query)) = query else {
-        return ApiError::BadRequest(
+        return ApiError::BadRequestDetail(format!(
             "slot, subcommittee_index and beacon_block_root are required: unsigned integers \
-             and a 32-byte hex root",
-        )
+             and a {HASH_SIZE}-byte hex root"
+        ))
         .into_response();
     };
     if query.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {

@@ -188,7 +188,7 @@ anything that does not advance past them.
   cleanly (a copy taken without the write-ahead log) stops the client at startup
   rather than being read as "nothing signed", or as older than it is. An
   exclusive `flock` on the validators directory itself, the one inode nothing
-  replaces or deletes, keeps a second process away from it. Up to v3.0.0-rc.3
+  replaces or deletes, keeps a second process away from it. Up to v3.0.0-rc.4
   the record was `slashing_protection.json`, an EIP-3076 minimal interchange;
   the first start of a later release moves it into the database and leaves in
   its place a marker those releases refuse. See `crate::slashing_protection`.
@@ -537,15 +537,32 @@ from the Beacon API, and no other way.
 
 ## `payload_present` is judged by the envelope's arrival time
 
-- **The specification:** a PTC member sets `payload_present` when it has
-  received the block's envelope by `get_payload_due_ms()` into the slot.
+- **The specification:** a PTC member sets `payload_present` when an envelope
+  for the block was seen before `get_payload_due_ms()` into the slot. It need
+  not check the payload's full validity, but the envelope must pass the
+  networking specification's checks.
 - **ethlambda:** `GET payload_attestation_data` compares the time the envelope
-  reached the node (`Store::beacon_envelope_seen_ms`, recorded by the chain
-  actor from the arrival time of the envelope, not the time it finished
-  verifying; the earliest arrival wins) with the slot's start plus
-  `get_payload_due_ms()`. An envelope held for its block or columns is
-  therefore judged by when it came, as the rule intends. The record lives in
-  memory only, pruned with the execution block hash cache.
+  reached the node (`Store::beacon_envelope_seen_ms`) with the slot's start
+  plus `get_payload_due_ms()` (`fork_choice::payload_due_ms_since_genesis`).
+  The chain actor records that time once the envelope's block is imported and
+  the envelope passes the gossip rules: it matches the bid, the builder signed
+  it, it fits the block's post-state, it carries no more transactions than the
+  parent payload's gas limit allows, and its payload hashes to its block hash
+  (recomputed by the node, since gossip validation queues an envelope whose
+  block it cannot judge yet before reaching these). That is where it parks for
+  its sampled columns, or else just before the execution client is asked about
+  it. Neither the columns (`blob_data_available` reports those) nor the
+  client's verdict holds the record back. An envelope that came before its
+  block is recorded when the block imports, still from its own arrival; held
+  copies are tried earliest first, and the earliest recorded arrival wins.
+  - An `INVALID` verdict after the record leaves it standing: the payload's
+    execution validity is not the committee's question. So does
+    `INVALID_BLOCK_HASH`: the node recomputed the block hash before recording,
+    so that answer is the client disagreeing with the gossip rule.
+  - Only an arrival before the deadline is recorded, since a later one answers
+    `false` as no record does. Range sync's envelopes skip the checks.
+  - The record lives in memory only, pruned with the execution block hash
+    cache.
 - **Consequence:** a restart forgets it. Only the slot in flight can be wrong
   (a member asked after a restart answers `payload_present = false` for an
   envelope that arrived before it), and the next slot's record starts fresh.
@@ -572,9 +589,9 @@ when the head lags a period boundary, from a copy advanced across it.
 `Store::update_checkpoints` is its only writer. That writer computes its delta
 by walking from the old head to the new one (`block_root_index_changes`,
 `crates/storage/src/store.rs`) and returns early when the two are the same
-root, which is exactly the situation at bootstrap: `Store::init_beacon` seeds
-`KEY_HEAD` with the anchor. `Store::index_beacon_anchor` writes the anchor's
-row at bootstrap now, but a directory bootstrapped before it existed has none.
+root, which is exactly the situation at bootstrap: `Store::init_beacon_anchor`
+seeds `KEY_HEAD` with the anchor. It writes the anchor's row as well now, but a
+directory bootstrapped by a build from before that has none.
 
 That slot is the one `checkpoint_sync.rs` asks a peer for immediately after
 reading that peer's finalized state, so a `404` there would make this node
@@ -1099,6 +1116,20 @@ contributions only.
   optimistic block (`require_validated` in `crates/net/rpc/src/beacon/ptc.rs`),
   so this matters against other implementations. A node that turns optimistic
   between its probe and the vote is not caught by the client.
+
+## The keymanager API keeps a deleted keystore's files
+
+- **The specification:** `DELETE /eth/v1/keystores` in the
+  [keymanager API](https://github.com/ethereum/keymanager-APIs) deletes the
+  keys it names from the client's storage.
+- **ethlambda:** the key is dropped from the running client and from
+  `validator_definitions.yml`, so a restart does not load it, and the answer
+  is `deleted` with the key's slashing-protection record. The keystore file and
+  its password file stay where they are.
+- **Why:** `deleted` means the client has stopped using the key, not that it
+  destroys an operator's key material on an HTTP call.
+- **What it means for tooling:** an operator moving a key to another machine
+  removes the two files by hand after the delete.
 
 ## The validator client's builder proposals
 

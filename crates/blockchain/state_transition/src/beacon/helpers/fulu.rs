@@ -59,7 +59,7 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Bytes32, Epoch, Slot, ValidatorIndex};
+use crate::beacon::primitives::{Bytes32, Epoch, HASH_SIZE, Slot, ValidatorIndex};
 
 use super::accessors::{get_active_validator_indices, get_current_epoch, get_seed};
 use super::electra::compute_proposer_index;
@@ -96,7 +96,7 @@ pub fn compute_proposer_indices(
 
     let mut proposer_indices = Vec::with_capacity(preset::slots_per_epoch() as usize);
     for offset in 0..preset::slots_per_epoch() {
-        let mut input = Vec::with_capacity(32 + 8);
+        let mut input = Vec::with_capacity(HASH_SIZE + 8);
         input.extend_from_slice(&seed.0);
         input.extend_from_slice(&(start_slot + offset).to_le_bytes());
         let slot_seed = hash(&input);

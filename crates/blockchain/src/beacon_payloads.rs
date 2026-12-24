@@ -42,6 +42,7 @@ use ethlambda_types::primitives::H256;
 use tracing::{debug, error, warn};
 
 use crate::BlockChainServer;
+use crate::events::head_node_is_optimistic;
 
 /// The bid a block carries: `Some` from gloas on, `None` for an earlier fork.
 /// Heze keeps gloas's bid, so both answer through the one accessor that names
@@ -144,6 +145,9 @@ pub(crate) struct ForkchoicePlan {
     /// Whether the head block is gloas or later, which selects
     /// `engine_forkchoiceUpdatedV4` (with custody columns) over V3.
     pub(crate) gloas: bool,
+    /// The head's payload status as `state`'s head hash was chosen by it.
+    /// `None` only for a pre-gloas head, whose hash does not depend on it.
+    pub(crate) payload_status: Option<PayloadStatus>,
 }
 
 /// Builds the `forkchoiceUpdated` payload for `head_root`.
@@ -162,8 +166,9 @@ pub(crate) struct ForkchoicePlan {
 pub(crate) fn forkchoice_plan(store: &Store, head_root: H256) -> Option<ForkchoicePlan> {
     let head_block = store.get_signed_block(&head_root).ok().flatten();
     let head_bid = head_block.as_ref().and_then(bid_of);
+    let payload_status = store.head_payload_status();
     let head_block_hash = match head_bid {
-        Some(bid) => match store.head_payload_status()? {
+        Some(bid) => match payload_status? {
             PayloadStatus::Full => bid.block_hash,
             PayloadStatus::Empty | PayloadStatus::Pending => bid.parent_block_hash,
         },
@@ -180,7 +185,45 @@ pub(crate) fn forkchoice_plan(store: &Store, head_root: H256) -> Option<Forkchoi
     Some(ForkchoicePlan {
         state,
         gloas: head_bid.is_some(),
+        payload_status,
     })
+}
+
+/// Whether `forkchoiceUpdated` has no verdict left to give: the execution
+/// client already answered `VALID` for the payload `plan` names as
+/// `head_root`'s, and nothing below it is waiting for a verdict either.
+///
+/// The second half matters from gloas on, where `newPayload`'s `VALID` settles
+/// one payload and leaves its ancestors to the `forkchoiceUpdated` answer
+/// ([`mark_payloads_validated`]). The finalized block can be among them, and
+/// its `finalized_checkpoint` event is sent once: announced before the answer
+/// it would keep an `execution_optimistic` the answer is about to clear. These
+/// are the checks `mark_payloads_validated` itself asks before it does
+/// nothing. An undecided payload on another branch also makes this `false`,
+/// which costs only the wait.
+///
+/// Asks for the recorded verdict and not only for the absence of an optimistic
+/// marker, which a head resumed from an older directory lacks without having
+/// been validated (`remark_unvalidated_head`). The optimistic reading is still
+/// asked, since it is what the head's events carry.
+pub(crate) fn head_is_validated(store: &Store, head_root: H256, plan: &ForkchoicePlan) -> bool {
+    if store.has_unvalidated_block_payloads()
+        || store.has_beacon_optimistic_roots()
+        || store.durable_verdicts_may_lag()
+    {
+        return false;
+    }
+    let holder = if plan.gloas {
+        payload_holder(store, head_root, plan.state.head_block_hash)
+    } else {
+        Some(head_root)
+    };
+    holder.is_some_and(|holder| {
+        matches!(
+            store.api_execution_verdict(&holder),
+            Ok(Some(ExecutionVerdict::Valid))
+        )
+    }) && !head_node_is_optimistic(store, head_root, plan.gloas, plan.payload_status)
 }
 
 /// The slot at or below which a block is final: the EL chain walks stop there.
@@ -780,7 +823,7 @@ fn drop_full_node(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use ethlambda_engine::PayloadStatusValue;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
     use ethlambda_types::beacon::fork_choice::FastConfirmationVariables;
@@ -1633,7 +1676,7 @@ mod tests {
     }
 
     /// An envelope whose fields are zero but for the block it fulfills.
-    fn zero_envelope(root: H256, slot: u64) -> gloas::SignedExecutionPayloadEnvelope {
+    pub(crate) fn zero_envelope(root: H256, slot: u64) -> gloas::SignedExecutionPayloadEnvelope {
         use ethlambda_types::beacon::preset;
         let payload = gloas::ExecutionPayload {
             parent_hash: Default::default(),

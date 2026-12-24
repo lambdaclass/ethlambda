@@ -7,7 +7,7 @@ A minimalist Ethereum client in Rust. One binary runs the **Beacon Chain** (`eth
 - **Search docs by symbol.** The larger pages run to thousands of lines and name code in backticks: `grep -rn 'get_admitted_block' docs/`, then read that section.
 - **Keep docs current.** Behaviour changes update their `docs/` page in the same PR. A new invariant goes in a comment at its definition and in the docs; add it here only if distant code can break it unnoticed. Nothing checks docs against code.
 - **Large files:** several sources (e.g. `crates/storage/src/store.rs`) run to many thousands of lines; search, then read by line range.
-- **`make lint` is the compile check.** Plain `cargo check`/`clippy` misses `include-ethrex` code, the `test = false` Lean spec tests and `ethlambda-storage` without `rocksdb`. `beacon-spec-tests` targets compile only under `make test-beacon*`.
+- **`make lint` is the compile check.** Plain `cargo check`/`clippy` misses the `test = false` Lean spec tests and `ethlambda-storage` without `rocksdb`. `beacon-spec-tests` targets compile only under `make test-beacon*`.
 - **Dependencies:** `make update UPDATE_ARGS="-p <crate>"`, then `make cooldown-check`; plain `cargo update` / stable `cargo add` bypass the 14-day cooldown. Justify new crates in the PR.
 - **Commits must be signed.** See `CONTRIBUTING.md`.
 
@@ -15,9 +15,9 @@ A minimalist Ethereum client in Rust. One binary runs the **Beacon Chain** (`eth
 
 ```bash
 make fmt                                       # cargo fmt --all
-make lint                                      # clippy -D warnings, several feature sets + inert-paths-check + prost-limit-check
+make lint                                      # clippy -D warnings, several feature sets + inert-paths-check + prost-limit-check + git-deps-check
 cargo test -p <crate> --profile release-fast   # while iterating (storage backend: --features rocksdb)
-make test                                      # test-consensus + test-node + test-ethrex; downloads fixtures
+make test                                      # test-consensus + test-node; downloads fixtures
 make test-beacon                               # Beacon spec tests, both presets; downloads fixtures
 make docs                                      # mdBook; checks links only after `make docs-deps`
 ```
@@ -37,7 +37,7 @@ Tests need `--profile release-fast`: unoptimised signature verification and aggr
 - **No DB migrations.** A `DB_VERSION` bump strands every data directory; prefer additive `Metadata` rows (`CONFIG_ROWS`).
 - **Iterate beacon state lists.** Use `iter_validators()`, `iter_balances()`, `ParticipationRef::iter`, `iter_cow`/`try_update_each`; `validator(i)` in a loop is a tree descent per element.
 - **Builds and tests never read inert paths** (`docs/**`, `**/*.md`, `.claude/**`, ...; list in `.github/actions/detect-changes/action.yml`), since CI skips PRs touching only those. `make inert-paths-check` sees only `include_str!`/`include_bytes!`, so a change adding a run-time or `build.rs` read takes that path off the list.
-- **Pinned dependencies** (`leanvm`, `libssz*`, `ethrex`): read `docs/development.md#pinned-dependencies` first.
+- **Pinned dependencies** (`leanvm`, `libssz*`, `ethrex`, `rusqlite`): read `docs/development.md#pinned-dependencies` first.
 
 ## Conventions
 
@@ -66,7 +66,7 @@ Full layout: `docs/development.md#codebase-structure`. Non-obvious:
 | Beacon types, presets, STF, fork choice, Gloas, Heze, PQ (Izar), FCR | `beacon_stf.md` |
 | Gossip, req/resp, scoring, columns, custody | `beacon_wire.md` |
 | Discovery, ENR, connection limits | `discovery.md` |
-| Engine API, embedded ethrex | `beacon_engine.md`, `ethrex.md` |
+| Engine API | `beacon_engine.md` |
 | CLI, networks, validator client, `keygen` | `cli.md`, `keygen.md` |
 | HTTP APIs, fork choice visualization | `rpc.md`, `fork_choice_visualization.md` |
 | Storage, pruning, `DB_VERSION` | `data_storage.md` |

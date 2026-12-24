@@ -180,7 +180,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 
 ### `GET /lean/v0/states/finalized`
 
-SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`), served in its canonical post-state representation through `BeaconState::to_canonical_ssz` without cloning the state. The encoding zeros `latest_block_header.state_root` only while `state.slot == latest_block_header.slot`, so checkpoint-sync peers reconstruct the state root committed to by the block. When `state.slot > latest_block_header.slot`, the root filled by `process_slot` is part of the canonical state and is preserved. See [Checkpoint Sync](./checkpoint_sync.md).
+SSZ-encoded `State` at the latest finalized checkpoint (`Content-Type: application/octet-stream`). The served state has its `latest_block_header.state_root` zeroed only when `state.slot == state.latest_block_header.slot`. Once the state has advanced past the header's slot, the historical root is preserved. This matches the canonical state the state transition produces, so checkpoint-sync peers reconstruct an identical state root. Returns `404` when the store holds no state for the finalized checkpoint, and `500` when reading it fails, it is not a lean state, or its header is one the state transition never produces: ahead of the state, or behind it with no root filled in. See [Checkpoint Sync](./checkpoint_sync.md).
 
 ### `GET /lean/v0/blocks/finalized`
 
@@ -1312,8 +1312,10 @@ Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
   `400`, and a node that is syncing answers `503`, as does one run without an
   execution client or whose block has an unvalidated execution payload behind
   it (the same rule as attestation data). `payload_present` is whether
-  the block's envelope reached this node before the slot's start plus
-  `PAYLOAD_DUE_BPS` of it, judged by arrival time (see
+  an envelope for the block that passes the gossip rules reached this node
+  before the slot's start plus `PAYLOAD_DUE_BPS` of it, judged by arrival time,
+  whether or not its columns or the execution client's verdict have come in
+  since (see
   [Spec Deviations](./spec_deviations.md#payload_present-is-judged-by-the-envelopes-arrival-time)).
   `blob_data_available` is true when the bid commits to no blobs, the payload is
   verified, or every column this node custodies for the block is stored.
@@ -2258,7 +2260,7 @@ these are ever sent:
 | Event | Payload | Emitted when |
 |-------|---------|--------------|
 | `head` | `{"slot":"10", "block":"0x…", "state":"0x…", "epoch_transition":false, "previous_duty_dependent_root":"0x…", "current_duty_dependent_root":"0x…", "execution_optimistic":false}` | The head changed, and is within 32 slots of the wall clock. Deprecated by the specification in favour of `head_v2`, and still emitted |
-| `head_v2` | `{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}` | Right after every `head` (before gloas too, with `payload_status` `full`), and a second time for the same block when its payload status goes from empty to full. `version` is the head state's fork |
+| `head_v2` | `{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}` | Right after every `head` (before gloas too, with `payload_status` `full`), and again for the same block when its payload status goes from empty to full, or from full back to empty (the execution client refused the payload). `version` is the head state's fork |
 | `block` | `{"slot":"10", "block":"0x…", "execution_optimistic":false}`; from gloas on also `"builder_index":"42", "block_hash":"0x…"` (the block's bid's), absent before | A block is imported |
 | `block_gossip` | `{"slot":"10", "block":"0x…"}` | A block passed gossip validation, or was published through `POST /eth/v2/beacon/blocks` |
 | `finalized_checkpoint` | `{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}` | The finalized checkpoint advanced |
@@ -2318,6 +2320,14 @@ How head and finality events behave:
   `chain_reorg` and `finalized_checkpoint` are not gated.
 - **Order:** each `block` as it imports, then `chain_reorg`, `head`, `head_v2`,
   `finalized_checkpoint`.
+- **Not held for `forkchoiceUpdated`.** A head whose payload the execution
+  client already answered `VALID` for, with no payload before it still waiting
+  for a verdict, is reported before the node sends it `forkchoiceUpdated`, so
+  the execution client may not have made it its own head yet. Any other head is
+  reported once that call returns, with the `execution_optimistic` its answer
+  leaves. An `INVALID` answer moves the head back, reported as any other head
+  change, or takes a gloas head's payload away, reported as a `head_v2` with
+  `payload_status` `empty`.
 - `epoch_transition` is whether the head's epoch is later than the previous
   head's. The dependent roots follow the specification, with the genesis block
   root on underflow (epochs 0 and 1).

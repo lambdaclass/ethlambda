@@ -26,7 +26,7 @@ use super::constants::{
     XMSS_SIGNATURE_SIZE,
 };
 use super::serde_helpers::HexPrefixed;
-pub use crate::primitives::{H256, HashTreeRoot};
+pub use crate::primitives::{H256, HASH_HEX_LEN, HASH_SIZE, HashTreeRoot};
 
 /// A slot number.
 pub type Slot = u64;
@@ -97,16 +97,13 @@ fn debug_byte_vector(f: &mut fmt::Formatter<'_>, name: &str, bytes: &[u8]) -> fm
 
 /// An execution layer address: an SSZ `Vector[uint8, 20]`.
 ///
-/// [`libssz_merkle::HashTreeRoot`] is written out rather than derived because
-/// the derive does not carry `is_basic_type` through, and 20 bytes is the width
-/// where that answer matters: a list or vector of *basic* elements packs them
-/// contiguously into 32-byte chunks, while one of *composite* elements pads each
-/// to a leaf of its own. No container holds a collection of addresses, so the
-/// two agree everywhere the question is asked today; writing the answer out is
-/// what keeps the first container that does hold one from silently merkleizing
-/// the other way. Every other type in this module is 32 bytes wide, where
-/// packing and padding coincide.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, SszEncode, SszDecode)]
+/// A byte vector is composite at every length, so a list or vector of addresses
+/// gives each a leaf of its own, padded to 32 bytes, rather than packing them.
+/// [`libssz_merkle::HashTreeRoot`]'s derive takes that answer from the array.
+/// No container holds a collection of addresses today.
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, SszEncode, SszDecode, HashTreeRoot,
+)]
 #[ssz(transparent)]
 pub struct H160(pub [u8; ADDRESS_SIZE]);
 
@@ -132,16 +129,6 @@ impl H160 {
 
     pub fn as_slice(&self) -> &[u8] {
         &self.0
-    }
-}
-
-impl libssz_merkle::HashTreeRoot for H160 {
-    fn hash_tree_root(&self, hasher: &impl libssz_merkle::Sha256Hasher) -> libssz_merkle::Node {
-        libssz_merkle::HashTreeRoot::hash_tree_root(&self.0, hasher)
-    }
-
-    fn is_basic_type() -> bool {
-        <[u8; ADDRESS_SIZE] as libssz_merkle::HashTreeRoot>::is_basic_type()
     }
 }
 
@@ -735,18 +722,32 @@ mod tests {
         assert_eq!(H160::from_ssz_bytes(&address.to_ssz()).unwrap(), address);
     }
 
-    /// The property the hand-written [`libssz_merkle::HashTreeRoot`] exists for:
-    /// a 20-byte value is a basic type, so a collection of them packs rather
-    /// than padding. Both halves are checked, since the root alone would pass
-    /// with `is_basic_type` left at its default.
-    #[test]
-    fn an_address_is_a_basic_type_rooted_as_its_padded_bytes() {
-        assert!(<H160 as libssz_merkle::HashTreeRoot>::is_basic_type());
+    /// An address's chunk: its bytes, then zeros.
+    fn padded(byte: u8) -> libssz_merkle::Node {
+        let mut chunk = [0u8; 32];
+        chunk[..ADDRESS_SIZE].fill(byte);
+        chunk
+    }
 
-        let address = H160::repeat_byte(0xcd);
-        let mut expected = [0u8; 32];
-        expected[..ADDRESS_SIZE].fill(0xcd);
-        assert_eq!(ssz_root(&address), expected);
+    #[test]
+    fn an_address_roots_as_its_padded_bytes() {
+        assert_eq!(ssz_root(&H160::repeat_byte(0xcd)), padded(0xcd));
+    }
+
+    /// Packing would put twelve of the second address's bytes in the first
+    /// chunk, and size the tree for two chunks rather than three elements.
+    #[test]
+    fn a_list_of_addresses_has_a_leaf_per_address() {
+        use libssz_merkle::{hash_nodes, mix_in_length};
+
+        let addresses = vec![H160::repeat_byte(0x11), H160::repeat_byte(0x22)];
+        let list = libssz_types::SszList::<H160, 3>::try_from(addresses).unwrap();
+        let data = hash_nodes(
+            &Sha2Hasher,
+            &hash_nodes(&Sha2Hasher, &padded(0x11), &padded(0x22)),
+            &hash_nodes(&Sha2Hasher, &[0; 32], &[0; 32]),
+        );
+        assert_eq!(ssz_root(&list), mix_in_length(&Sha2Hasher, &data, 2));
     }
 
     #[test]

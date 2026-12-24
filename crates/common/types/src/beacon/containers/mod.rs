@@ -67,8 +67,8 @@ use libssz::{SszDecode as _, SszEncode as _};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::primitives::{
-    BlsSignature, Bytes32, CommitteeIndex, Epoch, ExecutionBlockHash, Gwei, HashTreeRoot as _,
-    ParticipationFlags, Root, Slot, ValidatorIndex, WithdrawalIndex,
+    BlsSignature, Bytes32, CommitteeIndex, Epoch, ExecutionBlockHash, Gwei, HASH_SIZE,
+    HashTreeRoot as _, ParticipationFlags, Root, Slot, ValidatorIndex, WithdrawalIndex,
 };
 use crate::beacon::{beacon_value_unreachable, lean_block_unreachable, lean_state_unreachable};
 
@@ -327,7 +327,7 @@ impl BeaconState {
     /// fixed-size and lead the container at every fork, so `slot` follows
     /// them at a constant offset with no variable-length offset to resolve
     /// first.
-    const SLOT_OFFSET: usize = 8 + 32;
+    const SLOT_OFFSET: usize = 8 + HASH_SIZE;
 
     /// The `slot` of an encoded beacon state, without decoding the rest.
     ///
@@ -995,7 +995,7 @@ pub enum ParticipationSortedReader<'a> {
         ethlambda_ssz_tree::SortedReader<
             'a,
             ParticipationFlags,
-            ethlambda_ssz_tree::VecMap<ParticipationFlags>,
+            ethlambda_ssz_tree::SparseMap<ParticipationFlags>,
         >,
     ),
     /// Gloas.
@@ -1003,7 +1003,7 @@ pub enum ParticipationSortedReader<'a> {
         ethlambda_ssz_tree::ProgressiveSortedReader<
             'a,
             ParticipationFlags,
-            ethlambda_ssz_tree::VecMap<ParticipationFlags>,
+            ethlambda_ssz_tree::SparseMap<ParticipationFlags>,
         >,
     ),
 }

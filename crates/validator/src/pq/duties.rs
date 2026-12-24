@@ -508,6 +508,8 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 pubkey: entry.pubkey.to_request_key(),
                 status: entry.status.clone(),
                 slashed: entry.slashed,
+                // Only the BLS withdrawal credentials warning reads it.
+                withdrawal_prefix: None,
             })
             .collect();
         self.context.slashed().observe_pq(&reported)?;

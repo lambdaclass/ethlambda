@@ -1,0 +1,19 @@
+# Planted bug: a same-slot anchor's header root is recomputed only when it is zero, so the block's authentic root cached there vouches for a state whose other fields were changed
+# Invariant: SYNC-002
+# Expect: checkpoint_sync::tests::a_same_slot_state_carrying_the_authentic_root_but_altered_is_rejected
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+index 290e2d94..020516d3 100644
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -693,8 +693,9 @@ fn verify_beacon_anchor_pairing(
+     match state.slot().cmp(&header.slot) {
+         std::cmp::Ordering::Less => return Err(CheckpointSyncError::BlockHeaderSlotExceedsState),
+         std::cmp::Ordering::Equal => {
+-            let canonical = state.to_canonical();
+-            header.state_root = canonical.as_ref().unwrap_or(state).hash_tree_root();
++            if header.state_root == Root::ZERO {
++                header.state_root = state.hash_tree_root();
++            }
+         }
+         std::cmp::Ordering::Greater => {
+             if header.state_root == Root::ZERO {

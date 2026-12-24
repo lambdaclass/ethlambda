@@ -8,7 +8,7 @@
 #   cargo deny --locked --manifest-path fuzz/Cargo.toml check
 
 [graph]
-# Inspect every optional dependency, including `include-ethrex`, `rocksdb`,
+# Inspect every optional dependency, including `rocksdb`,
 # `beacon-spec-tests`, and `shadow-integration`.
 all-features = true
 
