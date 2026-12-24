@@ -614,8 +614,8 @@ pub(crate) enum PendingRequestKind {
         /// rest of the span; see `ENVELOPE_FOLLOW_UP_WINDOW`.
         follow_ups_until: Instant,
     },
-    /// The one request the block backfill has out, for blocks or for
-    /// envelopes. What it asked for is in [`beacon::backfill::Backfill`].
+    /// The one request the backfill has out, for blocks, envelopes or
+    /// columns. What it asked for is in [`beacon::backfill::Backfill`].
     Backfill,
 }
 
@@ -1892,6 +1892,7 @@ impl P2P {
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             backfill: Default::default(),
+            column_backfill: Default::default(),
             range_sync_state: None,
             range_fetched_through,
             beacon_status: None,
@@ -2151,6 +2152,8 @@ pub struct P2PServer {
     pub(crate) outbound_requests: HashMap<ReqRespRequestId, PendingRequestKind>,
     /// Beacon only, and idle until [`P2P::start_backfill`] is called.
     pub(crate) backfill: beacon::backfill::Backfill,
+    /// The columns' part of it.
+    pub(crate) column_backfill: beacon::column_backfill::ColumnBackfill,
     pub(crate) range_sync_state: Option<RangeSyncState>,
 
     /// Highest slot a range answer has handed to the chain actor, whether or
@@ -5020,6 +5023,7 @@ pub(crate) mod test_support {
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             backfill: Default::default(),
+            column_backfill: Default::default(),
             range_sync_state: None,
             range_fetched_through: 0,
             beacon_status: None,

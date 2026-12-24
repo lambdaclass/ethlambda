@@ -18,6 +18,10 @@
 //! So the chain held never has a gap, whenever the node stops, and its oldest
 //! block is all a restart needs to go on from.
 //!
+//! The data columns come right behind the blocks, in [`column_backfill`]: they
+//! go first whenever there are blocks above the retention window's start whose
+//! columns are missing.
+//!
 //! A step begins only while the node is synced and no forward lookup is
 //! waiting ([`has_nothing_better_to_do`]), at most one every [`BATCH_PAUSE`],
 //! and asks each peer at most once every [`PEER_PAUSE`]. No peer is penalized
@@ -31,8 +35,9 @@ use std::time::{Duration, Instant};
 
 use ethlambda_state_transition::beacon::history;
 use ethlambda_storage::{OldestBlock, Store};
+use ethlambda_types::beacon::containers::fulu::ColumnIndices;
 use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
-use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock};
+use ethlambda_types::beacon::containers::{BeaconState, DataColumnSidecar, SignedBeaconBlock};
 use ethlambda_types::beacon::primitives::BlsPubkey;
 use ethlambda_types::primitives::H256;
 use libp2p::PeerId;
@@ -40,8 +45,10 @@ use rand::seq::IteratorRandom as _;
 use spawned_concurrency::tasks::{Context, send_after};
 use tracing::{debug, info, warn};
 
-use super::messages::ExecutionPayloadEnvelopesByRangeRequest;
+use super::column_backfill::{self, Asked, ColumnBatch, Due, Taken};
+use super::messages::{DataColumnsByRangeRequest, ExecutionPayloadEnvelopesByRangeRequest};
 use crate::req_resp::Request;
+use crate::req_resp::handlers::check_column_range_answer;
 use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::{
     P2PServer, PendingRequestKind, ReqRespProtocol, metrics, p2p_protocol, wall_clock_slot,
@@ -137,6 +144,13 @@ pub(crate) enum StepDone {
         signer_unknown: u64,
         oldest: Option<OldestBlock>,
     },
+    /// The columns missing in the next slots down; `None` when none were.
+    ColumnsPlanned(Result<Option<ColumnBatch>, String>),
+    ColumnsTaken {
+        peer: PeerId,
+        batch: ColumnBatch,
+        taken: Result<Taken, String>,
+    },
 }
 
 /// What the backfill is waiting for.
@@ -151,6 +165,8 @@ enum Stage {
     AskedBlocks { start_slot: u64, end_slot: u64 },
     /// The answer to a request for envelopes.
     AskedEnvelopes(Batch),
+    /// The answer to a request for columns.
+    AskedColumns(Asked),
     /// Work off the actor, which ends in a [`StepDone`].
     Working,
 }
@@ -164,6 +180,8 @@ pub(crate) struct Backfill {
     /// The slot below which nothing has been asked since `oldest` was stored:
     /// lower than it once a range came back empty.
     empty_from: Option<u64>,
+    /// Every block peers may ask for is held.
+    blocks_done: bool,
     /// Until when each peer is left alone.
     resting: HashMap<PeerId, Instant>,
     /// When progress was last logged, and the oldest slot then.
@@ -235,11 +253,26 @@ pub(crate) async fn tick(server: &mut P2PServer, ctx: &Context<P2PServer>) {
     match std::mem::take(&mut server.backfill.stage) {
         Stage::Idle => match server.backfill.oldest {
             None => locate(server, ctx),
-            Some(oldest) => ask_for_blocks(server, ctx, oldest).await,
+            Some(oldest) => {
+                match column_backfill::due(server, oldest.slot, server.backfill.blocks_done) {
+                    Due::Now { from_slot, below } => {
+                        ask_for_columns(server, ctx, from_slot, below).await;
+                    }
+                    Due::Later | Due::Never if !server.backfill.blocks_done => {
+                        ask_for_blocks(server, ctx, oldest).await;
+                    }
+                    Due::Later => tick_after(ctx, IDLE_PAUSE),
+                    // Both are whole: no further tick.
+                    Due::Never => {}
+                }
+            }
         },
         Stage::Holding(batch) => ask_for_envelopes(server, ctx, batch).await,
         // A step is running, and schedules the next tick itself.
-        stage @ (Stage::AskedBlocks { .. } | Stage::AskedEnvelopes(_) | Stage::Working) => {
+        stage @ (Stage::AskedBlocks { .. }
+        | Stage::AskedEnvelopes(_)
+        | Stage::AskedColumns(_)
+        | Stage::Working) => {
             server.backfill.stage = stage;
         }
     }
@@ -270,7 +303,7 @@ fn target_slot(store: &Store) -> u64 {
 async fn ask_for_blocks(server: &mut P2PServer, ctx: &Context<P2PServer>, oldest: OldestBlock) {
     let target = target_slot(&server.store);
     if oldest.slot <= target {
-        finish(oldest.slot);
+        finish(server, ctx, oldest.slot);
         return;
     }
     let below = server.backfill.empty_from.unwrap_or(oldest.slot);
@@ -297,6 +330,90 @@ async fn ask_for_blocks(server: &mut P2PServer, ctx: &Context<P2PServer>, oldest
         end_slot: below - 1,
     };
     ask(server, ctx, peer, request, protocol, stage).await;
+}
+
+/// Take the column backfill's next step: find out what is missing in the slots
+/// `from_slot..below`, or ask for more of the batch in hand.
+async fn ask_for_columns(
+    server: &mut P2PServer,
+    ctx: &Context<P2PServer>,
+    from_slot: u64,
+    below: u64,
+) {
+    if server.column_backfill.batch.is_none() {
+        let Some((custody, joined_at)) = column_custody(server) else {
+            return;
+        };
+        run(server, ctx, move |store| {
+            let planned = column_backfill::plan(store, &custody, joined_at, from_slot, below);
+            StepDone::ColumnsPlanned(planned)
+        });
+        return;
+    }
+    let resting = |server: &P2PServer, peer: &PeerId| {
+        (server.backfill.resting.get(peer)).is_some_and(|until| *until > Instant::now())
+    };
+    let Some((peer, asked)) = column_backfill::next_request(server, resting) else {
+        debug!(below, "No peer to ask for column history");
+        column_backfill::note_nobody_to_ask(server);
+        tick_after(ctx, BATCH_PAUSE);
+        return;
+    };
+    let Ok(columns) = ColumnIndices::try_from(asked.columns.clone()) else {
+        // Distinct columns of the matrix always fit.
+        warn!("A column request does not fit its list");
+        return;
+    };
+    let until = Instant::now() + PEER_PAUSE;
+    server.backfill.resting.insert(peer, until);
+    let request = Request::DataColumnsByRange(DataColumnsByRangeRequest {
+        start_slot: asked.start_slot,
+        count: asked.end_slot - asked.start_slot + 1,
+        columns,
+    });
+    let protocol = ReqRespProtocol::DataColumnSidecarsByRange;
+    let stage = Stage::AskedColumns(asked);
+    ask(server, ctx, peer, request, protocol, stage).await;
+}
+
+/// The columns custodied, and the slot a backfill of them joins at.
+fn column_custody(server: &P2PServer) -> Option<(Vec<u64>, u64)> {
+    let wire = server.wire.beacon()?;
+    let joined_at = super::handler::column_floor_without_backfill(&server.store, wire);
+    Some((wire.custody_columns.clone(), joined_at))
+}
+
+pub(crate) fn on_columns(
+    server: &mut P2PServer,
+    peer: PeerId,
+    sidecars: Vec<DataColumnSidecar>,
+    ctx: &Context<P2PServer>,
+) {
+    let asked = match std::mem::take(&mut server.backfill.stage) {
+        Stage::AskedColumns(asked) => asked,
+        stage => {
+            server.backfill.stage = stage;
+            on_failure(server, peer, ctx);
+            return;
+        }
+    };
+    let allowed =
+        check_column_range_answer(&sidecars, asked.start_slot, asked.end_slot, &asked.columns);
+    let (Some(mut batch), Some((custody, joined_at)), Ok(())) = (
+        server.column_backfill.batch.take(),
+        column_custody(server),
+        &allowed,
+    ) else {
+        debug!(%peer, ?allowed, "Refusing an answer about column history");
+        // Planned again from the store, which has what was taken so far.
+        server.backfill.stage = Stage::AskedColumns(asked);
+        on_failure(server, peer, ctx);
+        return;
+    };
+    run(server, ctx, move |store| {
+        let taken = column_backfill::take(store, &custody, joined_at, &mut batch, sidecars);
+        StepDone::ColumnsTaken { peer, batch, taken }
+    });
 }
 
 async fn ask_for_envelopes(server: &mut P2PServer, ctx: &Context<P2PServer>, batch: Batch) {
@@ -350,6 +467,10 @@ pub(crate) fn on_failure(server: &mut P2PServer, peer: PeerId, ctx: &Context<P2P
             Stage::Holding(batch)
         }
         Stage::AskedBlocks { .. } => Stage::Idle,
+        Stage::AskedColumns(_) => {
+            column_backfill::note_result(server, false);
+            Stage::Idle
+        }
         stage @ (Stage::Idle | Stage::Holding(_) | Stage::Working) => {
             server.backfill.stage = stage;
             return;
@@ -462,7 +583,8 @@ pub(crate) fn on_step_done(server: &mut P2PServer, done: StepDone, ctx: &Context
                 tick_after(ctx, BATCH_PAUSE);
             }
             Ok(Checked::ReachedGenesis) => {
-                finish(server.backfill.oldest.map_or(0, |oldest| oldest.slot));
+                let oldest_slot = server.backfill.oldest.map_or(0, |oldest| oldest.slot);
+                finish(server, ctx, oldest_slot);
             }
             Err(reason) => {
                 // The peer left a block out, is on another chain, or one asked
@@ -493,6 +615,40 @@ pub(crate) fn on_step_done(server: &mut P2PServer, done: StepDone, ctx: &Context
             };
             server.backfill.stage = Stage::Holding(batch);
             tick_after(ctx, wait);
+        }
+        StepDone::ColumnsPlanned(planned) => match planned {
+            Ok(batch) => {
+                // Nothing missing: straight on to the next slots.
+                server.column_backfill.batch = batch;
+                tick_after(ctx, Duration::ZERO);
+            }
+            Err(err) => {
+                warn!(%err, "Cannot tell which columns are missing");
+                tick_after(ctx, IDLE_PAUSE);
+            }
+        },
+        StepDone::ColumnsTaken { peer, batch, taken } => {
+            match taken {
+                Ok(taken) => {
+                    let whole = batch.is_whole();
+                    metrics::inc_backfilled("column", taken.fetched);
+                    metrics::inc_backfilled("column_rebuilt", taken.rebuilt);
+                    server.column_backfill.batch = Some(batch);
+                    column_backfill::note_result(server, taken.fetched > 0);
+                    if taken.fetched == 0 {
+                        rest(server, peer);
+                    }
+                    if whole {
+                        column_backfill::batch_done(server);
+                    }
+                }
+                Err(reason) => {
+                    debug!(%peer, %reason, "Refusing an answer about column history");
+                    column_backfill::note_result(server, false);
+                    rest(server, peer);
+                }
+            }
+            tick_after(ctx, BATCH_PAUSE);
         }
         StepDone::Stored {
             blocks,
@@ -534,7 +690,10 @@ fn log_progress(server: &mut P2PServer, oldest_slot: u64) {
     );
 }
 
-fn finish(oldest_slot: u64) {
+fn finish(server: &mut P2PServer, ctx: &Context<P2PServer>, oldest_slot: u64) {
+    server.backfill.blocks_done = true;
+    // Columns may still be missing.
+    tick_after(ctx, BATCH_PAUSE);
     metrics::set_backfill_oldest_slot(oldest_slot);
     info!(
         oldest_slot,

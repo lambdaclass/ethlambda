@@ -50,6 +50,7 @@ use ethlambda_types::{
     state::{State, anchor_pair_is_consistent},
 };
 use libssz::{SszDecode, SszEncode};
+use libssz_derive::{SszDecode, SszEncode};
 
 use crate::metrics::StateCacheMethod;
 use crate::state_codec::encode_state_value;
@@ -116,10 +117,10 @@ impl ForkCheckpoints {
 ///
 /// A node that starts with more custody groups than its directory was last
 /// run with holds the new groups' columns only for blocks it imports from
-/// then on, so from the slot after the highest block already stored; nothing
-/// backfills the older ones. `since_slot` is what its
-/// `Status` `earliest_available_slot` reports, so peers do not ask it for
-/// columns it never stored. Persisted under [`KEY_CUSTODIED_GROUP_COUNT`] and
+/// then on, so from the slot after the highest block already stored, until a
+/// backfill has fetched the older ones ([`ColumnsBackfilled`]). `since_slot`
+/// is what its `Status` `earliest_available_slot` reports meanwhile, so peers
+/// do not ask it for columns it never stored. Persisted under [`KEY_CUSTODIED_GROUP_COUNT`] and
 /// [`KEY_CUSTODY_SINCE_SLOT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustodyRecord {
@@ -128,6 +129,30 @@ pub struct CustodyRecord {
     pub group_count: u64,
     /// The first slot from which all of them are held.
     pub since_slot: u64,
+}
+
+/// How far down a column backfill has come: every column of `group_count`
+/// custody groups is held from `from_slot` up to `joined_at`, above which the
+/// chain and the custody record speak for themselves.
+///
+/// It holds only for the floor it was joined at. A new checkpoint, or a
+/// custody set that grew, moves that floor and leaves a gap below it, and the
+/// row then says nothing ([`Self::reaches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ColumnsBackfilled {
+    pub group_count: u64,
+    /// The later of the anchor's slot and the custody record's `since_slot`.
+    pub joined_at: u64,
+    pub from_slot: u64,
+}
+
+impl ColumnsBackfilled {
+    /// The slot from which all of `group_count` groups' columns are held, if
+    /// this says so for a directory whose floor is `joined_at`. A smaller
+    /// custody set is part of a larger one, so a row for more groups will do.
+    pub fn reaches(&self, group_count: u64, joined_at: u64) -> Option<u64> {
+        (self.group_count >= group_count && self.joined_at == joined_at).then_some(self.from_slot)
+    }
 }
 
 // ============ Metadata Keys ============
@@ -307,6 +332,10 @@ const KEY_CUSTODIED_GROUP_COUNT: &[u8] = b"custodied_group_count";
 /// it's SSZ-encoded. Both rows are absent in a directory written before they
 /// existed, which did not bump [`DB_VERSION`] either.
 const KEY_CUSTODY_SINCE_SLOT: &[u8] = b"custody_since_slot";
+/// How far down a column backfill has come: an SSZ [`ColumnsBackfilled`].
+/// Absent until one has stored a batch, and in a directory written before the
+/// row existed, which did not bump [`DB_VERSION`].
+const KEY_COLUMNS_BACKFILLED: &[u8] = b"columns_backfilled";
 /// The ENR this node last served over discovery, RLP-encoded as on the wire.
 /// Written by the P2P actor at startup, whenever it finds the served record's
 /// `seq` has moved (it looks on each dial tick and right after a fork boundary
@@ -8754,6 +8783,29 @@ impl Store {
         ))
     }
 
+    /// The canonical blocks from `start_slot` to `end_slot` whose payload is on
+    /// the chain, in slot order: every block before gloas, and from gloas on
+    /// those the next block builds on. The ones whose columns
+    /// [`Self::canonical_data_column_sidecars`] serves.
+    pub fn canonical_blocks_with_payload(
+        &self,
+        start_slot: u64,
+        end_slot: u64,
+    ) -> Result<Vec<(u64, H256)>, Error> {
+        let HeadSnapshot {
+            view,
+            head_root,
+            head_is_full,
+        } = self.snapshot_with_head_status()?;
+        let mut window = Vec::new();
+        for slot in start_slot..=end_slot {
+            if let Some(root) = canonical_root_in(view.as_ref(), slot)? {
+                window.push((slot, root));
+            }
+        }
+        self.retain_canonical_payloads(view.as_ref(), window, end_slot, head_root, head_is_full)
+    }
+
     /// `window` (canonical blocks in ascending slot order, none past
     /// `end_slot`) less its gloas blocks whose payload is not on the canonical
     /// chain, read from `view`, whose head is `head_root`. Every block before
@@ -9268,6 +9320,7 @@ impl Store {
     /// disagree. The caller picks the cutoff (the chain actor's retention
     /// window, held below the finalized slot); nothing here reads the clock.
     pub fn prune_data_columns_before(&self, cutoff_slot: u64) -> Result<Option<Range<u64>>, Error> {
+        let _guard = self.block_history_lock.lock().unwrap();
         let floor = self.data_columns_pruned_below()?;
         if cutoff_slot <= floor {
             return Ok(None);
@@ -9282,6 +9335,42 @@ impl Store {
         batch.put_batch(Table::Metadata, floor_entries)?;
         batch.commit()?;
         Ok(Some(floor..cutoff_slot))
+    }
+
+    /// How far down a column backfill has come. `None` before one has stored
+    /// anything.
+    pub fn columns_backfilled(&self) -> Result<Option<ColumnsBackfilled>, Error> {
+        match metadata_in(self.backend.begin_read()?.as_ref(), KEY_COLUMNS_BACKFILLED) {
+            Err(Error::MissingMetadata(_)) => Ok(None),
+            row => row.map(Some),
+        }
+    }
+
+    /// Record how far down a column backfill has come. The columns `row`
+    /// speaks for are stored first ([`Self::insert_column_history`]), so a
+    /// crash in between loses only the record of them.
+    pub fn set_columns_backfilled(&self, row: ColumnsBackfilled) -> Result<(), Error> {
+        let mut batch = self.backend.begin_write()?;
+        batch.put_batch(
+            Table::Metadata,
+            vec![(KEY_COLUMNS_BACKFILLED.to_vec(), row.to_ssz())],
+        )?;
+        batch.commit()?;
+        Ok(())
+    }
+
+    /// Store verified sidecars of one finalized block, fetched or rebuilt by a
+    /// backfill. Answers `false`, writing nothing, when the prune has passed
+    /// their slot: it never looks below its floor again, so they would stay
+    /// for good.
+    pub fn insert_column_history(&self, sidecars: &[DataColumnSidecar]) -> Result<bool, Error> {
+        let _guard = self.block_history_lock.lock().unwrap();
+        let floor = self.data_columns_pruned_below()?;
+        if sidecars.iter().any(|sidecar| sidecar.slot() < floor) {
+            return Ok(false);
+        }
+        self.put_data_columns(&sidecars.iter().collect::<Vec<_>>())?;
+        Ok(true)
     }
 
     /// The slot this store's chain begins at.

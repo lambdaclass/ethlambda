@@ -63,10 +63,17 @@ pub fn build_status_v2(store: &Store, wire: &BeaconWire) -> StatusV2 {
     status_at_head(store, wire, store.beacon_head())
 }
 
-/// The first slot from which this node holds every column it custodies: the
-/// latest of where its chain begins, where its custody set became complete
-/// (see [`BeaconWire::custody_since_slot`]), and where retention pruning left
-/// off ([`Store::data_columns_pruned_below`]).
+/// Where the columns this node custodies would start without a backfill: the
+/// later of where its chain begins and where its custody set became complete
+/// (see [`BeaconWire::custody_since_slot`]).
+pub(super) fn column_floor_without_backfill(store: &Store, wire: &BeaconWire) -> u64 {
+    store.anchor_slot().max(wire.custody_since_slot)
+}
+
+/// The first slot from which this node holds every column it custodies: how
+/// far down the backfill has come ([`super::column_backfill`]), or
+/// [`column_floor_without_backfill`] before it has, and no lower than where
+/// retention pruning left off ([`Store::data_columns_pruned_below`]).
 ///
 /// The floor `DataColumnSidecarsByRange` refuses below. `Status` v2 does not
 /// always advertise it: see [`earliest_available_slot`].
@@ -79,9 +86,12 @@ pub fn column_availability_floor(store: &Store, wire: &BeaconWire) -> Result<u64
     // with the blocks. Blocks are kept at least as long as columns, so this
     // decides nothing unless a column prune failed.
     let blocks_pruned_below = store.block_history_pruned_below()?;
-    Ok(store
-        .anchor_slot()
-        .max(wire.custody_since_slot)
+    let joined_at = column_floor_without_backfill(store, wire);
+    let backfilled = store
+        .columns_backfilled()?
+        .and_then(|row| row.reaches(wire.custody_columns.len() as u64, joined_at));
+    Ok(backfilled
+        .unwrap_or(joined_at)
         .max(pruned_below)
         .max(blocks_pruned_below))
 }
@@ -91,7 +101,7 @@ pub fn column_availability_floor(store: &Store, wire: &BeaconWire) -> Result<u64
 /// FULU_FORK_EPOCH)`'s first slot, the range peers must be able to serve
 /// columns on (fulu `p2p-interface.md`, `DataColumnSidecarsByRange`). The
 /// window is the network's config value, the one the chain actor prunes by.
-fn column_retention_start(config: &Config, current_slot: u64) -> u64 {
+pub(super) fn column_retention_start(config: &Config, current_slot: u64) -> u64 {
     let current_epoch = current_slot / preset::slots_per_epoch();
     current_epoch
         .saturating_sub(config.min_epochs_for_data_column_sidecars_requests)
@@ -121,9 +131,9 @@ pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
 ///   empty. Pruning columns that have left the window, which moves the column
 ///   floor, does not move this.
 /// - Otherwise (a node anchored inside the window, or whose custody set grew
-///   inside it): the column floor, which starts at the anchor state's slot
-///   whatever block sits below it, since nothing backfills columns below the
-///   checkpoint.
+///   inside it, until the backfill has filled it): the column floor, which
+///   starts at the anchor state's slot whatever block sits below it, and comes
+///   down with the backfill.
 ///
 /// The sidecar half of the rule also names the blob retention window. This
 /// node serves no blob sidecars, so only the column window is weighed.
@@ -136,7 +146,7 @@ pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
 pub fn earliest_available_slot_at(store: &Store, wire: &BeaconWire, current_slot: u64) -> u64 {
     let columns_from = column_availability_floor(store, wire).unwrap_or_else(|err| {
         warn!(%err, "Failed to read the data column prune floor; leaving it out of Status");
-        store.anchor_slot().max(wire.custody_since_slot)
+        column_floor_without_backfill(store, wire)
     });
     if columns_from <= column_retention_start(&wire.config, current_slot) {
         store.earliest_servable_block_slot().unwrap_or_else(|err| {
@@ -166,8 +176,8 @@ pub fn status_at_head(store: &Store, wire: &BeaconWire, head: Option<(u64, Root)
                 // And no earlier than its custody set is complete while that
                 // falls inside the column retention window: a node started
                 // with more custody groups than its directory held has the
-                // new groups' columns only from then on, and nothing
-                // backfills the older ones.
+                // new groups' columns only from then on, until the backfill
+                // has fetched the older ones.
                 let earliest_available_slot = earliest_available_slot(store, wire);
                 (
                     finalized.root,
@@ -1067,7 +1077,7 @@ mod tests {
     /// advertises that block's slot, the one `BeaconBlocksByRange` serves
     /// from, not the state's: a peer would otherwise never ask for the blocks
     /// in between. While they do not, the column floor, which starts at the
-    /// state's slot, since nothing backfills columns below the checkpoint.
+    /// state's slot until a backfill has gone below the checkpoint.
     #[test]
     fn status_advertises_an_anchor_block_below_the_anchor_state() {
         let (store, block_slot, anchor_slot) = anchored_below_its_state();

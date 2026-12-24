@@ -259,7 +259,7 @@ samples nothing and publishes no series here.
 | `lean_custody_column_peers` | Gauge | Connected peers known to custody each data column this node samples | On every connection established and closed, and whenever a peer's custody is recorded from its `metadata/3` answer or its ENR `cgc` | column=`<index>` |
 | `lean_sync_peers_held_back` | Gauge | Peers whose `Status` head does not count towards the sync gate's network head: suspects (range blocks that never imported, or range requests that kept failing) peers cooling down from a failed range request, and connected peers whose latest `Status` head sat past the wall clock (each peer under one reason). Suspects and cooling peers include peers since disconnected, whose history outlives the connection. A count that keeps climbing while the node reads as syncing is fresh identities claiming a lead; `future` for most connected peers points at this node's own clock running slow | On every publish of the network head, at least once a slot | reason=suspect,cooling,future |
 
-### Block Backfill
+### Block and Column Backfill
 
 Beacon only (see [beacon_wire.md](./beacon_wire.md#block-backfill)). The backfill is complete
 when the oldest slot stops falling and the log says so.
@@ -267,7 +267,8 @@ when the oldest slot stops falling and the log says so.
 | Name | Type | Usage | Sample collection event | Labels |
 |------|------|-------|-------------------------|--------|
 | `lean_beacon_backfill_oldest_slot` | Gauge | Slot of the oldest block the backfill has reached | At startup and on every batch stored | |
-| `lean_beacon_backfilled_total` | Counter | Objects stored; `envelope_signer_unknown` counts the envelopes, among those in `envelope`, whose signature could not be checked because the builder's key is gone from the state | On every batch stored | kind=block,envelope,envelope_signer_unknown |
+| `lean_beacon_backfill_oldest_column_slot` | Gauge | First slot from which every custodied column is held, as far as the backfill has come | On every batch of columns completed | |
+| `lean_beacon_backfilled_total` | Counter | Objects stored; `envelope_signer_unknown` counts the envelopes, among those in `envelope`, whose signature could not be checked because the builder's key is gone from the state, and `column_rebuilt` the columns built from others, not in `column` | On every batch stored | kind=block,envelope,envelope_signer_unknown,column,column_rebuilt |
 
 ### Block Import Timing
 

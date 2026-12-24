@@ -359,6 +359,9 @@ async fn handle_outbound_response(
                             ctx,
                         );
                     }
+                    Some(PendingRequestKind::Backfill) => {
+                        backfill::on_columns(server, peer, sidecars, ctx);
+                    }
                     Some(PendingRequestKind::ColumnRange {
                         start_slot,
                         end_slot,
@@ -388,8 +391,7 @@ async fn handle_outbound_response(
                         kind @ (PendingRequestKind::Root(_)
                         | PendingRequestKind::Range { .. }
                         | PendingRequestKind::EnvelopeRoot(_)
-                        | PendingRequestKind::EnvelopeRange { .. }
-                        | PendingRequestKind::Backfill),
+                        | PendingRequestKind::EnvelopeRange { .. }),
                     ) => {
                         error!(
                             %peer,
@@ -4756,7 +4758,7 @@ pub(super) fn neighbours<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> {
 /// Cheap enough for the actor: no header is hashed to tell two blocks of one
 /// slot apart ([`same_block`]). A fulu header is hashed only in an answer that
 /// goes on into gloas, once a block, for a gloas sidecar to be held to it.
-fn check_column_range_answer(
+pub(crate) fn check_column_range_answer(
     sidecars: &[DataColumnSidecar],
     start_slot: u64,
     end_slot: u64,
@@ -5573,6 +5575,7 @@ pub(crate) mod tests {
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
             backfill: Default::default(),
+            column_backfill: Default::default(),
             range_sync_state: None,
             range_fetched_through: 0,
             beacon_status: None,

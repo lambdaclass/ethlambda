@@ -59,6 +59,18 @@ static LEAN_BEACON_BACKFILLED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| 
     .unwrap()
 });
 
+static LEAN_BEACON_BACKFILL_OLDEST_COLUMN_SLOT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "lean_beacon_backfill_oldest_column_slot",
+        "First slot from which every custodied column is held, as far as the backfill has come"
+    )
+    .unwrap()
+});
+
+pub(crate) fn set_backfill_oldest_column_slot(slot: u64) {
+    LEAN_BEACON_BACKFILL_OLDEST_COLUMN_SLOT.set(slot as i64);
+}
+
 pub(crate) fn set_backfill_oldest_slot(slot: u64) {
     LEAN_BEACON_BACKFILL_OLDEST_SLOT.set(slot as i64);
 }

@@ -15,6 +15,7 @@
 
 pub(crate) mod backfill;
 pub mod builder_market;
+pub(crate) mod column_backfill;
 pub mod column_checks;
 pub(crate) mod coverage;
 pub mod decode;
