@@ -1353,12 +1353,17 @@ node asks for the payload of its anchor (see
 |--------|------|
 | `400` | `block_id` is malformed |
 | `404` | the block is unknown, or the node holds no envelope for it |
+| `503` | the node holds the envelope without its payload body, and the execution client did not give the body back |
 
 The second `404` is deliberately one status for several situations: the store
 keeps verified envelopes only, so a withheld payload, a payload not yet
 received and a pre-gloas block (which has no envelope; the specification's
 error list names no other status for it) are indistinguishable here. A caller
 must read `404` as "unknown to this node", not as "the payload is empty".
+
+A finalized payload's transactions and withdrawals may be left to the execution
+client ([`beacon_engine.md`](./beacon_engine.md#payload-bodies)). The envelope is
+then completed and checked before it is served, and is the same bytes either way.
 
 ### `execution_optimistic` under gloas
 

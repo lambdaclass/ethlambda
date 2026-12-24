@@ -5544,6 +5544,7 @@ pub(crate) mod tests {
             swarm_handle,
             store,
             blockchain: None,
+            engine: None,
             wire: built.wire,
             subscription_allowlist: built.subscription_allowlist,
             connected_peers: HashMap::new(),

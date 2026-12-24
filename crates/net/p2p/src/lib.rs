@@ -40,6 +40,7 @@ use std::{
 };
 
 use either::Either;
+use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
     P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
@@ -1811,6 +1812,7 @@ impl P2P {
         builder_market: SharedBuilderMarket,
         sync_committee_pool: SharedSyncCommitteePool,
         gossip_events: Option<Arc<dyn GossipEventSink>>,
+        engine: Option<EngineClient>,
     ) -> Result<P2P, SpawnError> {
         // First, before discovery or the swarm starts, so no peer is answered
         // under a number a previous run of this directory may have passed,
@@ -1873,6 +1875,7 @@ impl P2P {
         let mut server = P2PServer {
             swarm_handle,
             store,
+            engine,
             blockchain: None,
             wire: built.wire,
             subscription_allowlist: built.subscription_allowlist,
@@ -2067,6 +2070,10 @@ impl Message for WrappedSwarmEvent {
 pub struct P2PServer {
     pub(crate) swarm_handle: SwarmHandle,
     pub(crate) store: Store,
+    /// The execution client that has the payload bodies of the envelopes
+    /// stored blinded; an answer to a peer takes them from it. This actor
+    /// itself never calls it.
+    pub(crate) engine: Option<EngineClient>,
 
     // BlockChain protocol ref (set via InitBlockChain message)
     pub(crate) blockchain: Option<P2PToBlockChainRef>,
@@ -4965,6 +4972,7 @@ pub(crate) mod test_support {
         P2PServer {
             swarm_handle,
             store,
+            engine: None,
             blockchain: None,
             wire: built.wire,
             subscription_allowlist: built.subscription_allowlist,
@@ -5731,6 +5739,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
                 None,
+                None,
             )
             .await
             .expect("the node starts")
@@ -5790,6 +5799,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             None,
         )
         .await

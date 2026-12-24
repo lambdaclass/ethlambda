@@ -1870,6 +1870,19 @@ pub fn observe_engine_get_blobs_duration(duration: Duration) {
     LEAN_ENGINE_GET_BLOBS_DURATION_SECONDS.observe(duration.as_secs_f64());
 }
 
+/// Finalized envelopes whose payload body was dropped from the database.
+pub fn inc_envelopes_blinded(count: usize) {
+    static LEAN_ENVELOPES_BLINDED_TOTAL: std::sync::LazyLock<IntCounter> =
+        std::sync::LazyLock::new(|| {
+            register_int_counter!(
+                "lean_envelopes_blinded_total",
+                "Finalized execution payload envelopes stored without their payload body"
+            )
+            .unwrap()
+        });
+    LEAN_ENVELOPES_BLINDED_TOTAL.inc_by(count as u64);
+}
+
 /// How long turning an execution client's blobs into custody column sidecars
 /// took: the cell computation plus the sidecar build, off the actor thread.
 pub fn observe_engine_blobs_to_columns(duration: Duration) {

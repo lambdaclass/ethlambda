@@ -2034,6 +2034,7 @@ name = "ethlambda-engine"
 version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
+ "ethlambda-metrics",
  "ethlambda-types",
  "hex",
  "hmac 0.12.1",
@@ -2096,6 +2097,7 @@ name = "ethlambda-p2p"
 version = "2.0.1"
 dependencies = [
  "either",
+ "ethlambda-engine",
  "ethlambda-metrics",
  "ethlambda-network-api",
  "ethlambda-state-transition",

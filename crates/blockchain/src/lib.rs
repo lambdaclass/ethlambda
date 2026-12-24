@@ -83,6 +83,7 @@ pub use beacon_payloads::checkpoint_hash;
 mod beacon_reconstruction;
 pub mod block_builder;
 pub(crate) mod coverage;
+pub mod envelope_blinding;
 mod epoch_precompute;
 pub mod events;
 pub(crate) mod fork_choice_tree;

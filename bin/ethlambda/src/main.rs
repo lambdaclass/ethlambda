@@ -47,6 +47,7 @@ use command::Command;
 use shutdown::ShutdownSignals;
 
 use ethlambda_blockchain::block_builder::ProposerConfig;
+use ethlambda_blockchain::envelope_blinding::blind_finalized_envelopes;
 use ethlambda_blockchain::key_manager::{KeyRole, ValidatorKeyPair};
 use ethlambda_crypto::signature::ValidatorSecretKey;
 use ethlambda_engine::{EngineClient, JwtSecret};
@@ -267,6 +268,8 @@ enum ChainActor {
         safe_slots_to_import_optimistically: u64,
         /// `--always-prepare-payload`.
         always_prepare_payload: bool,
+        /// `--keep-full-payloads`.
+        keep_full_payloads: bool,
         /// The checkpoint-sync URLs to ask for a gloas anchor's execution
         /// payload envelope; empty when there is nothing to ask.
         anchor_envelope_urls: Vec<String>,
@@ -813,6 +816,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     safe_slots_to_import_optimistically: mainnet
                         .safe_slots_to_import_optimistically,
                     always_prepare_payload: mainnet.always_prepare_payload,
+                    keep_full_payloads: mainnet.keep_full_payloads,
                     anchor_envelope_urls: clean_checkpoint_urls.clone(),
                     custody_record: custody.record(),
                 },
@@ -913,6 +917,13 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             ),
         });
     }
+    // The execution client the chain actor validates payloads with also builds
+    // block production's, and completes the finalized ones stored without
+    // their bodies for whoever asks, peers and API callers alike.
+    let engine = match &setup.chain {
+        ChainActor::Beacon { engine, .. } => engine.clone(),
+        ChainActor::Lean(..) => None,
+    };
     let p2p = P2P::spawn(
         built,
         setup.store.clone(),
@@ -922,6 +933,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         builder_market.clone(),
         sync_committee_pool.clone(),
         Some(Arc::new(events.clone())),
+        engine.clone(),
     )
     .await
     .wrap_err("failed to start the P2P layer")?;
@@ -957,13 +969,6 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         metadata: p2p.local_metadata(),
         peers: Some(p2p.peer_table()),
     };
-    // Block production builds its payloads with the same execution client the
-    // chain actor validates them with.
-    let rpc_engine = match &setup.chain {
-        ChainActor::Beacon { engine, .. } => engine.clone(),
-        ChainActor::Lean(..) => None,
-    };
-
     // Which HTTP surface this node serves follows from the store's own chain
     // tag rather than from the sub-command, so the two can never disagree.
     // A beacon node served `/lean/v0` until now, off a store those handlers
@@ -986,7 +991,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     attached_validators,
                     prepared_payloads: rpc_prepared_payloads,
                     custody_columns: rpc_custody_columns,
-                    engine: rpc_engine,
+                    engine,
                     events: rpc_events,
                     client_version: version::engine_client_version(),
                     identity: rpc_identity,
@@ -1023,6 +1028,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             engine,
             safe_slots_to_import_optimistically,
             always_prepare_payload,
+            keep_full_payloads,
             anchor_envelope_urls,
             custody_record,
         } => {
@@ -1036,6 +1042,11 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             anchor_envelope_fetch = missing_anchor_envelope_root(&setup.store)
                 .filter(|_| !anchor_envelope_urls.is_empty())
                 .map(|root| (anchor_envelope_urls, root));
+            if let Some(engine) = engine.clone().filter(|_| !keep_full_payloads) {
+                let blinding = blind_finalized_envelopes(setup.store.clone(), engine);
+                let stopped = shutdown.clone();
+                tokio::spawn(async move { stopped.run_until_cancelled(blinding).await });
+            }
             BlockChain::spawn_beacon(
                 setup.store,
                 sync_status,
@@ -1173,6 +1184,7 @@ fn missing_anchor_envelope_root(store: &Store) -> Option<H256> {
     if fork < ForkName::Gloas || fork == ForkName::Lean {
         return None;
     }
+    // Stored without its payload body still counts as held.
     let held = store.get_execution_payload_envelope(&root).ok()?.is_some();
     (!held).then_some(root)
 }

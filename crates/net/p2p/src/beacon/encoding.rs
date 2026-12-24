@@ -61,7 +61,9 @@ use crate::req_resp::encoding::{ChunkLimits, invalid, read_bounded_chunked_respo
 /// What [`decode_blocks_response`] reads to: the blocks, and the error chunk
 /// the answer stopped on, if any.
 pub use crate::req_resp::encoding::{ChunkedResponse, ErrorChunk};
-use crate::req_resp::envelopes::{ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer};
+use crate::req_resp::envelopes::{
+    BodiesUnavailable, ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer,
+};
 use crate::req_resp::messages::{BlocksByRangeRequest, ResponseCode, error_message};
 
 /// This chain's wire body for a slot window. Every field is shared, since this
@@ -719,7 +721,9 @@ where
 /// response's encoding and compression do (a block answer's blocks are
 /// encoded and compressed the same way). The next read waits on the peer
 /// taking this chunk, so the work is paced by this node's uplink, not by how
-/// much peers ask for. Moving it to the blocking pool would only pay off with
+/// much peers ask for. An envelope stored without its payload body also waits
+/// here for the execution client, in batches; a range whose first envelope it
+/// cannot complete is answered `RESOURCE_UNAVAILABLE`. Moving the rest to the blocking pool would only pay off with
 /// the encoding and compression moved too, for every response type.
 pub async fn write_stored_envelopes_response<T, I>(
     io: &mut T,
@@ -732,7 +736,16 @@ where
     T: AsyncWrite + Unpin + Send,
     I: Iterator<Item = Result<ethlambda_storage::StoredEnvelope, ethlambda_storage::Error>> + Send,
 {
-    while let Some(envelope) = answer.next_envelope() {
+    loop {
+        let envelope = match answer.next_envelope().await {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => return Ok(()),
+            Err(BodiesUnavailable) => {
+                let message = error_message("payload bodies are not available");
+                return write_error_chunk(io, label, ResponseCode::RESOURCE_UNAVAILABLE, &message)
+                    .await;
+            }
+        };
         write_execution_payload_envelope_chunk(
             io,
             label,
@@ -743,7 +756,6 @@ where
         )
         .await?;
     }
-    Ok(())
 }
 
 /// Whether `fork` has execution payload envelopes: gloas and every beacon fork

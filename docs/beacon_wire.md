@@ -1247,7 +1247,7 @@ not the digest its slot implies, ends the stream.
 
 | Protocol | Served from |
 | --- | --- |
-| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`; unknown roots are left out, a repeated root is answered once, answers follow the order asked |
+| `execution_payload_envelopes_by_root/1` | a point lookup per root in `Table::ExecutionPayloadEnvelopes`, then `Table::BlindedPayloadEnvelopes`; unknown roots are left out, a repeated root is answered once, answers follow the order asked |
 | `execution_payload_envelopes_by_range/1` | the canonical blocks of the window (`BlockRoots`), each envelope kept only when the next canonical block builds on its payload; the head's own envelope only when the head node is FULL (`Store::head_payload_status`, which pairs the status with the head root it describes, so a stale status reads as unknown and the envelope is withheld) |
 
 Both are bounded by `MAX_REQUEST_PAYLOADS`: a by-root list over it fails to
@@ -1308,6 +1308,22 @@ envelope must not be able to fill a whole answer. This node's own by-root
 requests name a single root, so they are never cut short. A by-root row is
 decoded before it goes out, as a by-range row is, and one that does not decode
 ends the answer where it is.
+
+A finalized envelope may be stored without its payload's transactions and
+withdrawals ([`beacon_engine.md`](./beacon_engine.md#payload-bodies)). The codec
+completes these from the execution client as their turn comes
+(`EnvelopeAnswer::read_ahead`): a run of blinded rows, up to 32 and up to 4 MiB
+of rebuilt envelopes or what is left of the byte budget, goes in one
+`engine_getPayloadBodiesByHashV2`, awaited on the connection's own task, so the
+P2P actor never waits for it. The budgets count rebuilt sizes, which a blinded
+row records. The whole node makes at most two such calls at a time for peers and
+API callers together, each limited to 5 s. When a body cannot be had, or is not
+the one that was signed:
+
+- by root, the envelope is left out, as an unknown root is;
+- by range, the answer ends there, since a gap would read as a slot whose payload
+  is not on the chain. If it would have been the first envelope of the answer,
+  the peer gets `RESOURCE_UNAVAILABLE` instead of an empty answer.
 
 Reading an answer is bounded the same way. A peer may send
 `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,

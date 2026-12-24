@@ -14,7 +14,7 @@ The wire is
 
 ## Which methods, and why so few
 
-Seven:
+Eight, plus the two that build payloads (below the table):
 
 | Method | Introduced | Why |
 |---|---|---|
@@ -25,6 +25,7 @@ Seven:
 | `engine_exchangeCapabilities` | common | Startup handshake |
 | `engine_getClientVersionV1` | identification | Log what the execution client is |
 | `engine_getBlobsV2` | osaka | Rebuild a held fulu block's custody columns, or the sampled columns a gloas envelope waits on, from the execution client's blob pool |
+| `engine_getPayloadBodiesByHashV2` | amsterdam | Give back the transactions and withdrawals of a finalized gloas payload, which this node stops storing (see [Payload bodies](#payload-bodies)) |
 
 Osaka introduces **no new `newPayload`**. Its own document adds only
 `engine_getPayloadV5` and `engine_getBlobsV2`/`V3`, of which this node calls
@@ -33,7 +34,7 @@ to Amsterdam, where gloas's envelope import uses it. So the Osaka-current call f
 Osaka-current fork choice notification is cancun's V3. Amsterdam's pair (newPayload V5, forkchoiceUpdated V4) is
 used from gloas on; the startup handshake warns when the execution client does not advertise either, but only on a network whose schedule includes gloas.
 
-Two method families a full client would have are deliberately absent:
+Two method families a full client would have are limited here:
 
 - **`engine_getPayload*` outside block production.** The follower asks an
   execution client to build only for a proposal of a validator client it
@@ -55,7 +56,10 @@ Two method families a full client would have are deliberately absent:
   `--always-prepare-payload`), with the same safe and finalized hashes as the
   head's own update, and block production collects the build with
   `getPayload`; see the `payload_attributes` event in [`rpc.md`](rpc.md).
-- **`engine_getPayloadBodies*`.** Nothing consumes them.
+- **`engine_getPayloadBodies*`.** Only `ByHashV2` is called. A stored envelope
+  names its payload by hash, so the by-range methods add nothing, and V1
+  serves blocks from before gloas, whose payload is inside the beacon block
+  and is still stored whole.
 
 Blocks before electra are not asked about at all. This node checkpoint-syncs onto
 a chain far past bellatrix, capella and deneb and never imports one of their
@@ -487,6 +491,71 @@ recheck would otherwise lose to `AlreadyStored`, for the reason above.
 
 A high `miss` rate means the execution client's pool does not have the blobs.
 That is normal while the execution client is syncing.
+
+## Payload bodies
+
+From gloas on, a payload is a row of its own (`Table::ExecutionPayloadEnvelopes`),
+and the execution client stores the same transactions and withdrawals. Once a
+payload is final this node keeps the envelope without those two lists, a
+`BlindedEnvelope` (`crates/common/types/src/beacon/blinded_envelope.rs`), and asks
+`engine_getPayloadBodiesByHashV2` for them when somebody wants the envelope.
+`--keep-full-payloads` turns that off. Without `--execution-endpoint`, or with
+an execution client that does not advertise the method, nothing changes.
+
+The **block access list stays** on this side. The method returns it too, but the
+specification lets an execution client prune it and answer `null`. The execution
+requests stay as well: the method does not return them.
+
+The list is most of what is left, so this roughly halves the table rather than
+emptying it: over 56 finalized Sepolia envelopes in December 2026 the mean went
+from 279 kB to 132 kB, 131 kB of that the access list, and over 25 on Hoodi from
+12.8 kB to 4.8 kB (SSZ sizes, before RocksDB's compression).
+
+**What is checked.** A blinded envelope carries the hash tree root of the original
+signed envelope. A rebuilt envelope is used only if it has that root, so it is
+byte for byte the one whose signature this node verified on import, and a wrong
+answer from the execution client is never served.
+
+**Blinding** (`crates/blockchain/src/envelope_blinding.rs`) is a background task,
+apart from the chain actor:
+
+- It takes the oldest full envelopes below the finalized block's slot
+  (`Store::envelope_blinding_floor`), up to 32 or 4 MiB a batch. The finalized
+  block's own envelope stays whole: a restart reloads it, and a node
+  checkpoint-syncing from this one asks for it.
+- It fetches the batch's bodies, rebuilds every envelope and compares roots. Only
+  rows that match are replaced, the full row deleted and the blinded one written
+  in one atomic batch (`Store::blind_envelopes`).
+- A `null` or different body leaves its row whole, and the job goes back over such
+  rows once a day. A call that fails leaves the whole batch for the next try, a
+  minute later.
+- After each batch it pauses at least 2 s and at least four times what the batch
+  took, and 15 s when the execution client had none of the batch's bodies. So a
+  directory from before this existed shrinks gradually, and the job never has
+  more than one request outstanding beside `newPayload`.
+
+**Serving.** Peers' by-range and by-root answers
+([`beacon_wire.md`](beacon_wire.md#execution-payload-envelopes)) and
+`GET /eth/v1/beacon/execution_payload_envelopes/{block_id}` rebuild through
+`EngineClient::rebuild_envelopes_to_serve`: two calls at a time over the whole
+node, each given up on after 5 s, the wait for its turn included. Nothing else
+needs a body: the readers in gossip validation and block production take the gas
+limit, the block hash or the execution requests, which a blinded envelope has.
+
+**The cost.** Old payloads can be served only while the execution client keeps
+their bodies. Pointing the node at a freshly synced execution client, or at one
+that prunes history, can leave it unable to serve payloads it blinded earlier.
+Peers then get `RESOURCE_UNAVAILABLE` or a shorter answer, and the Beacon API a
+`503`. Following the chain is unaffected.
+
+The method is called once per batch, outside the retry ladder, and a failure
+does not count toward `el_offline`.
+
+| Metric | Reads |
+|---|---|
+| `lean_envelopes_blinded_total` | Envelopes whose body was dropped |
+| `lean_envelope_rebuilds_total{purpose,outcome}` | Envelopes asked for, by `purpose` (`blind`, `serve`) and `outcome` (`rebuilt`, `missing`, `mismatch`, `error`) |
+| `lean_envelope_rebuild_seconds` | One batch: the call, the rebuild and the root checks |
 
 ## `forkchoiceUpdated`
 

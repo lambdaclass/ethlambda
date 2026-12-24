@@ -371,8 +371,7 @@ fn parent_payload_exits(
         .ok()??;
     Some(
         envelope
-            .message
-            .execution_requests
+            .execution_requests()
             .builder_exits
             .iter()
             .map(|exit| (exit.pubkey, exit.source_address))

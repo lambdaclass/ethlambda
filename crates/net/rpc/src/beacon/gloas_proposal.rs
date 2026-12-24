@@ -1176,11 +1176,9 @@ fn verified_parent_payload_gas_limit(
         if bid.block_hash == parent_hash {
             let verified = store
                 .get_execution_payload_envelope(&root)?
-                .filter(|envelope| envelope.message.payload.block_hash == parent_hash);
+                .filter(|envelope| envelope.block_hash() == parent_hash);
             if let Some(envelope) = verified {
-                return Ok(ParentPayloadGasLimit::Verified(
-                    envelope.message.payload.gas_limit,
-                ));
+                return Ok(ParentPayloadGasLimit::Verified(envelope.gas_limit()));
             }
         } else if bid.parent_block_hash != parent_hash {
             return Ok(ParentPayloadGasLimit::Absent);

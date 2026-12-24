@@ -10,6 +10,8 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+# Completes the envelopes stored without their payload body, to serve them.
+ethlambda-engine.workspace = true
 ethlambda-network-api.workspace = true
 ethlambda-storage.workspace = true
 ethlambda-metrics.workspace = true
@@ -87,6 +89,9 @@ sha2 = "0.10"
 hex.workspace = true
 
 [dev-dependencies]
+# `test-utils` for `mock::MockBodies`, the execution client blinded envelopes
+# are completed from.
+ethlambda-engine = { workspace = true, features = ["test-utils"] }
 # `root-counter` for `beacon::containers::message_roots_computed`: the tests
 # showing block roots are not computed on the p2p actor count them.
 ethlambda-types = { workspace = true, features = ["root-counter"] }
