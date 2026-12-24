@@ -315,7 +315,7 @@ function that updates the metric (the blockchain crate's style):
 
 ```rust
 static LEAN_STATE_TRANSITION_TIME_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
-    register_histogram!("lean_metric_name", "Description", vec![...]).unwrap()
+    register_histogram!("metric_name", "Description", vec![...]).unwrap()
 });
 
 pub fn update_head_slot(slot: u64) {
@@ -332,10 +332,16 @@ Time a section with the RAII guard, which observes the duration when it drops:
 let _timing = metrics::time_state_transition();
 ```
 
-Node metrics use the `lean_` prefix (`lean_head_slot`,
-`lean_state_transition_time_seconds`); the validator client's use
-`ethlambda_validator_` (`ethlambda_validator_validators_slashed`). The full list
-is in [Metrics](./metrics.md).
+Most node metrics start with `lean_` (`lean_head_slot`,
+`lean_state_transition_time_seconds`), Beacon Chain ones included. The prefix is
+historical: ethlambda began as a Lean consensus client. Don't add it to new
+metrics. If other clients already export the same figure, use their name, as the
+`gossipsub_topic_msg_*` counters do. Existing metrics keep the prefix, since
+dashboards and alerts query them by name.
+
+The validator client's metrics use `ethlambda_validator_`
+(`ethlambda_validator_validators_slashed`). The full list is in
+[Metrics](./metrics.md).
 
 ### Logging
 

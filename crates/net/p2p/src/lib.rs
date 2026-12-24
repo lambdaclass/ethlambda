@@ -1532,12 +1532,15 @@ fn build_swarm_with_filter(
     };
 
     let validate_messages = matches!(wire, WireConfig::Beacon(_));
-    let mut gossipsub = Gossipsub::new_with_subscription_filter(
+    let gossipsub = Gossipsub::new_with_subscription_filter(
         MessageAuthenticity::Anonymous,
         gossipsub_config(seen_ttl, validate_messages),
         subscription_filter.clone(),
     )
     .expect("failed to initiate behaviour");
+    let (mut gossipsub, gossip_bytes) = gossipsub::byte_metrics::instrument(gossipsub);
+    // A process has one swarm, except in tests, where the first is served.
+    let _ = ethlambda_metrics::register(Box::new(gossip_bytes));
     // Beacon only: the parameters are sized from the beacon chain's topics
     // and message rates, and lean has no set of its own. Without a verdict
     // on each message (lean's are auto-accepted) the invalid-message term
