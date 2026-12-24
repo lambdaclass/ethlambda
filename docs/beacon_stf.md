@@ -809,7 +809,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through gloas) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.1 vector is
+variable and `safe_execution_block_hash`. Every v1.7.3 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1102,10 +1102,10 @@ that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 7928 | 752 |
-| minimal | 54238 | 2046 |
+| mainnet | 7945 | 753 |
+| minimal | 54255 | 2047 |
 
-These are the counts at `v1.7.1`, each the spec binary's own run
+These are the counts at `v1.7.3`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
 here).
 
@@ -1133,10 +1133,10 @@ ignored runs. The ignored cases are deliberate exclusions:
   gloas for every validated topic except the four gloas-only ones, and
   electra too for the four operation topics, whose rules take an electra
   head), and the vectors in `SKIPPED`, which assume a bad-block cache.
-- The `heze` fixture tree, one ignored entry. See "Accounting for every fork
+- The `heze` and `izar` fixture trees, one ignored entry each. See "Accounting for every fork
   directory" below.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.1.
+  are not curve points: every `fast_confirmation` case at v1.7.3.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
@@ -1153,8 +1153,8 @@ its cases become ordinary tests, individually named and run. `heze` and `izar`,
 the forks after gloas, are still unparseable and would be silently skipped
 without this section's own accounting.
 
-So `UNMODELED_FORKS` names both. `v1.7.1` ships a `heze` directory, which
-reports as one ignored test, and none for `izar`, and
+So `UNMODELED_FORKS` names both. `v1.7.3` ships a directory for each,
+reported as one ignored test apiece, and
 `fixture_forks/every_directory_is_accounted_for` fails if the tree holds a fork
 directory that is neither parseable nor listed. A release that adds a fork
 forces a decision instead of quietly widening the gap.

@@ -5660,15 +5660,16 @@ impl SpeculativeTransition {
     }
 }
 
-/// [New in Gloas:EIP8560] The check [`on_block`] makes first, once the block is
+/// [New in Fulu:EIP8560] The check [`on_block`] makes first, once the block is
 /// known not to be imported already: a block subject to EIP-8560, one whose
-/// slot's epoch is at or after `GLOAS_FORK_EPOCH` on a node enforcing it
+/// slot's epoch is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` on a node
+/// enforcing it
 /// ([`Store::eip_8560_applies`]), carries no attester slashing.
 ///
 /// The state transition is unchanged (EIP-8560 is a soft fork), so the block
 /// is refused here, ahead of it, and its slashings never reach
 /// [`on_attester_slashing`]: the chain actor runs that only for a block
-/// `on_block` imported. A block from before the fork is never subject to it,
+/// `on_block` imported. A block from before the epoch is never subject to it,
 /// whenever it is imported. One function for both callers, so
 /// [`speculate_transition`] refuses exactly the blocks `on_block` would refuse
 /// here.
@@ -5947,8 +5948,8 @@ pub fn on_block_speculative(
         return Ok(());
     }
 
-    // [New in Gloas:EIP8560] A block from `GLOAS_FORK_EPOCH` on carries no attester
-    // slashing, on a node enforcing it. Ahead of every read below and of the
+    // [New in Fulu:EIP8560] A block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on
+    // carries no attester slashing, on a node enforcing it. Ahead of every read below and of the
     // state transition, which EIP-8560 leaves unchanged.
     check_eip_8560(store, &signed_block)?;
 
@@ -13555,14 +13556,15 @@ mod tests {
             (config, store, block)
         }
 
-        /// A fulu store anchored one epoch in, gloas scheduled from epoch 2,
-        /// with its clock at gloas's first slot, and a validly signed fulu
-        /// child in epoch 1 carrying a double vote by validator 3: a block from
-        /// before the fork, imported after it.
-        fn fulu_child_imported_after_the_fork() -> (Config, Store, SignedBeaconBlock) {
+        /// A fulu store anchored one epoch in, gloas scheduled from epoch 2 and
+        /// attester slashings disabled from `disabled_from`, with its clock at
+        /// gloas's first slot, and a validly signed fulu child in epoch 1
+        /// carrying a double vote by validator 3.
+        fn fulu_child(disabled_from: Epoch) -> (Config, Store, SignedBeaconBlock) {
             let config = Config::mainnet()
                 .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 2);
+                .with_fork_epoch(ForkName::Gloas, 2)
+                .with_attester_slashings_disabled_epoch(disabled_from);
             let mut anchor_state = test_state::with_signing_validators_at(ForkName::Fulu, 64);
             let lookahead = initialize_proposer_lookahead(&anchor_state).expect("lookahead");
             let sync_committee =
@@ -13653,7 +13655,7 @@ mod tests {
             speculate_transition(store, block, config, &CommitteeCache::default()).is_some()
         }
 
-        /// The premise of every test here: the block's slot is gloas's, so
+        /// The premise: the block's slot is past the epoch, so
         /// EIP-8560 applies to it while enforcement is on.
         fn assert_subject(store: &Store, block: &SignedBeaconBlock) {
             assert!(store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
@@ -13700,13 +13702,29 @@ mod tests {
             assert!(store.has_state(&root).expect("get"));
         }
 
-        /// A block from before `GLOAS_FORK_EPOCH` is never subject to
+        /// A fulu block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on is subject
+        /// to EIP-8560, before gloas as after it: one carrying an attester
+        /// slashing fails, and imports once enforcement is off.
+        #[test]
+        fn a_fulu_block_carrying_an_attester_slashing_fails_from_the_epoch() {
+            let (config, mut store, block) = fulu_child(1);
+            assert_subject(&store, &block);
+            assert!(!speculates(&store, &block, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, block.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+            store.set_enforce_eip_8560(false);
+            import(&mut store, block, &config).expect("imports with enforcement off");
+        }
+
+        /// A block from before `ATTESTER_SLASHINGS_DISABLED_EPOCH` is never subject to
         /// EIP-8560, whenever it is imported: a fulu block carrying an
         /// attester slashing imports while the store's clock is already in
         /// gloas, where an attester slashing on its own would be ignored.
         #[test]
         fn a_pre_gloas_block_carrying_an_attester_slashing_imports_after_the_fork() {
-            let (config, mut store, block) = fulu_child_imported_after_the_fork();
+            let (config, mut store, block) = fulu_child(2);
             assert!(block.has_attester_slashings());
             assert!(
                 store.eip_8560_applies(get_current_store_epoch(&store, &config)),

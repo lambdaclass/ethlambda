@@ -28,7 +28,7 @@ use ethlambda_types::{
         bits_is_subset, validator_indices,
     },
     beacon::{
-        config::{Config, GasLimitSchedule, MinTransactionGas},
+        config::{AttesterSlashingsDisabledEpoch, Config, GasLimitSchedule, MinTransactionGas},
         constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
             BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
@@ -204,6 +204,19 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.min_transaction_gas = from.min_transaction_gas,
+    },
+    ConfigRow {
+        name: "ATTESTER_SLASHINGS_DISABLED_EPOCH",
+        key: b"config_attester_slashings_disabled_epoch",
+        encode: |config| config.attester_slashings_disabled_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.attester_slashings_disabled_epoch =
+                AttesterSlashingsDisabledEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| {
+            into.attester_slashings_disabled_epoch = from.attester_slashings_disabled_epoch;
+        },
     },
 ];
 
@@ -3696,20 +3709,23 @@ impl Store {
         self.enforce_eip_8560 = enforce;
     }
 
-    /// Whether EIP-8560 applies at `epoch`: enforcement is on and `epoch` is
-    /// at or after `GLOAS_FORK_EPOCH`.
+    /// Whether EIP-8560 applies at `epoch`: enforcement is on, `epoch` is at
+    /// or after `ATTESTER_SLASHINGS_DISABLED_EPOCH`, and its fork is fulu or
+    /// later, the forks whose rules read that key.
     ///
     /// `epoch` is a block's own slot's epoch for the block and the attester
     /// slashings it carries, and the clock's epoch for an attester slashing
     /// that arrives on its own, read with the gossip clock disparity allowance
     /// where gossip and the Beacon API validate it. A block from before the
-    /// fork is never subject to it, whenever it is processed.
+    /// epoch is never subject to it, whenever it is processed.
     ///
     /// EIP-8560 ends at `IZAR_FORK_EPOCH`, which this build has no fork for
     /// yet; once it does, the upper bound `&& epoch <
     /// self.config.izar_fork_epoch` goes here.
     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
-        self.enforce_eip_8560 && epoch >= self.config.gloas_fork_epoch
+        self.enforce_eip_8560
+            && epoch >= self.config.attester_slashings_disabled_epoch.0
+            && self.config.fork_at_epoch(epoch) >= ForkName::Fulu
     }
 
     /// Replaces the persisted configuration with `config`, on disk and in
@@ -13830,7 +13846,14 @@ mod tests {
         let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
         assert!(store.config().gas_limit_schedule.is_empty());
         let (filled, missing) = store.fill_missing_config_keys(&scheduled);
-        assert_eq!(missing, ["GAS_LIMIT_SCHEDULE", "MIN_TRANSACTION_GAS"]);
+        assert_eq!(
+            missing,
+            [
+                "GAS_LIMIT_SCHEDULE",
+                "MIN_TRANSACTION_GAS",
+                "ATTESTER_SLASHINGS_DISABLED_EPOCH"
+            ]
+        );
         assert_eq!(filled, scheduled);
 
         // What a resume does next: the file's config, rows included.
