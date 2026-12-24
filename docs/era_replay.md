@@ -73,7 +73,7 @@ ethlambda replay-era --network <mainnet|sepolia|hoodi|dir> --era-dir <dir> \
 | `--network` | Resolved like `beacon`'s: a built-in name or a directory of published files. Its `CONFIG_NAME` names the era files and the host |
 | `--era-dir` | Where `<config-name>-<NNNNN>-<8 hex>.era` files are read from and downloaded to |
 | `--era` | Repeatable. A number, or `latest` (newest era the host lists; needs `--download`) |
-| `--download` | Fetch missing files from `https://<network>.era.nimbus.team/`, matching the `<network>-<NNNNN>-` prefix in the index page. Written to `.part`, renamed on success |
+| `--download` | Fetch missing files from `https://<network>.era.nimbus.team/`, matching the `<network>-<NNNNN>-` prefix in the index page. Written to `.part`, renamed on success. A stalled or dropped transfer is retried up to 10 times, resuming where it stopped; a reply that is not the rest of the file is an error |
 | `--max-blocks` | Smoke mode: stop the era after K applied blocks. Per-block checks still run; the end-of-era checks are skipped and reported as `skipped`. Takes a single `--era`; combining it with several is a CLI error, since a smoke run stops mid-era and cannot chain |
 | `--report` | JSON array with one entry per era: network, era, `blocks_applied`, `blocks_already_in_state`, `skipped_empty_slots`, `elapsed_secs`, `apply_secs`, `mean_ms_per_block`, the oracle checks with their outcome, and `error` |
 

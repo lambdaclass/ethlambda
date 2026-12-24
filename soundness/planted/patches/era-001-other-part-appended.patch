@@ -1,0 +1,17 @@
+# Planted bug: a part of the file other than the rest of it is appended
+# Invariant: ERA-001
+# Expect: era::download::tests::a_part_other_than_the_rest_is_refused
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -164,8 +164,8 @@
+     let (bytes, size) = range.split_once('/')?;
+     let (first, last) = bytes.split_once('-')?;
+     let size: u64 = size.parse().ok()?;
+-    (first.parse() == Ok(start) && last.parse::<u64>().ok()?.checked_add(1) == Some(size))
+-        .then_some(size)
++    let _ = (first, last, start);
++    Some(size)
+ }
+ 
+ /// A download that keeps what it has across attempts.

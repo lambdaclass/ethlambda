@@ -1,0 +1,14 @@
+# Planted bug: a file the host does not have is asked for ten times
+# Invariant: ERA-001
+# Expect: era::download::tests::a_missing_file_is_not_retried
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -72,6 +72,7 @@
+             return false;
+         }
+         err.status().is_none_or(|status| {
++            status.is_client_error() ||
+             status.is_server_error()
+                 || status == StatusCode::TOO_MANY_REQUESTS
+                 || status == StatusCode::REQUEST_TIMEOUT
