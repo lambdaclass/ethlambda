@@ -4926,7 +4926,7 @@ impl BlockChainServer {
         }
     }
 
-    /// Applies a gossip payload attestation message to fork choice, with the
+    /// Applies a verified payload attestation message to fork choice, with the
     /// clock first advanced to the instant it arrived: the specification's
     /// `on_payload_attestation_message` rejects a vote outside its own slot,
     /// and only the arrival says which slot that is.
@@ -4936,9 +4936,11 @@ impl BlockChainServer {
     /// within its own slot and the specification makes queueing it optional,
     /// so it is not held.
     ///
-    /// The message passed gossip validation in `ethlambda-p2p`, which
-    /// verified its signature and the sender's committee seat, so only the
-    /// store-state checks run here.
+    /// The sender verified the signature: `ethlambda-p2p` for a vote off
+    /// gossip, the Beacon API for one submitted to this node
+    /// (`P2PToBlockChain::new_payload_attestation_message` requires it). So
+    /// only the store-state checks run here, not a second BLS verification on
+    /// the chain actor.
     fn apply_payload_attestation_message(
         &mut self,
         message: &gloas::PayloadAttestationMessage,
@@ -4949,17 +4951,16 @@ impl BlockChainServer {
         let slot = message.data.slot;
         let validator = message.validator_index;
         let block_root = message.data.beacon_block_root;
-        let _ =
-            fork_choice::on_payload_attestation_message(&mut self.store, message, false, &config)
-                .inspect_err(|err| {
-                    debug!(
-                        slot,
-                        validator,
-                        block_root = %ShortRoot(&block_root.0),
-                        %err,
-                        "Dropping a payload attestation message"
-                    )
-                });
+        let _ = fork_choice::apply_verified_payload_attestation(&mut self.store, message, &config)
+            .inspect_err(|err| {
+                debug!(
+                    slot,
+                    validator,
+                    block_root = %ShortRoot(&block_root.0),
+                    %err,
+                    "Dropping a payload attestation message"
+                )
+            });
     }
 
     /// Milliseconds until this actor's next tick, dispatched by chain: lean's
@@ -6395,6 +6396,57 @@ mod tests {
                 .payload_timeliness_vote(&message.data.beacon_block_root)
                 .is_none()
         );
+    }
+
+    /// The actor counts a vote its sender verified without paying for a second
+    /// signature check, which the zero signature here would fail, and still
+    /// refuses one from outside the block's committee.
+    #[tokio::test]
+    async fn a_verified_payload_attestation_is_counted_without_a_second_signature_check() {
+        use ethlambda_state_transition::beacon::helpers::test_state;
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let slot_ms = config.slot_duration_ms;
+        let mut store = beacon_store_with_config(GENESIS_TIME, 0, config);
+        let root = H256::repeat_byte(9);
+        let mut state = test_state::with_validators_at(ForkName::Gloas, 4);
+        let BeaconState::Gloas(inner) = &mut state else {
+            unreachable!("with_validators_at(Gloas) builds a gloas state");
+        };
+        inner.slot = 1;
+        // The committee of slot 1, read one epoch of slots into the window:
+        // validator 3 in one seat and validator 0 in every other.
+        let mut committee = vec![0; preset::ptc_size()];
+        committee[2] = 3;
+        inner.ptc_window[preset::slots_per_epoch() as usize + 1] = committee.try_into().unwrap();
+        store.insert_state(root, state).unwrap();
+        store.set_payload_timeliness_vote(root, vec![None; preset::ptc_size()]);
+        store.set_payload_data_availability_vote(root, vec![None; preset::ptc_size()]);
+        store
+            .set_time_ms(seconds_to_milliseconds(GENESIS_TIME) + slot_ms)
+            .unwrap();
+        let mut server = beacon_server(store);
+        let mut message = gloas::PayloadAttestationMessage {
+            validator_index: 2,
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        message.data.slot = 1;
+        message.data.beacon_block_root = root;
+        message.data.payload_present = true;
+        let seats = |server: &BlockChainServer| -> Vec<usize> {
+            let votes = server.store.payload_timeliness_vote(&root).unwrap();
+            (0..votes.len())
+                .filter(|&seat| votes[seat].is_some())
+                .collect()
+        };
+
+        server.apply_payload_attestation_message(&message, &BlockArrival::now());
+        assert!(seats(&server).is_empty());
+
+        message.validator_index = 3;
+        server.apply_payload_attestation_message(&message, &BlockArrival::now());
+        assert_eq!(seats(&server), vec![2]);
     }
 
     /// A fulu-era block arriving after the attestation deadline used to be
