@@ -43,6 +43,7 @@ soundness_count_words() {
 # its output in the log file $2. Remaining arguments: crate, target (`lib` or
 # `test:<name>`), then the test names. Returns cargo's exit status, 124 when
 # SOUNDNESS_TEST_TIMEOUT (seconds) ran out, where `timeout` exists.
+# SOUNDNESS_CARGO_ARGS, a word list, replaces the `--profile` it builds with.
 #
 # Stdin is /dev/null: callers run this inside `while read` loops over the plan,
 # and nothing under cargo may eat the plan's remaining lines.
@@ -61,7 +62,7 @@ soundness_run_group() {
     if [ -n "${SOUNDNESS_TEST_TIMEOUT:-}" ] && command -v timeout > /dev/null 2>&1; then
         limit="timeout $SOUNDNESS_TEST_TIMEOUT"
     fi
-    # shellcheck disable=SC2086  # target_args and limit are word lists on purpose
-    (cd "$checkout" && $limit cargo test --locked --profile "$SOUNDNESS_PROFILE" -p "$krate" \
-        $target_args -- --exact "$@") > "$log" 2>&1 < /dev/null
+    # shellcheck disable=SC2086  # target_args, limit and the cargo arguments are word lists on purpose
+    (cd "$checkout" && $limit cargo test --locked \
+        ${SOUNDNESS_CARGO_ARGS:---profile $SOUNDNESS_PROFILE} -p "$krate" $target_args -- --exact "$@") > "$log" 2>&1 < /dev/null
 }

@@ -114,6 +114,7 @@ soundness/
 ├── src/main.rs                 soundness-registry: plan, patches, check-roadmap, check-changelog, unsafe-scan
 ├── tests/drift_guard.rs        holds the registry to the tree
 ├── scripts/lib.sh              shell helpers shared by verify.sh and planted/run.sh
+├── scripts/bench_planted.py    times planted/run.sh on a seeded sample of patches
 ├── scripts/check_lock_parity.py
 ├── planted/run.sh              the kill matrix
 ├── planted/patches/*.patch     one or more per enforced invariant
