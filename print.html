@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-0f08824b.js";
+            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -2301,7 +2301,7 @@ binary levels, so its rebuilt successor rehashes only the paths of the
 children that changed. A bottom inner node and its leaves hash level by
 level, one call per level across all of them (<code>Tree::hash</code>); above them,
 changed subtrees hash in parallel. Each call goes to libssz’s SHA-256
-kernel, up to four pairs at a time (<code>batch.rs</code>).</li>
+kernels, several pairs at a time (<code>batch.rs</code>).</li>
 <li><strong>Writes are buffered.</strong> <code>get_mut</code>, <code>IndexMut</code> and <code>push</code> record the new
 value (balances and participation in a <code>SparseMap</code>, a hash table sorted when
 it is applied, so the cost follows the writes and not the list);
@@ -14099,15 +14099,17 @@ dependencies on <code>lambdaclass/libssz</code>, pinned by <code>rev</code> rath
 no published release has: <code>DerefMut</code>/<code>IndexMut</code> on <code>SszList</code>
 (lambdaclass/libssz#33), the same on <code>ProgressiveList</code> for gloas’s progressive
 state lists (#37). The pinned revision also has libssz’s own SHA-256 kernels
-(#43), which hash up to four pairs of nodes at a time and which
-<code>ethlambda-ssz-tree</code> hashes the state’s lists with. A
+(#43, #94), which hash several pairs of nodes at a time (four with the CPU’s
+SHA-256 instructions, sixteen with AVX-512) and which <code>ethlambda-ssz-tree</code>
+hashes the state’s lists with. It must also carry #93: without it, hashing a
+single pair is about 90 times slower in our <code>x86-64-v3</code> builds on Zen 2. A
 routine <code>cargo update</code> must not be able to move the code that decides every
 state root, hence the <code>rev</code>. They are git dependencies rather than a
 <code>[patch.crates-io]</code> override because nothing outside this workspace depends
 on libssz, so there is no second copy to unify, and because the Shadow build
 appends its own <code>[patch.crates-io]</code> table (<code>shadow/cargo-patch.toml</code>) to the
 workspace manifest, which a second table would collide with. Return them to a
-crates.io version once a release carries #33, #37 and #43.</li>
+crates.io version once a release carries #33, #37, #43, #93 and #94.</li>
 <li><strong><code>ethrex</code></strong>: one pin for its three crates, which p2p’s discovery runs on; see
 <a href="#peer-discovery-discv5">Peer discovery</a>.</li>
 <li><strong><code>rusqlite</code></strong>: the validator client’s slashing-protection record
