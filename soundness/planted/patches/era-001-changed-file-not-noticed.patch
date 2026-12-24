@@ -1,0 +1,18 @@
+# Planted bug: a resumed download does not say which file its first bytes came from, so the rest of another one is appended to them
+# Invariant: ERA-001
+# Expect: era::download::tests::an_interrupted_download_resumes_where_it_stopped
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+index 50f544c0f..2ccc59b18 100644
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -182,8 +182,8 @@ impl Download {
+             && self.written > 0
+         {
+             request = request
+-                .header(RANGE, format!("bytes={}-", self.written))
+-                .header(IF_RANGE, etag);
++                .header(RANGE, format!("bytes={}-", self.written));
++            let _ = (IF_RANGE, etag);
+         }
+         let mut response = request
+             .send()

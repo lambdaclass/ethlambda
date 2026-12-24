@@ -1,0 +1,16 @@
+# Planted bug: a whole file sent in answer to a resumed download is appended to the bytes already there
+# Invariant: ERA-001
+# Expect: era::download::tests::a_file_that_changed_meanwhile_starts_over
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+index 50f544c0f..168d21b72 100644
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -201,8 +201,6 @@ impl Download {
+             );
+             size
+         } else {
+-            self.file.set_len(0)?;
+-            self.file.rewind()?;
+             self.written = 0;
+             self.etag = response.headers().get(ETAG).cloned();
+             response.content_length()
