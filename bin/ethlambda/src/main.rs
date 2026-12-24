@@ -504,6 +504,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
              for a proposer no validator client named a fee recipient for burns its fees."
         );
     }
+    let graffiti_client_versions = match &network {
+        Network::Lean(_) => false,
+        Network::Mainnet { mainnet, .. } => !mainnet.disable_graffiti_client_versions,
+    };
     let allow_private_builder_urls = match &network {
         Network::Lean(_) => false,
         Network::Mainnet { mainnet, .. } => mainnet.allow_private_builder_urls,
@@ -1023,6 +1027,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     engine: rpc_engine,
                     events: rpc_events,
                     client_version: version::engine_client_version(),
+                    graffiti_client_versions,
                     identity: rpc_identity,
                     builder,
                     builder_fallback,
