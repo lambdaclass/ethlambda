@@ -425,6 +425,17 @@ pub(crate) struct MainnetOptions {
     #[arg(long)]
     pub(crate) disable_eip_8560: bool,
 
+    /// Leave the graffiti of the blocks this node produces as the validator
+    /// client sent it, rather than append the execution client's and this
+    /// client's codes and commits (`hello RH1a2bLA3c4d`).
+    ///
+    /// The suffix is how client diversity is measured, so it is on by
+    /// default. With this flag a block requested without graffiti has an empty
+    /// one. The versions `/eth/v1/node/version`, `/eth/v2/node/version` and
+    /// the p2p agent string report are not affected.
+    #[arg(long)]
+    pub(crate) disable_graffiti_client_versions: bool,
+
     /// Execution address a locally built payload pays when no validator
     /// client has named a fee recipient for the proposer (through
     /// `prepare_beacon_proposer` or a builder registration), and, on gloas,
@@ -1324,6 +1335,17 @@ mod tests {
         let mut args = beacon_args();
         args.push("--disable-eip-8560");
         assert!(parse_beacon(args).mainnet.disable_eip_8560);
+    }
+
+    /// Produced blocks name the clients in their graffiti unless the operator
+    /// opts out.
+    #[test]
+    fn graffiti_names_the_clients_unless_disabled() {
+        let default = parse_beacon(beacon_args()).mainnet;
+        assert!(!default.disable_graffiti_client_versions);
+        let mut args = beacon_args();
+        args.push("--disable-graffiti-client-versions");
+        assert!(parse_beacon(args).mainnet.disable_graffiti_client_versions);
     }
 
     /// EIP-8560 is a Beacon Chain rule, so the flag is beacon-only.
