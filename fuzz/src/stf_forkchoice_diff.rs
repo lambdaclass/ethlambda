@@ -47,7 +47,7 @@ use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_choice::LatestMessage;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{
-    Epoch, Gwei, HashTreeRoot as _, Root, Slot, ValidatorIndex,
+    Epoch, Gwei, HASH_SIZE, HashTreeRoot as _, Root, Slot, ValidatorIndex,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
@@ -411,7 +411,7 @@ fn fork_choice_config() -> Config {
 
 /// A non-zero root that sorts by `high` first, unique by `index`.
 fn root(high: u8, index: usize) -> Root {
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; HASH_SIZE];
     bytes[0] = high;
     bytes[1..9].copy_from_slice(&(index as u64 + 1).to_be_bytes());
     Root::from(bytes)

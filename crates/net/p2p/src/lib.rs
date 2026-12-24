@@ -3107,8 +3107,13 @@ impl Handler<BlockStateReady> for P2PServer {
 /// one [`ColumnBatch`]: each peer gets one `DataColumnsByRoot` request for
 /// every block it is asked about here. A lone request is a batch of one,
 /// sent at once like any other.
+///
+/// Requests naming one block are one ask for all their columns, since each
+/// ask may end the block's lookup and start another: what the first planned
+/// would be sent for a lookup nothing waits on.
 async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
-    let mut batch = ColumnBatch::default();
+    let mut missing: Vec<(H256, Vec<u64>)> = Vec::new();
+    let mut asked_about: HashMap<H256, usize> = HashMap::new();
     for request in requests {
         let FetchRequest {
             block_root,
@@ -3122,9 +3127,18 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
         if needs_block {
             fetch_missing_block(server, block_root).await;
         }
-        if !columns.is_empty() {
-            queue_missing_columns(server, block_root, columns, &mut batch);
+        if columns.is_empty() {
+            continue;
         }
+        let index = *asked_about.entry(block_root).or_insert(missing.len());
+        match missing.get_mut(index) {
+            Some((_, merged)) => merged.extend(columns),
+            None => missing.push((block_root, columns)),
+        }
+    }
+    let mut batch = ColumnBatch::default();
+    for (block_root, columns) in missing {
+        queue_missing_columns(server, block_root, columns, &mut batch);
     }
     send_column_batch(server, batch).await;
 }
@@ -3946,11 +3960,11 @@ async fn handle_behaviour_event(
 /// Derive each entry's `PeerId` from its secp256k1 private key.
 ///
 /// Drops entries whose key fails to parse, with a `warn!` per drop.
-pub fn derive_peer_ids(names_and_privkeys: HashMap<String, H256>) -> HashMap<PeerId, String> {
+pub fn derive_peer_ids(names_and_privkeys: HashMap<String, [u8; 32]>) -> HashMap<PeerId, String> {
     names_and_privkeys
         .into_iter()
         .filter_map(|(name, mut privkey)| {
-            match secp256k1::SecretKey::try_from_bytes(&mut privkey.0) {
+            match secp256k1::SecretKey::try_from_bytes(&mut privkey) {
                 Ok(privkey) => {
                     let pubkey = Keypair::from(secp256k1::Keypair::from(privkey)).public();
                     Some((PeerId::from_public_key(&pubkey), name))
@@ -5471,6 +5485,20 @@ mod tests {
         }
     }
 
+    /// `node`'s QUIC listen address, for a test that dials it again right after
+    /// closing the first connection. Over TCP that second dial can fail: both
+    /// leave from the dialer's own listen port, so they share one address pair,
+    /// and macOS answers `EADDRINUSE` while the closed one is in `TIME_WAIT`.
+    async fn next_quic_listen_addr(node: &mut BuiltSwarm) -> Multiaddr {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await
+                && address.iter().any(|p| matches!(p, Protocol::QuicV1))
+            {
+                return address;
+            }
+        }
+    }
+
     /// A disconnect closes the connections it names and no others: one asked
     /// for during an earlier stay of the peer, and carried out only once it has
     /// come back, leaves the connection it came back over open.
@@ -5479,13 +5507,10 @@ mod tests {
         let mut listener = test_swarm(true, 1, 200);
         let mut dialer = test_swarm(true, 2, 200);
         let listener_id = listener.local_peer_id;
-        let address = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } =
-                listener.swarm.select_next_some().await
-            {
-                break address.with_p2p(listener_id).expect("a peer id");
-            }
-        };
+        let address = next_quic_listen_addr(&mut listener)
+            .await
+            .with_p2p(listener_id)
+            .expect("a peer id");
         let disconnect = |connections| swarm_adapter::SwarmCommand::Disconnect {
             peer: listener_id,
             connections,
@@ -5510,6 +5535,9 @@ mod tests {
                         SwarmEvent::ConnectionClosed { connection_id, .. } => {
                             assert_eq!(connection_id, connections[0]);
                             dialer.swarm.dial(address.clone()).expect("the dial is taken");
+                        }
+                        SwarmEvent::OutgoingConnectionError { error, .. } => {
+                            panic!("a dial failed: {error:?}");
                         }
                         _ => {}
                     },
@@ -5550,13 +5578,7 @@ mod tests {
         let mut listener = test_swarm(true, 1, 200);
         let dialer = test_swarm(true, 2, 200);
         let listener_id = listener.local_peer_id;
-        let address = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } =
-                listener.swarm.select_next_some().await
-            {
-                break address;
-            }
-        };
+        let address = next_quic_listen_addr(&mut listener).await;
         let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
@@ -5603,6 +5625,9 @@ mod tests {
                             handle.disconnect(listener_id, vec![connection_id]);
                         }
                         SwarmEvent::ConnectionClosed { .. } => break,
+                        SwarmEvent::OutgoingConnectionError { error, .. } => {
+                            panic!("a dial failed: {error:?}");
+                        }
                         _ => {}
                     }
                 }

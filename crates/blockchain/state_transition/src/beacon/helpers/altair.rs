@@ -43,7 +43,7 @@ use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Epoch, Gwei, ParticipationFlags, ValidatorIndex};
+use crate::beacon::primitives::{Epoch, Gwei, HASH_SIZE, ParticipationFlags, ValidatorIndex};
 
 use super::accessors::{
     get_active_validator_indices, get_block_root, get_block_root_at_slot, get_current_epoch,
@@ -118,10 +118,10 @@ pub fn get_next_sync_committee_indices(state: &BeaconState) -> Result<Vec<Valida
         // its own shuffled candidate.
         let candidate_index = active_validator_indices[shuffled_index as usize];
 
-        let mut random_input = Vec::with_capacity(32 + 8);
+        let mut random_input = Vec::with_capacity(HASH_SIZE + 8);
         random_input.extend_from_slice(&seed.0);
-        random_input.extend_from_slice(&(i / 32).to_le_bytes());
-        let random_byte = hash(&random_input).0[(i % 32) as usize] as u64;
+        random_input.extend_from_slice(&(i / HASH_SIZE as u64).to_le_bytes());
+        let random_byte = hash(&random_input).0[(i % HASH_SIZE as u64) as usize] as u64;
 
         let effective_balance = state.validator(candidate_index)?.effective_balance;
         if effective_balance * MAX_RANDOM_BYTE >= preset::MAX_EFFECTIVE_BALANCE * random_byte {

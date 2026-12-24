@@ -1,0 +1,19 @@
+# Planted bug: the columns of a request that never went out still count as on the wire
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..09e24169 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2293,11 +2293,6 @@ fn take_back_unsent_asks(
+         else {
+             continue;
+         };
+-        for column in &ask.columns {
+-            if pending.asked.get(column) == Some(&peer) {
+-                pending.asked.remove(column);
+-            }
+-        }
+         if beyond_custody.contains(&(peer, ask.lookup)) {
+             pending.asked_beyond_custody = false;
+         }

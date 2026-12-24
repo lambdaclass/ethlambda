@@ -378,7 +378,7 @@ impl StateGindices {
     }
 }
 
-fn fork_at_slot(slot: Slot, config: &Config) -> ForkName {
+pub(crate) fn fork_at_slot(slot: Slot, config: &Config) -> ForkName {
     config.fork_at_epoch(compute_epoch_at_slot(slot))
 }
 

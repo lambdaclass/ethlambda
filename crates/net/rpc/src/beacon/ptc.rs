@@ -27,7 +27,7 @@ use ethlambda_blockchain::{EventBus, SyncStatusController};
 use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
-    fork_choice::get_payload_due_ms,
+    fork_choice::payload_due_ms_since_genesis,
     gloas_block_production::aggregate_payload_attestations,
     gossip::{
         IgnoreReason, Outcome, is_future_slot,
@@ -347,8 +347,10 @@ fn ptc_duties(
 /// votes on the block of its slot, and a slot that went empty has none.
 ///
 /// - `payload_present`: an envelope for the block reached this node before
-///   `get_payload_due_ms()` into the slot, the specification's rule. A late
-///   envelope, or one this node never saw, is `false`.
+///   `get_payload_due_ms()` into the slot, the specification's rule, and
+///   passes the gossip rules. Its columns and the execution client's verdict
+///   do not count, as the specification's note says. A late envelope, or one
+///   this node never saw, is `false`.
 /// - `blob_data_available`: the bid commits to no blobs, or the payload is
 ///   already verified (which required them), or every column this node
 ///   custodies for the block is stored. Columns are verified on arrival, so
@@ -452,9 +454,10 @@ fn payload_attestation_data(
         return Ok(None);
     };
 
-    let due_ms = slot
-        .saturating_mul(config.slot_duration_ms)
-        .saturating_add(get_payload_due_ms(&config));
+    // The chain actor records an envelope's arrival once it passes the
+    // gossip rules (bid, signature, post-state, block hash), whether or not
+    // its columns or the execution client's verdict have come in since.
+    let due_ms = payload_due_ms_since_genesis(slot, &config);
     let payload_present = store
         .beacon_envelope_seen_ms(&root)
         .is_some_and(|seen_ms| seen_ms < due_ms);
@@ -998,6 +1001,7 @@ mod tests {
     use axum::{body::Body, http::Request};
     use ethlambda_state_transition::beacon::{
         constants::DOMAIN_PTC_ATTESTER,
+        fork_choice::get_payload_due_ms,
         helpers::{
             accessors::get_domain,
             misc::compute_signing_root,
@@ -1900,6 +1904,38 @@ mod tests {
         // The deadline itself is already late.
         assert_eq!(present_when_seen_at(0).await, false);
         assert_eq!(present_when_seen_at(1_000).await, false);
+    }
+
+    /// An envelope the chain actor holds for its columns (or for the
+    /// execution client's verdict) is recorded as seen from its arrival, with
+    /// no verified payload. The two bits answer apart: present by arrival,
+    /// available by columns.
+    #[tokio::test]
+    async fn an_envelope_seen_on_time_is_present_while_its_columns_are_missing() {
+        let slot = gloas_state().slot();
+        let data_when_seen_at = |offset: i64| async move {
+            let (mut store, root) = store_with_head(gloas_state(), gloas_config(), 1);
+            let seen = (due_ms(&store, slot) as i64 + offset) as u64;
+            store.insert_beacon_envelope_seen(root, slot, seen);
+            assert!(!store.has_verified_payload(&root));
+            let reply = send(
+                store,
+                Default::default(),
+                Default::default(),
+                vec![0, 1],
+                Default::default(),
+                data_request(slot, None),
+            )
+            .await;
+            let data = reply.json()["data"].clone();
+            (
+                data["payload_present"].clone(),
+                data["blob_data_available"].clone(),
+            )
+        };
+
+        assert_eq!(data_when_seen_at(-1).await, (true.into(), false.into()));
+        assert_eq!(data_when_seen_at(0).await, (false.into(), false.into()));
     }
 
     #[tokio::test]

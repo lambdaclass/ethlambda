@@ -32,7 +32,7 @@
 //! case to guard: a committee that cannot supply sixteen aggregators should
 //! supply all of them.
 
-use ethlambda_types::beacon::primitives::BlsSignature;
+use ethlambda_types::beacon::primitives::{BlsSignature, HASH_SIZE};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
@@ -48,6 +48,15 @@ use crate::signing::SigningContext;
 /// `/eth/v1/config/spec` reports it too, and the two must name one value.
 pub use ethlambda_types::beacon::constants::TARGET_AGGREGATORS_PER_COMMITTEE;
 
+/// Consensus hash of a BLS selection proof (currently SHA-256).
+///
+/// Centralized here so attestation aggregation (`is_aggregator`) and sync
+/// committee aggregation (`is_sync_committee_aggregator`) share one hash
+/// primitive without depending on `ethlambda-state-transition`.
+pub(crate) fn selection_proof_hash(selection_proof: &BlsSignature) -> [u8; HASH_SIZE] {
+    Sha256::digest(selection_proof.0).into()
+}
+
 /// Whether `selection_proof` selects its signer as an aggregator for a
 /// committee of `committee_length` members.
 ///
@@ -59,7 +68,7 @@ pub use ethlambda_types::beacon::constants::TARGET_AGGREGATORS_PER_COMMITTEE;
 pub fn is_aggregator(committee_length: u64, selection_proof: &BlsSignature) -> bool {
     let modulo = (committee_length / TARGET_AGGREGATORS_PER_COMMITTEE).max(1);
 
-    let digest = Sha256::digest(selection_proof.0);
+    let digest = selection_proof_hash(selection_proof);
     // The specification's `bytes_to_uint64`, which is little-endian. Reading
     // these eight bytes the other way round would still select about one
     // validator in `modulo`, so the mistake would look statistically correct
@@ -115,7 +124,7 @@ mod tests {
             let mut bytes = [0u8; 96];
             bytes[..4].copy_from_slice(&seed.to_le_bytes());
             let signature = BlsSignature(bytes);
-            let digest = Sha256::digest(signature.0);
+            let digest = selection_proof_hash(&signature);
             let mut head = [0u8; 8];
             head.copy_from_slice(&digest[..8]);
             if u64::from_le_bytes(head) % modulo == 0 {
@@ -130,7 +139,7 @@ mod tests {
             let mut bytes = [0u8; 96];
             bytes[..4].copy_from_slice(&seed.to_le_bytes());
             let signature = BlsSignature(bytes);
-            let digest = Sha256::digest(signature.0);
+            let digest = selection_proof_hash(&signature);
             let mut head = [0u8; 8];
             head.copy_from_slice(&digest[..8]);
             if u64::from_le_bytes(head) % modulo != 0 {
@@ -218,12 +227,13 @@ mod tests {
             .find_map(|seed| {
                 let mut bytes = [0u8; 96];
                 bytes[..4].copy_from_slice(&seed.to_le_bytes());
-                let digest = Sha256::digest(bytes);
+                let signature = BlsSignature(bytes);
+                let digest = selection_proof_hash(&signature);
                 let mut head = [0u8; 8];
                 head.copy_from_slice(&digest[..8]);
                 let little = u64::from_le_bytes(head) % 8 == 0;
                 let big = u64::from_be_bytes(head) % 8 == 0;
-                (little != big).then_some((BlsSignature(bytes), little))
+                (little != big).then_some((signature, little))
             })
             .expect("some signature must distinguish the two byte orders");
 

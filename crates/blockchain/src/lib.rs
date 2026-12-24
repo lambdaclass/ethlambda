@@ -1907,7 +1907,7 @@ impl BlockChainServer {
             .map(|bid| (bid.builder_index, bid.block_hash));
         let is_new = !self
             .store
-            .has_state(&block_root)
+            .has_state_at(slot, &block_root)
             .expect("DB read should succeed");
         let outcome = match signed_block {
             SignedBeaconBlock::Lean(lean_block) => {
@@ -2759,9 +2759,10 @@ impl BlockChainServer {
     /// out, since every such move ends here: the tick's clock advance and the
     /// import cascade both call this after moving finality, and the one head
     /// change not made by the recompute itself (an `INVALID`
-    /// `forkchoiceUpdated` verdict's) happens inside it. After the
-    /// `forkchoiceUpdated` round trip, so `execution_optimistic` reflects the
-    /// verdict it carried.
+    /// `forkchoiceUpdated` verdict's) happens inside it. A head whose payload
+    /// is already `VALID` is announced before the `forkchoiceUpdated` round
+    /// trip ([`Self::notify_forkchoice_updated`]); any other waits for it, so
+    /// `execution_optimistic` reflects the verdict it carried.
     ///
     /// And where the sync gate is judged between ticks, for the same reason
     /// the head is: on a catch-up the tick waits behind every block range sync
@@ -2789,13 +2790,19 @@ impl BlockChainServer {
             timings.fcu_start = Some(start);
             timings.fcu_end = Some(end);
         }
-        let wall_clock_slot = self.wall_clock_slot();
-        self.events
-            .publish_beacon_changes(&self.store, wall_clock_slot);
+        // Whatever was not announced ahead of the round trip, or moved in it.
+        self.publish_beacon_changes();
         if !timings.head_failed {
             self.collect_light_client_data();
         }
         timings
+    }
+
+    /// Emit the beacon chain events for whatever moved since the last call.
+    fn publish_beacon_changes(&mut self) {
+        let wall_clock_slot = self.wall_clock_slot();
+        self.events
+            .publish_beacon_changes(&self.store, wall_clock_slot);
     }
 
     /// Apply an aggregate that already passed every gossip condition, or hold
@@ -3183,6 +3190,12 @@ impl BlockChainServer {
     /// The response carries a `PayloadStatusV1` of its own, which is the channel
     /// by which a block imported on `SYNCING` later becomes `VALID` or is found
     /// to be `INVALID`.
+    ///
+    /// A head the execution client already answered `VALID` for, with no
+    /// payload below it still undecided, is announced before the request goes
+    /// out. The answer has nothing to add to its events, and execution clients
+    /// can take well over 100 ms to give it, which a validator client attesting
+    /// on `head` would spend waiting.
     async fn notify_forkchoice_updated(&mut self) -> Option<(Instant, Instant)> {
         let client = self.engine.clone()?;
         let (_head_slot, head_root) = self.store.beacon_head()?;
@@ -3193,6 +3206,9 @@ impl BlockChainServer {
         // for a pre-gloas head, which keeps its own cached payload hash;
         // `None` there means a follower still on its checkpoint anchor.
         let plan = beacon_payloads::forkchoice_plan(&self.store, head_root)?;
+        if beacon_payloads::head_is_validated(&self.store, head_root, &plan) {
+            self.publish_beacon_changes();
+        }
         let state = plan.state;
         let gloas = plan.gloas;
 
@@ -3387,7 +3403,7 @@ impl BlockChainServer {
 
         // Beacon: a block whose post-state is already here needs no work.
         // `fork_choice::on_block` also returns early on a root that already
-        // has a post-state now (`Store::has_state`, the specification's own
+        // has a post-state now (`Store::has_state_at`, the specification's own
         // `store.blocks` guard, mapped onto what that membership means here;
         // see that call site's own doc for why `has_block` alone is the
         // wrong check), so calling it again costs little more than that one
@@ -3406,7 +3422,7 @@ impl BlockChainServer {
         if self.store.chain() == Chain::Beacon
             && self
                 .store
-                .has_state(&block_root)
+                .has_state_at(slot, &block_root)
                 .expect("DB read should succeed")
         {
             debug!(
@@ -8893,6 +8909,88 @@ mod tests {
         assert_eq!(as_head(&emitted[0]).block, A);
     }
 
+    /// A server whose head just moved from `G` to `A`, a block with an
+    /// execution payload, with `engine` as its execution client. The finalized
+    /// `G` is `VALID`, so only `A`'s own verdict can be missing.
+    fn server_with_new_execution_head(engine: ethlambda_engine::EngineClient) -> BlockChainServer {
+        let genesis_time = unix_now_ms() / 1000 - Config::mainnet().seconds_per_slot;
+        let mut store = event_store(genesis_time);
+        insert_event_block(&mut store, A, 1, G, &[(0, G)]);
+        store.insert_beacon_el_block_hash(A, 1, H256::repeat_byte(7));
+        store.record_execution_verdict(G, ExecutionVerdict::Valid);
+        let mut server = beacon_server(store);
+        server.engine = Some(engine);
+        set_head(&mut server.store, A);
+        server
+    }
+
+    /// The `head` of a block already found `VALID` does not wait for the
+    /// `forkchoiceUpdated` answer: here one that never comes.
+    #[tokio::test]
+    async fn a_validated_head_is_announced_before_forkchoice_updated_answers() {
+        // Accepts connections in its backlog and never answers one.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = silent.local_addr().expect("bound address");
+        let engine = ethlambda_engine::EngineClient::new(
+            format!("http://{addr}"),
+            ethlambda_engine::JwtSecret::new([0x0f; 32]),
+        )
+        .expect("a client");
+        let mut server = server_with_new_execution_head(engine);
+        let mut rx = server.events.subscribe();
+        fork_choice::mark_validated(&mut server.store, A);
+
+        let event = tokio::select! {
+            biased;
+            _ = server.recompute_beacon_head() => panic!("the round trip ended first"),
+            event = rx.recv() => event.expect("an event"),
+        };
+
+        let head = as_head(&event);
+        assert_eq!(head.block, A);
+        assert!(!head.execution_optimistic);
+    }
+
+    /// Announced once, not again when the answer arrives.
+    #[tokio::test]
+    async fn a_head_announced_before_forkchoice_updated_is_not_repeated_after_it() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (engine, _mock) =
+            mock_engine(status_json("VALID", None), status_json("VALID", None)).await;
+        let mut server = server_with_new_execution_head(engine);
+        let mut rx = server.events.subscribe();
+        fork_choice::mark_validated(&mut server.store, A);
+
+        server.recompute_beacon_head().await;
+
+        let emitted = drain(&mut rx);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(as_head(&emitted[0]).block, A);
+    }
+
+    /// A head with neither an optimistic marker nor a `VALID` on record reads
+    /// as validated until the answer says otherwise, so it has to wait for it:
+    /// announced early, it would claim `execution_optimistic: false`.
+    #[tokio::test]
+    async fn a_head_without_a_valid_verdict_waits_for_forkchoice_updated() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (engine, _mock) =
+            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
+        let mut server = server_with_new_execution_head(engine);
+        let mut rx = server.events.subscribe();
+        assert!(!server.store.is_beacon_block_optimistic(A), "the premise");
+
+        server.recompute_beacon_head().await;
+
+        let emitted = drain(&mut rx);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert!(as_head(&emitted[0]).execution_optimistic);
+    }
+
     #[tokio::test]
     async fn a_newly_stored_column_is_announced_once() {
         let mut server = beacon_server(beacon_store_at_slot_10());
@@ -9374,15 +9472,20 @@ mod tests {
         assert!(drain_all(&mut rx).is_empty());
     }
 
-    /// Other transitions are optional in the specification and left out here:
-    /// full to empty, and an empty head that stays empty.
+    /// `head_v2` repeats only when the head gains or loses its payload: not for
+    /// a status that stays the same, nor between the two that are not full.
     #[test]
-    fn only_empty_to_full_repeats_head_v2() {
+    fn a_head_that_stays_without_its_payload_does_not_repeat_head_v2() {
         let (store, mut events, mut rx) = fork_fixture(B);
-        store.set_head_payload_status(B, PayloadStatus::Full);
-        events.publish_beacon_changes(&store, 2);
-        store.set_head_payload_status(B, PayloadStatus::Empty);
-        events.publish_beacon_changes(&store, 2);
+        for status in [
+            PayloadStatus::Empty,
+            PayloadStatus::Empty,
+            PayloadStatus::Pending,
+            PayloadStatus::Empty,
+        ] {
+            store.set_head_payload_status(B, status);
+            events.publish_beacon_changes(&store, 2);
+        }
         assert!(drain_all(&mut rx).is_empty());
     }
 

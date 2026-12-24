@@ -9,7 +9,7 @@
 //! highest slot) and at most one `signed_attestations` entry (the highest
 //! source and the highest target).
 //!
-//! Up to v3.0.0-rc.3 that same shape was the record itself, kept in
+//! Up to v3.0.0-rc.4 that same shape was the record itself, kept in
 //! `slashing_protection.json` ([`MARKER_NAME`]). A record found there is moved
 //! into the database at the next start, and the file is replaced by the
 //! marker ([`render_marker`]): the same shape, naming no validator, with
@@ -28,14 +28,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
-use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, Root, Slot};
+use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, HASH_SIZE, Root, Slot};
 use ethlambda_types::beacon::serde_helpers::{hex_array, quoted_or_bare};
 use serde::{Deserialize, Serialize};
 
 use super::{Record, Signed};
 use crate::error::{Error, Result};
 
-/// Where the record was kept up to v3.0.0-rc.3, inside the validators
+/// Where the record was kept up to v3.0.0-rc.4, inside the validators
 /// directory, and where the marker is kept now.
 pub const MARKER_NAME: &str = "slashing_protection.json";
 
@@ -43,7 +43,7 @@ pub const MARKER_NAME: &str = "slashing_protection.json";
 pub const INTERCHANGE_VERSION: &str = "5";
 
 /// The version the marker gives itself: no interchange version, so a client
-/// that kept the record in [`MARKER_NAME`] (ethlambda v3.0.0-rc.3 and
+/// that kept the record in [`MARKER_NAME`] (ethlambda v3.0.0-rc.4 and
 /// earlier) refuses it with this text in its error, rather than take the
 /// file for "nothing signed" or, with `--init-slashing-protection`, start a
 /// fresh record beside the real one.
@@ -56,7 +56,7 @@ pub const MARKER_VERSION: &str = "moved: ethlambda now keeps this record in \
 pub(crate) enum TopLevel {
     /// The marker: the record is in the database, for this chain.
     Marker(Root),
-    /// The whole record, as v3.0.0-rc.3 and earlier kept it, still to be
+    /// The whole record, as v3.0.0-rc.4 and earlier kept it, still to be
     /// moved into the database.
     Record(Root, HashMap<BlsPubkey, Record>),
 }
@@ -81,7 +81,7 @@ struct Interchange {
 struct Metadata {
     interchange_format_version: String,
     #[serde(with = "hex_array")]
-    genesis_validators_root: [u8; 32],
+    genesis_validators_root: [u8; HASH_SIZE],
 }
 
 #[derive(Debug, Serialize, Deserialize)]

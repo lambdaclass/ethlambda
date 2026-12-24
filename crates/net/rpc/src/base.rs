@@ -1,12 +1,16 @@
+use std::cmp::Ordering;
+
 use axum::{
     Json, Router,
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     response::IntoResponse,
     routing::get,
 };
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::containers::SignedBeaconBlock;
+use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock};
+use ethlambda_types::primitives::H256;
 use libssz::SszEncode;
+use tracing::error;
 
 use crate::shared::content::ssz_response;
 
@@ -21,26 +25,59 @@ pub(crate) fn routes() -> Router<Store> {
         )
 }
 
+/// `404` when the store holds no state for the finalized checkpoint, `500` when
+/// reading the checkpoint or its state fails, the state is not a lean one, or
+/// its header does not fit its slot: a damaged data directory gets an error
+/// answer, never a panic and never a state no peer could use.
 pub(crate) async fn get_latest_finalized_state(
     axum::extract::State(store): axum::extract::State<Store>,
-) -> impl IntoResponse {
-    let finalized = store.latest_finalized().expect("finalized block exists");
+) -> axum::response::Response {
     let state = store
-        .get_state(&finalized.root)
-        .expect("finalized state exists")
-        .unwrap();
+        .latest_finalized()
+        .and_then(|finalized| store.get_state(&finalized.root))
+        .inspect_err(|err| error!(%err, "Failed to read the finalized state"));
+    let state = match state {
+        Ok(Some(state)) => state,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     // This endpoint is under the lean `/lean/v0/` surface, so a beacon state
-    // here would mean the store's chain tag lied, mirroring
-    // `get_latest_finalized_block`'s handling of `get_signed_block` below.
-    state.expect_lean();
+    // here would mean the store's chain tag lied.
+    let BeaconState::Lean(state) = state.as_ref() else {
+        error!(fork = %state.fork_name(), "The finalized state of a lean store is not a lean state");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut state = state.clone();
 
-    // The canonical post-state representation, which checkpoint sync checks
-    // the block's `state_root` against. The spec's `process_block_header`
-    // leaves the header's `state_root` zero and the next slot's
-    // `process_slots` fills it, so only a root cached while the state is
-    // still in its block's slot is cleared; past it the field is the block's
-    // real state root.
-    ssz_response(state.to_canonical_ssz())
+    // Serve the canonical state, which keeps checkpoint sync interoperable.
+    // `process_block_header` leaves `latest_block_header.state_root` zero for
+    // the rest of the block's slot, and `process_slots` fills it in with the
+    // real root when the state advances past that slot. The stored state may
+    // carry the root filled in early, so it is cleared inside the block's slot;
+    // past that slot the filled-in root is part of the canonical state and is
+    // served as stored. A header ahead of its state, or a zero root past the
+    // block's slot, is a state the state transition never produces.
+    let header_slot = state.latest_block_header.slot;
+    match state.slot.cmp(&header_slot) {
+        Ordering::Equal => state.latest_block_header.state_root = H256::ZERO,
+        Ordering::Greater if state.latest_block_header.state_root != H256::ZERO => {}
+        Ordering::Greater => {
+            error!(
+                slot = state.slot,
+                header_slot, "The finalized state is past its block with no root for it"
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Ordering::Less => {
+            error!(
+                slot = state.slot,
+                header_slot, "The finalized state's block header is ahead of it"
+            );
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+
+    ssz_response(state.to_ssz())
 }
 
 pub(crate) async fn get_latest_finalized_block(

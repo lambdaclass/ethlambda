@@ -1699,38 +1699,616 @@ mod tests {
         assert_eq!(body.as_ref(), expected_ssz.as_slice());
     }
 
-    /// Past its block's slot, the header's `state_root` is the block's real
-    /// state root, which the specification's `process_slot` writes there, and
-    /// it is served as it is: clearing it would serve a state no node holds.
-    #[tokio::test]
-    async fn a_finalized_state_past_its_blocks_slot_keeps_its_header_root() {
-        use ethlambda_types::state::State;
-        use libssz::{SszDecode, SszEncode};
+    /// Where the state of the block `checkpoint` names is stored: under the
+    /// block's slot, big-endian, then its root.
+    fn state_key(checkpoint: &ethlambda_types::checkpoint::Checkpoint) -> Vec<u8> {
+        [&checkpoint.slot.to_be_bytes()[..], &checkpoint.root.0].concat()
+    }
 
-        let mut state = create_test_state();
-        state.slot = 1;
+    /// A store with nothing cached whose finalized block is the one of `header`,
+    /// and whose row for that block's state holds `state` as it is, which no
+    /// write path of the store's would leave alone.
+    fn store_with_finalized_row(
+        header: &ethlambda_types::block::BlockHeader,
+        state: &ethlambda_types::state::State,
+    ) -> Store {
+        use ethlambda_storage::{CacheKey, StorageBackend, Table};
+        use ethlambda_types::beacon::fork::ForkName;
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::HashTreeRoot as _;
+        use libssz::SszEncode as _;
         let backend = Arc::new(InMemoryBackend::new());
-        // `init_store` writes the root into the header, whatever the slot.
-        let store = Store::from_anchor_state(backend, state, DEFAULT_MILLISECONDS_PER_SLOT);
-        let finalized = store.latest_finalized().expect("finalized checkpoint");
+        let store = Store::from_anchor_state(
+            backend.clone(),
+            create_test_state(),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let finalized = Checkpoint {
+            root: header.hash_tree_root(),
+            slot: header.slot,
+        };
+        let row = [&[ForkName::Lean.selector()][..], &state.to_ssz()].concat();
+        let mut batch = backend.begin_write().unwrap();
+        for (table, key, value) in [
+            (
+                Table::BlockHeaders,
+                finalized.root.to_ssz(),
+                header.to_ssz(),
+            ),
+            (Table::States, state_key(&finalized), row),
+            (
+                Table::Metadata,
+                b"latest_finalized".to_vec(),
+                finalized.to_ssz(),
+            ),
+        ] {
+            batch.put_batch(table, vec![(key, value)]).unwrap();
+        }
+        batch.commit().unwrap();
+        store.uncache_state(CacheKey::BlockState(finalized.root));
+        store
+    }
+
+    /// [`store_with_finalized_row`] with the finalized block the one of `state`'s
+    /// own header, so the store does hold `state` as that block's.
+    fn store_with_finalized_state(state: &ethlambda_types::state::State) -> Store {
+        use ethlambda_storage::CacheKey;
+        let store = store_with_finalized_row(&state.latest_block_header, state);
+        let finalized = store.latest_finalized().expect("the anchor is finalized");
         let stored = store.get_state(&finalized.root).unwrap().unwrap();
-        let stored = stored.expect_lean();
-        assert!(stored.slot > stored.latest_block_header.slot);
-        assert!(!stored.latest_block_header.state_root.is_zero());
+        assert_eq!(stored.expect_lean(), state);
+        store.uncache_state(CacheKey::BlockState(finalized.root));
+        store
+    }
 
-        let app = test_utils::test_api_router(store);
-        let request = Request::get("/lean/v0/states/finalized")
-            .body(Body::empty())
-            .unwrap();
-        let response = app.oneshot(request).await.unwrap();
+    /// What `/lean/v0/states/finalized` answers over `store`.
+    async fn finalized_state_response(store: Store) -> axum::response::Response {
+        test_utils::test_api_router(store)
+            .oneshot(
+                Request::builder()
+                    .uri("/lean/v0/states/finalized")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// [`finalized_state_response`]'s status, for the stores it has no state to
+    /// serve from.
+    async fn finalized_state_status(store: Store) -> StatusCode {
+        finalized_state_response(store).await.status()
+    }
+
+    /// Once a state has advanced past its block's slot, the header's
+    /// `state_root` holds the block's real post-state root, part of the
+    /// canonical state, so it is served as stored: neither cleared nor
+    /// replaced by the advanced state's own root, which is another value.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_past_its_block_keeps_the_header_root() {
+        use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+        use ethlambda_types::state::State;
+        use libssz::{SszDecode as _, SszEncode as _};
+        let mut advanced = create_test_state();
+        assert_eq!(advanced.latest_block_header.state_root, H256::ZERO);
+        let historical_root = advanced.hash_tree_root();
+        ethlambda_state_transition::process_slots(&mut advanced, 3).expect("the state advances");
+        let advanced_state_root = advanced.hash_tree_root();
+        assert_eq!(advanced.latest_block_header.state_root, historical_root);
+        assert!(historical_root != H256::ZERO && historical_root != advanced_state_root);
+
+        let response = finalized_state_response(store_with_finalized_state(&advanced)).await;
+
         assert_eq!(response.status(), StatusCode::OK);
-
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body.as_ref(), stored.to_ssz().as_slice());
-        let served = State::from_ssz_bytes(&body).expect("a lean state");
         assert_eq!(
-            served.latest_block_header.state_root,
-            stored.latest_block_header.state_root
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            SSZ_CONTENT_TYPE
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let served = State::from_ssz_bytes(&body).expect("the body is a state");
+        assert_eq!(served.latest_block_header.state_root, historical_root);
+        assert_eq!(served.hash_tree_root(), advanced_state_root);
+        assert_eq!(body.as_ref(), advanced.to_ssz());
+    }
+
+    /// A state the state transition never produces is answered `500`: one whose
+    /// header is ahead of it, whatever root that header holds, and one past its
+    /// block whose header never got the block's root. That goes for one read
+    /// from its row, which the store refuses, and for one it was handed and
+    /// still has in memory, which it answers with as it is.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_with_an_inconsistent_header_is_a_500() {
+        use ethlambda_types::beacon::containers::BeaconState;
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+        for (slot, header_slot, state_root) in [
+            (3, 4, H256::ZERO),
+            (4, 5, H256::repeat_byte(0xAB)),
+            (2, 1, H256::ZERO),
+        ] {
+            let what = format!("a state at slot {slot} over a header at {header_slot}");
+            let mut store = Store::from_anchor_state(
+                Arc::new(InMemoryBackend::new()),
+                create_test_state(),
+                DEFAULT_MILLISECONDS_PER_SLOT,
+            );
+            let anchor = store.head().expect("the anchor is the head");
+            // The anchor's child in all but its header, so its diff is written.
+            let mut history = vec![H256::ZERO; slot as usize];
+            history[0] = anchor;
+            let mut state = create_test_state();
+            state.slot = slot;
+            state.historical_block_hashes = history.try_into().unwrap();
+            state.latest_block_header = test_utils::make_block(header_slot, anchor).header();
+            state.latest_block_header.state_root = state_root;
+
+            let finalized = Checkpoint {
+                root: state.latest_block_header.hash_tree_root(),
+                slot: header_slot,
+            };
+            store
+                .insert_state(finalized.root, BeaconState::Lean(state.clone()))
+                .expect("the state is handed over");
+            store
+                .update_checkpoints(ForkCheckpoints::new(anchor, None, Some(finalized)))
+                .expect("the checkpoint is written");
+            let held = store.get_state(&finalized.root).unwrap().unwrap();
+            assert_eq!(held.expect_lean(), &state);
+            assert_eq!(
+                finalized_state_status(store).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{what}, in memory"
+            );
+
+            let mut committed = state.latest_block_header.clone();
+            committed.state_root = H256::repeat_byte(0xAB);
+            for header in [&state.latest_block_header, &committed] {
+                assert_eq!(
+                    finalized_state_status(store_with_finalized_row(header, &state)).await,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "{what}, in its row"
+                );
+            }
+        }
+    }
+
+    /// Asserts that the state of the block at `slot` on `parent_root`, stored as
+    /// that of the finalized block at slot 4, is answered `500`. Nothing in the
+    /// state itself is wrong, so it is served from under its own block.
+    async fn assert_refused_as_the_finalized_state(
+        slot: u64,
+        parent_root: ethlambda_types::primitives::H256,
+    ) {
+        use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+        let mut state = create_test_state();
+        state.slot = slot;
+        state.latest_block_header = test_utils::make_block(slot, parent_root).header();
+        let older = (0..slot - 1).map(|slot| H256::repeat_byte(slot as u8));
+        let history = older.chain([parent_root]).collect::<Vec<_>>();
+        state.historical_block_hashes = history.try_into().unwrap();
+        state.latest_block_header.state_root = state.hash_tree_root();
+        assert_eq!(
+            finalized_state_status(store_with_finalized_state(&state)).await,
+            StatusCode::OK
+        );
+
+        let mut finalized = test_utils::make_block(4, H256::repeat_byte(3)).header();
+        finalized.state_root = state.latest_block_header.state_root;
+        let store = store_with_finalized_row(&finalized, &state);
+
+        // Twice: the refused state must not be cached for the next request.
+        for _ in 0..2 {
+            assert_eq!(
+                finalized_state_status(store.clone()).await,
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
+
+    /// The state of the block one slot later is not the finalized block's.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_the_snapshot_of_another_block_is_a_500() {
+        use ethlambda_types::primitives::H256;
+        assert_refused_as_the_finalized_state(5, H256::repeat_byte(4)).await;
+    }
+
+    /// Nor is that of a block at the same slot on another parent, though the two
+    /// blocks' headers differ in nothing else.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_the_snapshot_of_a_sibling_block_is_a_500() {
+        use ethlambda_types::primitives::H256;
+        assert_refused_as_the_finalized_state(4, H256::repeat_byte(0xB3)).await;
+    }
+
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// A backend that panics once it has read `left` values, so a walk over
+    /// stored links that never ends fails its test instead of collecting rows
+    /// until memory runs out.
+    struct BoundedReads {
+        inner: InMemoryBackend,
+        left: std::sync::atomic::AtomicUsize,
+    }
+
+    struct BoundedView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        left: &'a std::sync::atomic::AtomicUsize,
+    }
+
+    impl ethlambda_storage::StorageBackend for BoundedReads {
+        fn begin_read(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageReadView + '_>, BackendError> {
+            Ok(Box::new(BoundedView {
+                inner: self.inner.begin_read()?,
+                left: &self.left,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<Box<dyn ethlambda_storage::StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for BoundedView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            use std::sync::atomic::Ordering;
+            let left = self
+                .left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                });
+            assert!(left.is_ok(), "the reads do not end");
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+            BackendError,
+        > {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// The bytes of a stored state diff that hold its `base_root` and its
+    /// `slot`: its first two fields, both of fixed size.
+    const DIFF_BASE_ROOT: std::ops::Range<usize> = 0..32;
+    const DIFF_SLOT: std::ops::Range<usize> = 32..40;
+
+    /// The root a block is kept under once its header is damaged.
+    enum Kept {
+        /// The one its header now hashes to, which the next block is then built
+        /// on: a block that was made this way.
+        UnderItsNewRoot,
+        /// The one it had: a row that changed where it is.
+        InPlace,
+    }
+
+    /// A lean store with nothing cached whose finalized state is the one of a
+    /// block at slot 2, held as a diff over the diff of the block at slot 1,
+    /// itself over the anchor at slot 0, all as the store writes them.
+    ///
+    /// `damage` rewrites the rows of the blocks at slots 1 and 2 first: it gets
+    /// each one's slot, its header, the bytes of its diff, and the roots of the
+    /// three blocks by slot. The rows are then kept under the root `kept` says
+    /// and the slot the header is left with, where a read looks for them. Also
+    /// returns the undamaged finalized state.
+    fn store_with_finalized_diff(
+        kept: Kept,
+        damage: impl Fn(
+            u64,
+            &mut ethlambda_types::block::BlockHeader,
+            &mut [u8],
+            &[ethlambda_types::primitives::H256; 3],
+        ),
+    ) -> (Store, ethlambda_types::state::State) {
+        use ethlambda_storage::{StorageBackend, Table};
+        use ethlambda_types::beacon::containers::BeaconState;
+        use ethlambda_types::checkpoint::Checkpoint;
+        use ethlambda_types::primitives::{H256, HashTreeRoot as _};
+        use libssz::SszEncode as _;
+
+        let backend = InMemoryBackend::new();
+        let mut store = Store::from_anchor_state(
+            Arc::new(backend.clone()),
+            create_test_state(),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let anchor = store.latest_finalized().expect("the anchor is finalized");
+        let mut roots = [anchor.root; 3];
+        let mut headers = Vec::new();
+        let mut state = create_test_state();
+        for slot in 1..=2 {
+            let parent_root = roots[slot as usize - 1];
+            let mut block = test_utils::make_block(slot, parent_root);
+            // A block commits to a root. With a zero one, a state rebuilt past
+            // its block would be refused for that alone.
+            block.state_root = H256::repeat_byte(0x5A);
+            let root = test_utils::insert_block_raw(&backend, &block);
+            headers.push(block.header());
+            state.slot = slot;
+            state.latest_block_header = block.header();
+            let mut history = state.historical_block_hashes.to_vec();
+            history.push(parent_root);
+            state.historical_block_hashes = history.try_into().unwrap();
+            store
+                .insert_state(root, BeaconState::Lean(state.clone()))
+                .expect("the state is written");
+            roots[slot as usize] = root;
+        }
+        // Joins the state writer, so both diffs are down.
+        drop(store);
+
+        let mut batch = backend.begin_write().unwrap();
+        for (slot, mut header) in (1..=2).zip(headers) {
+            let at = slot as usize;
+            let key = state_key(&Checkpoint {
+                root: roots[at],
+                slot,
+            });
+            let view = backend.begin_read().unwrap();
+            assert!(!view.contains(Table::States, &key).unwrap());
+            let mut row = view.get(Table::StateDiffs, &key).unwrap().expect("a diff");
+            assert_eq!(row[DIFF_BASE_ROOT], header.parent_root.0);
+            assert_eq!(row[DIFF_SLOT], slot.to_le_bytes());
+            // Another root than before when the block below has a new one.
+            header.parent_root = roots[at - 1];
+            row[DIFF_BASE_ROOT].copy_from_slice(&header.parent_root.0);
+            damage(slot, &mut header, &mut row, &roots);
+            if let Kept::UnderItsNewRoot = kept {
+                roots[at] = header.hash_tree_root();
+            }
+            batch.delete_batch(Table::StateDiffs, vec![key]).unwrap();
+            let moved = Checkpoint {
+                root: roots[at],
+                slot: header.slot,
+            };
+            batch
+                .put_batch(Table::StateDiffs, vec![(state_key(&moved), row)])
+                .unwrap();
+            batch
+                .put_batch(
+                    Table::BlockHeaders,
+                    vec![(moved.root.to_ssz(), header.to_ssz())],
+                )
+                .unwrap();
+        }
+        let finalized = Checkpoint {
+            root: roots[2],
+            slot: 2,
+        };
+        let finalized = vec![(b"latest_finalized".to_vec(), finalized.to_ssz())];
+        batch.put_batch(Table::Metadata, finalized).unwrap();
+        batch.commit().unwrap();
+
+        let bounded = BoundedReads {
+            inner: backend,
+            left: 1_000.into(),
+        };
+        let store = Store::from_db_state(Arc::new(bounded))
+            .expect("reopen")
+            .expect("populated directory");
+        (store, state)
+    }
+
+    /// The control for the five tests below: undamaged, the same two diffs
+    /// rebuild the finalized state from cold and it is served.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_is_rebuilt_from_its_diffs() {
+        use ethlambda_types::primitives::H256;
+        use libssz::SszEncode as _;
+        let (store, mut state) = store_with_finalized_diff(Kept::InPlace, |_, _, _, _| {});
+        state.latest_block_header.state_root = H256::ZERO;
+
+        let response = finalized_state_response(store).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), state.to_ssz());
+    }
+
+    /// A diff based on another block than its own block's parent is answered
+    /// `500`, though that block is older and has a snapshot to rebuild from: the
+    /// state it would give has a history the chain never had.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_a_diff_that_skips_its_parent_is_a_500() {
+        let (store, _) = store_with_finalized_diff(Kept::InPlace, |at, _, diff, roots| {
+            if at == 2 {
+                diff[DIFF_BASE_ROOT].copy_from_slice(&roots[0].0);
+            }
+        });
+
+        assert_eq!(
+            finalized_state_status(store).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A diff at another slot than its block's is answered `500`, though the
+    /// slot is past the one it is based on and the history would fit.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_a_diff_at_another_slot_is_a_500() {
+        let (store, _) = store_with_finalized_diff(Kept::InPlace, |at, _, diff, _| {
+            if at == 2 {
+                diff[DIFF_SLOT].copy_from_slice(&u64::to_le_bytes(3));
+            }
+        });
+
+        assert_eq!(
+            finalized_state_status(store).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A block whose header and diff agree on a slot not past its parent's, or
+    /// so far past it that the history would outgrow its limit, is answered
+    /// `500`: no slot arithmetic that underflows, and no allocation of a length
+    /// read off a damaged row.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_a_diff_at_an_impossible_slot_is_a_500() {
+        use ethlambda_types::state::HISTORICAL_ROOTS_LIMIT;
+        let limit = HISTORICAL_ROOTS_LIMIT as u64;
+        for (damaged, slot) in [
+            // At and before its base's slot.
+            (2, 1),
+            (2, 0),
+            (1, 0),
+            // Past its limit, by one and by far.
+            (2, limit + 1),
+            (2, u64::MAX),
+            // Within the limit, but no longer before the next diff.
+            (1, 2),
+        ] {
+            let (store, _) =
+                store_with_finalized_diff(Kept::UnderItsNewRoot, |at, header, diff, _| {
+                    if at == damaged {
+                        header.slot = slot;
+                        diff[DIFF_SLOT].copy_from_slice(&u64::to_le_bytes(slot));
+                    }
+                });
+
+            assert_eq!(
+                finalized_state_status(store).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the block at slot {damaged} moved to slot {slot}"
+            );
+        }
+    }
+
+    /// A header that no longer hashes to the root it is kept under is answered
+    /// `500`, the finalized block's own or its parent's. Its slot and
+    /// `parent_root` are still the ones its diff has, so the state would
+    /// otherwise be rebuilt around a header the chain never had.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_a_header_that_is_not_its_blocks_is_a_500() {
+        use ethlambda_types::primitives::H256;
+        for damaged in [1, 2] {
+            let (store, _) = store_with_finalized_diff(Kept::InPlace, |at, header, _, _| {
+                if at == damaged {
+                    header.body_root = H256::repeat_byte(0xDA);
+                }
+            });
+
+            assert_eq!(
+                finalized_state_status(store).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the header of the block at slot {damaged}"
+            );
+        }
+    }
+
+    /// Links that form a cycle, through one block or two, never reach a
+    /// snapshot. They are answered `500`, not walked for ever, though each diff
+    /// names the parent its block's header does: no headers that hash to the
+    /// roots they are kept under can be linked like that.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_over_cyclic_diffs_is_a_500() {
+        for damaged in [1, 2] {
+            let (store, _) = store_with_finalized_diff(Kept::InPlace, |at, header, diff, roots| {
+                if at == damaged {
+                    header.parent_root = roots[2];
+                    diff[DIFF_BASE_ROOT].copy_from_slice(&roots[2].0);
+                }
+            });
+
+            assert_eq!(
+                finalized_state_status(store).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the block at slot {damaged} built on the block at slot 2"
+            );
+        }
+    }
+
+    /// A finalized checkpoint naming a block the store holds no state for is
+    /// answered `404`, not a panic.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_missing_from_the_store_is_a_404() {
+        use ethlambda_types::{checkpoint::Checkpoint, primitives::H256};
+        let mut store = Store::from_anchor_state(
+            Arc::new(InMemoryBackend::new()),
+            create_test_state(),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let head = store.head().expect("the anchor is the head");
+        let finalized = Checkpoint {
+            root: H256::repeat_byte(0xAB),
+            slot: 1,
+        };
+        store
+            .update_checkpoints(ForkCheckpoints::new(head, None, Some(finalized)))
+            .expect("the checkpoint is written");
+        assert!(store.get_state(&finalized.root).unwrap().is_none());
+
+        assert_eq!(finalized_state_status(store).await, StatusCode::NOT_FOUND);
+    }
+
+    /// A finalized checkpoint row, block header row or state row that does not
+    /// decode is answered `500`, not a panic.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_that_fails_to_read_is_a_500() {
+        use ethlambda_storage::{CacheKey, StorageBackend, Table};
+        for table in [Table::Metadata, Table::BlockHeaders, Table::States] {
+            let backend = Arc::new(InMemoryBackend::new());
+            let store = Store::from_anchor_state(
+                backend.clone(),
+                create_test_state(),
+                DEFAULT_MILLISECONDS_PER_SLOT,
+            );
+            let finalized = store.latest_finalized().expect("the anchor is finalized");
+            let key = match table {
+                Table::Metadata => b"latest_finalized".to_vec(),
+                Table::BlockHeaders => finalized.root.0.to_vec(),
+                _ => state_key(&finalized),
+            };
+            assert!(
+                backend
+                    .begin_read()
+                    .unwrap()
+                    .get(table, &key)
+                    .unwrap()
+                    .is_some(),
+                "{table:?}: the row to damage is there"
+            );
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(table, vec![(key, vec![0xFF])]).unwrap();
+            batch.commit().unwrap();
+            store.uncache_state(CacheKey::BlockState(finalized.root));
+
+            assert_eq!(
+                finalized_state_status(store).await,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{table:?}"
+            );
+        }
+    }
+
+    /// A state that is not a lean one is answered `500`, not a panic.
+    #[tokio::test]
+    async fn test_get_latest_finalized_state_that_is_not_lean_is_a_500() {
+        let store = test_utils::beacon_fixture(64).store;
+
+        assert_eq!(
+            finalized_state_status(store).await,
+            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
 

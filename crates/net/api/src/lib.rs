@@ -12,9 +12,8 @@ use ethlambda_types::{
         gloas::{PayloadAttestationMessage, SignedExecutionPayloadBid, SignedProposerPreferences},
     },
     beacon::operation::BeaconOperation,
-    beacon::primitives::{Epoch, ValidatorIndex},
+    beacon::primitives::{Epoch, ExecutionBlockHash, Root, ValidatorIndex},
     block::SignedBlock,
-    primitives::H256,
 };
 pub use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
@@ -61,7 +60,7 @@ pub trait BlockChainToP2P: Send + Sync {
     /// layer holds the subnet attestations and aggregates that voted for it
     /// before it got there, since their checks read that state, and checks
     /// them again now.
-    fn block_state_ready(&self, block_root: H256) -> Result<(), ActorError>;
+    fn block_state_ready(&self, block_root: Root) -> Result<(), ActorError>;
 }
 
 /// Where the sidecars handed to [`BlockChainToP2P::check_data_column_sidecars`]
@@ -113,7 +112,7 @@ pub enum SidecarOrigin {
 pub struct FetchRequest {
     /// The block all of this is about, and the key the p2p layer deduplicates
     /// an in-flight lookup on.
-    pub block_root: H256,
+    pub block_root: Root,
     /// Whether the block itself is missing.
     ///
     /// Explicit rather than inferred from an empty `columns`: the two are
@@ -981,8 +980,8 @@ pub enum GossipEvent {
     ExecutionPayloadGossip {
         slot: u64,
         builder_index: u64,
-        block_hash: H256,
-        block_root: H256,
+        block_hash: ExecutionBlockHash,
+        block_root: Root,
     },
     /// An `execution_payload_bid` passed gossip validation.
     ExecutionPayloadBid(Box<SignedExecutionPayloadBid>),

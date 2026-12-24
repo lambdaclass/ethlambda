@@ -1,0 +1,17 @@
+# Planted bug: a head that loses the payload it was announced with is not announced again
+# Invariant: EVENT-001
+# Expect: events::tests::a_full_head_that_lost_its_payload_is_reported_empty
+diff --git a/crates/blockchain/src/events.rs b/crates/blockchain/src/events.rs
+index 93e02e16d..9c822d1bc 100644
+--- a/crates/blockchain/src/events.rs
++++ b/crates/blockchain/src/events.rs
+@@ -1629,7 +1629,8 @@ impl ChainEvents {
+             );
+         } else if let (Some(before), Some(now)) =
+             (previous.payload_status, self.view.payload_status)
+-            && (before == PayloadStatus::Full) != (now == PayloadStatus::Full)
++            && before != PayloadStatus::Full
++            && now == PayloadStatus::Full
+         {
+             // The same head, now with its payload, or without the one it was
+             // announced with (the execution client refused it): `head_v2` says

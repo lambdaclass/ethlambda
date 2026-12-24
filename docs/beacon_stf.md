@@ -109,10 +109,9 @@ than fetching what it needs. The wipe matters as much as the re-download, since
 the tarballs unpack side by side into one directory, and layering a new release
 over an old one would keep cases the new one deleted.
 
-`make test` covers the whole workspace, in two halves plus `test-ethrex`, and
-still needs no fixture download. Those parts are all that `test-node`'s
-`--exclude` flags do (the consensus half, and `ethlambda-ethrex`, which
-`test-ethrex` runs); nothing is dropped to keep the beacon suite out. Two gates keep it that way,
+`make test` covers the whole workspace, in two halves, and still needs no
+fixture download. The halves are all that `test-node`'s `--exclude` flags do;
+nothing is dropped to keep the beacon suite out. Two gates keep it that way,
 both tied to the `beacon-spec-tests` feature that `make test-beacon` turns on:
 
 - The `beacon_spec_tests` target declares `required-features =
@@ -289,7 +288,7 @@ trait rather than declaring its own. A beacon container needs two more types of
 that family, a 20-byte address and a 256-bit integer, so `ethlambda-types`
 declares `H160` and `U256` itself rather than depending on a crate of Ethereum
 primitives, which would bring a second `H256` that every root would have to be
-converted through. Each writes out a trait that must not be derived:
+converted through. Two of the answers they give are worth knowing:
 
 - `U256` holds the 32 little-endian bytes SSZ encodes it as, so its encoding,
   decoding and merkleization are the inner array's and cannot disagree with the
@@ -298,14 +297,11 @@ converted through. Each writes out a trait that must not be derived:
   the least significant byte first and silently invert the
   `terminal_total_difficulty` comparisons, the only thing the specification
   does with one besides carrying it.
-- `H160` writes out `libssz_merkle::HashTreeRoot` because the derive drops
-  `is_basic_type`, and 20 bytes is the width where that answer matters: a list
-  or vector of basic elements packs them into 32-byte chunks, while one of
-  composite elements pads each to a leaf of its own. No container holds a
-  collection of addresses today, so the two answers agree everywhere the
-  question is asked; writing it out keeps the first container that does from
-  merkleizing the other way. Every other type there is 32 bytes wide, where
-  packing and padding coincide, so the derive is fine for them.
+- `H160` is composite, as every byte vector is in the specification: a list or
+  vector of addresses gives each a leaf of its own, padded to 32 bytes. No
+  container holds one today. `H256` is written out as a basic type instead: at
+  exactly one chunk wide the root is the same, and a tree-backed list then does
+  not cache a second copy of each element.
 
 ## How forks are represented
 
@@ -420,15 +416,23 @@ below): persistent Merkle trees in the shape of the SSZ one, modeled on the
   root rehashes only the touched paths. A state decoded from storage is rebased
   onto a cached relative, so it shares memory with it too.
 - **Leaves and inner nodes are page-sized.** A leaf holds a contiguous run of
-  elements (32 validators, 512 balances), and an inner node up to 512 child
+  elements (32 validators, 128 balances: 1 KiB, since a block's balance writes
+  are scattered and each copies its leaf), and an inner node up to 512 child
   pointers standing for nine binary levels at once. A lookup therefore crosses
   a handful of nodes rather than one per level of the registry's depth, and
   iteration walks each leaf as a slice. A composite leaf also keeps each
   element's root once hashed, and a rebuilt leaf carries over the roots of the
   elements it did not change, so one changed validator costs one validator
-  hash plus a fold of the cached roots.
+  hash plus a fold of the cached roots. A hashed inner node likewise keeps its
+  binary levels, so its rebuilt successor rehashes only the paths of the
+  children that changed. A bottom inner node and its leaves hash level by
+  level, one call per level across all of them (`Tree::hash`); above them,
+  changed subtrees hash in parallel. Each call goes to libssz's SHA-256
+  kernel, up to four pairs at a time (`batch.rs`).
 - **Writes are buffered.** `get_mut`, `IndexMut` and `push` record the new
-  value; `BeaconState::apply_pending_mutations` folds everything buffered into
+  value (balances and participation in a `SparseMap`, a hash table sorted when
+  it is applied, so the cost follows the writes and not the list);
+  `BeaconState::apply_pending_mutations` folds everything buffered into
   the trees in one pass. The state transition calls it at the top of
   `process_slot`, after `process_block`, and at the end of `process_slots` (epoch
   processing runs after the loop's last `process_slot`). A root taken with
@@ -557,10 +561,10 @@ on. As flat `SszList`s they were
 re-merkleized from scratch for every state root, which profiled at most of
 `BeaconState::hash_tree_root`; a block only flips flags for the validators it
 attests for, so the tree rehashes the leaves holding those. Writes to the
-participation lists are buffered densely (the default `VecMap`), unlike the
-registry's `BTreeMap`: a block writes tens of thousands of scattered entries, and
-measured at mainnet size the `BTreeMap`'s inserts cost several times the hashing
-they save, while the dense buffer is an indexed write. The epoch
+participation lists go into a `SparseMap`, unlike the registry's `BTreeMap`: a
+block writes tens of thousands of scattered entries, whose inserts cost several
+times the hashing they save in a `BTreeMap`, while a dense `VecMap` allocates,
+fills and scans a slot for every validator. The epoch
 rotation does not buffer: it moves `current` into `previous` and builds a fresh
 zeroed list. `pending_deposits` only grows at the end during a block and is
 rebuilt from a `Vec` once per epoch, so a `BTreeMap` buffer fits it too.
