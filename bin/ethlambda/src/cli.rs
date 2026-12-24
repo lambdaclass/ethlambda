@@ -2,7 +2,9 @@
 
 use ethlambda_p2p::discovery::DEFAULT_DISCOVERY_TARGET_PEERS;
 use ethlambda_types::beacon::constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY;
+use ethlambda_types::beacon::containers::shared::Checkpoint;
 use ethlambda_types::beacon::primitives::ExecutionAddress;
+use ethlambda_types::primitives::H256;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -190,9 +192,10 @@ pub(crate) enum Network {
     ///
     /// Carries this chain's own flags and `execution`, the execution client
     /// its payloads are validated against; `None` imports blocks without any
-    /// payload validation. Everything else it needs is a common flag.
+    /// payload validation. Everything else it needs is a common flag. The
+    /// flags are boxed, as lean's are, so the two variants stay close in size.
     Mainnet {
-        mainnet: MainnetOptions,
+        mainnet: Box<MainnetOptions>,
         execution: Option<ExecutionOptions>,
     },
 }
@@ -280,7 +283,7 @@ impl From<BeaconOptions> for Options {
         Options {
             common: options.common,
             network: Network::Mainnet {
-                mainnet: options.mainnet,
+                mainnet: Box::new(options.mainnet),
                 execution,
             },
         }
@@ -450,6 +453,45 @@ pub(crate) struct MainnetOptions {
     #[arg(long, default_value = crate::network::DEFAULT_NETWORK)]
     pub(crate) network: String,
 
+    /// A weak subjectivity checkpoint, `<block root>:<epoch>`: the root as
+    /// `0x` and 64 hex digits, the epoch in decimal, from a source the
+    /// operator trusts. Every start is held to it, and one that contradicts
+    /// it, or cannot judge it, does not start.
+    ///
+    /// Checkpoint sync starts only from this checkpoint's own state: the
+    /// provider's finalized state must be at the epoch's first slot, its
+    /// latest block at that same slot with this root, so the root commits to
+    /// every byte of the state; any other state is refused. An epoch whose
+    /// first slot was empty cannot be checked that way and is refused: give
+    /// a checkpoint whose first slot holds a block, as recent as the
+    /// providers finalize. Every checkpoint sync anchor is also refused when
+    /// it is older than its own weak subjectivity period, with or without
+    /// this flag.
+    ///
+    /// A resumed data directory finalized at or past the checkpoint's epoch
+    /// must hold this block there on its finalized block's own chain. One
+    /// finalized before it, and a start from a loaded network's genesis, sync
+    /// up to the checkpoint held to it: block import refuses any block off
+    /// its chain, and fork choice never picks a head off it, until finality
+    /// reaches its epoch. Such a directory must not already hold another
+    /// block there under its head or its justified checkpoint, realized or
+    /// about to be; once it holds this block, its finalized and justified
+    /// checkpoints and its head must lead to it. At epoch 0 the checkpoint
+    /// must be the genesis block, and a loaded network's genesis state must
+    /// be at slot 0 with its latest block header at slot 0.
+    ///
+    /// A data directory checkpoint synced without this flag from a state
+    /// advanced past its block (its epoch's first slot was empty) is refused
+    /// under it, whatever the checkpoint: no root commits to that anchor
+    /// state, and every state the directory holds derives from it. Checkpoint
+    /// sync a fresh data directory from the checkpoint instead.
+    #[arg(
+        long,
+        value_name = "ROOT:EPOCH",
+        value_parser = parse_weak_subjectivity_checkpoint
+    )]
+    pub(crate) weak_subjectivity_checkpoint: Option<Checkpoint>,
+
     /// Extra bootnodes: ENRs (with or without `enr:`) and
     /// `/ip4|ip6/<ip>/<transport>/p2p/<peer-id>` multiaddrs, comma-separated;
     /// the flag may be repeated.
@@ -565,6 +607,34 @@ fn parse_execution_address(value: &str) -> Result<ExecutionAddress, String> {
         .try_into()
         .map_err(|got: Vec<u8>| format!("{} bytes, expected 20", got.len()))?;
     Ok(ExecutionAddress::from(bytes))
+}
+
+/// `--weak-subjectivity-checkpoint`'s value, `<block root>:<epoch>` as phase0
+/// `weak-subjectivity.md`'s sync procedure writes it: `0x` and exactly 64 hex
+/// digits, a colon, and the epoch as an unsigned decimal (ASCII digits only,
+/// no sign, no padding, at most `u64::MAX`). Refused while the flags are
+/// parsed, so a typo stops the node before it fetches anything.
+fn parse_weak_subjectivity_checkpoint(value: &str) -> Result<Checkpoint, String> {
+    const SHAPE: &str = "expected <block root>:<epoch>, the root as 0x and 64 hex digits";
+    let (root, epoch) = value.split_once(':').ok_or(SHAPE)?;
+    let digits = root.strip_prefix("0x").ok_or(SHAPE)?;
+    if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(SHAPE.to_string());
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(digits, &mut bytes).map_err(|err| format!("{SHAPE}: {err}"))?;
+    if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "the epoch must be an unsigned decimal, got {epoch:?}"
+        ));
+    }
+    let epoch = epoch
+        .parse::<u64>()
+        .map_err(|_| format!("the epoch {epoch} is past u64::MAX"))?;
+    Ok(Checkpoint {
+        epoch,
+        root: H256::from(bytes),
+    })
 }
 
 /// Flags only the lean chain takes.
@@ -1345,6 +1415,78 @@ mod tests {
             let err = try_parse_from(args).expect_err("a malformed address is refused");
             assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         }
+    }
+
+    #[test]
+    fn a_weak_subjectivity_checkpoint_is_a_root_and_an_epoch() {
+        assert_eq!(
+            parse_beacon(beacon_args())
+                .mainnet
+                .weak_subjectivity_checkpoint,
+            None
+        );
+        let lower = format!("0x{}", "ab".repeat(32));
+        let upper = format!("0x{}", "AB".repeat(32));
+        let max = u64::MAX.to_string();
+        for (root, epoch) in [(&lower, "0"), (&lower, "123456"), (&upper, max.as_str())] {
+            let value = format!("{root}:{epoch}");
+            let mut args = beacon_args();
+            args.extend(["--weak-subjectivity-checkpoint", value.as_str()]);
+            let checkpoint = parse_beacon(args)
+                .mainnet
+                .weak_subjectivity_checkpoint
+                .expect("parsed");
+            assert_eq!(checkpoint.root, H256::repeat_byte(0xab), "{value}");
+            assert_eq!(checkpoint.epoch, epoch.parse::<u64>().unwrap(), "{value}");
+        }
+    }
+
+    /// Anything but `0x`, 64 hex digits, a colon and an unsigned decimal
+    /// stops the node at startup.
+    #[test]
+    fn a_malformed_weak_subjectivity_checkpoint_is_a_usage_error() {
+        let hex = "ab".repeat(32);
+        let root = format!("0x{hex}");
+        for value in [
+            String::new(),
+            root.clone(),
+            ":5".to_string(),
+            format!("{hex}:5"),
+            format!("0X{hex}:5"),
+            format!("0x{}:5", &hex[1..]),
+            format!("0x{hex}0:5"),
+            format!("0x{}:5", "zz".repeat(32)),
+            format!(" {root}:5"),
+            format!("{root}:"),
+            format!("{root}:+5"),
+            format!("{root}:+0"),
+            format!("{root}:-5"),
+            format!("{root}: 5"),
+            format!("{root}:5 "),
+            format!("{root}:0x5"),
+            format!("{root}:1e3"),
+            format!("{root}:18446744073709551616"),
+            format!("{root}:1:2"),
+        ] {
+            let mut args = beacon_args();
+            args.extend(["--weak-subjectivity-checkpoint", value.as_str()]);
+            let err = try_parse_from(args).expect_err("a malformed checkpoint is refused");
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// Weak subjectivity is the beacon chain's, so the flag is beacon-only.
+    #[test]
+    fn node_has_no_weak_subjectivity_checkpoint_flag() {
+        let mut args = base_args();
+        let value = format!("0x{}:5", "ab".repeat(32));
+        args.extend(["--weak-subjectivity-checkpoint", value.as_str()]);
+        let err = try_parse_from(args).expect_err("--weak-subjectivity-checkpoint is beacon-only");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     /// Lean nodes build no execution payloads, so the flag is beacon-only.

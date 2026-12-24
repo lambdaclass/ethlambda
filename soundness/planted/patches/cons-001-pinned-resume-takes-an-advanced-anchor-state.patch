@@ -1,0 +1,15 @@
+# Planted bug: a pinned resume takes an anchor state no root commits to
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_state_is_past_its_blocks_slot_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2793,7 +2793,7 @@ fn resumed_state(
+         .ok_or(ethlambda_storage::Error::UnexpectedMissingState(root))?;
+     let block_slot = state.latest_block_header().slot;
+     let advanced_anchor = state.slot() > block_slot && is_anchor_state(store, root, &state)?;
+-    if advanced_anchor && pinned {
++    if advanced_anchor && pinned && root.is_zero() {
+         return Err(
+             checkpoint_sync::CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot {
+                 epoch: compute_epoch_at_slot(state.slot()),

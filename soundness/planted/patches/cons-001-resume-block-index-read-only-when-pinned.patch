@@ -1,0 +1,18 @@
+# Planted bug: a resume without a pin starts the node on a block index nothing has read back
+# Invariant: CONS-001
+# Expect: tests::a_resume_the_node_could_not_run_on_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2637,7 +2637,10 @@ async fn fetch_initial_beacon_state(
+             let pinned = weak_subjectivity_checkpoint.is_some();
+             let justified = store.try_beacon_justified_checkpoint()?.root;
+             let justified_state = resumed_state(&store, justified, pinned)?;
+-            let mut block_index = store.try_block_index()?;
++            let mut block_index = match weak_subjectivity_checkpoint {
++                Some(_) => store.try_block_index()?,
++                None => HashMap::new(),
++            };
+             store.try_validator_custody_count()?;
+             store.custody_record()?;
+ 

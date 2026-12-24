@@ -1,0 +1,16 @@
+# Planted bug: a response that declares no length is read to its end however long
+# Invariant: CONS-001
+# Expect: checkpoint_sync::anchor_envelope_tests::an_oversized_response_fails_over_to_the_next_peer
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -451,9 +451,6 @@ async fn read_bounded(
+     // state of hundreds of megabytes is not copied as it grows.
+     let mut body = Vec::with_capacity(capacity);
+     while let Some(chunk) = response.chunk().await? {
+-        if chunk.len() > limit - body.len() {
+-            return Err(too_large(body.len() as u64 + chunk.len() as u64));
+-        }
+         body.extend_from_slice(&chunk);
+     }
+     Ok(body)

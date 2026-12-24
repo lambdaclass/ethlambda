@@ -1,0 +1,15 @@
+# Planted bug: the phase0 period adds the smaller of what the churn and the top-ups take
+# Invariant: CONS-001
+# Expect: beacon::weak_subjectivity::tests::the_phase0_churn_branch_takes_the_larger_of_churn_and_top_ups
+diff --git a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+--- a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
++++ b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+@@ -165,7 +165,7 @@ pub fn phase0_period_epochs(
+             mul(600, top_ups, "600 * Delta")?,
+             "the top-up epochs",
+         )?;
+-        Ok(epochs_for_validator_set_churn.max(epochs_for_balance_top_ups))
++        Ok(epochs_for_validator_set_churn.min(epochs_for_balance_top_ups))
+     } else {
+         let numerator = mul(
+             mul(mul(3, n, "3 * N")?, d, "3 * N * D")?,

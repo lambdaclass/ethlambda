@@ -1,0 +1,15 @@
+# Planted bug: a total active balance past u64::MAX wraps, and the period is computed from what is left
+# Invariant: CONS-001
+# Expect: beacon::weak_subjectivity::tests::a_period_that_cannot_be_computed_is_an_error
+diff --git a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+--- a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
++++ b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+@@ -263,7 +263,7 @@ fn total_active_balance(state: &BeaconState) -> Result<Gwei> {
+         .iter_validators()
+         .filter(|validator| is_active_validator(validator, epoch))
+         .try_fold(0u64, |sum: Gwei, validator| {
+-            sum.checked_add(validator.effective_balance)
++            Some(sum.wrapping_add(validator.effective_balance))
+         })
+         .ok_or(WeakSubjectivityError::Overflow("the total active balance"))?;
+     Ok(total.max(preset::EFFECTIVE_BALANCE_INCREMENT))

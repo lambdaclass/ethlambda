@@ -6,7 +6,7 @@
 //! they depend on nothing in either: [`BeaconState`], [`ForkName`], and SSZ.
 //!
 //! The equivalent tagged codec for signed beacon blocks,
-//! `encode_beacon_block_value`/`decode_beacon_block_value`, stayed in
+//! `encode_beacon_block_value`/`try_decode_beacon_block_value`, stayed in
 //! `store.rs`: it was the import cycle that forced this split, and nothing
 //! outside `store.rs` reads or writes a block value, so there was no cycle to
 //! break there.
@@ -67,6 +67,16 @@ pub(crate) fn decode_lean_state_value(bytes: &[u8]) -> Result<State, String> {
             "a {} state in a lean directory",
             beacon.fork_name()
         )),
+    }
+}
+
+/// [`decode_state_value`] for the beacon reader: the mirror of
+/// [`decode_lean_state_value`]. A lean state decodes, but every beacon
+/// accessor panics on one, so a beacon directory's reader refuses it here.
+pub(crate) fn decode_beacon_state_value(bytes: &[u8]) -> Result<BeaconState, String> {
+    match decode_state_value(bytes)? {
+        BeaconState::Lean(_) => Err("a lean state in a beacon directory".to_owned()),
+        beacon => Ok(beacon),
     }
 }
 

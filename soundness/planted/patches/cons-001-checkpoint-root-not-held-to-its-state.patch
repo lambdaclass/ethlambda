@@ -1,0 +1,21 @@
+# Planted bug: a checkpoint is judged on a state that holds another block root at its epoch
+# Invariant: CONS-001
+# Expect: beacon::weak_subjectivity::tests::a_state_that_is_not_the_checkpoints_is_an_error
+diff --git a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+--- a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
++++ b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+@@ -329,13 +329,7 @@ pub fn is_within_weak_subjectivity_period(
+         });
+     }
+     let state_root = checkpoint_block_root(ws_state, ws_checkpoint.epoch)?;
+-    if state_root != ws_checkpoint.root {
+-        return Err(WeakSubjectivityError::BlockRootMismatch {
+-            epoch: ws_checkpoint.epoch,
+-            checkpoint_root: ws_checkpoint.root,
+-            state_root,
+-        });
+-    }
++    let _ = state_root;
+     let ws_period = compute_weak_subjectivity_period(ws_state, config)?;
+     let last_epoch = add(ws_state_epoch, ws_period, "ws_state_epoch + ws_period")?;
+     Ok(current_epoch <= last_epoch)

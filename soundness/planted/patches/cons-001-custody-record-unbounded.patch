@@ -1,0 +1,15 @@
+# Planted bug: a custody record of no group, or of more than the network has, is settled on
+# Invariant: CONS-001
+# Expect: tests::a_resume_the_node_could_not_run_on_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -9889,7 +9889,7 @@ impl Store {
+     /// [`NUMBER_OF_CUSTODY_GROUPS`], which no node samples.
+     pub fn custody_record(&self) -> Result<Option<CustodyRecord>, Error> {
+         let group_count = self.read_optional_metadata(KEY_CUSTODIED_GROUP_COUNT)?;
+-        if group_count.is_some_and(|count: u64| !(1..=NUMBER_OF_CUSTODY_GROUPS).contains(&count)) {
++        if group_count.is_some_and(|count: u64| count == u64::MAX) {
+             return Err(Error::CorruptMetadata(metadata_name(
+                 KEY_CUSTODIED_GROUP_COUNT,
+             )));

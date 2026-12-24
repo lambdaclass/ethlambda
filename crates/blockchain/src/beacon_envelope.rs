@@ -562,9 +562,38 @@ impl BlockChainServer {
             }
         };
 
-        // `VALID` and `SYNCING` both let the payload in: the consensus layer
-        // has verified it, the execution layer may not have finished.
-        fork_choice::accept_execution_payload_envelope(&mut self.store, &held.envelope);
+        self.record_verified_envelope(root, slot, &held, status)
+    }
+
+    /// Record the payload of `held`, which passed every consensus check and
+    /// which the execution client answered `status` for, as verified for the
+    /// block `root` at `slot`, and publish it. Returns whether it was.
+    ///
+    /// `VALID` and `SYNCING` both let the payload in: the consensus layer has
+    /// verified it, the execution layer may not have finished.
+    ///
+    /// The envelope is stored first. One that cannot be, because its block's
+    /// row does not read back, is dropped with nothing recorded for the block:
+    /// a verdict, a queued root or an event would say the payload is here, and
+    /// a child would build on one that is not.
+    fn record_verified_envelope(
+        &mut self,
+        root: H256,
+        slot: u64,
+        held: &HeldEnvelope,
+        status: PayloadStatusEnum,
+    ) -> bool {
+        if let Err(err) =
+            fork_choice::accept_execution_payload_envelope(&mut self.store, &held.envelope)
+        {
+            warn!(
+                %slot,
+                block_root = %ShortRoot(&root.0),
+                %err,
+                "Could not store a verified execution payload envelope; dropping it"
+            );
+            return false;
+        }
         info!(
             %slot,
             block_root = %ShortRoot(&root.0),
@@ -1055,6 +1084,10 @@ impl BlockChainServer {
     /// Whether `block` is a gloas block whose parent is FULL while that
     /// parent's payload is not yet verified: `on_block` would reject it with
     /// `is_payload_verified(store, block.parent_root)`.
+    ///
+    /// `false` when the parent's row does not read back: no envelope settles
+    /// that, so the block is not held for one, and `on_block`, which reads the
+    /// same row, refuses it.
     pub(crate) fn parent_payload_unverified(&self, block: &SignedBeaconBlock) -> bool {
         if !block.fork_name().has_payload_envelopes() {
             return false;
@@ -1062,7 +1095,10 @@ impl BlockChainServer {
         matches!(
             fork_choice::get_parent_payload_status(&self.store, block),
             Ok(PayloadStatus::Full)
-        ) && !fork_choice::is_payload_verified(&self.store, block.parent_root())
+        ) && matches!(
+            fork_choice::is_payload_verified(&self.store, block.parent_root()),
+            Ok(false)
+        )
     }
 
     /// Keep `block` until its parent's envelope is verified.
@@ -1400,6 +1436,69 @@ pub(crate) mod tests {
             let mut server = beacon_server(store);
             fork_choice::on_tick(&mut server.store, time, &config);
             server
+        }
+    }
+
+    /// An envelope that passed every check is still only verified once it is
+    /// stored, by its block's slot. When the block's row no longer reads back,
+    /// or is gone, it is dropped: no envelope, no verdict on the payload, no
+    /// execution hash, no root queued for the children held for it, and no
+    /// event. The row whole, all of them are there. Its arrival is not among
+    /// them: `record_envelope_seen` has recorded that before.
+    #[tokio::test]
+    async fn an_envelope_that_cannot_be_stored_leaves_nothing_behind() {
+        use ethlambda_storage::{StorageBackend as _, Table};
+
+        for damage in [Some(vec![0xab, 0xcd]), None] {
+            let backend = Arc::new(InMemoryBackend::new());
+            let (mut store, block) = crate::tests::store_with_a_gloas_block(backend.clone());
+            let (root, slot) = (block.message_hash_tree_root(), block.slot());
+            store.insert_signed_block(root, block).unwrap();
+            let row = backend.begin_read().unwrap();
+            let whole = row.get(Table::BlockHeaders, &root.0).unwrap().unwrap();
+            drop(row);
+            let write = |value: Option<Vec<u8>>| {
+                let mut batch = backend.begin_write().unwrap();
+                match value {
+                    Some(value) => batch
+                        .put_batch(Table::BlockHeaders, vec![(root.0.to_vec(), value)])
+                        .unwrap(),
+                    None => batch
+                        .delete_batch(Table::BlockHeaders, vec![root.0.to_vec()])
+                        .unwrap(),
+                }
+                batch.commit().unwrap();
+            };
+            let envelope = crate::beacon_payloads::tests::zero_envelope(root, slot);
+            let held = HeldEnvelope::new(envelope, slot, 1_000);
+            let mut server = beacon_server(store);
+            let mut events = server.events.subscribe();
+
+            write(damage.clone());
+            let recorded =
+                server.record_verified_envelope(root, slot, &held, PayloadStatusEnum::Valid);
+            assert!(!recorded, "{damage:?}");
+            let store = &server.store;
+            assert!(!store.has_verified_payload(&root), "{damage:?}");
+            assert!(!store.has_beacon_block_payload_status(root), "{damage:?}");
+            assert_eq!(store.api_execution_verdict(&root).unwrap(), None);
+            assert_eq!(store.beacon_el_block_hash(root), None, "{damage:?}");
+            assert!(server.envelopes.verified.is_empty(), "{damage:?}");
+            assert!(events.try_recv().is_err(), "{damage:?}: no event");
+            let view = backend.begin_read().unwrap();
+            let mut envelopes = view
+                .prefix_iterator(Table::ExecutionPayloadEnvelopes, &[])
+                .unwrap();
+            assert!(envelopes.next().is_none(), "{damage:?}");
+            drop(envelopes);
+            drop(view);
+
+            write(Some(whole));
+            assert!(server.record_verified_envelope(root, slot, &held, PayloadStatusEnum::Valid));
+            assert!(server.store.has_verified_payload(&root));
+            assert!(server.store.has_beacon_block_payload_status(root));
+            assert_eq!(server.envelopes.verified, [root]);
+            assert!(events.try_recv().is_ok(), "the import is published");
         }
     }
 

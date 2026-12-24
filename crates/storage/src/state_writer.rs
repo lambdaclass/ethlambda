@@ -69,10 +69,10 @@ use crate::api::{StorageBackend, StorageReadView, StorageReadViewExt, Table};
 use crate::beacon_state_delta;
 use crate::error::Error;
 use crate::metrics::{RebuildRole, StateCacheMethod};
-use crate::state_codec::{decode_lean_state_value, decode_state_value, encode_state_value};
+use crate::state_codec::{decode_beacon_state_value, decode_lean_state_value, encode_state_value};
 use crate::state_diff::{HistoryHop, StateDiff};
 use crate::store::{
-    Chain, beacon_block_slot, block_slot_in, encode_slot_root_key, try_block_slot_in,
+    Chain, checked_block_slot_in, encode_slot_root_key, try_block_slot, try_block_slot_in,
 };
 
 /// What a state insert will write, decided but not yet committed.
@@ -481,9 +481,9 @@ fn lead_rebuild(
 ///
 /// `Err` when a read fails or a beacon `BlockHeaders` row cannot name its slot
 /// ([`Error::Storage`]), or a state, delta, diff or lean header it read does not
-/// decode, is not its block's or does not fit the chain it is in
-/// ([`Error::CorruptState`]), rather than a panic, so that a caller such as a
-/// gossip check can give up on one message instead of unwinding.
+/// decode (the other chain's state included), is not its block's or does not fit
+/// the chain it is in ([`Error::CorruptState`]), rather than a panic, so that a
+/// caller such as a gossip check can give up on one message instead of unwinding.
 fn rebuild_state(
     backend: &dyn StorageBackend,
     chain: Chain,
@@ -533,7 +533,7 @@ fn rebuild_state(
             // exists to avoid. A snapshot root decodes straight from the
             // backend's buffer.
             let decode = |bytes: Cow<'_, [u8]>| {
-                decode_state_value(&bytes).map_err(|reason| corrupt_state(root, reason))
+                decode_beacon_state_value(&bytes).map_err(|reason| corrupt_state(root, reason))
             };
             let Some(mut state) = reconstruct_beacon_state_bytes(backend, root, decode)? else {
                 return Ok(None);
@@ -716,10 +716,11 @@ fn rebase_onto_resident(cache: &StateCache, state: &mut BeaconState) {
 /// matching how the lean walk in [`reconstruct_state`] handles both cases. A
 /// hop whose block row is absent ends the walk the same way.
 ///
-/// `Err` when a read fails, when a delta does not apply to its base
-/// ([`Error::CorruptState`]), or when `consume` fails. A frame too short to
-/// hold its own header still panics in [`beacon_state_delta::unframe`]: no
-/// store writes one.
+/// `Err` when a read fails, when a delta does not apply to its base, a frame
+/// is too short to hold its own header or names a base no lower in slot than
+/// its own state ([`Error::CorruptState`]), or when `consume` fails. A base is
+/// always an ancestor, so the last is what bounds the walk: without it, a
+/// damaged frame naming its own state would be read forever.
 pub(crate) fn reconstruct_beacon_state_bytes<T>(
     backend: &dyn StorageBackend,
     root: &H256,
@@ -729,10 +730,12 @@ pub(crate) fn reconstruct_beacon_state_bytes<T>(
     let mut records: Vec<Vec<u8>> = Vec::new();
     let mut consume = Some(consume);
     let mut cursor = *root;
+    let mut above = None;
     loop {
         let Some(slot) = try_block_slot_in(view.as_ref(), Chain::Beacon, &cursor)? else {
             return Ok(None);
         };
+        descend(root, &cursor, slot, &mut above)?;
         let key = encode_slot_root_key(slot, &cursor);
         // The walk ends at the first snapshot, so the deltas collected so
         // far are folded onto it while it is still borrowed.
@@ -750,7 +753,8 @@ pub(crate) fn reconstruct_beacon_state_bytes<T>(
         let Some(diff_bytes) = view.get(Table::StateDiffs, &key)? else {
             return Ok(None);
         };
-        let (base_root, _, _, _) = beacon_state_delta::unframe(&diff_bytes);
+        let (base_root, _, _, _) = beacon_state_delta::unframe(&diff_bytes)
+            .map_err(|reason| corrupt_state(root, reason))?;
         cursor = base_root;
         records.push(diff_bytes);
     }
@@ -772,24 +776,48 @@ pub(crate) fn reconstruct_beacon_state_bytes<T>(
 /// too, only after more hops.
 ///
 /// `None` when a root on the way has no block row, which is how a root the
-/// store never heard of looks. Takes the caller's view because opening a second
-/// one while holding the first can deadlock on a backend whose read lock is not
-/// reentrant.
-pub(crate) fn nearest_snapshot_root(view: &dyn StorageReadView, root: &H256) -> Option<H256> {
+/// store never heard of looks. A row that does not read or decode, or a frame
+/// whose base is not below it, is an error, as in
+/// [`reconstruct_beacon_state_bytes`]. Takes the caller's view because opening a
+/// second one while holding the first can deadlock on a backend whose read lock
+/// is not reentrant.
+pub(crate) fn nearest_snapshot_root(
+    view: &dyn StorageReadView,
+    root: &H256,
+) -> Result<Option<H256>, Error> {
     let mut cursor = *root;
+    let mut above = None;
     loop {
-        let slot = block_slot_in(view, Chain::Beacon, &cursor)?;
+        let Some(slot) = checked_block_slot_in(view, Chain::Beacon, &cursor)? else {
+            return Ok(None);
+        };
+        descend(root, &cursor, slot, &mut above)?;
         let key = encode_slot_root_key(slot, &cursor);
-        let base = view
-            .read_with(Table::StateDiffs, &key, |frame| {
-                beacon_state_delta::unframe(frame).0
-            })
-            .expect("read");
+        let base = view.read_with(Table::StateDiffs, &key, |frame| {
+            beacon_state_delta::unframe(frame).map(|(base_root, ..)| base_root)
+        })?;
         match base {
-            Some(base_root) => cursor = base_root,
-            None => return Some(cursor),
+            Some(base_root) => {
+                cursor = base_root.map_err(|reason| corrupt_state(root, reason))?;
+            }
+            None => return Ok(Some(cursor)),
         }
     }
+}
+
+/// One hop of a walk from `root`'s state down the bases of its diffs, onto
+/// `cursor` at `slot`, with `above` the slot of the hop before. A base is
+/// always an ancestor, so a hop that does not go down in slot is a damaged
+/// frame, and following it might never end.
+fn descend(root: &H256, cursor: &H256, slot: u64, above: &mut Option<u64>) -> Result<(), Error> {
+    if above.is_some_and(|above| slot >= above) {
+        return Err(corrupt_state(
+            root,
+            format!("a diff's base {cursor} at slot {slot} is not below it"),
+        ));
+    }
+    *above = Some(slot);
+    Ok(())
 }
 
 /// Applies `records` (snapshot child first) to a borrowed `snapshot` and
@@ -803,7 +831,8 @@ fn fold_beacon_state_deltas<T>(
     consume: impl FnOnce(Cow<'_, [u8]>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let apply = |record: &[u8], base: &[u8]| {
-        let (_, _, target_len, delta) = beacon_state_delta::unframe(record);
+        let (_, _, target_len, delta) =
+            beacon_state_delta::unframe(record).map_err(|reason| corrupt_state(root, reason))?;
         beacon_state_delta::try_decode(delta, base, target_len as usize)
             .map_err(|reason| corrupt_state(root, reason))
     };
@@ -1174,9 +1203,20 @@ impl StateWriter {
                 let slot = beacon_state.slot();
                 let parent_root = beacon_state.latest_block_header().parent_root;
                 let interval = beacon_state.fork_name().snapshot_interval();
-                let parent_slot = beacon_block_slot(self.backend.as_ref(), &parent_root);
-                let snapshot_root = (!is_anchor(slot, parent_slot, interval))
-                    .then(|| self.load_snapshot_base(parent_root));
+                // A row on the way to the base that does not read back must not
+                // take this thread, and so every later import, down with it: a
+                // state stored whole needs none of them.
+                let snapshot_root = self
+                    .diff_base(slot, parent_root, interval)
+                    .unwrap_or_else(|err| {
+                        error!(
+                            block_root = %ShortRoot(&root.0),
+                            parent_root = %ShortRoot(&parent_root.0),
+                            %err,
+                            "The state a diff would build on does not read back; storing the state whole"
+                        );
+                        None
+                    });
                 let base = snapshot_root.map(|root| {
                     let (memo_root, bytes) = self
                         .snapshot_memo
@@ -1255,6 +1295,22 @@ impl StateWriter {
         }
     }
 
+    /// The root of the snapshot a beacon state at `slot` on `parent_root` is
+    /// stored as a diff against, held in `snapshot_memo`, or `None` for one
+    /// stored whole ([`is_anchor`]).
+    fn diff_base(
+        &mut self,
+        slot: u64,
+        parent_root: H256,
+        interval: u64,
+    ) -> Result<Option<H256>, Error> {
+        let parent_slot = try_block_slot(self.backend.as_ref(), Chain::Beacon, &parent_root)?;
+        if is_anchor(slot, parent_slot, interval) {
+            return Ok(None);
+        }
+        self.load_snapshot_base(parent_root).map(Some)
+    }
+
     /// Makes `snapshot_memo` hold the snapshot that `parent_root`'s state
     /// belongs to, and returns that snapshot's root.
     ///
@@ -1265,20 +1321,21 @@ impl StateWriter {
     /// memo is for another snapshot, reads its `States` row and replaces the
     /// memo.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If the snapshot has no row. This is only reached once
-    /// [`beacon_block_slot`] has found a parent block, which is only ever true
-    /// once that parent's own state has already been written, and a state's
-    /// snapshot is committed before the state itself: this thread is the only
-    /// writer and drains requests in order.
-    fn load_snapshot_base(&mut self, parent_root: H256) -> H256 {
+    /// If the snapshot has no row, or a row on the way to it does not read
+    /// back. This is only reached once [`Self::diff_base`] has found a parent
+    /// block, which is only ever true once that parent's own state has already
+    /// been written, and a state's snapshot is committed before the state
+    /// itself (this thread is the only writer and drains requests in order), so
+    /// only a damaged directory gets here.
+    fn load_snapshot_base(&mut self, parent_root: H256) -> Result<H256, Error> {
         let snapshot_root = match self.last_base {
             Some((last_root, snapshot_root)) if last_root == parent_root => snapshot_root,
             _ => {
-                let view = self.backend.begin_read().expect("read view");
-                nearest_snapshot_root(view.as_ref(), &parent_root)
-                    .expect("parent state must exist to diff against")
+                let view = self.backend.begin_read()?;
+                nearest_snapshot_root(view.as_ref(), &parent_root)?
+                    .ok_or(Error::UnexpectedMissingState(parent_root))?
             }
         };
         if self
@@ -1286,18 +1343,17 @@ impl StateWriter {
             .as_ref()
             .is_some_and(|(root, _)| *root == snapshot_root)
         {
-            return snapshot_root;
+            return Ok(snapshot_root);
         }
-        let view = self.backend.begin_read().expect("read view");
-        let slot = block_slot_in(view.as_ref(), Chain::Beacon, &snapshot_root)
-            .expect("the snapshot's block must exist");
+        let view = self.backend.begin_read()?;
+        let slot = checked_block_slot_in(view.as_ref(), Chain::Beacon, &snapshot_root)?
+            .ok_or(Error::UnexpectedMissingBlockHeader(snapshot_root))?;
         let key = encode_slot_root_key(slot, &snapshot_root);
         let bytes = view
-            .read_with(Table::States, &key, <[u8]>::to_vec)
-            .expect("read")
-            .expect("the parent's snapshot must be committed before the parent itself");
+            .read_with(Table::States, &key, <[u8]>::to_vec)?
+            .ok_or(Error::UnexpectedMissingState(snapshot_root))?;
         self.snapshot_memo = Some((snapshot_root, bytes));
-        snapshot_root
+        Ok(snapshot_root)
     }
 }
 
@@ -2004,7 +2060,8 @@ mod tests {
             "only a snapshot is a diff base, so a diff keeps no memo bytes"
         );
         let framed = plan.diff.expect("a non-anchor records a diff");
-        let (read_base_root, framed_slot, target_len, delta) = beacon_state_delta::unframe(&framed);
+        let (read_base_root, framed_slot, target_len, delta) =
+            beacon_state_delta::unframe(&framed).expect("a whole frame");
         assert_eq!(
             read_base_root, snapshot_root,
             "the frame names the snapshot it was diffed against"

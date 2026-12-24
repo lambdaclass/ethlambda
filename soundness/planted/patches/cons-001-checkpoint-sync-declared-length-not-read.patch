@@ -1,0 +1,18 @@
+# Planted bug: a response that declares itself past the limit is read all the same
+# Invariant: CONS-001
+# Expect: checkpoint_sync::anchor_envelope_tests::a_body_past_the_limit_is_not_read_to_its_end
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -444,9 +444,8 @@ async fn read_bounded(
+     let too_large = |length: u64| CheckpointSyncError::ResponseTooLarge { limit, length };
+     let declared = response.content_length().unwrap_or(0);
+     let capacity = usize::try_from(declared)
+-        .ok()
+-        .filter(|&declared| declared <= limit)
+-        .ok_or(too_large(declared))?;
++        .unwrap_or(limit)
++        .min(limit);
+     // At most `limit`, and the length a body that keeps its word needs, so a
+     // state of hundreds of megabytes is not copied as it grows.
+     let mut body = Vec::with_capacity(capacity);

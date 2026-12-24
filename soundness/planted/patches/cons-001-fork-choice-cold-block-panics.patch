@@ -1,0 +1,17 @@
+# Planted bug: fork choice panics on a stored block that does not read back
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_cold_row_that_does_not_read_back_fails_the_head_without_a_panic
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1143,9 +1143,7 @@ fn read_state(store: &Store, root: Root) -> Result<Option<Arc<BeaconState>>> {
+ 
+ /// The block `root`, `store.blocks.get(root)`.
+ fn read_block(store: &Store, root: Root) -> Result<Option<SignedBeaconBlock>> {
+-    store
+-        .get_signed_block(&root)
+-        .map_err(|err| unreadable_block(root, err))
++    Ok(store.get_signed_block(&root).expect("get"))
+ }
+ 
+ /// The slot and parent root of the block `root`

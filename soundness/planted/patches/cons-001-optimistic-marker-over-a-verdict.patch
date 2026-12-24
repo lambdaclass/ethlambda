@@ -1,0 +1,15 @@
+# Planted bug: a block imported again loses the execution client's verdict on its payload
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::an_optimistic_import_is_marked_in_the_batch_that_stores_it
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5365,7 +5365,7 @@ impl Store {
+         // Read before the batch opens. A block imported again keeps a verdict
+         // the execution client gave on its payload the first time, as
+         // `record_execution_verdict` does.
+-        if optimistic && !self.has_settled_execution_verdict(&root) {
++        if optimistic {
+             let verdict = ExecutionVerdict::NotValidated;
+             metadata.push(crate::beacon_api_index::execution_entry(&root, verdict));
+         }

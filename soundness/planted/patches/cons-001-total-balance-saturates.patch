@@ -1,0 +1,18 @@
+# Planted bug: the total fork choice weighs votes against stops at u64::MAX
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_total_balance_past_u64_is_an_error
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1885,9 +1885,8 @@ fn sum_balances<'a>(
+     mut each: impl FnMut(&Validator, u16),
+ ) -> Result<BalanceTotals> {
+     let add = |total: Gwei, balance: Gwei, total_name: &'static str| {
+-        total
+-            .checked_add(balance)
+-            .ok_or(Error::ArithmeticOverflow(total_name))
++        let _ = total_name;
++        Ok::<Gwei, Error>(total.saturating_add(balance))
+     };
+     let mut totals = BalanceTotals {
+         voting: 0,

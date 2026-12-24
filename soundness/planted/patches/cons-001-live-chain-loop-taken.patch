@@ -1,0 +1,26 @@
+# Planted bug: the block index takes a block that is its own parent, which no walk over it leaves
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_live_chain_row_that_is_not_above_its_parent_fails_the_index
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5991,18 +5991,7 @@ impl Store {
+     /// import writes: every walk over the index follows parents down, and one
+     /// that never got lower in slot would never end.
+     pub fn try_block_index(&self) -> Result<HashMap<H256, (u64, H256)>, Error> {
+-        let index = self.get_live_chain()?;
+-        for (root, (slot, parent_root)) in &index {
+-            if index
+-                .get(parent_root)
+-                .is_some_and(|(parent_slot, _)| parent_slot >= slot)
+-            {
+-                return Err(Error::CorruptIndex(format!(
+-                    "live chain parent of block {root} at slot {slot} is not below it"
+-                )));
+-            }
+-        }
+-        Ok(index)
++        self.get_live_chain()
+     }
+ 
+     /// The [`block_index`](Self::block_index) rows at one `slot`: every

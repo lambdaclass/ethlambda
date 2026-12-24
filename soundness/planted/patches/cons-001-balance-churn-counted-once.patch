@@ -1,0 +1,15 @@
+# Planted bug: from electra on, the period counts the churn once rather than for exits and activations both
+# Invariant: CONS-001
+# Expect: beacon::weak_subjectivity::tests::electra_and_fulu_states_take_the_balance_churn_rule
+diff --git a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+--- a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
++++ b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+@@ -186,7 +186,7 @@ pub fn phase0_period_epochs(
+ /// the balance: `min_delay + SAFETY_DECAY * total // (2 * churn * 100)`.
+ pub fn balance_churn_period(min_delay: Epoch, total: Gwei, churn: Gwei) -> Result<Epoch> {
+     let numerator = mul(SAFETY_DECAY, total, "SAFETY_DECAY * t")?;
+-    let denominator = mul(mul(2, churn, "2 * delta")?, 100, "2 * delta * 100")?;
++    let denominator = mul(mul(1, churn, "2 * delta")?, 100, "2 * delta * 100")?;
+     let epochs_for_validator_set_churn = div(numerator, denominator, "the churn epochs")?;
+     add(
+         min_delay,

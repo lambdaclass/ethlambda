@@ -442,6 +442,10 @@ fn scenario(input: &mut Input) -> Scenario {
             .validator_mut(index as ValidatorIndex)
             .expect("index is inside the registry just built");
         validator.effective_balance = effective_balance;
+        // Fork choice takes no more than 32 ETH from any other credential.
+        if effective_balance > preset::MAX_EFFECTIVE_BALANCE {
+            validator.withdrawal_credentials.0[0] = constants::COMPOUNDING_WITHDRAWAL_PREFIX;
+        }
         validator.activation_epoch = activation_epoch;
         validator.exit_epoch = exit_epoch;
         validator.slashed = slashed;
@@ -606,7 +610,8 @@ fn store_for(scenario: &Scenario) -> Store {
             Arc::new(scenario.justified_state.clone()),
         );
         let finalized = store.beacon_finalized_checkpoint();
-        update_checkpoints(&mut store, scenario.justified, finalized);
+        update_checkpoints(&mut store, scenario.justified, finalized)
+            .expect("the scenario's checkpoints fit the store");
     }
     for (&validator, &vote_root) in &scenario.votes {
         let slot = scenario.blocks[&vote_root].0;

@@ -1,0 +1,15 @@
+# Planted bug: a tick reads the block index for the aggregates it held through the reader that panics
+# Invariant: CONS-001
+# Expect: tests::a_head_computation_over_a_damaged_row_fails_without_a_panic
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -2976,7 +2976,7 @@ impl BlockChainServer {
+ 
+         let ready = self.beacon_aggregates.take_ready(current_slot);
+         if !ready.is_empty() {
+-            let index = match self.store.try_block_index() {
++            let index = match Ok::<_, ethlambda_storage::Error>(self.store.block_index()) {
+                 Ok(index) => index,
+                 // Their votes are lost, as one refused below is. The head
+                 // computation this tick ends in reads the same rows, and

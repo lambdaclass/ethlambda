@@ -51,7 +51,7 @@
 
 use ethlambda_types::{
     beacon::{
-        containers::{BeaconState, SignedBeaconBlock},
+        containers::{BeaconBlockHeader, BeaconState, SignedBeaconBlock},
         fork::ForkName,
         fork_choice::PayloadStatusEnum,
         primitives::{BlsSignature, Root},
@@ -125,6 +125,17 @@ impl BlockSummary {
             body_root: block.body_root(),
             fork: block.fork_name(),
             signature: block.signature(),
+        }
+    }
+
+    /// The block's header, whose root is the block's own.
+    pub(crate) fn header(&self) -> BeaconBlockHeader {
+        BeaconBlockHeader {
+            slot: self.slot,
+            proposer_index: self.proposer_index,
+            parent_root: self.parent_root,
+            state_root: self.state_root,
+            body_root: self.body_root,
         }
     }
 
@@ -444,6 +455,16 @@ pub(crate) fn pending_proposer_tracked_entry() -> (Vec<u8>, Vec<u8>) {
     )
 }
 
+/// The [`PENDING_PROPOSER_TRACKED`] row recording that blocks an older build
+/// parked at or below `through` may have no parked-proposer row
+/// ([`ProposerTracking::OlderBuildThrough`]).
+pub(crate) fn older_build_parked_through_entry(through: u64) -> (Vec<u8>, Vec<u8>) {
+    (
+        PENDING_PROPOSER_TRACKED.to_vec(),
+        through.to_be_bytes().to_vec(),
+    )
+}
+
 /// What [`Store::write_promotions`] does with the promotion cursor row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CursorUpdate {
@@ -459,8 +480,7 @@ pub(crate) enum CursorUpdate {
 
 /// The three rows a beacon block contributes: its summary and its slot and
 /// parent entries. Written in the batch that writes the block itself.
-pub(crate) fn block_entries(root: &Root, block: &SignedBeaconBlock) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let summary = BlockSummary::of(block);
+pub(crate) fn block_entries(root: &Root, summary: &BlockSummary) -> Vec<(Vec<u8>, Vec<u8>)> {
     vec![
         (block_key(root), summary.encode()),
         (slot_key(summary.slot, root), Vec::new()),
@@ -469,6 +489,11 @@ pub(crate) fn block_entries(root: &Root, block: &SignedBeaconBlock) -> Vec<(Vec<
             Vec::new(),
         ),
     ]
+}
+
+/// The row recording `verdict` on the payload of the block at `root`.
+pub(crate) fn execution_entry(root: &Root, verdict: ExecutionVerdict) -> (Vec<u8>, Vec<u8>) {
+    (execution_key(root), vec![verdict.encode()])
 }
 
 /// The row recording where the state with `state_root` lives.
@@ -770,15 +795,10 @@ impl Store {
         if self.chain != Chain::Beacon {
             return;
         }
-        if verdict == ExecutionVerdict::NotValidated
-            && matches!(
-                self.api_execution_verdict(&root),
-                Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid))
-            )
-        {
+        if verdict == ExecutionVerdict::NotValidated && self.has_settled_execution_verdict(&root) {
             return;
         }
-        let entries = vec![(execution_key(&root), vec![verdict.encode()])];
+        let entries = vec![execution_entry(&root, verdict)];
         let written = self.backend_ref().begin_write().and_then(|mut batch| {
             batch.put_batch(Table::Metadata, entries)?;
             batch.commit()
@@ -786,6 +806,16 @@ impl Store {
         if let Err(err) = written {
             tracing::warn!(%root, %err, "Failed to persist an execution verdict");
         }
+    }
+
+    /// Whether the persisted verdict on `root`'s payload is `Valid` or
+    /// `Invalid`, which a `NotValidated` one never replaces
+    /// ([`Self::record_execution_verdict`]).
+    pub(crate) fn has_settled_execution_verdict(&self, root: &Root) -> bool {
+        matches!(
+            self.api_execution_verdict(root),
+            Ok(Some(ExecutionVerdict::Valid | ExecutionVerdict::Invalid))
+        )
     }
 
     /// The root an unfinished `VALID` promotion resumes from, `None` when
@@ -957,10 +987,7 @@ impl Store {
     /// have no parked-proposer row, and that every block parked from now on
     /// has one.
     pub(crate) fn record_older_build_parked_through(&self, through: u64) -> Result<(), Error> {
-        let entry = (
-            PENDING_PROPOSER_TRACKED.to_vec(),
-            through.to_be_bytes().to_vec(),
-        );
+        let entry = older_build_parked_through_entry(through);
         let mut batch = self.backend_ref().begin_write().map_err(storage)?;
         batch
             .put_batch(Table::Metadata, vec![entry])
@@ -1128,7 +1155,7 @@ impl Store {
                 if !admitted {
                     continue;
                 }
-                entries.extend(block_entries(&root, &block));
+                entries.extend(block_entries(&root, &BlockSummary::of(&block)));
                 index.indexed += 1;
                 match stored_state {
                     Some(StoredState::Diff) => {

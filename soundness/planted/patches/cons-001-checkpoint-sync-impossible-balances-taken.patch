@@ -1,0 +1,14 @@
+# Planted bug: checkpoint sync takes a state whose balances fork choice cannot weigh votes by
+# Invariant: CONS-001
+# Expect: checkpoint_sync::anchor_envelope_tests::a_peer_serving_impossible_balances_is_skipped
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1650,7 +1650,6 @@ pub async fn fetch_beacon_anchor(
+         fetch_beacon_anchor_state(&client, base_url, config, weak_subjectivity_checkpoint).await?;
+     verify_beacon_checkpoint_state(&state)?;
+     verify_state_genesis(&state, genesis_time, genesis_validators_root)?;
+-    verify_effective_balances(&state).map_err(CheckpointSyncError::ImpossibleBalances)?;
+     verify_beacon_weak_subjectivity(&state, config, &asked)?;
+ 
+     let block_slot = state.latest_block_header().slot;

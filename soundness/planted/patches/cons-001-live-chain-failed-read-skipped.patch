@@ -1,0 +1,15 @@
+# Planted bug: a `LiveChain` row the backend fails to read is left out of the block index
+# Invariant: CONS-001
+# Expect: store::tests::a_live_chain_row_that_does_not_read_fails_the_scan
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4698,7 +4698,7 @@ impl Store {
+         let view = self.backend.begin_read()?;
+         let mut live_chain = HashMap::new();
+         for entry in view.prefix_iterator(Table::LiveChain, &[])? {
+-            let (key, value) = entry?;
++            let Ok((key, value)) = entry else { continue };
+             let (slot, root) = decode_live_chain_key(&key)?;
+             let parent_root = H256::from_ssz_bytes(&value).map_err(|_| {
+                 Error::CorruptIndex(format!("live chain parent of block {root} at slot {slot}"))

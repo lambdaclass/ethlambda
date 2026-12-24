@@ -19,7 +19,7 @@ use tracing::debug;
 
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlockColumns, SeenColumns,
-    finalized_ancestry, finalized_start_slot, is_future_slot,
+    finalized_start_slot, is_future_slot, try_finalized_ancestry,
 };
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -68,7 +68,7 @@ pub fn cheap_checks(
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
     }
     // [IGNORE] The sidecar is from a slot greater than the latest finalized slot.
-    if header.slot <= finalized_start_slot(store) {
+    if header.slot <= finalized_start_slot(store)? {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     // [IGNORE] The first valid sidecar for its (slot, proposer, index).
@@ -361,7 +361,7 @@ impl<'a> ChainPrechecks<'a> {
             )));
         }
         // [IGNORE] From a slot greater than the latest finalized slot.
-        if header.slot <= finalized_start_slot(store) {
+        if header.slot <= finalized_start_slot(store).map_err(ChainVerdict::Drop)? {
             return Err(ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Finalized)));
         }
         // [IGNORE] Already stored. Common during a range sync, whose
@@ -765,8 +765,8 @@ enum PastLookahead {
 /// Signature first, mirroring [`super::block::stateful_checks`]'s own order: a
 /// forged header naming a real parent is caught by
 /// [`header_signature_is_valid`] before this pays for the finalized-ancestry
-/// walk (a full `LiveChain` scan), and before its caller pays for the
-/// inclusion proof or the KZG proofs.
+/// walk (point reads down to the finalized epoch's start), and before its
+/// caller pays for the inclusion proof or the KZG proofs.
 fn judge_header_against_parent(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
@@ -802,7 +802,7 @@ fn judge_header_against_parent(
         return Err(Outcome::Reject(RejectReason::WrongProposer));
     }
     // [REJECT] The finalized checkpoint is an ancestor of the sidecar's block.
-    finalized_ancestry(store, header.parent_root).verdict()
+    try_finalized_ancestry(store, header.parent_root)?.verdict()
 }
 
 /// The proposer `parent_state` names for `slot`, past the reach of its own
@@ -1209,8 +1209,8 @@ mod tests {
     use crate::beacon::containers::{SignedBeaconBlock, electra, fulu, shared};
     use crate::beacon::fork::ForkName;
     use crate::beacon::gossip::test_support::{
-        GENESIS_TIME, fulu_parent, insert_indexed_block, seen_columns, slot_start_ms, store,
-        store_with_config,
+        GENESIS_TIME, fulu_parent, insert_indexed_block, judged_over_a_damaged_chain, seen_columns,
+        slot_start_ms, store, store_with_config,
     };
     use crate::beacon::gossip::{IgnoreReason, Outcome, QueueReason, RejectReason};
     use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
@@ -1576,6 +1576,33 @@ mod tests {
             stateful_checks(&store, &card),
             Outcome::Reject(RejectReason::FinalizedNotAncestor)
         );
+    }
+
+    /// A finalized chain that does not read back says nothing about the sidecar
+    /// over it: gossip ignores the sidecar and the chain checks drop it as
+    /// ignored, where a walk that could not finish holds it for its parent. The
+    /// row back in place, both let the same sidecar through.
+    #[test]
+    fn a_sidecar_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent() {
+        let proposer: ValidatorIndex = 3;
+        let parent = fulu_parent(proposer);
+        let parent_root = Root::repeat_byte(0x67);
+        let slot = parent.slot() + 1;
+        let mut card = kzg_valid_sidecar(slot, proposer, 0);
+        card.signed_block_header.message.parent_root = parent_root;
+        let config = store(0).config();
+        let card = signed(card, &parent, &config, proposer);
+        let judge = |store: &Store| {
+            (
+                stateful_checks(store, &card),
+                chain_checks(store, &card, slot_start_ms(store, slot)),
+            )
+        };
+        let ignored = Outcome::Ignore(IgnoreReason::Internal);
+        for (row, damaged, whole) in judged_over_a_damaged_chain(&parent, parent_root, judge) {
+            assert_eq!(damaged, (ignored, ChainVerdict::Drop(ignored)), "{row}");
+            assert_eq!(whole, (Outcome::Accept, ChainVerdict::Keep), "{row}");
+        }
     }
 
     #[test]

@@ -1,0 +1,15 @@
+# Planted bug: a directory synced from a state advanced past its block resumes under a pin
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_directory_synced_from_a_skipped_boundary_is_refused_under_a_checkpoint
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1400,7 +1400,7 @@ fn judge_resumed_checkpoint(
+     }
+     if anchor_slot > 0 {
+         let (block_slot, block_root) = chain.ancestor(cursor, anchor_slot)?;
+-        if block_slot < anchor_slot {
++        if block_slot > anchor_slot {
+             return Err(CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot {
+                 epoch: ethlambda_types::beacon::signing::compute_epoch_at_slot(anchor_slot),
+                 boundary_slot: anchor_slot,

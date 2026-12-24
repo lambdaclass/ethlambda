@@ -9,7 +9,7 @@ use lru::LruCache;
 
 use crate::active_balance_cache::ActiveBalanceCache;
 use crate::api::{StorageBackend, StorageReadView, StorageReadViewExt, StorageWriteBatch, Table};
-use crate::beacon_api_index::{ExecutionVerdict, ProposerTracking, StateLocation};
+use crate::beacon_api_index::{BlockSummary, ExecutionVerdict, ProposerTracking, StateLocation};
 use crate::committee_cache::CommitteeCache;
 use crate::error::Error;
 use crate::execution_optimistic::VerdictSource;
@@ -29,10 +29,10 @@ use ethlambda_types::{
     },
     beacon::{
         config::{Config, GasLimitSchedule, MinTransactionGas},
-        constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
+        constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES, NUMBER_OF_CUSTODY_GROUPS},
         containers::{
-            BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
-            gloas,
+            BeaconBlockHeader, BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar,
+            SignedBeaconBlock, gloas,
         },
         fork::ForkName,
         fork_choice::{
@@ -50,6 +50,7 @@ use ethlambda_types::{
     state::{State, anchor_pair_is_consistent},
 };
 use libssz::{SszDecode, SszEncode};
+use libssz_derive::{SszDecode, SszEncode};
 
 use crate::metrics::StateCacheMethod;
 use crate::state_codec::encode_state_value;
@@ -58,7 +59,7 @@ use crate::state_writer::{
     StateWriteRequest, StateWriterHandle, cache_get, read_state,
 };
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Errors returned by [`Store::get_forkchoice_store`].
 #[derive(Debug, Error)]
@@ -109,6 +110,135 @@ impl ForkCheckpoints {
             finalized,
         }
     }
+}
+
+/// What [`Store::repair_head`] would write, found without writing it
+/// ([`Store::plan_head_repair`]), so a caller can judge the repaired
+/// directory first and commit the repair ([`Store::apply_head_repair`]) only
+/// once it accepts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadRepairPlan {
+    /// The recorded head the plan was made from.
+    recorded: H256,
+    /// The head once the plan is applied: the newest ancestor of `recorded`
+    /// with a persisted state, or `recorded` itself when nothing is dropped.
+    head: H256,
+    /// The `LiveChain` rows applying the plan deletes, as `(slot, root)`:
+    /// `recorded` first, walking down to `head`'s child, when the recorded
+    /// head has no state; then every other unfinalized block whose state was
+    /// never stored, the highest first. Empty when there is neither.
+    dropped: Vec<(u64, H256)>,
+}
+
+impl HeadRepairPlan {
+    /// The head once the plan is applied.
+    pub fn head(&self) -> H256 {
+        self.head
+    }
+
+    /// The blocks applying the plan removes from fork choice (their
+    /// `LiveChain` rows), the recorded head first when it is one of them.
+    pub fn dropped_roots(&self) -> impl Iterator<Item = H256> + '_ {
+        self.dropped.iter().map(|&(_, root)| root)
+    }
+}
+
+/// The rows [`Store::from_db_state`] writes while loading a directory, which
+/// [`Store::from_db_state_deferred`] returns unwritten for
+/// [`Store::commit_resumed_state`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeferredRows {
+    /// On a beacon directory that predates the parked-proposer rows (no
+    /// tracking row): the slot through which its parked blocks may have none,
+    /// the recorded head's slot plus one. Recorded so a later resume, before
+    /// finality passes that slot, fails closed through it too.
+    older_build_parked_through: Option<u64>,
+}
+
+/// The block a beacon directory's chain starts from, under
+/// [`KEY_ANCHOR_PROVENANCE`].
+///
+/// [`Store::anchor_slot`] is the anchor *state*'s slot. The two differ for a
+/// directory checkpoint synced from a state advanced past its block through
+/// empty slots, which no checkpoint root commits to, so this is what tells
+/// such a directory from one a weak subjectivity checkpoint can vouch for.
+/// It only names the block: a resume under a checkpoint walks the finalized
+/// chain down to the anchor's slot and must find that block there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct AnchorProvenance {
+    pub block_root: H256,
+    pub block_slot: u64,
+}
+
+/// A beacon block's header, once its root was found to be the one it is stored
+/// under ([`Store::try_beacon_header_verified`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHeader {
+    pub header: BeaconBlockHeader,
+    /// Whether the header has a row of its own ([`Table::BeaconBlockHeaders`]).
+    /// Without one, which a block stored before the table existed has not, it
+    /// was worked out from the whole block.
+    pub has_row: bool,
+}
+
+/// What a resume under a weak subjectivity checkpoint writes for the next one
+/// ([`Store::commit_resumed_state`]): rows a directory written by an older
+/// build lacks, none of which the next one takes on trust. Empty when the
+/// directory has them all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeakSubjectivityRows {
+    /// The anchor block of a directory written before [`AnchorProvenance`]
+    /// was recorded.
+    pub anchor_provenance: Option<AnchorProvenance>,
+    /// The headers of the walked blocks that had no row of their own, by block
+    /// root.
+    pub headers: HashMap<H256, BeaconBlockHeader>,
+}
+
+/// An imported beacon block and what its import settled about it, for
+/// [`Store::commit_beacon_block`] to store together.
+pub struct ImportedBlock {
+    pub root: H256,
+    pub block: SignedBeaconBlock,
+    /// The justified checkpoint `block`'s epoch would realize.
+    pub unrealized_justification: BeaconCheckpoint,
+    /// Whether the execution client has not vouched for `block`'s payload yet:
+    /// the block is then marked optimistic
+    /// ([`Store::insert_beacon_optimistic_root`]).
+    pub optimistic: bool,
+    /// Which of the timeliness deadlines `block` met
+    /// ([`Store::block_timeliness`]).
+    pub timeliness: [bool; NUM_BLOCK_TIMELINESS_DEADLINES],
+}
+
+/// Where a block's import moves the beacon checkpoints, each `None` when it
+/// stays where it is ([`Store::plan_checkpoint_moves`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointMoves {
+    pub justified: Option<BeaconCheckpoint>,
+    pub finalized: Option<BeaconCheckpoint>,
+    pub unrealized_justified: Option<BeaconCheckpoint>,
+    pub unrealized_finalized: Option<BeaconCheckpoint>,
+}
+
+/// [`CheckpointMoves`] as [`Store::commit_beacon_block`] writes them, with
+/// everything that can refuse them already read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointPlan {
+    /// The `Metadata` rows to write.
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where finality moves, if it does.
+    finality: Option<FinalityAdvance>,
+}
+
+/// A move of the finalized checkpoint, as [`Store::prune_to_finality`] prunes
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalityAdvance {
+    /// The checkpoint, in its stored form: its slot is its epoch's first.
+    checkpoint: Checkpoint,
+    /// The slot of the block it names.
+    block_slot: u64,
 }
 
 /// Which data columns a beacon directory holds: every column of
@@ -265,6 +395,15 @@ const KEY_BEACON_UNREALIZED_FINALIZED: &[u8] = b"beacon_unrealized_finalized";
 /// [`KEY_LATEST_FINALIZED`] is seeded to the anchor too, but moves with the
 /// chain, so after the first finalization nothing else on disk can answer this.
 const KEY_ANCHOR_SLOT: &[u8] = b"anchor_slot";
+/// The block a beacon directory's chain starts from. Its value has type
+/// [`AnchorProvenance`] and it's SSZ-encoded.
+///
+/// Written with the anchor itself ([`Store::init_beacon_anchor`]). A directory
+/// written before the row existed has none, which did not bump
+/// [`DB_VERSION`]: a resume under a weak subjectivity checkpoint walks its
+/// finalized chain down to the anchor either way, and records the block it
+/// finds when there is no row.
+const KEY_ANCHOR_PROVENANCE: &[u8] = b"anchor_provenance";
 /// The root the Fast Confirmation Rule last reported as confirmed, the one
 /// piece of its state worth keeping across a restart. Its value has type
 /// [`H256`] and it's SSZ-encoded; absent means no run has confirmed anything
@@ -1333,6 +1472,28 @@ fn decode_slot_root_key(bytes: &[u8]) -> (u64, H256) {
     (slot, root)
 }
 
+/// A `LiveChain` key as [`decode_slot_root_key`] reads it, or
+/// [`Error::CorruptIndex`] for a key that is not the slot and root
+/// [`encode_slot_root_key`] writes, on which that decode would panic.
+fn decode_live_chain_key(key: &[u8]) -> Result<(u64, H256), Error> {
+    if key.len() != 8 + 32 {
+        return Err(Error::CorruptIndex(format!(
+            "live chain key of {} bytes",
+            key.len()
+        )));
+    }
+    Ok(decode_slot_root_key(key))
+}
+
+/// The `Table::BlockTimeliness` row of the block at `root`: one byte per
+/// deadline.
+fn timeliness_entry(
+    root: &H256,
+    timely: [bool; NUM_BLOCK_TIMELINESS_DEADLINES],
+) -> (Vec<u8>, Vec<u8>) {
+    (root.to_ssz(), timely.map(u8::from).to_vec())
+}
+
 /// Encode a `Table::BeaconUnrealizedJustifications` value: the block's own
 /// slot (8 bytes big-endian, matching [`encode_slot_root_key`]'s convention,
 /// though nothing here depends on byte order since this is a value rather
@@ -1347,11 +1508,24 @@ fn encode_unrealized_justification_value(slot: u64, checkpoint: BeaconCheckpoint
     bytes
 }
 
-/// The inverse of [`encode_unrealized_justification_value`].
-fn decode_unrealized_justification_value(bytes: &[u8]) -> (u64, BeaconCheckpoint) {
-    let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
-    let checkpoint = BeaconCheckpoint::from_ssz_bytes(&bytes[8..]).expect("valid checkpoint");
-    (slot, checkpoint)
+/// The inverse of [`encode_unrealized_justification_value`], for the row keyed
+/// by `key`: an error for a value that is not a slot and a checkpoint.
+fn decode_unrealized_justification_value(
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<(u64, BeaconCheckpoint), Error> {
+    bytes
+        .split_first_chunk::<8>()
+        .and_then(|(slot, ssz)| {
+            let checkpoint = BeaconCheckpoint::from_ssz_bytes(ssz).ok()?;
+            Some((u64::from_be_bytes(*slot), checkpoint))
+        })
+        .ok_or_else(|| {
+            let block = ethlambda_types::beacon::serde_helpers::HexPrefixed(key);
+            let reason =
+                format!("the stored unrealized justification of block {block} does not decode");
+            Error::Storage(reason.into())
+        })
 }
 
 fn encode_block_root_key(slot: u64) -> Vec<u8> {
@@ -1391,12 +1565,18 @@ fn encode_beacon_block_value(block: &SignedBeaconBlock) -> Vec<u8> {
     bytes
 }
 
-/// [`decode_beacon_block_value`], returning `None` for a value that does not
-/// decode rather than panicking, for readers that report corruption as an
-/// error (the Beacon API and its index backfill).
+/// The inverse of [`encode_beacon_block_value`]: `None` for a value that does
+/// not decode (no tag, a tag this build does not know, or SSZ that is not
+/// that fork's block), which is corruption at rest, since `from_db_state` has
+/// already rejected a directory of another format version. Every reader
+/// reports it as an error rather than panicking.
+///
+/// Lean's tag is `None` too, however well the block behind it decodes: a
+/// beacon directory never writes one, and no beacon reader has an answer for a
+/// lean block (its fork has no fork choice rules, so reading them panics).
 pub(crate) fn try_decode_beacon_block_value(bytes: &[u8]) -> Option<SignedBeaconBlock> {
     let (tag, ssz) = bytes.split_first()?;
-    let fork = ForkName::from_selector(*tag)?;
+    let fork = ForkName::from_selector(*tag).filter(|fork| *fork != ForkName::Lean)?;
     SignedBeaconBlock::from_ssz(fork, ssz).ok()
 }
 
@@ -1478,18 +1658,6 @@ impl Default for ValidatedRawBlockCache {
             VALIDATED_RAW_BLOCK_MAX_ENTRY_BYTES,
         )
     }
-}
-
-/// The inverse of [`encode_beacon_block_value`].
-///
-/// Panics on a value this build cannot tag-decode, matching every other read
-/// in this file: `from_db_state` has already rejected a directory of the wrong
-/// format version, so anything reaching here is corruption rather than an old
-/// database.
-fn decode_beacon_block_value(bytes: &[u8]) -> SignedBeaconBlock {
-    let (tag, ssz) = bytes.split_first().expect("value is never empty");
-    let fork = ForkName::from_selector(*tag).expect("value carries a known fork selector");
-    SignedBeaconBlock::from_ssz(fork, ssz).expect("valid signed block")
 }
 
 /// The bid's two payload hashes of the block stored under `root` in `view`:
@@ -2168,11 +2336,11 @@ pub(crate) fn beacon_block_slot(backend: &dyn StorageBackend, root: &H256) -> Op
 
 /// The fork of the beacon block stored under `root`, from its row's tag;
 /// `None` when no block is on record. For [`Store::restore_beacon_scratch`].
-fn beacon_block_fork(view: &dyn StorageReadView, root: &H256) -> Option<ForkName> {
-    view.get(Table::BlockHeaders, &root.to_ssz())
-        .expect("get")
+fn beacon_block_fork(view: &dyn StorageReadView, root: &H256) -> Result<Option<ForkName>, Error> {
+    Ok(view
+        .get(Table::BlockHeaders, &root.to_ssz())?
         .and_then(|bytes| bytes.first().copied())
-        .and_then(ForkName::from_selector)
+        .and_then(ForkName::from_selector))
 }
 
 /// Whether the persisted execution verdict on `root`'s payload is still
@@ -2187,6 +2355,43 @@ fn unvalidated_pre_gloas_payload(view: &dyn StorageReadView, root: &H256) -> boo
             warn!(%err, %root, "Reading a persisted execution verdict failed; restoring it as optimistic");
             true
         }
+    }
+}
+
+/// Logs a written [`HeadRepairPlan`]: `from` was the recorded head, `to` is
+/// the one the plan leaves, and `dropped` counts the blocks it took out of fork
+/// choice.
+fn warn_repaired(from: H256, to: H256, dropped: usize) {
+    if from == to {
+        warn!(
+            head = %to,
+            dropped,
+            "unfinalized blocks outran the state writer; taken out of fork choice until they are imported again"
+        );
+    } else {
+        warn!(
+            %from,
+            %to,
+            dropped,
+            "head outran the state writer; rewound to the newest ancestor with a persisted state"
+        );
+    }
+}
+
+/// The header a beacon block row holds, worked out from the whole block, once
+/// it is the block of `root`: a row that does not decode, or holds another
+/// block, is [`Error::CorruptBlock`]. `None` when no block is stored there.
+fn beacon_header_from_block_in(
+    view: &dyn StorageReadView,
+    root: &H256,
+) -> Result<Option<BeaconBlockHeader>, Error> {
+    let header = view.read_with(Table::BlockHeaders, &root.0, |bytes| {
+        let block = try_decode_beacon_block_value(bytes)?;
+        Some(BlockSummary::of(&block).header()).filter(|header| header.hash_tree_root() == *root)
+    })?;
+    match header {
+        Some(None) => Err(Error::CorruptBlock(*root)),
+        header => Ok(header.flatten()),
     }
 }
 
@@ -2315,11 +2520,25 @@ pub(crate) fn try_block_slot_in(
 /// through a view the caller already holds. An absent key is an error: every
 /// key read this way is written with the directory.
 fn metadata_in<T: SszDecode>(view: &dyn StorageReadView, key: &'static [u8]) -> Result<T, Error> {
-    let name = || std::str::from_utf8(key).unwrap_or("with a binary key");
+    optional_metadata_in(view, key)?.ok_or_else(|| Error::MissingMetadata(metadata_name(key)))
+}
+
+/// [`metadata_in`] for a row a directory may not have: an absent key is
+/// `None`, and one that does not decode is [`Error::CorruptMetadata`].
+fn optional_metadata_in<T: SszDecode>(
+    view: &dyn StorageReadView,
+    key: &'static [u8],
+) -> Result<Option<T>, Error> {
     view.read_with(Table::Metadata, key, |bytes| T::from_ssz_bytes(bytes).ok())
         .map_err(Error::Storage)?
-        .ok_or_else(|| Error::MissingMetadata(name()))?
-        .ok_or_else(|| Error::CorruptMetadata(name()))
+        .map(|value| value.ok_or_else(|| Error::CorruptMetadata(metadata_name(key))))
+        .transpose()
+}
+
+/// A `Metadata` key as [`Error::MissingMetadata`] and
+/// [`Error::CorruptMetadata`] name it.
+fn metadata_name(key: &'static [u8]) -> &'static str {
+    std::str::from_utf8(key).unwrap_or("with a binary key")
 }
 
 /// [`Store::latest_finalized`] through a view the caller already holds.
@@ -2566,6 +2785,11 @@ pub struct Store {
     /// empty (see [`Store::earliest_canonical_block_slot`]); nothing else
     /// below it was ever written, so nothing else below it is servable.
     anchor_slot: u64,
+    /// The weak subjectivity checkpoint beacon fork choice holds block import
+    /// and the head to until finality reaches its epoch; see
+    /// [`Store::set_weak_subjectivity_checkpoint`]. Runtime only, never
+    /// written to the backend: every start takes it from its own flag again.
+    weak_subjectivity_checkpoint: Option<BeaconCheckpoint>,
     new_payloads: Arc<Mutex<PayloadBuffer>>,
     known_payloads: Arc<Mutex<PayloadBuffer>>,
     /// Fork-choice votes, independent from bounded proof/signature buffers.
@@ -2824,27 +3048,73 @@ impl Store {
     /// [`Store::verify_anchor_states`]), which is what lets it bound its walk
     /// against finalized rather than potentially rewinding past it.
     ///
+    /// One row is the exception: on a beacon directory that predates the
+    /// parked-proposer rows, this records how far its parked blocks are
+    /// distrusted (see [`DeferredRows`]) before returning.
+    /// [`Store::from_db_state_deferred`] loads the same store and leaves that
+    /// row to the caller, for a resume that may still be refused.
+    ///
     /// # Errors
     ///
     /// [`Error::DbVersionMismatch`] when the directory was written by a build
     /// with a different on-disk format. There is no migration.
+    ///
+    /// A failed read is [`Error::Storage`], and a row every directory is
+    /// created with (the chain tag, the anchor slot, the config) that is absent
+    /// from one that holds the others is [`Error::MissingMetadata`]. One that does not decode, the config and
+    /// the format version included, is [`Error::CorruptMetadata`]. A damaged
+    /// directory therefore fails the open rather than panicking it, with
+    /// nothing written.
     pub fn from_db_state(backend: Arc<dyn StorageBackend>) -> Result<Option<Self>, Error> {
+        let Some((store, deferred)) = Self::from_db_state_deferred(backend)? else {
+            return Ok(None);
+        };
+        if let Some(through) = deferred.older_build_parked_through {
+            // A failed write repeats this at the next resume, with that
+            // resume's head.
+            if let Err(err) = store.record_older_build_parked_through(through) {
+                warn!(%err, "Recording the parked block tracking row failed");
+            }
+        }
+        Ok(Some(store))
+    }
+
+    /// [`Store::from_db_state`] without writing anything: the rows it would
+    /// write while loading are returned instead, for
+    /// [`Store::commit_resumed_state`] to write with the rest of an accepted
+    /// resume. The store is loaded as if they were written.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::from_db_state`].
+    pub fn from_db_state_deferred(
+        backend: Arc<dyn StorageBackend>,
+    ) -> Result<Option<(Self, DeferredRows)>, Error> {
         let (config, chain, anchor_slot) = {
-            // Written by both `init_store` and `init_beacon`, so a backend
+            // Written by both `init_store` and `init_beacon_anchor`, so a backend
             // missing this has never held a chain of either kind.
-            let view = backend.begin_read().expect("read view");
+            let view = backend.begin_read()?;
             // Kept as raw bytes: it may only be decoded once the version and
             // preset checks below have passed.
-            let Some(bytes) = view.get(Table::Metadata, KEY_CONFIG).expect("get config") else {
+            let Some(bytes) = view.get(Table::Metadata, KEY_CONFIG)? else {
+                // Both write it in one batch with these, so a directory that
+                // holds any of them has lost its config. Taken for a new one,
+                // it would have a fresh anchor written over its chain.
+                for key in [
+                    KEY_DB_VERSION,
+                    KEY_CHAIN,
+                    KEY_ANCHOR_SLOT,
+                    KEY_HEAD,
+                    KEY_LATEST_FINALIZED,
+                ] {
+                    if view.contains(Table::Metadata, key)? {
+                        return Err(Error::MissingMetadata(metadata_name(KEY_CONFIG)));
+                    }
+                }
                 return Ok(None);
             };
 
-            let found = view
-                .read_with(Table::Metadata, KEY_DB_VERSION, |bytes| {
-                    u64::from_ssz_bytes(bytes).expect("valid db version")
-                })
-                .expect("read db version")
-                .unwrap_or(0);
+            let found = optional_metadata_in(view.as_ref(), KEY_DB_VERSION)?.unwrap_or(0);
             if found != DB_VERSION {
                 return Err(Error::DbVersionMismatch {
                     found,
@@ -2858,8 +3128,7 @@ impl Store {
             // reading the same shapes back. The version check above cannot stand in for this,
             // since both presets write the same *layout* at the same version.
             let found_preset = view
-                .read_with(Table::Metadata, KEY_PRESET, |bytes| bytes.first().copied())
-                .expect("read preset")
+                .read_with(Table::Metadata, KEY_PRESET, |bytes| bytes.first().copied())?
                 .flatten()
                 .and_then(Preset::from_selector);
             if found_preset != Some(Preset::active()) {
@@ -2869,34 +3138,29 @@ impl Store {
                 });
             }
 
+            // Both bootstrap paths write this and the anchor slot below, and
+            // the version check above already turned away every directory
+            // written before they did, so an absent key here is not an old
+            // directory but a corrupt one.
             let chain = view
-                .read_with(Table::Metadata, KEY_CHAIN, |bytes| bytes.first().copied())
-                .expect("read chain")
-                .flatten()
-                .and_then(Chain::from_selector)
-                .expect("a versioned directory always carries a chain tag");
+                .read_with(Table::Metadata, KEY_CHAIN, |bytes| {
+                    bytes.first().copied().and_then(Chain::from_selector)
+                })?
+                .ok_or_else(|| Error::MissingMetadata(metadata_name(KEY_CHAIN)))?
+                .ok_or_else(|| Error::CorruptMetadata(metadata_name(KEY_CHAIN)))?;
+            let anchor_slot = metadata_in(view.as_ref(), KEY_ANCHOR_SLOT)?;
 
-            // Both bootstrap paths write this, and the version check above
-            // already turned away every directory written before they did, so
-            // an absent key here is not an old directory but a corrupt one.
-            let anchor_slot = view
-                .read_with(Table::Metadata, KEY_ANCHOR_SLOT, |bytes| {
-                    u64::from_ssz_bytes(bytes).expect("valid anchor slot")
-                })
-                .expect("read anchor slot")
-                .expect("a versioned directory always carries an anchor slot");
-
-            let mut config = Config::from_ssz_bytes(&bytes).expect("valid config");
+            let mut config = Config::from_ssz_bytes(&bytes)
+                .map_err(|_| Error::CorruptMetadata(metadata_name(KEY_CONFIG)))?;
             // A key whose row is absent stays as `KEY_CONFIG` decoded it
             // (empty): the directory predates it, and a resume fills it from
             // the config file (`fill_missing_config_keys`).
             for row in CONFIG_ROWS {
-                let Some(bytes) = view.get(Table::Metadata, row.key).expect("get config row")
-                else {
+                let Some(bytes) = view.get(Table::Metadata, row.key)? else {
                     continue;
                 };
                 (row.decode)(&bytes, &mut config)
-                    .unwrap_or_else(|err| panic!("invalid {} row: {err:?}", row.name));
+                    .map_err(|_| Error::CorruptMetadata(metadata_name(row.key)))?;
             }
 
             (config, chain, anchor_slot)
@@ -2904,11 +3168,14 @@ impl Store {
 
         info!(?chain, anchor_slot, "Loaded store from persisted DB state");
         let store = Self::from_parts(backend, Arc::new(config), chain, anchor_slot);
-        match chain {
-            Chain::Lean => {}
-            Chain::Beacon => store.restore_beacon_scratch(),
-        }
-        Ok(Some(store))
+        let older_build_parked_through = match chain {
+            Chain::Lean => None,
+            Chain::Beacon => store.restore_beacon_scratch()?,
+        };
+        let deferred = DeferredRows {
+            older_build_parked_through,
+        };
+        Ok(Some((store, deferred)))
     }
 
     /// Checks that both the justified and finalized checkpoints have a
@@ -3048,33 +3315,129 @@ impl Store {
     /// leaves that row pointing at an absent header. Reported as
     /// [`Error::UnexpectedMissingBlockHeader`].
     ///
-    /// On a beacon directory this can be legitimate: [`Store::init_beacon`]
-    /// alone seeds `KEY_HEAD` at the checkpoint root without the anchor block
-    /// and state that pair with it, which is also what a bootstrap by an
-    /// earlier build left when it was cut short, and `from_db_state`'s
-    /// contract is to load that directory anyway.
+    /// On a beacon directory this can be legitimate: an older build seeded
+    /// `KEY_HEAD` at the checkpoint root before it inserted the anchor block and
+    /// state that pair with it, so a crash in between left that row alone (as
+    /// [`Store::init_beacon`] does for a test), and `from_db_state`'s contract is
+    /// to load that directory anyway. A beacon resume then refuses it.
     /// The writer-outran-the-head race this method repairs cannot produce
     /// that shape on its own: it requires the head's own block to already be
     /// on disk, only its state to be missing. So this bails out untouched,
     /// rather than reporting corruption for a directory `from_db_state` has
     /// always accepted.
+    ///
+    /// # Blocks beside the head
+    ///
+    /// The import admits a block to fork choice before its state goes to the
+    /// writer, and the head is recorded after both. So a stop can also leave
+    /// blocks without a state that the recorded head does not lead to: its
+    /// children, or a leaf of another branch. Fork choice reads no state to
+    /// pick one, and it would be the next head all the same. Each such block
+    /// loses its `LiveChain` row here too, and comes back the way the hopped
+    /// ones do. An older build left them, so there can be more of them than
+    /// one stop explains, and none is refused for its number.
+    ///
+    /// # Judging the repair before it is written
+    ///
+    /// This is [`Store::plan_head_repair`] followed by
+    /// [`Store::apply_head_repair`]. A caller that must judge the repaired
+    /// directory before anything is written (a beacon resume, which a weak
+    /// subjectivity checkpoint may still refuse) plans the repair, runs its
+    /// checks, and writes the plan with the rest of the resume in
+    /// [`Store::commit_resumed_state`].
     pub fn repair_head(&mut self) -> Result<(), Error> {
+        let plan = self.plan_head_repair()?;
+        self.apply_head_repair(plan)
+    }
+
+    /// What [`Store::repair_head`] would write, without writing it: the same
+    /// walk, and the same errors, with the rows to delete and the head to
+    /// record returned rather than written. An empty plan (no
+    /// [`HeadRepairPlan::dropped_roots`]) for a directory whose head and other
+    /// unfinalized blocks need no repair, a beacon head with no block at all
+    /// included. A block row on the walk that does not read or decode is an
+    /// error, never a panic.
+    ///
+    /// A justified block that would be dropped is
+    /// [`Error::AnchorStateLost`]: its state is one
+    /// [`Store::verify_anchor_states`] asks for.
+    pub fn plan_head_repair(&self) -> Result<HeadRepairPlan, Error> {
+        let mut plan = self.plan_recorded_head_repair()?;
+        let hopped = plan.dropped.len();
+        for block in self.blocks_never_given_a_state()? {
+            if block.1 != plan.head && !plan.dropped[..hopped].contains(&block) {
+                plan.dropped.push(block);
+            }
+        }
+        let justified = self.latest_justified()?;
+        if plan.dropped_roots().any(|root| root == justified.root) {
+            return Err(Error::AnchorStateLost {
+                checkpoint: justified,
+            });
+        }
+        Ok(plan)
+    }
+
+    /// The `LiveChain` rows, as `(slot, root)`, of the blocks above the
+    /// finalized one whose post-state the state writer never stored, the
+    /// highest first. See "Blocks beside the head" on [`Store::repair_head`].
+    ///
+    /// The writer stores states in the order their blocks were imported, a
+    /// parent's before its child's. So a block with no state under one that
+    /// has its own did have one stored, and is not among these: its state went
+    /// some other way than a stop, and the blocks on it are whole.
+    fn blocks_never_given_a_state(&self) -> Result<Vec<(u64, H256)>, Error> {
+        let index = self.get_live_chain()?;
+        let finalized = self.latest_finalized()?;
+        // The finalized block can sit below its checkpoint's slot, when the
+        // epoch's first slots were empty.
+        let finalized_slot = index
+            .get(&finalized.root)
+            .map_or(finalized.slot, |&(slot, _)| slot);
+        let mut kept = HashSet::new();
+        for (&root, &(slot, _)) in &index {
+            if slot > finalized_slot && !self.has_state(&root)? {
+                continue;
+            }
+            let mut cursor = root;
+            while let Some(&(_, parent_root)) = index.get(&cursor)
+                && kept.insert(cursor)
+            {
+                cursor = parent_root;
+            }
+        }
+        let mut stateless: Vec<_> = index
+            .iter()
+            .filter(|(root, _)| !kept.contains(*root))
+            .map(|(&root, &(slot, _))| (slot, root))
+            .collect();
+        stateless.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(stateless)
+    }
+
+    /// [`Store::plan_head_repair`] for the recorded head alone.
+    fn plan_recorded_head_repair(&self) -> Result<HeadRepairPlan, Error> {
         let start = self.head()?;
+        let unchanged = HeadRepairPlan {
+            recorded: start,
+            head: start,
+            dropped: Vec::new(),
+        };
         // `has_state` checks `pending_states` before the backend, but that
         // buffer is always empty here: this runs once per resume, right after
         // `from_parts` built a fresh one, before anything has been inserted.
         // So this is a pure backend check, not a reason to reach for a raw
-        // table read instead. Checked before `block_entry` so the common,
+        // table read instead. Checked before `try_block_entry` so the common,
         // already-healthy case pays for exactly one read, not two.
         if self.has_state(&start)? {
-            return Ok(());
+            return Ok(unchanged);
         }
 
-        // See "A head with no block at all" above.
-        let Some((mut slot, mut parent_root)) = self.block_entry(&start) else {
+        // See "A head with no block at all" on `repair_head`.
+        let Some((mut slot, mut parent_root)) = self.try_block_entry(&start)? else {
             return match self.chain {
                 Chain::Lean => Err(Error::UnexpectedMissingBlockHeader(start)),
-                Chain::Beacon => Ok(()),
+                Chain::Beacon => Ok(unchanged),
             };
         };
 
@@ -3082,7 +3445,7 @@ impl Store {
         let mut cursor = start;
         let mut hops = 0usize;
         // `(slot, root)` pairs to delete from `LiveChain`; see "This also
-        // removes the hopped blocks from fork choice" above.
+        // removes the hopped blocks from fork choice" on `repair_head`.
         let mut hopped = Vec::new();
 
         loop {
@@ -3122,7 +3485,7 @@ impl Store {
             if self.has_state(&cursor)? {
                 break;
             }
-            let Some(next) = self.block_entry(&cursor) else {
+            let Some(next) = self.try_block_entry(&cursor)? else {
                 return Err(Error::UnexpectedMissingBlockHeader(cursor));
             };
             slot = next.0;
@@ -3130,16 +3493,159 @@ impl Store {
         }
 
         // Reaching here means the loop hopped at least once, so `cursor` is
-        // strictly an ancestor of `start`: nothing below removes a row for a
+        // strictly an ancestor of `start`: applying this removes no row for a
         // head that was never touched.
-        self.delete_live_chain_entries(&hopped);
-        warn!(
-            from = %start,
-            to = %cursor,
-            hops,
-            "head outran the state writer; rewound to the newest ancestor with a persisted state"
+        Ok(HeadRepairPlan {
+            recorded: start,
+            head: cursor,
+            dropped: hopped,
+        })
+    }
+
+    /// Writes `plan` ([`Store::plan_head_repair`]): deletes the `LiveChain`
+    /// rows of the blocks it walked past and records its head, as
+    /// [`Store::repair_head`] does. Writes nothing for an empty plan.
+    ///
+    /// # Panics
+    ///
+    /// If the recorded head is no longer the one `plan` was made from: its
+    /// rows would then be deleted from under another head.
+    pub fn apply_head_repair(&mut self, plan: HeadRepairPlan) -> Result<(), Error> {
+        let HeadRepairPlan {
+            recorded,
+            head,
+            dropped,
+        } = plan;
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        assert_eq!(
+            self.head()?,
+            recorded,
+            "a head repair applies only to the head it was planned from"
         );
-        self.update_checkpoints(ForkCheckpoints::head_only(cursor))?;
+        self.delete_live_chain_entries(&dropped);
+        warn_repaired(recorded, head, dropped.len());
+        self.update_checkpoints(ForkCheckpoints::head_only(head))?;
+        Ok(())
+    }
+
+    /// Writes an accepted resume in one batch: `config` when it replaces the
+    /// stored one (every row [`Store::replace_config`] writes), the rows
+    /// [`Store::from_db_state_deferred`] left unwritten, the `LiveChain` rows
+    /// `repair` drops (as [`Store::apply_head_repair`] deletes them), and
+    /// `head` as the recorded head, with the canonical `BlockRoots` index
+    /// moved onto its chain (as [`Store::update_checkpoints`] moves it), and
+    /// the rows a resume under a weak subjectivity checkpoint found missing
+    /// (`weak_subjectivity`). Only once that batch is committed does this store
+    /// take `config` and mark its fork-choice weights stale for the dropped
+    /// rows, as those do.
+    ///
+    /// `head` is the head the resume runs on: `repair`'s own, or the one fork
+    /// choice finds on the directory `repair` leaves.
+    ///
+    /// The index change is found before anything is written, by walking the
+    /// block rows from the recorded head and from `head` down to their common
+    /// ancestor. A block row missing on either walk fails this with
+    /// [`Error::UnexpectedMissingBlockHeader`] and nothing written, so the
+    /// directory is left as the resume found it. With nothing to write (no
+    /// `config`, no deferred row, an empty `repair`, `head` already recorded
+    /// and an empty `weak_subjectivity`), no batch is opened at all.
+    ///
+    /// # Panics
+    ///
+    /// If the recorded head is not the one `repair` was made from, as
+    /// [`Store::apply_head_repair`] does, or if `head` is a block `repair`
+    /// drops. If `config` is given and the cached config is shared, as
+    /// [`Store::replace_config`] does.
+    pub fn commit_resumed_state(
+        &mut self,
+        deferred: DeferredRows,
+        config: Option<Config>,
+        repair: HeadRepairPlan,
+        head: H256,
+        weak_subjectivity: WeakSubjectivityRows,
+    ) -> Result<(), Error> {
+        let HeadRepairPlan {
+            recorded,
+            head: repaired,
+            dropped,
+        } = repair;
+        let stored_head = self.head()?;
+        assert_eq!(
+            stored_head, recorded,
+            "a head repair applies only to the head it was planned from"
+        );
+        assert!(
+            dropped.iter().all(|&(_, root)| root != head),
+            "the resumed head cannot be a block its head repair drops"
+        );
+        if config.is_some() {
+            assert!(
+                Arc::get_mut(&mut self.config).is_some(),
+                "replace_config needs the only handle to the cached config"
+            );
+        }
+
+        // Every read the batch needs, before the batch exists.
+        let (block_root_deletes, block_root_entries) =
+            self.block_root_index_changes(stored_head, head)?;
+        let mut metadata = Vec::new();
+        if let Some(config) = &config {
+            metadata.extend(config_entries(config));
+        }
+        if let Some(through) = deferred.older_build_parked_through {
+            metadata.push(crate::beacon_api_index::older_build_parked_through_entry(
+                through,
+            ));
+        }
+        if head != stored_head {
+            metadata.push((KEY_HEAD.to_vec(), head.to_ssz()));
+        }
+        if let Some(anchor) = &weak_subjectivity.anchor_provenance {
+            metadata.push((KEY_ANCHOR_PROVENANCE.to_vec(), anchor.to_ssz()));
+        }
+        let headers: Vec<_> = weak_subjectivity
+            .headers
+            .iter()
+            .map(|(root, header)| (root.to_ssz(), header.to_ssz()))
+            .collect();
+        let live_chain_deletes: Vec<Vec<u8>> = dropped
+            .iter()
+            .map(|(slot, root)| encode_slot_root_key(*slot, root))
+            .collect();
+        if metadata.is_empty()
+            && live_chain_deletes.is_empty()
+            && block_root_deletes.is_empty()
+            && block_root_entries.is_empty()
+            && headers.is_empty()
+        {
+            return Ok(());
+        }
+
+        let mut batch = self.backend.begin_write()?;
+        batch.put_batch(Table::Metadata, metadata)?;
+        batch.delete_batch(Table::LiveChain, live_chain_deletes)?;
+        // Deletes before puts, as in `update_checkpoints`: a slot both
+        // branches hold a block at is deleted, then written again.
+        batch.delete_batch(Table::BlockRoots, block_root_deletes)?;
+        batch.put_batch(Table::BlockRoots, block_root_entries)?;
+        batch.put_batch(Table::BeaconBlockHeaders, headers)?;
+        batch.commit()?;
+
+        if let Some(config) = config {
+            self.config = Arc::new(config);
+        }
+        if !dropped.is_empty() {
+            // As `delete_live_chain_entries` does for the rows it deletes.
+            self.forget_finalized_ancestry();
+            self.beacon
+                .lock()
+                .unwrap()
+                .proto_array
+                .mark_stale(RebuildReason::Removal);
+            warn_repaired(recorded, repaired, dropped.len());
+        }
         Ok(())
     }
 
@@ -3274,18 +3780,22 @@ impl Store {
         ))
     }
 
-    /// Initialize an empty beacon-chain store.
+    /// Initialize an empty beacon-chain store, for tests: the metadata a
+    /// beacon directory is created with, and no anchor block or state, which a
+    /// test that needs them inserts itself. A node creates its directory from
+    /// a whole anchor ([`Store::init_beacon_anchor`]), and never holds one of
+    /// these.
     ///
     /// Writes only what every later read assumes exists: the format version,
-    /// the chain tag, the config, a zero clock and zeroed checkpoints. The
-    /// store has no anchor block or state: a node's is built by
-    /// [`Store::init_beacon_anchor`], and a caller of this one writes whatever
-    /// rows it needs itself.
+    /// the chain tag, the config, a clock at genesis, `anchor_checkpoint` as
+    /// justified and finalized, and zeroed unrealized checkpoints. No
+    /// [`AnchorProvenance`] either, as in a directory written before the row
+    /// existed.
     ///
-    /// `anchor_slot` is that caller's `anchor_state.slot()`, taken as its own
-    /// argument rather than read off `anchor_checkpoint`: the stored checkpoint
-    /// is epoch-denominated, so its slot is the epoch's *start*, which sits
-    /// below the anchor's own slot whenever the anchor is not itself a boundary
+    /// `anchor_slot` is the anchor state's slot, taken as its own argument
+    /// rather than read off `anchor_checkpoint`: the stored checkpoint is
+    /// epoch-denominated, so its slot is the epoch's *start*, which sits below
+    /// the anchor's own slot whenever the anchor is not itself a boundary
     /// block.
     pub fn init_beacon(
         backend: Arc<dyn StorageBackend>,
@@ -3339,7 +3849,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when the backend refuses the batch or its commit.
+    /// [`Error::Storage`] when the backend refuses the batch or its commit, and
+    /// [`Error::CheckpointEpochOutOfRange`] for a checkpoint with no stored form.
     pub fn init_beacon_anchor(
         backend: Arc<dyn StorageBackend>,
         config: Config,
@@ -3367,15 +3878,22 @@ impl Store {
             &runtime_config,
             time_ms,
             root,
-            Self::beacon_checkpoint_as_stored(checkpoint),
+            Self::try_beacon_checkpoint_as_stored(checkpoint)?,
             checkpoint,
             anchor_slot,
         );
-        metadata_entries.extend(crate::beacon_api_index::block_entries(&root, &block));
+        let provenance = AnchorProvenance {
+            block_root: root,
+            block_slot,
+        };
+        metadata_entries.push((KEY_ANCHOR_PROVENANCE.to_vec(), provenance.to_ssz()));
+        let summary = BlockSummary::of(&block);
+        metadata_entries.extend(crate::beacon_api_index::block_entries(&root, &summary));
         let (state_root, location) = StateLocation::of(root, &state);
         metadata_entries.push(crate::beacon_api_index::state_entry(&state_root, &location));
 
         let block_entries = vec![(root.to_ssz(), encode_beacon_block_value(&block))];
+        let header_entries = vec![(root.to_ssz(), summary.header().to_ssz())];
         let live_chain_entries = vec![(slot_root_key.clone(), block.parent_root().to_ssz())];
         // The head-diff that maintains the canonical index never writes the
         // block it starts from; see `index_beacon_anchor`.
@@ -3390,6 +3908,7 @@ impl Store {
         batch.put_batch(Table::BlockHeaders, block_entries)?;
         batch.put_batch(Table::LiveChain, live_chain_entries)?;
         batch.put_batch(Table::BlockRoots, block_root_entries)?;
+        batch.put_batch(Table::BeaconBlockHeaders, header_entries)?;
         // A directory being re-anchored may hold this state as a diff, and a
         // root with a diff row does not read as a snapshot to the state writer
         // (`nearest_snapshot_root`).
@@ -3454,6 +3973,7 @@ impl Store {
             config,
             chain,
             anchor_slot,
+            weak_subjectivity_checkpoint: None,
             new_payloads: Arc::new(Mutex::new(PayloadBuffer::new(NEW_PAYLOAD_CAP))),
             known_payloads: Arc::new(Mutex::new(PayloadBuffer::new(AGGREGATED_PAYLOAD_CAP))),
             fork_choice: Default::default(),
@@ -3623,10 +4143,21 @@ impl Store {
     /// current slot wants: `ms_since_genesis() % slot_duration_ms` is how far
     /// into its slot the clock reads, which the beacon reorg and
     /// block-timeliness rules compare against their basis-point deadlines.
+    ///
+    /// Panics on a clock row that does not read; [`Self::try_ms_since_genesis`]
+    /// returns that as an error.
     pub fn ms_since_genesis(&self) -> u64 {
-        self.time_ms()
-            .expect("store time exists")
-            .saturating_sub(self.config.genesis_time_ms())
+        self.try_ms_since_genesis().expect("store time exists")
+    }
+
+    /// [`Self::ms_since_genesis`], with a clock row that is missing, does not
+    /// read or does not decode returned as an error rather than panicked on:
+    /// for fork choice, which a resume runs before anything else has read the
+    /// clock back.
+    pub fn try_ms_since_genesis(&self) -> Result<u64, Error> {
+        Ok(self
+            .time_ms()?
+            .saturating_sub(self.config.genesis_time_ms()))
     }
 
     /// How many intervals have elapsed since genesis, each a fifth of the
@@ -3658,8 +4189,17 @@ impl Store {
     /// millisecond field is the authoritative one. The two agree wherever
     /// `slot_duration_ms == seconds_per_slot * 1000`, which every beacon
     /// configuration holds to.
+    ///
+    /// Panics on a clock row that does not read; [`Self::try_current_slot`]
+    /// returns that as an error.
     pub fn current_slot(&self) -> u64 {
-        self.ms_since_genesis() / self.config.slot_duration_ms
+        self.try_current_slot().expect("store time exists")
+    }
+
+    /// [`Self::current_slot`], with errors as [`Self::try_ms_since_genesis`]
+    /// has them.
+    pub fn try_current_slot(&self) -> Result<u64, Error> {
+        Ok(self.try_ms_since_genesis()? / self.config.slot_duration_ms)
     }
 
     // ============ Config ============
@@ -3741,6 +4281,35 @@ impl Store {
         self.config = Arc::new(config);
     }
 
+    /// The weak subjectivity checkpoint this store's beacon fork choice is
+    /// held to, if a start set one ([`Store::set_weak_subjectivity_checkpoint`]).
+    pub fn weak_subjectivity_checkpoint(&self) -> Option<BeaconCheckpoint> {
+        self.weak_subjectivity_checkpoint
+    }
+
+    /// Holds this store's beacon fork choice to `checkpoint`: block import
+    /// refuses a block off its chain, and a leaf off it is never viable for
+    /// the head, until the finalized checkpoint reaches its epoch (see
+    /// `fork_choice::check_timely_and_on_the_finalized_chain` and
+    /// `fork_choice::is_viable_leaf` in `ethlambda-state-transition`). For a
+    /// start whose anchor has not finalized it yet: a resumed directory
+    /// finalized below its epoch, or a genesis anchor.
+    ///
+    /// Kept in memory only, and copied into every clone, so it is set once
+    /// at startup, before the store is handed to anything else.
+    ///
+    /// # Panics
+    ///
+    /// If this `Store` has been cloned already: the clone would go on without
+    /// the checkpoint.
+    pub fn set_weak_subjectivity_checkpoint(&mut self, checkpoint: BeaconCheckpoint) {
+        assert!(
+            Arc::get_mut(&mut self.fork_choice).is_some(),
+            "set_weak_subjectivity_checkpoint needs the only handle to this store"
+        );
+        self.weak_subjectivity_checkpoint = Some(checkpoint);
+    }
+
     /// This store's config with every key the directory predates taken from
     /// `supplied`, plus those keys' names.
     ///
@@ -3749,22 +4318,21 @@ impl Store {
     /// is not a value this directory ever recorded. So the caller should
     /// compare the returned config, not [`Store::config`], against the config
     /// file, then hand the file's to [`Store::replace_config`] to write the
-    /// missing rows. Reads only.
-    pub fn fill_missing_config_keys(&self, supplied: &Config) -> (Config, Vec<&'static str>) {
-        let view = self.backend.begin_read().expect("read view");
+    /// missing rows. Reads only; a failed read is an error.
+    pub fn fill_missing_config_keys(
+        &self,
+        supplied: &Config,
+    ) -> Result<(Config, Vec<&'static str>), Error> {
+        let view = self.backend.begin_read()?;
         let mut config = (*self.config).clone();
         let mut missing = Vec::new();
         for row in CONFIG_ROWS {
-            if view
-                .get(Table::Metadata, row.key)
-                .expect("get config row")
-                .is_none()
-            {
+            if !view.contains(Table::Metadata, row.key)? {
                 (row.copy)(supplied, &mut config);
                 missing.push(row.name);
             }
         }
-        (config, missing)
+        Ok((config, missing))
     }
 
     /// Which consensus protocol this data directory holds.
@@ -3872,12 +4440,25 @@ impl Store {
     /// - Finalized is updated if provided.
     ///
     /// When finalization advances, prunes the LiveChain index.
+    ///
+    /// A row this reads (the head, the finalized checkpoint, the block rows
+    /// between the old head and the new one, the finalized block's own) that
+    /// does not read or decode fails the update before anything is written, and
+    /// so does a beacon checkpoint that finalizes a block this store does not
+    /// hold ([`Error::UnexpectedMissingBlockHeader`]). The beacon prune that
+    /// follows the write is [`Store::prune_to_finality`].
     pub fn update_checkpoints(&mut self, checkpoints: ForkCheckpoints) -> Result<(), Error> {
         // Read old finalized slot before updating metadata
         let old_finalized_slot = self.latest_finalized()?.slot;
         let old_head = self.head()?;
         let (block_root_deletes, block_root_entries) =
             self.block_root_index_changes(old_head, checkpoints.head)?;
+        let finality = match (self.chain, checkpoints.finalized) {
+            (Chain::Beacon, Some(finalized)) => {
+                self.finality_advance(old_finalized_slot, finalized)?
+            }
+            _ => None,
+        };
 
         let mut entries = vec![(KEY_HEAD.to_vec(), checkpoints.head.to_ssz())];
 
@@ -3903,90 +4484,121 @@ impl Store {
         // live chain index, signatures, and attestation data. These are cheap and
         // affect fork choice correctness (live chain) or attestation processing.
         // Heavy state/block pruning is deferred to prune_old_data().
-        if let Some(finalized) = checkpoints.finalized
+        if let Some(advance) = finality {
+            self.prune_to_finality(advance);
+        }
+        if self.chain == Chain::Lean
+            && let Some(finalized) = checkpoints.finalized
             && finalized.slot > old_finalized_slot
         {
-            match self.chain {
-                Chain::Lean => {
-                    // The gossip-signature and aggregated payload buffers hold
-                    // lean attestations, which a beacon directory never has, so
-                    // those two are lean-only. `finalized.slot` is safe to prune
-                    // to directly here: lean checkpoints name a real block's own
-                    // slot, not an epoch boundary that block may not sit on.
-                    let pruned_chain = self
-                        .prune_live_chain(finalized.slot)
-                        .expect("prune live chain");
-                    let pruned_sigs = self.prune_gossip_signatures(finalized.slot);
-                    let pruned_payloads = self.prune_stale_aggregated_payloads(finalized.slot);
+            // The gossip-signature and aggregated payload buffers hold lean
+            // attestations, which a beacon directory never has, so this is
+            // lean-only. `finalized.slot` is safe to prune to directly here:
+            // lean checkpoints name a real block's own slot, not an epoch
+            // boundary that block may not sit on.
+            let pruned_chain = self
+                .prune_live_chain(finalized.slot)
+                .expect("prune live chain");
+            let pruned_sigs = self.prune_gossip_signatures(finalized.slot);
+            let pruned_payloads = self.prune_stale_aggregated_payloads(finalized.slot);
 
-                    if pruned_chain > 0 || pruned_sigs > 0 || pruned_payloads > 0 {
-                        info!(
-                            finalized_slot = finalized.slot,
-                            pruned_chain, pruned_sigs, pruned_payloads, "Pruned finalized data"
-                        );
-                    }
-                }
-                Chain::Beacon => {
-                    // An entry below the finalized epoch is never read again:
-                    // a block consults its parent's only within one epoch.
-                    self.target_balance_cache
-                        .prune_below(finalized.slot / slots_per_epoch());
-                    // `finalized.slot` is the finalized *epoch's* start slot
-                    // (`Store::beacon_checkpoint_as_stored`), which can name a
-                    // slot nobody ever built a block for. Pruning to it
-                    // directly would delete the finalized block's own row
-                    // whenever that start slot was skipped, since the block
-                    // itself then sits strictly below it: `filter_block_tree`
-                    // and `on_block`'s own checkpoint-descendant check both ask
-                    // `get_checkpoint_block` for the ancestor at that start
-                    // slot, and `get_ancestor` keeps walking parents past it
-                    // looking for a row that no longer exists, a hard
-                    // `SpecAssert` rather than a degraded read.
-                    //
-                    // Use the finalized block's own slot instead:
-                    // `prune_live_chain(h)` keeps every row with `slot >= h`,
-                    // so the finalized block's row always survives, and any
-                    // walk from one of its descendants down to a slot at or
-                    // above it stops at or above the finalized block rather
-                    // than falling through a gap. Read from `BlockHeaders`
-                    // rather than `LiveChain`/`block_index()`: the former is
-                    // never pruned, so it still answers after however many
-                    // finalizations have already run, while the latter is
-                    // exactly the table being pruned here.
-                    match self.block_entry(&finalized.root) {
-                        Some((block_slot, _)) => {
-                            let pruned_chain =
-                                self.prune_live_chain(block_slot).expect("prune live chain");
-                            // Same horizon as `LiveChain` above, and for the
-                            // same reason: the finalized block's own row must
-                            // survive, since a resumed node with nothing
-                            // imported past the anchor needs the anchor's own
-                            // entry to be a leaf `get_head` can still walk to.
-                            let pruned_justifications = self
-                                .prune_unrealized_justifications(block_slot)
-                                .expect("prune unrealized justifications");
-                            if pruned_chain > 0 || pruned_justifications > 0 {
-                                info!(
-                                    finalized_slot = finalized.slot,
-                                    block_slot,
-                                    pruned_chain,
-                                    pruned_justifications,
-                                    "Pruned finalized beacon live chain"
-                                );
-                            }
-                        }
-                        None => {
-                            warn!(
-                                finalized_slot = finalized.slot,
-                                finalized_root = %ShortRoot(&finalized.root.0),
-                                "Skipping beacon LiveChain prune: no block entry for the finalized root"
-                            );
-                        }
-                    }
-                }
+            if pruned_chain > 0 || pruned_sigs > 0 || pruned_payloads > 0 {
+                info!(
+                    finalized_slot = finalized.slot,
+                    pruned_chain, pruned_sigs, pruned_payloads, "Pruned finalized data"
+                );
             }
         }
         Ok(())
+    }
+
+    /// The move of finality from `old_finalized_slot` to the beacon checkpoint
+    /// `finalized`, `None` when it is not one: read before anything of it is
+    /// written.
+    ///
+    /// The block it names must be here. Finality at a block this store does
+    /// not hold has no state to start from again and no slot to prune to, and
+    /// every later block's ancestry check would walk past it.
+    fn finality_advance(
+        &self,
+        old_finalized_slot: u64,
+        finalized: Checkpoint,
+    ) -> Result<Option<FinalityAdvance>, Error> {
+        if finalized.slot <= old_finalized_slot {
+            return Ok(None);
+        }
+        let block_slot = self
+            .stored_block_slot(&finalized.root)?
+            .ok_or(Error::UnexpectedMissingBlockHeader(finalized.root))?;
+        Ok(Some(FinalityAdvance {
+            checkpoint: finalized,
+            block_slot,
+        }))
+    }
+
+    /// Beacon: drops from fork choice what `advance`, a move of the finalized
+    /// checkpoint already written, puts out of its reach: the `LiveChain` and
+    /// unrealized justification rows below the finalized block.
+    ///
+    /// Reads the rows it prunes: one that does not decode leaves the prune
+    /// undone, logged, and the checkpoints as written. The next advance tries
+    /// it again.
+    pub fn prune_to_finality(&mut self, advance: FinalityAdvance) {
+        let FinalityAdvance {
+            checkpoint: finalized,
+            block_slot,
+        } = advance;
+        // An entry below the finalized epoch is never read again: a block
+        // consults its parent's only within one epoch.
+        self.target_balance_cache
+            .prune_below(finalized.slot / slots_per_epoch());
+        // `finalized.slot` is the finalized *epoch's* start slot
+        // (`Store::try_beacon_checkpoint_as_stored`), which can name a slot
+        // nobody ever built a block for. Pruning to it directly would delete
+        // the finalized block's own row whenever that start slot was skipped,
+        // since the block itself then sits strictly below it:
+        // `filter_block_tree` and `on_block`'s own checkpoint-descendant check
+        // both ask `get_checkpoint_block` for the ancestor at that start slot,
+        // and `get_ancestor` keeps walking parents past it looking for a row
+        // that no longer exists, a hard `SpecAssert` rather than a degraded
+        // read.
+        //
+        // The finalized block's own slot is used instead:
+        // `prune_live_chain(h)` keeps every row with `slot >= h`, so the
+        // finalized block's row always survives, and any walk from one of its
+        // descendants down to a slot at or above it stops at or above the
+        // finalized block rather than falling through a gap. Read from
+        // `BlockHeaders` rather than `LiveChain`/`block_index()`
+        // (`finality_advance`): the former is never pruned, so it still
+        // answers after however many finalizations have already run, while the
+        // latter is exactly the table being pruned here.
+        //
+        // Same horizon for both, and for the same reason: the finalized
+        // block's own row must survive, since a resumed node with nothing
+        // imported past the anchor needs the anchor's own entry to be a leaf
+        // `get_head` can still walk to.
+        let pruned = self
+            .prune_live_chain(block_slot)
+            .and_then(|chain| Ok((chain, self.prune_unrealized_justifications(block_slot)?)));
+        match pruned {
+            Ok((0, 0)) => {}
+            Ok((pruned_chain, pruned_justifications)) => info!(
+                finalized_slot = finalized.slot,
+                block_slot,
+                pruned_chain,
+                pruned_justifications,
+                "Pruned finalized beacon live chain"
+            ),
+            // The checkpoints are already written, and rows below the
+            // finalized block are only ever extra: every reader bounds its
+            // walk by finality.
+            Err(err) => error!(
+                %err,
+                finalized_slot = finalized.slot,
+                block_slot,
+                "Pruning the finalized beacon live chain failed"
+            ),
+        }
     }
 
     /// Prune finalized data to keep storage bounded.
@@ -4035,6 +4647,9 @@ impl Store {
     /// Both branches must be walkable down to their common ancestor. A root with no
     /// header, genesis' zero parent included, means they have none in common, and
     /// yields [`Error::UnexpectedMissingBlockHeader`] instead of a partial diff.
+    /// A row that does not read or decode fails the diff the same way, and so
+    /// does one that names a parent no lower than its own block, which would
+    /// have the walk never end.
     fn block_root_index_changes(
         &self,
         mut old_root: H256,
@@ -4051,15 +4666,22 @@ impl Store {
             return Ok((deletes, entries));
         }
 
-        // Through `block_entry` rather than `get_block_header`: the walk wants
-        // only a slot and a parent root, which both chains' header rows carry,
-        // so this diff is the same computation on either.
-        let mut old_entry = self
-            .block_entry(&old_root)
-            .ok_or(Error::UnexpectedMissingBlockHeader(old_root))?;
-        let mut new_entry = self
-            .block_entry(&new_root)
-            .ok_or(Error::UnexpectedMissingBlockHeader(new_root))?;
+        // Through `try_block_entry` rather than `get_block_header`: the walk
+        // wants only a slot and a parent root, which both chains' header rows
+        // carry, so this diff is the same computation on either.
+        let entry = |root: H256| {
+            self.try_block_entry(&root)?
+                .ok_or(Error::UnexpectedMissingBlockHeader(root))
+        };
+        let below = |slot: u64, root: H256, parent_root: H256| {
+            let parent = entry(parent_root)?;
+            if parent.0 >= slot {
+                return Err(Error::CorruptBlock(root));
+            }
+            Ok(parent)
+        };
+        let mut old_entry = entry(old_root)?;
+        let mut new_entry = entry(new_root)?;
 
         // Walk both branches back toward their common ancestor, until we find the common ancestor.
         while old_root != new_root {
@@ -4067,16 +4689,12 @@ impl Store {
             let (new_slot, new_parent) = new_entry;
             if old_slot < new_slot {
                 entries.push((encode_block_root_key(new_slot), new_root.to_ssz()));
+                new_entry = below(new_slot, new_root, new_parent)?;
                 new_root = new_parent;
-                new_entry = self
-                    .block_entry(&new_root)
-                    .ok_or(Error::UnexpectedMissingBlockHeader(new_root))?;
             } else {
                 deletes.push(encode_block_root_key(old_slot));
+                old_entry = below(old_slot, old_root, old_parent)?;
                 old_root = old_parent;
-                old_entry = self
-                    .block_entry(&old_root)
-                    .ok_or(Error::UnexpectedMissingBlockHeader(old_root))?;
             }
         }
 
@@ -4087,29 +4705,37 @@ impl Store {
     ///
     /// Iterates only the LiveChain table, avoiding Block deserialization.
     /// Returns only non-finalized blocks, automatically pruned on finalization.
+    ///
+    /// Every row is read: a failed read, or a row that is not a slot and root
+    /// keying a parent root, fails the scan rather than being left out of the
+    /// answer or panicking.
     pub fn get_live_chain(&self) -> Result<HashMap<H256, (u64, H256)>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .map(|(k, v)| {
-                let (slot, root) = decode_slot_root_key(&k);
-                let parent_root = H256::from_ssz_bytes(&v).expect("valid parent_root");
-                (root, (slot, parent_root))
-            })
-            .collect())
+        let view = self.backend.begin_read()?;
+        let mut live_chain = HashMap::new();
+        for entry in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, value) = entry?;
+            let (slot, root) = decode_live_chain_key(&key)?;
+            let parent_root = H256::from_ssz_bytes(&value).map_err(|_| {
+                Error::CorruptIndex(format!("live chain parent of block {root} at slot {slot}"))
+            })?;
+            live_chain.insert(root, (slot, parent_root));
+        }
+        Ok(live_chain)
     }
 
     /// Return the highest slot in the live chain.
+    ///
+    /// A failed read or a malformed key is an error, as in
+    /// [`get_live_chain`](Self::get_live_chain).
     pub fn max_live_chain_slot(&self) -> Result<Option<u64>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(Result::ok)
-            .map(|(key, _)| decode_slot_root_key(&key).0)
-            .max())
+        let view = self.backend.begin_read()?;
+        let mut max_slot = None;
+        for entry in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, _) = entry?;
+            let (slot, _) = decode_live_chain_key(&key)?;
+            max_slot = max_slot.max(Some(slot));
+        }
+        Ok(max_slot)
     }
 
     /// Get all known block roots as HashSet.
@@ -4133,22 +4759,22 @@ impl Store {
     /// Blocks/states are retained for historical queries, only the
     /// LiveChain index is pruned.
     ///
-    /// Returns the number of entries pruned.
+    /// Returns the number of entries pruned. A failed read or a malformed key
+    /// is an error, as in [`get_live_chain`](Self::get_live_chain), and nothing
+    /// is pruned.
     pub fn prune_live_chain(&mut self, finalized_slot: u64) -> Result<usize, Error> {
-        let view = self.backend.begin_read().expect("read view");
+        let view = self.backend.begin_read()?;
 
         // Collect keys to delete - stop once we hit finalized_slot
         // Keys are sorted by slot (big-endian encoding) so we can stop early
-        let keys_to_delete: Vec<_> = view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .take_while(|(k, _)| {
-                let (slot, _) = decode_slot_root_key(k);
-                slot < finalized_slot
-            })
-            .map(|(k, _)| k.to_vec())
-            .collect();
+        let mut keys_to_delete = Vec::new();
+        for entry in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, _) = entry?;
+            if decode_live_chain_key(&key)?.0 >= finalized_slot {
+                break;
+            }
+            keys_to_delete.push(key.to_vec());
+        }
         drop(view);
 
         let count = keys_to_delete.len();
@@ -4688,6 +5314,9 @@ impl Store {
     /// exactly what a reader of this function needs to see. Because a beacon
     /// [`Root`](ethlambda_types::beacon::primitives::Root) is already [`H256`],
     /// there is one key type shared by both arms and nothing to bridge.
+    ///
+    /// A beacon block's import stores it with the checkpoints it moves
+    /// instead ([`Store::commit_beacon_block`]).
     pub fn insert_signed_block(
         &mut self,
         root: H256,
@@ -4714,44 +5343,7 @@ impl Store {
                 Some(block)
             }
             beacon_block => {
-                let slot = beacon_block.slot();
-                let parent_root = beacon_block.parent_root();
-
-                // The whole signed block, in one row. `BlockHeaders` holds a
-                // full lean `BlockHeader` on a lean directory and a whole
-                // beacon block here; the two shapes never coexist in one
-                // table, since a data directory holds one chain for its whole
-                // life (see `Chain`).
-                //
-                // `BlockBodies` is not written at all on this arm. Lean splits
-                // header from body so a header-only query need not pay for the
-                // body, and so an empty body can be left out entirely; a
-                // beacon block has no such empty case and nothing reads a
-                // beacon header without its block, so a second row would only
-                // add a write and a way for the two to disagree.
-                write_beacon_block(batch.as_mut(), &root, &beacon_block);
-
-                // `BlockRoots` is not written here, on either chain: it
-                // indexes the canonical branch, which import order does not
-                // determine, so `update_checkpoints` maintains it as the head
-                // moves. `BlockProof` is lean's alone, since a beacon block
-                // carries its signature inside the block rather than in a
-                // separate proof blob.
-                let index_entries = vec![(encode_slot_root_key(slot, &root), parent_root.to_ssz())];
-                batch
-                    .put_batch(Table::LiveChain, index_entries)
-                    .expect("put non-finalized chain index");
-
-                // The Beacon API's summary and its slot and parent rows, in
-                // the same batch, so an admitted block is never visible
-                // without them (see `beacon_api_index`).
-                batch
-                    .put_batch(
-                        Table::Metadata,
-                        crate::beacon_api_index::block_entries(&root, &beacon_block),
-                    )
-                    .expect("put beacon api block index");
-
+                write_admitted_beacon_block(batch.as_mut(), &root, &beacon_block);
                 None
             }
         };
@@ -4767,6 +5359,129 @@ impl Store {
         Ok(())
     }
 
+    /// [`CheckpointMoves`] ready to be written with the block whose import
+    /// makes them ([`Store::commit_beacon_block`]): the rows they encode to
+    /// and, when finality moves, the slot of the block it moves to.
+    ///
+    /// Everything that can refuse an import's checkpoints is here, so that
+    /// nothing is left to once its block is written: a finalized checkpoint
+    /// that does not read back, a finalized block this store does not hold
+    /// ([`Error::UnexpectedMissingBlockHeader`]) or whose row does not name its
+    /// slot, and an epoch whose first slot is past `u64::MAX`
+    /// ([`Error::CheckpointEpochOutOfRange`]).
+    ///
+    /// No monotonicity check: which checkpoints an import moves is the
+    /// specification's `update_checkpoints` and
+    /// `update_unrealized_checkpoints`, and this is what writes them.
+    pub fn plan_checkpoint_moves(&self, moves: CheckpointMoves) -> Result<CheckpointPlan, Error> {
+        let CheckpointMoves {
+            justified,
+            finalized,
+            unrealized_justified,
+            unrealized_finalized,
+        } = moves;
+        let mut entries = Vec::new();
+        let mut finality = None;
+        if let Some(justified) = justified {
+            let stored = Self::try_beacon_checkpoint_as_stored(justified)?;
+            entries.push((KEY_LATEST_JUSTIFIED.to_vec(), stored.to_ssz()));
+        }
+        if let Some(finalized) = finalized {
+            let stored = Self::try_beacon_checkpoint_as_stored(finalized)?;
+            finality = self.finality_advance(self.latest_finalized()?.slot, stored)?;
+            entries.push((KEY_LATEST_FINALIZED.to_vec(), stored.to_ssz()));
+        }
+        for (key, unrealized) in [
+            (KEY_BEACON_UNREALIZED_JUSTIFIED, unrealized_justified),
+            (KEY_BEACON_UNREALIZED_FINALIZED, unrealized_finalized),
+        ] {
+            if let Some(unrealized) = unrealized {
+                // Kept by epoch, but realized at the next one: the epoch must
+                // have a first slot now, not once the block is stored.
+                Self::try_beacon_checkpoint_as_stored(unrealized)?;
+                entries.push((key.to_vec(), unrealized.to_ssz()));
+            }
+        }
+        Ok(CheckpointPlan { entries, finality })
+    }
+
+    /// Stores an imported beacon block, in one batch with everything its import
+    /// settled: its header, its `LiveChain` row, the Beacon API's rows for it,
+    /// its unrealized justification, a gloas block's timeliness, the optimistic
+    /// marker of one whose payload the execution client has not vouched for,
+    /// and the checkpoints of `plan`. A crash leaves all of it or none: no block
+    /// is ever on disk whose own checkpoints are not, or that a restart would
+    /// take for validated when it is not.
+    ///
+    /// Refuses nothing, so an import that got here is not refused any more. Its
+    /// post-state goes to the state writer after this
+    /// ([`Store::insert_state`]).
+    ///
+    /// Returns the move of finality, if it is one, for the caller to pass to
+    /// [`Store::prune_to_finality`] once it is done with the rows below it.
+    ///
+    /// # Panics
+    ///
+    /// If the write fails, as every write of this store does.
+    pub fn commit_beacon_block(
+        &mut self,
+        imported: ImportedBlock,
+        plan: CheckpointPlan,
+    ) -> Option<FinalityAdvance> {
+        let ImportedBlock {
+            root,
+            block,
+            unrealized_justification,
+            optimistic,
+            timeliness,
+        } = imported;
+        let CheckpointPlan {
+            entries: mut metadata,
+            finality,
+        } = plan;
+        let slot = block.slot();
+        // Read before the batch opens. A block imported again keeps a verdict
+        // the execution client gave on its payload the first time, as
+        // `record_execution_verdict` does.
+        if optimistic && !self.has_settled_execution_verdict(&root) {
+            let verdict = ExecutionVerdict::NotValidated;
+            metadata.push(crate::beacon_api_index::execution_entry(&root, verdict));
+        }
+        let mut batch = self.backend.begin_write().expect("write batch");
+        write_admitted_beacon_block(batch.as_mut(), &root, &block);
+        batch
+            .put_batch(
+                Table::BeaconUnrealizedJustifications,
+                vec![(
+                    root.to_ssz(),
+                    encode_unrealized_justification_value(slot, unrealized_justification),
+                )],
+            )
+            .expect("put unrealized justification");
+        if block.fork_name() == ForkName::Gloas {
+            batch
+                .put_batch(
+                    Table::BlockTimeliness,
+                    vec![timeliness_entry(&root, timeliness)],
+                )
+                .expect("put block timeliness");
+        }
+        batch
+            .put_batch(Table::Metadata, metadata)
+            .expect("put checkpoints and execution verdict");
+        batch.commit().expect("commit");
+
+        let mut scratch = self.beacon.lock().unwrap();
+        scratch
+            .unrealized_justifications
+            .insert(root, unrealized_justification);
+        scratch.block_timeliness.insert(root, timeliness);
+        if optimistic {
+            scratch.optimistic_roots.insert(root, slot);
+        }
+        finality
+    }
+
     // ============ Beacon Checkpoints ============
 
     /// Returns the beacon store's justified checkpoint.
@@ -4776,20 +5491,33 @@ impl Store {
     /// checkpoint's epoch is stored as that epoch's own start slot, so
     /// dividing recovers it, and this pair of helpers is the only place either
     /// chain's checkpoint changes units.
+    ///
+    /// Panics on a row that does not read, as the other three checkpoint
+    /// readers here do. A caller that can report an error (a resume, fork
+    /// choice, block import) reads through their `try_` forms instead, where a
+    /// failed read, a row that does not decode and a missing one are errors.
     pub fn beacon_justified_checkpoint(&self) -> BeaconCheckpoint {
-        Self::as_beacon_checkpoint(
-            self.latest_justified()
-                .expect("justified checkpoint exists"),
-        )
+        self.try_beacon_justified_checkpoint()
+            .expect("justified checkpoint exists")
+    }
+
+    /// [`Self::beacon_justified_checkpoint`], with a row that does not read
+    /// back an error.
+    pub fn try_beacon_justified_checkpoint(&self) -> Result<BeaconCheckpoint, Error> {
+        self.latest_justified().map(Self::as_beacon_checkpoint)
     }
 
     /// Returns the beacon store's finalized checkpoint. See
     /// [`Store::beacon_justified_checkpoint`] for the unit conversion.
     pub fn beacon_finalized_checkpoint(&self) -> BeaconCheckpoint {
-        Self::as_beacon_checkpoint(
-            self.latest_finalized()
-                .expect("finalized checkpoint exists"),
-        )
+        self.try_beacon_finalized_checkpoint()
+            .expect("finalized checkpoint exists")
+    }
+
+    /// [`Self::beacon_finalized_checkpoint`], with a row that does not read
+    /// back an error.
+    pub fn try_beacon_finalized_checkpoint(&self) -> Result<BeaconCheckpoint, Error> {
+        self.latest_finalized().map(Self::as_beacon_checkpoint)
     }
 
     /// A stored, slot-denominated [`Checkpoint`] read as a beacon one.
@@ -4800,22 +5528,46 @@ impl Store {
         }
     }
 
-    /// A beacon checkpoint in the slot-denominated form both chains store.
+    /// A beacon checkpoint in the slot-denominated form both chains store, or
+    /// [`Error::CheckpointEpochOutOfRange`] for an epoch whose first slot is
+    /// past `u64::MAX`.
     ///
     /// An epoch is stored as its own start slot, which is what makes
     /// [`Store::as_beacon_checkpoint`] recover it exactly, and what lets the
     /// shared finalization-advance comparison read a beacon checkpoint
     /// without a second rule for it.
-    pub fn beacon_checkpoint_as_stored(checkpoint: BeaconCheckpoint) -> Checkpoint {
-        Checkpoint {
+    pub fn try_beacon_checkpoint_as_stored(
+        checkpoint: BeaconCheckpoint,
+    ) -> Result<Checkpoint, Error> {
+        let slot = checkpoint.epoch.checked_mul(slots_per_epoch()).ok_or(
+            Error::CheckpointEpochOutOfRange {
+                epoch: checkpoint.epoch,
+            },
+        )?;
+        Ok(Checkpoint {
             root: checkpoint.root,
-            slot: checkpoint.epoch * slots_per_epoch(),
-        }
+            slot,
+        })
+    }
+
+    /// [`Self::try_beacon_checkpoint_as_stored`] for a checkpoint a test
+    /// builds.
+    ///
+    /// Panics on an epoch whose first slot is past `u64::MAX`.
+    pub fn beacon_checkpoint_as_stored(checkpoint: BeaconCheckpoint) -> Checkpoint {
+        Self::try_beacon_checkpoint_as_stored(checkpoint)
+            .expect("the checkpoint's epoch has a first slot")
     }
 
     /// Returns the beacon store's unrealized justified checkpoint.
     pub fn beacon_unrealized_justified_checkpoint(&self) -> BeaconCheckpoint {
         self.get_metadata(KEY_BEACON_UNREALIZED_JUSTIFIED)
+    }
+
+    /// [`Self::beacon_unrealized_justified_checkpoint`], with a row that does
+    /// not read back an error.
+    pub fn try_beacon_unrealized_justified_checkpoint(&self) -> Result<BeaconCheckpoint, Error> {
+        self.try_get_metadata(KEY_BEACON_UNREALIZED_JUSTIFIED)
     }
 
     /// Sets the beacon store's unrealized justified checkpoint.
@@ -4830,6 +5582,37 @@ impl Store {
     /// Returns the beacon store's unrealized finalized checkpoint.
     pub fn beacon_unrealized_finalized_checkpoint(&self) -> BeaconCheckpoint {
         self.get_metadata(KEY_BEACON_UNREALIZED_FINALIZED)
+    }
+
+    /// [`Self::beacon_unrealized_finalized_checkpoint`], with a row that does
+    /// not read back an error.
+    pub fn try_beacon_unrealized_finalized_checkpoint(&self) -> Result<BeaconCheckpoint, Error> {
+        self.try_get_metadata(KEY_BEACON_UNREALIZED_FINALIZED)
+    }
+
+    /// Reads back each metadata row the head computation and block import run
+    /// on (the store clock, the head, and the justified, finalized and two
+    /// unrealized checkpoints): the error of the first that is missing, does
+    /// not read or does not decode, or of a checkpoint whose epoch has no first
+    /// slot ([`Error::CheckpointEpochOutOfRange`]), which every reader of it
+    /// computes. Most have a reader that panics on one.
+    ///
+    /// For a resume, before it writes anything: every one of these rows is
+    /// written with the directory, and rewritten by this process alone from
+    /// then on, so a resume that has read them back leaves nothing for the
+    /// first tick to find damaged.
+    pub fn verify_fork_choice_metadata(&self) -> Result<(), Error> {
+        self.time_ms()?;
+        self.head()?;
+        for checkpoint in [
+            self.try_beacon_justified_checkpoint()?,
+            self.try_beacon_finalized_checkpoint()?,
+            self.try_beacon_unrealized_justified_checkpoint()?,
+            self.try_beacon_unrealized_finalized_checkpoint()?,
+        ] {
+            Self::try_beacon_checkpoint_as_stored(checkpoint)?;
+        }
+        Ok(())
     }
 
     /// Sets the beacon store's unrealized finalized checkpoint. See
@@ -5037,6 +5820,76 @@ impl Store {
         Ok(fields.map(|(slot, parent_root, _)| (slot, parent_root)))
     }
 
+    /// [`Self::try_block_entry`] with the block's identity checked: what is
+    /// stored is hashed, and a row whose root is not `root` is
+    /// [`Error::CorruptBlock`], as one that does not decode is.
+    ///
+    /// For a walk whose answer has to be the chain's own word rather than the
+    /// directory's: a block's root commits to its slot and its parent's root,
+    /// so a chain walked through this from a root the caller trusts holds
+    /// exactly the blocks it names, whatever the rows of others hold. On
+    /// beacon each step reads and hashes the block's header alone
+    /// ([`Self::try_beacon_header_verified`]).
+    pub fn try_block_entry_verified(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+        match self.chain {
+            Chain::Lean => {
+                let view = self.backend.begin_read()?;
+                let entry = view.read_with(Table::BlockHeaders, &root.0, |bytes| {
+                    let header = BlockHeader::from_ssz_bytes(bytes).ok()?;
+                    (header.hash_tree_root() == *root).then_some((header.slot, header.parent_root))
+                })?;
+                match entry {
+                    Some(None) => Err(Error::CorruptBlock(*root)),
+                    entry => Ok(entry.flatten()),
+                }
+            }
+            Chain::Beacon => Ok(self
+                .try_beacon_header_verified(root)?
+                .map(|found| (found.header.slot, found.header.parent_root))),
+        }
+    }
+
+    /// The header of the beacon block at `root`, hashed to that root: off its
+    /// own 112-byte row, or, for a block stored before it had one, worked out
+    /// from the whole block. A header whose root is not `root` is
+    /// [`Error::CorruptBlock`], whichever it came from, and a row that is there
+    /// is never passed over for the block.
+    ///
+    /// A block and its header have the same root, so this vouches for the slot,
+    /// the parent and the state root as hashing the block would. It says
+    /// nothing about the block's own row, which it does not read:
+    /// [`Self::try_block_row_verified`] does.
+    pub fn try_beacon_header_verified(&self, root: &H256) -> Result<Option<VerifiedHeader>, Error> {
+        let view = self.backend.begin_read()?;
+        let row = view.read_with(Table::BeaconBlockHeaders, &root.0, |bytes| {
+            BeaconBlockHeader::from_ssz_bytes(bytes)
+                .ok()
+                .filter(|header| header.hash_tree_root() == *root)
+        })?;
+        if let Some(header) = row {
+            let header = header.ok_or(Error::CorruptBlock(*root))?;
+            return Ok(Some(VerifiedHeader {
+                header,
+                has_row: true,
+            }));
+        }
+        let header = beacon_header_from_block_in(view.as_ref(), root)?;
+        Ok(header.map(|header| VerifiedHeader {
+            header,
+            has_row: false,
+        }))
+    }
+
+    /// The header of the beacon block at `root`, from the whole block as it is
+    /// stored: `None` when it is not, and [`Error::CorruptBlock`] when what is
+    /// stored does not decode or is another block. For the one block a caller
+    /// goes on to serve, where [`Self::try_beacon_header_verified`] would not
+    /// notice that the block's own row is damaged or gone.
+    pub fn try_block_row_verified(&self, root: &H256) -> Result<Option<BeaconBlockHeader>, Error> {
+        let view = self.backend.begin_read()?;
+        beacon_header_from_block_in(view.as_ref(), root)
+    }
+
     /// `root`'s slot and state root, without decoding its body on lean.
     ///
     /// The sibling of [`block_entry`](Self::block_entry), which answers the
@@ -5205,6 +6058,29 @@ impl Store {
     /// scratch accessors below.
     pub fn block_index(&self) -> HashMap<H256, (u64, H256)> {
         self.get_live_chain().expect("live chain scan")
+    }
+
+    /// [`block_index`](Self::block_index) with the scan's error returned
+    /// rather than panicked on: a resume and fork choice read the index
+    /// through here, so a `LiveChain` row that does not read or decode fails
+    /// the start, with nothing written, or the one call, rather than the node.
+    ///
+    /// So does a row whose parent is indexed at its own slot or later, which no
+    /// import writes: every walk over the index follows parents down, and one
+    /// that never got lower in slot would never end.
+    pub fn try_block_index(&self) -> Result<HashMap<H256, (u64, H256)>, Error> {
+        let index = self.get_live_chain()?;
+        for (root, (slot, parent_root)) in &index {
+            if index
+                .get(parent_root)
+                .is_some_and(|(parent_slot, _)| parent_slot >= slot)
+            {
+                return Err(Error::CorruptIndex(format!(
+                    "live chain parent of block {root} at slot {slot} is not below it"
+                )));
+            }
+        }
+        Ok(index)
     }
 
     /// The [`block_index`](Self::block_index) rows at one `slot`: every
@@ -5512,7 +6388,9 @@ impl Store {
         Ok(Some(u64::from_be_bytes(slot)))
     }
 
-    /// Write a beacon anchor's own slot into the canonical `BlockRoots` index.
+    /// Write a beacon anchor's own slot into the canonical `BlockRoots` index,
+    /// for a test that built its store with [`Store::init_beacon`]:
+    /// [`Store::init_beacon_anchor`] writes the row with the anchor.
     ///
     /// For a caller that wrote its anchor block with
     /// [`insert_signed_block`](Self::insert_signed_block):
@@ -5533,7 +6411,7 @@ impl Store {
     /// whenever that slot was empty.
     pub fn index_beacon_anchor(&mut self, root: H256) -> Result<(), Error> {
         let (slot, _parent_root) = self
-            .block_entry(&root)
+            .try_block_entry(&root)?
             .ok_or(Error::UnexpectedMissingBlockHeader(root))?;
         let entries = vec![(encode_block_root_key(slot), root.to_ssz())];
         let mut batch = self.backend.begin_write().expect("write batch");
@@ -5727,12 +6605,13 @@ impl Store {
     /// else puts the head's there: not after a resume, before the first
     /// import (fork choice judges a head from an earlier epoch by its
     /// persisted unrealized justification, not its state), and not once other
-    /// state reads push it out while nothing imports. So the resume path calls
-    /// this, and so does the beacon chain actor's slot tick, where it is
-    /// usually a cache hit.
+    /// state reads push it out while nothing imports. So the beacon chain
+    /// actor's slot tick calls this, where it is usually a cache hit, and the
+    /// resume path caches the head it resumes on the same way, before it
+    /// writes anything.
     ///
     /// A head with no state leaves the cache as it was: the resume path has
-    /// already refused a directory like that before it gets here.
+    /// already refused a directory like that before it caches its head.
     pub fn cache_head_state(&self) -> Result<(), Error> {
         let head = self.head()?;
         if let Some(state) = self.get_state(&head)? {
@@ -6682,9 +7561,8 @@ impl Store {
     }
 
     /// Records `root`'s two timeliness deadlines in memory only. See
-    /// [`Store::block_timeliness`]. A gloas block uses
-    /// [`Store::set_gloas_block_timeliness`] instead, since only gloas reads
-    /// the entry back after a restart.
+    /// [`Store::block_timeliness`]. Only gloas reads the entry back after a
+    /// restart, so only a gloas block's is stored too.
     pub fn set_block_timeliness(
         &mut self,
         root: H256,
@@ -6699,12 +7577,16 @@ impl Store {
 
     /// Records a gloas block's timeliness in memory and in
     /// `Table::BlockTimeliness`, so a resumed store still has it.
+    ///
+    /// The standalone form, for a test that stores a block without importing
+    /// it: an import and an anchor write theirs with the block itself
+    /// ([`Store::commit_beacon_block`], [`Store::init_beacon_anchor`]).
     pub fn set_gloas_block_timeliness(
         &mut self,
         root: H256,
         timely: [bool; NUM_BLOCK_TIMELINESS_DEADLINES],
     ) {
-        let entries = vec![(root.to_ssz(), timely.map(u8::from).to_vec())];
+        let entries = vec![timeliness_entry(&root, timely)];
         let mut batch = self.backend.begin_write().expect("write batch");
         batch
             .put_batch(Table::BlockTimeliness, entries)
@@ -7013,15 +7895,23 @@ impl Store {
     /// would fail them with a `SpecAssert`. Empty is what `on_block` gives a
     /// block it just imported, and is true here: this process has seen no
     /// votes for it.
-    fn restore_beacon_scratch(&self) {
-        let finalized = self.beacon_finalized_checkpoint();
+    ///
+    /// Writes nothing. On a directory that predates the parked-proposer rows
+    /// it returns the slot through which an older build's parked blocks may
+    /// have none, for the caller to record (see [`DeferredRows`]).
+    ///
+    /// A failed read, or a `LiveChain`, block or timeliness row in the window
+    /// that does not decode, is an error, so a damaged directory fails the
+    /// open rather than panicking it or resuming without the row.
+    fn restore_beacon_scratch(&self) -> Result<Option<u64>, Error> {
+        let finalized = Self::as_beacon_checkpoint(self.latest_finalized()?);
+        let view = self.backend.begin_read()?;
         // Without the finalized block the epoch start would be wrong, since a
         // finalized block can sit below its checkpoint's epoch start; the
         // anchor is the lowest slot this directory holds.
-        let floor =
-            beacon_block_slot(self.backend.as_ref(), &finalized.root).unwrap_or(self.anchor_slot);
+        let floor = checked_block_slot_in(view.as_ref(), Chain::Beacon, &finalized.root)?
+            .unwrap_or(self.anchor_slot);
 
-        let view = self.backend.begin_read().expect("read view");
         let mut timeliness = HashMap::new();
         let mut payloads = HashSet::new();
         let mut gloas_roots = Vec::new();
@@ -7029,24 +7919,22 @@ impl Store {
         let mut node_hashes = Vec::new();
         let mut optimistic = Vec::new();
         let mut finalized_visited = false;
-        for (key, _) in view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(Result::ok)
-        {
-            let (slot, root) = decode_slot_root_key(&key);
+        for entry in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, _) = entry?;
+            let (slot, root) = decode_live_chain_key(&key)?;
             if slot < floor {
                 continue;
             }
             finalized_visited |= root == finalized.root;
-            if let Some(bytes) = view
-                .get(Table::BlockTimeliness, &root.to_ssz())
-                .expect("get")
-            {
-                let bytes: [u8; NUM_BLOCK_TIMELINESS_DEADLINES] = bytes
-                    .as_slice()
-                    .try_into()
-                    .expect("a stored timeliness has one byte per deadline");
+            if let Some(bytes) = view.get(Table::BlockTimeliness, &root.to_ssz())? {
+                let bytes: [u8; NUM_BLOCK_TIMELINESS_DEADLINES] =
+                    bytes.as_slice().try_into().map_err(|_| {
+                        let reason = format!(
+                            "the stored timeliness of block {root} is {} bytes, not one per deadline",
+                            bytes.len()
+                        );
+                        Error::Storage(reason.into())
+                    })?;
                 timeliness.insert(root, bytes.map(|byte| byte != 0));
             }
             // `el_block_hashes` is a cache of what the block body says, and a
@@ -7058,24 +7946,23 @@ impl Store {
             // The same decode refills the hashes the fork-choice debug
             // snapshot reports for the block (its checkpoints need the
             // post-state, which this does not read).
-            if let Some((el_hash, hashes)) = view
-                .read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-                    let block = decode_beacon_block_value(bytes);
+            let decoded = view.read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
+                try_decode_beacon_block_value(bytes).map(|block| {
                     (
                         block.execution_block_hash_if_execution_block(),
                         crate::fork_choice_snapshot::NodeExecutionHashes::of(&block),
                     )
                 })
-                .expect("read")
-            {
+            })?;
+            if let Some(decoded) = decoded {
+                let (el_hash, hashes) = decoded.ok_or(Error::CorruptBlock(root))?;
                 if let Some(hash) = el_hash {
                     el_hashes.push((root, slot, hash));
                 }
                 node_hashes.push((root, slot, hashes));
             }
             let fork = view
-                .get(Table::BlockHeaders, &root.to_ssz())
-                .expect("get")
+                .get(Table::BlockHeaders, &root.to_ssz())?
                 .and_then(|bytes| bytes.first().copied())
                 .and_then(ForkName::from_selector);
             let is_gloas = match fork {
@@ -7089,8 +7976,9 @@ impl Store {
                     | ForkName::Electra
                     | ForkName::Fulu,
                 ) => false,
-                // A beacon directory never holds a lean block row.
-                Some(ForkName::Lean) => unreachable!("lean block row in a beacon directory"),
+                // No beacon directory writes a lean block row, so one here is
+                // as corrupt as a row that does not decode.
+                Some(ForkName::Lean) => return Err(Error::CorruptBlock(root)),
                 // A LiveChain row with no block: nothing to seed.
                 None => false,
             };
@@ -7099,11 +7987,7 @@ impl Store {
             } else if unvalidated_pre_gloas_payload(view.as_ref(), &root) {
                 optimistic.push((root, slot));
             }
-            if view
-                .get(Table::ExecutionPayloadEnvelopes, &key)
-                .expect("get")
-                .is_some()
-            {
+            if view.get(Table::ExecutionPayloadEnvelopes, &key)?.is_some() {
                 payloads.insert(root);
             }
         }
@@ -7111,7 +7995,7 @@ impl Store {
         // is read after finality (see `prune_beacon_optimistic_roots`), so it
         // is restored even when it has no `LiveChain` row to be found by.
         if !finalized_visited
-            && beacon_block_fork(view.as_ref(), &finalized.root)
+            && beacon_block_fork(view.as_ref(), &finalized.root)?
                 .is_some_and(|fork| fork < ForkName::Gloas)
             && unvalidated_pre_gloas_payload(view.as_ref(), &finalized.root)
         {
@@ -7155,18 +8039,23 @@ impl Store {
         // closed through the head's slot plus one, recorded at the first such
         // resume so a resume before finality passes it fails closed too. A
         // block parked above that slot by the older build is not covered.
-        match self.pending_proposer_tracking() {
-            ProposerTracking::FromTheStart => {}
+        // Recording it is left to the caller, so opening writes nothing.
+        let older_build_parked_through = match self.pending_proposer_tracking() {
+            ProposerTracking::FromTheStart => None,
             ProposerTracking::OlderBuildThrough(through) => {
                 if through >= finalized_slot {
                     pending_proposers.mark_incomplete(through);
                 }
+                None
             }
             ProposerTracking::Untracked => {
-                let head_slot = self
-                    .head()
-                    .ok()
-                    .and_then(|head| beacon_block_slot(self.backend.as_ref(), &head));
+                // A head row that does not read fails closed here, and the
+                // resume reads it again, failing on the same error.
+                let head_slot = self.head().ok().and_then(|head| {
+                    try_block_slot(self.backend.as_ref(), Chain::Beacon, &head)
+                        .ok()
+                        .flatten()
+                });
                 match head_slot {
                     Some(head_slot) => {
                         let through = head_slot.saturating_add(1);
@@ -7175,21 +8064,18 @@ impl Store {
                             "The directory predates the parked block proposer rows; the equivocation check fails closed through this slot until finality passes it"
                         );
                         pending_proposers.mark_incomplete(through);
-                        // A failed write repeats this at the next resume,
-                        // with that resume's head.
-                        if let Err(err) = self.record_older_build_parked_through(through) {
-                            warn!(%err, "Recording the parked block tracking row failed");
-                        }
+                        Some(through)
                     }
                     None => {
                         tracing::error!(
                             "The directory predates the parked block proposer rows and its head slot does not read; the equivocation check fails closed until a restart"
                         );
                         pending_proposers.mark_incomplete(u64::MAX);
+                        None
                     }
                 }
             }
-        }
+        };
 
         let mut scratch = self.beacon.lock().unwrap();
         scratch.pending_block_proposers = pending_proposers;
@@ -7221,6 +8107,7 @@ impl Store {
                 .payload_data_availability_vote
                 .insert(root, vec![None; ptc_size()]);
         }
+        Ok(older_build_parked_through)
     }
 
     /// `root`'s payload link, if one has been recorded. See
@@ -7440,6 +8327,22 @@ impl Store {
         bound: u64,
         rules: WeightRules,
     ) -> Result<HashMap<ForkChoiceNode, u64>, ProtoArrayError> {
+        self.try_proto_array_weights(index, balances, bound, rules)
+            .expect("live chain scan")
+    }
+
+    /// [`proto_array_weights`](Self::proto_array_weights), with the
+    /// `LiveChain` scan a rebuild makes returned as the outer error rather
+    /// than panicked on, the cache left stale for the next call to rebuild:
+    /// for the head walk, which a resume runs on a directory nothing has read
+    /// back yet.
+    pub fn try_proto_array_weights(
+        &self,
+        index: &HashMap<H256, (u64, H256)>,
+        balances: &Arc<JustifiedBalances>,
+        bound: u64,
+        rules: WeightRules,
+    ) -> Result<Result<HashMap<ForkChoiceNode, u64>, ProtoArrayError>, Error> {
         let mut guard = self.beacon.lock().unwrap();
         let BeaconScratch {
             proto_array,
@@ -7459,7 +8362,7 @@ impl Store {
             // its mark cleared. The chain actor's own `index` is this scan,
             // since nothing else writes the table. The caller's `index` still
             // filters what is read out below.
-            let live_chain = self.get_live_chain().expect("live chain scan");
+            let live_chain = self.get_live_chain()?;
             proto_array.rebuild(
                 &live_chain,
                 |root| payload_links.get(root).map(|&(_, link)| link),
@@ -7470,7 +8373,7 @@ impl Store {
             );
         }
         proto_array.refresh();
-        proto_array.weights(index, bound)
+        Ok(proto_array.weights(index, bound))
     }
 
     /// Test support: whether the cached fork-choice weights, as votes, blocks
@@ -7579,10 +8482,17 @@ impl Store {
     /// checkpoint. See [`JustifiedBalancesCache`] for the eviction policy.
     ///
     /// Takes `&self`, like [`Self::cache_state`]: the read-only fork-choice
-    /// helpers fill it on a miss.
+    /// helpers fill it on a miss. With the justified checkpoint unreadable,
+    /// nothing is cached, which only costs the next lookup a miss.
     pub fn insert_justified_balances(&self, balances: Arc<JustifiedBalances>) {
         // Read before taking the lock: it is the one entry eviction must keep.
-        let current_justified = self.beacon_justified_checkpoint();
+        let current_justified = match self.try_beacon_justified_checkpoint() {
+            Ok(checkpoint) => checkpoint,
+            Err(err) => {
+                warn!(%err, "Not caching a checkpoint's balances");
+                return;
+            }
+        };
         self.beacon
             .lock()
             .unwrap()
@@ -7804,6 +8714,9 @@ impl Store {
     /// Marks `root` as imported on a payload the execution layer has not
     /// vouched for yet, against the slot the unfinalized-window bound prunes
     /// it by.
+    ///
+    /// For a block already stored: an import marks its own in the batch that
+    /// stores it ([`Store::commit_beacon_block`]).
     pub fn insert_beacon_optimistic_root(&mut self, root: H256, slot: u64) {
         self.beacon
             .lock()
@@ -8008,15 +8921,24 @@ impl Store {
     ///
     /// The specification's implementation-defined
     /// `get_root_confirmed_before_restart`.
+    ///
+    /// A row that does not read or decode is logged and taken as absent, the
+    /// answer of a directory that confirmed nothing: the rule then starts from
+    /// the finalized checkpoint, which every confirmed root descends from.
     pub fn fast_confirmation_restart_root(&self) -> Option<H256> {
         let mut scratch = self.beacon.lock().unwrap();
         if scratch.fast_confirmation_restart_root == RestartRoot::Unread {
-            let view = self.backend.begin_read().expect("read view");
-            let persisted = view
-                .read_with(Table::Metadata, KEY_BEACON_FAST_CONFIRMED_ROOT, |bytes| {
-                    H256::from_ssz_bytes(bytes).expect("valid encoding")
+            let persisted = self
+                .backend
+                .begin_read()
+                .map_err(Error::Storage)
+                .and_then(|view| {
+                    optional_metadata_in(view.as_ref(), KEY_BEACON_FAST_CONFIRMED_ROOT)
                 })
-                .expect("read");
+                .unwrap_or_else(|err| {
+                    warn!(%err, "The last confirmed root does not read back; starting from finality");
+                    None
+                });
             scratch.fast_confirmation_restart_root =
                 persisted.map_or(RestartRoot::Gone, RestartRoot::Held);
         }
@@ -8049,10 +8971,23 @@ impl Store {
     /// anything has repopulated the cache: see that table's own doc comment
     /// for the `get_head` freeze a purely in-memory map used to cause.
     ///
-    /// `None` can still come back genuinely, in the narrow crash window that
-    /// table's doc comment describes; `get_voting_source` is the caller that
-    /// falls back for it rather than treating this as unreachable.
+    /// `None` can still come back genuinely, for the block that table's doc
+    /// comment describes; `get_voting_source` is the caller that falls back for
+    /// it rather than treating this as unreachable.
     pub fn unrealized_justification(&self, root: &H256) -> Option<BeaconCheckpoint> {
+        self.try_unrealized_justification(root)
+            .expect("read unrealized justification")
+    }
+
+    /// [`unrealized_justification`](Self::unrealized_justification), with a
+    /// failed read, or a row that is not a slot and a checkpoint, returned as
+    /// an error rather than panicked on: for `get_voting_source`, which the
+    /// head computation runs, a resume's included, on a row nothing has read
+    /// back since the restart.
+    pub fn try_unrealized_justification(
+        &self,
+        root: &H256,
+    ) -> Result<Option<BeaconCheckpoint>, Error> {
         if let Some(checkpoint) = self
             .beacon
             .lock()
@@ -8061,13 +8996,16 @@ impl Store {
             .get(root)
             .copied()
         {
-            return Some(checkpoint);
+            return Ok(Some(checkpoint));
         }
 
-        let view = self.backend.begin_read().expect("read view");
-        view.get(Table::BeaconUnrealizedJustifications, &root.to_ssz())
-            .expect("get")
-            .map(|bytes| decode_unrealized_justification_value(&bytes).1)
+        let view = self.backend.begin_read()?;
+        let key = root.to_ssz();
+        let Some(bytes) = view.get(Table::BeaconUnrealizedJustifications, &key)? else {
+            return Ok(None);
+        };
+        let (_slot, checkpoint) = decode_unrealized_justification_value(&key, &bytes)?;
+        Ok(Some(checkpoint))
     }
 
     /// Records `root`'s unrealized justification, persisting it to
@@ -8080,17 +9018,10 @@ impl Store {
     /// [`Store::prune_unrealized_justifications`] to read back without
     /// decoding a whole block.
     ///
-    /// Called from `compute_pulled_up_tip` right after `insert_signed_block`
-    /// has already committed the block's own row, not inside that commit's
-    /// batch: `compute_pulled_up_tip` needs the block's *post-state*, which
-    /// only exists once `insert_signed_block`/`insert_state` have run, and
-    /// `insert_state` itself hands off to the background state writer (see
-    /// `state_writer.rs`) rather than committing synchronously. A crash
-    /// between the block's commit and this one leaves an imported block with
-    /// no unrealized-justification row, exactly the state a version-3
-    /// directory is in for every block it already holds; `get_voting_source`
-    /// then fails on that one root the same way it used to fail on all of
-    /// them, rather than losing the whole restart.
+    /// An import writes the row with its block ([`Store::commit_beacon_block`]);
+    /// this is for a block stored without one. Such a block has no row until
+    /// this writes it, as one an older build stored just before a crash has
+    /// none, and `get_voting_source` falls back for it.
     pub fn set_unrealized_justification(
         &mut self,
         root: H256,
@@ -8134,20 +9065,31 @@ impl Store {
     ///
     /// Also evicts the same roots from the in-memory cache, so a stale answer
     /// there cannot outlive the row backing it.
+    ///
+    /// A failed read, or a row that is not a block root keying a slot and a
+    /// checkpoint, is an error, and nothing is pruned.
     pub fn prune_unrealized_justifications(
         &mut self,
         finalized_block_slot: u64,
     ) -> Result<usize, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        let keys_to_delete: Vec<Vec<u8>> = view
-            .prefix_iterator(Table::BeaconUnrealizedJustifications, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .filter(|(_, value)| {
-                decode_unrealized_justification_value(value).0 < finalized_block_slot
-            })
-            .map(|(key, _)| key.to_vec())
-            .collect();
+        let view = self.backend.begin_read()?;
+        let mut keys_to_delete: Vec<Vec<u8>> = Vec::new();
+        let mut roots = Vec::new();
+        for entry in view.prefix_iterator(Table::BeaconUnrealizedJustifications, &[])? {
+            let (key, value) = entry?;
+            let (slot, _) = decode_unrealized_justification_value(&key, &value)?;
+            if slot >= finalized_block_slot {
+                continue;
+            }
+            let root = H256::from_ssz_bytes(&key).map_err(|_| {
+                Error::CorruptIndex(format!(
+                    "unrealized justification key of {} bytes",
+                    key.len()
+                ))
+            })?;
+            keys_to_delete.push(key.to_vec());
+            roots.push(root);
+        }
         drop(view);
 
         let count = keys_to_delete.len();
@@ -8157,18 +9099,13 @@ impl Store {
 
         let mut batch = self.backend.begin_write().expect("write batch");
         batch
-            .delete_batch(
-                Table::BeaconUnrealizedJustifications,
-                keys_to_delete.clone(),
-            )
+            .delete_batch(Table::BeaconUnrealizedJustifications, keys_to_delete)
             .expect("delete pruned unrealized justifications");
         batch.commit().expect("commit");
 
         let mut scratch = self.beacon.lock().unwrap();
-        for key in &keys_to_delete {
-            scratch
-                .unrealized_justifications
-                .remove(&H256::from_slice(key));
+        for root in &roots {
+            scratch.unrealized_justifications.remove(root);
         }
 
         Ok(count)
@@ -8180,10 +9117,8 @@ impl Store {
     /// Not a production writer: `prune_unrealized_justifications` is the only
     /// other thing that removes a row, and it always removes a whole slot
     /// range at once, never one arbitrary root. This exists for tests that
-    /// need to simulate the one crash window
-    /// [`Store::unrealized_justification`]'s own doc comment describes, where
-    /// a block's post-state committed but its unrealized-justification write
-    /// never landed.
+    /// need a block with a post-state and no unrealized-justification row, as
+    /// an older build can have left one ([`Table::BeaconUnrealizedJustifications`]).
     pub fn delete_unrealized_justification(&mut self, root: H256) {
         let mut batch = self.backend.begin_write().expect("write batch");
         batch
@@ -9020,12 +9955,37 @@ impl Store {
         self.anchor_slot
     }
 
+    /// The block this beacon directory's chain starts from, `None` in a
+    /// directory written before it was recorded. A row that does not read or
+    /// decode is an error.
+    pub fn anchor_provenance(&self) -> Result<Option<AnchorProvenance>, Error> {
+        self.read_optional_metadata(KEY_ANCHOR_PROVENANCE)
+    }
+
     /// The highest custody group count attached validators have required of
     /// this directory's node, from [`KEY_VALIDATOR_CUSTODY_COUNT`]. `None`
     /// before any has, including in a directory written before the row
     /// existed.
+    ///
+    /// Panics on a row that does not read; [`Self::try_validator_custody_count`]
+    /// returns that as an error.
     pub fn validator_custody_count(&self) -> Option<u64> {
-        self.read_optional_metadata(KEY_VALIDATOR_CUSTODY_COUNT)
+        self.try_validator_custody_count()
+            .expect("validator custody count reads")
+    }
+
+    /// [`Self::validator_custody_count`], with a row that does not read or
+    /// decode an error, and one past [`NUMBER_OF_CUSTODY_GROUPS`], which no
+    /// validators can require: startup reads it here first, off a directory
+    /// nothing has read it back from.
+    pub fn try_validator_custody_count(&self) -> Result<Option<u64>, Error> {
+        let count = self.read_optional_metadata(KEY_VALIDATOR_CUSTODY_COUNT)?;
+        if count.is_some_and(|count: u64| count > NUMBER_OF_CUSTODY_GROUPS) {
+            return Err(Error::CorruptMetadata(metadata_name(
+                KEY_VALIDATOR_CUSTODY_COUNT,
+            )));
+        }
+        Ok(count)
     }
 
     /// Record that attached validators require `count` custody groups, and
@@ -9048,14 +10008,28 @@ impl Store {
 
     /// The custody groups this directory holds columns for, and since when.
     /// `None` until a startup has recorded it, including in a directory
-    /// written before the rows existed.
-    pub fn custody_record(&self) -> Option<CustodyRecord> {
+    /// written before the rows existed. A row that does not read or decode is
+    /// an error, and so is one without the other, since they are written in one
+    /// commit, and a group count that is zero or past
+    /// [`NUMBER_OF_CUSTODY_GROUPS`], which no node samples.
+    pub fn custody_record(&self) -> Result<Option<CustodyRecord>, Error> {
         let group_count = self.read_optional_metadata(KEY_CUSTODIED_GROUP_COUNT)?;
+        if group_count.is_some_and(|count: u64| !(1..=NUMBER_OF_CUSTODY_GROUPS).contains(&count)) {
+            return Err(Error::CorruptMetadata(metadata_name(
+                KEY_CUSTODIED_GROUP_COUNT,
+            )));
+        }
         let since_slot = self.read_optional_metadata(KEY_CUSTODY_SINCE_SLOT)?;
-        Some(CustodyRecord {
-            group_count,
-            since_slot,
-        })
+        let lost = |key| Err(Error::MissingMetadata(metadata_name(key)));
+        match (group_count, since_slot) {
+            (Some(group_count), Some(since_slot)) => Ok(Some(CustodyRecord {
+                group_count,
+                since_slot,
+            })),
+            (None, None) => Ok(None),
+            (Some(_), None) => lost(KEY_CUSTODY_SINCE_SLOT),
+            (None, Some(_)) => lost(KEY_CUSTODIED_GROUP_COUNT),
+        }
     }
 
     /// Persist `record`, both rows in one commit.
@@ -9130,13 +10104,10 @@ impl Store {
         }
     }
 
-    /// An SSZ `u64` metadata row that may be absent.
-    fn read_optional_metadata(&self, key: &[u8]) -> Option<u64> {
-        let view = self.backend.begin_read().expect("read view");
-        view.read_with(Table::Metadata, key, |bytes| {
-            u64::from_ssz_bytes(bytes).expect("valid encoding")
-        })
-        .expect("read")
+    /// An SSZ metadata row that may be absent; see [`optional_metadata_in`].
+    fn read_optional_metadata<T: SszDecode>(&self, key: &'static [u8]) -> Result<Option<T>, Error> {
+        let view = self.backend.begin_read()?;
+        optional_metadata_in(view.as_ref(), key)
     }
 }
 
@@ -9153,6 +10124,58 @@ fn write_beacon_block(batch: &mut dyn StorageWriteBatch, root: &H256, block: &Si
     batch
         .put_batch(Table::BlockHeaders, header_entries)
         .expect("put beacon block");
+}
+
+/// Queues every row that admits a beacon block to fork choice: the block
+/// itself, its header, its `LiveChain` row, and the Beacon API's rows for it.
+fn write_admitted_beacon_block(
+    batch: &mut dyn StorageWriteBatch,
+    root: &H256,
+    block: &SignedBeaconBlock,
+) {
+    // The whole signed block, in one row. `BlockHeaders` holds a full lean
+    // `BlockHeader` on a lean directory and a whole beacon block here; the two
+    // shapes never coexist in one table, since a data directory holds one chain
+    // for its whole life (see `Chain`).
+    //
+    // `BlockBodies` is not written at all on this arm. Lean splits header from
+    // body so a header-only query need not pay for the body, and so an empty
+    // body can be left out entirely; a beacon block has no such empty case. Its
+    // header alone goes to `BeaconBlockHeaders` below, where a row that
+    // disagrees with the block is told by its root.
+    write_beacon_block(batch, root, block);
+
+    // `BlockRoots` is not written here, on either chain: it indexes the
+    // canonical branch, which import order does not determine, so
+    // `update_checkpoints` maintains it as the head moves. `BlockProof` is
+    // lean's alone, since a beacon block carries its signature inside the block
+    // rather than in a separate proof blob.
+    let index_entries = vec![(
+        encode_slot_root_key(block.slot(), root),
+        block.parent_root().to_ssz(),
+    )];
+    batch
+        .put_batch(Table::LiveChain, index_entries)
+        .expect("put non-finalized chain index");
+
+    // One hash of the body serves the header and the summary.
+    let summary = BlockSummary::of(block);
+    batch
+        .put_batch(
+            Table::BeaconBlockHeaders,
+            vec![(root.to_ssz(), summary.header().to_ssz())],
+        )
+        .expect("put beacon block header");
+
+    // The Beacon API's summary and its slot and parent rows, in the same batch,
+    // so an admitted block is never visible without them (see
+    // `beacon_api_index`).
+    batch
+        .put_batch(
+            Table::Metadata,
+            crate::beacon_api_index::block_entries(root, &summary),
+        )
+        .expect("put beacon api block index");
 }
 
 /// Write block header, body, and the merged proof blob onto an existing batch.
@@ -9700,7 +10723,7 @@ mod tests {
     fn the_custody_rows_survive_a_reopen() {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
         let store = beacon_test_store(Arc::clone(&backend));
-        assert_eq!(store.custody_record(), None);
+        assert_eq!(store.custody_record().unwrap(), None);
 
         store.raise_validator_custody_count(64);
         let record = CustodyRecord {
@@ -9711,7 +10734,7 @@ mod tests {
 
         let reopened = beacon_test_store(backend);
         assert_eq!(reopened.validator_custody_count(), Some(64));
-        assert_eq!(reopened.custody_record(), Some(record));
+        assert_eq!(reopened.custody_record().unwrap(), Some(record));
     }
 
     /// The served ENR is in the backend, not in this `Store`: a second
@@ -10505,6 +11528,66 @@ mod tests {
         assert_eq!(reread.head().expect("head"), r1);
     }
 
+    /// Planning the repair writes nothing: the recorded head, its canonical
+    /// slot row and every `LiveChain` row stay as they were, however long
+    /// the plan is kept. Applying it then writes exactly what `repair_head`
+    /// writes, and a plan made from another head than the recorded one is
+    /// refused rather than applied.
+    #[test]
+    fn a_head_repair_is_planned_without_writing_and_applied_as_planned() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = Store::from_anchor_state(
+            backend.clone(),
+            State::from_genesis(1_000, vec![]),
+            DEFAULT_MILLISECONDS_PER_SLOT,
+        );
+        let roots = lean_chain_with_stateless_tail(&mut store, 4, 2);
+        let (r1, r2, r3, r4) = (roots[1], roots[2], roots[3], roots[4]);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(r4))
+            .expect("record r4 as the head");
+        drop(store);
+
+        let resumed = Store::from_db_state(backend.clone())
+            .expect("restore store")
+            .expect("store exists");
+        let plan = resumed.plan_head_repair().expect("plan");
+        assert_eq!(plan.head(), r1);
+        assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), [r4, r3, r2]);
+        drop(resumed);
+
+        let untouched = Store::from_db_state(backend.clone())
+            .expect("restore store")
+            .expect("store exists");
+        assert_eq!(untouched.head().expect("head"), r4);
+        assert_eq!(untouched.canonical_root_at_slot(4).unwrap(), Some(r4));
+        let live_chain = untouched.get_live_chain().expect("get live chain");
+        for root in [r1, r2, r3, r4] {
+            assert!(live_chain.contains_key(&root), "planning deleted a row");
+        }
+
+        let mut applied = untouched;
+        applied.apply_head_repair(plan.clone()).expect("apply");
+        drop(applied);
+        let reread = Store::from_db_state(backend.clone())
+            .expect("restore store")
+            .expect("store exists");
+        assert_eq!(reread.head().expect("head"), r1);
+        assert_eq!(reread.canonical_root_at_slot(4).unwrap(), None);
+        let live_chain = reread.get_live_chain().expect("get live chain");
+        assert!(live_chain.contains_key(&r1));
+        for root in [r2, r3, r4] {
+            assert!(!live_chain.contains_key(&root), "a dropped row survived");
+        }
+
+        // The plan was made from r4; the head is r1 now.
+        let mut moved = reread;
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            moved.apply_head_repair(plan)
+        }));
+        assert!(refused.is_err(), "a plan from another head must be refused");
+    }
+
     /// The walk's own bound: exactly `STATE_WRITE_QUEUE_CAPACITY + 1` missing
     /// states behind the head is still within what the writer's queue can
     /// explain, and repairs cleanly.
@@ -10689,6 +11772,11 @@ mod tests {
             .expect("insert state");
         store.set_unrealized_justification(root, 70, checkpoint);
         store.set_gloas_block_timeliness(root, [true, true]);
+        let provenance = AnchorProvenance {
+            block_root: root,
+            block_slot: 70,
+        };
+        store.set_metadata(KEY_ANCHOR_PROVENANCE, &provenance);
         // Joins the state writer, so the state's rows are down too.
         drop(store);
 
@@ -11954,6 +13042,40 @@ mod tests {
         assert!(store.cached_state(key).is_some());
     }
 
+    /// The weak subjectivity checkpoint is set once, before the store is
+    /// shared: every later clone carries it, a reopened directory starts
+    /// without it (it is never written), and setting it on a store that has
+    /// been cloned is refused rather than leaving the clone unheld.
+    #[test]
+    fn the_weak_subjectivity_checkpoint_is_set_before_the_store_is_shared() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(backend.clone());
+        assert_eq!(store.weak_subjectivity_checkpoint(), None);
+        let checkpoint = BeaconCheckpoint {
+            epoch: 7,
+            root: H256::repeat_byte(0x7a),
+        };
+        store.set_weak_subjectivity_checkpoint(checkpoint);
+        let clone = store.clone();
+        assert_eq!(clone.weak_subjectivity_checkpoint(), Some(checkpoint));
+        drop(clone);
+        drop(store);
+        let reopened = Store::from_db_state(backend)
+            .expect("same version")
+            .expect("a beacon directory");
+        assert_eq!(reopened.weak_subjectivity_checkpoint(), None);
+
+        let mut shared = beacon_test_store(Arc::new(InMemoryBackend::new()));
+        let _held = shared.clone();
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.set_weak_subjectivity_checkpoint(checkpoint)
+        }));
+        assert!(
+            refused.is_err(),
+            "a shared store must refuse the checkpoint"
+        );
+    }
+
     #[test]
     fn the_network_head_is_shared_across_store_clones() {
         let store = Store::test_store();
@@ -12354,7 +13476,8 @@ mod tests {
                 let (key, value) = row.expect("row");
                 let slot = u64::from_be_bytes(key[..8].try_into().unwrap());
                 let root = H256::from_slice(&key[8..]);
-                (slot, root, crate::beacon_state_delta::unframe(&value).0)
+                let base_root = crate::beacon_state_delta::unframe(&value).unwrap().0;
+                (slot, root, base_root)
             })
             .collect()
     }
@@ -12503,12 +13626,13 @@ mod tests {
         let view = backend.begin_read().expect("read view");
         for root in [s, a, b] {
             assert_eq!(
-                crate::state_writer::nearest_snapshot_root(view.as_ref(), &root),
+                crate::state_writer::nearest_snapshot_root(view.as_ref(), &root).unwrap(),
                 Some(s)
             );
         }
         assert_eq!(
-            crate::state_writer::nearest_snapshot_root(view.as_ref(), &H256::from([99u8; 32])),
+            crate::state_writer::nearest_snapshot_root(view.as_ref(), &H256::from([99u8; 32]))
+                .unwrap(),
             None,
             "a root with no block has no snapshot"
         );
@@ -13788,7 +14912,7 @@ mod tests {
             store.config().gas_limit_schedule,
             scheduled.gas_limit_schedule
         );
-        let (filled, missing) = store.fill_missing_config_keys(&Config::mainnet());
+        let (filled, missing) = store.fill_missing_config_keys(&Config::mainnet()).unwrap();
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(filled.gas_limit_schedule, scheduled.gas_limit_schedule);
 
@@ -13799,7 +14923,7 @@ mod tests {
         let unscheduled = Store::from_db_state(beacon_directory(empty))
             .unwrap()
             .unwrap();
-        let (filled, missing) = unscheduled.fill_missing_config_keys(&scheduled);
+        let (filled, missing) = unscheduled.fill_missing_config_keys(&scheduled).unwrap();
         assert!(missing.is_empty(), "{missing:?}");
         assert!(filled.gas_limit_schedule.is_empty());
     }
@@ -13829,7 +14953,7 @@ mod tests {
 
         let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
         assert!(store.config().gas_limit_schedule.is_empty());
-        let (filled, missing) = store.fill_missing_config_keys(&scheduled);
+        let (filled, missing) = store.fill_missing_config_keys(&scheduled).unwrap();
         assert_eq!(missing, ["GAS_LIMIT_SCHEDULE", "MIN_TRANSACTION_GAS"]);
         assert_eq!(filled, scheduled);
 
@@ -13843,6 +14967,7 @@ mod tests {
         assert!(
             reopened
                 .fill_missing_config_keys(&Config::mainnet())
+                .unwrap()
                 .1
                 .is_empty()
         );
@@ -15754,40 +16879,6 @@ mod tests {
     }
 
     #[test]
-    fn beacon_finalization_skips_pruning_when_the_finalized_root_has_no_block_entry() {
-        // Defensive path: a finalized root with no `BlockHeaders` row leaves
-        // no horizon to prune to. The fix is to skip pruning outright rather
-        // than guess one, so every row already in `LiveChain` must survive.
-        let anchor = beacon_test_block(0, H256::ZERO);
-        let anchor_root = anchor.message_hash_tree_root();
-        let mut store = Store::init_beacon(
-            Arc::new(InMemoryBackend::new()),
-            0,
-            Config::mainnet(),
-            anchor_root,
-            Checkpoint::default(),
-            0,
-        );
-        store
-            .insert_signed_block(anchor_root, anchor)
-            .expect("insert anchor");
-
-        let unknown_root = H256::repeat_byte(0xee);
-        let finalized = Store::beacon_checkpoint_as_stored(BeaconCheckpoint {
-            epoch: 1,
-            root: unknown_root,
-        });
-        store
-            .update_checkpoints(ForkCheckpoints::new(anchor_root, None, Some(finalized)))
-            .expect("advance finalized despite the missing block entry");
-
-        assert!(
-            store.block_index().contains_key(&anchor_root),
-            "nothing should be pruned when the finalized root cannot be resolved"
-        );
-    }
-
-    #[test]
     fn an_unrealized_justification_persists_across_a_reopened_store() {
         // Shared across clones of one `Store`, since the write-through cache
         // sits behind an `Arc`, and still answers on a reopened store, whose
@@ -16455,7 +17546,7 @@ mod tests {
     }
 
     /// A canonical gloas block row that still names its slot but does not
-    /// decode, or that decodes as a lean block, is an error for either range
+    /// decode, or that holds a lean block, is an error for either range
     /// answer, never a panic: the handler answers the request with a server
     /// error. The damaged block sits between two others, so the envelope
     /// planner meets it as the successor it decodes.
@@ -16530,7 +17621,7 @@ mod tests {
         );
         assert!(matches!(
             store.get_signed_block(&damaged),
-            Ok(Some(SignedBeaconBlock::Lean(_)))
+            Err(Error::CorruptBlock(root)) if root == damaged
         ));
         assert_both_refused(&store, "lean");
     }
@@ -17497,7 +18588,7 @@ mod tests {
             let value = encode_beacon_block_value(&block);
             assert_eq!(
                 try_peek_beacon_block_slot(&value),
-                Some(decode_beacon_block_value(&value).slot()),
+                try_decode_beacon_block_value(&value).map(|block| block.slot()),
                 "fork {:?}",
                 block.fork_name()
             );
@@ -18377,7 +19468,7 @@ mod tests {
         /// Points `root`'s Beacon API summary row at `other`'s fields, so the
         /// index and the block row disagree about which block `root` is.
         fn overwrite_summary(backend: &dyn StorageBackend, root: &H256, other: &SignedBeaconBlock) {
-            let entries = crate::beacon_api_index::block_entries(root, other);
+            let entries = crate::beacon_api_index::block_entries(root, &BlockSummary::of(other));
             let summary_row = entries.into_iter().take(1).collect();
             let mut batch = backend.begin_write().expect("write batch");
             batch.put_batch(Table::Metadata, summary_row).expect("put");
@@ -18416,7 +19507,7 @@ mod tests {
             // A summary row that does not decode is ignored the same way.
             let mut batch = backend.begin_write().expect("write batch");
             let garbage = vec![(
-                crate::beacon_api_index::block_entries(&root, &liar)
+                crate::beacon_api_index::block_entries(&root, &BlockSummary::of(&liar))
                     .swap_remove(0)
                     .0,
                 vec![0xff; 4],
@@ -18695,11 +19786,13 @@ mod tests {
             // The finalized block's parent, at slot 3, above the slot asked
             // about, now names itself as its parent.
             let looping = finalized_branch[1];
-            let summary =
-                crate::beacon_api_index::block_entries(&looping, &beacon_test_block(3, looping))
-                    .into_iter()
-                    .next()
-                    .expect("the summary row comes first");
+            let summary = crate::beacon_api_index::block_entries(
+                &looping,
+                &BlockSummary::of(&beacon_test_block(3, looping)),
+            )
+            .into_iter()
+            .next()
+            .expect("the summary row comes first");
             let mut batch = backend.begin_write().unwrap();
             batch.put_batch(Table::Metadata, vec![summary]).unwrap();
             batch.commit().unwrap();
@@ -19404,6 +20497,193 @@ mod tests {
             assert_eq!(store.has_pending_competing_block(6, 0, other), Ok(false));
         }
 
+        /// Counts the write batches begun on the backend it wraps.
+        struct CountedWrites {
+            inner: Arc<dyn StorageBackend>,
+            batches: std::sync::atomic::AtomicUsize,
+        }
+
+        impl CountedWrites {
+            fn batches(&self) -> usize {
+                self.batches.load(std::sync::atomic::Ordering::Acquire)
+            }
+        }
+
+        impl StorageBackend for CountedWrites {
+            fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+                self.inner.begin_read()
+            }
+
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+                self.batches
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.inner.begin_write()
+            }
+        }
+
+        /// Every row of every table.
+        fn every_row(backend: &dyn StorageBackend) -> Vec<(Table, crate::api::Entry)> {
+            let view = backend.begin_read().unwrap();
+            crate::api::ALL_TABLES
+                .into_iter()
+                .flat_map(|table| {
+                    view.prefix_iterator(table, &[])
+                        .unwrap()
+                        .map(|entry| (table, entry.unwrap()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
+        /// A resume opened by `from_db_state_deferred` writes nothing until
+        /// `commit_resumed_state`, which writes it in one batch, or not at all
+        /// when the canonical index change cannot be found. The directory is
+        /// an older build's (no tracking row), its head at slot 5 has lost
+        /// its state, so the repair rewinds it to slot 4, and the config is
+        /// renamed. The open fails closed through slot 6 in memory without
+        /// writing that down. A commit onto a branch off slot 2 whose block
+        /// at slot 6 has no block row fails, with no batch begun; the commit
+        /// of the repair's own head then writes the tracking row, the config,
+        /// the repair and the head in one. A second open, with nothing left
+        /// to write, commits without a batch.
+        #[test]
+        fn a_resume_is_committed_in_one_batch_or_not_at_all() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, roots) = store_with_a_parked_block_at_the_head(&backend);
+            let branch = beacon_test_block(6, roots[1]);
+            let unconnected = branch.message_hash_tree_root();
+            store.insert_signed_block(unconnected, branch).unwrap();
+            let tip = beacon_test_block(7, unconnected);
+            let tip_root = tip.message_hash_tree_root();
+            store.insert_signed_block(tip_root, tip).unwrap();
+            for (slot, root, parent) in [(6, unconnected, roots[1]), (7, tip_root, unconnected)] {
+                let state = beacon_test_state_with_parent(slot, parent);
+                store.insert_state(root, state).unwrap();
+            }
+            store.state_writer.flush();
+            drop(store);
+            forget_parked_proposer_rows(backend.as_ref(), 5, true);
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .delete_batch(Table::BlockHeaders, vec![unconnected.to_ssz()])
+                .unwrap();
+            for table in [Table::States, Table::StateDiffs] {
+                let key = encode_slot_root_key(5, &roots[4]);
+                batch.delete_batch(table, vec![key]).unwrap();
+            }
+            batch.commit().unwrap();
+
+            let tracking_row = || {
+                let view = backend.begin_read().unwrap();
+                view.get(Table::Metadata, b"beacon_api/v1/pending_proposer_tracked")
+                    .unwrap()
+            };
+            let before = every_row(backend.as_ref());
+            let counted = Arc::new(CountedWrites {
+                inner: Arc::clone(&backend),
+                batches: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (mut store, deferred) = Store::from_db_state_deferred(counted.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(counted.batches(), 0, "opening writes nothing");
+            assert_eq!(tracking_row(), None);
+            let other = H256::repeat_byte(1);
+            assert_eq!(
+                store.has_pending_competing_block(6, 0, other),
+                Err(PendingProposersIncomplete { through: 6 }),
+                "the open fails closed in memory all the same"
+            );
+            let plan = store.plan_head_repair().unwrap();
+            assert_eq!(plan.head(), roots[3]);
+            assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), [roots[4]]);
+            let mut renamed = (*store.config()).clone();
+            renamed.config_name =
+                ethlambda_types::beacon::config::ConfigName::try_from("renamed").unwrap();
+
+            let refused = store.commit_resumed_state(
+                deferred,
+                Some(renamed.clone()),
+                plan.clone(),
+                tip_root,
+                WeakSubjectivityRows::default(),
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::error::Error::UnexpectedMissingBlockHeader(root)) if root == unconnected
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(counted.batches(), 0, "a refused commit begins no batch");
+            assert!(
+                every_row(backend.as_ref()) == before,
+                "a refused commit leaves every row as it was"
+            );
+            assert_ne!(store.config().config_name, renamed.config_name);
+
+            store
+                .commit_resumed_state(
+                    deferred,
+                    Some(renamed.clone()),
+                    plan,
+                    roots[3],
+                    WeakSubjectivityRows::default(),
+                )
+                .unwrap();
+            assert_eq!(counted.batches(), 1, "an accepted commit is one batch");
+            assert_eq!(store.config().config_name, renamed.config_name);
+            assert_eq!(tracking_row(), Some(6u64.to_be_bytes().to_vec()));
+            drop(store);
+
+            let (mut store, deferred) = Store::from_db_state_deferred(counted.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(store.beacon_head(), Some((4, roots[3])));
+            assert_eq!(store.canonical_root_at_slot(4).unwrap(), Some(roots[3]));
+            assert_eq!(store.canonical_root_at_slot(5).unwrap(), None);
+            assert!(!store.block_index().contains_key(&roots[4]));
+            assert_eq!(store.config().config_name, renamed.config_name);
+            assert_eq!(deferred, DeferredRows::default(), "the row is recorded");
+            assert_eq!(
+                store.has_pending_competing_block(6, 0, other),
+                Err(PendingProposersIncomplete { through: 6 }),
+                "and the next resume fails closed through it"
+            );
+            let plan = store.plan_head_repair().unwrap();
+            store
+                .commit_resumed_state(
+                    deferred,
+                    None,
+                    plan,
+                    roots[3],
+                    WeakSubjectivityRows::default(),
+                )
+                .unwrap();
+            assert_eq!(counted.batches(), 1, "nothing to write begins no batch");
+        }
+
+        /// A resume committed with a head repair planned from another head
+        /// than the recorded one panics before writing: the repair's rows
+        /// would be deleted from under that head.
+        #[test]
+        #[should_panic(expected = "a head repair applies only to the head it was planned from")]
+        fn a_resume_commit_planned_from_another_head_panics() {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let (mut store, roots) = store_with_a_parked_block_at_the_head(&backend);
+            let plan = store.plan_head_repair().unwrap();
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(roots[5]))
+                .unwrap();
+            let _ = store.commit_resumed_state(
+                DeferredRows::default(),
+                None,
+                plan,
+                roots[5],
+                WeakSubjectivityRows::default(),
+            );
+        }
+
         /// Restored rows go through the in-memory bound: past it the lowest
         /// slot gives way and the check fails closed there, while the slots
         /// above still answer, until finality passes it.
@@ -19772,11 +21052,11 @@ mod tests {
             }
         }
 
-        /// A beacon block row tagged as a lean block decodes as one, which
-        /// has no beacon summary. With no summary indexed for it, the summary
-        /// read is an error rather than a panic, and the block's
-        /// `execution_optimistic` flag, read through that summary, is the
-        /// cautious one.
+        /// A beacon directory's block row holding a well-formed lean block is a
+        /// corrupt block to every reader, never one handed out as a lean block.
+        /// With no summary indexed for it, the summary read is an error rather
+        /// than a panic too, and the block's `execution_optimistic` flag, read
+        /// through that summary, is the cautious one.
         #[test]
         fn a_lean_tagged_block_row_has_no_summary() {
             let backend = Arc::new(InMemoryBackend::new());
@@ -19791,7 +21071,11 @@ mod tests {
             batch.commit().unwrap();
             assert!(matches!(
                 store.get_signed_block(&root),
-                Ok(Some(SignedBeaconBlock::Lean(_)))
+                Err(Error::CorruptBlock(corrupt)) if corrupt == root
+            ));
+            assert!(matches!(
+                store.try_block_entry(&root),
+                Err(Error::CorruptBlock(corrupt)) if corrupt == root
             ));
             assert_eq!(store.api_indexed_block_summary(&root).unwrap(), None);
 
@@ -20576,5 +21860,1333 @@ mod tests {
             store.checkpoint_advances.lock().is_empty(),
             "no advancement outlives its callers"
         );
+    }
+
+    /// A backend whose `LiveChain` scans hand out a failed read before the
+    /// table's rows, as a damaged directory's iterator can.
+    struct LiveChainScanFails {
+        inner: InMemoryBackend,
+    }
+
+    struct LiveChainScanFailsView<'a> {
+        inner: Box<dyn StorageReadView + 'a>,
+    }
+
+    impl StorageBackend for LiveChainScanFails {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            Ok(Box::new(LiveChainScanFailsView {
+                inner: self.inner.begin_read()?,
+            }))
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl StorageReadView for LiveChainScanFailsView<'_> {
+        fn read(
+            &self,
+            table: Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: Table,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, BackendError> {
+            let rows = self.inner.prefix_iterator(table, prefix)?;
+            if table != Table::LiveChain {
+                return Ok(rows);
+            }
+            let failed: crate::api::PrefixResult = Err("the live chain row does not read".into());
+            Ok(Box::new(std::iter::once(failed).chain(rows)))
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<crate::api::Entry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A `LiveChain` row that does not read fails each scan of the table that
+    /// reads it, rather than being left out of the answer or panicking the
+    /// reader: a key that is not a slot and a root, a value that is not a
+    /// parent root, and a read the backend fails. The block index, which a
+    /// resume and the fork choice's weight rebuild read, fails on each; the
+    /// highest slot and a reopen, which restores fork choice's window from
+    /// the keys, on the two that reach the keys.
+    #[test]
+    fn a_live_chain_row_that_does_not_read_fails_the_scan() {
+        let block = beacon_test_block(3, H256::ZERO);
+        let root = block.message_hash_tree_root();
+        for case in ["key", "parent", "read"] {
+            let backend: Arc<dyn StorageBackend> = match case {
+                "read" => Arc::new(LiveChainScanFails {
+                    inner: InMemoryBackend::new(),
+                }),
+                _ => Arc::new(InMemoryBackend::new()),
+            };
+            let mut store = beacon_test_store(backend.clone());
+            store.insert_signed_block(root, block.clone()).unwrap();
+            let row = encode_slot_root_key(3, &root);
+            let mut batch = backend.begin_write().unwrap();
+            match case {
+                "key" => batch
+                    .put_batch(
+                        Table::LiveChain,
+                        vec![(row[..39].to_vec(), H256::ZERO.to_ssz())],
+                    )
+                    .unwrap(),
+                "parent" => batch
+                    .put_batch(Table::LiveChain, vec![(row, vec![0xab; 31])])
+                    .unwrap(),
+                _ => {}
+            }
+            batch.commit().unwrap();
+
+            let corrupt = |err: &Error| matches!(err, Error::CorruptIndex(_));
+            let failed = |err: &Error| match case {
+                "read" => matches!(err, Error::Storage(_)),
+                _ => corrupt(err),
+            };
+            let scanned = store.get_live_chain();
+            assert!(scanned.as_ref().is_err_and(failed), "{case}: {scanned:?}");
+            let index = store.try_block_index();
+            assert!(index.as_ref().is_err_and(failed), "{case}: {index:?}");
+            let highest = store.max_live_chain_slot();
+            let reopened = Store::from_db_state(backend.clone()).map(|store| store.is_some());
+            if case == "parent" {
+                assert_eq!(highest.ok(), Some(Some(3)), "{case}: only the value is bad");
+                assert_eq!(reopened.ok(), Some(true), "{case}: only the value is bad");
+            } else {
+                assert!(highest.as_ref().is_err_and(failed), "{case}: {highest:?}");
+                assert!(reopened.as_ref().is_err_and(failed), "{case}: {reopened:?}");
+            }
+        }
+    }
+
+    /// An anchor and an imported block go to disk whole or not at all.
+    mod one_batch {
+        use super::damaged_rows::{Watched, directory};
+        use super::*;
+        use std::sync::atomic::Ordering;
+
+        /// A beacon block at `slot` with the state it is the post-state of,
+        /// moved on to `state_slot`, as an anchor at that state's epoch.
+        fn anchor_at(slot: u64, state_slot: u64) -> BeaconAnchor {
+            let block = beacon_test_block(slot, H256::repeat_byte(0x0a));
+            let root = block.message_hash_tree_root();
+            let mut state = beacon_test_state_with_parent(slot, H256::repeat_byte(0x0a));
+            *state.slot_mut() = state_slot;
+            BeaconAnchor {
+                root,
+                block,
+                state,
+                checkpoint: BeaconCheckpoint {
+                    epoch: state_slot / slots_per_epoch(),
+                    root,
+                },
+                time_ms: 12_345_678,
+                gloas_timeliness: None,
+            }
+        }
+
+        /// A new directory is written in one batch that holds everything the
+        /// node reads of its anchor: the clock, the head, the four checkpoints,
+        /// the anchor's slot and block, the block with its fork choice,
+        /// canonical, unrealized justification and Beacon API rows, and its
+        /// state, whole. So the directory resumes from what that batch left,
+        /// with the state writer never having run, and a backend that refuses
+        /// the batch leaves no row and an error. Whether the anchor state is at
+        /// its block's slot or was advanced past it through empty ones.
+        #[test]
+        fn a_beacon_anchor_is_written_in_one_batch_or_not_at_all() {
+            let spe = slots_per_epoch();
+            for block_slot in [2 * spe, 2 * spe - 3] {
+                let backend = Arc::new(Watched::default());
+                backend.refuses_commits.store(true, Ordering::Release);
+                let anchor = anchor_at(block_slot, 2 * spe);
+                let refused = Store::init_beacon_anchor(backend.clone(), Config::mainnet(), anchor);
+                assert!(
+                    matches!(refused, Err(Error::Storage(_))),
+                    "block at {block_slot}"
+                );
+                assert!(backend.written().1.is_empty(), "block at {block_slot}");
+                assert!(Store::from_db_state(backend.clone()).unwrap().is_none());
+
+                backend.refuses_commits.store(false, Ordering::Release);
+                let (before, _) = backend.written();
+                let anchor = anchor_at(block_slot, 2 * spe);
+                let BeaconAnchor {
+                    root, checkpoint, ..
+                } = anchor;
+                let state_bytes = encode_state_value(&anchor.state);
+                let store =
+                    Store::init_beacon_anchor(backend.clone(), Config::mainnet(), anchor).unwrap();
+                assert!(store.cached_state(CacheKey::BlockState(root)).is_some());
+                drop(store);
+                assert_eq!(
+                    backend.written().0,
+                    before + 1,
+                    "block at {block_slot}: one batch"
+                );
+
+                let store = Store::from_db_state(backend.clone())
+                    .unwrap()
+                    .expect("a whole directory");
+                assert_eq!(store.time_ms().unwrap(), 12_345_678);
+                assert_eq!(store.beacon_head(), Some((block_slot, root)));
+                for held in [
+                    store.beacon_justified_checkpoint(),
+                    store.beacon_finalized_checkpoint(),
+                    store.beacon_unrealized_justified_checkpoint(),
+                    store.beacon_unrealized_finalized_checkpoint(),
+                ] {
+                    assert_eq!(held, checkpoint);
+                }
+                assert_eq!(store.unrealized_justification(&root), Some(checkpoint));
+                assert_eq!(store.anchor_slot(), 2 * spe);
+                let provenance = AnchorProvenance {
+                    block_root: root,
+                    block_slot,
+                };
+                assert_eq!(store.anchor_provenance().unwrap(), Some(provenance));
+                assert!(store.block_index().contains_key(&root));
+                assert_eq!(
+                    store.canonical_root_at_slot(block_slot).unwrap(),
+                    Some(root)
+                );
+                assert!(store.api_indexed_block_summary(&root).unwrap().is_some());
+                let header = store.try_beacon_header_verified(&root).unwrap();
+                assert!(header.is_some_and(|header| header.has_row));
+                let state = store.verify_anchor_states().expect("the state is there");
+                assert!(encode_state_value(&state) == state_bytes);
+                let location = store
+                    .api_state_location(&state.compute_state_root())
+                    .unwrap();
+                assert_eq!(location.expect("indexed").block_root, root);
+            }
+        }
+
+        /// Synced again, a stale directory starts a new chain from the anchor
+        /// it was given last. A diff stored for that anchor's block goes, which
+        /// would have the next states built on a base that is not there.
+        #[test]
+        fn a_fresh_anchor_replaces_the_one_before_it() {
+            let spe = slots_per_epoch();
+            let backend = Arc::new(Watched::default());
+            let first = anchor_at(2 * spe, 2 * spe);
+            drop(Store::init_beacon_anchor(backend.clone(), Config::mainnet(), first).unwrap());
+
+            let second = anchor_at(5 * spe, 5 * spe);
+            let second_root = second.root;
+            let state_key = encode_slot_root_key(5 * spe, &second_root);
+            backend.damage(
+                Table::StateDiffs,
+                vec![(state_key.clone(), Some(vec![0xab, 0xcd]))],
+            );
+            let store =
+                Store::init_beacon_anchor(backend.clone(), Config::mainnet(), second).unwrap();
+            assert_eq!(
+                store
+                    .anchor_provenance()
+                    .unwrap()
+                    .map(|anchor| anchor.block_root),
+                Some(second_root)
+            );
+            assert_eq!(backend.row(Table::StateDiffs, &state_key), None);
+            assert!(backend.row(Table::States, &state_key).is_some());
+        }
+
+        /// The checkpoints `directory(last)`'s import of a child of its head
+        /// moves: every one, to the block at slot 1.
+        fn moves_to(root: H256) -> CheckpointMoves {
+            let moved = Some(BeaconCheckpoint { epoch: 1, root });
+            CheckpointMoves {
+                justified: moved,
+                finalized: moved,
+                unrealized_justified: moved,
+                unrealized_finalized: moved,
+            }
+        }
+
+        /// An imported block goes to disk in one batch with its unrealized
+        /// justification and the checkpoints it moves, the realized and the
+        /// unrealized pair: a reader that finds the block finds them. The prune
+        /// finality calls for is not part of it, and keeps the finalized block.
+        #[test]
+        fn an_imported_block_is_written_in_one_batch_with_its_checkpoints() {
+            let (backend, roots) = directory(3);
+            let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let block = beacon_test_block(4, roots[3]);
+            let root = block.message_hash_tree_root();
+            let moved = BeaconCheckpoint {
+                epoch: 1,
+                root: roots[1],
+            };
+            let plan = store.plan_checkpoint_moves(moves_to(roots[1])).unwrap();
+            let (before, _) = backend.written();
+
+            let imported = ImportedBlock {
+                root,
+                block,
+                unrealized_justification: moved,
+                optimistic: false,
+                timeliness: [false; NUM_BLOCK_TIMELINESS_DEADLINES],
+            };
+            let finality = store.commit_beacon_block(imported, plan);
+            assert_eq!(backend.written().0, before + 1, "one batch");
+            let header = store.try_beacon_header_verified(&root).unwrap();
+            assert!(header.is_some_and(|header| header.has_row));
+            assert_eq!(store.block_entry(&root), Some((4, roots[3])));
+            for held in [
+                store.beacon_justified_checkpoint(),
+                store.beacon_finalized_checkpoint(),
+                store.beacon_unrealized_justified_checkpoint(),
+                store.beacon_unrealized_finalized_checkpoint(),
+            ] {
+                assert_eq!(held, moved);
+            }
+            let row = backend.row(Table::BeaconUnrealizedJustifications, &root.to_ssz());
+            assert_eq!(row, Some(encode_unrealized_justification_value(4, moved)));
+            assert!(store.api_indexed_block_summary(&root).unwrap().is_some());
+            assert!(
+                store.block_index().contains_key(&roots[0]),
+                "not pruned yet"
+            );
+
+            store.prune_to_finality(finality.expect("finality moved"));
+            let index = store.block_index();
+            assert!(!index.contains_key(&roots[0]), "below the finalized block");
+            assert!(index.contains_key(&roots[1]) && index.contains_key(&root));
+        }
+
+        /// `directory(3)`, reopened, with `block`, a child of its head at slot 4,
+        /// stored as its import stores it, and the batches that took.
+        fn store_with_imported(
+            block: impl FnOnce(H256) -> SignedBeaconBlock,
+            optimistic: bool,
+            timeliness: [bool; NUM_BLOCK_TIMELINESS_DEADLINES],
+        ) -> (Arc<Watched>, Store, H256, usize) {
+            let (backend, roots) = directory(3);
+            let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let block = block(roots[3]);
+            let root = block.message_hash_tree_root();
+            let plan = store
+                .plan_checkpoint_moves(CheckpointMoves::default())
+                .unwrap();
+            let (before, _) = backend.written();
+            let imported = ImportedBlock {
+                root,
+                block,
+                unrealized_justification: BeaconCheckpoint::default(),
+                optimistic,
+                timeliness,
+            };
+            assert!(store.commit_beacon_block(imported, plan).is_none());
+            let batches = backend.written().0 - before;
+            (backend, store, root, batches)
+        }
+
+        /// A block imported before the execution client vouched for its payload
+        /// is stored and marked so in one batch: a process that dies right after
+        /// it reopens a directory that still says so, never one that takes the
+        /// block for validated. A verdict the client gave on the payload before,
+        /// when the block was imported once already, stands.
+        #[test]
+        fn an_optimistic_import_is_marked_in_the_batch_that_stores_it() {
+            let untimely = [false; NUM_BLOCK_TIMELINESS_DEADLINES];
+            let pre_gloas = |parent| beacon_test_block(4, parent);
+            for optimistic in [true, false] {
+                let (backend, store, root, batches) =
+                    store_with_imported(pre_gloas, optimistic, untimely);
+                assert_eq!(batches, 1, "one batch, optimistic {optimistic}");
+                let verdict = optimistic.then_some(ExecutionVerdict::NotValidated);
+                assert_eq!(store.is_beacon_optimistic(root), optimistic);
+                drop(store);
+                let reopened = Store::from_db_state(backend).unwrap().unwrap();
+                assert!(reopened.block_index().contains_key(&root));
+                assert_eq!(reopened.api_execution_verdict(&root).unwrap(), verdict);
+                assert_eq!(reopened.is_beacon_optimistic(root), optimistic);
+                assert_eq!(reopened.is_beacon_block_optimistic(root), optimistic);
+            }
+
+            let (backend, mut store, root, _) = store_with_imported(pre_gloas, false, untimely);
+            for settled in [ExecutionVerdict::Valid, ExecutionVerdict::Invalid] {
+                store.record_execution_verdict(root, settled);
+                let plan = store
+                    .plan_checkpoint_moves(CheckpointMoves::default())
+                    .unwrap();
+                let imported = ImportedBlock {
+                    root,
+                    block: store.get_signed_block(&root).unwrap().unwrap(),
+                    unrealized_justification: BeaconCheckpoint::default(),
+                    optimistic: true,
+                    timeliness: untimely,
+                };
+                store.commit_beacon_block(imported, plan);
+                assert_eq!(store.api_execution_verdict(&root).unwrap(), Some(settled));
+                assert!(store.is_beacon_optimistic(root), "until it is asked again");
+            }
+            drop(store);
+            let reopened = Store::from_db_state(backend).unwrap().unwrap();
+            assert!(!reopened.is_beacon_optimistic(root));
+        }
+
+        /// A gloas block's timeliness, which fork choice cannot do without, is
+        /// stored in the batch that stores the block. An earlier block's, which
+        /// nothing reads after a restart, is kept in memory alone.
+        #[test]
+        fn a_gloas_import_stores_its_timeliness_with_its_block() {
+            let timely = [true, false];
+            let (backend, store, root, batches) =
+                store_with_imported(|parent| gloas_test_block(4, parent), false, timely);
+            assert_eq!(batches, 1, "one batch");
+            assert_eq!(store.block_timeliness(&root), Some(timely));
+            let row = backend.row(Table::BlockTimeliness, &root.to_ssz());
+            assert_eq!(row, Some(vec![1, 0]));
+            drop(store);
+            let reopened = Store::from_db_state(backend).unwrap().unwrap();
+            assert_eq!(reopened.block_timeliness(&root), Some(timely));
+
+            let (backend, store, root, batches) =
+                store_with_imported(|parent| beacon_test_block(4, parent), false, timely);
+            assert_eq!(batches, 1, "one batch");
+            assert_eq!(store.block_timeliness(&root), Some(timely));
+            assert_eq!(backend.row(Table::BlockTimeliness, &root.to_ssz()), None);
+        }
+
+        /// Finality never moves to a block that is not here, by an import or by
+        /// a tick: there is no state to start from again there, and no slot to
+        /// prune to. Refused before anything is written, where the checkpoint
+        /// used to be recorded and only the prune left out.
+        #[test]
+        fn finality_never_moves_to_a_block_that_is_not_here() {
+            let (backend, roots) = directory(3);
+            let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let absent = H256::repeat_byte(0xee);
+            let before = backend.written();
+
+            let moves = CheckpointMoves {
+                finalized: Some(BeaconCheckpoint {
+                    epoch: 1,
+                    root: absent,
+                }),
+                ..Default::default()
+            };
+            let planned = store.plan_checkpoint_moves(moves);
+            assert!(
+                matches!(planned, Err(Error::UnexpectedMissingBlockHeader(root)) if root == absent),
+                "{planned:?}"
+            );
+            let stored = Checkpoint {
+                root: absent,
+                slot: slots_per_epoch(),
+            };
+            let updated =
+                store.update_checkpoints(ForkCheckpoints::new(roots[3], None, Some(stored)));
+            assert!(
+                matches!(updated, Err(Error::UnexpectedMissingBlockHeader(root)) if root == absent),
+                "{updated:?}"
+            );
+            assert!(backend.written() == before, "nothing is written");
+            assert_eq!(store.beacon_finalized_checkpoint().epoch, 0);
+        }
+
+        /// An epoch is stored as its first slot, and one whose first slot is
+        /// past `u64::MAX` has none: a checkpoint there is an error to store,
+        /// realized or not, and one read back from a damaged row fails the
+        /// check a resume and an import make, rather than wrapping to an early
+        /// slot or panicking whoever computes it.
+        #[test]
+        fn a_checkpoint_epoch_with_no_first_slot_is_an_error() {
+            let (backend, roots) = directory(2);
+            let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let last = u64::MAX / slots_per_epoch();
+            let at = |epoch| BeaconCheckpoint {
+                epoch,
+                root: roots[1],
+            };
+            let stored = Store::try_beacon_checkpoint_as_stored(at(last)).unwrap();
+            assert_eq!(stored.slot, last * slots_per_epoch());
+
+            let out_of_range = |err: &Error, epoch: u64| matches!(err, Error::CheckpointEpochOutOfRange { epoch: named } if *named == epoch);
+            for epoch in [last + 1, u64::MAX] {
+                let err = Store::try_beacon_checkpoint_as_stored(at(epoch)).unwrap_err();
+                assert!(out_of_range(&err, epoch), "{err}");
+                let moved = Some(at(epoch));
+                for moves in [
+                    CheckpointMoves {
+                        justified: moved,
+                        ..Default::default()
+                    },
+                    CheckpointMoves {
+                        finalized: moved,
+                        ..Default::default()
+                    },
+                    CheckpointMoves {
+                        unrealized_justified: moved,
+                        ..Default::default()
+                    },
+                    CheckpointMoves {
+                        unrealized_finalized: moved,
+                        ..Default::default()
+                    },
+                ] {
+                    let err = store.plan_checkpoint_moves(moves).unwrap_err();
+                    assert!(out_of_range(&err, epoch), "{moves:?}: {err}");
+                }
+                for (justified, finalized) in [(moved, None), (None, moved)] {
+                    let whole = (
+                        store.beacon_unrealized_justified_checkpoint(),
+                        store.beacon_unrealized_finalized_checkpoint(),
+                    );
+                    store.verify_fork_choice_metadata().expect("whole");
+                    store.set_beacon_unrealized_checkpoints(justified, finalized);
+                    let err = store.verify_fork_choice_metadata().unwrap_err();
+                    assert!(out_of_range(&err, epoch), "{err}");
+                    store.set_beacon_unrealized_checkpoints(Some(whole.0), Some(whole.1));
+                }
+            }
+        }
+    }
+
+    /// A damaged directory: rows cut short, missing, of the other chain or
+    /// linked to themselves, and a backend that fails its reads. What a resume
+    /// and fork choice read of it is an error for the caller to refuse on,
+    /// never a panic, and nothing is written on the way to it.
+    mod damaged_rows {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        /// An in-memory backend that counts the write batches begun on it and
+        /// can be told to fail every read, or every commit.
+        #[derive(Default)]
+        pub(super) struct Watched {
+            inner: InMemoryBackend,
+            refuses_reads: AtomicBool,
+            pub(super) refuses_commits: AtomicBool,
+            batches: AtomicUsize,
+        }
+
+        /// A batch the backend refuses once it is whole, as one a crash cuts
+        /// off before its commit.
+        struct RefusedCommit(Box<dyn StorageWriteBatch>);
+
+        impl StorageWriteBatch for RefusedCommit {
+            fn put_batch(
+                &mut self,
+                table: Table,
+                batch: Vec<(Vec<u8>, Vec<u8>)>,
+            ) -> std::result::Result<(), crate::api::Error> {
+                self.0.put_batch(table, batch)
+            }
+
+            fn delete_batch(
+                &mut self,
+                table: Table,
+                keys: Vec<Vec<u8>>,
+            ) -> std::result::Result<(), crate::api::Error> {
+                self.0.delete_batch(table, keys)
+            }
+
+            fn delete_range(
+                &mut self,
+                table: Table,
+                from: &[u8],
+                to: &[u8],
+            ) -> std::result::Result<(), crate::api::Error> {
+                self.0.delete_range(table, from, to)
+            }
+
+            fn commit(self: Box<Self>) -> std::result::Result<(), crate::api::Error> {
+                Err("the backend refuses commits".into())
+            }
+        }
+
+        impl StorageBackend for Watched {
+            fn begin_read(
+                &self,
+            ) -> std::result::Result<Box<dyn StorageReadView + '_>, crate::api::Error> {
+                if self.refuses_reads.load(Ordering::Acquire) {
+                    return Err("the backend refuses reads".into());
+                }
+                self.inner.begin_read()
+            }
+
+            fn begin_write(
+                &self,
+            ) -> std::result::Result<Box<dyn StorageWriteBatch + 'static>, crate::api::Error>
+            {
+                self.batches.fetch_add(1, Ordering::AcqRel);
+                let batch = self.inner.begin_write()?;
+                Ok(if self.refuses_commits.load(Ordering::Acquire) {
+                    Box::new(RefusedCommit(batch))
+                } else {
+                    batch
+                })
+            }
+        }
+
+        impl Watched {
+            /// Writes `rows` to `table`, or deletes the ones with no value,
+            /// past the count.
+            pub(super) fn damage(&self, table: Table, rows: Vec<(Vec<u8>, Option<Vec<u8>>)>) {
+                let mut batch = self.inner.begin_write().unwrap();
+                for (key, value) in rows {
+                    match value {
+                        Some(value) => batch.put_batch(table, vec![(key, value)]).unwrap(),
+                        None => batch.delete_batch(table, vec![key]).unwrap(),
+                    }
+                }
+                batch.commit().unwrap();
+            }
+
+            pub(super) fn row(&self, table: Table, key: &[u8]) -> Option<Vec<u8>> {
+                self.inner.begin_read().unwrap().get(table, key).unwrap()
+            }
+
+            /// The batches begun so far and every row of every table, to tell
+            /// that nothing was written since.
+            pub(super) fn written(&self) -> (usize, Vec<(Table, crate::api::Entry)>) {
+                let view = self.inner.begin_read().unwrap();
+                let rows = crate::api::ALL_TABLES
+                    .into_iter()
+                    .flat_map(|table| {
+                        view.prefix_iterator(table, &[])
+                            .unwrap()
+                            .map(|entry| (table, entry.unwrap()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                (self.batches.load(Ordering::Acquire), rows)
+            }
+
+            /// Cuts the row of the block `root` right after its slot: the slot
+            /// still reads, so its state rows are found, but the block does
+            /// not decode. Its `LiveChain` row goes, or the open, which decodes
+            /// every block of the live window, would refuse it first.
+            fn cut_block(&self, slot: u64, root: H256) {
+                let row = self.row(Table::BlockHeaders, &root.to_ssz()).unwrap();
+                assert_eq!(try_peek_beacon_block_slot(&row[..120]), Some(slot));
+                assert!(try_decode_beacon_block_value(&row[..120]).is_none());
+                self.damage(
+                    Table::BlockHeaders,
+                    vec![(root.to_ssz(), Some(row[..120].to_vec()))],
+                );
+                self.damage(
+                    Table::LiveChain,
+                    vec![(encode_slot_root_key(slot, &root), None)],
+                );
+            }
+
+            /// Deletes the state rows of the block `root`.
+            fn lose_state(&self, slot: u64, root: H256) {
+                let key = encode_slot_root_key(slot, &root);
+                for table in [Table::States, Table::StateDiffs] {
+                    self.damage(table, vec![(key.clone(), None)]);
+                }
+            }
+        }
+
+        /// `directory(4)`, reopened, and its header rows, by slot.
+        fn directory_and_headers() -> (Arc<Watched>, Store, Vec<H256>, Vec<Vec<u8>>) {
+            let (backend, roots) = directory(4);
+            let store = open(&backend);
+            let headers = roots
+                .iter()
+                .map(|root| {
+                    backend
+                        .row(Table::BeaconBlockHeaders, &root.to_ssz())
+                        .unwrap()
+                })
+                .collect();
+            (backend, store, roots, headers)
+        }
+
+        /// Every admitted block has its header in a row of its own, 112 bytes,
+        /// whose root is the block's. A walk reads that row alone, and one that
+        /// is another block's, has any field changed, or does not decode is a
+        /// corrupt block, never a link and never passed over for the whole
+        /// block, which is there and is right.
+        #[test]
+        fn a_header_that_is_not_its_blocks_is_corrupt() {
+            let (backend, store, roots, headers) = directory_and_headers();
+            for (slot, root) in roots.iter().enumerate().skip(1) {
+                assert_eq!(headers[slot].len(), 112);
+                let found = store.try_beacon_header_verified(root).unwrap().unwrap();
+                assert!(found.has_row);
+                assert_eq!(found.header.to_ssz(), headers[slot]);
+                let entry = Some((slot as u64, roots[slot - 1]));
+                assert_eq!(store.try_block_entry_verified(root).unwrap(), entry);
+                let block = store.try_block_row_verified(root).unwrap();
+                assert_eq!(block, Some(found.header));
+            }
+            let absent = H256::repeat_byte(0xee);
+            assert_eq!(store.try_block_entry_verified(&absent).unwrap(), None);
+            assert_eq!(store.try_block_row_verified(&absent).unwrap(), None);
+
+            let mut damages = vec![headers[2].clone(), headers[3][..111].to_vec(), Vec::new()];
+            // One bit of each field: the slot, the proposer, the parent, the
+            // state root and the body root.
+            for at in [0, 8, 16, 48, 80] {
+                let mut changed = headers[3].clone();
+                changed[at] ^= 1;
+                damages.push(changed);
+            }
+            for damaged in damages {
+                let row = vec![(roots[3].to_ssz(), Some(damaged.clone()))];
+                backend.damage(Table::BeaconBlockHeaders, row);
+                let verified = refusal(store.try_block_entry_verified(&roots[3]), "damaged");
+                assert!(is_corrupt_block(&verified, roots[3]), "{damaged:?}");
+                assert!(store.try_block_row_verified(&roots[3]).unwrap().is_some());
+            }
+        }
+
+        /// A directory written before headers had rows verifies the same chain
+        /// by its whole blocks: a block row that decodes but holds another block
+        /// than its key names, or the block with one field changed, reads as
+        /// that block to a reader that takes the key's word, and is corrupt to
+        /// one that hashes it, the head's own fields kept in memory included.
+        /// The header rows a resume found missing are written with the rest of
+        /// it, and are what the next walk reads.
+        #[test]
+        fn a_block_stored_under_anothers_root_does_not_verify() {
+            let (backend, mut store, roots, headers) = directory_and_headers();
+            let rows = roots.iter().map(|root| (root.to_ssz(), None)).collect();
+            backend.damage(Table::BeaconBlockHeaders, rows);
+            let mut missing = HashMap::new();
+            for (slot, root) in roots.iter().enumerate().skip(1) {
+                let found = store.try_beacon_header_verified(root).unwrap().unwrap();
+                assert!(!found.has_row);
+                assert_eq!(found.header.to_ssz(), headers[slot]);
+                missing.insert(*root, found.header);
+                let entry = Some((slot as u64, roots[slot - 1]));
+                assert_eq!(store.try_block_entry_verified(root).unwrap(), entry);
+                assert_eq!(store.try_block_entry(root).unwrap(), entry);
+            }
+
+            assert_eq!(store.beacon_head(), Some((4, roots[4])), "kept in memory");
+            let whole: Vec<_> = roots
+                .iter()
+                .map(|root| backend.row(Table::BlockHeaders, &root.to_ssz()))
+                .collect();
+            // Its slot and parent are the block's own: only the root tells.
+            let mut changed = beacon_test_block(3, roots[2]);
+            let SignedBeaconBlock::Phase0(inner) = &mut changed else {
+                unreachable!("a phase0 test block");
+            };
+            inner.message.proposer_index += 1;
+            let changed = encode_beacon_block_value(&changed);
+            for (slot, row, entry) in [
+                (2, whole[1].clone(), (1, roots[0])),
+                (3, Some(changed), (3, roots[2])),
+                (4, whole[1].clone(), (4, roots[3])),
+            ] {
+                let root = roots[slot];
+                backend.damage(Table::BlockHeaders, vec![(root.to_ssz(), row)]);
+                assert_eq!(store.try_block_entry(&root).unwrap(), Some(entry));
+                for refused in [
+                    refusal(store.try_block_entry_verified(&root), "by its block"),
+                    refusal(store.try_block_row_verified(&root), "the block itself"),
+                ] {
+                    assert!(is_corrupt_block(&refused, root), "{refused:?}");
+                }
+                let restored = vec![(root.to_ssz(), whole[slot].clone())];
+                backend.damage(Table::BlockHeaders, restored);
+            }
+
+            let (before, _) = backend.written();
+            let plan = store.plan_head_repair().unwrap();
+            let rows = WeakSubjectivityRows {
+                headers: missing,
+                ..Default::default()
+            };
+            store
+                .commit_resumed_state(DeferredRows::default(), None, plan, roots[4], rows)
+                .unwrap();
+            assert_eq!(backend.written().0, before + 1, "one batch");
+            for (slot, root) in roots.iter().enumerate().skip(1) {
+                let row = backend.row(Table::BeaconBlockHeaders, &root.to_ssz());
+                assert_eq!(row.as_ref(), Some(&headers[slot]));
+            }
+        }
+
+        /// A stop can leave a block admitted to fork choice and its state never
+        /// stored, on any branch. Each such block leaves fork choice with the
+        /// head repair, in one batch, the recorded head where it was when it has
+        /// its own state, or rewound when it is one of them, and no ancestry
+        /// settled through its row is answered again. A block without a
+        /// state under one that has its own did have one stored: that is damage,
+        /// and both stay. A justified block with no state cannot be dropped.
+        #[test]
+        fn blocks_the_state_writer_never_got_to_leave_fork_choice() {
+            for head_is_stateless in [false, true] {
+                // 0 -> 1 -> 2 -> 3 -> 4 (head) -> 5 -> 6, and 2 -> 7 -> 8.
+                let (backend, roots) = directory(4);
+                let mut store = open(&backend);
+                let r5 = add_block(&mut store, 5, roots[4]);
+                let r6 = add_block(&mut store, 6, r5);
+                let r7 = add_block(&mut store, 7, roots[2]);
+                let r8 = add_block(&mut store, 8, r7);
+                drop(store);
+                for (slot, root) in [(5, r5), (6, r6), (8, r8)] {
+                    backend.lose_state(slot, root);
+                }
+                // Damage: its children 3 and 7 have theirs.
+                backend.lose_state(2, roots[2]);
+                let (head, mut dropped) = if head_is_stateless {
+                    backend.lose_state(4, roots[4]);
+                    (roots[3], vec![roots[4]])
+                } else {
+                    (roots[4], vec![])
+                };
+                dropped.extend([r8, r6, r5]);
+
+                let mut store = open(&backend);
+                let before = backend.written();
+                let plan = store.plan_head_repair().unwrap();
+                assert!(backend.written() == before, "planning writes nothing");
+                assert_eq!(plan.head(), head);
+                assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), dropped);
+                let rows = WeakSubjectivityRows::default();
+                let ask = |store: &Store, judged| {
+                    store.settled_finalized_ancestry(Default::default(), r8, || judged)
+                };
+                assert_eq!(ask(&store, Some(true)), Some(true));
+                store
+                    .commit_resumed_state(DeferredRows::default(), None, plan, head, rows)
+                    .unwrap();
+                assert_eq!(ask(&store, None), None, "no verdict outlives its row");
+                assert_eq!(backend.written().0, before.0 + 1, "one batch");
+                drop(store);
+
+                let store = open(&backend);
+                assert_eq!(store.head().unwrap(), head);
+                let index = store.block_index();
+                assert!(dropped.iter().all(|root| !index.contains_key(root)));
+                assert_eq!(index.len(), 9 - dropped.len());
+                let plan = store.plan_head_repair().unwrap();
+                assert_eq!(plan.dropped_roots().count(), 0, "nothing left to drop");
+            }
+
+            let (backend, roots) = directory(3);
+            let mut store = open(&backend);
+            let justified = Checkpoint {
+                root: add_block(&mut store, 4, roots[2]),
+                slot: 4,
+            };
+            store
+                .update_checkpoints(ForkCheckpoints::new(roots[3], Some(justified), None))
+                .unwrap();
+            drop(store);
+            backend.lose_state(4, justified.root);
+            let planned = refusal(open(&backend).plan_head_repair(), "justified");
+            assert!(
+                matches!(planned, Error::AnchorStateLost { checkpoint } if checkpoint == justified),
+                "{planned:?}"
+            );
+        }
+
+        /// A custody count is bounded by the network's custody groups, and a
+        /// node always samples some: a count past them, or a record of none, is
+        /// a damaged row, not a set to settle. Every count in between reads.
+        #[test]
+        fn a_custody_count_outside_the_networks_groups_is_corrupt() {
+            let (backend, _) = directory(1);
+            let store = Store::from_db_state(backend).unwrap().unwrap();
+            let record = |group_count| CustodyRecord {
+                group_count,
+                since_slot: 7,
+            };
+            for count in [1, 8, NUMBER_OF_CUSTODY_GROUPS] {
+                store.set_metadata(KEY_VALIDATOR_CUSTODY_COUNT, &count);
+                assert_eq!(store.try_validator_custody_count().unwrap(), Some(count));
+                store.set_custody_record(record(count));
+                assert_eq!(store.custody_record().unwrap(), Some(record(count)));
+            }
+            for count in [NUMBER_OF_CUSTODY_GROUPS + 1, u64::MAX] {
+                store.set_metadata(KEY_VALIDATOR_CUSTODY_COUNT, &count);
+                let read = store.try_validator_custody_count();
+                assert!(
+                    matches!(read, Err(Error::CorruptMetadata("validator_custody_count"))),
+                    "{count}: {read:?}"
+                );
+            }
+            for count in [0, NUMBER_OF_CUSTODY_GROUPS + 1, u64::MAX] {
+                store.set_custody_record(record(count));
+                let read = store.custody_record();
+                assert!(
+                    matches!(read, Err(Error::CorruptMetadata("custodied_group_count"))),
+                    "{count}: {read:?}"
+                );
+            }
+        }
+
+        /// A beacon directory holding a chain of one block a slot from 0 to
+        /// `last`, its head the last one and nothing finalized past the
+        /// anchor, with each block's root at its slot's index.
+        pub(super) fn directory(last: u64) -> (Arc<Watched>, Vec<H256>) {
+            let backend = Arc::new(Watched::default());
+            let anchor_block = beacon_test_block(0, H256::ZERO);
+            let anchor = anchor_block.message_hash_tree_root();
+            let at_anchor = Checkpoint {
+                root: anchor,
+                slot: 0,
+            };
+            let config = Config::mainnet();
+            let mut store = Store::init_beacon(backend.clone(), 0, config, anchor, at_anchor, 0);
+            store.insert_signed_block(anchor, anchor_block).unwrap();
+            let state = beacon_test_state_with_parent(0, H256::ZERO);
+            store.insert_state(anchor, state).unwrap();
+            store.index_beacon_anchor(anchor).unwrap();
+            let mut roots = vec![anchor];
+            for slot in 1..=last {
+                let parent = roots[slot as usize - 1];
+                roots.push(add_block(&mut store, slot, parent));
+            }
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(roots[last as usize]))
+                .unwrap();
+            (backend, roots)
+        }
+
+        /// Adds a block and its state to `store`, as an import does.
+        fn add_block(store: &mut Store, slot: u64, parent: H256) -> H256 {
+            let block = beacon_test_block(slot, parent);
+            let root = block.message_hash_tree_root();
+            store.insert_signed_block(root, block).unwrap();
+            store
+                .insert_state(root, beacon_test_state_with_parent(slot, parent))
+                .unwrap();
+            root
+        }
+
+        fn open(backend: &Arc<Watched>) -> Store {
+            Store::from_db_state(backend.clone()).unwrap().unwrap()
+        }
+
+        /// The error `result` holds; `case` names a success.
+        fn refusal<T>(result: Result<T, Error>, case: &str) -> Error {
+            match result {
+                Ok(_) => panic!("{case}: not refused"),
+                Err(err) => err,
+            }
+        }
+
+        fn is_corrupt_block(err: &Error, root: H256) -> bool {
+            matches!(err, Error::CorruptBlock(corrupt) if *corrupt == root)
+        }
+
+        fn is_corrupt_state(err: &Error, root: H256) -> bool {
+            let Error::StateRebuild(inner) = err else {
+                return false;
+            };
+            matches!(**inner, Error::CorruptState { root: corrupt, .. } if corrupt == root)
+        }
+
+        /// Opening a directory reads its format version, its chain tag, the
+        /// slot it begins at and its config before anything can judge it. One
+        /// that does not decode, one every directory is created with that is
+        /// gone, and a backend that fails the first read each fail the open,
+        /// naming the row, with nothing written. A backend that holds none of
+        /// them is a new directory, and one that has only lost its config is
+        /// not.
+        #[test]
+        fn a_damaged_metadata_row_fails_the_open() {
+            let malformed = || Some(vec![0xab, 0xcd, 0xef]);
+            let mut damages = vec![
+                (KEY_DB_VERSION, malformed()),
+                (KEY_CHAIN, malformed()),
+                (KEY_CHAIN, None),
+                (KEY_ANCHOR_SLOT, malformed()),
+                (KEY_ANCHOR_SLOT, None),
+                (KEY_CONFIG, malformed()),
+                (KEY_CONFIG, None),
+            ];
+            damages.extend(CONFIG_ROWS.iter().map(|row| (row.key, malformed())));
+            for (key, value) in damages {
+                let name = metadata_name(key);
+                let case = format!("{name}: {value:?}");
+                let missing = value.is_none();
+                let (backend, _) = directory(2);
+                assert!(backend.row(Table::Metadata, key).is_some(), "{case}");
+                backend.damage(Table::Metadata, vec![(key.to_vec(), value)]);
+                let before = backend.written();
+                for opened in [
+                    Store::from_db_state(backend.clone()).map(|store| store.is_some()),
+                    Store::from_db_state_deferred(backend.clone()).map(|store| store.is_some()),
+                ] {
+                    let err = refusal(opened, &case);
+                    let named = match &err {
+                        Error::MissingMetadata(row) if missing => *row,
+                        Error::CorruptMetadata(row) if !missing => *row,
+                        _ => panic!("{case}: {err:?}"),
+                    };
+                    assert_eq!(named, name, "{case}");
+                }
+                assert!(backend.written() == before, "{case}: nothing is written");
+            }
+
+            let new = Arc::new(Watched::default());
+            assert!(Store::from_db_state(new.clone()).unwrap().is_none());
+            // A node key or an ENR says nothing of a chain.
+            let enr = (KEY_LOCAL_ENR.to_vec(), Some(vec![1]));
+            new.damage(Table::Metadata, vec![enr]);
+            assert!(Store::from_db_state(new).unwrap().is_none());
+
+            let (backend, _) = directory(2);
+            let before = backend.written();
+            backend.refuses_reads.store(true, Ordering::Release);
+            let opened = Store::from_db_state_deferred(backend.clone());
+            let err = refusal(opened.map(|store| store.is_some()), "a failed read");
+            assert!(matches!(err, Error::Storage(_)), "{err:?}");
+            assert!(backend.written() == before);
+        }
+
+        /// The store clock, the head and the four checkpoints are the metadata
+        /// rows fork choice and block import run on. Each reader they and a
+        /// resume use is an error on a row that does not decode or is gone,
+        /// naming it, and on a backend that fails the read, and so is the
+        /// check a resume and an import make of all six.
+        #[test]
+        fn a_damaged_fork_choice_row_is_an_error_to_its_reader() {
+            type Reader = fn(&Store) -> Result<(), Error>;
+            let readers: [(&'static [u8], Reader); 7] = [
+                (KEY_TIME, |store| store.try_ms_since_genesis().map(|_| ())),
+                (KEY_TIME, |store| store.try_current_slot().map(|_| ())),
+                (KEY_HEAD, |store| store.head().map(|_| ())),
+                (KEY_LATEST_JUSTIFIED, |store| {
+                    store.try_beacon_justified_checkpoint().map(|_| ())
+                }),
+                (KEY_LATEST_FINALIZED, |store| {
+                    store.try_beacon_finalized_checkpoint().map(|_| ())
+                }),
+                (KEY_BEACON_UNREALIZED_JUSTIFIED, |store| {
+                    store
+                        .try_beacon_unrealized_justified_checkpoint()
+                        .map(|_| ())
+                }),
+                (KEY_BEACON_UNREALIZED_FINALIZED, |store| {
+                    store
+                        .try_beacon_unrealized_finalized_checkpoint()
+                        .map(|_| ())
+                }),
+            ];
+            let (whole, _) = directory(2);
+            open(&whole).verify_fork_choice_metadata().unwrap();
+            for (key, reader) in readers {
+                let name = metadata_name(key);
+                for value in [Some(vec![0xab, 0xcd]), None] {
+                    let case = format!("{name}: {value:?}");
+                    let missing = value.is_none();
+                    let (backend, _) = directory(2);
+                    let store = open(&backend);
+                    reader(&store).expect("a whole row reads");
+                    backend.damage(Table::Metadata, vec![(key.to_vec(), value)]);
+                    let before = backend.written();
+                    for refused in [reader(&store), store.verify_fork_choice_metadata()] {
+                        let err = refusal(refused, &case);
+                        let named = match &err {
+                            Error::MissingMetadata(row) if missing => *row,
+                            Error::CorruptMetadata(row) if !missing => *row,
+                            _ => panic!("{case}: {err:?}"),
+                        };
+                        assert_eq!(named, name, "{case}");
+                    }
+                    assert!(backend.written() == before, "{case}");
+
+                    backend.refuses_reads.store(true, Ordering::Release);
+                    let err = refusal(reader(&store), &case);
+                    assert!(matches!(err, Error::Storage(_)), "{case}: {err:?}");
+                }
+            }
+        }
+
+        /// The head repair walks block rows down from a head whose state was
+        /// lost: the recorded head's own, then its ancestors'. One there that
+        /// names its slot but does not decode fails the plan, and the repair,
+        /// naming the block, with nothing written.
+        #[test]
+        fn a_head_repair_over_a_damaged_block_row_is_an_error() {
+            for damaged in [5usize, 4] {
+                let (backend, roots) = directory(5);
+                for (slot, root) in (0..).zip(&roots).skip(damaged) {
+                    backend.lose_state(slot, *root);
+                }
+                backend.cut_block(damaged as u64, roots[damaged]);
+                let before = backend.written();
+                let (mut store, _) = Store::from_db_state_deferred(backend.clone())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(store.head().unwrap(), roots[5]);
+                assert!(!store.has_state(&roots[damaged]).unwrap());
+
+                let case = format!("the block at slot {damaged}");
+                let planned = refusal(store.plan_head_repair(), &case);
+                assert!(is_corrupt_block(&planned, roots[damaged]), "{planned:?}");
+                let repaired = refusal(store.repair_head(), &case);
+                assert!(is_corrupt_block(&repaired, roots[damaged]), "{repaired:?}");
+                assert!(backend.written() == before, "{case}: nothing is written");
+            }
+        }
+
+        /// A head move, and the commit of a resume, first walk both branches
+        /// down to where they meet to find the canonical index's change. A
+        /// block row on either that names its slot but does not decode fails
+        /// both, naming the block, with nothing written.
+        #[test]
+        fn a_canonical_index_change_over_a_damaged_block_row_is_an_error() {
+            for on_the_old_branch in [true, false] {
+                let (backend, roots) = directory(5);
+                let mut store = open(&backend);
+                let below = add_block(&mut store, 6, roots[2]);
+                let tip = add_block(&mut store, 7, below);
+                drop(store);
+                let (slot, damaged) = if on_the_old_branch {
+                    (4, roots[4])
+                } else {
+                    (6, below)
+                };
+                backend.cut_block(slot, damaged);
+                let before = backend.written();
+                let (mut store, deferred) = Store::from_db_state_deferred(backend.clone())
+                    .unwrap()
+                    .unwrap();
+                let plan = store.plan_head_repair().unwrap();
+                assert_eq!(plan.head(), roots[5], "the head needs no repair");
+
+                let case = format!("the block at slot {slot}");
+                let committed = store.commit_resumed_state(
+                    deferred,
+                    None,
+                    plan,
+                    tip,
+                    WeakSubjectivityRows::default(),
+                );
+                let committed = refusal(committed, &case);
+                assert!(is_corrupt_block(&committed, damaged), "{committed:?}");
+                let moved = store.update_checkpoints(ForkCheckpoints::head_only(tip));
+                let moved = refusal(moved, &case);
+                assert!(is_corrupt_block(&moved, damaged), "{moved:?}");
+                assert!(backend.written() == before, "{case}: nothing is written");
+            }
+
+            // A whole block under the wrong root, its own child's: its parent
+            // is then the block it was read as, and the walk would never leave.
+            let (backend, roots) = directory(3);
+            let mut store = open(&backend);
+            let tip = add_block(&mut store, 4, roots[1]);
+            drop(store);
+            let mut store = open(&backend);
+            let mut looped = vec![ForkName::Phase0.selector()];
+            looped.extend(beacon_test_block(3, roots[2]).to_ssz());
+            backend.damage(Table::BlockHeaders, vec![(roots[2].to_ssz(), Some(looped))]);
+            let moved = store.update_checkpoints(ForkCheckpoints::head_only(tip));
+            let moved = refusal(moved, "a block that is its own parent");
+            assert!(is_corrupt_block(&moved, roots[3]), "{moved:?}");
+            assert_eq!(store.head().unwrap(), roots[3]);
+        }
+
+        /// A beacon directory never holds a lean block or a lean state, and
+        /// neither has an answer to what beacon readers ask. A whole one, under
+        /// the lean tag, is a corrupt row: the block in the live window fails
+        /// the open that restores the window, and one below it, or a state,
+        /// its reader.
+        #[test]
+        fn a_lean_row_in_a_beacon_directory_is_corrupt() {
+            let lean_block = |slot: u64, parent: H256| {
+                let block = signed_block(slot, parent);
+                [vec![ForkName::Lean.selector()], block.to_ssz()].concat()
+            };
+            let (backend, roots) = directory(3);
+            let whole = open(&backend);
+            let key = encode_slot_root_key(3, &roots[3]);
+            let lean_state = encode_state_value(&BeaconState::Lean(State::from_genesis(7, vec![])));
+            backend.damage(Table::StateDiffs, vec![(key.clone(), None)]);
+            backend.damage(Table::States, vec![(key, Some(lean_state))]);
+            whole.uncache_state(CacheKey::BlockState(roots[3]));
+            let err = refusal(whole.get_state(&roots[3]), "a lean state");
+            assert!(is_corrupt_state(&err, roots[3]), "{err:?}");
+            assert!(err.to_string().contains("a lean state"), "{err}");
+
+            let row = (roots[2].to_ssz(), Some(lean_block(2, roots[1])));
+            backend.damage(Table::BlockHeaders, vec![row]);
+            let before = backend.written();
+            for read in [
+                whole.get_signed_block(&roots[2]).map(|_| ()),
+                whole.try_block_entry(&roots[2]).map(|_| ()),
+                whole.stored_block_slot(&roots[2]).map(|_| ()),
+                Store::from_db_state(backend.clone()).map(|_| ()),
+                Store::from_db_state_deferred(backend.clone()).map(|_| ()),
+            ] {
+                let err = refusal(read, "a lean block");
+                assert!(is_corrupt_block(&err, roots[2]), "{err:?}");
+            }
+            assert!(backend.written() == before, "nothing is written");
+        }
+
+        /// Every walk over the block index follows parents down to a slot, so
+        /// a row whose parent is not below it would have one never end:
+        /// a block that names itself, or one at its own slot or above, as its
+        /// parent. The index a resume and fork choice read refuses each.
+        #[test]
+        fn a_live_chain_row_that_is_not_above_its_parent_fails_the_index() {
+            for parent in [2usize, 3] {
+                let (backend, roots) = directory(3);
+                let store = open(&backend);
+                let index = store.try_block_index().unwrap();
+                assert_eq!(index.get(&roots[2]), Some(&(2, roots[1])));
+                let key = encode_slot_root_key(2, &roots[2]);
+                let row = (key, Some(roots[parent].to_ssz()));
+                backend.damage(Table::LiveChain, vec![row]);
+                let err = refusal(store.try_block_index(), "a parent not below its child");
+                assert!(matches!(err, Error::CorruptIndex(_)), "{err:?}");
+            }
+        }
+
+        /// A state diff names the snapshot it is taken against, always an
+        /// ancestor's. One that names its own state would be followed forever,
+        /// so the read fails on a base that is not below it.
+        #[test]
+        fn a_state_diff_based_on_itself_is_corrupt() {
+            let (backend, roots) = directory(3);
+            let key = encode_slot_root_key(3, &roots[3]);
+            assert!(backend.row(Table::StateDiffs, &key).is_some());
+            let looped = crate::beacon_state_delta::frame(roots[3], 3, 1, &[]);
+            backend.damage(Table::StateDiffs, vec![(key, Some(looped))]);
+            let store = open(&backend);
+            let err = refusal(store.get_state(&roots[3]), "a diff based on itself");
+            assert!(is_corrupt_state(&err, roots[3]), "{err:?}");
+        }
+
+        /// A state is stored as a diff against its parent's snapshot, which the
+        /// writer finds through the parent's rows. With one of those damaged
+        /// after an import read them, the state is stored whole instead, rather
+        /// than taking the writer thread and every later import down, and it and
+        /// its own child read back.
+        #[test]
+        fn a_state_whose_base_does_not_read_is_stored_whole() {
+            for damaged in ["block", "diff", "snapshot"] {
+                let (backend, roots) = directory(3);
+                let mut store = open(&backend);
+                let diff = encode_slot_root_key(3, &roots[3]);
+                let snapshot = encode_slot_root_key(0, &roots[0]);
+                let (table, key, value) = match damaged {
+                    "block" => (Table::BlockHeaders, roots[3].to_ssz(), Some(vec![0; 9])),
+                    "diff" => (Table::StateDiffs, diff, Some(vec![0; 9])),
+                    _ => (Table::States, snapshot, None),
+                };
+                assert!(backend.row(table, &key).is_some(), "{damaged}");
+                backend.damage(table, vec![(key, value)]);
+                let child = add_block(&mut store, 4, roots[3]);
+                let grandchild = add_block(&mut store, 5, child);
+                store.state_writer.flush();
+                for (slot, root, whole) in [(4, child, true), (5, grandchild, false)] {
+                    let key = encode_slot_root_key(slot, &root);
+                    let stored = backend.row(Table::States, &key).is_some();
+                    assert_eq!(stored, whole, "{damaged}: slot {slot}");
+                    store.uncache_state(CacheKey::BlockState(root));
+                    let state = store.get_state(&root).unwrap().expect("stored");
+                    assert_eq!(state.slot(), slot, "{damaged}");
+                }
+            }
+        }
+
+        /// Finality moves only once the finalized block's own slot reads, since
+        /// the prune that follows keeps from it: a block row that cannot name
+        /// it fails the update with nothing written. A row the prune itself
+        /// cannot read leaves the rows it would drop, and the checkpoints
+        /// where the update put them.
+        #[test]
+        fn finality_over_a_damaged_row_moves_whole_or_not_at_all() {
+            let finalized = |roots: &[H256]| {
+                let checkpoint = Checkpoint {
+                    root: roots[3],
+                    slot: 3,
+                };
+                ForkCheckpoints::new(roots[5], None, Some(checkpoint))
+            };
+            let (backend, roots) = directory(5);
+            let mut store = open(&backend);
+            let cut = (roots[3].to_ssz(), Some(vec![0; 9]));
+            backend.damage(Table::BlockHeaders, vec![cut]);
+            let before = backend.written();
+            let err = refusal(store.update_checkpoints(finalized(&roots)), "no slot");
+            assert!(is_corrupt_block(&err, roots[3]), "{err:?}");
+            assert!(backend.written() == before, "nothing is written");
+
+            for table in [Table::LiveChain, Table::BeaconUnrealizedJustifications] {
+                let (backend, roots) = directory(5);
+                let mut store = open(&backend);
+                let key = [0, 0, 1].to_vec();
+                backend.damage(table, vec![(key.clone(), Some(vec![0xab]))]);
+                store.update_checkpoints(finalized(&roots)).unwrap();
+                assert_eq!(store.latest_finalized().unwrap().slot, 3, "{table:?}");
+                assert_eq!(store.head().unwrap(), roots[5], "{table:?}");
+                assert!(backend.row(table, &key).is_some(), "{table:?}");
+            }
+        }
+
+        /// The rows a start reads for the custody set it runs with are errors
+        /// when they do not decode. The last confirmed root is only a hint: one
+        /// that does not decode reads as none kept, and the rule starts from
+        /// finality.
+        #[test]
+        fn a_damaged_custody_row_is_an_error_and_a_damaged_restart_root_is_none() {
+            let (backend, roots) = directory(2);
+            let store = open(&backend);
+            let record = CustodyRecord {
+                group_count: 8,
+                since_slot: 3,
+            };
+            store.set_custody_record(record);
+            store.raise_validator_custody_count(8);
+            assert_eq!(store.custody_record().unwrap(), Some(record));
+            assert_eq!(store.try_validator_custody_count().unwrap(), Some(8));
+            for key in [KEY_CUSTODIED_GROUP_COUNT, KEY_CUSTODY_SINCE_SLOT] {
+                let whole = backend.row(Table::Metadata, key);
+                let cut = Some(vec![0xab, 0xcd]);
+                backend.damage(Table::Metadata, vec![(key.to_vec(), cut)]);
+                let err = refusal(store.custody_record(), "a custody row");
+                assert!(
+                    matches!(err, Error::CorruptMetadata(row) if row == metadata_name(key)),
+                    "{err:?}"
+                );
+                backend.damage(Table::Metadata, vec![(key.to_vec(), None)]);
+                let err = refusal(store.custody_record(), "half a custody record");
+                assert!(
+                    matches!(err, Error::MissingMetadata(row) if row == metadata_name(key)),
+                    "{err:?}"
+                );
+                backend.damage(Table::Metadata, vec![(key.to_vec(), whole)]);
+            }
+            let cut = Some(vec![0xab, 0xcd]);
+            let count = (KEY_VALIDATOR_CUSTODY_COUNT.to_vec(), cut.clone());
+            backend.damage(Table::Metadata, vec![count]);
+            let err = refusal(store.try_validator_custody_count(), "the custody count");
+            assert!(matches!(err, Error::CorruptMetadata(_)), "{err:?}");
+
+            let root = (
+                KEY_BEACON_FAST_CONFIRMED_ROOT.to_vec(),
+                Some(roots[1].to_ssz()),
+            );
+            backend.damage(Table::Metadata, vec![root]);
+            assert_eq!(
+                open(&backend).fast_confirmation_restart_root(),
+                Some(roots[1])
+            );
+            let root = (KEY_BEACON_FAST_CONFIRMED_ROOT.to_vec(), cut);
+            backend.damage(Table::Metadata, vec![root]);
+            assert_eq!(open(&backend).fast_confirmation_restart_root(), None);
+        }
     }
 }

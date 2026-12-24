@@ -1,0 +1,14 @@
+# Planted bug: a resume judges the justified checkpoint alone, not the unrealized ones its next epoch realizes
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_resumed_directory_holds_an_unfinalized_checkpoint_it_does_not_contradict
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1479,6 +1479,7 @@ fn judge_resumed_checkpoint(
+     // block is known.
+     let reached = fork_choice_checkpoints
+         .iter()
++        .take(1)
+         .filter(|checkpoint| checkpoint.epoch >= trusted.epoch)
+         .map(|checkpoint| checkpoint.root)
+         .chain((head_slot >= first_slot).then_some(head_root));

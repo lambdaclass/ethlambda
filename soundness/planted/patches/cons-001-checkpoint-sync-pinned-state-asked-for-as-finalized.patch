@@ -1,0 +1,15 @@
+# Planted bug: a pinned node asks its provider for whatever is finalized now, not for the pinned state
+# Invariant: CONS-001
+# Expect: checkpoint_sync::anchor_envelope_tests::a_trusted_checkpoint_is_asked_for_by_its_slot
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -760,7 +760,7 @@ async fn fetch_beacon_anchor_state(
+     // is then refused as another checkpoint's.
+     let first_slot =
+         checkpoint.and_then(|trusted| trusted.epoch.checked_mul(preset::slots_per_epoch()));
+-    if let Some(slot) = first_slot {
++    if let Some(slot) = first_slot.filter(|_| false) {
+         let url = format!("{base_url}{}", beacon_state_path(slot));
+         match fetch_beacon_state(client, &url, config).await {
+             Err(CheckpointSyncError::Http(err)) if err.is_status() => info!(

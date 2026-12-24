@@ -1,0 +1,24 @@
+# Planted bug: restoring fork choice's window panics on a lean block row in a beacon directory
+# Invariant: CONS-001
+# Expect: tests::a_resume_over_a_lean_row_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1645,7 +1645,7 @@ fn encode_beacon_block_value(block: &SignedBeaconBlock) -> Vec<u8> {
+ /// lean block (its fork has no fork choice rules, so reading them panics).
+ pub(crate) fn try_decode_beacon_block_value(bytes: &[u8]) -> Option<SignedBeaconBlock> {
+     let (tag, ssz) = bytes.split_first()?;
+-    let fork = ForkName::from_selector(*tag).filter(|fork| *fork != ForkName::Lean)?;
++    let fork = ForkName::from_selector(*tag)?;
+     SignedBeaconBlock::from_ssz(fork, ssz).ok()
+ }
+ 
+@@ -7853,7 +7853,7 @@ impl Store {
+                 ) => false,
+                 // No beacon directory writes a lean block row, so one here is
+                 // as corrupt as a row that does not decode.
+-                Some(ForkName::Lean) => return Err(Error::CorruptBlock(root)),
++                Some(ForkName::Lean) => unreachable!("lean block row in a beacon directory"),
+                 // A LiveChain row with no block: nothing to seed.
+                 None => false,
+             };

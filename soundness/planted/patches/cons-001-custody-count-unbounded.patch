@@ -1,0 +1,15 @@
+# Planted bug: a custody count past the network's groups is settled on
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_custody_count_outside_the_networks_groups_is_corrupt
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -9855,7 +9855,7 @@ impl Store {
+     /// nothing has read it back from.
+     pub fn try_validator_custody_count(&self) -> Result<Option<u64>, Error> {
+         let count = self.read_optional_metadata(KEY_VALIDATOR_CUSTODY_COUNT)?;
+-        if count.is_some_and(|count: u64| count > NUMBER_OF_CUSTODY_GROUPS) {
++        if count.is_some_and(|count: u64| count == u64::MAX) {
+             return Err(Error::CorruptMetadata(metadata_name(
+                 KEY_VALIDATOR_CUSTODY_COUNT,
+             )));

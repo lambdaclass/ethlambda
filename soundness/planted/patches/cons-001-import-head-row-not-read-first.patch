@@ -1,0 +1,14 @@
+# Planted bug: block import and a resume do not read the head row back with the clock and the checkpoints
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_metadata_row_that_does_not_read_fails_the_head_and_the_import
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5525,7 +5525,6 @@ impl Store {
+     /// first tick to find damaged.
+     pub fn verify_fork_choice_metadata(&self) -> Result<(), Error> {
+         self.time_ms()?;
+-        self.head()?;
+         for checkpoint in [
+             self.try_beacon_justified_checkpoint()?,
+             self.try_beacon_finalized_checkpoint()?,

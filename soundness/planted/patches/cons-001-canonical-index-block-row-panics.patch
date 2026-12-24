@@ -1,0 +1,15 @@
+# Planted bug: the canonical index change panics on a block row that does not decode
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_walks_meet_a_damaged_block_row_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4655,7 +4655,7 @@ impl Store {
+         // wants only a slot and a parent root, which both chains' header rows
+         // carry, so this diff is the same computation on either.
+         let entry = |root: H256| {
+-            self.try_block_entry(&root)?
++            self.block_entry(&root)
+                 .ok_or(Error::UnexpectedMissingBlockHeader(root))
+         };
+         let below = |slot: u64, root: H256, parent_root: H256| {

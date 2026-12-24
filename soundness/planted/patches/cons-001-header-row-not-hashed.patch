@@ -1,0 +1,17 @@
+# Planted bug: a header row is taken for the header of the block its key names without hashing it
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_header_that_is_not_its_blocks_is_corrupt
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5784,9 +5784,7 @@ impl Store {
+     pub fn try_beacon_header_verified(&self, root: &H256) -> Result<Option<VerifiedHeader>, Error> {
+         let view = self.backend.begin_read()?;
+         let row = view.read_with(Table::BeaconBlockHeaders, &root.0, |bytes| {
+-            BeaconBlockHeader::from_ssz_bytes(bytes)
+-                .ok()
+-                .filter(|header| header.hash_tree_root() == *root)
++            BeaconBlockHeader::from_ssz_bytes(bytes).ok()
+         })?;
+         if let Some(header) = row {
+             let header = header.ok_or(Error::CorruptBlock(*root))?;

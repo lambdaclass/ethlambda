@@ -1,0 +1,20 @@
+# Planted bug: a state read back is held to the state root its own header claims
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1416,9 +1416,10 @@ pub fn verify_post_state(root: Root, state: &BeaconState, allow_advanced_slot: b
+         "state.slot == state.latest_block_header.slot",
+     )?;
+     let stored_state_root = state.latest_block_header().state_root;
+-    let mut state = state.clone();
+-    fill_latest_header_state_root(&mut state);
+-    let header = state.latest_block_header();
++    let mut header = state.latest_block_header().clone();
++    if header.state_root.is_zero() {
++        header.state_root = state.hash_tree_root();
++    }
+     // Any value but zero is what `process_slot` takes for the state's root
+     // without computing it.
+     verify(

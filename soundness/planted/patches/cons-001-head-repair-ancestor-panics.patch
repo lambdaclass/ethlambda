@@ -1,0 +1,15 @@
+# Planted bug: the head repair panics on an ancestor whose block row does not decode
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_head_repair_over_a_damaged_block_row_is_an_error
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3483,7 +3483,7 @@ impl Store {
+             if self.has_state(&cursor)? {
+                 break;
+             }
+-            let Some(next) = self.try_block_entry(&cursor)? else {
++            let Some(next) = self.block_entry(&cursor) else {
+                 return Err(Error::UnexpectedMissingBlockHeader(cursor));
+             };
+             slot = next.0;

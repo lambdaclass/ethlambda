@@ -1,0 +1,15 @@
+# Planted bug: an anchor is held to its period only as its provider is asked, not once it is downloaded
+# Invariant: CONS-001
+# Expect: checkpoint_sync::anchor_envelope_tests::an_anchor_whose_period_ends_during_its_download_is_refused
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1692,7 +1692,7 @@ pub async fn fetch_beacon_anchor(
+     let block = fetch_beacon_block(&client, base_url, config, block_slot).await?;
+ 
+     verify_beacon_anchor_pairing(&state, &block, config)?;
+-    verify_beacon_weak_subjectivity(&state, config, &check_now()?)?;
++    verify_beacon_weak_subjectivity(&state, config, &asked)?;
+ 
+     Ok((state, block))
+ }

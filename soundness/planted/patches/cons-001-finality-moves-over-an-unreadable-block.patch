@@ -1,0 +1,16 @@
+# Planted bug: finality moves to a block whose row does not name its slot
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::finality_over_a_damaged_row_moves_whole_or_not_at_all
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4513,7 +4513,8 @@ impl Store {
+             return Ok(None);
+         }
+         let block_slot = self
+-            .stored_block_slot(&finalized.root)?
++            .stored_block_slot(&finalized.root)
++            .unwrap_or(Some(finalized.slot))
+             .ok_or(Error::UnexpectedMissingBlockHeader(finalized.root))?;
+         Ok(Some(FinalityAdvance {
+             checkpoint: finalized,

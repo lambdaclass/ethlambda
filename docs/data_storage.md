@@ -2,7 +2,7 @@
 
 This doc explains how ethlambda saves data. Especially,
 the split between the fork choice `Store` and the `StorageBackend` trait,
-what each of the thirteen tables holds, and which data is in-memory only.
+what each of the fourteen tables holds, and which data is in-memory only.
 
 ## Overview
 
@@ -111,6 +111,7 @@ is built from it, and clones are handed to the BlockChain and P2P actors.
    │   │ ExecutionPayloadEnvelopes      │         │ state_cache (LRU)    │    │
    │   │ BlockTimeliness                │         └──────────────────────┘    │
    │   │ BeaconUnrealizedJustifications │                                     │
+   │   │ BeaconBlockHeaders             │                                     │
    │   └────────────────────────────────┘                                     │
    │   Survives restarts, except                                              │
    │   PendingDataColumns, which                  Lost on restart.            │
@@ -120,7 +121,7 @@ is built from it, and clones are handed to the BlockChain and P2P actors.
 
 ## The Tables
 
-The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
+The fourteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 
 | Table              | Key                        | Value                                     | Pruned?                          |
 | ------------------ | --------------------------- | ----------------------------------------- | --------------------------------- |
@@ -137,6 +138,7 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no: beacon block rows are kept too |
 | `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
 | `BeaconUnrealizedJustifications` | root | `(slot, Checkpoint)` (beacon only) | yes: below the finalized block's own slot (see [below](#beaconunrealizedjustifications)) |
+| `BeaconBlockHeaders` | root                      | `BeaconBlockHeader`, 112 bytes (beacon only) | never (see [below](#beaconblockheaders)) |
 
 ### Key encoding
 
@@ -196,7 +198,9 @@ and parent root, and is what the fork-choice tree walk and the `BlockRoots`
 index diff share. On the beacon arm it decodes the whole block to reach those
 two fields, so a caller walking a chain of them should build
 `Store::block_index` once instead, which reads the same links out of
-`LiveChain`.
+`LiveChain`, or, when each link has to be checked against its block's root,
+read them through `Store::try_block_entry_verified`
+([BeaconBlockHeaders](#beaconblockheaders)).
 
 ### BlockBodies
 
@@ -207,10 +211,9 @@ root of `BlockBody::default()`), nothing is stored and reads synthesize
 anchors, whose bodies are either empty or unavailable. Never pruned.
 
 The split exists so a header-only query need not pay for the body, and so an
-empty body can be left out entirely. A beacon block has neither property, and
-nothing reads a beacon header without its block, so the beacon arm writes no
-row here at all: a second row would only add a write and a way for the two to
-disagree.
+empty body can be left out entirely. A beacon block has no such empty body, and
+its row holds it whole, so the beacon arm writes no row here at all. Its header
+alone is kept beside it in [BeaconBlockHeaders](#beaconblockheaders).
 
 ### BlockProof
 
@@ -298,6 +301,7 @@ different checkpoints.
 | `config_min_transaction_gas`   | `u64`        | both   | `MIN_TRANSACTION_GAS` (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it |
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
+| `anchor_provenance`            | `(H256, u64)` | beacon | The root and slot of the block this directory's chain starts from; absent in a directory written before it, until a start under `--weak-subjectivity-checkpoint` finds it. Such a start walks its finalized chain down to the anchor and must find this block there |
 | `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0 |
 | `safe_target`                  | `H256`       | lean   | Current safe target (see [lmd_ghost.md](lmd_ghost.md))        |
 | `latest_justified`             | `Checkpoint` | both   | Latest justified checkpoint                                   |
@@ -440,20 +444,23 @@ reached through the FFG rules, which is why both start equal.
 The two chains denominate a checkpoint differently, and the stored form is
 lean's: a beacon epoch is written as its own start slot. That is what makes the
 conversion exact in both directions, through
-`Store::beacon_checkpoint_as_stored` on the way in and
+`Store::try_beacon_checkpoint_as_stored` on the way in and
 `Store::beacon_finalized_checkpoint` on the way out, and it is what lets the
 shared finalization-advance comparison read a beacon checkpoint with no second
-rule for it.
+rule for it. An epoch whose first slot is past `u64::MAX` has no stored form
+and is an error (`Error::CheckpointEpochOutOfRange`): nothing writes one, and a
+damaged row that holds one fails a resume and a block import.
 
 Note what is *not* in the table. There is no stored beacon head row:
 `beacon_head()` derives its pair from `head` plus the head block's own entry,
 because a second row denominated in `slot ‖ root` would be a value that could
 drift from the first.
 
-`init_beacon_anchor` writes the two beacon-only keys plus `db_version`, `chain`,
-`preset`, `config` and its `config_*` rows, `time`, `head`, `anchor_slot`,
-`latest_justified` and `latest_finalized` in one atomic batch, together with
-the anchor block and state (see [Startup and Restore](#startup-and-restore)).
+`init_beacon_anchor` writes the two unrealized checkpoints and
+`anchor_provenance` plus `db_version`, `chain`, `preset`, `config` and its
+`config_*` rows, `time`, `head`, `anchor_slot`, `latest_justified` and
+`latest_finalized` in one atomic batch, together with the anchor block and
+state (see [Startup and Restore](#startup-and-restore)).
 
 `anchor_slot` is the odd one among these: every other row is either a format
 tag or something a later writer moves, while this one is written once at
@@ -492,7 +499,7 @@ directory and never reads them, and no existing row changes.
 
 | Key | Value | Written |
 |---|---|---|
-| `beacon_api/v1/block/<root>` | `BlockSummary`: slot, proposer, parent, declared state root, body root, fork, signature (209 bytes) | in `insert_signed_block`'s own batch |
+| `beacon_api/v1/block/<root>` | `BlockSummary`: slot, proposer, parent, declared state root, body root, fork, signature (209 bytes) | in the batch that stores the block |
 | `beacon_api/v1/slot/<slot be>/<root>` | empty: every admitted block at a slot, any branch | same batch |
 | `beacon_api/v1/parent/<parent>/<slot be>/<root>` | empty: every admitted child of a block | same batch |
 | `beacon_api/v1/state/<state root>` | `StateLocation`: the block whose stored state it is (or is advanced from), the state's slot, block post-state or advanced | in the state writer's batch for that state; visible before the commit from an in-memory map |
@@ -652,7 +659,7 @@ block itself is kept) on both chains.
 The pruning horizon differs by chain because the two store their finalized
 checkpoint's slot differently. Lean's is always a real block's own slot, so
 `update_checkpoints` prunes to it directly. A beacon checkpoint's stored slot
-is its epoch's *start* slot (`Store::beacon_checkpoint_as_stored`), which can
+is its epoch's *start* slot (`Store::try_beacon_checkpoint_as_stored`), which can
 name a slot nobody ever built a block for; pruning to it directly would
 delete the finalized block's own row whenever that start slot was skipped,
 since the block then sits strictly below it, and every fork-choice walk that
@@ -660,7 +667,9 @@ asks for the ancestor at that start slot (`get_checkpoint_block`) would fall
 through the gap into a hard `SpecAssert` instead of finding it. So the beacon
 arm looks up the finalized root's own slot (from `BlockHeaders`, which is
 never pruned) and prunes to that instead: lower than or equal to the epoch
-start slot, and always a slot some row actually occupies.
+start slot, and always a slot some row actually occupies. It does so before
+finality moves, and a finalized root with no block row fails the move
+(`Error::UnexpectedMissingBlockHeader`) with nothing written.
 
 Beacon gossip's finalized-ancestry rule (blocks, columns, and votes whose
 state's `block_roots` no longer reach the finalized block) asks about one
@@ -669,8 +678,9 @@ the whole tree (`Store::live_chain_ancestor`). The key starts with the slot,
 so each hop first reads the block's slot (off its Beacon API summary, or its
 `BlockHeaders` row for a block parked before import), then the row. A parent
 link that does not go down in slot, or a row that does not decode, ends the
-walk as untrustworthy rather than looping. Settled answers are cached in
-memory per finalized checkpoint and block root
+walk as untrustworthy rather than looping, and the block, column or vote it was
+to place is ignored. Settled answers are cached in memory per finalized
+checkpoint and block root
 (`Store::settled_finalized_ancestry`, 4,096 entries), and every delete or
 standalone rewrite of a `LiveChain` row forgets them.
 
@@ -803,7 +813,9 @@ table is the durable form of the store's `verified_payloads` set. Losing that
 set on restart would silently drop every full payload branch from fork choice.
 `BlockTimeliness` is the durable form of the gloas part of `block_timeliness`.
 Pre-gloas blocks write no row, since nothing reads their timeliness after a
-restart.
+restart. A gloas block's row goes in the batch that stores the block, an
+anchor's (both deadlines met) in the batch that creates the directory, so no
+gloas block is on disk without one.
 
 `Store::from_db_state` reloads both for every `LiveChain` block at or above the
 finalized block's slot, and reseeds the in-memory payload-committee vote
@@ -925,18 +937,16 @@ hit costs no backend round trip.
 
 Keyed by root alone rather than `slot ‖ root`, unlike `LiveChain`/`BlockProof`:
 see [Key encoding](#key-encoding) above for why. The slot travels in the value
-instead, written alongside the checkpoint by `Store::set_unrealized_justification`.
+instead, written alongside the checkpoint.
 
-Two writers: the anchor, at bootstrap (`init_beacon_anchor`, in the batch that
-writes the rest of it), and `compute_pulled_up_tip`, called from `on_block` for
-every newly imported block. The second calls `Store::set_unrealized_justification`
-after the block's own `insert_signed_block`/`insert_state` have already run — it
-needs the block's post-state, which does not exist until those have — so that
-write is not in the same atomic batch as the block's import. A crash between
-the two leaves that one block without an unrealized-justification entry;
-`has_state` then skips re-importing it on resume, so nothing ever fills the
-row in afterward either. `get_voting_source` no longer treats that miss as
-fatal: it falls back to `store.beacon_justified_checkpoint()` and logs at
+Two writers: the anchor, at bootstrap (`init_beacon_anchor`), and `on_block`,
+for every newly imported block (`commit_beacon_block`). Each writes the row in
+the batch that stores the block: `on_block` works the checkpoint out from the
+post-state in hand before it stores anything. An older build wrote it after the
+block, so a directory it left at a crash can hold one block without an
+unrealized-justification entry; `has_state` then skips re-importing it on
+resume, so nothing ever fills the row in afterward either. `get_voting_source`
+does not treat that miss as fatal: it falls back to `store.beacon_justified_checkpoint()` and logs at
 `debug` rather than raising. That is safe because the fallback only affects whether the block
 counts as viable in `filter_block_tree` (`voting_source.epoch ==
 store.justified.epoch` is always true for it), never how much weight it
@@ -951,6 +961,31 @@ and evicts the same roots from the in-memory cache, keeping the finalized
 block's own entry. That entry has to survive: after a restart with nothing
 yet imported past the anchor, the anchor itself is the only leaf `get_head`
 has to work with.
+
+### BeaconBlockHeaders
+
+`root → BeaconBlockHeader`, **beacon only**: the 112-byte SSZ of the block's
+slot, proposer index, parent root, state root and body root. Written with every
+block admitted to fork choice, in the batch that admits it (the anchor's in the
+one that creates the directory), and never pruned. A block parked before import
+has no row.
+
+A block and its header have the same hash tree root. So
+`Store::try_block_entry_verified` hashes the header, seven SHA-256
+compressions, where it would decode and hash a block of 100 KiB and more, and
+the link it returns is as good: a changed slot, parent or root of any field
+gives another root than the row's key, which is `Error::CorruptBlock`. That is
+what a start under `--weak-subjectivity-checkpoint` walks its finalized chain by
+(see [Restarts](checkpoint_sync.md#under-a-weak-subjectivity-checkpoint)).
+Nothing records how far an earlier start got: every start walks it again.
+
+A directory written before this table has no row for the blocks it already held.
+A missing row is not an error: the reader goes on to the whole block in
+`BlockHeaders` and hashes that. A start under a checkpoint writes the headers it
+had to work out so, with the rest of the resume, and the next one reads them.
+`DB_VERSION` stays 7 for this, but an older build cannot open a directory that
+has the table: RocksDB refuses to open a database without naming all of its
+column families.
 
 ## State Storage: Snapshots + Diffs
 
@@ -1130,7 +1165,21 @@ but an advancement it starts counts under the cap while it runs.
 
 ## Write Paths: What a Block Import Persists
 
-Block import (`on_block` in `crates/blockchain/src/store.rs`) commits a
+A beacon import (`on_block` in `ethlambda-state-transition`'s
+`beacon::fork_choice`) settles every checkpoint its block moves before it writes
+anything, and then commits one batch (`Store::commit_beacon_block`): the block,
+its header, its `LiveChain` row, its Beacon API rows, its unrealized
+justification, a gloas block's timeliness, the `beacon_api/v1/execution/` row
+that marks a block imported before the execution client vouched for its payload
+as `not_validated`, and the
+justified, finalized and two unrealized checkpoints. Whatever can refuse the
+block does so before that batch, so a refused block leaves no row, and a crash
+leaves the block with all of these or none: an optimistic block never reopens as
+a validated one. Its post-state goes to the
+state writer right after (step 3 below), and the prune finality calls for
+follows. The head moves later, when the chain actor computes it again.
+
+A lean import (`on_block` in `crates/blockchain/src/store.rs`) commits a
 sequence of independent write batches:
 
 ```text
@@ -1180,7 +1229,13 @@ moved off the importer's thread.
 [Startup and Restore](#startup-and-restore) below), is what restores that
 property for the head: it walks back to the newest ancestor with a persisted
 state and rewinds there, dropping the `LiveChain` rows of whatever it hops
-over so fork choice does not walk straight back to the stateless tip.
+over so fork choice does not walk straight back to the stateless tip. The import
+admits a block to fork choice before its state is stored, so the same stop can
+leave blocks with no state that the recorded head does not lead to, its own
+children or a leaf of another branch. The repair drops the `LiveChain` rows of
+every unfinalized block like that too. The writer stores a parent's state before
+its child's, so a block with no state under one that has its own is not such a
+block but damage, and keeps its row.
 Justified and finalized are never rewound the same way — they are consensus
 statements, not a pointer a repair may quietly move to an earlier one — so
 `Store::verify_anchor_states` checks them instead, and a directory that fails
@@ -1197,7 +1252,8 @@ table is keyed by root alone, so finding no row there costs a read from disk.
 Pruning is driven by finalization and splits into a cheap immediate phase and
 a deferred heavy phase.
 
-**Immediately, when finalization advances** (inside `update_checkpoints`):
+**Immediately, when finalization advances** (inside `update_checkpoints`, and at
+the end of a beacon import that moves finality):
 
 - `prune_live_chain`: deletes `LiveChain` entries below a horizon, keeping the
   finalized block itself. This keeps the fork choice working set bounded to
@@ -1210,7 +1266,7 @@ a deferred heavy phase.
   (both pending and known) whose target slot is at or below the finalized
   slot.
 - `prune_unrealized_justifications`: **beacon only**, and only alongside
-  `prune_live_chain` in the same `Chain::Beacon` arm, on the same horizon
+  `prune_live_chain` (`prune_to_finality`), on the same horizon
   (the finalized block's own slot) — see
   [BeaconUnrealizedJustifications](#beaconunrealizedjustifications) above.
   Deletes entries below that slot from the table and evicts the same roots
@@ -1253,8 +1309,8 @@ processed):
   that block can finalize less than. A justified checkpoint that moves to
   another branch can still take finality below it.
 
-**Never pruned, by design:** `BlockHeaders`, `BlockBodies`, `BlockRoots`, and
-`Metadata`. Headers, bodies and the canonical slot index are the full
+**Never pruned, by design:** `BlockHeaders`, `BlockBodies`, `BlockRoots`,
+`BeaconBlockHeaders`, and `Metadata`. Headers, bodies and the canonical slot index are the full
 historical record (and the slot lookup every state read depends on); only the
 proof blobs, the finalized states and the (non-finalized) fork choice index are
 disposable.
@@ -1291,7 +1347,7 @@ pools.
 
 After a restart these buffers start empty: pending attestations and
 un-aggregated gossip signatures are lost and must be re-collected from the
-network. Everything persisted in the thirteen tables survives, except `PendingDataColumns`, which is cleared outright: its only index is in memory.
+network. Everything persisted in the fourteen tables survives, except `PendingDataColumns`, which is cleared outright: its only index is in memory.
 
 ## Startup and Restore
 
@@ -1319,8 +1375,8 @@ reading is zero there.
 `init_beacon_anchor` writes its anchor in **one atomic batch** as well: the
 beacon-directory keys listed under [Metadata](#metadata) above, with `time` at
 the anchor's own clock, the anchor block's `BlockHeaders` row (a beacon block has
-no `BlockBodies` row), its `LiveChain` and `BlockRoots` entries, the state as a
-full snapshot in `States`, its `BeaconUnrealizedJustifications` row, its Beacon
+no `BlockBodies` row) and its header's `BeaconBlockHeaders` one, its `LiveChain`
+and `BlockRoots` entries, the state as a full snapshot in `States`, its `BeaconUnrealizedJustifications` row, its Beacon
 API index rows and, for a gloas block, its `BlockTimeliness` row. A backend that
 refuses any of it fails the call with an error and keeps none of it, so no crash
 or full disk leaves metadata naming a head with no block or state behind it.
@@ -1367,7 +1423,18 @@ its head is at most `MAX_RESUMABLE_DB_STATE_AGE = 450` slots behind the
 current slot: ~30 minutes at lean's four-second slots, ~90 minutes at beacon's
 twelve-second ones. A staler DB, or one whose anchor checkpoint state is
 missing, falls through to checkpoint sync, which writes a fresh anchor on top
-of the existing data.
+of the existing data. A beacon directory started under
+`--weak-subjectivity-checkpoint` is resumed however stale it is (see
+[Restarts](checkpoint_sync.md#under-a-weak-subjectivity-checkpoint)).
+
+A beacon resume reads back what the running node needs before it writes
+anything, and holds the two states fork choice goes on from, the justified
+checkpoint's and the head's, to the blocks they are the post-states of: the
+state must be at its block's slot, where the block's root commits to every byte
+of it, and its balances must be ones a state transition leaves. A row that fails
+any of it fails the start. The one state that may be past its block's slot is the
+anchor's, of a directory checkpoint synced past an empty slot, and only without
+`--weak-subjectivity-checkpoint`.
 
 One file in `--data-dir` is not RocksDB's: `node.key`, the node's secp256k1
 libp2p and discv5 identity. When `--node-key` is absent, `run_node` reads it on

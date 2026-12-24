@@ -106,7 +106,9 @@ pub enum Error {
         .checkpoint.slot, .checkpoint.root
     )]
     AnchorStateLost { checkpoint: Checkpoint },
-    /// A stored block row did not decode as the fork its tag names.
+    /// A stored block row did not decode as the fork its tag names, or a read
+    /// that checks it ([`Store::try_block_entry_verified`](crate::store::Store::try_block_entry_verified))
+    /// found another block than the root it is stored under names.
     #[error("the stored block for root {0} is corrupt")]
     CorruptBlock(H256),
     /// A Beacon API index row (`beacon_api/v1/...` in `Metadata`) did not
@@ -125,6 +127,11 @@ pub enum Error {
     /// A `Metadata` row did not decode as the value its key holds.
     #[error("the metadata row {0} is corrupt")]
     CorruptMetadata(&'static str),
+    /// A beacon checkpoint names an epoch whose first slot is past `u64::MAX`,
+    /// so it has no stored form ([`Store::try_beacon_checkpoint_as_stored`](crate::store::Store::try_beacon_checkpoint_as_stored))
+    /// and no block can be its checkpoint block.
+    #[error("the first slot of checkpoint epoch {epoch} is past u64::MAX")]
+    CheckpointEpochOutOfRange { epoch: u64 },
     /// A stored gloas execution payload envelope did not decode.
     #[error("the stored execution payload envelope for root {0} is corrupt")]
     CorruptEnvelope(H256),

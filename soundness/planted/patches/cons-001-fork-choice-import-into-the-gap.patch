@@ -1,0 +1,15 @@
+# Planted bug: block import lets in a block between the pinned one and its epoch's empty first slot
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_checkpoint_before_an_empty_first_slot_refuses_the_gap
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -6158,7 +6158,7 @@ fn verify_weak_subjectivity_ancestry(
+         && slot > ws_block_slot
+     {
+         verify(
+-            get_ancestor(index, parent_root, ws_block_slot)? != ws.root,
++            !get_ancestor(index, parent_root, ws_block_slot)?.is_zero(),
+             "no block between weak_subjectivity_checkpoint.root and its epoch's first slot",
+         )?;
+     }

@@ -1,0 +1,15 @@
+# Planted bug: a gossiped block whose walk falls off the block index panics its validation when the finalized block's row does not decode
+# Invariant: CONS-001
+# Expect: beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -1057,7 +1057,7 @@ fn missing_row_ancestry(
+     missing: Root,
+     missing_slot: Slot,
+ ) -> Result<FinalizedAncestry, ethlambda_storage::Error> {
+-    let Some(finalized_slot) = store.stored_block_slot(&finalized_root)? else {
++    let Some(finalized_slot) = store.stored_block_slot(&finalized_root).expect("read") else {
+         return Ok(FinalizedAncestry::Unknown);
+     };
+     if missing != finalized_root && missing_slot <= finalized_slot {

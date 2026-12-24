@@ -1,0 +1,15 @@
+# Planted bug: the payload status of a block whose row does not read back panics whoever asks
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_payload_question_about_a_damaged_block_is_an_error
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -4099,7 +4099,7 @@ pub fn is_payload_verified(store: &Store, root: Root) -> Result<bool> {
+ ///
+ /// A block row that does not read back is an error, never a verdict.
+ pub fn block_payload_status(store: &Store, root: Root) -> Result<PayloadStatusEnum> {
+-    Ok(if !is_known_pre_gloas_block(store, root)? {
++    Ok(if !is_known_pre_gloas_block(store, root).expect("get") {
+         store.beacon_block_payload_status(root)
+     } else if store.is_beacon_optimistic(root) {
+         PayloadStatusEnum::Syncing

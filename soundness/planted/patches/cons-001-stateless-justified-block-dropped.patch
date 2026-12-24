@@ -1,0 +1,15 @@
+# Planted bug: the head repair takes a justified block with no state out of fork choice
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3368,7 +3368,7 @@ impl Store {
+             }
+         }
+         let justified = self.latest_justified()?;
+-        if plan.dropped_roots().any(|root| root == justified.root) {
++        if plan.dropped_roots().any(|root| root.is_zero() && root == justified.root) {
+             return Err(Error::AnchorStateLost {
+                 checkpoint: justified,
+             });

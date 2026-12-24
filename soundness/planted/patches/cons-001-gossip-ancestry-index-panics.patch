@@ -1,0 +1,17 @@
+# Planted bug: a gossiped block over a block index that does not read panics its validation
+# Invariant: CONS-001
+# Expect: beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -1041,9 +1041,7 @@ fn walk_finalized_ancestry(
+             slot: Some(missing_slot),
+         } => missing_row_ancestry(store, finalized.root, missing, missing_slot),
+         LiveChainAncestor::Missing { slot: None, .. } => Ok(FinalizedAncestry::Unknown),
+-        LiveChainAncestor::Broken(at) => Err(ethlambda_storage::Error::CorruptIndex(format!(
+-            "live chain at block {at}"
+-        ))),
++        LiveChainAncestor::Broken(at) => panic!("live chain at block {at}"),
+     }
+ }
+ 

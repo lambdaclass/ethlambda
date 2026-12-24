@@ -1,0 +1,15 @@
+# Planted bug: checkpoint sync takes a state at a slot the clock has not reached
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_beacon_anchor_from_the_future_is_refused
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -940,7 +940,7 @@ fn verify_beacon_weak_subjectivity(
+     config: &Config,
+     check: &WeakSubjectivityCheck,
+ ) -> Result<(), CheckpointSyncError> {
+-    if state.slot() > check.current_slot {
++    if state.slot() > check.current_slot && state.slot() == u64::MAX {
+         return Err(CheckpointSyncError::FutureCheckpoint {
+             state_slot: state.slot(),
+             current_slot: check.current_slot,

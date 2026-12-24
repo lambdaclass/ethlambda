@@ -1,0 +1,27 @@
+# Planted bug: a new gloas directory gets its anchor's timeliness in a batch after the anchor
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_gloas_anchor_and_import_reach_the_store_in_one_batch_each
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3919,8 +3919,7 @@ impl Store {
+         )?;
+         batch.put_batch(Table::BeaconUnrealizedJustifications, unrealized_entries)?;
+         if let Some(timely) = gloas_timeliness {
+-            let timeliness_entries = vec![(root.to_ssz(), timely.map(u8::from).to_vec())];
+-            batch.put_batch(Table::BlockTimeliness, timeliness_entries)?;
++            let _ = timely;
+         }
+         batch.commit()?;
+ 
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1636,6 +1636,7 @@ pub fn get_forkchoice_store(
+     );
+     match anchor_rules {
+         ForkRules::Gloas => {
++            store.set_gloas_block_timeliness(anchor_root, [true, true]);
+             store.set_payload_timeliness_vote(anchor_root, vec![None; preset::ptc_size()]);
+             store.set_payload_data_availability_vote(anchor_root, vec![None; preset::ptc_size()]);
+         }

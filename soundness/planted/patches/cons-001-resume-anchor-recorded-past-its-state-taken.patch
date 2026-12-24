@@ -1,0 +1,15 @@
+# Planted bug: a genesis directory that records a later block as its anchor resumes under a pin
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1390,7 +1390,7 @@ fn judge_resumed_checkpoint(
+     // below slot 0 for a genesis anchor to have been advanced from, so its
+     // chain is not walked there.
+     if let Some(anchor) = &anchor_provenance
+-        && anchor.block_slot > anchor_slot
++        && anchor.block_slot == u64::MAX
+     {
+         return Err(chain.unconfirmed(format!(
+             "this data directory records its anchor block {:?} at slot {}, past its anchor state's \

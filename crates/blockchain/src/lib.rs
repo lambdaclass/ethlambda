@@ -2750,7 +2750,8 @@ impl BlockChainServer {
     /// advancing" looked like on the dashboard.
     ///
     /// A failure here means fork choice could not find a head (for instance
-    /// every known block is unjustifiable), which is a condition to log and
+    /// every known block is unjustifiable), or that a row it reads (the block
+    /// index, a block, a checkpoint) does not read back: a condition to log and
     /// wait out, not a reason to crash a follower.
     ///
     /// Also where the beacon chain events for a head or finality move go
@@ -2781,7 +2782,14 @@ impl BlockChainServer {
     /// slot, and imports recompute the head many times a slot.
     async fn recompute_beacon_head_with(&mut self, run_fast_confirmation: bool) -> HeadTimings {
         let (mut timings, index) = self.update_head_keeping_index();
-        if run_fast_confirmation && !timings.head_failed {
+        // Everything below reports the head just computed, or runs on it: with
+        // none, the execution client and the event subscribers hear of the
+        // next one instead, and nothing reads a store that has just failed to
+        // answer.
+        if timings.head_failed {
+            return timings;
+        }
+        if run_fast_confirmation {
             self.run_fast_confirmation(index);
         }
         if let Some((start, end)) = self.notify_forkchoice_updated().await {
@@ -2790,9 +2798,7 @@ impl BlockChainServer {
         }
         // Whatever was not announced ahead of the round trip, or moved in it.
         self.publish_beacon_changes();
-        if !timings.head_failed {
-            self.collect_light_client_data();
-        }
+        self.collect_light_client_data();
         timings
     }
 
@@ -2849,7 +2855,14 @@ impl BlockChainServer {
             return;
         }
 
-        let index = self.store.block_index();
+        let index = match self.store.try_block_index() {
+            Ok(index) => index,
+            Err(err) => {
+                warn!(%err, "Failed to read block index for a gossip aggregate");
+                metrics::inc_beacon_aggregate_outcome("invalid");
+                return;
+            }
+        };
         self.apply_beacon_aggregate(&aggregate, &attesting_indices, &index, Some(arrival));
     }
 
@@ -2986,7 +2999,22 @@ impl BlockChainServer {
 
         let ready = self.beacon_aggregates.take_ready(current_slot);
         if !ready.is_empty() {
-            let index = self.store.block_index();
+            let index = match self.store.try_block_index() {
+                Ok(index) => index,
+                // Their votes are lost, as one refused below is. The head
+                // computation this tick ends in reads the same rows, and
+                // reports what it cannot do without them.
+                Err(err) => {
+                    warn!(%err, dropped = ready.len(), "Failed to read block index for held aggregates");
+                    for _ in &ready {
+                        metrics::inc_beacon_aggregate_outcome("invalid");
+                    }
+                    metrics::update_beacon_aggregates_deferred(
+                        self.beacon_aggregates.deferred_len(),
+                    );
+                    return;
+                }
+            };
             for entry in ready {
                 // Re-checked rather than trusted from when it was held: an
                 // aggregate applied in the meantime may already cover this one, and
@@ -3018,7 +3046,8 @@ impl BlockChainServer {
     /// move is announced on.
     ///
     /// A failure here means fork choice could not find a head (for instance
-    /// every known block is unjustifiable), which is a condition to log and
+    /// every known block is unjustifiable), or that a row it reads (the block
+    /// index, a block, a checkpoint) does not read back: a condition to log and
     /// wait out, not a reason to crash a follower.
     ///
     /// Also the beacon sync gate's one judge, since the gate reads the head:
@@ -3035,7 +3064,8 @@ impl BlockChainServer {
     /// [`Self::update_head_from_fork_choice`], also handing back the
     /// [`ethlambda_storage::Store::block_index`] the head computation walked,
     /// so the Fast Confirmation Rule run right after it does not scan
-    /// `LiveChain` again.
+    /// `LiveChain` again. Empty when the index itself does not read back, which
+    /// `HeadTimings::head_failed` says, as it does of every other failure.
     fn update_head_keeping_index(&mut self) -> (HeadTimings, HashMap<H256, (u64, H256)>) {
         let _timing = metrics::time_beacon_head_compute();
         let mut timings = HeadTimings {
@@ -3043,39 +3073,64 @@ impl BlockChainServer {
             ..HeadTimings::default()
         };
         let config = self.store.config();
-        let index = self.store.block_index();
-        if let Err(err) = fork_choice::get_head_with_index(&mut self.store, &config, &index) {
+        let index = match self.store.try_block_index() {
+            Ok(index) => index,
+            Err(err) => {
+                warn!(%err, "Failed to read block index for beacon head");
+                self.settle_failed_head(&mut timings);
+                return (timings, HashMap::new());
+            }
+        };
+        let computed = fork_choice::get_head_with_index(&mut self.store, &config, &index);
+        timings.head_end = Some(Instant::now());
+        if let Err(err) = computed {
             // An invalidated justified checkpoint reaches here:
             // `filter_block_tree` fails its `block_root in store.blocks` assert
             // once the justified root's row is gone. `optimistic-sync.md`
             // sanctions alerting and refusing rather than degrading, which is
             // what this does: the head simply does not move.
             warn!(%err, "Failed to compute beacon head");
-            timings.head_end = Some(Instant::now());
-            timings.head_failed = true;
-            // The head did not move, but the clock did. Judged on the head
-            // slot judged last, which takes no decode of the head block.
-            let head_slot = self
-                .store
-                .judged_head_slot()
-                .or_else(|| self.known_head_slot());
-            self.judge_sync_status(self.wall_clock_slot(), head_slot);
+            self.settle_failed_head(&mut timings);
             return (timings, index);
         }
-        timings.head_end = Some(Instant::now());
+        let head = match self.store.try_beacon_head() {
+            Ok(head) => head,
+            Err(err) => {
+                warn!(%err, "Failed to read beacon head back");
+                self.settle_failed_head(&mut timings);
+                return (timings, index);
+            }
+        };
         timings.head_ok = true;
         // The Beacon API's fork-choice debug routes read this picture rather
         // than the cached weights themselves, so no request ever takes the
         // scratch lock for a rebuild. One copy of the live window per head
         // computation, taken while the weights the walk just read are fresh.
         self.store.publish_fork_choice_snapshot(&index);
-        let head = self.store.beacon_head();
         if let Some((head_slot, _)) = head {
             metrics::update_head_slot(head_slot);
         }
         self.pin_head_shufflings(head);
         self.judge_sync_status(self.wall_clock_slot(), head.map(|(slot, _)| slot));
         (timings, index)
+    }
+
+    /// Ends a head computation that failed: marks `timings` so that nothing
+    /// that depends on a fresh head runs on it (the fork-choice snapshot, the
+    /// Fast Confirmation Rule, the light client collector), and judges the sync
+    /// gate.
+    ///
+    /// The head did not move, but the clock did. Judged on the head slot
+    /// judged last, which takes no decode of the head block, and on no head at
+    /// all when none has been and the head block does not read back either.
+    fn settle_failed_head(&mut self, timings: &mut HeadTimings) {
+        timings.head_end.get_or_insert_with(Instant::now);
+        timings.head_failed = true;
+        let head_slot = self.store.judged_head_slot().or_else(|| {
+            let head = self.store.try_beacon_head().ok().flatten();
+            head.map(|(slot, _)| slot)
+        });
+        self.judge_sync_status(self.wall_clock_slot(), head_slot);
     }
 
     /// Run the Fast Confirmation Rule once and publish its `fast_confirmation`
@@ -5714,6 +5769,30 @@ mod tests {
         beacon_store_on(backend, genesis_time, finalized_slot, config)
     }
 
+    /// A beacon store over `backend` on a network that is gloas from genesis,
+    /// and an unsigned gloas block at slot 1 that is not in it.
+    pub(crate) fn store_with_a_gloas_block(
+        backend: Arc<InMemoryBackend>,
+    ) -> (
+        Store,
+        ethlambda_types::beacon::containers::SignedBeaconBlock,
+    ) {
+        use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
+
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: H256::ZERO,
+                state_root: H256::ZERO,
+                body: gloas::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        });
+        (beacon_store_on(backend, 0, 0, config), block)
+    }
+
     /// [`beacon_store_with_config`] over `backend`, for a test that reaches
     /// into the rows behind the store.
     fn beacon_store_on(
@@ -7033,11 +7112,11 @@ mod tests {
         );
     }
 
-    /// Each successful head computation publishes the fork-choice snapshot
-    /// the Beacon API's debug routes read, carrying what the anchor's import
-    /// recorded, and each publish takes the next version.
-    #[test]
-    fn a_head_recompute_publishes_the_fork_choice_snapshot() {
+    /// A store on `backend` anchored at a fulu block fork choice can weigh
+    /// votes from, and that block's slot and root.
+    fn anchored_fulu_store(
+        backend: Arc<dyn ethlambda_storage::StorageBackend>,
+    ) -> (Store, u64, H256) {
         use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
         use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, electra};
         use ethlambda_types::primitives::HashTreeRoot as _;
@@ -7063,13 +7142,118 @@ mod tests {
             signature: Default::default(),
         });
         let anchor_root = anchor.message_hash_tree_root();
-        let store = fork_choice::get_forkchoice_store(
-            Arc::new(InMemoryBackend::new()),
-            state,
-            anchor,
-            &config,
-        )
-        .expect("anchor store");
+        let store = fork_choice::get_forkchoice_store(backend, state, anchor, &config)
+            .expect("anchor store");
+        (store, slot, anchor_root)
+    }
+
+    /// The head computation reads the block index, and the head it recorded,
+    /// back from rows that can be damaged at rest. A `LiveChain` row whose
+    /// parent does not decode, or is its own block, which a walk would never
+    /// leave, and a head block that does not decode each fail that one
+    /// computation: it says so, publishes no snapshot, judges the sync gate all
+    /// the same, and is made again by the next tick, which finds the head once
+    /// the row is whole. Nothing that follows a head computation runs on a
+    /// failed one, and the aggregates a tick applies before it are dropped with
+    /// a warning, not a panic.
+    #[tokio::test]
+    async fn a_head_computation_over_a_damaged_row_fails_without_a_panic() {
+        use ethlambda_storage::{StorageBackend as _, Table};
+
+        for damage in ["parent cut", "own parent", "head block cut"] {
+            let backend = Arc::new(InMemoryBackend::new());
+            let (store, slot, root) = anchored_fulu_store(backend.clone());
+            drop(store);
+            // Reopened, so nothing about the head is kept in memory. The
+            // damage goes in once the open has read the rows whole.
+            let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let config = store.config();
+            let clock = config.genesis_time_ms() + (slot + 2) * config.slot_duration_ms;
+            store.set_time_ms(clock).unwrap();
+            let mut server = beacon_server(store);
+            let network_head = server.wall_clock_slot();
+            server.store.set_network_head(Some(network_head));
+            let (table, key, value) = match damage {
+                "head block cut" => (Table::BlockHeaders, root.0.to_vec(), vec![0xab, 0xcd]),
+                _ => {
+                    let mut key = slot.to_be_bytes().to_vec();
+                    key.extend_from_slice(&root.0);
+                    let parent = if damage == "parent cut" {
+                        vec![0xab, 0xcd]
+                    } else {
+                        root.0.to_vec()
+                    };
+                    (Table::LiveChain, key, parent)
+                }
+            };
+            let whole = backend.begin_read().unwrap().get(table, &key).unwrap();
+            let write = |value: Vec<u8>| {
+                let mut batch = backend.begin_write().unwrap();
+                batch.put_batch(table, vec![(key.clone(), value)]).unwrap();
+                batch.commit().unwrap();
+            };
+            write(value);
+            // Asked first, before anything walks a loop it would never leave.
+            if table == Table::LiveChain {
+                assert!(server.store.try_block_index().is_err(), "{damage}");
+            }
+
+            let (timings, index) = server.update_head_keeping_index();
+            assert!(timings.head_failed && !timings.head_ok, "{damage}");
+            assert!(timings.head_end.is_some(), "{damage}");
+            assert_eq!(index.is_empty(), table == Table::LiveChain, "{damage}");
+            assert!(server.store.fork_choice_snapshot().is_none(), "{damage}");
+            assert_eq!(
+                server.sync_status_controller.get(),
+                crate::metrics::SyncStatus::Syncing,
+                "{damage}: judged on the clock"
+            );
+            let timings = server.recompute_beacon_head_with(true).await;
+            assert!(timings.head_failed && timings.fcu_start.is_none());
+            assert_eq!(server.store.fast_confirmation_slot(), None, "{damage}");
+            assert_eq!(server.store.head().unwrap(), root, "{damage}");
+            if table == Table::LiveChain {
+                hold_aggregate(&mut server, slot + 1);
+                server.drain_deferred_aggregates();
+                assert_eq!(server.beacon_aggregates.deferred_len(), 0, "{damage}");
+            }
+
+            write(whole.expect("the row was there"));
+            let timings = server.update_head_from_fork_choice();
+            assert!(timings.head_ok && !timings.head_failed, "{damage}");
+            assert!(server.store.fork_choice_snapshot().is_some(), "{damage}");
+        }
+    }
+
+    /// Holds an aggregate for `slot`, for the first tick after it to apply.
+    fn hold_aggregate(server: &mut BlockChainServer, slot: u64) {
+        let aggregate = electra::SignedAggregateAndProof {
+            message: electra::AggregateAndProof {
+                aggregator_index: 0,
+                aggregate: electra::Attestation {
+                    aggregation_bits: Default::default(),
+                    data: shared::AttestationData {
+                        slot,
+                        ..Default::default()
+                    },
+                    signature: Default::default(),
+                    committee_bits: Default::default(),
+                },
+                selection_proof: Default::default(),
+            },
+            signature: Default::default(),
+        };
+        let aggregate = Box::new(SignedAggregateAndProof::Electra(aggregate));
+        assert!(server.beacon_aggregates.defer(aggregate, vec![1]).is_none());
+        assert_eq!(server.beacon_aggregates.deferred_len(), 1);
+    }
+
+    /// Each successful head computation publishes the fork-choice snapshot
+    /// the Beacon API's debug routes read, carrying what the anchor's import
+    /// recorded, and each publish takes the next version.
+    #[test]
+    fn a_head_recompute_publishes_the_fork_choice_snapshot() {
+        let (store, _, anchor_root) = anchored_fulu_store(Arc::new(InMemoryBackend::new()));
         let mut server = beacon_server(store);
         assert!(server.store.fork_choice_snapshot().is_none());
 

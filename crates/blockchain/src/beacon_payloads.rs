@@ -1769,7 +1769,10 @@ pub(crate) mod tests {
             "{case}"
         );
         assert!(!store.has_verified_payload(&b3), "{case}");
-        assert!(!fork_choice::is_payload_verified(store, b3), "{case}");
+        assert!(
+            !fork_choice::is_payload_verified(store, b3).unwrap(),
+            "{case}"
+        );
         let index = store.block_index();
         assert!(index.contains_key(&b3), "{case}: the block stays");
         assert!(!index.contains_key(&full), "{case}: the FULL child goes");

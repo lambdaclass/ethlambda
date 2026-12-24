@@ -1,0 +1,15 @@
+# Planted bug: checkpoint sync takes an anchor past its weak subjectivity period
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_beacon_anchor_past_its_weak_subjectivity_period_is_stale
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -956,7 +956,7 @@ fn verify_beacon_weak_subjectivity(
+         epoch: state_epoch,
+         root: checkpoint_block_root(state, state_epoch)?,
+     };
+-    if !is_within_weak_subjectivity_period(current_epoch, state, &own, config)? {
++    if !is_within_weak_subjectivity_period(state_epoch, state, &own, config)? {
+         return Err(CheckpointSyncError::StaleCheckpoint {
+             state_epoch,
+             ws_period: compute_weak_subjectivity_period(state, config)?,

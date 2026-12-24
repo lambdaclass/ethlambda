@@ -1,0 +1,14 @@
+# Planted bug: with no viable leaf, the head is the justified root whatever the pinned checkpoint says of it
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::with_no_viable_leaf_the_justified_root_must_be_on_the_checkpoint_chain
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -3295,7 +3295,6 @@ fn walk_head(
+         |root| is_viable_leaf(store, index, root, config),
+     )?;
+     if viable.is_empty() {
+-        verify_fallback_head_weak_subjectivity(store, index, justified_root)?;
+         return head_without_viable_nodes(tree, justified_root);
+     }
+     loop {

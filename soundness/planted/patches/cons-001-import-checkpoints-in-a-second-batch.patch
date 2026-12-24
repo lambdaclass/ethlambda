@@ -1,0 +1,15 @@
+# Planted bug: an imported block is on disk before the checkpoints it moves
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::an_imported_block_is_written_in_one_batch_with_its_checkpoints
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5388,6 +5388,8 @@ impl Store {
+                 )
+                 .expect("put block timeliness");
+         }
++        batch.commit().expect("commit");
++        let mut batch = self.backend.begin_write().expect("write batch");
+         batch
+             .put_batch(Table::Metadata, metadata)
+             .expect("put checkpoints and execution verdict");

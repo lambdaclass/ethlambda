@@ -82,7 +82,8 @@ use tracing_subscriber::{EnvFilter, Layer, Registry, layer::SubscriberExt};
 use ethlambda_blockchain::{BlockChain, BlockChainConfig, EventBus, SyncStatusController};
 use ethlambda_rpc::RpcConfig;
 use ethlambda_storage::{
-    Chain, MAX_RESUMABLE_DB_STATE_AGE, StorageBackend, Store, backend::RocksDBBackend,
+    Chain, MAX_RESUMABLE_DB_STATE_AGE, StorageBackend, Store, WeakSubjectivityRows,
+    backend::RocksDBBackend,
 };
 
 fn main() -> eyre::Result<()> {
@@ -721,10 +722,14 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             // Opened before the wire parameters are derived because the
             // custody count comes partly from it: the highest count the
             // attached validators have required, recorded by an earlier run.
-            let mut store =
-                fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
-                    .await
-                    .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
+            let mut store = fetch_initial_beacon_state(
+                &clean_checkpoint_urls,
+                backend.clone(),
+                &source,
+                mainnet.weak_subjectivity_checkpoint,
+            )
+            .await
+            .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
             // EIP-8560 enforcement, a per-run policy the store does not
             // persist. Set here, on the store fresh from initialization or
             // resume, before any clone of it goes to the p2p, chain or RPC
@@ -738,7 +743,8 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                      packs them into the blocks it produces"
                 );
             }
-            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
+            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count())
+                .wrap_err("failed to settle the custody set from the data directory")?;
 
             let params =
                 beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;
@@ -2201,8 +2207,8 @@ fn first_config_difference(
         min_epochs_for_block_requests: _,
 
         // Advisory, a validator client's default gas limit: the specification
-        // says it adds no validity rule, so the file's always wins, through
-        // the caller's `replace_config`. In a directory that predates its
+        // says it adds no validity rule, so the file's always wins, written
+        // over the stored config by the caller. In a directory that predates its
         // row, `persisted` already holds the file's
         // (`Store::fill_missing_config_keys`).
         gas_limit_schedule: _,
@@ -2332,17 +2338,38 @@ fn refuse_unfollowable_fork(fork: ForkName) -> Result<(), checkpoint_sync::Check
 /// Staleness reuses [`MAX_RESUMABLE_DB_STATE_AGE`], which is expressed in
 /// slots: 90 minutes at beacon's 12-second slots against 30 at lean's four.
 /// Worth revisiting when block import lands and the cost of a gap becomes
-/// real.
+/// real. It gives a directory up for a download only without
+/// `weak_subjectivity_checkpoint`: under one, checkpoint sync takes that
+/// checkpoint's own state alone, which a provider may no longer serve once it
+/// has finalized further, while the directory was held to the checkpoint all
+/// along. So a pinned node resumes however long it was stopped, and catches up
+/// over p2p.
+///
+/// A checkpoint sync anchor is also held to weak subjectivity at the wall
+/// clock (`checkpoint_sync::WeakSubjectivityCheck`): refused when it is ahead of
+/// it or past its own weak subjectivity period, and, with
+/// `weak_subjectivity_checkpoint` (`--weak-subjectivity-checkpoint`), when
+/// it is not that checkpoint's own state, which then finalizes it. Every
+/// other start is held to that checkpoint too: a resumed directory must not
+/// contradict it (`checkpoint_sync::verify_resumed_weak_subjectivity`), nor
+/// a genesis anchor at epoch 0
+/// (`checkpoint_sync::verify_genesis_weak_subjectivity`), and one that has
+/// not finalized it yet keeps it on the store, where fork choice holds block
+/// import and the head to it until finality reaches its epoch.
 async fn fetch_initial_beacon_state(
     checkpoint_urls: &[String],
     backend: Arc<dyn StorageBackend>,
     source: &network::NetworkSource,
+    weak_subjectivity_checkpoint: Option<ethlambda_types::beacon::containers::shared::Checkpoint>,
 ) -> Result<Store, checkpoint_sync::CheckpointSyncError> {
     let config = source.config().clone();
     let genesis = source.genesis();
 
     'resume: {
-        if let Some(mut store) = Store::from_db_state(backend.clone())? {
+        // Opened without writing: whatever the open would write is committed
+        // with the rest of the resume below, once nothing is left to refuse
+        // it.
+        if let Some((mut store, deferred)) = Store::from_db_state_deferred(backend.clone())? {
             if store.chain() != Chain::Beacon {
                 return Err(checkpoint_sync::CheckpointSyncError::WrongChain {
                     expected: Chain::Beacon,
@@ -2400,8 +2427,8 @@ async fn fetch_initial_beacon_state(
 
             // A config key this directory predates has no stored value to
             // compare, so it is added from the config file rather than
-            // refused; `replace_config` below writes it.
-            let (persisted, added) = store.fill_missing_config_keys(&config);
+            // refused; `Store::commit_resumed_state` below writes it.
+            let (persisted, added) = store.fill_missing_config_keys(&config)?;
             if let Some(difference) =
                 first_config_difference(&persisted, &config, processed_through)
             {
@@ -2443,28 +2470,29 @@ async fn fetch_initial_beacon_state(
             // contradict, so the config file wins: the node runs on the
             // persisted config, and keeping the stored one would leave it on
             // the old fork schedule. A key added above has no row yet, which
-            // `replace_config` writes too.
-            if persisted != config || !added.is_empty() {
-                store.replace_config(config.clone());
-            }
+            // is written with the rest of the config. Written below, once
+            // nothing is left to refuse the resume.
+            let replaces_config = persisted != config || !added.is_empty();
 
-            // Like `replace_config` above, only reached once both checks
-            // above have passed; see `Store::from_db_state`'s doc.
-            // Also what makes `beacon_head`'s `.expect` below safe: a
-            // directory whose head had no state at all would have failed
-            // `verify_anchor_states` above instead of reaching here (see
-            // "A head with no block at all" on `repair_head`'s doc), so
-            // this call always leaves the head naming a real block, once it
-            // does not fall through below.
+            // The head repair is planned here and written below with the
+            // config, once nothing is left to refuse the resume, so a refused
+            // start leaves the directory as it found it. Only reached once
+            // both checks above have passed; see `Store::from_db_state`'s
+            // doc. A recorded head whose block row is gone has no state
+            // either (a state is found through its block's slot), and the
+            // plan leaves it as it found it (see "A head with no block at
+            // all" on `repair_head`'s doc), so the planned head's block is
+            // read below and a missing one fails the start as
+            // `UnexpectedMissingBlockHeader`, with nothing written.
             //
-            // `repair_head` can raise the same `AnchorStateLost` its own doc
-            // lists as one of its three outcomes (the walk reaching at or
+            // Planning can raise the same `AnchorStateLost` `repair_head`'s
+            // doc lists as one of its three outcomes (the walk reaching at or
             // below finalized), so it gets the same fallback rather than a
             // bare `?`: a node with a checkpoint-sync URL configured should
             // resync, not abort, in exactly the situation this repair exists
             // for.
-            match store.repair_head() {
-                Ok(()) => {}
+            let repair_plan = match store.plan_head_repair() {
+                Ok(plan) => plan,
                 Err(err @ ethlambda_storage::Error::AnchorStateLost { checkpoint }) => {
                     if checkpoint_urls.is_empty() {
                         error!(?checkpoint, %err, "Anchor checkpoint's state is missing");
@@ -2477,32 +2505,109 @@ async fn fetch_initial_beacon_state(
                     break 'resume;
                 }
                 Err(err) => return Err(err.into()),
-            }
+            };
 
             let now = SystemTime::UNIX_EPOCH
                 .elapsed()
-                .expect("already past the unix epoch")
+                .map_err(|_| checkpoint_sync::CheckpointSyncError::ClockBeforeUnixEpoch)?
                 .as_secs();
             let current_slot = now.saturating_sub(genesis.genesis_time) / config.seconds_per_slot;
-            let (head_slot, _) = store
-                .beacon_head()
-                .expect("repair_head leaves the head naming a real block");
+            let head_root = repair_plan.head();
+            let head_slot = store
+                .try_block_row_verified(&head_root)?
+                .ok_or(ethlambda_storage::Error::UnexpectedMissingBlockHeader(
+                    head_root,
+                ))?
+                .slot;
             let gap = current_slot.saturating_sub(head_slot);
 
-            // Both resuming returns cache the head's state first, so gossip
-            // validation can check a parentless block's signature from the
-            // first message on; see `Store::cache_head_state`.
             if gap <= MAX_RESUMABLE_DB_STATE_AGE {
                 info!(head_slot, current_slot, gap, "Resuming from existing DB");
-                store.cache_head_state()?;
-                return Ok(store);
-            }
-            if checkpoint_urls.is_empty() {
+            } else if checkpoint_urls.is_empty() {
                 warn!(head_slot, current_slot, gap, "DB is stale; resuming anyway");
-                store.cache_head_state()?;
-                return Ok(store);
+            } else if weak_subjectivity_checkpoint.is_some() {
+                // The provider's finalized state is another checkpoint's by
+                // now, and it may not serve the pinned one's; this directory
+                // is judged against the pin below.
+                warn!(
+                    head_slot,
+                    current_slot,
+                    gap,
+                    "DB is stale; resuming it anyway rather than checkpoint syncing, to keep \
+                     the weak subjectivity checkpoint it is held to"
+                );
+            } else {
+                warn!(head_slot, current_slot, gap, "DB is stale; checkpoint sync");
+                break 'resume;
             }
-            warn!(head_slot, current_slot, gap, "DB is stale; checkpoint sync");
+
+            // What the running node reads next, on every tick and as it settles
+            // its custody set, and what it cannot report a damaged row of: read
+            // back here, pinned or not, so that such a row fails the start with
+            // nothing written instead. The justified state stays cached for the
+            // first head computation, which weighs votes by it.
+            store.verify_fork_choice_metadata()?;
+            let pinned = weak_subjectivity_checkpoint.is_some();
+            let justified = store.try_beacon_justified_checkpoint()?.root;
+            let justified_state = resumed_state(&store, justified, pinned)?;
+            let mut block_index = store.try_block_index()?;
+            store.try_validator_custody_count()?;
+            store.custody_record()?;
+
+            // Judged on the directory the planned repair leaves, before
+            // anything is written: a refusal returns here with the recorded
+            // head, `LiveChain`, the canonical slot index and the stored
+            // config as they were.
+            let (held_head, weak_subjectivity) = match weak_subjectivity_checkpoint {
+                Some(trusted) => {
+                    for root in repair_plan.dropped_roots() {
+                        block_index.remove(&root);
+                    }
+                    let (head, rows) = hold_resumed_to_weak_subjectivity(
+                        &mut store,
+                        trusted,
+                        &config,
+                        (head_slot, head_root),
+                        &block_index,
+                    )?;
+                    (Some(head), rows)
+                }
+                None => Default::default(),
+            };
+
+            // Accepted: the config, the rows the open deferred, the head repair,
+            // the head the resume runs on and the rows the judgement found
+            // missing go to disk in one batch. The
+            // canonical index change that head needs is found first, so a
+            // block row missing from it fails the start with nothing written.
+            let head = held_head.map_or(repair_plan.head(), |head| head.root);
+            // The head's state is read, checked and cached before anything is
+            // written, so a state row that does not decode, one that is not
+            // the head's, or a diff whose snapshot is gone (which `has_state`,
+            // and so the plan, counts as a state), fails the start with the
+            // directory as it was, and gossip validation can check a
+            // parentless block's signature from the first message on; see
+            // `Store::cache_head_state`, which does the same for the recorded
+            // head.
+            let state = if head == justified {
+                justified_state
+            } else {
+                resumed_state(&store, head, pinned)?
+            };
+            store.cache_state(ethlambda_storage::CacheKey::BlockState(head), state);
+            let replacement = replaces_config.then(|| config.clone());
+            store.commit_resumed_state(
+                deferred,
+                replacement,
+                repair_plan,
+                head,
+                weak_subjectivity,
+            )?;
+            if let Some(head) = held_head {
+                // Recorded as `fork_choice::get_head_with_index` records a head.
+                store.set_head_payload_status(head.root, head.payload_status);
+            }
+            return Ok(store);
         }
     }
 
@@ -2525,9 +2630,27 @@ async fn fetch_initial_beacon_state(
             fork = state.fork_name().as_str(),
             "No checkpoint URL and no resumable directory: anchoring at this network's genesis"
         );
-        return fork_choice::get_forkchoice_store(backend, state, block, &config)
+        // Judged before the store is written, so a refused start leaves the
+        // data directory as it found it.
+        let hold = match weak_subjectivity_checkpoint {
+            Some(trusted) => {
+                let hold = checkpoint_sync::verify_genesis_weak_subjectivity(&state, &trusted)
+                    .inspect_err(|err| {
+                        error!(%err, "--weak-subjectivity-checkpoint is refused at this network's genesis")
+                    })?;
+                Some((trusted, hold))
+            }
+            None => None,
+        };
+        fork_choice::verify_effective_balances(&state)
+            .map_err(checkpoint_sync::CheckpointSyncError::ImpossibleBalances)?;
+        let mut store = fork_choice::get_forkchoice_store(backend, state, block, &config)
             .inspect_err(|err| error!(%err, "Failed to initialize store from the genesis state"))
-            .map_err(anchor_store_error);
+            .map_err(anchor_store_error)?;
+        if let Some((trusted, hold)) = hold {
+            hold_to_weak_subjectivity(&mut store, trusted, hold);
+        }
+        return Ok(store);
     }
 
     info!(?checkpoint_urls, "Starting beacon checkpoint sync");
@@ -2535,6 +2658,7 @@ async fn fetch_initial_beacon_state(
     let (state, block) = checkpoint_sync::fetch_beacon_anchor_with_retry(
         checkpoint_urls,
         &config,
+        weak_subjectivity_checkpoint,
         genesis.genesis_time,
         genesis.genesis_validators_root,
     )
@@ -2565,6 +2689,172 @@ fn anchor_store_error(err: BeaconError) -> checkpoint_sync::CheckpointSyncError 
         BeaconError::Storage(source) => CheckpointSyncError::AnchorWrite(source),
         BeaconError::ArithmeticOverflow(expr) => CheckpointSyncError::AnchorClockOverflow(expr),
         _ => CheckpointSyncError::AnchorPairingMismatch,
+    }
+}
+
+/// The post-state of the block `root`, which a resumed directory's fork choice
+/// starts from, once it is the one that block commits to
+/// (`fork_choice::verify_post_state`) and holds balances votes can be weighed
+/// by (`fork_choice::verify_effective_balances`).
+///
+/// A state row can decode and be neither. Read so, before the resume writes
+/// anything, such a row fails the start with the directory as it was, where a
+/// node running on it would import nothing its peers accept, or never find a
+/// head.
+///
+/// A state past its block's slot is refused, since nothing would then say its
+/// bytes are the block's, but for the one state that is legitimately there:
+/// the anchor's, of a directory checkpoint synced past an empty slot
+/// ([`is_anchor_state`]). `pinned` refuses that one too, with the error the weak
+/// subjectivity checkpoint's judgement has for it
+/// (`CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot`).
+fn resumed_state(
+    store: &Store,
+    root: H256,
+    pinned: bool,
+) -> Result<Arc<BeaconState>, checkpoint_sync::CheckpointSyncError> {
+    let state = store
+        .get_state(&root)?
+        .ok_or(ethlambda_storage::Error::UnexpectedMissingState(root))?;
+    let block_slot = state.latest_block_header().slot;
+    let advanced_anchor = state.slot() > block_slot && is_anchor_state(store, root, &state)?;
+    if advanced_anchor && pinned {
+        return Err(
+            checkpoint_sync::CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot {
+                epoch: compute_epoch_at_slot(state.slot()),
+                boundary_slot: state.slot(),
+                block_slot,
+            },
+        );
+    }
+    fork_choice::verify_post_state(root, &state, advanced_anchor)
+        .and_then(|()| fork_choice::verify_effective_balances(&state))
+        .map_err(|err| ethlambda_storage::Error::CorruptState {
+            root,
+            reason: err.to_string(),
+        })?;
+    Ok(state)
+}
+
+/// Whether `state`, stored for the block `root`, is at the slot of the anchor
+/// state `store`'s chain starts from, and `root` is the anchor block. A
+/// directory written before that block was recorded goes by the slot alone:
+/// every block after the anchor is past it.
+fn is_anchor_state(
+    store: &Store,
+    root: H256,
+    state: &BeaconState,
+) -> Result<bool, ethlambda_storage::Error> {
+    let anchor = store.anchor_provenance()?;
+    Ok(
+        state.slot() == store.anchor_slot()
+            && anchor.is_none_or(|anchor| anchor.block_root == root),
+    )
+}
+
+/// `--weak-subjectivity-checkpoint` against a data directory being resumed
+/// (`checkpoint_sync::verify_resumed_weak_subjectivity`), and
+/// held on `store` when the directory has not finalized it yet
+/// ([`hold_to_weak_subjectivity`]). A resume whose directory contradicts the
+/// checkpoint, cannot judge it, or was checkpoint synced from an anchor
+/// state no checkpoint root commits to, fails, and does not fall back to
+/// checkpoint sync, since the directory it would run on is the one that
+/// failed.
+///
+/// The head is then computed again (at the directory's own clock) before
+/// anything reads it: the persisted one is whatever the last run recorded,
+/// which a stop between a finality write and the next head computation can
+/// leave on a branch off the finalized block, and the checkpoint judges the
+/// finalized chain, not that head. It is returned for the caller to record
+/// only once [`resumed_head`] finds it one the node can serve. A fork choice
+/// left with no such head fails the start too.
+///
+/// Writes nothing to the directory: `head` and `block_index` are the ones
+/// the caller's planned head repair leaves (`Store::plan_head_repair`), which
+/// the caller writes, with the head and the rows returned here, only once this
+/// accepts the directory. The checkpoint itself is held in memory only, and
+/// the next resume judges the directory from the start again; the rows are
+/// ones an older build's directory lacks.
+fn hold_resumed_to_weak_subjectivity(
+    store: &mut Store,
+    trusted: ethlambda_types::beacon::containers::shared::Checkpoint,
+    config: &Config,
+    head: (u64, H256),
+    block_index: &HashMap<H256, (u64, H256)>,
+) -> Result<(fork_choice::ForkChoiceNode, WeakSubjectivityRows), checkpoint_sync::CheckpointSyncError>
+{
+    let started = std::time::Instant::now();
+    let mut judged =
+        checkpoint_sync::verify_resumed_weak_subjectivity(store, &trusted, head, block_index)
+            .inspect_err(
+                |err| error!(%err, "--weak-subjectivity-checkpoint is not confirmed by this data directory"),
+            )?;
+    info!(
+        elapsed = ?started.elapsed(),
+        "Judged this data directory against --weak-subjectivity-checkpoint"
+    );
+    hold_to_weak_subjectivity(store, trusted, judged.hold);
+    let head = resumed_head(store, config, block_index, trusted.epoch, &mut judged.rows)
+        .inspect_err(
+            |err| error!(%err, "--weak-subjectivity-checkpoint leaves this data directory no head"),
+        )?;
+    Ok((head, judged.rows))
+}
+
+/// The head fork choice finds for a resumed directory held to the weak
+/// subjectivity checkpoint at `checkpoint_epoch`, recorded nowhere yet, once
+/// it is on the finalized block's chain and its block reads back whole. The
+/// caller reads its post-state ([`resumed_state`]).
+///
+/// Fork choice alone does not say so. With no viable leaf it falls back to
+/// the justified root, and it goes by `index`, a table that can hold a block
+/// on another parent than its own. So the head's chain is walked down to the
+/// finalized block again through the blocks themselves
+/// (`checkpoint_sync::verify_resumed_head`). Headers that had no row of their
+/// own on the way are added to `rows`.
+fn resumed_head(
+    store: &Store,
+    config: &Config,
+    index: &HashMap<H256, (u64, H256)>,
+    checkpoint_epoch: u64,
+    rows: &mut WeakSubjectivityRows,
+) -> Result<fork_choice::ForkChoiceNode, checkpoint_sync::CheckpointSyncError> {
+    let head = fork_choice::get_head_node_with_index(store, config, index).map_err(|err| {
+        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+            checkpoint_epoch,
+            reason: format!("fork choice finds no head for this data directory: {err}"),
+        }
+    })?;
+    checkpoint_sync::verify_resumed_head(store, head.root, checkpoint_epoch, index, rows)?;
+    store.try_block_row_verified(&head.root)?.ok_or(
+        ethlambda_storage::Error::UnexpectedMissingBlockHeader(head.root),
+    )?;
+    Ok(head)
+}
+
+/// Holds `store` to `trusted` as `hold` says: a checkpoint the anchor has
+/// finalized needs nothing more, and one it has not is kept on the store,
+/// where fork choice refuses every block and head off its chain until
+/// finality reaches its epoch (`Store::set_weak_subjectivity_checkpoint`).
+fn hold_to_weak_subjectivity(
+    store: &mut Store,
+    trusted: ethlambda_types::beacon::containers::shared::Checkpoint,
+    hold: checkpoint_sync::WeakSubjectivityHold,
+) {
+    let epoch = trusted.epoch;
+    let root = ethlambda_types::ShortRoot(&trusted.root.0);
+    match hold {
+        checkpoint_sync::WeakSubjectivityHold::Finalized => {
+            info!(epoch, %root, "Weak subjectivity checkpoint is finalized in this chain");
+        }
+        checkpoint_sync::WeakSubjectivityHold::UntilFinalized => {
+            store.set_weak_subjectivity_checkpoint(trusted);
+            info!(
+                epoch,
+                %root,
+                "Weak subjectivity checkpoint not finalized yet; fork choice is held to it until it is"
+            );
+        }
     }
 }
 
@@ -3429,7 +3719,7 @@ validators:
 
         // `Store` is not `Debug`, so unwrap the error by pattern rather than
         // with `expect_err`.
-        let Err(err) = fetch_initial_beacon_state(&[], backend, &source).await else {
+        let Err(err) = fetch_initial_beacon_state(&[], backend, &source, None).await else {
             panic!("no anchor is available");
         };
 
@@ -3452,7 +3742,7 @@ validators:
         let urls = [UNREACHABLE_CHECKPOINT_URL.to_string()];
         // `Store` is not `Debug`, so unwrap the error by pattern rather than
         // with `expect_err`.
-        let Err(err) = fetch_initial_beacon_state(&urls, backend, &source).await else {
+        let Err(err) = fetch_initial_beacon_state(&urls, backend, &source, None).await else {
             panic!("a lean directory is not resumable as beacon");
         };
 
@@ -3483,7 +3773,7 @@ validators:
         let source = network::NetworkSource::Loaded(Box::new(loaded));
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
 
-        let store = fetch_initial_beacon_state(&[], backend, &source)
+        let store = fetch_initial_beacon_state(&[], backend, &source, None)
             .await
             .expect("a loaded network anchors at its own genesis");
         assert_eq!(store.chain(), Chain::Beacon);
@@ -3493,11 +3783,2793 @@ validators:
         assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
     }
 
+    /// A loaded network directory whose genesis is `state`, with the devnet
+    /// fixture's `config.yaml`.
+    fn loaded_genesis_network(
+        state: &ethlambda_types::beacon::containers::BeaconState,
+    ) -> (tempfile::TempDir, network::NetworkSource) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+            dir.path().join("config.yaml"),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
+        let loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+        (dir, network::NetworkSource::Loaded(Box::new(loaded)))
+    }
+
+    fn weak_subjectivity_checkpoint(
+        epoch: u64,
+        root: H256,
+    ) -> Option<ethlambda_types::beacon::containers::shared::Checkpoint> {
+        Some(ethlambda_types::beacon::containers::shared::Checkpoint { epoch, root })
+    }
+
+    /// At a genesis anchor, `--weak-subjectivity-checkpoint` at epoch 0 must
+    /// be the genesis block, which genesis finalizes, so nothing more is
+    /// held; a later one is synced up to, kept on the store for fork choice
+    /// to hold the chain to. Another root at epoch 0, or an epoch whose first
+    /// slot is past `u64::MAX`, stops the node before anything is written to
+    /// its data directory.
+    #[tokio::test]
+    async fn a_genesis_anchor_is_held_to_the_weak_subjectivity_checkpoint() {
+        let (_dir, source) = loaded_genesis_network(&beacon::mainnet_genesis_state().unwrap());
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let Ok(unchecked) = fetch_initial_beacon_state(&[], backend, &source, None).await else {
+            panic!("a loaded network anchors at its own genesis");
+        };
+        let genesis_root = unchecked.beacon_finalized_checkpoint().root;
+        assert_eq!(unchecked.weak_subjectivity_checkpoint(), None);
+        drop(unchecked);
+
+        let wrong = H256::repeat_byte(0x5a);
+        for (trusted, held) in [
+            (weak_subjectivity_checkpoint(0, genesis_root), None),
+            (
+                weak_subjectivity_checkpoint(1, genesis_root),
+                weak_subjectivity_checkpoint(1, genesis_root),
+            ),
+            (
+                weak_subjectivity_checkpoint(5, wrong),
+                weak_subjectivity_checkpoint(5, wrong),
+            ),
+        ] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let Ok(store) = fetch_initial_beacon_state(&[], backend, &source, trusted).await else {
+                panic!("{trusted:?} holds from genesis");
+            };
+            assert_eq!(store.beacon_finalized_checkpoint().root, genesis_root);
+            assert_eq!(store.weak_subjectivity_checkpoint(), held, "{trusted:?}");
+        }
+
+        for (trusted, conflict) in [
+            (weak_subjectivity_checkpoint(0, wrong), true),
+            (weak_subjectivity_checkpoint(u64::MAX, genesis_root), false),
+        ] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let Err(err) = fetch_initial_beacon_state(&[], backend.clone(), &source, trusted).await
+            else {
+                panic!("{trusted:?} is refused at genesis");
+            };
+            if conflict {
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointConflict {
+                            epoch: 0,
+                            ..
+                        }
+                    ),
+                    "{err}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                            checkpoint_epoch: u64::MAX,
+                            ..
+                        }
+                    ),
+                    "{err}"
+                );
+            }
+            assert!(
+                Store::from_db_state(backend).unwrap().is_none(),
+                "a refused start writes nothing"
+            );
+        }
+    }
+
+    /// A resumed directory is held to `--weak-subjectivity-checkpoint`,
+    /// recent or stale alike: the genesis block it finalized confirms itself
+    /// with nothing more to hold, another root there stops the node, and a
+    /// checkpoint past its head is kept on the store for fork choice to hold
+    /// the chain to as it syncs up, unless an unrealized checkpoint the
+    /// directory holds already names another block there. The recent
+    /// network's genesis is now; the stale one's is mainnet's own, years
+    /// back, resumed for want of a checkpoint URL.
+    #[tokio::test]
+    async fn a_resumed_directory_is_held_to_the_weak_subjectivity_checkpoint() {
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&state);
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let Ok(first) = fetch_initial_beacon_state(&[], backend.clone(), &source, None).await
+            else {
+                panic!("{label}: first run anchors");
+            };
+            let genesis_root = first.beacon_finalized_checkpoint().root;
+            drop(first);
+
+            for (trusted, held) in [
+                (weak_subjectivity_checkpoint(0, genesis_root), None),
+                (
+                    weak_subjectivity_checkpoint(1, genesis_root),
+                    weak_subjectivity_checkpoint(1, genesis_root),
+                ),
+            ] {
+                let Ok(resumed) =
+                    fetch_initial_beacon_state(&[], backend.clone(), &source, trusted).await
+                else {
+                    panic!("{label}: {trusted:?} holds over this directory");
+                };
+                assert_eq!(
+                    resumed.weak_subjectivity_checkpoint(),
+                    held,
+                    "{label}: {trusted:?}"
+                );
+            }
+
+            // An unrealized justified or finalized checkpoint the directory's
+            // blocks pulled up, which the next epoch's tick would realize, is
+            // held to the checkpoint too: here one at epoch 1 whose block
+            // there is the genesis block, against a checkpoint naming another.
+            let genesis = weak_subjectivity_checkpoint(0, genesis_root).unwrap();
+            let pulled_up = weak_subjectivity_checkpoint(1, genesis_root).unwrap();
+            for (unrealized_justified, unrealized_finalized) in [
+                (pulled_up, genesis),
+                (genesis, pulled_up),
+                (genesis, genesis),
+            ] {
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                store.set_beacon_unrealized_checkpoints(
+                    Some(unrealized_justified),
+                    Some(unrealized_finalized),
+                );
+                drop(store);
+                let other = weak_subjectivity_checkpoint(1, H256::repeat_byte(0x5b));
+                let verdict =
+                    fetch_initial_beacon_state(&[], backend.clone(), &source, other).await;
+                if unrealized_justified == genesis && unrealized_finalized == genesis {
+                    assert!(verdict.is_ok(), "{label}: nothing at epoch 1 yet");
+                    continue;
+                }
+                let Err(err) = verdict else {
+                    panic!("{label}: an unrealized checkpoint off {other:?} must stop the node");
+                };
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointConflict {
+                            epoch: 1,
+                            found,
+                            ..
+                        } if found == genesis_root
+                    ),
+                    "{label}: {err}"
+                );
+            }
+
+            for (trusted, conflict) in [
+                (
+                    weak_subjectivity_checkpoint(0, H256::repeat_byte(0x5a)),
+                    true,
+                ),
+                (weak_subjectivity_checkpoint(u64::MAX, genesis_root), false),
+            ] {
+                let Err(err) =
+                    fetch_initial_beacon_state(&[], backend.clone(), &source, trusted).await
+                else {
+                    panic!("{label}: {trusted:?} must stop the node");
+                };
+                if conflict {
+                    assert!(
+                        matches!(
+                            err,
+                            checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointConflict {
+                                epoch: 0,
+                                ..
+                            }
+                        ),
+                        "{label}: {err}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            err,
+                            checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                                checkpoint_epoch: u64::MAX,
+                                ..
+                            }
+                        ),
+                        "{label}: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The data directory a stop between a finality write and the next head
+    /// computation leaves, anchored at `genesis_state` under `config`:
+    /// justified and finalized at epoch 1 by `f`, at its first slot, on the
+    /// chain `genesis -> d -> f -> c`, while the recorded head `h` is on a
+    /// branch `genesis -> g -> h` that holds `g` where that chain holds `d`
+    /// and `f`. Its clock is at `h`'s slot. The blocks are unsigned, and each
+    /// one's state is the genesis state moved to its slot with that block as
+    /// its latest header: a resume and fork choice read neither signatures
+    /// nor transitions. Returns the backend and the roots `[f, c, d, h]`.
+    fn directory_with_its_head_off_finality(
+        genesis_state: &BeaconState,
+        config: &Config,
+    ) -> (Arc<dyn StorageBackend>, [H256; 4]) {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = fork_choice::get_forkchoice_store(
+            backend.clone(),
+            genesis_state.clone(),
+            genesis_anchor_block(genesis_state),
+            config,
+        )
+        .expect("a genesis anchor");
+        let genesis_root = store.beacon_finalized_checkpoint().root;
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let mut add = |slot: u64, parent_root: H256, graffiti: u8| {
+            add_unsigned_block(&mut store, genesis_state, slot, parent_root, graffiti)
+        };
+        let d = add(spe - 1, genesis_root, 0xd);
+        let f = add(spe, d, 0xf);
+        let c = add(spe + 1, f, 0xc);
+        let g = add(spe - 1, genesis_root, 0x9);
+        let h = add(spe + 2, g, 0x8);
+        let finalized = Store::beacon_checkpoint_as_stored(
+            weak_subjectivity_checkpoint(1, f).expect("a checkpoint"),
+        );
+        store
+            .update_checkpoints(ForkCheckpoints::new(h, Some(finalized), Some(finalized)))
+            .expect("record h as the head with f finalized");
+        let clock = genesis_state.genesis_time() + (spe + 2) * config.seconds_per_slot;
+        store.set_time_ms(clock * 1000).expect("set the clock");
+        drop(store);
+        (backend, [f, c, d, h])
+    }
+
+    /// The genesis state moved to `slot`, with a block there on `parent_root`,
+    /// of a body of root `body_root`, as its latest header, and its root: the
+    /// post-state an unsigned block commits to, with that root in its header as
+    /// an import stores one.
+    fn moved_post_state(
+        genesis_state: &BeaconState,
+        slot: u64,
+        parent_root: H256,
+        body_root: H256,
+    ) -> (H256, BeaconState) {
+        let mut state = genesis_state.clone();
+        *state.slot_mut() = slot;
+        *state.latest_block_header_mut() = ethlambda_types::beacon::containers::BeaconBlockHeader {
+            slot,
+            proposer_index: 0,
+            parent_root,
+            state_root: H256::ZERO,
+            body_root,
+        };
+        let state_root = state.hash_tree_root();
+        state.latest_block_header_mut().state_root = state_root;
+        (state_root, state)
+    }
+
+    /// Adds to `store` an unsigned phase0 block at `slot` on `parent_root`,
+    /// told apart from its siblings by `graffiti`, with the genesis state
+    /// moved to its slot, its latest header that block's, as its post-state.
+    /// Returns the block's root.
+    fn add_unsigned_block(
+        store: &mut Store,
+        genesis_state: &BeaconState,
+        slot: u64,
+        parent_root: H256,
+        graffiti: u8,
+    ) -> H256 {
+        let body = phase0::BeaconBlockBody {
+            graffiti: H256::repeat_byte(graffiti),
+            ..Default::default()
+        };
+        let (state_root, state) =
+            moved_post_state(genesis_state, slot, parent_root, body.hash_tree_root());
+        let block = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
+            message: phase0::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root,
+                state_root,
+                body,
+            },
+            signature: Default::default(),
+        });
+        let root = block.message_hash_tree_root();
+        store
+            .insert_signed_block(root, block)
+            .expect("insert block");
+        store.insert_state(root, state).expect("insert state");
+        root
+    }
+
+    /// A resume held to `--weak-subjectivity-checkpoint` computes its head
+    /// again before it returns, recent or stale alike: the head a stop left
+    /// on a branch off the finalized block is never served. Whether the
+    /// checkpoint is the finalized one or a later one fork choice is held to,
+    /// the start returns `f`'s child `c` as its head, with the canonical
+    /// index on `c`'s chain and `c`'s state, not `h`'s, cached for gossip.
+    /// Without the flag the recorded head is resumed as it was. A directory
+    /// whose fork choice finds no head at all (here the finalized block's own
+    /// fork choice row gone) fails the held start.
+    #[tokio::test]
+    async fn a_held_resume_computes_its_head_again() {
+        use ethlambda_storage::{CacheKey, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let config = source.config().clone();
+
+            let (backend, [_, _, _, h]) =
+                directory_with_its_head_off_finality(&genesis_state, &config);
+            let Ok(unheld) = fetch_initial_beacon_state(&[], backend, &source, None).await else {
+                panic!("{label}: resumes without the flag");
+            };
+            assert_eq!(unheld.beacon_head(), Some((spe + 2, h)), "{label}");
+            drop(unheld);
+
+            for later in [false, true] {
+                let (backend, [f, c, d, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let trusted = if later {
+                    weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c))
+                } else {
+                    weak_subjectivity_checkpoint(1, f)
+                };
+                let Ok(store) = fetch_initial_beacon_state(&[], backend, &source, trusted).await
+                else {
+                    panic!("{label}: {trusted:?} resumes");
+                };
+                assert_eq!(
+                    store.weak_subjectivity_checkpoint(),
+                    trusted.filter(|_| later),
+                    "{label}: {trusted:?}"
+                );
+                assert_eq!(
+                    store.beacon_head(),
+                    Some((spe + 1, c)),
+                    "{label}: {trusted:?}"
+                );
+                for (slot, root) in [
+                    (spe - 1, Some(d)),
+                    (spe, Some(f)),
+                    (spe + 1, Some(c)),
+                    (spe + 2, None),
+                ] {
+                    assert_eq!(
+                        store.canonical_root_at_slot(slot).unwrap(),
+                        root,
+                        "{label}: {trusted:?}, slot {slot}"
+                    );
+                }
+                assert!(store.cached_state(CacheKey::BlockState(c)).is_some());
+                assert!(
+                    store.cached_state(CacheKey::BlockState(h)).is_none(),
+                    "{label}: {trusted:?}"
+                );
+            }
+
+            let (backend, [f, ..]) = directory_with_its_head_off_finality(&genesis_state, &config);
+            let mut row = spe.to_be_bytes().to_vec();
+            row.extend_from_slice(&f.0);
+            let mut batch = backend.begin_write().unwrap();
+            batch.delete_batch(Table::LiveChain, vec![row]).unwrap();
+            batch.commit().unwrap();
+            let trusted = weak_subjectivity_checkpoint(1, f);
+            let Err(err) = fetch_initial_beacon_state(&[], backend, &source, trusted).await else {
+                panic!("{label}: no head, so the held start fails");
+            };
+            assert!(
+                matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                        checkpoint_epoch: 1,
+                        reason,
+                    } if reason.contains("fork choice")
+                ),
+                "{label}: {err}"
+            );
+        }
+    }
+
+    /// Finality past the checkpoint does not say where fork choice goes next.
+    /// It falls back to the justified root when no leaf is viable, and the next
+    /// epoch's tick moves it to the unrealized checkpoints, with nothing left
+    /// by then to hold either to the finalized block's chain. Here
+    /// `directory_with_its_head_off_finality` gains `s`, a block at `f`'s slot
+    /// on `d`, which finality's pruning keeps, as its justified, unrealized
+    /// justified or unrealized finalized checkpoint at epoch 1, whose block is
+    /// `f`. Held to the finalized checkpoint, to an earlier one on its chain or
+    /// to a later one, the start fails, recent or stale alike, with nothing
+    /// written.
+    #[tokio::test]
+    async fn a_held_resume_refuses_a_checkpoint_off_the_finalized_chain() {
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let config = source.config().clone();
+            for checkpoint in ["justified", "unrealized justified", "unrealized finalized"] {
+                for pin in ["finalized", "earlier", "later"] {
+                    let case = format!("{label}: {checkpoint}, pinned to the {pin} one");
+                    let (backend, [f, _, d, h]) =
+                        directory_with_its_head_off_finality(&genesis_state, &config);
+                    let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                    let (_, genesis_root) = store.try_block_entry(&d).unwrap().unwrap();
+                    let s = add_unsigned_block(&mut store, &genesis_state, spe, d, 0x5);
+                    let off = weak_subjectivity_checkpoint(1, s);
+                    match checkpoint {
+                        "justified" => {
+                            let justified =
+                                Store::beacon_checkpoint_as_stored(off.expect("a checkpoint"));
+                            store
+                                .update_checkpoints(ForkCheckpoints::new(h, Some(justified), None))
+                                .expect("record s as justified");
+                            assert_eq!(
+                                fork_choice::get_head_node(&store, &config).unwrap().root,
+                                s,
+                                "{case}: no viable leaf, so fork choice falls back to s"
+                            );
+                        }
+                        "unrealized justified" => {
+                            store.set_beacon_unrealized_checkpoints(off, None);
+                        }
+                        _ => store.set_beacon_unrealized_checkpoints(None, off),
+                    }
+                    drop(store);
+
+                    let trusted = match pin {
+                        "finalized" => weak_subjectivity_checkpoint(1, f),
+                        "earlier" => weak_subjectivity_checkpoint(0, genesis_root),
+                        _ => weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c)),
+                    };
+                    let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                    assert!(
+                        matches!(
+                            &err,
+                            checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                                reason,
+                                ..
+                            } if reason.contains("checkpoint")
+                                && reason.contains("is not on the chain of the finalized block")
+                        ),
+                        "{case}: {err}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Fork choice picks its head by the block index, a table of its own, and
+    /// one link there can be well formed and not be the block's. Here
+    /// `directory_with_its_head_off_finality`'s index has the recorded head `h`
+    /// on `f`'s child `c`, where `h` itself names `g`, off the finalized chain:
+    /// fork choice picks `h`, and by the index `f` is its block at the finalized
+    /// epoch. Its own header says otherwise, and a start held to the finalized
+    /// checkpoint or to a later one fails, recent or stale alike, with nothing
+    /// written.
+    #[tokio::test]
+    async fn a_held_resume_refuses_a_head_its_index_alone_puts_on_the_finalized_chain() {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let config = source.config().clone();
+            for later in [false, true] {
+                let case = format!("{label}: pinned to a later checkpoint {later}");
+                let (backend, [f, c, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let mut key = (spe + 2).to_be_bytes().to_vec();
+                key.extend_from_slice(&h.0);
+                damage_row(&backend, Table::LiveChain, &key, Some(c.0.to_vec()));
+                let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let index = store.try_block_index().expect("every row is well formed");
+                let head = fork_choice::get_head_node_with_index(&store, &config, &index);
+                assert_eq!(head.expect("a head").root, h, "{case}");
+                let by_the_index = fork_choice::get_checkpoint_block(&index, h, 1);
+                assert_eq!(by_the_index.expect("indexed"), f, "{case}");
+                drop(store);
+
+                let trusted = if later {
+                    weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c))
+                } else {
+                    weak_subjectivity_checkpoint(1, f)
+                };
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                assert!(
+                    matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                            reason,
+                            ..
+                        } if reason.contains("block index does not hold block")
+                    ),
+                    "{case}: {err}"
+                );
+            }
+        }
+    }
+
+    /// An import admits its block to fork choice before its state is stored, so
+    /// a hard stop can leave a child of the recorded head, or a leaf of another
+    /// branch, that fork choice would pick with no state to run on. Here
+    /// `directory_with_its_head_off_finality`'s clock moves into epoch 2, where
+    /// fork choice goes by a leaf's pulled-up justification without reading its
+    /// state, and `f`'s child `c`, the head it picks, loses its state rows,
+    /// while the recorded head `h` and `f`, justified and finalized, keep
+    /// theirs. The start takes `c` out of fork choice in the one batch it writes
+    /// and runs, on `f` when held to the finalized checkpoint or a later one, on
+    /// `h` when not, recent or stale alike, and so does the start after it. A
+    /// state that is there and does not decode is damage, not a stop, and still
+    /// fails the held start; so does `f`'s own gone.
+    #[tokio::test]
+    async fn a_resume_recovers_from_a_child_whose_state_was_never_stored() {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let config = source.config().clone();
+            let directory = || {
+                let (backend, roots) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let clock = genesis_state.genesis_time() + (2 * spe + 1) * config.seconds_per_slot;
+                store.set_time_ms(clock * 1000).expect("set the clock");
+                drop(store);
+                (backend, roots)
+            };
+            for pin in ["none", "finalized", "later"] {
+                let case = format!("{label}: {pin}");
+                let (backend, [f, c, _, h]) = directory();
+                lose_state(&backend, spe + 1, c);
+                let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                assert!(!store.has_state(&c).unwrap(), "{case}: c's state is gone");
+                assert!(store.has_state(&h).unwrap(), "{case}: h keeps its state");
+                assert_eq!(
+                    fork_choice::get_head_node(&store, &config).unwrap().root,
+                    c,
+                    "{case}: fork choice still picks c"
+                );
+                drop(store);
+
+                let (trusted, head) = match pin {
+                    "none" => (None, (spe + 2, h)),
+                    "finalized" => (weak_subjectivity_checkpoint(1, f), (spe, f)),
+                    _ => {
+                        let later = weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c));
+                        (later, (spe, f))
+                    }
+                };
+                for (start, batches) in [("first", 1), ("second", 0)] {
+                    let counted = CountedWrites::wrap(&backend);
+                    let store =
+                        match fetch_initial_beacon_state(&[], counted.clone(), &source, trusted)
+                            .await
+                        {
+                            Ok(store) => store,
+                            Err(err) => panic!("{case}: {start}: resumes: {err}"),
+                        };
+                    assert_eq!(counted.batches(), batches, "{case}: {start}");
+                    assert_eq!(store.beacon_head(), Some(head), "{case}: {start}");
+                    assert!(!store.block_index().contains_key(&c), "{case}: {start}");
+                    assert_eq!(
+                        fork_choice::get_head_node(&store, &config).unwrap().root,
+                        f,
+                        "{case}: {start}: no stateless leaf is left to pick"
+                    );
+                }
+            }
+
+            let (backend, [f, c, ..]) = directory();
+            let mut key = (spe + 1).to_be_bytes().to_vec();
+            key.extend_from_slice(&c.0);
+            damage_row(&backend, Table::StateDiffs, &key, Some(vec![0xab, 0xcd]));
+            let trusted = weak_subjectivity_checkpoint(1, f);
+            let case = format!("{label}: c's state does not decode");
+            let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+            assert!(
+                matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::DbState(err) if is_corrupt_state(err, c)
+                ),
+                "{case}: {err}"
+            );
+
+            let (backend, [f, ..]) = directory();
+            lose_state(&backend, spe, f);
+            let trusted = weak_subjectivity_checkpoint(1, f);
+            let case = format!("{label}: f's state is gone");
+            let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+            assert!(
+                matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::DbState(
+                        ethlambda_storage::Error::AnchorStateLost { checkpoint }
+                    ) if checkpoint.root == f
+                ),
+                "{case}: {err}"
+            );
+        }
+    }
+
+    /// [`loaded_genesis_network`] with its config file's `CONFIG_NAME` set to
+    /// `name`: a label a resume writes over the stored config rather than
+    /// refusing.
+    fn renamed_genesis_network(
+        state: &ethlambda_types::beacon::containers::BeaconState,
+        name: &str,
+    ) -> (tempfile::TempDir, network::NetworkSource) {
+        let fixture = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+        )
+        .unwrap();
+        let renamed = fixture.replace(
+            "CONFIG_NAME: 'ethlambda-devnet'",
+            &format!("CONFIG_NAME: '{name}'"),
+        );
+        assert_ne!(renamed, fixture, "the fixture names its network");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), renamed).unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
+        let loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+        (dir, network::NetworkSource::Loaded(Box::new(loaded)))
+    }
+
+    /// Deletes the state rows of the block `root` at `slot`, as a hard stop
+    /// before the state writer stored them leaves them.
+    fn lose_state(backend: &Arc<dyn StorageBackend>, slot: u64, root: H256) {
+        use ethlambda_storage::Table;
+
+        let mut key = slot.to_be_bytes().to_vec();
+        key.extend_from_slice(&root.0);
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .delete_batch(Table::States, vec![key.clone()])
+            .unwrap();
+        batch.delete_batch(Table::StateDiffs, vec![key]).unwrap();
+        batch.commit().unwrap();
+    }
+
+    /// The `Metadata` row saying how far a beacon directory's parked blocks
+    /// have parked-proposer rows. A directory an older build wrote has none.
+    const PENDING_PROPOSER_TRACKED: &[u8] = b"beacon_api/v1/pending_proposer_tracked";
+
+    /// The raw [`PENDING_PROPOSER_TRACKED`] row, read off the backend rather
+    /// than through a `Store`, since `Store::from_db_state` writes it to a
+    /// directory that lacks it.
+    fn tracking_row(backend: &Arc<dyn StorageBackend>) -> Option<Vec<u8>> {
+        use ethlambda_storage::Table;
+
+        let view = backend.begin_read().unwrap();
+        view.get(Table::Metadata, PENDING_PROPOSER_TRACKED).unwrap()
+    }
+
+    /// Deletes the [`PENDING_PROPOSER_TRACKED`] row, leaving the directory as
+    /// an older build wrote it.
+    fn forget_tracking_row(backend: &Arc<dyn StorageBackend>) {
+        use ethlambda_storage::Table;
+
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .delete_batch(Table::Metadata, vec![PENDING_PROPOSER_TRACKED.to_vec()])
+            .unwrap();
+        batch.commit().unwrap();
+        assert_eq!(tracking_row(backend), None);
+    }
+
+    /// Every row of every table, to tell a start that wrote nothing.
+    fn every_row(
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Vec<(ethlambda_storage::Table, ethlambda_storage::StorageEntry)> {
+        let view = backend.begin_read().unwrap();
+        ethlambda_storage::ALL_TABLES
+            .into_iter()
+            .flat_map(|table| {
+                view.prefix_iterator(table, &[])
+                    .unwrap()
+                    .map(|entry| (table, entry.unwrap()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// A held resume judges the directory its head repair would leave before
+    /// writing anything, and a refusal writes nothing. Here
+    /// `directory_with_its_head_off_finality`'s recorded head `h` loses its
+    /// state rows while its parent `g` keeps its own, so the repair would
+    /// rewind the head to `g` and drop `h` from fork choice, and the config
+    /// file renames the network, which an accepted resume writes over the
+    /// stored config. Refused for a checkpoint other than the finalized
+    /// block at its epoch, for a justified checkpoint off the finalized chain
+    /// (`s`, at epoch 1) and for a head whose state does not decode (`c`, its
+    /// diff cut short, the clock in epoch 2), recent or stale alike,
+    /// the start leaves `h` recorded, in fork choice and in the canonical
+    /// slot index, and the stored config's name as it was. The directory is
+    /// an older build's, with no parked block tracking row, which a refused
+    /// start does not write either.
+    #[tokio::test]
+    async fn a_refused_held_resume_writes_neither_its_head_repair_nor_its_config() {
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            assert_ne!(renamed.config().config_name, config.config_name);
+            for refusal in ["conflict", "off the chain", "damaged head"] {
+                let (backend, [f, c, d, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let trusted = match refusal {
+                    "conflict" => weak_subjectivity_checkpoint(1, H256::repeat_byte(0x5a)),
+                    "off the chain" => {
+                        let s = add_unsigned_block(&mut store, &genesis_state, spe, d, 0x5);
+                        let justified = Store::beacon_checkpoint_as_stored(
+                            weak_subjectivity_checkpoint(1, s).expect("a checkpoint"),
+                        );
+                        store
+                            .update_checkpoints(ForkCheckpoints::new(h, Some(justified), None))
+                            .expect("record s as justified");
+                        weak_subjectivity_checkpoint(1, f)
+                    }
+                    _ => {
+                        let clock =
+                            genesis_state.genesis_time() + (2 * spe + 1) * config.seconds_per_slot;
+                        store.set_time_ms(clock * 1000).expect("set the clock");
+                        weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c))
+                    }
+                };
+                let (_, g) = store.try_block_entry(&h).unwrap().unwrap();
+                drop(store);
+                lose_state(&backend, spe + 2, h);
+                if refusal == "damaged head" {
+                    let mut key = (spe + 1).to_be_bytes().to_vec();
+                    key.extend_from_slice(&c.0);
+                    let cut = Some(vec![0xab, 0xcd]);
+                    damage_row(&backend, ethlambda_storage::Table::StateDiffs, &key, cut);
+                }
+
+                let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                assert!(!store.has_state(&h).unwrap(), "{label}: h's state is gone");
+                assert!(store.has_state(&g).unwrap(), "{label}: g keeps its state");
+                let plan = store.plan_head_repair().unwrap();
+                assert_eq!(plan.head(), g, "{label}: the repair rewinds h to g");
+                assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), [h], "{label}");
+                drop(store);
+                forget_tracking_row(&backend);
+
+                let Err(err) =
+                    fetch_initial_beacon_state(&[], backend.clone(), &renamed, trusted).await
+                else {
+                    panic!("{label}: {refusal}: the start is refused");
+                };
+                let expected = match refusal {
+                    "conflict" => matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointConflict {
+                            epoch: 1,
+                            ..
+                        }
+                    ),
+                    "off the chain" => matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                            reason,
+                            ..
+                        } if reason.contains("is not on the chain of the finalized block")
+                    ),
+                    _ => matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::DbState(err)
+                            if is_corrupt_state(err, c)
+                    ),
+                };
+                assert!(expected, "{label}: {refusal}: {err}");
+                assert_eq!(
+                    tracking_row(&backend),
+                    None,
+                    "{label}: {refusal}: the older build's directory is not marked"
+                );
+
+                let reopened = Store::from_db_state(backend).unwrap().unwrap();
+                assert_eq!(
+                    reopened.beacon_head(),
+                    Some((spe + 2, h)),
+                    "{label}: {refusal}: the head is not rewound"
+                );
+                assert_eq!(
+                    reopened.canonical_root_at_slot(spe + 2).unwrap(),
+                    Some(h),
+                    "{label}: {refusal}: h keeps its canonical slot row"
+                );
+                assert!(
+                    reopened.block_index().contains_key(&h),
+                    "{label}: {refusal}: h stays in fork choice"
+                );
+                assert_eq!(
+                    reopened.config().config_name,
+                    config.config_name,
+                    "{label}: {refusal}: the stored config is not replaced"
+                );
+            }
+        }
+    }
+
+    /// An accepted resume writes its head repair, held or not, recent or
+    /// stale alike. Here `directory_with_its_head_off_finality` gains `t`, a
+    /// child of `f`'s child `c`, recorded as the head with its state rows
+    /// gone, which fork choice still picks while its `LiveChain` row stands
+    /// (the clock in epoch 2). The repair rewinds the head to `c` and drops
+    /// `t` from fork choice. Held to the finalized checkpoint or to a later
+    /// one, fork choice runs on the directory the repair leaves and finds
+    /// `c` too, where on the unrepaired one it finds the stateless `t`. The
+    /// returned and the reopened store both have `c` as their head, in the
+    /// canonical slot index too, no `t` in fork choice, and the renamed
+    /// config. The directory is an older build's, with no parked block
+    /// tracking row, and the resume writes one through the slot after the
+    /// head it found recorded, `t`'s.
+    #[tokio::test]
+    async fn an_accepted_resume_writes_its_head_repair() {
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            for pin in ["none", "finalized", "later"] {
+                let (backend, [f, c, _, _]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let t = add_unsigned_block(&mut store, &genesis_state, spe + 2, c, 0x7);
+                store
+                    .update_checkpoints(ForkCheckpoints::head_only(t))
+                    .expect("record t as the head");
+                let clock = genesis_state.genesis_time() + (2 * spe + 1) * config.seconds_per_slot;
+                store.set_time_ms(clock * 1000).expect("set the clock");
+                drop(store);
+                lose_state(&backend, spe + 2, t);
+
+                let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                assert!(!store.has_state(&t).unwrap(), "{label}: t's state is gone");
+                assert!(store.has_state(&c).unwrap(), "{label}: c keeps its state");
+                assert_eq!(
+                    fork_choice::get_head_node(&store, &config).unwrap().root,
+                    t,
+                    "{label}: unrepaired, fork choice picks t"
+                );
+                let plan = store.plan_head_repair().unwrap();
+                assert_eq!(plan.head(), c, "{label}: the repair rewinds t to c");
+                assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), [t], "{label}");
+                drop(store);
+                forget_tracking_row(&backend);
+
+                let trusted = match pin {
+                    "none" => None,
+                    "finalized" => weak_subjectivity_checkpoint(1, f),
+                    _ => weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c)),
+                };
+                let store =
+                    match fetch_initial_beacon_state(&[], backend.clone(), &renamed, trusted).await
+                    {
+                        Ok(store) => store,
+                        Err(err) => panic!("{label}: {pin}: resumes: {err}"),
+                    };
+                assert_eq!(store.beacon_head(), Some((spe + 1, c)), "{label}: {pin}");
+                assert!(!store.block_index().contains_key(&t), "{label}: {pin}");
+                assert_eq!(
+                    fork_choice::get_head_node(&store, &config).unwrap().root,
+                    c,
+                    "{label}: {pin}: the recorded head is fork choice's"
+                );
+                drop(store);
+                assert_eq!(
+                    tracking_row(&backend),
+                    Some((spe + 3).to_be_bytes().to_vec()),
+                    "{label}: {pin}: the older build's directory is marked through t's slot plus one"
+                );
+
+                let reopened = Store::from_db_state(backend).unwrap().unwrap();
+                assert_eq!(reopened.beacon_head(), Some((spe + 1, c)), "{label}: {pin}");
+                assert_eq!(
+                    reopened.canonical_root_at_slot(spe + 1).unwrap(),
+                    Some(c),
+                    "{label}: {pin}"
+                );
+                assert_eq!(
+                    reopened.canonical_root_at_slot(spe + 2).unwrap(),
+                    None,
+                    "{label}: {pin}"
+                );
+                assert!(
+                    !reopened.block_index().contains_key(&t),
+                    "{label}: {pin}: t is out of fork choice"
+                );
+                assert_eq!(
+                    reopened.config().config_name,
+                    renamed.config().config_name,
+                    "{label}: {pin}: the renamed config is written"
+                );
+            }
+        }
+    }
+
+    /// An accepted resume finds the canonical index change its head needs
+    /// before it writes anything, so a block row missing from that walk fails
+    /// the start with nothing written. Here `directory_with_its_head_off_finality`
+    /// gains `x`, a child of the recorded head `h`, recorded as the head with
+    /// its state rows gone (the clock in epoch 2), so the repair rewinds the
+    /// head to `h` and drops `x`. `h`'s parent `g` loses its block row, which
+    /// neither the repair, the checkpoint's judge nor fork choice reads. The
+    /// directory is an older build's, with no parked block tracking row, and
+    /// the config file renames the network. Held to the finalized checkpoint
+    /// or to a later one, fork choice picks `c`, which has its state and is
+    /// on the finalized chain, but the index change from `x` to `c` walks
+    /// `h`'s branch down through `g`: the start fails naming `g`, recent or
+    /// stale alike, and every row of every table is as it was.
+    #[tokio::test]
+    async fn a_resume_whose_head_does_not_connect_writes_nothing() {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            for pin in ["finalized", "later"] {
+                let (backend, [f, _, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let (_, g) = store.try_block_entry(&h).unwrap().unwrap();
+                let x = add_unsigned_block(&mut store, &genesis_state, spe + 3, h, 0x6);
+                store
+                    .update_checkpoints(ForkCheckpoints::head_only(x))
+                    .expect("record x as the head");
+                let clock = genesis_state.genesis_time() + (2 * spe + 1) * config.seconds_per_slot;
+                store.set_time_ms(clock * 1000).expect("set the clock");
+                drop(store);
+                lose_state(&backend, spe + 3, x);
+
+                let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let plan = store.plan_head_repair().unwrap();
+                assert_eq!(plan.head(), h, "{label}: the repair rewinds x to h");
+                assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), [x], "{label}");
+                drop(store);
+                let mut batch = backend.begin_write().unwrap();
+                batch
+                    .delete_batch(Table::BlockHeaders, vec![g.0.to_vec()])
+                    .unwrap();
+                batch.commit().unwrap();
+                forget_tracking_row(&backend);
+                let before = every_row(&backend);
+
+                let trusted = match pin {
+                    "finalized" => weak_subjectivity_checkpoint(1, f),
+                    _ => weak_subjectivity_checkpoint(2, H256::repeat_byte(0x5c)),
+                };
+                let Err(err) =
+                    fetch_initial_beacon_state(&[], backend.clone(), &renamed, trusted).await
+                else {
+                    panic!("{label}: {pin}: g's block row is missing");
+                };
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::DbState(
+                            ethlambda_storage::Error::UnexpectedMissingBlockHeader(root)
+                        ) if root == g
+                    ),
+                    "{label}: {pin}: {err}"
+                );
+                assert!(
+                    every_row(&backend) == before,
+                    "{label}: {pin}: the failed start writes nothing"
+                );
+                assert_eq!(tracking_row(&backend), None, "{label}: {pin}");
+
+                // Reopened without writing, so the rows read are the start's.
+                let (reopened, _) = Store::from_db_state_deferred(backend.clone())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reopened.beacon_head(), Some((spe + 3, x)), "{label}: {pin}");
+                assert_eq!(
+                    reopened.canonical_root_at_slot(spe + 3).unwrap(),
+                    Some(x),
+                    "{label}: {pin}"
+                );
+                assert!(reopened.block_index().contains_key(&x), "{label}: {pin}");
+                assert_eq!(
+                    reopened.config().config_name,
+                    config.config_name,
+                    "{label}: {pin}: the stored config is not replaced"
+                );
+                drop(reopened);
+                assert!(every_row(&backend) == before, "{label}: {pin}");
+            }
+        }
+    }
+
+    /// `inner`, counting the write batches begun on it, to tell a start that
+    /// opened none.
+    struct CountedWrites {
+        inner: Arc<dyn StorageBackend>,
+        batches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountedWrites {
+        fn wrap(inner: &Arc<dyn StorageBackend>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: inner.clone(),
+                batches: Default::default(),
+            })
+        }
+
+        fn batches(&self) -> usize {
+            self.batches.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    impl StorageBackend for CountedWrites {
+        fn begin_read(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageReadView + '_>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.batches
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.inner.begin_write()
+        }
+    }
+
+    /// Whether `err` is `root`'s stored state failing to decode, as
+    /// `Store::get_state` reports it.
+    fn is_corrupt_state(err: &ethlambda_storage::Error, root: H256) -> bool {
+        use ethlambda_storage::Error;
+
+        let Error::StateRebuild(inner) = err else {
+            return false;
+        };
+        matches!(**inner, Error::CorruptState { root: corrupt, .. } if corrupt == root)
+    }
+
+    /// A resume reads the state of the head it runs on before it writes
+    /// anything, so a state row that does not decode fails the start with
+    /// nothing written. Here `directory_with_its_head_off_finality` gains `x`,
+    /// a child of the recorded head `h`, recorded as the head with its state
+    /// rows gone, so the repair rewinds the head to `h` and drops `x`, and
+    /// `h`'s state rows hold bytes that do not decode, which neither the
+    /// anchor checks nor the repair read. The directory is an older build's,
+    /// with no parked block tracking row, the config file renames the network
+    /// and no checkpoint is pinned, so an accepted resume would write the
+    /// tracking row, the config, the repair and the head. The start fails
+    /// naming `h`'s state, recent or stale alike, opens no write batch, and
+    /// every row of every table is as it was.
+    #[tokio::test]
+    async fn a_resume_whose_head_state_does_not_decode_writes_nothing() {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            let (backend, [_, _, _, h]) =
+                directory_with_its_head_off_finality(&genesis_state, &config);
+            let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let x = add_unsigned_block(&mut store, &genesis_state, spe + 3, h, 0x6);
+            store
+                .update_checkpoints(ForkCheckpoints::head_only(x))
+                .expect("record x as the head");
+            drop(store);
+            lose_state(&backend, spe + 3, x);
+
+            let mut key = (spe + 2).to_be_bytes().to_vec();
+            key.extend_from_slice(&h.0);
+            let view = backend.begin_read().unwrap();
+            let rows: Vec<Table> = [Table::States, Table::StateDiffs]
+                .into_iter()
+                .filter(|&table| view.contains(table, &key).unwrap())
+                .collect();
+            drop(view);
+            assert!(!rows.is_empty(), "{label}: h has a state row");
+            let mut batch = backend.begin_write().unwrap();
+            for table in rows {
+                let garbage = vec![(key.clone(), vec![0xff; 3])];
+                batch.put_batch(table, garbage).unwrap();
+            }
+            batch.commit().unwrap();
+            forget_tracking_row(&backend);
+
+            // Opened without writing, so the rows the start reads are these.
+            let (store, _) = Store::from_db_state_deferred(backend.clone())
+                .unwrap()
+                .unwrap();
+            assert!(store.has_state(&h).unwrap(), "{label}: h's rows stand");
+            assert!(
+                store
+                    .get_state(&h)
+                    .err()
+                    .is_some_and(|err| is_corrupt_state(&err, h)),
+                "{label}: h's state does not decode"
+            );
+            let plan = store.plan_head_repair().unwrap();
+            assert_eq!(plan.head(), h, "{label}: the repair rewinds x to h");
+            assert_eq!(plan.dropped_roots().collect::<Vec<_>>(), [x], "{label}");
+            drop(store);
+            let before = every_row(&backend);
+            let counted = CountedWrites::wrap(&backend);
+
+            let Err(err) = fetch_initial_beacon_state(&[], counted.clone(), &renamed, None).await
+            else {
+                panic!("{label}: h's state does not decode");
+            };
+            assert!(
+                matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::DbState(err) if is_corrupt_state(err, h)
+                ),
+                "{label}: {err}"
+            );
+            assert_eq!(counted.batches(), 0, "{label}: no write batch is opened");
+            assert!(
+                every_row(&backend) == before,
+                "{label}: the failed start writes nothing"
+            );
+            assert_eq!(tracking_row(&backend), None, "{label}");
+        }
+    }
+
+    /// A recorded head whose block row is gone fails the start, rather than
+    /// panicking, before anything is written. Here
+    /// `directory_with_its_head_off_finality`'s recorded head `h`, off the
+    /// chain of `f`, which is justified and finalized and keeps its rows,
+    /// loses its block row. That hides its state rows too, which are found
+    /// through its block's slot, so the head repair leaves `h` as it found
+    /// it. The config file renames the network. Pinned to the finalized
+    /// checkpoint or not, recent or stale alike, the start fails naming `h`,
+    /// opens no write batch, and every row of every table is as it was.
+    #[tokio::test]
+    async fn a_resume_whose_recorded_head_has_no_block_row_writes_nothing() {
+        use ethlambda_storage::Table;
+
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            for pin in ["none", "finalized"] {
+                let (backend, [f, _, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                let mut batch = backend.begin_write().unwrap();
+                batch
+                    .delete_batch(Table::BlockHeaders, vec![h.0.to_vec()])
+                    .unwrap();
+                batch.commit().unwrap();
+
+                // Opened without writing, so the rows the start reads are these.
+                let (store, _) = Store::from_db_state_deferred(backend.clone())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(store.head().unwrap(), h, "{label}: h is recorded");
+                assert_eq!(store.try_block_entry(&h).unwrap(), None, "{label}");
+                assert_eq!(
+                    store.plan_head_repair().unwrap().head(),
+                    h,
+                    "{label}: the repair leaves h as it found it"
+                );
+                drop(store);
+                let before = every_row(&backend);
+                let counted = CountedWrites::wrap(&backend);
+
+                let trusted = match pin {
+                    "none" => None,
+                    _ => weak_subjectivity_checkpoint(1, f),
+                };
+                let Err(err) =
+                    fetch_initial_beacon_state(&[], counted.clone(), &renamed, trusted).await
+                else {
+                    panic!("{label}: {pin}: h's block row is missing");
+                };
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::DbState(
+                            ethlambda_storage::Error::UnexpectedMissingBlockHeader(root)
+                        ) if root == h
+                    ),
+                    "{label}: {pin}: {err}"
+                );
+                assert_eq!(
+                    counted.batches(),
+                    0,
+                    "{label}: {pin}: no write batch is opened"
+                );
+                assert!(
+                    every_row(&backend) == before,
+                    "{label}: {pin}: the failed start writes nothing"
+                );
+            }
+        }
+    }
+
+    /// `directory_with_its_head_off_finality` with `x`, a child of the
+    /// recorded head `h` one slot later, recorded as the head. `h` is the
+    /// first block of its snapshot interval on its branch, so its state is a
+    /// snapshot, and `x`'s is a diff against it. The directory is an older
+    /// build's, with no parked block tracking row. Returns the backend and the
+    /// roots `h` and `x`, at `slots_per_epoch() + 2` and `+ 3`.
+    fn directory_with_a_diff_for_its_head(
+        genesis_state: &BeaconState,
+        config: &Config,
+    ) -> (Arc<dyn StorageBackend>, H256, H256) {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let (backend, [_, _, _, h]) = directory_with_its_head_off_finality(genesis_state, config);
+        let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+        let x = add_unsigned_block(&mut store, genesis_state, spe + 3, h, 0x6);
+        store
+            .update_checkpoints(ForkCheckpoints::head_only(x))
+            .expect("record x as the head");
+        drop(store);
+        forget_tracking_row(&backend);
+
+        let view = backend.begin_read().unwrap();
+        let rows = |slot: u64, root: H256| {
+            let mut key = slot.to_be_bytes().to_vec();
+            key.extend_from_slice(&root.0);
+            [Table::States, Table::StateDiffs].map(|table| view.contains(table, &key).unwrap())
+        };
+        assert_eq!(rows(spe + 2, h), [true, false], "h's state is a snapshot");
+        assert_eq!(rows(spe + 3, x), [false, true], "x's state is a diff");
+        drop(view);
+        (backend, h, x)
+    }
+
+    /// A resume reads the state of the head it runs on, not only its rows,
+    /// before it writes anything, so a diff whose snapshot is gone fails the
+    /// start with nothing written. Here `directory_with_a_diff_for_its_head`
+    /// loses `h`'s snapshot, which the head `x`'s diff is against: `has_state`
+    /// finds `x`'s diff row without reading it, so the head repair keeps `x`,
+    /// and `get_state` finds no state for it. The config file renames the
+    /// network and no checkpoint is pinned, so an accepted resume would write
+    /// the tracking row and the config. The start fails naming `x`'s state,
+    /// recent or stale alike, opens no write batch, and every row of every
+    /// table is as it was.
+    #[tokio::test]
+    async fn a_resume_whose_head_diff_lost_its_snapshot_writes_nothing() {
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            let (backend, h, x) = directory_with_a_diff_for_its_head(&genesis_state, &config);
+            lose_state(&backend, spe + 2, h);
+
+            // Opened without writing, so the rows the start reads are these.
+            let (store, _) = Store::from_db_state_deferred(backend.clone())
+                .unwrap()
+                .unwrap();
+            assert!(store.has_state(&x).unwrap(), "{label}: x's diff stands");
+            assert!(
+                store.get_state(&x).unwrap().is_none(),
+                "{label}: x's state is not there to read"
+            );
+            let plan = store.plan_head_repair().unwrap();
+            assert_eq!(plan.head(), x, "{label}: the repair keeps x");
+            assert_eq!(plan.dropped_roots().count(), 0, "{label}");
+            drop(store);
+            let before = every_row(&backend);
+            let counted = CountedWrites::wrap(&backend);
+
+            let Err(err) = fetch_initial_beacon_state(&[], counted.clone(), &renamed, None).await
+            else {
+                panic!("{label}: x's state is missing");
+            };
+            assert!(
+                matches!(
+                    err,
+                    checkpoint_sync::CheckpointSyncError::DbState(
+                        ethlambda_storage::Error::UnexpectedMissingState(root)
+                    ) if root == x
+                ),
+                "{label}: {err}"
+            );
+            assert_eq!(counted.batches(), 0, "{label}: no write batch is opened");
+            assert!(
+                every_row(&backend) == before,
+                "{label}: the failed start writes nothing"
+            );
+            assert_eq!(tracking_row(&backend), None, "{label}");
+        }
+    }
+
+    /// A head whose diff row is too short to hold its own frame header, as a
+    /// row cut short at rest is, fails the start as a corrupt state, rather
+    /// than panicking, before anything is written. Here
+    /// `directory_with_a_diff_for_its_head`'s head `x` has its diff row
+    /// overwritten with two bytes, which `has_state`, and so the head repair,
+    /// read no further than the row's presence, so the repair keeps `x`. The
+    /// config file renames the network and no checkpoint is pinned, so an
+    /// accepted resume would write the tracking row and the config. The start
+    /// fails naming `x`'s state, recent or stale alike, opens no write batch,
+    /// and every row of every table is as it was.
+    #[tokio::test]
+    async fn a_resume_whose_head_diff_is_truncated_writes_nothing() {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            let (backend, _, x) = directory_with_a_diff_for_its_head(&genesis_state, &config);
+            let mut key = (spe + 3).to_be_bytes().to_vec();
+            key.extend_from_slice(&x.0);
+            let truncated = vec![(key, vec![0xab, 0xcd])];
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(Table::StateDiffs, truncated).unwrap();
+            batch.commit().unwrap();
+
+            // Opened without writing, so the rows the start reads are these.
+            let (store, _) = Store::from_db_state_deferred(backend.clone())
+                .unwrap()
+                .unwrap();
+            assert!(store.has_state(&x).unwrap(), "{label}: x's diff row stands");
+            assert!(
+                store
+                    .get_state(&x)
+                    .err()
+                    .is_some_and(|err| is_corrupt_state(&err, x)),
+                "{label}: x's diff row does not unframe"
+            );
+            assert_eq!(
+                store.plan_head_repair().unwrap().head(),
+                x,
+                "{label}: the repair keeps x"
+            );
+            drop(store);
+            let before = every_row(&backend);
+            let counted = CountedWrites::wrap(&backend);
+
+            let Err(err) = fetch_initial_beacon_state(&[], counted.clone(), &renamed, None).await
+            else {
+                panic!("{label}: x's diff row is truncated");
+            };
+            assert!(
+                matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::DbState(err) if is_corrupt_state(err, x)
+                ),
+                "{label}: {err}"
+            );
+            assert_eq!(counted.batches(), 0, "{label}: no write batch is opened");
+            assert!(
+                every_row(&backend) == before,
+                "{label}: the failed start writes nothing"
+            );
+            assert_eq!(tracking_row(&backend), None, "{label}");
+        }
+    }
+
+    /// A held resume runs fork choice before it writes anything, and a state
+    /// fork choice reads that does not read back fails the start, rather than
+    /// panicking, with nothing written. Here one row of
+    /// `directory_with_its_head_off_finality` is cut to two bytes: the diff of
+    /// `c`, the leaf on the chain of the justified `f`, whose state fork choice
+    /// reads for its voting source since `c` is in the clock's epoch, which
+    /// fails the start since fork choice then has no head; or the snapshot of
+    /// `f`, which fork choice would read first, for the justified balances, but
+    /// which the anchor check reads before it, failing the start as `f`'s
+    /// corrupt state. Neither is the recorded head `h`, whose state the repair
+    /// keeps. The config file renames the network and the finalized
+    /// checkpoint is pinned, so an accepted resume would write the tracking
+    /// row and the config. The start fails, recent or stale alike, opens no
+    /// write batch, and every row of every table is as it was.
+    #[tokio::test]
+    async fn a_held_resume_whose_fork_choice_state_is_truncated_writes_nothing() {
+        use ethlambda_storage::Table;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            for truncated in ["leaf c", "justified f"] {
+                let (backend, [f, c, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                forget_tracking_row(&backend);
+                let (slot, root, table) = match truncated {
+                    "leaf c" => (spe + 1, c, Table::StateDiffs),
+                    _ => (spe, f, Table::States),
+                };
+                let mut key = slot.to_be_bytes().to_vec();
+                key.extend_from_slice(&root.0);
+                let view = backend.begin_read().unwrap();
+                assert!(
+                    view.contains(table, &key).unwrap(),
+                    "{label}: {truncated}: the row to cut is in {table:?}"
+                );
+                drop(view);
+                let cut = vec![(key, vec![0xab, 0xcd])];
+                let mut batch = backend.begin_write().unwrap();
+                batch.put_batch(table, cut).unwrap();
+                batch.commit().unwrap();
+
+                // Opened without writing, so the rows the start reads are these.
+                let (store, _) = Store::from_db_state_deferred(backend.clone())
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    store
+                        .get_state(&root)
+                        .err()
+                        .is_some_and(|err| is_corrupt_state(&err, root)),
+                    "{label}: {truncated}: the cut row does not read back"
+                );
+                assert!(
+                    store.get_state(&h).unwrap().is_some(),
+                    "{label}: {truncated}: h's state reads back"
+                );
+                assert_eq!(
+                    store.plan_head_repair().unwrap().head(),
+                    h,
+                    "{label}: {truncated}: the repair keeps h"
+                );
+                drop(store);
+                let before = every_row(&backend);
+                let counted = CountedWrites::wrap(&backend);
+
+                let trusted = weak_subjectivity_checkpoint(1, f);
+                let Err(err) =
+                    fetch_initial_beacon_state(&[], counted.clone(), &renamed, trusted).await
+                else {
+                    panic!("{label}: {truncated}: the start is refused");
+                };
+                let expected = match truncated {
+                    "leaf c" => matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                            checkpoint_epoch: 1,
+                            reason,
+                        } if reason.contains("fork choice finds no head")
+                            && reason.contains("reads back")
+                    ),
+                    _ => matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::DbState(err) if is_corrupt_state(err, f)
+                    ),
+                };
+                assert!(expected, "{label}: {truncated}: {err}");
+                assert_eq!(
+                    counted.batches(),
+                    0,
+                    "{label}: {truncated}: no write batch is opened"
+                );
+                assert!(
+                    every_row(&backend) == before,
+                    "{label}: {truncated}: the failed start writes nothing"
+                );
+                assert_eq!(tracking_row(&backend), None, "{label}: {truncated}");
+            }
+        }
+    }
+
+    /// `inner`, with every `LiveChain` scan handing out a failed read before
+    /// the table's rows, as a damaged directory's iterator can.
+    struct LiveChainScanFails {
+        inner: Arc<dyn StorageBackend>,
+    }
+
+    struct LiveChainScanFailsView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+    }
+
+    impl StorageBackend for LiveChainScanFails {
+        fn begin_read(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageReadView + '_>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(Box::new(LiveChainScanFailsView {
+                inner: self.inner.begin_read()?,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for LiveChainScanFailsView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>>,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<
+                dyn Iterator<
+                        Item = Result<
+                            ethlambda_storage::StorageEntry,
+                            Box<dyn std::error::Error + Send + Sync>,
+                        >,
+                    > + '_,
+            >,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            let rows = self.inner.prefix_iterator(table, prefix)?;
+            if table != ethlambda_storage::Table::LiveChain {
+                return Ok(rows);
+            }
+            let failed = Err("the live chain row does not read".into());
+            Ok(Box::new(std::iter::once(failed).chain(rows)))
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A held resume reads the block index from `LiveChain` before it judges
+    /// the checkpoint, and a row there that does not read fails the start,
+    /// rather than panicking or being left out of the index, with nothing
+    /// written. Here `directory_with_its_head_off_finality`'s row for `c`
+    /// holds a parent root one byte short, which only the index reads, or is
+    /// keyed one byte short, or the backend fails a scan of the table: the
+    /// open reads the keys first, restoring the window fork choice reads,
+    /// and fails on those two. The config file renames the network and the
+    /// finalized checkpoint is pinned, so an accepted resume would write the
+    /// tracking row and the config. The start fails, recent or stale alike,
+    /// opens no write batch, and every row of every table is as it was.
+    #[tokio::test]
+    async fn a_held_resume_whose_live_chain_does_not_read_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        for (label, genesis_state) in [("recent", recent), ("stale", stale)] {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (_renamed_dir, renamed) = renamed_genesis_network(&genesis_state, "renamed");
+            let config = source.config().clone();
+            for damage in ["parent", "key", "read"] {
+                let (backend, [f, c, _, _]) =
+                    directory_with_its_head_off_finality(&genesis_state, &config);
+                forget_tracking_row(&backend);
+                let mut row = (spe + 1).to_be_bytes().to_vec();
+                row.extend_from_slice(&c.0);
+                let view = backend.begin_read().unwrap();
+                assert!(
+                    view.contains(Table::LiveChain, &row).unwrap(),
+                    "{label}: {damage}: c has a row to damage"
+                );
+                drop(view);
+                let mut batch = backend.begin_write().unwrap();
+                match damage {
+                    "parent" => batch
+                        .put_batch(Table::LiveChain, vec![(row, vec![0xab; 31])])
+                        .unwrap(),
+                    "key" => batch
+                        .put_batch(Table::LiveChain, vec![(row[..39].to_vec(), c.0.to_vec())])
+                        .unwrap(),
+                    _ => {}
+                }
+                batch.commit().unwrap();
+                let before = every_row(&backend);
+                let counted = CountedWrites::wrap(&backend);
+                let started_on: Arc<dyn StorageBackend> = match damage {
+                    "read" => Arc::new(LiveChainScanFails {
+                        inner: counted.clone(),
+                    }),
+                    _ => counted.clone(),
+                };
+
+                let trusted = weak_subjectivity_checkpoint(1, f);
+                let Err(err) = fetch_initial_beacon_state(&[], started_on, &renamed, trusted).await
+                else {
+                    panic!("{label}: {damage}: the start is refused");
+                };
+                let expected = match damage {
+                    "read" => matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::DbState(Error::Storage(_))
+                    ),
+                    _ => matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::DbState(Error::CorruptIndex(_))
+                    ),
+                };
+                assert!(expected, "{label}: {damage}: {err}");
+                assert_eq!(
+                    counted.batches(),
+                    0,
+                    "{label}: {damage}: no write batch is opened"
+                );
+                assert!(
+                    every_row(&backend) == before,
+                    "{label}: {damage}: the failed start writes nothing"
+                );
+                assert_eq!(tracking_row(&backend), None, "{label}: {damage}");
+            }
+        }
+    }
+
+    /// Starts on `backend`, a directory of `genesis_state`'s network an older
+    /// build wrote (no parked block tracking row), with the config file
+    /// renaming the network, so that an accepted resume would write both. The
+    /// start must fail, open no write batch and leave every row as it was.
+    /// Returns what it failed with. `starts_on` is `backend` as the start sees
+    /// it, given the counted one to wrap.
+    async fn refused_start(
+        backend: &Arc<dyn StorageBackend>,
+        genesis_state: &BeaconState,
+        trusted: Option<ethlambda_types::beacon::containers::shared::Checkpoint>,
+        case: &str,
+        starts_on: impl FnOnce(Arc<CountedWrites>) -> Arc<dyn StorageBackend>,
+    ) -> checkpoint_sync::CheckpointSyncError {
+        forget_tracking_row(backend);
+        let (_dir, renamed) = renamed_genesis_network(genesis_state, "renamed");
+        let before = every_row(backend);
+        let counted = CountedWrites::wrap(backend);
+        let started = starts_on(counted.clone());
+        let Err(err) = fetch_initial_beacon_state(&[], started, &renamed, trusted).await else {
+            panic!("{case}: the start is refused");
+        };
+        assert_eq!(counted.batches(), 0, "{case}: no write batch is opened");
+        assert!(
+            every_row(backend) == before,
+            "{case}: the failed start writes nothing"
+        );
+        assert_eq!(tracking_row(backend), None, "{case}");
+        err
+    }
+
+    /// The mainnet genesis state as a recent and as a stale network's.
+    fn recent_and_stale_genesis() -> [(&'static str, BeaconState); 2] {
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let mut recent = stale.clone();
+        *recent.genesis_time_mut() = now_secs();
+        [("recent", recent), ("stale", stale)]
+    }
+
+    /// Writes `value` over a row of `table` that is there, or deletes it for
+    /// `None`.
+    fn damage_row(
+        backend: &Arc<dyn StorageBackend>,
+        table: ethlambda_storage::Table,
+        key: &[u8],
+        value: Option<Vec<u8>>,
+    ) {
+        assert!(
+            backend.begin_read().unwrap().contains(table, key).unwrap(),
+            "{table:?} has the row to damage"
+        );
+        let mut batch = backend.begin_write().unwrap();
+        match value {
+            Some(value) => batch.put_batch(table, vec![(key.to_vec(), value)]).unwrap(),
+            None => batch.delete_batch(table, vec![key.to_vec()]).unwrap(),
+        }
+        batch.commit().unwrap();
+    }
+
+    /// The store clock, the head and the checkpoints, realized and unrealized,
+    /// are rows the running node reads on every tick, most through a reader with
+    /// no way to report a damaged one. One that does not decode, or is gone, fails the start naming
+    /// it, rather than panicking the resume or the first tick after it, with
+    /// nothing written: pinned to the finalized checkpoint or not, recent or
+    /// stale alike.
+    #[tokio::test]
+    async fn a_resume_whose_clock_or_checkpoints_do_not_read_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for row in [
+                "time",
+                "head",
+                "latest_justified",
+                "latest_finalized",
+                "beacon_unrealized_justified",
+                "beacon_unrealized_finalized",
+            ] {
+                for value in [Some(vec![0xab, 0xcd]), None] {
+                    for pinned in [true, false] {
+                        let case = format!("{label}: {row}: {value:?}: pinned {pinned}");
+                        let (backend, [f, ..]) =
+                            directory_with_its_head_off_finality(&genesis_state, source.config());
+                        let missing = value.is_none();
+                        damage_row(&backend, Table::Metadata, row.as_bytes(), value.clone());
+                        let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                        let err =
+                            refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                        let checkpoint_sync::CheckpointSyncError::DbState(err) = &err else {
+                            panic!("{case}: {err}");
+                        };
+                        match err {
+                            Error::MissingMetadata(named) if missing => assert_eq!(*named, row),
+                            Error::CorruptMetadata(named) if !missing => assert_eq!(*named, row),
+                            _ => panic!("{case}: {err}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `inner`, with every read transaction failing to begin.
+    struct ReadsFail {
+        inner: Arc<dyn StorageBackend>,
+    }
+
+    impl StorageBackend for ReadsFail {
+        fn begin_read(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageReadView + '_>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Err("the backend refuses reads".into())
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.inner.begin_write()
+        }
+    }
+
+    /// Opening the directory is the first thing a start does, before there is
+    /// a store to judge. An anchor slot, a config or a chain tag that does not
+    /// decode, one of them that is gone, and a backend that fails the first read
+    /// each fail the start with an error, with nothing written, pinned or not,
+    /// recent or stale alike. A directory that lost its config is not taken for
+    /// a new one, which would have the network's genesis written over its chain.
+    #[tokio::test]
+    async fn a_resume_that_cannot_open_its_directory_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for (row, value) in [
+                ("anchor_slot", Some(vec![0xab, 0xcd])),
+                ("anchor_slot", None),
+                ("config", Some(vec![0xab, 0xcd])),
+                ("config", None),
+                ("chain", Some(vec![0xab, 0xcd])),
+                ("chain", None),
+                ("the first read", None),
+            ] {
+                for pinned in [true, false] {
+                    let case = format!("{label}: {row}: {value:?}: pinned {pinned}");
+                    let (backend, [f, ..]) =
+                        directory_with_its_head_off_finality(&genesis_state, source.config());
+                    let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                    let read_fails = row == "the first read";
+                    let missing = value.is_none();
+                    if !read_fails {
+                        damage_row(&backend, Table::Metadata, row.as_bytes(), value.clone());
+                    }
+                    let err = refused_start(&backend, &genesis_state, trusted, &case, |inner| {
+                        if read_fails {
+                            Arc::new(ReadsFail { inner })
+                        } else {
+                            inner
+                        }
+                    })
+                    .await;
+                    let checkpoint_sync::CheckpointSyncError::DbState(err) = &err else {
+                        panic!("{case}: {err}");
+                    };
+                    match err {
+                        Error::Storage(_) if read_fails => {}
+                        Error::MissingMetadata(named) if missing => assert_eq!(*named, row),
+                        Error::CorruptMetadata(named) if !missing => assert_eq!(*named, row),
+                        _ => panic!("{case}: {err}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first head computation after a start walks the block index and
+    /// weighs votes by the justified state, and startup settles the custody set
+    /// from rows of its own. A `LiveChain` row whose parent does not decode or
+    /// is its own block, which a walk would never leave, a justified state that
+    /// is not the finalized one and does not decode, and a custody row that does
+    /// not decode, counts more groups than the network has or none, or has lost
+    /// its other half each fail the start with nothing written, pinned to the
+    /// finalized checkpoint or not, recent or stale alike.
+    #[tokio::test]
+    async fn a_resume_the_node_could_not_run_on_writes_nothing() {
+        use ethlambda_storage::{CustodyRecord, Error, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for damage in [
+                "parent cut",
+                "own parent",
+                "justified state",
+                "custody count",
+                "custody count past the network's",
+                "custody record",
+                "custody record past the network's",
+                "custody record of no group",
+                "half a custody record",
+            ] {
+                // Without a pin first: that start runs no fork choice, so one
+                // that wrongly takes the damage fails here at once, where the
+                // pinned one would walk a loop.
+                for pinned in [false, true] {
+                    let case = format!("{label}: {damage}: pinned {pinned}");
+                    let (backend, [f, c, _, h]) =
+                        directory_with_its_head_off_finality(&genesis_state, source.config());
+                    let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                    let justified = Store::beacon_checkpoint_as_stored(
+                        weak_subjectivity_checkpoint(2, c).expect("a checkpoint"),
+                    );
+                    store
+                        .update_checkpoints(ForkCheckpoints::new(h, Some(justified), None))
+                        .expect("record c as justified");
+                    store.raise_validator_custody_count(8);
+                    store.set_custody_record(CustodyRecord {
+                        group_count: 8,
+                        since_slot: 0,
+                    });
+                    drop(store);
+                    let mut key = (spe + 1).to_be_bytes().to_vec();
+                    key.extend_from_slice(&c.0);
+                    let cut = Some(vec![0xab, 0xcd]);
+                    let count = |groups: u64| Some(groups.to_le_bytes().to_vec());
+                    let past = ethlambda_types::beacon::constants::NUMBER_OF_CUSTODY_GROUPS + 1;
+                    let count_row = b"validator_custody_count".to_vec();
+                    let record_row = b"custodied_group_count".to_vec();
+                    let (table, key, value) = match damage {
+                        "parent cut" => (Table::LiveChain, key, cut),
+                        "own parent" => (Table::LiveChain, key, Some(c.0.to_vec())),
+                        "justified state" => (Table::StateDiffs, key, cut),
+                        "custody count" => (Table::Metadata, count_row, cut),
+                        "custody count past the network's" => {
+                            (Table::Metadata, count_row, count(past))
+                        }
+                        "custody record" => (Table::Metadata, record_row, cut),
+                        "custody record past the network's" => {
+                            (Table::Metadata, record_row, count(past))
+                        }
+                        "custody record of no group" => (Table::Metadata, record_row, count(0)),
+                        _ => (Table::Metadata, b"custody_since_slot".to_vec(), None),
+                    };
+                    damage_row(&backend, table, &key, value);
+                    let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                    let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                    let checkpoint_sync::CheckpointSyncError::DbState(err) = &err else {
+                        panic!("{case}: {err}");
+                    };
+                    let named = match damage {
+                        "parent cut" | "own parent" => matches!(err, Error::CorruptIndex(_)),
+                        "justified state" => is_corrupt_state(err, c),
+                        "half a custody record" => {
+                            matches!(err, Error::MissingMetadata("custody_since_slot"))
+                        }
+                        _ => matches!(err, Error::CorruptMetadata(_)),
+                    };
+                    assert!(named, "{case}: {err}");
+                }
+            }
+        }
+    }
+
+    /// A row can decode and hold another block than its key names. Every block
+    /// a pinned start judges its directory by is hashed, by its header, so one
+    /// stored under another's root fails it naming that root, however well it
+    /// would fit the chain: here `g`'s, at `d`'s slot on `d`'s parent, in `d`'s
+    /// place on the way from the finalized `f` down to the pinned genesis block.
+    /// So does `g` itself in `d`'s place, in a directory an older build wrote,
+    /// with no row for `d`'s header. The whole block of a head a start would run
+    /// on is hashed besides: the recorded one, pinned or not, and `c`, which a
+    /// pinned start finds. With nothing written, recent or stale alike.
+    #[tokio::test]
+    async fn a_resume_over_a_misplaced_block_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for (misplaced, pinned) in [
+                ("header on the way", true),
+                ("block on the way, no header row", true),
+                ("recorded head", true),
+                ("recorded head", false),
+                ("resumed head", true),
+            ] {
+                let case = format!("{label}: {misplaced}: pinned {pinned}");
+                let (backend, [f, c, d, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, source.config());
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let (_, g) = store.try_block_entry(&h).unwrap().unwrap();
+                let (_, genesis_root) = store.try_block_entry(&d).unwrap().unwrap();
+                let (root, other) = match misplaced {
+                    "recorded head" => {
+                        let twin = add_unsigned_block(&mut store, &genesis_state, spe + 2, g, 0x99);
+                        (h, twin)
+                    }
+                    "resumed head" => {
+                        // Not on `f`, or it would be a leaf to pick over `c`.
+                        let twin = add_unsigned_block(&mut store, &genesis_state, spe + 1, g, 0x99);
+                        (c, twin)
+                    }
+                    _ => (d, g),
+                };
+                drop(store);
+                let table = match misplaced {
+                    "header on the way" => Table::BeaconBlockHeaders,
+                    _ => Table::BlockHeaders,
+                };
+                if misplaced == "block on the way, no header row" {
+                    damage_row(&backend, Table::BeaconBlockHeaders, &root.0, None);
+                }
+                let row = backend.begin_read().unwrap().get(table, &other.0).unwrap();
+                damage_row(&backend, table, &root.0, row);
+                let trusted = weak_subjectivity_checkpoint(0, genesis_root).filter(|_| pinned);
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::DbState(Error::CorruptBlock(named))
+                            if named == root
+                    ),
+                    "{case}: {err}"
+                );
+                assert_ne!(root, f, "{case}");
+            }
+        }
+    }
+
+    /// A state row can decode and not be the state its block committed to, by a
+    /// single balance, or can be the block's own and hold a balance no
+    /// transition leaves. The states a start's fork choice goes on from, the
+    /// justified one and the head's, are held to both, pinned or not, recent or
+    /// stale alike: one that fails either fails the start naming it, with
+    /// nothing written.
+    #[tokio::test]
+    async fn a_resume_whose_state_is_not_its_blocks_writes_nothing() {
+        use ethlambda_storage::Error;
+
+        let is_corrupt = |err: &checkpoint_sync::CheckpointSyncError, root: H256, why: &str| {
+            matches!(
+                err,
+                checkpoint_sync::CheckpointSyncError::DbState(Error::CorruptState {
+                    root: named,
+                    reason,
+                }) if *named == root && reason.contains(why)
+            )
+        };
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for (which, pinned) in [
+                ("justified", true),
+                ("justified", false),
+                ("head", true),
+                ("head", false),
+            ] {
+                let case = format!("{label}: {which}: pinned {pinned}");
+                let (backend, [f, c, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, source.config());
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let justified = Store::beacon_checkpoint_as_stored(
+                    weak_subjectivity_checkpoint(1, f).expect("a checkpoint"),
+                );
+                store
+                    .update_checkpoints(ForkCheckpoints::new(h, Some(justified), None))
+                    .expect("f is justified");
+                // The head a pinned start computes is c; the recorded one is h.
+                let root = match (which, pinned) {
+                    ("justified", _) => f,
+                    (_, true) => c,
+                    (_, false) => h,
+                };
+                let mut richer = (*store.get_state(&root).unwrap().unwrap()).clone();
+                *richer.balance_mut(0).expect("validator 0") += 1;
+                store.insert_state(root, richer).unwrap();
+                drop(store);
+                let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                assert!(is_corrupt(&err, root, "hash_tree_root"), "{case}: {err}");
+            }
+
+            let mut impossible = genesis_state.clone();
+            impossible.validator_mut(3).unwrap().effective_balance = 33_000_000_000;
+            impossible.apply_pending_mutations();
+            for pinned in [true, false] {
+                let case = format!("{label}: impossible balance: pinned {pinned}");
+                let (backend, [f, ..]) =
+                    directory_with_its_head_off_finality(&impossible, source.config());
+                let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                assert!(is_corrupt(&err, f, "effective_balance"), "{case}: {err}");
+            }
+            let (_dir, source) = loaded_genesis_network(&impossible);
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let Err(err) = fetch_initial_beacon_state(&[], backend.clone(), &source, None).await
+            else {
+                panic!("{label}: no node starts from such a genesis");
+            };
+            assert!(
+                matches!(
+                    err,
+                    checkpoint_sync::CheckpointSyncError::ImpossibleBalances(_)
+                ),
+                "{label}: {err}"
+            );
+            assert!(every_row(&backend).is_empty(), "{label}");
+        }
+    }
+
+    /// The state root in a header stands for the state it is in only in the
+    /// block's own slot. So a damaged state, here one balance richer, whose slot
+    /// was moved past its block's keeps a header that still hashes to the
+    /// block's root and says nothing of the damage. The justified state or the
+    /// head's in that shape fails the start as another block's would, pinned or
+    /// not, recent or stale alike, with nothing written.
+    ///
+    /// The anchor state of a directory checkpoint synced past an empty slot is
+    /// legitimately in it, and the one state that is: such a directory resumes
+    /// without a checkpoint, whether or not it records its anchor block, and
+    /// not under one.
+    #[tokio::test]
+    async fn a_resume_whose_state_is_past_its_blocks_slot_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for (which, pinned) in [
+                ("justified", true),
+                ("justified", false),
+                ("head", true),
+                ("head", false),
+            ] {
+                let case = format!("{label}: {which}: pinned {pinned}");
+                let (backend, [f, c, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, source.config());
+                // The head a pinned start computes is c; the recorded one is h.
+                let root = match (which, pinned) {
+                    ("justified", _) => f,
+                    (_, true) => c,
+                    (_, false) => h,
+                };
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let mut bumped = (*store.get_state(&root).unwrap().unwrap()).clone();
+                *bumped.balance_mut(0).expect("validator 0") += 1;
+                *bumped.slot_mut() += 1;
+                assert_eq!(
+                    bumped.latest_block_header().hash_tree_root(),
+                    root,
+                    "{case}"
+                );
+                store.insert_state(root, bumped).unwrap();
+                drop(store);
+                let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                assert!(
+                    matches!(
+                        &err,
+                        checkpoint_sync::CheckpointSyncError::DbState(Error::CorruptState {
+                            root: named,
+                            reason,
+                        }) if *named == root && reason.contains("state.slot")
+                    ),
+                    "{case}: {err}"
+                );
+            }
+
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let body = phase0::BeaconBlockBody::default();
+            let parent_root = H256::repeat_byte(0x77);
+            let slot = 2 * spe - 1;
+            let (state_root, mut state) =
+                moved_post_state(&genesis_state, slot, parent_root, body.hash_tree_root());
+            *state.slot_mut() += 1;
+            let anchor = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
+                message: phase0::BeaconBlock {
+                    slot,
+                    proposer_index: 0,
+                    parent_root,
+                    state_root,
+                    body,
+                },
+                signature: Default::default(),
+            });
+            let root = anchor.message_hash_tree_root();
+            let anchored =
+                fork_choice::get_forkchoice_store(backend.clone(), state, anchor, source.config());
+            drop(anchored.expect("an anchor past its block's slot"));
+            for recorded in [true, false] {
+                let case = format!("{label}: advanced anchor, recorded {recorded}");
+                if !recorded {
+                    damage_row(&backend, Table::Metadata, b"anchor_provenance", None);
+                }
+                match fetch_initial_beacon_state(&[], backend.clone(), &source, None).await {
+                    Ok(store) => assert_eq!(store.beacon_head(), Some((slot, root)), "{case}"),
+                    Err(err) => panic!("{case}: resumes without a checkpoint: {err}"),
+                }
+                let skipped = |err: &checkpoint_sync::CheckpointSyncError| {
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot {
+                            epoch: 2,
+                            boundary_slot,
+                            block_slot,
+                        } if (*boundary_slot, *block_slot) == (2 * spe, slot)
+                    )
+                };
+                let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                assert!(resumed_state(&store, root, false).is_ok(), "{case}");
+                let state = resumed_state(&store, root, true).map(|_| ());
+                assert!(state.as_ref().is_err_and(skipped), "{case}: {state:?}");
+                drop(store);
+                let pinned = weak_subjectivity_checkpoint(2, root);
+                let refused =
+                    fetch_initial_beacon_state(&[], backend.clone(), &source, pinned).await;
+                assert!(
+                    refused.map(|_| ()).as_ref().is_err_and(skipped),
+                    "{case}: no checkpoint vouches for it"
+                );
+            }
+        }
+    }
+
+    /// An unrealized checkpoint is kept by its epoch, and a damaged row can hold
+    /// one no slot is in, which the next epoch's tick would compute the first
+    /// slot of. It fails the start, with nothing written, pinned or not.
+    #[tokio::test]
+    async fn a_resume_whose_checkpoint_epoch_has_no_first_slot_writes_nothing() {
+        let epoch = u64::MAX / 2;
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for (which, pinned) in [
+                ("justified", true),
+                ("justified", false),
+                ("finalized", true),
+                ("finalized", false),
+            ] {
+                let case = format!("{label}: unrealized {which}: pinned {pinned}");
+                let (backend, [f, ..]) =
+                    directory_with_its_head_off_finality(&genesis_state, source.config());
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let damaged = weak_subjectivity_checkpoint(epoch, f);
+                store.set_beacon_unrealized_checkpoints(
+                    damaged.filter(|_| which == "justified"),
+                    damaged.filter(|_| which == "finalized"),
+                );
+                drop(store);
+                let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                assert!(
+                    matches!(
+                        err,
+                        checkpoint_sync::CheckpointSyncError::DbState(
+                            ethlambda_storage::Error::CheckpointEpochOutOfRange { epoch: named }
+                        ) if named == epoch
+                    ),
+                    "{case}: {err}"
+                );
+            }
+        }
+    }
+
+    /// Pinned below its finality, a directory is walked down to the pin at every
+    /// start, by its blocks' headers. One an older build wrote has no rows for
+    /// them: its first pinned start reads the whole blocks, here failing when
+    /// `d`, between the two, does not read, and writes the headers it worked
+    /// out. The next one reads those, with `d`'s block unreadable, and writes
+    /// nothing. It takes nothing on the first one's word: with `d`'s header
+    /// another block's, or `d` gone altogether, it is refused. A directory
+    /// written before its anchor block was recorded has it recorded by its first
+    /// pinned start too.
+    #[tokio::test]
+    async fn a_pinned_resume_writes_the_headers_an_older_build_did_not() {
+        use ethlambda_storage::{AnchorProvenance, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            let (backend, [f, c, d, h]) =
+                directory_with_its_head_off_finality(&genesis_state, source.config());
+            let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+            let (_, genesis_root) = store.try_block_entry(&d).unwrap().unwrap();
+            let (_, g) = store.try_block_entry(&h).unwrap().unwrap();
+            drop(store);
+            let header_row = |root: H256| {
+                let view = backend.begin_read().unwrap();
+                view.get(Table::BeaconBlockHeaders, &root.0).unwrap()
+            };
+            let walked = [c, f, d, genesis_root];
+            let (whole, other) = (walked.map(header_row), header_row(g));
+            for root in walked.into_iter().chain([g, h]) {
+                damage_row(&backend, Table::BeaconBlockHeaders, &root.0, None);
+            }
+            let trusted = weak_subjectivity_checkpoint(0, genesis_root);
+
+            let without_d = || {
+                CountedWrites::wrap(
+                    &(Arc::new(BlockReadFails {
+                        inner: backend.clone(),
+                        root: d,
+                    }) as Arc<dyn StorageBackend>),
+                )
+            };
+            let first = fetch_initial_beacon_state(&[], without_d(), &source, trusted).await;
+            assert!(first.is_err(), "{label}: the first start reads d's block");
+            assert_eq!(walked.map(header_row), [const { None }; 4], "{label}");
+            let counted = CountedWrites::wrap(&backend);
+            let first = fetch_initial_beacon_state(&[], counted.clone(), &source, trusted).await;
+            assert!(first.is_ok(), "{label}: genesis is on the finalized chain");
+            drop(first);
+            assert_eq!(counted.batches(), 1, "{label}: one batch");
+            assert_eq!(walked.map(header_row), whole, "{label}");
+            assert_eq!([g, h].map(header_row), [None, None], "{label}: not walked");
+
+            let counted = without_d();
+            match fetch_initial_beacon_state(&[], counted.clone(), &source, trusted).await {
+                Ok(second) => assert_eq!(second.weak_subjectivity_checkpoint(), None),
+                Err(err) => panic!("{label}: the second start reads d's header: {err}"),
+            }
+            assert_eq!(counted.batches(), 0, "{label}: nothing new to write");
+
+            damage_row(&backend, Table::BeaconBlockHeaders, &d.0, other);
+            let misled = fetch_initial_beacon_state(&[], backend.clone(), &source, trusted).await;
+            assert!(
+                matches!(
+                    misled.map(|_| ()),
+                    Err(checkpoint_sync::CheckpointSyncError::DbState(
+                        ethlambda_storage::Error::CorruptBlock(named)
+                    )) if named == d
+                ),
+                "{label}: hashed again"
+            );
+            damage_row(&backend, Table::BeaconBlockHeaders, &d.0, None);
+            damage_row(&backend, Table::BlockHeaders, &d.0, None);
+            let cut = fetch_initial_beacon_state(&[], backend.clone(), &source, trusted).await;
+            assert!(cut.is_err(), "{label}: walked again");
+
+            // Checkpoint synced at epoch 2's first slot by an older build.
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let body = phase0::BeaconBlockBody::default();
+            let (state_root, state) = moved_post_state(
+                &genesis_state,
+                2 * spe,
+                H256::repeat_byte(0x77),
+                body.hash_tree_root(),
+            );
+            let anchor = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
+                message: phase0::BeaconBlock {
+                    slot: 2 * spe,
+                    proposer_index: 0,
+                    parent_root: H256::repeat_byte(0x77),
+                    state_root,
+                    body,
+                },
+                signature: Default::default(),
+            });
+            let block_root = anchor.message_hash_tree_root();
+            let anchored =
+                fork_choice::get_forkchoice_store(backend.clone(), state, anchor, source.config());
+            drop(anchored.expect("an anchor pair"));
+            damage_row(&backend, Table::Metadata, b"anchor_provenance", None);
+            let trusted = weak_subjectivity_checkpoint(2, block_root);
+            for start in ["first", "second"] {
+                let Ok(store) =
+                    fetch_initial_beacon_state(&[], backend.clone(), &source, trusted).await
+                else {
+                    panic!("{label}: {start}: the anchor is the checkpoint");
+                };
+                assert_eq!(
+                    store.anchor_provenance().unwrap(),
+                    Some(AnchorProvenance {
+                        block_root,
+                        block_slot: 2 * spe,
+                    }),
+                    "{label}: {start}"
+                );
+            }
+        }
+    }
+
+    /// A directory too far behind to be resumed for its own sake gives way to
+    /// checkpoint sync where a provider is configured, but not under a weak
+    /// subjectivity checkpoint, whose own state is the only one checkpoint sync
+    /// would take: the directory holds the checkpoint, and is resumed whatever
+    /// its age, with no request made. One that contradicts the checkpoint is
+    /// refused, not synced over. One whose anchor state is gone has nothing to
+    /// resume, and is synced again.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_directory_under_a_checkpoint_resumes_beside_a_provider() {
+        let stale = beacon::mainnet_genesis_state().unwrap();
+        let (_dir, source) = loaded_genesis_network(&stale);
+        let urls = [UNREACHABLE_CHECKPOINT_URL.to_string()];
+        let directory = || directory_with_its_head_off_finality(&stale, source.config());
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+
+        let (backend, [f, c, ..]) = directory();
+        let trusted = weak_subjectivity_checkpoint(1, f);
+        let store = match fetch_initial_beacon_state(&urls, backend, &source, trusted).await {
+            Ok(store) => store,
+            Err(err) => panic!("the directory holds the checkpoint: {err}"),
+        };
+        assert_eq!(store.beacon_head(), Some((spe + 1, c)));
+        assert_eq!(store.beacon_finalized_checkpoint(), trusted.unwrap());
+        drop(store);
+
+        let (backend, _) = directory();
+        let other = weak_subjectivity_checkpoint(1, H256::repeat_byte(0x5a));
+        let before = every_row(&backend);
+        let refused = fetch_initial_beacon_state(&urls, backend.clone(), &source, other).await;
+        assert!(matches!(
+            refused.map(|_| ()),
+            Err(checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointConflict { .. })
+        ));
+        assert!(every_row(&backend) == before, "nothing is written");
+
+        let (unpinned, _) = directory();
+        let (lost, [f, ..]) = directory();
+        lose_state(&lost, spe, f);
+        for (case, backend, trusted) in [
+            ("no checkpoint", unpinned, None),
+            ("no anchor state", lost, weak_subjectivity_checkpoint(1, f)),
+        ] {
+            let synced = fetch_initial_beacon_state(&urls, backend, &source, trusted).await;
+            assert!(
+                matches!(
+                    synced.map(|_| ()),
+                    Err(checkpoint_sync::CheckpointSyncError::Http(_))
+                ),
+                "{case}: the provider is asked"
+            );
+        }
+    }
+
+    /// `inner`, with every read of the block row `root` failing.
+    struct BlockReadFails {
+        inner: Arc<dyn StorageBackend>,
+        root: H256,
+    }
+
+    struct BlockReadFailsView<'a> {
+        inner: Box<dyn ethlambda_storage::StorageReadView + 'a>,
+        root: H256,
+    }
+
+    impl StorageBackend for BlockReadFails {
+        fn begin_read(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageReadView + '_>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(Box::new(BlockReadFailsView {
+                inner: self.inner.begin_read()?,
+                root: self.root,
+            }))
+        }
+
+        fn begin_write(
+            &self,
+        ) -> Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.inner.begin_write()
+        }
+    }
+
+    impl ethlambda_storage::StorageReadView for BlockReadFailsView<'_> {
+        fn read(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>>,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            if table == ethlambda_storage::Table::BlockHeaders && key == self.root.0 {
+                return Err("the block row does not read".into());
+            }
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: ethlambda_storage::Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<
+                dyn Iterator<
+                        Item = Result<
+                            ethlambda_storage::StorageEntry,
+                            Box<dyn std::error::Error + Send + Sync>,
+                        >,
+                    > + '_,
+            >,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: ethlambda_storage::Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A resume walks block rows twice before it writes: down from a recorded
+    /// head whose state was lost, to repair it, and down both branches to
+    /// where the recorded head's meets the resumed head's, to move the
+    /// canonical index. A row on either walk that names its slot but does not
+    /// decode, or that the backend fails to read, fails the start, rather than
+    /// panicking, with nothing written. The repair's is `x`, a child of the
+    /// recorded head `h` recorded in its place with its state and its
+    /// `LiveChain` row gone, so that nothing reads its block before the repair
+    /// does. The index's is `g`, `h`'s parent, below the finalized block: only
+    /// a start pinned to the finalized checkpoint, which moves the head off
+    /// `h`, walks to it.
+    #[tokio::test]
+    async fn a_resume_whose_walks_meet_a_damaged_block_row_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        /// The fork tag, the signed block's offset and signature, and the
+        /// block's slot, with a few bytes more.
+        const NAMES_ITS_SLOT: usize = 120;
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for walk in ["repair", "repair, pinned", "index", "index, failed read"] {
+                let case = format!("{label}: {walk}");
+                let (backend, [f, _, _, h]) =
+                    directory_with_its_head_off_finality(&genesis_state, source.config());
+                let mut store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+                let (_, g) = store.try_block_entry(&h).unwrap().unwrap();
+                let damaged = if walk.starts_with("repair") {
+                    let x = add_unsigned_block(&mut store, &genesis_state, spe + 3, h, 0x6);
+                    store
+                        .update_checkpoints(ForkCheckpoints::head_only(x))
+                        .expect("record x as the head");
+                    drop(store);
+                    lose_state(&backend, spe + 3, x);
+                    let mut key = (spe + 3).to_be_bytes().to_vec();
+                    key.extend_from_slice(&x.0);
+                    damage_row(&backend, Table::LiveChain, &key, None);
+                    x
+                } else {
+                    drop(store);
+                    g
+                };
+                let read_fails = walk == "index, failed read";
+                if !read_fails {
+                    let view = backend.begin_read().unwrap();
+                    let row = view.get(Table::BlockHeaders, &damaged.0).unwrap().unwrap();
+                    drop(view);
+                    let cut = Some(row[..NAMES_ITS_SLOT].to_vec());
+                    damage_row(&backend, Table::BlockHeaders, &damaged.0, cut);
+                }
+                let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| walk != "repair");
+                let err = refused_start(&backend, &genesis_state, trusted, &case, |inner| {
+                    if read_fails {
+                        Arc::new(BlockReadFails {
+                            inner,
+                            root: damaged,
+                        })
+                    } else {
+                        inner
+                    }
+                })
+                .await;
+                let checkpoint_sync::CheckpointSyncError::DbState(err) = &err else {
+                    panic!("{case}: {err}");
+                };
+                match err {
+                    Error::Storage(_) if read_fails => {}
+                    Error::CorruptBlock(root) if !read_fails => assert_eq!(*root, damaged),
+                    _ => panic!("{case}: {err}"),
+                }
+            }
+        }
+    }
+
+    /// A beacon directory holds no lean row, and no beacon reader has an
+    /// answer for one. A whole lean block under the lean tag, at `c`, which
+    /// fork choice's live window names, or a whole lean state, at the
+    /// finalized `f`, is a corrupt row that fails the start, rather than
+    /// panicking, with nothing written, pinned or not, recent or stale alike.
+    #[tokio::test]
+    async fn a_resume_over_a_lean_row_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let lean_tagged = |ssz: Vec<u8>| [vec![ForkName::Lean.selector()], ssz].concat();
+        for (label, genesis_state) in recent_and_stale_genesis() {
+            let (_dir, source) = loaded_genesis_network(&genesis_state);
+            for lean in ["block c", "state f"] {
+                for pinned in [true, false] {
+                    let case = format!("{label}: {lean}: pinned {pinned}");
+                    let (backend, [f, c, _, _]) =
+                        directory_with_its_head_off_finality(&genesis_state, source.config());
+                    if lean == "block c" {
+                        let block = SignedBlock {
+                            message: Block {
+                                slot: spe + 1,
+                                proposer_index: 0,
+                                parent_root: f,
+                                state_root: H256::ZERO,
+                                body: BlockBody::default(),
+                            },
+                            proof: Default::default(),
+                        };
+                        let row = Some(lean_tagged(SignedBeaconBlock::Lean(block).to_ssz()));
+                        damage_row(&backend, Table::BlockHeaders, &c.0, row);
+                    } else {
+                        let mut key = spe.to_be_bytes().to_vec();
+                        key.extend_from_slice(&f.0);
+                        let state = BeaconState::Lean(State::from_genesis(7, vec![]));
+                        let row = Some(lean_tagged(state.to_ssz()));
+                        damage_row(&backend, Table::States, &key, row);
+                    }
+                    let trusted = weak_subjectivity_checkpoint(1, f).filter(|_| pinned);
+                    let err = refused_start(&backend, &genesis_state, trusted, &case, |b| b).await;
+                    let checkpoint_sync::CheckpointSyncError::DbState(err) = &err else {
+                        panic!("{case}: {err}");
+                    };
+                    let named = match lean {
+                        "block c" => matches!(err, Error::CorruptBlock(root) if *root == c),
+                        _ => is_corrupt_state(err, f) && err.to_string().contains("a lean state"),
+                    };
+                    assert!(named, "{case}: {err}");
+                }
+            }
+        }
+    }
+
+    /// Adds to `store` an unsigned gloas block at `slot` on `parent_root`,
+    /// told apart from its siblings by `graffiti`, with `genesis_state`, a
+    /// gloas one, moved to its slot, its latest header that block's, as its
+    /// post-state, as [`add_unsigned_block`] adds a phase0 one. Returns the
+    /// block's root.
+    fn add_unsigned_gloas_block(
+        store: &mut Store,
+        genesis_state: &BeaconState,
+        slot: u64,
+        parent_root: H256,
+        graffiti: u8,
+    ) -> H256 {
+        let body = gloas::BeaconBlockBody {
+            graffiti: H256::repeat_byte(graffiti),
+            ..gloas::BeaconBlockBody::empty()
+        };
+        let (state_root, state) =
+            moved_post_state(genesis_state, slot, parent_root, body.hash_tree_root());
+        let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root,
+                state_root,
+                body,
+            },
+            signature: Default::default(),
+        });
+        let root = block.message_hash_tree_root();
+        store
+            .insert_signed_block(root, block)
+            .expect("insert block");
+        store.insert_state(root, state).expect("insert state");
+        root
+    }
+
+    /// A held resume runs fork choice before it writes anything, and under
+    /// the gloas rules fork choice derives each block's payload link from
+    /// the block and, for a gloas block, its parent, both read cold after a
+    /// restart. A block row it reads that does not decode fails the start,
+    /// rather than panicking, with nothing written. On a network that is
+    /// gloas from genesis, `f`, finalized and justified at epoch 1 at its
+    /// first slot, has a parent `p` the slot before and a child `c` the slot
+    /// after, and is the recorded head. `p`'s row is cut to two bytes: below
+    /// the finalized block, nothing the start reads before fork choice reads
+    /// it, and fork choice reads it to derive `f`'s link, failing with no
+    /// head. Or `c`'s row is: the open reads it first, restoring the window
+    /// fork choice reads, and fails naming it. The config file renames the
+    /// network and the finalized checkpoint is pinned, so an accepted resume
+    /// would write the tracking row and the config. The start fails, opens
+    /// no write batch, and every row of every table is as it was.
+    #[tokio::test]
+    async fn a_held_resume_whose_gloas_block_row_does_not_decode_writes_nothing() {
+        use ethlambda_storage::{Error, Table};
+
+        let spe = ethlambda_types::beacon::preset::slots_per_epoch();
+        let (_dir, source, genesis_state) = gloas_genesis_network("ethlambda-devnet");
+        let (_renamed_dir, renamed, _) = gloas_genesis_network("renamed");
+        let config = source.config().clone();
+        for cut in ["parent p", "child c"] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = fork_choice::get_forkchoice_store(
+                backend.clone(),
+                genesis_state.clone(),
+                genesis_anchor_block(&genesis_state),
+                &config,
+            )
+            .expect("a gloas genesis anchor");
+            let genesis_root = store.beacon_finalized_checkpoint().root;
+            let mut add = |slot: u64, parent_root: H256, graffiti: u8| {
+                add_unsigned_gloas_block(&mut store, &genesis_state, slot, parent_root, graffiti)
+            };
+            let p = add(spe - 1, genesis_root, 0x9);
+            let f = add(spe, p, 0xf);
+            let c = add(spe + 1, f, 0xc);
+            let finalized = Store::beacon_checkpoint_as_stored(
+                weak_subjectivity_checkpoint(1, f).expect("a checkpoint"),
+            );
+            store
+                .update_checkpoints(ForkCheckpoints::new(f, Some(finalized), Some(finalized)))
+                .expect("record f as the head, finalized");
+            let clock = genesis_state.genesis_time() + (spe + 1) * config.seconds_per_slot;
+            store.set_time_ms(clock * 1000).expect("set the clock");
+            drop(store);
+            forget_tracking_row(&backend);
+
+            let root = match cut {
+                "parent p" => p,
+                _ => c,
+            };
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .put_batch(
+                    Table::BlockHeaders,
+                    vec![(root.0.to_vec(), vec![0xab, 0xcd])],
+                )
+                .unwrap();
+            batch.commit().unwrap();
+            let before = every_row(&backend);
+            let counted = CountedWrites::wrap(&backend);
+
+            let trusted = weak_subjectivity_checkpoint(1, f);
+            let Err(err) =
+                fetch_initial_beacon_state(&[], counted.clone(), &renamed, trusted).await
+            else {
+                panic!("{cut}: the start is refused");
+            };
+            let expected = match cut {
+                "parent p" => matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::WeakSubjectivityCheckpointUnconfirmed {
+                        checkpoint_epoch: 1,
+                        reason,
+                    } if reason.contains("fork choice finds no head")
+                        && reason.contains("store.blocks[root] reads back")
+                ),
+                _ => matches!(
+                    &err,
+                    checkpoint_sync::CheckpointSyncError::DbState(Error::CorruptBlock(corrupt))
+                        if *corrupt == c
+                ),
+            };
+            assert!(expected, "{cut}: {err}");
+            assert_eq!(counted.batches(), 0, "{cut}: no write batch is opened");
+            assert!(
+                every_row(&backend) == before,
+                "{cut}: the failed start writes nothing"
+            );
+            assert_eq!(tracking_row(&backend), None, "{cut}");
+        }
+    }
+
     /// A loaded network can schedule gloas at epoch 0, which makes its own
     /// genesis state a gloas one. That is a legitimate anchor now that gloas
     /// is followed: the store is built, at the genesis slot.
     #[tokio::test]
     async fn a_gloas_genesis_becomes_an_anchor() {
+        let (_dir, source, _) = gloas_genesis_network("ethlambda-devnet");
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+
+        let store = fetch_initial_beacon_state(&[], backend, &source, None)
+            .await
+            .expect("a gloas genesis anchors");
+        let (head_slot, _) = store
+            .beacon_head()
+            .expect("an anchored directory has a head");
+        assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
+    }
+
+    /// A loaded network named `name` that schedules every fork from altair
+    /// on, gloas included, at epoch 0, with its genesis state: mainnet's,
+    /// upgraded to gloas.
+    fn gloas_genesis_network(
+        name: &str,
+    ) -> (tempfile::TempDir, network::NetworkSource, BeaconState) {
         use ethlambda_state_transition::beacon::config::Config;
         use ethlambda_state_transition::beacon::upgrade::upgrade_state;
 
@@ -3529,7 +6601,11 @@ validators:
                 }
             })
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+            .replace(
+                "CONFIG_NAME: 'ethlambda-devnet'",
+                &format!("CONFIG_NAME: '{name}'"),
+            );
 
         let mut config = Config::mainnet();
         let mut state = beacon::mainnet_genesis_state().unwrap();
@@ -3547,16 +6623,7 @@ validators:
         std::fs::write(dir.path().join("config.yaml"), config_text).unwrap();
         std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
         let loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
-        let source = network::NetworkSource::Loaded(Box::new(loaded));
-        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
-
-        let store = fetch_initial_beacon_state(&[], backend, &source)
-            .await
-            .expect("a gloas genesis anchors");
-        let (head_slot, _) = store
-            .beacon_head()
-            .expect("an anchored directory has a head");
-        assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
+        (dir, network::NetworkSource::Loaded(Box::new(loaded)), state)
     }
 
     /// A changed fork epoch leaves genesis time and the validators root
@@ -3581,7 +6648,7 @@ validators:
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
 
         // Anchor once, so the directory is resumable.
-        fetch_initial_beacon_state(&[], backend.clone(), &source)
+        fetch_initial_beacon_state(&[], backend.clone(), &source, None)
             .await
             .expect("first run anchors");
 
@@ -3594,7 +6661,7 @@ validators:
 
         // `Store` is not `Debug`, so unwrap the error by pattern rather than
         // with `unwrap_err`.
-        let Err(err) = fetch_initial_beacon_state(&[], backend, &tampered).await else {
+        let Err(err) = fetch_initial_beacon_state(&[], backend, &tampered, None).await else {
             panic!("an edited config must not be silently resumed");
         };
         let message = format!("{err}");
@@ -3626,14 +6693,15 @@ validators:
         let fulu_fork_epoch = unscheduled.config.fulu_fork_epoch;
         unscheduled.config.fulu_fork_epoch = FAR_FUTURE_EPOCH;
         let source = network::NetworkSource::Loaded(Box::new(unscheduled));
-        fetch_initial_beacon_state(&[], backend.clone(), &source)
+        fetch_initial_beacon_state(&[], backend.clone(), &source, None)
             .await
             .expect("first run anchors");
 
         // Second run: the file schedules it, far past the genesis anchor.
         let scheduled = network::dir::NetworkDir::load(dir.path()).unwrap();
         let source = network::NetworkSource::Loaded(Box::new(scheduled));
-        let Ok(store) = fetch_initial_beacon_state(&[], backend.clone(), &source).await else {
+        let Ok(store) = fetch_initial_beacon_state(&[], backend.clone(), &source, None).await
+        else {
             panic!("a fork scheduled ahead of the directory must resume");
         };
         assert_eq!(store.config().fulu_fork_epoch, fulu_fork_epoch);
@@ -3693,7 +6761,8 @@ validators:
             network::NetworkSource::Loaded(Box::new(loaded))
         };
 
-        let Ok(fresh) = fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first])).await
+        let Ok(fresh) =
+            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first]), None).await
         else {
             panic!("first run anchors");
         };
@@ -3728,7 +6797,7 @@ validators:
         drop(predating);
 
         let Ok(resumed) =
-            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first])).await
+            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first]), None).await
         else {
             panic!("a directory that predates the key resumes");
         };
@@ -3750,7 +6819,8 @@ validators:
             gas_limit: 300_000_000,
         };
         let Ok(followed) =
-            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first, second])).await
+            fetch_initial_beacon_state(&[], backend.clone(), &load(vec![first, second]), None)
+                .await
         else {
             panic!("a changed schedule resumes");
         };
@@ -3918,7 +6988,7 @@ validators:
             let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
             // `Store` is not `Debug`, so unwrap the error by pattern rather
             // than with `unwrap_err`.
-            let Err(err) = fetch_initial_beacon_state(&[], backend, &source).await else {
+            let Err(err) = fetch_initial_beacon_state(&[], backend, &source, None).await else {
                 panic!("{} must not anchor at its own genesis", built_in.name());
             };
             assert!(

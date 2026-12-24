@@ -1,0 +1,15 @@
+# Planted bug: a beacon directory's reader hands out a lean block
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_lean_row_in_a_beacon_directory_is_corrupt
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1645,7 +1645,7 @@ fn encode_beacon_block_value(block: &SignedBeaconBlock) -> Vec<u8> {
+ /// lean block (its fork has no fork choice rules, so reading them panics).
+ pub(crate) fn try_decode_beacon_block_value(bytes: &[u8]) -> Option<SignedBeaconBlock> {
+     let (tag, ssz) = bytes.split_first()?;
+-    let fork = ForkName::from_selector(*tag).filter(|fork| *fork != ForkName::Lean)?;
++    let fork = ForkName::from_selector(*tag)?;
+     SignedBeaconBlock::from_ssz(fork, ssz).ok()
+ }
+ 

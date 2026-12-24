@@ -1,0 +1,15 @@
+# Planted bug: a resume holds all but the unrealized finalized checkpoint to the finalized chain
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1276,7 +1276,7 @@ where
+         checkpoints: &[BeaconCheckpoint],
+         finalized: &BeaconCheckpoint,
+     ) -> Result<(), CheckpointSyncError> {
+-        for checkpoint in checkpoints {
++        for checkpoint in checkpoints.iter().take(2) {
+             if checkpoint.epoch >= finalized.epoch {
+                 self.leads_to_finalized(checkpoint.root, "checkpoint", finalized)?;
+             }

@@ -1,0 +1,15 @@
+# Planted bug: a pinned node stopped for long gives up its directory for a provider that no longer serves the checkpoint
+# Invariant: CONS-001
+# Expect: tests::a_stale_directory_under_a_checkpoint_resumes_beside_a_provider
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2612,7 +2612,7 @@ async fn fetch_initial_beacon_state(
+                 info!(head_slot, current_slot, gap, "Resuming from existing DB");
+             } else if checkpoint_urls.is_empty() {
+                 warn!(head_slot, current_slot, gap, "DB is stale; resuming anyway");
+-            } else if weak_subjectivity_checkpoint.is_some() {
++            } else if weak_subjectivity_checkpoint.is_some_and(|pin| pin.epoch == u64::MAX) {
+                 // The provider's finalized state is another checkpoint's by
+                 // now, and it may not serve the pinned one's; this directory
+                 // is judged against the pin below.

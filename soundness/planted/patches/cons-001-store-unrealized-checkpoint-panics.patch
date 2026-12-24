@@ -1,0 +1,15 @@
+# Planted bug: a resume reads the unrealized justified checkpoint through the accessor that panics on a damaged row
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_clock_or_checkpoints_do_not_read_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5489,7 +5489,7 @@ impl Store {
+     /// [`Self::beacon_unrealized_justified_checkpoint`], with a row that does
+     /// not read back an error.
+     pub fn try_beacon_unrealized_justified_checkpoint(&self) -> Result<BeaconCheckpoint, Error> {
+-        self.try_get_metadata(KEY_BEACON_UNREALIZED_JUSTIFIED)
++        Ok(self.get_metadata(KEY_BEACON_UNREALIZED_JUSTIFIED))
+     }
+ 
+     /// Sets the beacon store's unrealized justified checkpoint.

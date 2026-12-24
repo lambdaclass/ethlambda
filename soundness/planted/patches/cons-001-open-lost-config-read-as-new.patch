@@ -1,0 +1,17 @@
+# Planted bug: a directory that lost its config row is taken for a new one, and a fresh anchor written over its chain
+# Invariant: CONS-001
+# Expect: tests::a_resume_that_cannot_open_its_directory_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3105,9 +3105,7 @@ impl Store {
+                     KEY_HEAD,
+                     KEY_LATEST_FINALIZED,
+                 ] {
+-                    if view.contains(Table::Metadata, key)? {
+-                        return Err(Error::MissingMetadata(metadata_name(KEY_CONFIG)));
+-                    }
++                    let _ = key;
+                 }
+                 return Ok(None);
+             };

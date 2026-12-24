@@ -715,8 +715,10 @@ thread, in this order:
    finalized checkpoint and block root, 4,096 of them
    (`Store::settled_finalized_ancestry`), so every vote for a block after
    the first costs a lookup. An unknown answer is never cached, and every
-   `LiveChain` delete (finality pruning, an invalidated subtree) forgets the
-   cache, so no answer read through a removed row outlives it.
+   `LiveChain` delete (finality pruning, an invalidated subtree, a resume's
+   head repair) forgets the cache, so no answer read through a removed row
+   outlives it. A chain whose rows do not read back is no peer's fault: a
+   vote, a block or a column it was to place is IGNOREd.
 
 Steps 1 and 2 fail for a while on every block this node imports: validators
 vote as soon as the block reaches them, so the first votes for it arrive

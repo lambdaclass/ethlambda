@@ -1,0 +1,15 @@
+# Planted bug: opening a directory panics on an anchor slot that is gone or does not decode
+# Invariant: CONS-001
+# Expect: tests::a_resume_that_cannot_open_its_directory_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3146,7 +3146,7 @@ impl Store {
+                 })?
+                 .ok_or_else(|| Error::MissingMetadata(metadata_name(KEY_CHAIN)))?
+                 .ok_or_else(|| Error::CorruptMetadata(metadata_name(KEY_CHAIN)))?;
+-            let anchor_slot = metadata_in(view.as_ref(), KEY_ANCHOR_SLOT)?;
++            let anchor_slot = metadata_in(view.as_ref(), KEY_ANCHOR_SLOT).expect("anchor slot");
+ 
+             let mut config = Config::from_ssz_bytes(&bytes)
+                 .map_err(|_| Error::CorruptMetadata(metadata_name(KEY_CONFIG)))?;

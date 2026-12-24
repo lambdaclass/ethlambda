@@ -1,0 +1,15 @@
+# Planted bug: checkpoint sync does not tell a pinned epoch's empty first slot from another checkpoint
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_skipped_boundary_slot_is_refused_under_a_trusted_checkpoint
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -991,7 +991,7 @@ fn verify_anchor_is_checkpoint(
+ ) -> Result<(), CheckpointSyncError> {
+     let served = state.latest_block_header();
+     let first_slot = trusted.epoch.checked_mul(preset::slots_per_epoch());
+-    if first_slot == Some(state.slot()) && served.slot < state.slot() {
++    if first_slot == Some(state.slot()) && served.slot > state.slot() {
+         return Err(CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot {
+             epoch: trusted.epoch,
+             boundary_slot: state.slot(),

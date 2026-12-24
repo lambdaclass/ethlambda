@@ -1,0 +1,14 @@
+# Planted bug: a directory synced again keeps the diff stored for its new anchor's block
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::a_fresh_anchor_replaces_the_one_before_it
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3912,7 +3912,6 @@ impl Store {
+         // A directory being re-anchored may hold this state as a diff, and a
+         // root with a diff row does not read as a snapshot to the state writer
+         // (`nearest_snapshot_root`).
+-        batch.delete_batch(Table::StateDiffs, vec![slot_root_key.clone()])?;
+         batch.put_batch(
+             Table::States,
+             vec![(slot_root_key, encode_state_value(&state))],

@@ -1,0 +1,20 @@
+# Planted bug: a justified state holding part of a balance increment panics the head computation
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::an_impossible_effective_balance_fails_the_head_without_a_panic
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1852,10 +1852,10 @@ fn max_effective_balance(fork: ForkName, validator: &Validator) -> Gwei {
+ /// [`max_effective_balance`], at most 2,048 of them; anything else is an error.
+ fn effective_balance_increments(fork: ForkName, validator: &Validator) -> Result<u16> {
+     let balance = validator.effective_balance;
+-    verify(
++    assert!(
+         balance.is_multiple_of(preset::EFFECTIVE_BALANCE_INCREMENT),
+-        "validator.effective_balance % EFFECTIVE_BALANCE_INCREMENT == 0",
+-    )?;
++        "effective balance is a whole number of increments"
++    );
+     const WITHIN_CAP: &str = "validator.effective_balance <= get_max_effective_balance(validator)";
+     verify(
+         balance <= max_effective_balance(fork, validator),

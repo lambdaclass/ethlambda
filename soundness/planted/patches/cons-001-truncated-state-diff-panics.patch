@@ -1,0 +1,15 @@
+# Planted bug: a state diff shorter than its header panics its reader
+# Invariant: CONS-001
+# Expect: beacon_state_delta::tests::a_frame_shorter_than_its_header_does_not_unframe
+diff --git a/crates/storage/src/beacon_state_delta.rs b/crates/storage/src/beacon_state_delta.rs
+--- a/crates/storage/src/beacon_state_delta.rs
++++ b/crates/storage/src/beacon_state_delta.rs
+@@ -115,7 +115,7 @@ pub(crate) fn frame(base_root: H256, slot: u64, target_len: u64, delta: &[u8]) -
+ /// frame's header, as a truncated row is: no store writes one, but a read must
+ /// fail on it rather than panic.
+ pub(crate) fn unframe(bytes: &[u8]) -> Result<(H256, u64, u64, &[u8]), String> {
+-    if bytes.len() < FRAME_HEADER_LEN {
++    if bytes.len() < 2 {
+         return Err(format!(
+             "a {}-byte frame is shorter than its {FRAME_HEADER_LEN}-byte header",
+             bytes.len()

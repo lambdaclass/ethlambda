@@ -96,6 +96,7 @@ pub mod rewards;
 pub mod stf;
 pub mod sync_committee_pool;
 pub mod upgrade;
+pub mod weak_subjectivity;
 
 mod lean_boundary;
 

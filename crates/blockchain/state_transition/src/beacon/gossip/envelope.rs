@@ -92,7 +92,7 @@ pub fn cheap_checks(
     }
     // [IGNORE] The envelope is from a slot greater than or equal to the latest
     // finalized slot. See the module documentation for its position.
-    if message.payload.slot_number < finalized_start_slot(store) {
+    if message.payload.slot_number < finalized_start_slot(store)? {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     transactions_not_empty(message).map_err(Outcome::Reject)
@@ -368,7 +368,7 @@ pub fn publication_checks(
     let message = &envelope.message;
     // [IGNORE] The envelope is from a slot greater than or equal to the latest
     // finalized slot.
-    if message.payload.slot_number < finalized_start_slot(store) {
+    if message.payload.slot_number < finalized_start_slot(store)? {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     transactions_not_empty(message).map_err(Outcome::Reject)?;

@@ -1,0 +1,17 @@
+# Planted bug: publishing a blinded block over a block index that does not read panics its request
+# Invariant: CONS-001
+# Expect: beacon::blinded_blocks::tests::a_finalized_chain_that_does_not_read_back_is_an_internal_error
+diff --git a/crates/net/rpc/src/beacon/blinded_blocks.rs b/crates/net/rpc/src/beacon/blinded_blocks.rs
+--- a/crates/net/rpc/src/beacon/blinded_blocks.rs
++++ b/crates/net/rpc/src/beacon/blinded_blocks.rs
+@@ -579,9 +579,7 @@ fn finalized_descent(store: &Store, parent_root: Root) -> Result<FinalizedDescen
+         return Ok(FinalizedDescent::Descends);
+     }
+     let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
+-    let index = store
+-        .try_block_index()
+-        .map_err(unreadable_finalized_chain)?;
++    let index = store.block_index();
+     let mut root = parent_root;
+     loop {
+         if root == finalized.root {

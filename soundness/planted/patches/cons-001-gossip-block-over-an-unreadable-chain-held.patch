@@ -1,0 +1,15 @@
+# Planted bug: gossip holds a block for its parent when the finalized chain it is placed by does not read back
+# Invariant: CONS-001
+# Expect: beacon::gossip::block::tests::a_block_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/block.rs b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/block.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+@@ -214,7 +214,7 @@ pub fn stateful_checks(store: &Store, bl
+     // of the few places the chain actor holds per parent
+     // (`MAX_BLOCKS_HELD_PER_PARENT_PAYLOAD`), only to fail on import once the
+     // envelope verifies.
+-    let ancestry = try_finalized_ancestry(store, parent_root).and_then(FinalizedAncestry::verdict);
++    let ancestry = super::finalized_ancestry(store, parent_root).verdict();
+     if let Err(outcome @ Outcome::Reject(_)) = ancestry {
+         return outcome;
+     }

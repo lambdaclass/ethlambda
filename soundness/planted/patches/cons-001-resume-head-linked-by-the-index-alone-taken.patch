@@ -1,0 +1,21 @@
+# Planted bug: a pinned resume takes the block index's word for the chain of the head picked from it
+# Invariant: CONS-001
+# Expect: tests::a_held_resume_refuses_a_head_its_index_alone_puts_on_the_finalized_chain
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2900,7 +2900,13 @@ fn resumed_head(
+             reason: format!("fork choice finds no head for this data directory: {err}"),
+         }
+     })?;
+-    checkpoint_sync::verify_resumed_head(store, head.root, checkpoint_epoch, index, rows)?;
++    let _ = rows;
++    let finalized = store.try_beacon_finalized_checkpoint()?;
++    if fork_choice::get_checkpoint_block(index, head.root, finalized.epoch).ok()
++        != Some(finalized.root)
++    {
++        return Err(checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch);
++    }
+     store.try_block_row_verified(&head.root)?.ok_or(
+         ethlambda_storage::Error::UnexpectedMissingBlockHeader(head.root),
+     )?;

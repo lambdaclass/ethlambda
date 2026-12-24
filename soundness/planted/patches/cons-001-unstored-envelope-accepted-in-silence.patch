@@ -1,0 +1,19 @@
+# Planted bug: an envelope whose block does not read back is not stored, and nobody is told
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::an_envelope_whose_block_does_not_read_back_is_not_accepted
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -7128,9 +7128,9 @@ pub fn accept_execution_payload_envelope(
+     signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+ ) -> Result<()> {
+     let block_root = signed_envelope.message.beacon_block_root;
+-    let (slot, _parent) = read_block_entry(store, block_root)?.ok_or(Error::SpecAssert(
+-        "envelope.beacon_block_root in store.blocks",
+-    ))?;
++    let Ok(Some((slot, _parent))) = read_block_entry(store, block_root) else {
++        return Ok(());
++    };
+     store.insert_verified_payload(slot, signed_envelope);
+     Ok(())
+ }

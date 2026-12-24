@@ -1,0 +1,14 @@
+# Planted bug: checkpoint sync takes the state root a provider wrote into the anchor's header for the state's own
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_trusted_checkpoint_commits_to_the_whole_state
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1006,7 +1006,6 @@ fn verify_anchor_is_checkpoint(
+     let anchor_root = header.hash_tree_root();
+     if first_slot != Some(state.slot())
+         || header.slot != state.slot()
+-        || !state_root_left_zero
+         || anchor_root != trusted.root
+     {
+         return Err(CheckpointSyncError::WeakSubjectivityCheckpointMismatch {
