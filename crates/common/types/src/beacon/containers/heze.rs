@@ -927,6 +927,18 @@ mod tests {
         );
     }
 
+    /// The root of a payload without requests, which every bid on one commits
+    /// to, a genesis state's included. The value is consensus-specs v1.7.3's
+    /// `ssz_static` vector (heze's and izar's `ExecutionRequests`, `ssz_nil`):
+    /// a list more or less in the container is another root.
+    #[test]
+    fn empty_requests_have_the_specifications_root() {
+        assert_eq!(
+            hex::encode(ExecutionRequests::default().hash_tree_root().0),
+            "0b80410cfa53bcf5287d3c0fe0a5aed81982300c242b365a7bb2ee5af2a5c661"
+        );
+    }
+
     /// The conversion a proposer does at the fork boundary, and the check the
     /// first heze block's `parent_execution_requests` goes through.
     #[test]

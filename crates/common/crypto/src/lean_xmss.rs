@@ -788,10 +788,10 @@ mod tests {
     }
 
     /// eth2-val-tools' known answer (its ERC-8519 keystore vectors, at its
-    /// leanVM 0.25 commit a75bec2f): the public key, over leaves `0..=15`, of the leanXMSS seed ERC-8517
-    /// expands from the account seed of `m/5326/3600/1/0/0` of the BIP-39
-    /// test mnemonic. Another implementation of the same scheme gets the
-    /// same key from the same seed and range.
+    /// leanVM 0.25 commit a75bec2f): the public key, over leaves `0..=15`, of
+    /// the leanXMSS seed ERC-8517 expands from the account seed of
+    /// `m/5326/3600/1/0/0` of the BIP-39 test mnemonic. Another implementation
+    /// of the same scheme gets the same key from the same seed and range.
     #[test]
     fn a_pruned_key_matches_eth2_val_tools_known_answer() {
         let seed: Seed =
