@@ -187,12 +187,12 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 - A stalled or dropped era download is tried again, up to 10 times, from where
   it stopped. A part that is not the rest of the file is refused.
 
-4 tests, four patches.
+5 tests, five patches.
 
 ### Evidence
 
-- The 4 tests registered for `ERA-001`, in `ethlambda`, pass by exact name.
-- Each of its 4 planted patches, applied by hand, fails its expected test.
+- The 5 tests registered for `ERA-001`, in `ethlambda`, pass by exact name.
+- Each of its 5 planted patches, applied by hand, fails its expected test.
 - `./soundness/verify.sh --full` has not been recorded with `ERA-001` in the
   registry.
 
