@@ -126,7 +126,7 @@ impl Erc8519Keystore {
             LEANVM_0_23_PUBKEY_BYTES => {
                 return Err(refuse(
                     "its pubkey is 32 bytes, a key of leanVM 0.23; this client signs with the \
-                     40-byte keys of leanVM 0.26: make the keys again with a current pq-keys"
+                     40-byte keys of leanVM 0.24: make the keys again with a current pq-keys"
                         .to_string(),
                 ));
             }

@@ -997,7 +997,7 @@ arguments.
 | File | What it holds | Checked against |
 |---|---|---|
 | `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the ERC-8517 path `m/5326/3600/<chain>/0/<account>`, the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, as raw bytes |
-| `<fp>-<chain>-validator.json` | `leanvm` (`0.26`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
+| `<fp>-<chain>-validator.json` | `leanvm` (`0.24`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
 | `<fp>-<chain>-validator.bin` | 80 bytes per account: the key, then the VRF root | The keystore's key; the VRF tree's root |
 | `<fp>-<chain>-validator.xmss` | Each account's leanXMSS tree cache: level 10 of the tree | The key's root, which it must hash to; the seed, from which its first and last node are rebuilt |
 | `<fp>-<chain>-validator.vrf` | Each account's VRF root and tree cache | The root, which it must hash to; the seed, whose first and last slot must open under it |
@@ -1018,8 +1018,8 @@ passes it, under a public key that is then not the seed's. Such a key has no
 duties, since the client signs only for a validator the registry holds under
 exactly that key, and each signature is verified under the public key before it
 is sent. Key
-files of an earlier leanVM (another `leanvm` in the parameters file, or none, or
-no parameters file at all) and keystores with 32-byte keys are refused by name: make the keys
+files of leanVM 0.23 (no `leanvm` in the parameters file, or no parameters file
+at all) and keystores with 32-byte keys are refused by name: make the keys
 again with a current `pq-keys`.
 
 **The leaves a key used.** A leanXMSS leaf must never sign two messages. The

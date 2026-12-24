@@ -526,7 +526,7 @@ impl fmt::Debug for XmssPubkey {
 
 /// A leanXMSS signature (the PQ fork's `XMSSSignature`,
 /// `ByteVector[XMSS_SIGNATURE_SIZE]`): its leaf index, four bytes big
-/// endian (since leanVM 0.25), then the one-time signature and the Merkle path.
+/// endian (leanVM 0.25), then the one-time signature and the Merkle path.
 ///
 /// Not `Copy`, unlike [`BlsSignature`]: at 2264 bytes a copy is worth seeing
 /// at the call site.

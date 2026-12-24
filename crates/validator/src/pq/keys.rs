@@ -608,7 +608,7 @@ pub fn refuse_earlier_keys(definitions: &ValidatorDefinitions) -> Result<()> {
             return Err(Error::PqKeys {
                 path: definition.voting_public_key.clone(),
                 reason: "a 32-byte key, one of leanVM 0.23; this client signs with the 40-byte \
-                         keys of leanVM 0.26: make the keys again with a current pq-keys"
+                         keys of leanVM 0.24: make the keys again with a current pq-keys"
                     .to_string(),
             });
         }
@@ -1129,7 +1129,7 @@ mod tests {
         }
         std::fs::write(
             directory.key_files.with_extension("json"),
-            r#"{"leanvm":"0.26","xmss_leaves":"0:15"}"#,
+            r#"{"leanvm":"0.25","xmss_leaves":"0:15"}"#,
         )
         .unwrap();
         let path = directory.key_files.with_extension("bin");
