@@ -15,6 +15,7 @@ on:
     paths:
       - "tooling/kurtosis-assertoor/multi_el_params.yaml"
       - ".github/workflows/multi_el_interop.yml"
+      - ".github/actions/install-kurtosis/**"
   workflow_dispatch:
     inputs:
       el:
