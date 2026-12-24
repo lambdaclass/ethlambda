@@ -204,6 +204,17 @@ jobs:
           if [[ -n "$MAX_BLOCKS" ]]; then
             era_args+=(--max-blocks "$MAX_BLOCKS")
           fi
+          # Pulled on its own so that a registry error can be retried without
+          # re-running a replay that failed.
+          attempt=1
+          until docker pull --quiet "$IMAGE"; do
+            if (( attempt >= 5 )); then
+              echo "::error::could not pull $IMAGE after $attempt attempts"
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            sleep 15
+          done
           docker run --rm -v "$RUNNER_TEMP/eras:/eras" "$IMAGE" replay-era \
             --network "$NETWORK" --era-dir /eras --download \
             --report /eras/report.json "${era_args[@]}"
