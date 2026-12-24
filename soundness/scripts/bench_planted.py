@@ -75,10 +75,13 @@ def cargo_args(**settings):
 # directory per set of cargo arguments, so configs that build alike share builds.
 THIN = cargo_args(lto="false")
 NO_THIN = cargo_args(lto='"off"')
+# The defaults, but with the workspace's crates at release-fast's opt-level.
+OPT_3 = cargo_args(**{"lto": '"off"', "codegen-units": 256, 'package."*".codegen-units': 16})
 CONFIGS = {
     "before": {"SOUNDNESS_PLANTED_CARGO_ARGS": THIN, "SOUNDNESS_PLANTED_JOBS": "1"},
     "no-thinlto": {"SOUNDNESS_PLANTED_CARGO_ARGS": NO_THIN, "SOUNDNESS_PLANTED_JOBS": "1"},
     "one-worker": {"SOUNDNESS_PLANTED_JOBS": "1"},
+    "opt-level-3": {"SOUNDNESS_PLANTED_CARGO_ARGS": OPT_3},
     "after": {},
 }
 

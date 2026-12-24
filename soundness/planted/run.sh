@@ -50,8 +50,8 @@
 # fixed path, since some tests hold the path of their fixtures; a lock keeps a
 # second run out of it. Builds use the `planted`
 # profile defined below: `release-fast` without ThinLTO, and with the workspace's
-# own crates split into 256 codegen units rather than 16, so that a one-line
-# patch recompiles less of its crate.
+# own crates at opt-level 1 and split into 256 codegen units rather than 16, so
+# that a one-line patch recompiles less of its crate, and faster.
 #
 # cargo takes a source no newer than its last build as unchanged. Beside a
 # clone, every source is given a time older than any build and a patch writes
@@ -131,12 +131,13 @@ export CARGO_TARGET_DIR="$planted_target"
 export SOUNDNESS_TEST_TIMEOUT="${SOUNDNESS_TEST_TIMEOUT:-1800}"
 
 # Given on the command line, not in Cargo.toml, so any SOUNDNESS_PLANTED_REV
-# can be built with it. Everything not named is release-fast's: opt-level,
-# debug assertions, overflow checks. `package."*"` is every crate outside the
-# workspace: built once, so finer units would gain them nothing.
+# can be built with it. Everything not named is release-fast's: debug
+# assertions, overflow checks. `package."*"` is every crate outside the
+# workspace: built once, so finer units or a lower opt-level would gain them
+# little.
 # SOUNDNESS_PLANTED_CARGO_ARGS replaces them, for bench_planted.py; whatever
 # it says has to build the `planted` profile.
-SOUNDNESS_CARGO_ARGS=${SOUNDNESS_PLANTED_CARGO_ARGS:-'--config profile.planted.inherits="release-fast" --config profile.planted.lto="off" --config profile.planted.codegen-units=256 --config profile.planted.package."*".codegen-units=16 --profile planted'}
+SOUNDNESS_CARGO_ARGS=${SOUNDNESS_PLANTED_CARGO_ARGS:-'--config profile.planted.inherits="release-fast" --config profile.planted.lto="off" --config profile.planted.codegen-units=256 --config profile.planted.opt-level=1 --config profile.planted.package."*".codegen-units=16 --config profile.planted.package."*".opt-level=3 --profile planted'}
 
 cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null) || cpus=1
 jobs=${SOUNDNESS_PLANTED_JOBS:-}

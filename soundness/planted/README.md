@@ -50,11 +50,12 @@ one run at a time use it.
 
 Builds use a `planted` profile that `run.sh` defines on cargo's command line:
 `release-fast` without ThinLTO (`lto = "off"`; `lto = false` still runs it
-within a crate) and with the workspace's crates split into 256 codegen units
-rather than 16. Rebuilding the patched crate is nearly all of a run, and both
-make a one-line change recompile less. The opt-level, the debug assertions and
-the overflow checks are `release-fast`'s. `verify.sh --invariants` runs the
-same tests under `release-fast` itself.
+within a crate) and with the workspace's crates at opt-level 1 and split into
+256 codegen units rather than 16. Rebuilding the patched crate is nearly all of
+a run, and these make a one-line change recompile less, and faster.
+Dependencies keep opt-level 3. The debug assertions and the overflow checks are
+`release-fast`'s. `verify.sh --invariants` runs the same tests under
+`release-fast` itself.
 
 ## Workers
 
