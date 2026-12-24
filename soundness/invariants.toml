@@ -3199,8 +3199,8 @@ status = "enforced"
 title = "A block answer is held to its request and hashed off the P2P actor"
 summary = """
 An answer to a by-root request, which names one block, holds at most one, and an
-answer to a range request at least one block and at most one a slot asked for,
-each at one of those slots, on beacon and lean alike. It is judged as received,
+answer to a range request at most one block a slot asked for, each at one of
+those slots, on beacon and lean alike (one with no block is `SYNC-004`'s). It is judged as received,
 with nothing filtered out first: one the request does not allow is refused
 whole, charged to its peer, and none of its blocks reaches the chain actor. A
 lean range answer is one chain in slot order too, as beacon's has to be.
@@ -3597,4 +3597,60 @@ target = "bin:ethlambda"
 names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
+]
+
+[[invariant]]
+id = "SYNC-004"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "An empty range answer is its sender's word until a block bears it out"
+summary = """
+A range answer with no block, below the head its sender claims, moves that
+peer's own next request past the slots and nothing else: neither the session's
+cursor nor the fetched watermark, which only delivered blocks move. Range sync
+so passes a run of missed slots of any length without failing the honest peers
+that serve it.
+
+The word is always settled. The peer's next blocks must build on a block from
+before the slots it answered empty, or none of them is forwarded and it is
+failed. It is failed too when another peer delivers a block in those slots,
+when it answers empty at the very head it claims, when it takes its claim back,
+and when nothing has settled its word for a stall window. The peer that has answered for the fewest slots is asked first, so one
+that answers empty cannot take every batch.
+"""
+covers = [
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/peer_heads.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 13
+planted_patches = [
+    "sync-004-any-peer-walks-first.patch",
+    "sync-004-claim-taken-back-unpunished.patch",
+    "sync-004-contradicted-peer-not-failed.patch",
+    "sync-004-empty-answer-fails-its-peer.patch",
+    "sync-004-empty-at-the-claimed-head-excused.patch",
+    "sync-004-parent-inside-the-gap-accepted.patch",
+    "sync-004-unlinked-blocks-forwarded.patch",
+    "sync-004-unsettled-answers-never-expire.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_gap_asked_of_several_peers_asks_for_its_columns_once",
+    "req_resp::handlers::tests::a_gap_costs_no_honest_peer_its_standing",
+    "req_resp::handlers::tests::a_parent_inside_the_gap_does_not_prove_it_empty",
+    "req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one",
+    "req_resp::handlers::tests::a_peer_empty_at_its_own_head_is_failed",
+    "req_resp::handlers::tests::a_status_does_not_reset_what_a_peer_answered_empty",
+    "req_resp::handlers::tests::beacon_blocks_that_do_not_link_below_the_gap_are_refused",
+    "req_resp::handlers::tests::beacon_range_sync_passes_a_gap_longer_than_a_batch",
+    "req_resp::handlers::tests::blocks_that_do_not_link_below_the_gap_are_refused",
+    "req_resp::handlers::tests::empty_answers_nothing_settles_are_a_failure_after_a_window",
+    "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_batch",
+    "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_sessions_range",
+    "req_resp::handlers::tests::range_sync_passes_a_gap_right_above_the_head",
 ]

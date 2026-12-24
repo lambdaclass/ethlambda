@@ -959,6 +959,17 @@ pub(crate) struct RangeSyncState {
     pub(crate) current_range: Range<u64>,
     /// Latest advertised head slot for each peer.
     pub(crate) peer_set: HashMap<PeerId, u64>,
+    /// The last slot each peer has answered empty through, from
+    /// `current_range.start` on, below the head it claims.
+    ///
+    /// An honest chain can skip every slot of a batch, and a peer claiming a
+    /// head it does not serve answers the same way, so an empty answer is its
+    /// sender's word and nobody else's: it moves that peer's own next request
+    /// past the slots (see [`Self::next_batch`]) and never `current_range`,
+    /// which only delivered blocks move. The word is settled by the next
+    /// batch delivered ([`Self::settle_empty_answers`]), or against the peer
+    /// once it has stood for a stall window ([`Self::overdue_empty_answers`]).
+    empty_through: HashMap<PeerId, EmptyAnswers>,
     pub(crate) in_flight: bool,
     /// Set while the envelopes of the batch just delivered are being fetched
     /// and checked, which only gloas spans have.
@@ -971,6 +982,16 @@ pub(crate) struct RangeSyncState {
     /// When the next batch was first held back for custody, while it still is.
     /// Beacon-only; see [`RANGE_BATCH_CUSTODY_WAIT`].
     pub(crate) custody_wait_since: Option<Instant>,
+}
+
+/// A peer's empty range answers that nothing has settled yet; see
+/// [`RangeSyncState::empty_through`].
+#[derive(Debug, Clone, Copy)]
+struct EmptyAnswers {
+    /// The last slot answered empty.
+    through: u64,
+    /// The wall-clock slot of the first of them.
+    since: u64,
 }
 
 /// Where a beacon range batch held back for custody stands, as
@@ -992,6 +1013,7 @@ impl RangeSyncState {
             id: NEXT_RANGE_SESSION.fetch_add(1, Ordering::Relaxed),
             current_range,
             peer_set: HashMap::from([(peer, peer_head)]),
+            empty_through: HashMap::new(),
             in_flight: false,
             envelopes_pending: false,
             custody_wait_since: None,
@@ -1037,26 +1059,110 @@ impl RangeSyncState {
         self.drop_stale_peers();
     }
 
+    /// The next batch, and the peer to ask: of those that have answered empty
+    /// through the fewest slots, the one with the highest head.
+    ///
+    /// Fewest first, so that a peer answering empty takes one batch before
+    /// every other peer has had its turn at the same slots, not every batch
+    /// up to the head it claims.
     pub(crate) fn next_batch(&self) -> Option<(PeerId, Range<u64>)> {
         if self.in_flight || self.envelopes_pending || self.current_range.is_empty() {
             return None;
         }
 
-        let (&peer, &peer_head) = self
+        let (peer, start, peer_head) = self
             .peer_set
             .iter()
-            .filter(|(_, head)| **head >= self.current_range.start)
-            .max_by_key(|(_, head)| **head)?;
-        let peer_end = peer_head.saturating_add(1);
-        let batch_end = self
-            .current_range
-            .start
+            .map(|(peer, head)| (*peer, self.next_slot_for(peer), *head))
+            .filter(|(_, start, head)| head >= start)
+            .min_by_key(|(_, start, head)| (*start, std::cmp::Reverse(*head)))?;
+        let batch_end = start
             .saturating_add(MAX_REQUEST_BLOCKS)
             .min(self.current_range.end)
-            .min(peer_end);
+            .min(peer_head.saturating_add(1));
 
-        (batch_end > self.current_range.start)
-            .then_some((peer, self.current_range.start..batch_end))
+        (batch_end > start).then_some((peer, start..batch_end))
+    }
+
+    /// The first slot `peer` has not answered for.
+    fn next_slot_for(&self, peer: &PeerId) -> u64 {
+        self.empty_through(peer)
+            .map_or(self.current_range.start, |through| {
+                through.saturating_add(1)
+            })
+    }
+
+    /// The last slot `peer` has answered empty through, if its word for it is
+    /// not settled yet.
+    pub(crate) fn empty_through(&self, peer: &PeerId) -> Option<u64> {
+        self.empty_through.get(peer).map(|empty| empty.through)
+    }
+
+    /// Whether some peer has answered empty through `slot`, so that the batch
+    /// ending there has been asked for before.
+    pub(crate) fn answered_empty_through(&self, slot: u64) -> bool {
+        self.empty_through
+            .values()
+            .any(|empty| empty.through >= slot)
+    }
+
+    /// Take `peer`'s word that its chain has no block from its last answer
+    /// through `end_slot`, given at `wall_slot`. Returns whether it can be: a peer whose claimed
+    /// head is in those slots contradicts itself, there being a block at its
+    /// head.
+    pub(crate) fn note_empty_answer(
+        &mut self,
+        peer: &PeerId,
+        end_slot: u64,
+        wall_slot: u64,
+    ) -> bool {
+        let Some(&head) = self.peer_set.get(peer).filter(|head| **head > end_slot) else {
+            return false;
+        };
+        self.in_flight = false;
+        self.empty_through
+            .entry(*peer)
+            .and_modify(|empty| empty.through = end_slot)
+            .or_insert(EmptyAnswers {
+                through: end_slot,
+                since: wall_slot,
+            });
+        // The range is capped at `MAX_SYNC_RANGE` from where it began, and a
+        // gap may be longer: keep a batch above it to ask for.
+        let next = end_slot.saturating_add(1);
+        let end = head
+            .saturating_add(1)
+            .min(next.saturating_add(MAX_SYNC_RANGE));
+        self.current_range.end = self.current_range.end.max(end);
+        true
+    }
+
+    /// Settle every empty answer by the batch just delivered, whose first
+    /// block is at `first_slot`: from the session's cursor, or from past the
+    /// slots its own sender answered empty. Returns the peers it contradicts,
+    /// which answered `first_slot` empty, each with the last slot it did so
+    /// through; the others' answers cover slots the batch shows empty too.
+    pub(crate) fn settle_empty_answers(&mut self, first_slot: u64) -> Vec<(PeerId, u64)> {
+        self.empty_through
+            .drain()
+            .map(|(peer, empty)| (peer, empty.through))
+            .filter(|(_, through)| *through >= first_slot)
+            .collect()
+    }
+
+    /// The peers whose empty answers nothing has settled for `window` slots at
+    /// `wall_slot`, each with the last slot it answered empty.
+    pub(crate) fn overdue_empty_answers(&self, wall_slot: u64, window: u64) -> Vec<(PeerId, u64)> {
+        self.empty_through
+            .iter()
+            .filter(|(_, empty)| empty.since.saturating_add(window) < wall_slot)
+            .map(|(peer, empty)| (*peer, empty.through))
+            .collect()
+    }
+
+    pub(crate) fn remove_peer(&mut self, peer: &PeerId) {
+        self.peer_set.remove(peer);
+        self.empty_through.remove(peer);
     }
 
     pub(crate) fn complete_batch(&mut self, end_slot: u64) {
@@ -1067,13 +1173,15 @@ impl RangeSyncState {
 
     pub(crate) fn fail_peer(&mut self, peer: &PeerId) {
         self.in_flight = false;
-        self.peer_set.remove(peer);
+        self.remove_peer(peer);
         self.drop_stale_peers();
     }
 
     fn drop_stale_peers(&mut self) {
         let start_slot = self.current_range.start;
         self.peer_set.retain(|_, head| *head >= start_slot);
+        self.empty_through
+            .retain(|peer, _| self.peer_set.contains_key(peer));
     }
 }
 
@@ -1905,6 +2013,7 @@ impl P2P {
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through,
+            range_tail: None,
             beacon_status: None,
             head_watch: HeadWatch::default(),
             peer_heads: Default::default(),
@@ -2161,6 +2270,10 @@ pub struct P2PServer {
     /// `range_sync_target`. Dropped back to the head when the blocks above
     /// the head never import; see [`Self::expire_range_watermark`].
     pub(crate) range_fetched_through: u64,
+    /// The last block a range answer handed to the chain actor, by its own
+    /// root. A batch from above a gap links to it before it is imported; see
+    /// `req_resp::handlers::builds_below`.
+    pub(crate) range_tail: Option<BatchBlock>,
     /// This node's beacon `Status` (v2), with what it was built from; see
     /// [`Self::beacon_status_v2`].
     pub(crate) beacon_status: Option<(StatusKey, beacon::messages::StatusV2)>,
@@ -2518,7 +2631,7 @@ pub(crate) trait P2PProtocol: Send + Sync {
         start_slot: u64,
         end_slot: u64,
         received: usize,
-        checked: Result<(), String>,
+        checked: Result<H256, String>,
     ) -> Result<(), ActorError>;
     /// A lean `BlocksByRange` answer was checked off the actor; see
     /// [`req_resp::finish_lean_blocks_by_range_response`].
@@ -3363,6 +3476,7 @@ impl P2PServer {
         if !above_head {
             self.head_watch.clear_delivery();
         }
+        peer_heads::fail_overdue_empty_answers(self, wall_slot);
         // Suspects the head has passed, or that have served their time.
         peer_heads::clear_suspects(self, head_slot, wall_slot);
         let flat_for = self.head_watch.flat_for(head_slot, wall_slot, delivering);
@@ -5035,6 +5149,7 @@ pub(crate) mod test_support {
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through: 0,
+            range_tail: None,
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
             peer_heads: Default::default(),
