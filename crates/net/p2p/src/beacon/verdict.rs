@@ -192,7 +192,9 @@ impl Validated {
             Self::PayloadAttestation(message) => {
                 gossip::payload_attestation::stateful_checks(store, message)
             }
-            Self::Operation(operation) => gossip::operations::stateful_checks(store, operation),
+            Self::Operation(operation) => {
+                gossip::operations::stateful_checks(store, operation, crate::unix_now_ms())
+            }
             Self::SyncCommitteeMessage {
                 message,
                 subnet_id,

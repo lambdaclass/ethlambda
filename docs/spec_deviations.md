@@ -1072,6 +1072,34 @@ message's slot and the signing domain from the config's fork schedule.
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
   since neither is the sender's fault.
 
+## Operation gossip allows for a head behind the clock
+
+`voluntary_exit`, `proposer_slashing`, `attester_slashing` and
+`bls_to_execution_change` are checked against the head's post-state, which is
+behind the wall clock while the node catches up and at the start of an epoch
+whose first slots are empty (`WallClock` in `gossip::operations`).
+
+- **Specification:** a validator index the head state does not hold is a
+  REJECT, and so are an exit of a validator not active for
+  `SHARD_COMMITTEE_PERIOD` epochs and a slashing of one not active yet. A
+  slashing's domain is `get_domain(state, ..)`, from `state.fork`.
+- **ethlambda:** while the head state's epoch is before the clock's, those are
+  `IGNORE state_unavailable`. At the clock's epoch they are the
+  specification's REJECT, and what no later state could accept (a bad
+  signature, a validator already slashed, credentials that do not match) is a
+  REJECT either way. A slashing's domain is the one `get_domain` will give once
+  the head reaches the clock's epoch: the schedule's for an epoch past the
+  head's, and never that of a fork still to come, since a slashable header may
+  name any slot.
+- **Why:** a validator deposited or activated since the head, and a slashing
+  over a new fork's first slots, are both valid, and gossipsub's penalty for
+  invalid messages grows with their square.
+
+`payload_attestation_message` takes its domain from the schedule at the vote's
+slot too, and it and the sync committee topics look for the committee before
+the validator, so a head that cannot answer for the slot is an IGNORE whether
+or not it knows the validator.
+
 ## Sync committee subnets are joined on request, immediately
 
 - **Specification:** `validator.md` ("Sync committee subnet stability") has a
