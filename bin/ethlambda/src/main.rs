@@ -60,6 +60,7 @@ use ethlambda_p2p::{
     parse_enrs,
 };
 use ethlambda_state_transition::beacon::fork_choice;
+use ethlambda_state_transition::beacon::kzg;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use ethlambda_types::{
     aggregator::AggregatorController,
@@ -69,6 +70,7 @@ use ethlambda_types::{
         phase0,
     },
     beacon::fork::ForkName,
+    beacon::preset::NUMBER_OF_COLUMNS,
     beacon::primitives::{Epoch, ExecutionAddress},
     beacon::signing::compute_epoch_at_slot,
     genesis::{GenesisConfig, verify_state_genesis},
@@ -401,6 +403,12 @@ async fn run_node(
             "Initializing leanVM prover and verifier"
         );
         ethlambda_crypto::init_leanvm(lean.prover_arena);
+    }
+
+    // Ahead of the checkpoint download, so it is usually ready by the time the
+    // first columns arrive. Beacon-only: lean has no blobs.
+    if let Network::Mainnet { .. } = &network {
+        beacon::load_kzg_in_background(kzg::load_settings);
     }
 
     // Initialize metrics
@@ -787,6 +795,13 @@ async fn run_node(
             // columns the wire config uses to size custody group
             // advertisements and req/resp serving.
             let custody_columns = params.wire.custody_columns.clone();
+
+            // Only a node that custodies every column rebuilds missing ones
+            // (`BlockChainServer::is_supernode`), so only it needs the tables
+            // recovery uses, and it will need them soon.
+            if custody_columns.len() == NUMBER_OF_COLUMNS {
+                beacon::load_kzg_in_background(kzg::load_settings_with_tables);
+            }
 
             // Cloned ahead of the same move, for the ENR entry below: the
             // record has to advertise exactly the subnets the swarm subscribes
