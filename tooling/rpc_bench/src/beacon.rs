@@ -48,6 +48,12 @@ pub const JSON: &str = "application/json";
 pub const SSZ: &str = "application/octet-stream";
 pub const EVENT_STREAM: &str = "text/event-stream";
 
+/// Byte length of a consensus SSZ hash/root digest.
+pub const HASH_SIZE: usize = 32;
+
+/// Hex digit length of a consensus SSZ hash/root digest (without `"0x"` prefix).
+pub const HASH_HEX_LEN: usize = HASH_SIZE * 2;
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, clap::ValueEnum,
 )]
@@ -419,7 +425,10 @@ fn judge_json(expect: &Expect, body: &[u8]) -> Judgement {
         (Shape::Object, DataKind::Object { .. }) => {}
         (Shape::Root, DataKind::Object { root: Some(root) }) if is_root(root) => {}
         (Shape::Root, DataKind::Object { .. }) => {
-            return Judgement::fail(Outcome::Malformed, "data.root is not a 32-byte hex root");
+            return Judgement::fail(
+                Outcome::Malformed,
+                format!("data.root is not a {HASH_SIZE}-byte hex root"),
+            );
         }
         (Shape::Array, DataKind::Array(_)) => {}
         (Shape::NonEmptyArray, DataKind::Array(0)) => {
@@ -449,9 +458,9 @@ fn judge_json(expect: &Expect, body: &[u8]) -> Judgement {
     Judgement::usable()
 }
 
-/// `0x` followed by 64 hex digits.
+/// `0x` followed by `HASH_HEX_LEN` hex digits.
 pub fn is_root(text: &str) -> bool {
-    text.len() == 66
+    text.len() == 2 + HASH_HEX_LEN
         && text.starts_with("0x")
         && text.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
 }

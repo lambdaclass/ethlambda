@@ -19,25 +19,41 @@ use std::path::Path;
 use std::time::Instant;
 
 use ethlambda_state_transition::beacon::stf::{self, ExecutionEngine, OwnedBlockCaches};
+use ethlambda_state_transition::metrics::BEACON_STF_PHASES;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock};
 use ethlambda_types::beacon::preset;
-use ethlambda_types::primitives::H256;
+use ethlambda_types::beacon::primitives::Root;
 use eyre::{WrapErr as _, ensure, eyre};
 use tracing::info;
 
 use super::e2store::EraFile;
 use super::report::{EraReport, Outcome};
+use crate::benchmark::PhaseTimer;
 
 /// Blocks between progress lines.
 const PROGRESS_EVERY: u64 = 512;
+
+/// The state transition's per-phase timing histogram.
+const STF_PHASE_HISTOGRAM: &str = "lean_beacon_stf_phase_seconds";
+
+/// One line naming every phase's total, largest first.
+fn log_phases(era: u64, phases: &std::collections::BTreeMap<String, f64>) {
+    let mut sorted: Vec<_> = phases.iter().collect();
+    sorted.sort_by(|a, b| b.1.total_cmp(a.1));
+    let summary: Vec<String> = sorted
+        .iter()
+        .map(|(phase, seconds)| format!("{phase}={seconds:.3}s"))
+        .collect();
+    info!(era, phases = %summary.join(" "), "State transition time per phase");
+}
 
 /// Slots per era file.
 fn slots_per_era() -> u64 {
     preset::slots_per_historical_root() as u64
 }
 
-fn hex(root: H256) -> String {
+fn hex(root: Root) -> String {
     format!("0x{}", hex::encode(root.0))
 }
 
@@ -130,7 +146,10 @@ impl<'a> Replay<'a> {
         };
 
         let apply_started = Instant::now();
-        let mut block_roots: Vec<(u64, H256)> = Vec::new();
+        // The replay calls the state transition outside any import, so its
+        // observations land in the `other` context.
+        let stf_timer = PhaseTimer::start_filtered(STF_PHASE_HISTOGRAM, ("context", "other"));
+        let mut block_roots: Vec<(u64, Root)> = Vec::new();
         let mut stopped_early = false;
         for slot in first_slot..end_slot {
             let Some(bytes) = file.block_bytes(slot)? else {
@@ -188,6 +207,8 @@ impl<'a> Replay<'a> {
             }
         }
         report.apply_secs = apply_started.elapsed().as_secs_f64();
+        report.stf_phase_seconds = stf_timer.finish_summed(BEACON_STF_PHASES.iter().copied());
+        log_phases(era, &report.stf_phase_seconds);
         if report.blocks_applied > 0 {
             report.mean_ms_per_block = report.apply_secs * 1000.0 / report.blocks_applied as f64;
         }
@@ -246,7 +267,7 @@ impl<'a> Replay<'a> {
         &mut self,
         era: u64,
         mut state: BeaconState,
-        block_roots: &[(u64, H256)],
+        block_roots: &[(u64, Root)],
         file: &mut EraFile,
         report: &mut EraReport,
     ) -> eyre::Result<()> {
@@ -332,8 +353,8 @@ fn compare(
     name: &'static str,
     era: u64,
     slot: u64,
-    expected: H256,
-    actual: H256,
+    expected: Root,
+    actual: Root,
     report: &mut EraReport,
 ) -> eyre::Result<()> {
     if expected == actual {

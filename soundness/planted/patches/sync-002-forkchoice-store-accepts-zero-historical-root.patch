@@ -1,0 +1,21 @@
+# Planted bug: get_forkchoice_store anchors on a state past its block whose header root was never filled in, as long as the block commits to zero too
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_rejects_an_advanced_state_with_an_unfilled_header_root
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..5b690b2f 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1338,12 +1338,7 @@ pub fn get_forkchoice_store(
+             anchor_state.latest_block_header_mut().state_root = anchor_state_root;
+             header.state_root = anchor_state_root;
+         }
+-        std::cmp::Ordering::Greater => {
+-            verify(
+-                header.state_root != Root::ZERO,
+-                "anchor_state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+-            )?;
+-        }
++        std::cmp::Ordering::Greater => {}
+     }
+     verify(
+         header.hash_tree_root() == anchor_root,

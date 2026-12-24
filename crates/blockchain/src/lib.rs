@@ -1240,8 +1240,7 @@ impl BlockChainServer {
         self.evict_held_blocks_at_or_below_finality();
         self.evict_sidecars_awaiting_parent_at_or_below_finality();
         self.evict_envelope_queues_at_or_below_finality();
-        self.redrive_held_blocks().await;
-        self.redrive_envelopes_awaiting_columns();
+        self.redrive_held_columns().await;
         self.redrive_envelopes_awaiting_engine();
         self.redrive_missing_envelopes();
         self.settle_envelopes().await;
@@ -1906,7 +1905,7 @@ impl BlockChainServer {
             .map(|bid| (bid.builder_index, bid.block_hash));
         let is_new = !self
             .store
-            .has_state(&block_root)
+            .has_state_at(slot, &block_root)
             .expect("DB read should succeed");
         let outcome = match signed_block {
             SignedBeaconBlock::Lean(lean_block) => {
@@ -2758,9 +2757,10 @@ impl BlockChainServer {
     /// out, since every such move ends here: the tick's clock advance and the
     /// import cascade both call this after moving finality, and the one head
     /// change not made by the recompute itself (an `INVALID`
-    /// `forkchoiceUpdated` verdict's) happens inside it. After the
-    /// `forkchoiceUpdated` round trip, so `execution_optimistic` reflects the
-    /// verdict it carried.
+    /// `forkchoiceUpdated` verdict's) happens inside it. A head whose payload
+    /// is already `VALID` is announced before the `forkchoiceUpdated` round
+    /// trip ([`Self::notify_forkchoice_updated`]); any other waits for it, so
+    /// `execution_optimistic` reflects the verdict it carried.
     ///
     /// And where the sync gate is judged between ticks, for the same reason
     /// the head is: on a catch-up the tick waits behind every block range sync
@@ -2788,13 +2788,19 @@ impl BlockChainServer {
             timings.fcu_start = Some(start);
             timings.fcu_end = Some(end);
         }
-        let wall_clock_slot = self.wall_clock_slot();
-        self.events
-            .publish_beacon_changes(&self.store, wall_clock_slot);
+        // Whatever was not announced ahead of the round trip, or moved in it.
+        self.publish_beacon_changes();
         if !timings.head_failed {
             self.collect_light_client_data();
         }
         timings
+    }
+
+    /// Emit the beacon chain events for whatever moved since the last call.
+    fn publish_beacon_changes(&mut self) {
+        let wall_clock_slot = self.wall_clock_slot();
+        self.events
+            .publish_beacon_changes(&self.store, wall_clock_slot);
     }
 
     /// Apply an aggregate that already passed every gossip condition, or hold
@@ -3184,6 +3190,12 @@ impl BlockChainServer {
     /// The response carries a `PayloadStatusV1` of its own, which is the channel
     /// by which a block imported on `SYNCING` later becomes `VALID` or is found
     /// to be `INVALID`.
+    ///
+    /// A head the execution client already answered `VALID` for, with no
+    /// payload below it still undecided, is announced before the request goes
+    /// out. The answer has nothing to add to its events, and execution clients
+    /// can take well over 100 ms to give it, which a validator client attesting
+    /// on `head` would spend waiting.
     async fn notify_forkchoice_updated(&mut self) -> Option<(Instant, Instant)> {
         let client = self.engine.clone()?;
         let (_head_slot, head_root) = self.store.beacon_head()?;
@@ -3194,6 +3206,9 @@ impl BlockChainServer {
         // for a pre-gloas head, which keeps its own cached payload hash;
         // `None` there means a follower still on its checkpoint anchor.
         let plan = beacon_payloads::forkchoice_plan(&self.store, head_root)?;
+        if beacon_payloads::head_is_validated(&self.store, head_root, &plan) {
+            self.publish_beacon_changes();
+        }
         let state = plan.state;
         let gloas = plan.gloas;
 
@@ -3388,7 +3403,7 @@ impl BlockChainServer {
 
         // Beacon: a block whose post-state is already here needs no work.
         // `fork_choice::on_block` also returns early on a root that already
-        // has a post-state now (`Store::has_state`, the specification's own
+        // has a post-state now (`Store::has_state_at`, the specification's own
         // `store.blocks` guard, mapped onto what that membership means here;
         // see that call site's own doc for why `has_block` alone is the
         // wrong check), so calling it again costs little more than that one
@@ -3407,7 +3422,7 @@ impl BlockChainServer {
         if self.store.chain() == Chain::Beacon
             && self
                 .store
-                .has_state(&block_root)
+                .has_state_at(slot, &block_root)
                 .expect("DB read should succeed")
         {
             debug!(
@@ -3801,6 +3816,32 @@ impl BlockChainServer {
                 |err| error!(%block_root, %err, "Failed to request a held block's missing data columns"),
             );
         }
+    }
+
+    /// [`Self::request_missing_columns`] for several blocks at once, in one
+    /// message, so the p2p layer can ask each custodian for all of them in one
+    /// request (see `BlockChainToP2P::fetch_blocks`). For asks made in one
+    /// pass, like [`Self::redrive_held_columns`]'s.
+    fn request_missing_columns_together(&self, missing: Vec<(H256, Vec<u64>)>) {
+        if missing.is_empty() {
+            return;
+        }
+        let Some(ref p2p) = self.p2p else {
+            return;
+        };
+        let count = missing.len();
+        let requests = missing
+            .into_iter()
+            .map(|(block_root, columns)| FetchRequest {
+                block_root,
+                needs_block: false,
+                needs_envelope: false,
+                columns,
+            })
+            .collect();
+        let _ = p2p.fetch_blocks(requests).inspect_err(
+            |err| error!(count, %err, "Failed to request held blocks' missing data columns"),
+        );
     }
 
     /// Tell the p2p layer `block_root` has a post-state now, so the votes for
@@ -4657,10 +4698,14 @@ impl BlockChainServer {
     /// bounded by finality when it is not, so repeating it costs one store
     /// read per held block per slot.
     ///
+    /// Returns what it asks for, which [`Self::redrive_held_columns`] sends
+    /// together with the held envelopes' asks.
+    ///
     /// A no-op whenever nothing is held, which is always true on lean.
-    async fn redrive_held_blocks(&mut self) {
+    async fn redrive_held_blocks(&mut self) -> Vec<(H256, Vec<u64>)> {
+        let mut asks = Vec::new();
         if self.blocks_awaiting_columns.is_empty() {
-            return;
+            return asks;
         }
 
         // Collected up front: releasing re-enters the import path, which
@@ -4689,8 +4734,24 @@ impl BlockChainServer {
                 continue;
             }
 
-            self.request_missing_columns(block_root, missing);
+            asks.push((block_root, missing));
         }
+        asks
+    }
+
+    /// Once a slot, ask for every column still missing of a held block or a
+    /// held envelope ([`Self::redrive_held_blocks`],
+    /// [`Self::redrive_envelopes_awaiting_columns`]), in one message.
+    ///
+    /// One message rather than one per root, so the p2p layer asks each
+    /// custodian for all of them in one `DataColumnsByRoot` request. A peer
+    /// takes at most `MAX_CONCURRENT_REQUESTS` (2) requests on one protocol at
+    /// once, and a request per held root per custodian, every slot, is what
+    /// went past it.
+    async fn redrive_held_columns(&mut self) {
+        let mut asks = self.redrive_held_blocks().await;
+        asks.extend(self.redrive_envelopes_awaiting_columns());
+        self.request_missing_columns_together(asks);
     }
 
     /// Re-import a held block once its last missing column lands.
@@ -6190,15 +6251,19 @@ mod tests {
     }
 
     /// Every `BlockChainToP2P` message the chain actor sends, kept for a test
-    /// to read back. Only `check_data_column_sidecars`, `fetch_block` and
-    /// `block_state_ready` are recorded: nothing under test here sends the
-    /// others.
+    /// to read back. Only `check_data_column_sidecars`, `fetch_block`,
+    /// `fetch_blocks` and `block_state_ready` are recorded: nothing under test
+    /// here sends the others.
     #[derive(Default)]
     pub(crate) struct RecordingP2P {
         pub(crate) checks: std::sync::Mutex<Vec<Vec<DataColumnSidecar>>>,
         /// The origin each entry of `checks` was handed over with, in order.
         pub(crate) check_origins: std::sync::Mutex<Vec<ethlambda_network_api::SidecarOrigin>>,
+        /// Every `FetchRequest`, whether it came alone (`fetch_block`) or with
+        /// others (`fetch_blocks`), in order.
         pub(crate) fetches: std::sync::Mutex<Vec<FetchRequest>>,
+        /// How many requests each `fetch_blocks` message carried, in order.
+        pub(crate) fetch_batches: std::sync::Mutex<Vec<usize>>,
         /// Every root announced through `block_state_ready`, in order.
         pub(crate) states_ready: std::sync::Mutex<Vec<H256>>,
     }
@@ -6227,6 +6292,14 @@ mod tests {
             request: FetchRequest,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.fetches.lock().unwrap().push(request);
+            Ok(())
+        }
+        fn fetch_blocks(
+            &self,
+            requests: Vec<FetchRequest>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.fetch_batches.lock().unwrap().push(requests.len());
+            self.fetches.lock().unwrap().extend(requests);
             Ok(())
         }
         fn check_data_column_sidecars(
@@ -7933,7 +8006,7 @@ mod tests {
 
         // Written straight into the store, past the actor's column masks.
         server.column_masks.forget(slot, &block_root);
-        server.redrive_held_blocks().await;
+        server.redrive_held_columns().await;
 
         assert!(
             !server.blocks_awaiting_columns.contains_key(&block_root),
@@ -8303,7 +8376,7 @@ mod tests {
                 .unwrap();
         }
 
-        server.redrive_held_blocks().await;
+        server.redrive_held_columns().await;
 
         assert!(
             server.blocks_awaiting_columns.contains_key(&block_root),
@@ -8342,7 +8415,7 @@ mod tests {
 
         // Written straight into the store, past the actor's column masks.
         server.column_masks.forget(slot, &block_root);
-        server.redrive_held_blocks().await;
+        server.redrive_held_columns().await;
 
         let fetches = p2p.fetches.lock().unwrap();
         let [request] = fetches.as_slice() else {
@@ -8357,6 +8430,35 @@ mod tests {
             request.columns,
             vec![*last],
             "only the column gossip did not deliver"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tick_asks_for_every_held_block_in_one_message() {
+        // One message, so the p2p layer can ask each custodian for every held
+        // block in one request rather than one request per block.
+        let store = beacon_store(GENESIS_TIME, 0);
+        let (mut server, p2p) = beacon_server_recording(store);
+        server.custody_columns = CUSTODY.to_vec();
+        let mut roots = HashSet::new();
+        for commitments in [2, 3] {
+            let block = fulu_block_with_commitments(&server.store, commitments);
+            roots.insert(block.message_hash_tree_root());
+            let slot = block.slot();
+            server.hold_block_for_columns(block, slot, ImportTimings::default());
+        }
+        assert!(p2p.fetches.lock().unwrap().is_empty(), "left to gossip");
+
+        server.redrive_held_columns().await;
+
+        assert_eq!(*p2p.fetch_batches.lock().unwrap(), vec![2]);
+        let fetches = p2p.fetches.lock().unwrap();
+        let asked: HashSet<H256> = fetches.iter().map(|request| request.block_root).collect();
+        assert_eq!(asked, roots);
+        assert!(
+            fetches
+                .iter()
+                .all(|request| !request.needs_block && request.columns == CUSTODY.to_vec())
         );
     }
 
@@ -8805,6 +8907,88 @@ mod tests {
         let emitted = drain(&mut rx);
         assert_eq!(emitted.len(), 1, "{emitted:?}");
         assert_eq!(as_head(&emitted[0]).block, A);
+    }
+
+    /// A server whose head just moved from `G` to `A`, a block with an
+    /// execution payload, with `engine` as its execution client. The finalized
+    /// `G` is `VALID`, so only `A`'s own verdict can be missing.
+    fn server_with_new_execution_head(engine: ethlambda_engine::EngineClient) -> BlockChainServer {
+        let genesis_time = unix_now_ms() / 1000 - Config::mainnet().seconds_per_slot;
+        let mut store = event_store(genesis_time);
+        insert_event_block(&mut store, A, 1, G, &[(0, G)]);
+        store.insert_beacon_el_block_hash(A, 1, H256::repeat_byte(7));
+        store.record_execution_verdict(G, ExecutionVerdict::Valid);
+        let mut server = beacon_server(store);
+        server.engine = Some(engine);
+        set_head(&mut server.store, A);
+        server
+    }
+
+    /// The `head` of a block already found `VALID` does not wait for the
+    /// `forkchoiceUpdated` answer: here one that never comes.
+    #[tokio::test]
+    async fn a_validated_head_is_announced_before_forkchoice_updated_answers() {
+        // Accepts connections in its backlog and never answers one.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback port");
+        let addr = silent.local_addr().expect("bound address");
+        let engine = ethlambda_engine::EngineClient::new(
+            format!("http://{addr}"),
+            ethlambda_engine::JwtSecret::new([0x0f; 32]),
+        )
+        .expect("a client");
+        let mut server = server_with_new_execution_head(engine);
+        let mut rx = server.events.subscribe();
+        fork_choice::mark_validated(&mut server.store, A);
+
+        let event = tokio::select! {
+            biased;
+            _ = server.recompute_beacon_head() => panic!("the round trip ended first"),
+            event = rx.recv() => event.expect("an event"),
+        };
+
+        let head = as_head(&event);
+        assert_eq!(head.block, A);
+        assert!(!head.execution_optimistic);
+    }
+
+    /// Announced once, not again when the answer arrives.
+    #[tokio::test]
+    async fn a_head_announced_before_forkchoice_updated_is_not_repeated_after_it() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (engine, _mock) =
+            mock_engine(status_json("VALID", None), status_json("VALID", None)).await;
+        let mut server = server_with_new_execution_head(engine);
+        let mut rx = server.events.subscribe();
+        fork_choice::mark_validated(&mut server.store, A);
+
+        server.recompute_beacon_head().await;
+
+        let emitted = drain(&mut rx);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(as_head(&emitted[0]).block, A);
+    }
+
+    /// A head with neither an optimistic marker nor a `VALID` on record reads
+    /// as validated until the answer says otherwise, so it has to wait for it:
+    /// announced early, it would claim `execution_optimistic: false`.
+    #[tokio::test]
+    async fn a_head_without_a_valid_verdict_waits_for_forkchoice_updated() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (engine, _mock) =
+            mock_engine(status_json("SYNCING", None), status_json("SYNCING", None)).await;
+        let mut server = server_with_new_execution_head(engine);
+        let mut rx = server.events.subscribe();
+        assert!(!server.store.is_beacon_block_optimistic(A), "the premise");
+
+        server.recompute_beacon_head().await;
+
+        let emitted = drain(&mut rx);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert!(as_head(&emitted[0]).execution_optimistic);
     }
 
     #[tokio::test]
@@ -9288,15 +9472,20 @@ mod tests {
         assert!(drain_all(&mut rx).is_empty());
     }
 
-    /// Other transitions are optional in the specification and left out here:
-    /// full to empty, and an empty head that stays empty.
+    /// `head_v2` repeats only when the head gains or loses its payload: not for
+    /// a status that stays the same, nor between the two that are not full.
     #[test]
-    fn only_empty_to_full_repeats_head_v2() {
+    fn a_head_that_stays_without_its_payload_does_not_repeat_head_v2() {
         let (store, mut events, mut rx) = fork_fixture(B);
-        store.set_head_payload_status(B, PayloadStatus::Full);
-        events.publish_beacon_changes(&store, 2);
-        store.set_head_payload_status(B, PayloadStatus::Empty);
-        events.publish_beacon_changes(&store, 2);
+        for status in [
+            PayloadStatus::Empty,
+            PayloadStatus::Empty,
+            PayloadStatus::Pending,
+            PayloadStatus::Empty,
+        ] {
+            store.set_head_payload_status(B, status);
+            events.publish_beacon_changes(&store, 2);
+        }
         assert!(drain_all(&mut rx).is_empty());
     }
 

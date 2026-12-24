@@ -1,0 +1,19 @@
+# Planted bug: lookups due after the same backoff each retry in a message of their own
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::lookups_that_fail_together_retry_together_only_after_the_same_backoff
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..07289930 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3271,10 +3271,7 @@ fn column_retries_due(
+             ColumnAttemptOutcome::Retry { attempts, backoff } => {
+                 debug!(%block_root, %peer, attempts, ?backoff, "Data column lookup still missing columns, scheduling retry");
+                 let lookup = (block_root, request.lookup);
+-                match retries.iter_mut().find(|(due, _)| *due == backoff) {
+-                    Some((_, lookups)) => lookups.push(lookup),
+-                    None => retries.push((backoff, vec![lookup])),
+-                }
++                retries.push((backoff, vec![lookup]));
+             }
+             ColumnAttemptOutcome::Complete | ColumnAttemptOutcome::GiveUp { .. } => {}
+         }

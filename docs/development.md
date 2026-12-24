@@ -15,7 +15,7 @@ than repeating it.
 
 ## Codebase structure
 
-The workspace has 17 crates:
+The workspace has 16 crates:
 
 ```text
 bin/ethlambda/              # Entry point, CLI, orchestration
@@ -51,11 +51,9 @@ crates/
     ├─ metrics/             # Prometheus re-exports, TimingGuard, gather utilities
     ├─ telemetry/           # ClickHouse block_events rows (opt-in)
     └─ test-fixtures/       # Spec-fixture loading (a production dependency of rpc's Hive test driver)
-  execution/
-    └─ ethrex/              # [include-ethrex] ethrex in-process: bootstrap, --ethrex.* flags, eth_ server
   net/
     ├─ api/                 # Actor protocol traits wiring BlockChain <-> P2P, plus the shared sync-gate thresholds (sync.rs)
-    ├─ engine/              # Engine API client: JSON-RPC over HTTP, or typed in-process ethrex calls (include-ethrex)
+    ├─ engine/              # Engine API client: JSON-RPC over HTTP
     ├─ p2p/                 # libp2p: gossipsub + req/resp (Status, BlocksByRoot, BlocksByRange, gloas envelopes), discv5
     │   ├─ src/gossipsub/   # Topic encoding, message handling
     │   ├─ src/req_resp/    # Request/response codec and handlers
@@ -72,40 +70,32 @@ crates/
 
 ```bash
 make fmt     # cargo fmt --all
-make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
-make test    # test-consensus + test-node + test-ethrex
+make lint    # clippy with -D warnings, plus inert-paths-check, prost-limit-check and git-deps-check
+make test    # test-consensus + test-node
 ```
 
 `make lint` runs clippy over the whole workspace several times, because one pass
 cannot see everything: once with `--all-targets`; once naming the lean
 spec-test targets, which are `test = false` (see [Test
-categories](#test-categories)) and so skipped by `--all-targets`; once with
-`ethlambda/include-ethrex`, whose code is compiled out of the other passes; and
-once over `ethlambda-storage` alone, with its `rocksdb` feature off (see
+categories](#test-categories)) and so skipped by `--all-targets`; and once
+over `ethlambda-storage` alone, with its `rocksdb` feature off (see
 [RocksDB is a feature](#rocksdb-is-a-feature)).
 
 ### The test halves
 
-`make test` is three parts, which CI runs as three jobs so they build and run in
+`make test` is two halves, which CI runs as two jobs so they build and run in
 parallel:
 
 - **`test-consensus`**: the crates named in `CONSENSUS_CRATES` in the
   `Makefile` (types, fork choice, state transition, blockchain, crypto,
   ssz-tree).
-- **`test-node`**: the workspace minus `CONSENSUS_CRATES` and `ETHREX_CRATES`,
-  plus the validator client's EIP-3076 interchange vectors. Because it is
+- **`test-node`**: the workspace minus `CONSENSUS_CRATES`, plus the validator client's EIP-3076 interchange vectors. Because it is
   defined as "everything else", a crate added later cannot silently go
   untested. It includes the benchmark smoke test
   (`bin/ethlambda/tests/benchmark_smoke.rs`), which drives the built binary.
-- **`test-ethrex`**: the embedded execution client (`ethlambda-ethrex`), plus
-  the engine and the binary again with `ethlambda/include-ethrex` on, for their
-  in-process transport and `--ethrex.*` flags. ethrex's RPC and node crates are
-  a large build neither half otherwise needs, which is why it is a part of its
-  own and why `test-node` excludes it.
 
-The split between the first two was first forced by a runner's disk, which no
-longer binds; it stays because the halves build in parallel. Keep them roughly
-even by build weight; the boundary means nothing else. Run one part directly
+The split was first forced by a runner's disk, which no longer binds; it stays because the halves build in parallel. Keep them roughly
+even by build weight; the boundary means nothing else. Run one half directly
 when iterating on it.
 
 Tests run under the `release-fast` profile (`cargo test --profile
@@ -134,6 +124,7 @@ state transition chapter.
 | `make test-beacon` | Beacon Chain spec tests, both presets (`test-beacon-mainnet`, `test-beacon-minimal` for one) |
 | `make update UPDATE_ARGS="-p <crate>"` | Bump dependencies under the 14-day publish-age cooldown (nightly resolver) |
 | `make cooldown-check` | Fail if a lockfile pins crates younger than the cooldown (same check as CI) |
+| `make git-deps-check` | Fail if cargo reads a git dependency's crate differently on its own than `Cargo.lock` records it (part of `make lint`) |
 | `make docker-build` | Build the Docker image (`DOCKER_TAG=local`) |
 | `make run-devnet` | Run a local lean devnet with lean-quickstart |
 | `make bench` | Benchmark block building offline (see [Benchmarking](./benchmarking.md)) |
@@ -429,16 +420,24 @@ The validator keys themselves come from [`ethlambda keygen`](./keygen.md).
   `main`, because the Beacon Chain containers need mutable element access that
   no published release has: `DerefMut`/`IndexMut` on `SszList`
   (lambdaclass/libssz#33), the same on `ProgressiveList` for gloas's progressive
-  state lists (#37), plus `as_chunks` in the merkleize fold loop (#35). A
+  state lists (#37). The pinned revision also has libssz's own SHA-256 kernels
+  (#43), which hash up to four pairs of nodes at a time and which
+  `ethlambda-ssz-tree` hashes the state's lists with. A
   routine `cargo update` must not be able to move the code that decides every
   state root, hence the `rev`. They are git dependencies rather than a
   `[patch.crates-io]` override because nothing outside this workspace depends
   on libssz, so there is no second copy to unify, and because the Shadow build
   appends its own `[patch.crates-io]` table (`shadow/cargo-patch.toml`) to the
   workspace manifest, which a second table would collide with. Return them to a
-  crates.io version once a release carries #33 and #37.
-- **`ethrex`**: one pin for the whole workspace, shared by the embedded
-  execution client and p2p's discovery; see [Embedded ethrex](./ethrex.md#lifecycle).
+  crates.io version once a release carries #33, #37 and #43.
+- **`ethrex`**: one pin for its three crates, which p2p's discovery runs on; see
+  [Peer discovery](./discovery.md).
+- **`rusqlite`**: the validator client's slashing-protection record
+  (`crate::slashing_protection::database`; its layout and what a crash leaves
+  are in [`slashing-protection`](./cli.md#slashing-protection)). It keeps the
+  `bundled` feature, which compiles SQLite into the binary, so the version and
+  the durability behaviour the record relies on are the same on every platform
+  and image.
 - **`spawned-concurrency`**: the actor (GenServer) framework behind the chain
   and P2P actors.
 - **`libp2p`**: the upstream crates.io release.
@@ -469,6 +468,18 @@ checkpoint-sync and engine clients parse JSON from the network).
 `bin/ethlambda/tests/protobuf_nesting.rs` pins prost's default limit in the
 binary's feature set as the behavioural half of the same check. A new dependency
 that trips it needs the same treatment, kept out of the node, not an exception.
+
+### Git dependencies read as locked
+
+`cargo install --locked` resolves twice in one process. When a git dependency's
+repository has a nested workspace, and a crate under it that belongs to the
+outer one, cargo can read that crate at one workspace's version the first time
+and at the other's the second, and the install fails. A build resolves once, so
+nothing else notices. `make git-deps-check` (part of `make lint`, and run by CI)
+reads each git dependency's crate on its own and compares it with what
+`Cargo.lock` records. A crate it reports needs its fix in the dependency's
+repository; until the pin carries that fix, list it in the script's `KNOWN`,
+which fails once the entry is no longer needed.
 
 ### RocksDB is a feature
 

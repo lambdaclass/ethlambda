@@ -1,0 +1,16 @@
+# Planted bug: a state still waiting on the writer thread reads as absent, so its block is imported again
+# Invariant: STORE-003
+# Expect: store::tests::has_state_at_agrees_with_has_state
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 32877d419..001b7f6fa 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5939,7 +5939,7 @@ impl Store {
+         crate::metrics::inc_state_cache_lookups(StateCacheMethod::Has, &key, cached);
+         // Same pending-before-backend order as `read_state`; see its doc for
+         // why the backend never has to consult `pending_states` on its own.
+-        cached || self.pending_states.get(root).is_some()
++        cached
+     }
+ 
+     /// Whether a state is stored under `slot || root`, by key alone.

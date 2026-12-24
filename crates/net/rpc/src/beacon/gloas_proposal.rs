@@ -423,7 +423,7 @@ fn consensus_version(headers: &HeaderMap) -> Option<ForkName> {
 struct ProduceQuery {
     randao_reveal: BlsSignature,
     #[serde(default)]
-    graffiti: Option<H256>,
+    graffiti: Option<Bytes32>,
     include_payload: bool,
     /// A flag with no value, validated by [`randao_verification`] rather than
     /// parsed here, so a bad value gets its own message and not the generic
@@ -1779,11 +1779,10 @@ impl BlobSource {
 }
 
 pub(crate) fn parse_root(text: &str) -> Option<H256> {
-    let bytes: [u8; 32] = hex::decode(text.strip_prefix("0x")?)
-        .ok()?
-        .try_into()
-        .ok()?;
-    Some(H256(bytes))
+    if !text.starts_with("0x") {
+        return None;
+    }
+    H256::from_hex_str(text).ok()
 }
 
 /// The block and its post-state for `root`, waiting up to `timeout` for the

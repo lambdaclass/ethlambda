@@ -65,7 +65,7 @@ use crate::peer_lifecycle::Stay;
 use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::swarm_adapter::{OutboundEnd, OutboundOutcome};
 use crate::{
-    BACKOFF_MULTIPLIER, BatchBlock, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES,
+    BACKOFF_MULTIPLIER, BatchBlock, ColumnAsk, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES,
     MAX_SYNC_RANGE, P2PServer, PendingColumnRequest, PendingRequest, PendingRequestKind,
     RANGE_BATCH_CUSTODY_WAIT, RangeSyncState, ReqRespProtocol, ReqRespRequestId,
     UNKNOWN_CUSTODY_RANGE_PEERS, metrics, p2p_protocol,
@@ -341,34 +341,18 @@ async fn handle_outbound_response(
                     peer_count, "P2P message received"
                 );
                 // Two senders produce this payload: a `Columns`
-                // by-root lookup for one held block, and a
+                // by-root request for held blocks, and a
                 // `ColumnRange` prefetch riding alongside a range
                 // sync batch. Removed here, like `Blocks` removes
                 // its own entry, rather than left for a later
                 // event: this response is the terminal outcome for
                 // the id either way.
                 match server.outbound_requests.remove(&request_id) {
-                    Some(PendingRequestKind::Columns {
-                        block_root,
-                        columns,
-                        lookup,
-                    }) => {
-                        let request = ColumnRequest {
-                            block_root,
-                            lookup,
-                            peer,
-                            columns,
-                        };
-                        // Before the answer settles the lookup,
-                        // which says what the block is.
-                        if sidecars.is_empty()
-                            && server.lifecycles.is_current(&peer, &connection_id)
-                        {
-                            note_empty_column_answer(server, &request, Instant::now());
-                        }
+                    Some(PendingRequestKind::Columns(asks)) => {
+                        let asked = SentColumnRequest { peer, asks };
                         handle_data_column_sidecars_response(
                             server,
-                            request,
+                            asked,
                             connection_id,
                             sidecars,
                             ctx,
@@ -457,7 +441,7 @@ async fn handle_outbound_response(
                     Some(
                         kind @ (PendingRequestKind::Root(_)
                         | PendingRequestKind::Range { .. }
-                        | PendingRequestKind::Columns { .. }
+                        | PendingRequestKind::Columns(..)
                         | PendingRequestKind::ColumnRange { .. }),
                     ) => {
                         error!(
@@ -536,7 +520,7 @@ async fn handle_outbound_response(
                     // data column protocol, which answers with
                     // `DataColumnSidecars`, never with `Blocks`.
                     Some(
-                        kind @ (PendingRequestKind::Columns { .. }
+                        kind @ (PendingRequestKind::Columns(..)
                         | PendingRequestKind::ColumnRange { .. }
                         | PendingRequestKind::EnvelopeRoot(_)
                         | PendingRequestKind::EnvelopeRange { .. }),
@@ -570,21 +554,11 @@ async fn handle_outbound_response(
                     // forever and deduplicates every later fetch.
                     handle_fetch_failure(server, root, request_id, peer, ctx).await;
                 }
-                Some(PendingRequestKind::Columns {
-                    block_root,
-                    columns,
-                    lookup,
-                }) => {
+                Some(PendingRequestKind::Columns(asks)) => {
                     // Same reasoning as the `Root` arm above: an
                     // error response is the whole exchange, so
                     // this is the only place that can settle it.
-                    let request = ColumnRequest {
-                        block_root,
-                        lookup,
-                        peer,
-                        columns,
-                    };
-                    handle_column_fetch_failure(server, request, ctx);
+                    handle_column_fetch_failure(server, SentColumnRequest { peer, asks }, ctx);
                 }
                 // Nothing to retire: a range prefetch has no
                 // pending entry and nothing waits on it. A peer
@@ -655,18 +629,8 @@ async fn handle_outbound_failure(
                 "BlocksByRange request failed; retry is disabled"
             );
         }
-        Some(PendingRequestKind::Columns {
-            block_root,
-            columns,
-            lookup,
-        }) => {
-            let request = ColumnRequest {
-                block_root,
-                lookup,
-                peer,
-                columns,
-            };
-            handle_column_fetch_failure(server, request, ctx);
+        Some(PendingRequestKind::Columns(asks)) => {
+            handle_column_fetch_failure(server, SentColumnRequest { peer, asks }, ctx);
         }
         // Nothing waits on a range prefetch, so a failure is only
         // worth a line: the blocks it rode alongside have their own
@@ -1858,7 +1822,7 @@ pub(crate) fn seed_peer_custody(server: &mut P2PServer, peer: PeerId, custody_gr
 /// not on their way out.
 ///
 /// A peer with no entry is omitted rather than assumed: its custody is unknown,
-/// and [`fetch_data_columns_from_peer`] asks such a peer for a column no known
+/// and [`queue_column_lookup`] asks such a peer for a column no known
 /// custodian covers, so an unknown peer is still reachable — just not preferred
 /// over one we know holds the column. One being closed is omitted too: a
 /// request to it is answered, if at all, by a connection about to go.
@@ -2024,7 +1988,24 @@ fn next_column_lookup() -> u64 {
 
 /// Ask connected peers for `columns` of `block_root`, starting a lookup in
 /// `pending_column_requests` or adding to the one already there. Returns
-/// whether any request went out.
+/// whether any request was planned.
+///
+/// [`queue_column_lookup`] then [`send_column_batch`], for one block alone.
+#[cfg(test)]
+pub(crate) async fn fetch_data_columns_from_peer(
+    server: &mut P2PServer,
+    block_root: H256,
+    columns: Vec<u64>,
+) -> bool {
+    let mut batch = ColumnBatch::default();
+    let queued = queue_column_lookup(server, block_root, columns, &mut batch);
+    send_column_batch(server, batch).await;
+    queued
+}
+
+/// Plan requests for `columns` of `block_root` into `batch`, starting a lookup
+/// in `pending_column_requests` or adding to the one already there, and
+/// record them as asked. Returns whether any request was planned.
 ///
 /// Each column goes to a peer known to custody it; see
 /// [`plan_column_requests`] for where the rest go. Peers this lookup has
@@ -2033,15 +2014,28 @@ fn next_column_lookup() -> u64 {
 /// [`retire_column_lookup`]), and the chain actor's per-slot re-ask starts a
 /// new one against whatever peers it has then.
 ///
+/// The lookup takes its requests as sent the moment they are planned: the
+/// next block planned into the same batch sees this one's custodians take
+/// their turn ([`CustodyLedger::assigned`]), as it did when every block was
+/// sent on its own, and [`send_column_batch`] takes back what it could not
+/// send, the turns included.
+///
+/// A column named more than once is asked for once: a peer's share is one
+/// identifier's column list, which holds [`NUMBER_OF_COLUMNS`] at most, and
+/// repeats could take a share past it that never needed to be.
+///
 /// Beacon-only, unconditionally: unlike [`fetch_block_from_peer`], which has
 /// to dispatch on `server.wire` because both chains serve a block-shaped
 /// request, `DataColumnsByRoot` has no lean counterpart, so there is no wire
-/// to branch on. `fetch_missing_columns` in `lib.rs` calls this directly for
+/// to branch on. `queue_missing_columns` in `lib.rs` calls this directly for
 /// the same reason.
-pub async fn fetch_data_columns_from_peer(
+///
+/// [`CustodyLedger::assigned`]: crate::beacon::coverage::CustodyLedger::assigned
+pub(crate) fn queue_column_lookup(
     server: &mut P2PServer,
     block_root: H256,
-    columns: Vec<u64>,
+    mut columns: Vec<u64>,
+    batch: &mut ColumnBatch,
 ) -> bool {
     if server.connected_peers.is_empty() {
         debug!(%block_root, "Cannot fetch data columns: no connected peers");
@@ -2049,53 +2043,26 @@ pub async fn fetch_data_columns_from_peer(
         return false;
     }
 
+    let mut named = HashSet::with_capacity(columns.len());
+    columns.retain(|&column| named.insert(column));
+
     let plan = plan_column_requests(server, block_root, &columns);
     let excluded = plan.excluded;
     let lookup = plan.lookup;
 
-    let mut sent: Vec<(PeerId, Vec<u64>)> = Vec::new();
-    for (peer, peer_columns) in plan.by_peer {
+    if plan.by_peer.is_empty() {
+        return false;
+    }
+    let queued: Vec<(PeerId, Vec<u64>)> = plan.by_peer.into_iter().collect();
+    for (peer, peer_columns) in &queued {
         let count = peer_columns.len();
-        let column_indices = match ColumnIndices::try_from(peer_columns.clone()) {
-            Ok(indices) => indices,
-            Err(err) => {
-                // Unreachable: a lookup holds distinct column indices, so no
-                // request can name more than NUMBER_OF_COLUMNS of them. Were it
-                // ever reached, these columns would stay unasked, and the lookup
-                // would end once nothing else of it is on the wire.
-                error!(%block_root, ?err, "Too many columns requested in one DataColumnsByRoot lookup");
-                continue;
-            }
-        };
-        let identifier = DataColumnsByRootIdentifier {
-            block_root,
-            columns: column_indices,
-        };
-
-        trace!(%peer, %block_root, excluded, count, "Sending DataColumnsByRoot request for missing columns");
-        let Some(request_id) = server
-            .swarm_handle
-            .send_request(
-                peer,
-                Request::DataColumnsByRoot(vec![identifier]),
-                ReqRespProtocol::DataColumnSidecarsByRoot,
-            )
-            .await
-        else {
-            debug!(%block_root, %peer, "Failed to send DataColumnsByRoot request (swarm adapter closed)");
-            continue;
-        };
-        let kind = PendingRequestKind::Columns {
+        trace!(%peer, %block_root, excluded, count, "Planning a DataColumnsByRoot request for missing columns");
+        let ask = ColumnAsk {
             block_root,
             columns: peer_columns.clone(),
             lookup,
         };
-        server.outbound_requests.insert(request_id, kind);
-        sent.push((peer, peer_columns));
-    }
-
-    if sent.is_empty() {
-        return false;
+        batch.asks.push((*peer, ask));
     }
 
     // `or_insert_with` rather than an unconditional insert: a retry re-enters
@@ -2107,10 +2074,12 @@ pub async fn fetch_data_columns_from_peer(
         .pending_column_requests
         .entry(block_root)
         .or_insert_with(|| PendingColumnRequest::new(columns, lookup));
-    for (peer, peer_columns) in sent {
-        server.custody_ledger.assigned(peer);
+    for (peer, peer_columns) in queued {
+        let turn_before = server.custody_ledger.assigned(peer);
+        batch.turns_before.entry(peer).or_insert(turn_before);
         if plan.beyond_custody == Some(peer) {
             pending.asked_beyond_custody = true;
+            batch.beyond_custody.insert((peer, lookup));
         }
         for column in peer_columns {
             pending.asked.insert(column, peer);
@@ -2123,7 +2092,222 @@ pub async fn fetch_data_columns_from_peer(
     true
 }
 
-/// Which peer [`fetch_data_columns_from_peer`] asks for which column.
+/// The most sidecars one `DataColumnsByRoot` request of this node's asks
+/// for: one block's every column.
+///
+/// The specification allows `MAX_REQUEST_BLOCKS_DENEB` identifiers and up to
+/// `MAX_REQUEST_DATA_COLUMN_SIDECARS` sidecars, but a request this node sends
+/// for several blocks is held to what a request for one block could already
+/// ask, because its whole answer has to arrive within one response timeout
+/// ([`super::behaviour::request_timeout`]). Blocks asked for one at a time
+/// each had a timeout of their own; past this many sidecars a peer's share is
+/// split into another request, which takes the next of its two places.
+const MAX_COLUMNS_PER_REQUEST: usize = NUMBER_OF_COLUMNS;
+
+/// The most blocks one `DataColumnsByRoot` request names: the specification's
+/// bound on its list of identifiers.
+const MAX_BLOCKS_PER_COLUMN_REQUEST: usize = MAX_REQUEST_BLOCKS_DENEB as usize;
+
+const _: () = assert!(
+    MAX_COLUMNS_PER_REQUEST as u64 <= MAX_REQUEST_BLOCKS_DENEB * NUMBER_OF_COLUMNS as u64,
+    "a request this node sends stays within MAX_REQUEST_DATA_COLUMN_SIDECARS"
+);
+
+/// The column requests planned in one step, for [`send_column_batch`] to send
+/// together: what is asked of one peer, for however many blocks, goes out as
+/// one `DataColumnsByRoot` request rather than one per block.
+///
+/// A peer takes at most `MAX_CONCURRENT_REQUESTS` (2) requests on one protocol
+/// at once (the swarm adapter holds a third back), and the chain actor re-asks
+/// for every held block once a slot: one request per held block per custodian
+/// is what went past that. Each block keeps its own lookup, planned and
+/// settled exactly as if it had been asked for alone; only the wire request
+/// is shared.
+#[derive(Default)]
+pub(crate) struct ColumnBatch {
+    /// Each planned ask with the peer it is for, in the order planned.
+    asks: Vec<(PeerId, ColumnAsk)>,
+    /// The asks above, by peer and lookup, that spent their lookup's one ask
+    /// beyond a peer's custody ([`PendingColumnRequest::asked_beyond_custody`]):
+    /// one that is not sent has not spent it.
+    beyond_custody: HashSet<(PeerId, u64)>,
+    /// Each peer asked above, with where it stood in line before this batch
+    /// first gave it a turn: one sent nothing gets its place back.
+    turns_before: HashMap<PeerId, Option<u64>>,
+}
+
+impl ColumnBatch {
+    /// The requests to send: one per peer, carrying its asks in the order
+    /// they were planned, and split into more only where one would name more
+    /// than [`MAX_BLOCKS_PER_COLUMN_REQUEST`] blocks or ask for more than
+    /// [`MAX_COLUMNS_PER_REQUEST`] sidecars. An ask is never split: it is
+    /// one block's columns, at most [`NUMBER_OF_COLUMNS`] of them.
+    ///
+    /// A peer is asked about a block once at most, since an answer is split
+    /// by block and could not be told apart between two asks about one
+    /// ([`split_column_answer`]). Two asks of one lookup are merged. Of two
+    /// lookups the later one's ask stands: a block has one lookup at a time,
+    /// so the earlier one ended before the later was planned, and nothing
+    /// waits on what it asked for.
+    fn into_requests(self) -> Vec<(PeerId, Vec<ColumnAsk>)> {
+        let mut by_peer: Vec<(PeerId, Vec<ColumnAsk>)> = Vec::new();
+        for (peer, ask) in self.asks {
+            let index = match by_peer.iter().position(|(asked, _)| *asked == peer) {
+                Some(index) => index,
+                None => {
+                    by_peer.push((peer, Vec::new()));
+                    by_peer.len() - 1
+                }
+            };
+            let asks = &mut by_peer[index].1;
+            match asks
+                .iter_mut()
+                .find(|same| same.block_root == ask.block_root)
+            {
+                Some(same) if same.lookup == ask.lookup => {
+                    for column in ask.columns {
+                        if !same.columns.contains(&column) {
+                            same.columns.push(column);
+                        }
+                    }
+                }
+                Some(ended) => *ended = ask,
+                None => asks.push(ask),
+            }
+        }
+
+        let mut requests = Vec::new();
+        for (peer, asks) in by_peer {
+            let mut request: Vec<ColumnAsk> = Vec::new();
+            let mut sidecars: usize = 0;
+            for ask in asks {
+                let full = request.len() >= MAX_BLOCKS_PER_COLUMN_REQUEST
+                    || MAX_COLUMNS_PER_REQUEST.saturating_sub(sidecars) < ask.columns.len();
+                if full && !request.is_empty() {
+                    requests.push((peer, std::mem::take(&mut request)));
+                    sidecars = 0;
+                }
+                sidecars = sidecars.saturating_add(ask.columns.len());
+                request.push(ask);
+            }
+            if !request.is_empty() {
+                requests.push((peer, request));
+            }
+        }
+        requests
+    }
+}
+
+/// The identifiers a request carries for `asks`, one per block.
+fn column_identifiers(asks: &[ColumnAsk]) -> Option<Vec<DataColumnsByRootIdentifier>> {
+    asks.iter()
+        .map(|ask| {
+            let columns = ColumnIndices::try_from(ask.columns.clone()).ok()?;
+            let block_root = ask.block_root;
+            Some(DataColumnsByRootIdentifier {
+                block_root,
+                columns,
+            })
+        })
+        .collect()
+}
+
+/// Send what `batch` planned: one `DataColumnsByRoot` request per peer for
+/// every block it is asked about (see [`ColumnBatch::into_requests`]), each
+/// recorded with its asks so its answer, or its failure, settles each block's
+/// lookup on its own.
+///
+/// What planning recorded for a request that could not be sent is undone
+/// ([`take_back_unsent_asks`]), and a peer sent none of its requests stands in
+/// line where it did before.
+pub(crate) async fn send_column_batch(server: &mut P2PServer, mut batch: ColumnBatch) {
+    let beyond_custody = std::mem::take(&mut batch.beyond_custody);
+    let mut turns_before = std::mem::take(&mut batch.turns_before);
+    for (peer, asks) in batch.into_requests() {
+        match send_column_request(server, peer, &asks).await {
+            Some(request_id) => {
+                turns_before.remove(&peer);
+                server
+                    .outbound_requests
+                    .insert(request_id, PendingRequestKind::Columns(asks));
+            }
+            None => take_back_unsent_asks(server, peer, &asks, &beyond_custody),
+        }
+    }
+    for (peer, turn_before) in turns_before {
+        server.custody_ledger.give_back_turn(peer, turn_before);
+    }
+}
+
+/// Send `peer` one `DataColumnsByRoot` request for `asks`. `None` when it did
+/// not go out: the swarm adapter has stopped, or an ask names more columns
+/// than an identifier holds.
+async fn send_column_request(
+    server: &P2PServer,
+    peer: PeerId,
+    asks: &[ColumnAsk],
+) -> Option<ReqRespRequestId> {
+    let blocks = asks.len();
+    let Some(identifiers) = column_identifiers(asks) else {
+        // An ask's columns are distinct, so this takes indices past
+        // NUMBER_OF_COLUMNS, which nothing in this node asks for.
+        error!(%peer, blocks, "Too many columns requested in one DataColumnsByRoot identifier");
+        return None;
+    };
+    let count: usize = asks.iter().map(|ask| ask.columns.len()).sum();
+    trace!(%peer, blocks, count, "Sending DataColumnsByRoot request for missing columns");
+    let request_id = server
+        .swarm_handle
+        .send_request(
+            peer,
+            Request::DataColumnsByRoot(identifiers),
+            ReqRespProtocol::DataColumnSidecarsByRoot,
+        )
+        .await;
+    if request_id.is_none() {
+        debug!(%peer, blocks, "Failed to send DataColumnsByRoot request (swarm adapter closed)");
+    }
+    request_id
+}
+
+/// Undo what planning `asks` recorded in their lookups, as they never reached
+/// `peer`: their columns count as unasked again, and so does the lookup's one
+/// ask beyond custody if it was among them (`beyond_custody`, see
+/// [`ColumnBatch`]).
+///
+/// A lookup left with nothing on the wire ends here. Nothing would report back
+/// to it, and no retry is due, since a lookup only plans while none is: it
+/// would hold its root until it went stale. The next ask for the block starts
+/// a new one.
+fn take_back_unsent_asks(
+    server: &mut P2PServer,
+    peer: PeerId,
+    asks: &[ColumnAsk],
+    beyond_custody: &HashSet<(PeerId, u64)>,
+) {
+    for ask in asks {
+        let Some(pending) = server
+            .pending_column_requests
+            .get_mut(&ask.block_root)
+            .filter(|pending| pending.lookup == ask.lookup)
+        else {
+            continue;
+        };
+        for column in &ask.columns {
+            if pending.asked.get(column) == Some(&peer) {
+                pending.asked.remove(column);
+            }
+        }
+        if beyond_custody.contains(&(peer, ask.lookup)) {
+            pending.asked_beyond_custody = false;
+        }
+        if pending.asked.is_empty() {
+            retire_column_lookup(server, ask.block_root, Retirement::NotSent);
+        }
+    }
+}
+
+/// Which peer [`queue_column_lookup`] asks for which column.
 struct ColumnPlan {
     /// The lookup's id: the existing one's, or a fresh one's.
     lookup: u64,
@@ -2748,7 +2932,8 @@ pub(crate) struct ColumnReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ColumnReply {
     /// No answer: the request failed on the wire, timed out, or was refused
-    /// with an error response.
+    /// with an error response. An answer the request does not allow counts as
+    /// none.
     Failed,
     /// An answer, with each sidecar it carried for the request and what the
     /// chain checks made of it. Empty when it carried none.
@@ -2984,16 +3169,35 @@ fn report_column_request(
     Some(outcome)
 }
 
-/// Settle one request of a column lookup and schedule what follows: a failed
-/// one from the request-response layer, an answer once its sidecars have been
-/// through the checks.
+/// Settle one request of a column lookup and schedule what follows, once its
+/// answer's sidecars have been through the checks.
 pub(crate) fn settle_column_request(
     server: &mut P2PServer,
     report: ColumnReport,
     ctx: &Context<P2PServer>,
 ) {
     if let Some(outcome) = report_column_request(server, &report) {
-        follow_column_attempt(&report.request, &outcome, ctx);
+        follow_column_attempts(vec![(report.request, outcome)], ctx);
+    }
+}
+
+/// A `DataColumnsByRoot` request as sent: the peer, and what it was asked for
+/// each block the request named.
+pub(crate) struct SentColumnRequest {
+    pub(crate) peer: PeerId,
+    pub(crate) asks: Vec<ColumnAsk>,
+}
+
+impl SentColumnRequest {
+    /// Each block's share of the request, as a request of its own.
+    fn into_requests(self) -> impl Iterator<Item = ColumnRequest> {
+        let peer = self.peer;
+        self.asks.into_iter().map(move |ask| ColumnRequest {
+            block_root: ask.block_root,
+            lookup: ask.lookup,
+            peer,
+            columns: ask.columns,
+        })
     }
 }
 
@@ -3001,45 +3205,81 @@ pub(crate) fn settle_column_request(
 /// refused with an error response.
 fn handle_column_fetch_failure(
     server: &mut P2PServer,
-    request: ColumnRequest,
+    asked: SentColumnRequest,
     ctx: &Context<P2PServer>,
 ) {
-    let report = ColumnReport {
-        request,
-        reply: ColumnReply::Failed,
-        stay: None,
-    };
-    settle_column_request(server, report, ctx);
+    let settled = fail_column_request(server, asked);
+    follow_column_attempts(settled, ctx);
 }
 
-/// Schedule what [`report_column_request`] decided. A retired lookup has
-/// nothing left to schedule: [`retire_column_lookup`] already said why.
-fn follow_column_attempt(
-    request: &ColumnRequest,
-    outcome: &ColumnAttemptOutcome,
+/// Settle every block `asked` named as a failed request of its own would have
+/// been: the peer is written off for each of their lookups. Returns what
+/// follows for each block whose lookup was still waiting.
+fn fail_column_request(
+    server: &mut P2PServer,
+    asked: SentColumnRequest,
+) -> Vec<(ColumnRequest, ColumnAttemptOutcome)> {
+    let mut settled = Vec::new();
+    for request in asked.into_requests() {
+        let report = ColumnReport {
+            request,
+            reply: ColumnReply::Failed,
+            stay: None,
+        };
+        if let Some(outcome) = report_column_request(server, &report) {
+            settled.push((report.request, outcome));
+        }
+    }
+    settled
+}
+
+/// Schedule what [`report_column_request`] decided for requests settled
+/// together.
+fn follow_column_attempts(
+    settled: Vec<(ColumnRequest, ColumnAttemptOutcome)>,
     ctx: &Context<P2PServer>,
 ) {
-    let block_root = request.block_root;
-    let peer = request.peer;
-    match *outcome {
-        ColumnAttemptOutcome::Waiting { asked } => {
-            trace!(
-                %block_root,
-                %peer,
-                asked,
-                "A data column request reported back; the rest of the lookup is still on the wire"
-            );
-        }
-        ColumnAttemptOutcome::Retry { attempts, backoff } => {
-            debug!(%block_root, %peer, attempts, ?backoff, "Data column lookup still missing columns, scheduling retry");
-            let retry = p2p_protocol::RetryDataColumnFetch {
-                block_root,
-                lookup: request.lookup,
-            };
-            send_after(backoff, ctx.clone(), retry);
-        }
-        ColumnAttemptOutcome::Complete | ColumnAttemptOutcome::GiveUp { .. } => {}
+    for (backoff, lookups) in column_retries_due(settled) {
+        let retry = p2p_protocol::RetryDataColumnFetch { lookups };
+        send_after(backoff, ctx.clone(), retry);
     }
+}
+
+/// The retries requests settled together ask for: each backoff once, with
+/// every `(block_root, lookup)` due after it. A retired lookup has none:
+/// [`retire_column_lookup`] already said why.
+///
+/// Retries due after the same backoff are sent as one message, so the
+/// lookups that one request carried, and that failed with it, are asked for
+/// again together ([`retry_column_lookups`]) rather than one request each.
+fn column_retries_due(
+    settled: Vec<(ColumnRequest, ColumnAttemptOutcome)>,
+) -> Vec<(Duration, Vec<(H256, u64)>)> {
+    let mut retries: Vec<(Duration, Vec<(H256, u64)>)> = Vec::new();
+    for (request, outcome) in settled {
+        let block_root = request.block_root;
+        let peer = request.peer;
+        match outcome {
+            ColumnAttemptOutcome::Waiting { asked } => {
+                trace!(
+                    %block_root,
+                    %peer,
+                    asked,
+                    "A data column request reported back; the rest of the lookup is still on the wire"
+                );
+            }
+            ColumnAttemptOutcome::Retry { attempts, backoff } => {
+                debug!(%block_root, %peer, attempts, ?backoff, "Data column lookup still missing columns, scheduling retry");
+                let lookup = (block_root, request.lookup);
+                match retries.iter_mut().find(|(due, _)| *due == backoff) {
+                    Some((_, lookups)) => lookups.push(lookup),
+                    None => retries.push((backoff, vec![lookup])),
+                }
+            }
+            ColumnAttemptOutcome::Complete | ColumnAttemptOutcome::GiveUp { .. } => {}
+        }
+    }
+    retries
 }
 
 /// Why a column lookup ended.
@@ -3060,10 +3300,12 @@ enum Retirement {
     PeersExhausted,
     /// Nothing is on the wire, and nothing is connected at all.
     NoPeers,
+    /// Nothing is on the wire, because none of its requests could be sent.
+    NotSent,
 }
 
 /// Retire `block_root`'s lookup, saying why. The one place a lookup ends;
-/// `fetch_missing_columns` also drops a stale one to start its replacement.
+/// `queue_missing_columns` also drops a stale one to start its replacement.
 ///
 /// A lookup that ends short of its columns is not lost for good: the chain
 /// actor asks again on every slot tick for every block or envelope still
@@ -3109,24 +3351,52 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
         Retirement::NoPeers => {
             debug!(%block_root, "No connected peers to ask for this lookup's columns");
         }
+        // Not counted: no peer failed it, and the send said what did.
+        Retirement::NotSent => {
+            debug!(%block_root, "No request of this data column lookup could be sent; leaving its columns to the next re-ask");
+        }
     }
 }
 
 /// The retry a column lookup scheduled for what its requests left out.
+#[cfg(test)]
 pub(crate) async fn retry_column_lookup(server: &mut P2PServer, block_root: H256, lookup: u64) {
-    let Some(pending) = server
-        .pending_column_requests
-        .get_mut(&block_root)
-        .filter(|pending| pending.lookup == lookup)
-    else {
-        trace!(%block_root, "Data column lookup ended during backoff, skipping retry");
-        return;
-    };
-    pending.retry_due = false;
-    ask_unasked_columns(server, block_root).await;
+    retry_column_lookups(server, vec![(block_root, lookup)]).await;
+}
+
+/// The retries column lookups scheduled for the same moment, each
+/// `(block_root, lookup)`, asked for together in one [`ColumnBatch`]: the
+/// lookups one failed request carried back off together, so their retries
+/// go to each peer in one request too.
+pub(crate) async fn retry_column_lookups(server: &mut P2PServer, lookups: Vec<(H256, u64)>) {
+    let mut batch = ColumnBatch::default();
+    for (block_root, lookup) in lookups {
+        let Some(pending) = server
+            .pending_column_requests
+            .get_mut(&block_root)
+            .filter(|pending| pending.lookup == lookup)
+        else {
+            trace!(%block_root, "Data column lookup ended during backoff, skipping retry");
+            continue;
+        };
+        pending.retry_due = false;
+        queue_unasked_columns(server, block_root, &mut batch);
+    }
+    send_column_batch(server, batch).await;
 }
 
 /// Ask for the columns of `block_root`'s lookup that no open request covers.
+///
+/// [`queue_unasked_columns`] then [`send_column_batch`], for one block alone.
+#[cfg(test)]
+pub(crate) async fn ask_unasked_columns(server: &mut P2PServer, block_root: H256) {
+    let mut batch = ColumnBatch::default();
+    queue_unasked_columns(server, block_root, &mut batch);
+    send_column_batch(server, batch).await;
+}
+
+/// Plan into `batch` the columns of `block_root`'s lookup that no open
+/// request covers.
 ///
 /// The store is read first: gossip often delivers a column while a lookup
 /// started at the tip is still asking for it, and asking again would download
@@ -3134,7 +3404,11 @@ pub(crate) async fn retry_column_lookup(server: &mut P2PServer, block_root: H256
 /// missing, the lookup is complete. When something is missing but none of it
 /// can be asked for and nothing is on the wire, the lookup ends: nothing would
 /// ever ask for it again within it.
-pub(crate) async fn ask_unasked_columns(server: &mut P2PServer, block_root: H256) {
+pub(crate) fn queue_unasked_columns(
+    server: &mut P2PServer,
+    block_root: H256,
+    batch: &mut ColumnBatch,
+) {
     drop_stored_columns(server, block_root);
     let Some(pending) = server.pending_column_requests.get(&block_root) else {
         return;
@@ -3147,12 +3421,12 @@ pub(crate) async fn ask_unasked_columns(server: &mut P2PServer, block_root: H256
     if unasked.is_empty() {
         return;
     }
-    let sent = fetch_data_columns_from_peer(server, block_root, unasked).await;
+    let queued = queue_column_lookup(server, block_root, unasked, batch);
     let open = server
         .pending_column_requests
         .get(&block_root)
         .is_some_and(|pending| !pending.asked.is_empty());
-    if !sent && !open {
+    if !queued && !open {
         let all_failed = server
             .pending_column_requests
             .get(&block_root)
@@ -4203,7 +4477,7 @@ pub(crate) async fn request_beacon_data_columns_by_range(
         // answering `metadata/3` on a version this node rejects.
         //
         // So the uncovered columns go to a couple of them, which is the same
-        // bet `fetch_data_columns_from_peer` makes for the same reason. Not to
+        // bet `queue_column_lookup` makes for the same reason. Not to
         // a peer already known to custody something else: that one has told us
         // what it keeps, and asking it for what it does not keep really is
         // waste. Bounded rather than broadcast, since a range request is
@@ -4548,10 +4822,11 @@ fn same_block(first: &DataColumnSidecar, second: &DataColumnSidecar) -> bool {
     }
 }
 
-/// Check that a `DataColumnSidecarsByRoot` answer is one its request allows
-/// (fulu `p2p-interface.md`): no more sidecars than `requested` names columns,
-/// nor than any one request may be answered with, each of them block
-/// `block_root`'s, at a requested column, and none sent twice.
+/// Check that a `DataColumnSidecarsByRoot` answer about one block is one its
+/// request allows (fulu `p2p-interface.md`): no more sidecars than `requested`
+/// names columns, nor than any one request may be answered with, each of them
+/// block `block_root`'s, at a requested column, and none sent twice. An answer
+/// about several blocks is held to it block by block ([`split_column_answer`]).
 ///
 /// Judged on the answer as received, with nothing filtered out first: an
 /// unrequested sidecar would otherwise be parked or stored on the peer's
@@ -4585,6 +4860,48 @@ fn check_column_root_answer(
     Ok(())
 }
 
+/// Hold a `DataColumnsByRoot` answer to its request, and split it into one
+/// share per ask of `asks`, which name each block once.
+///
+/// The answer is judged whole, before any of it is checked or forwarded, and
+/// one the request does not allow is refused whole, whichever block the fault
+/// is about: more sidecars than the request asks for, a sidecar of a block it
+/// does not name, or a share its block's ask does not allow
+/// ([`check_column_root_answer`]). The count comes first, so at most one
+/// sidecar per column asked for is hashed to find its block.
+///
+/// Split at all because the checks report a call's verdicts by column index
+/// alone: one call over two blocks' sidecars could let one block's column
+/// answer for the other's.
+fn split_column_answer(
+    sidecars: Vec<DataColumnSidecar>,
+    asks: &[ColumnAsk],
+) -> Result<Vec<Vec<DataColumnSidecar>>, String> {
+    let asked = asks
+        .iter()
+        .fold(0, |sum: usize, ask| sum.saturating_add(ask.columns.len()));
+    let most = u64::try_from(asked)
+        .unwrap_or(u64::MAX)
+        .min(max_request_data_column_sidecars());
+    check_answer_length(sidecars.len(), most)?;
+    let mut shares: Vec<Vec<DataColumnSidecar>> = asks.iter().map(|_| Vec::new()).collect();
+    for sidecar in sidecars {
+        let block_root = sidecar.block_root();
+        let Some(share) = asks.iter().position(|ask| ask.block_root == block_root) else {
+            let index = sidecar.index();
+            return Err(format!(
+                "column {index} is of block {block_root}, which was not asked about"
+            ));
+        };
+        shares[share].push(sidecar);
+    }
+    for (ask, share) in asks.iter().zip(&shares) {
+        check_column_root_answer(share, ask.block_root, &ask.columns)
+            .map_err(|reason| format!("block {}: {reason}", ask.block_root))?;
+    }
+    Ok(shares)
+}
+
 /// Take delivery of a `DataColumnsByRoot` response and run every sidecar it
 /// carried through the chain checks (`beacon::column_checks`), which send the
 /// chain actor the ones that pass. The specification requires a sidecar
@@ -4594,9 +4911,15 @@ fn check_column_root_answer(
 /// reaches it without checking it again, so they are the only checks a
 /// fetched sidecar gets.
 ///
-/// The request's lookup is settled once the checks are done, on what passed
-/// them ([`settle_column_request`], through the actor's own mailbox), not on
-/// what the peer sent: a sidecar with the right root and index can still fail
+/// A request may name several blocks, each asked for by its own lookup
+/// ([`ColumnBatch`]). Its answer is judged whole, and what it brought is split
+/// by block ([`split_column_answer`]): each block's share is checked on its
+/// own and settles only its own lookup, as the answer to a request of its own
+/// would. An answer the request does not allow fails every block it named.
+///
+/// Each lookup is settled once the checks are done, on what passed them
+/// ([`settle_column_request`], through the actor's own mailbox), not on what
+/// the peer sent: a sidecar with the right root and index can still fail
 /// them, and a gloas one carries no signature. Until then its columns count
 /// as still on the wire, so they are not asked of anyone else meanwhile.
 ///
@@ -4605,15 +4928,17 @@ fn check_column_root_answer(
 /// peer to return fewer sidecars than were asked for ("Clients MUST respond
 /// with at least one sidecar, if they have it" — not with every one). So a
 /// short answer settles what it brought, and the rest is asked again (see
-/// [`settle_column_report`]); zero sidecars is the shortest answer, settled
-/// at once since there is nothing to check.
+/// [`settle_column_report`]). A block with no sidecar at all is settled at
+/// once, since there is nothing to check, and held against the custodian as
+/// an empty answer ([`note_empty_column_answer`]). The blocks settled at once
+/// schedule their retries together ([`follow_column_attempts`]).
 ///
 /// The sidecars are checked and forwarded whether or not a lookup is still
 /// waiting on them: one that already completed, gave up or was replaced has
 /// no use for them, but the chain actor may.
 fn handle_data_column_sidecars_response(
     server: &mut P2PServer,
-    request: ColumnRequest,
+    asked: SentColumnRequest,
     over: ConnectionId,
     sidecars: Vec<DataColumnSidecar>,
     ctx: &Context<P2PServer>,
@@ -4631,10 +4956,8 @@ fn handle_data_column_sidecars_response(
         sidecars,
         received_at,
     };
-    let outcome = take_column_answer(server, request.clone(), answer, on_checked);
-    if let Some(outcome) = outcome {
-        follow_column_attempt(&request, &outcome, ctx);
-    }
+    let settled = take_combined_column_answer(server, asked, answer, on_checked);
+    follow_column_attempts(settled, ctx);
 }
 
 /// A `DataColumnsByRoot` answer as it arrived.
@@ -4646,62 +4969,98 @@ struct ColumnAnswer {
     received_at: Instant,
 }
 
-/// [`handle_data_column_sidecars_response`] without the actor: settle an
-/// answer `request` does not allow, or an empty one, at once, or hand the
-/// sidecars to the checks, which call `on_checked` with the report to settle
-/// once they are done. Returns the outcome of a request settled here.
-fn take_column_answer(
+/// [`handle_data_column_sidecars_response`] without the actor: settle at once
+/// every block of an answer `asked` does not allow, and every block the
+/// answer carried nothing for, and hand each other block's sidecars to checks
+/// of their own, which call `on_checked` with that block's report to settle
+/// once they are done. Returns the outcome of each block settled here.
+fn take_combined_column_answer(
     server: &mut P2PServer,
-    request: ColumnRequest,
+    asked: SentColumnRequest,
     answer: ColumnAnswer,
-    on_checked: impl FnOnce(ColumnReport) + Send + 'static,
-) -> Option<ColumnAttemptOutcome> {
+    on_checked: impl FnOnce(ColumnReport) + Clone + Send + 'static,
+) -> Vec<(ColumnRequest, ColumnAttemptOutcome)> {
     let ColumnAnswer {
         over,
         sidecars,
         received_at,
     } = answer;
-    let block_root = request.block_root;
-    let peer = request.peer;
+    let peer = asked.peer;
     let stay = server.lifecycles.stay_of(&peer, &over);
+    let blocks = asked.asks.len();
     let received = sidecars.len();
-    trace!(%peer, %block_root, received, "Received DataColumnsByRoot response");
+    trace!(%peer, blocks, received, "Received DataColumnsByRoot response");
 
-    // Refused whole, and settled as a failed request, so the lookup asks its
+    // Refused whole, and settled as a failed request, so each lookup asks its
     // columns of another peer and not of this one again.
-    if let Err(reason) = check_column_root_answer(&sidecars, block_root, &request.columns) {
-        debug!(%peer, %block_root, received, %reason, "Refusing a DataColumnsByRoot answer");
-        let report = ColumnReport {
-            request,
-            reply: ColumnReply::Failed,
-            stay,
-        };
-        return report_column_request(server, &report);
-    }
-
-    if sidecars.is_empty() {
-        debug!(%peer, %block_root, "DataColumnsByRoot response carried no sidecars");
-        let report = ColumnReport {
-            request,
-            reply: ColumnReply::Answered(Vec::new()),
-            stay,
-        };
-        return report_column_request(server, &report);
-    }
+    let shares = match split_column_answer(sidecars, &asked.asks) {
+        Ok(shares) => shares,
+        Err(reason) => {
+            debug!(%peer, blocks, received, %reason, "Refusing a DataColumnsByRoot answer");
+            return fail_column_request(server, asked);
+        }
+    };
 
     if server.blockchain.is_none() {
-        debug!(%peer, %block_root, "No blockchain handler available");
+        debug!(%peer, blocks, "No blockchain handler available");
     }
-    let done: column_checks::Done = Box::new(move |verdicts| {
-        on_checked(ColumnReport {
-            request,
-            reply: ColumnReply::Answered(verdicts),
-            stay,
+    let mut settled = Vec::new();
+    for (request, sidecars) in asked.into_requests().zip(shares) {
+        let block_root = request.block_root;
+        if sidecars.is_empty() {
+            debug!(%peer, %block_root, "DataColumnsByRoot response carried no sidecars for this block");
+            // Before the answer settles the lookup, which says what the block
+            // is. One over a connection the peer no longer holds is no
+            // answer of the peer that came back.
+            if stay.is_some() {
+                note_empty_column_answer(server, &request, received_at);
+            }
+            let report = ColumnReport {
+                request,
+                reply: ColumnReply::Answered(Vec::new()),
+                stay,
+            };
+            if let Some(outcome) = report_column_request(server, &report) {
+                settled.push((report.request, outcome));
+            }
+            continue;
+        }
+        let on_checked = on_checked.clone();
+        let done: column_checks::Done = Box::new(move |verdicts| {
+            on_checked(ColumnReport {
+                request,
+                reply: ColumnReply::Answered(verdicts),
+                stay,
+            });
         });
-    });
-    let arrival = column_checks::ColumnArrival::received("by_root", received_at);
-    column_checks::check_and_forward_then(server, sidecars, arrival, Some(done));
-    None
+        let arrival = column_checks::ColumnArrival::received("by_root", received_at);
+        column_checks::check_and_forward_then(server, sidecars, arrival, Some(done));
+    }
+    settled
+}
+
+/// [`take_combined_column_answer`] for a request about one block.
+#[cfg(test)]
+fn take_column_answer(
+    server: &mut P2PServer,
+    request: ColumnRequest,
+    answer: ColumnAnswer,
+    on_checked: impl FnOnce(ColumnReport) + Clone + Send + 'static,
+) -> Option<ColumnAttemptOutcome> {
+    let ColumnRequest {
+        block_root,
+        lookup,
+        peer,
+        columns,
+    } = request;
+    let asks = vec![ColumnAsk {
+        block_root,
+        columns,
+        lookup,
+    }];
+    let asked = SentColumnRequest { peer, asks };
+    let settled = take_combined_column_answer(server, asked, answer, on_checked);
+    settled.into_iter().next().map(|(_, outcome)| outcome)
 }
 
 /// Check that a range answer is what `BeaconBlocksByRange` promises: blocks
@@ -5080,18 +5439,8 @@ async fn retire_unanswered(
         PendingRequestKind::Range {
             end_slot, session, ..
         } => fail_recorded_range_request(server, &peer, end_slot, session),
-        PendingRequestKind::Columns {
-            block_root,
-            columns,
-            lookup,
-        } => {
-            let request = ColumnRequest {
-                block_root,
-                lookup,
-                peer,
-                columns,
-            };
-            handle_column_fetch_failure(server, request, ctx);
+        PendingRequestKind::Columns(asks) => {
+            handle_column_fetch_failure(server, SentColumnRequest { peer, asks }, ctx);
         }
         PendingRequestKind::ColumnRange { .. } => {}
         PendingRequestKind::EnvelopeRoot(block_root) => {
@@ -6433,11 +6782,11 @@ pub(crate) mod tests {
                 let id = request_id(&server, protocol).await;
                 let lookup = column_lookup(vec![5], &[(5, peer)]);
                 server.pending_column_requests.insert(root, lookup);
-                let kind = PendingRequestKind::Columns {
+                let kind = PendingRequestKind::Columns(vec![ColumnAsk {
                     block_root: root,
                     columns: vec![5],
                     lookup: LOOKUP,
-                };
+                }]);
                 server.outbound_requests.insert(id, kind);
                 let nothing = ResponsePayload::DataColumnSidecars(Vec::new());
                 let response = Response::success(nothing);
@@ -6496,11 +6845,11 @@ pub(crate) mod tests {
         let root = roots[&(WALL_SLOT - 5)];
         let lookup = column_lookup(vec![5], &[(5, peer)]);
         server.pending_column_requests.insert(root, lookup);
-        let kind = PendingRequestKind::Columns {
+        let kind = PendingRequestKind::Columns(vec![ColumnAsk {
             block_root: root,
             columns: vec![5],
             lookup: LOOKUP,
-        };
+        }]);
         server.outbound_requests.insert(id, kind);
         deliver(&mut server, &context.context(), (peer, over), id, read).await;
         assert!(
@@ -7933,7 +8282,8 @@ pub(crate) mod tests {
         assert_eq!(server.outbound_requests.len(), 2);
         assert!(server.outbound_requests.values().all(|kind| matches!(
             kind,
-            PendingRequestKind::Columns { lookup, .. } if *lookup == pending.lookup
+            PendingRequestKind::Columns(asks)
+                if asks.iter().all(|ask| ask.lookup == pending.lookup)
         )));
     }
 
@@ -8557,8 +8907,840 @@ pub(crate) mod tests {
         let sent: Vec<_> = server.outbound_requests.values().collect();
         assert!(matches!(
             sent.as_slice(),
-            [PendingRequestKind::Columns { columns, lookup: LOOKUP, .. }] if *columns == vec![2]
+            [PendingRequestKind::Columns(asks)]
+                if matches!(asks.as_slice(), [ColumnAsk { columns, lookup: LOOKUP, .. }] if *columns == vec![2])
         ));
+    }
+
+    /// An ask of `columns` of `block_root` by the lookup [`LOOKUP`].
+    fn ask(block_root: H256, columns: &[u64]) -> ColumnAsk {
+        ColumnAsk {
+            block_root,
+            columns: columns.to_vec(),
+            lookup: LOOKUP,
+        }
+    }
+
+    /// `asks` of `peer`, as [`queue_column_lookup`] plans them.
+    fn batch_of(asks: &[(PeerId, ColumnAsk)]) -> ColumnBatch {
+        ColumnBatch {
+            asks: asks.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_peers_asks_for_several_blocks_go_in_one_request() {
+        let [a, b] = [PeerId::random(), PeerId::random()];
+        let [x, y, z] = [0x81, 0x82, 0x83].map(H256::repeat_byte);
+        let batch = batch_of(&[
+            (a, ask(x, &[1])),
+            (b, ask(x, &[2])),
+            (a, ask(y, &[1, 3])),
+            (b, ask(z, &[2])),
+            (a, ask(z, &[1])),
+        ]);
+
+        assert_eq!(
+            batch.into_requests(),
+            vec![
+                (a, vec![ask(x, &[1]), ask(y, &[1, 3]), ask(z, &[1])]),
+                (b, vec![ask(x, &[2]), ask(z, &[2])]),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_asks_of_one_peer_about_one_block_are_one_identifier() {
+        // A root asked twice in one step (a held block and its held envelope)
+        // has its second ask merged into the lookup the first started, which
+        // may send the rest to the same custodian.
+        let peer = PeerId::random();
+        let x = H256::repeat_byte(0x84);
+        let batch = batch_of(&[(peer, ask(x, &[1])), (peer, ask(x, &[2, 1]))]);
+
+        assert_eq!(batch.into_requests(), vec![(peer, vec![ask(x, &[1, 2])])]);
+    }
+
+    /// Two identifiers for one block would have its whole share of the answer
+    /// go to the first, and the second held to an empty one. Of two lookups
+    /// only the later can still be waiting.
+    #[test]
+    fn a_peer_is_asked_about_a_block_once_whatever_lookups_asked() {
+        let [peer, other] = [PeerId::random(), PeerId::random()];
+        let [x, y] = [0x90, 0x91].map(H256::repeat_byte);
+        let of_lookup = |root, columns: &[u64], lookup| ColumnAsk {
+            lookup,
+            ..ask(root, columns)
+        };
+        let batch = batch_of(&[
+            (peer, of_lookup(x, &[1], 7)),
+            (peer, of_lookup(y, &[1], 8)),
+            (other, of_lookup(x, &[3], 7)),
+            (peer, of_lookup(x, &[2], 9)),
+            (peer, of_lookup(x, &[4], 9)),
+        ]);
+
+        assert_eq!(
+            batch.into_requests(),
+            vec![
+                (peer, vec![of_lookup(x, &[2, 4], 9), of_lookup(y, &[1], 8)]),
+                (other, vec![of_lookup(x, &[3], 7)]),
+            ]
+        );
+    }
+
+    /// Three asks about one block in one step, whose first column landed in
+    /// the store before the second ask was planned: that ends the lookup the
+    /// first ask started, and the third would start another. They are one ask
+    /// instead, so nothing goes out for a lookup nobody waits on, and an
+    /// honest answer is held against no one.
+    #[tokio::test]
+    async fn one_block_asked_about_thrice_in_one_step_is_one_lookup() {
+        let (mut server, _) = held_to_empty_answers().await;
+        let context = elsewhere().await;
+        let slot = WALL_SLOT - 5;
+        let landed = sidecar_at(slot, 1);
+        server.store.put_data_column(&landed).expect("stored");
+        let second = sidecar_at(slot, 2);
+        let root = landed.block_root();
+        let both = connect(&mut server, Instant::now());
+        server.peer_custody.insert(both, vec![1, 2]);
+        let third = connect(&mut server, Instant::now());
+        server.peer_custody.insert(third, vec![3]);
+
+        let requests = [vec![1], vec![1], vec![2, 3]]
+            .map(|columns| ethlambda_network_api::FetchRequest {
+                block_root: root,
+                needs_block: false,
+                needs_envelope: false,
+                columns,
+            })
+            .to_vec();
+        crate::fetch_missing(&mut server, requests).await;
+
+        let lookup = server.pending_column_requests[&root].lookup;
+        let mut asked: Vec<Vec<ColumnAsk>> = sent_column_asks(&server);
+        asked.sort_by_key(|asks| asks[0].columns.clone());
+        let ask_of = |columns: &[u64]| ColumnAsk {
+            lookup,
+            ..ask(root, columns)
+        };
+        assert_eq!(asked, vec![vec![ask_of(&[1, 2])], vec![ask_of(&[3])]]);
+
+        // One short of a cooldown for column 2, were it held to an empty
+        // answer it never gave.
+        let strike = |server: &mut P2PServer, byte| {
+            let root = H256::repeat_byte(byte);
+            let now = Instant::now();
+            server.custody_ledger.note_empty_answer(both, 2, root, now)
+        };
+        assert!(!strike(&mut server, 1) && !strike(&mut server, 2));
+        let id = *server
+            .outbound_requests
+            .iter()
+            .find(|(_, kind)| {
+                matches!(kind, PendingRequestKind::Columns(asks) if asks[0].columns == [1, 2])
+            })
+            .expect("asked")
+            .0;
+        let answer = ResponsePayload::DataColumnSidecars(vec![landed, second]);
+        let from = (both, connection(CONNECTION));
+        let response = Response::success(answer);
+        deliver(&mut server, &context.context(), from, id, response).await;
+        let cooling = |server: &P2PServer| {
+            let ledger = &server.custody_ledger;
+            ledger.is_cooling(&both, 2, Instant::now())
+        };
+        assert!(!cooling(&server), "it delivered the column");
+        let pending = &server.pending_column_requests[&root];
+        assert!(pending.missed.is_empty() && pending.failed_peers.is_empty());
+        assert!(strike(&mut server, 3), "the next empty answer is the third");
+    }
+
+    /// The asks of every `DataColumnsByRoot` request on the wire.
+    fn sent_column_asks(server: &P2PServer) -> Vec<Vec<ColumnAsk>> {
+        server
+            .outbound_requests
+            .values()
+            .filter_map(|kind| match kind {
+                PendingRequestKind::Columns(asks) => Some(asks.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Column `index` of the block [`fulu_block_at`] puts at `slot`, its
+    /// header the block's own.
+    fn sidecar_at(slot: u64, index: u64) -> DataColumnSidecar {
+        use ethlambda_types::beacon::containers::electra::BeaconBlockBody;
+        let mut sidecar = crate::test_support::valid_shaped_sidecar(slot, index);
+        let header = &mut sidecar.signed_block_header.message;
+        header.proposer_index = 0;
+        header.parent_root = H256::ZERO;
+        header.state_root = H256::ZERO;
+        header.body_root = BeaconBlockBody::empty().hash_tree_root();
+        let sidecar = DataColumnSidecar::Fulu(sidecar);
+        let block = fulu_block_at(slot);
+        assert_eq!(sidecar.block_root(), block.message_hash_tree_root());
+        sidecar
+    }
+
+    #[test]
+    fn a_request_asks_for_at_most_one_blocks_worth_of_sidecars() {
+        let peer = PeerId::random();
+        // Twenty blocks of eight columns: 160 sidecars, two requests.
+        let columns: Vec<u64> = (0..8).collect();
+        let asks: Vec<(PeerId, ColumnAsk)> = (0..20u8)
+            .map(|byte| (peer, ask(H256::repeat_byte(byte), &columns)))
+            .collect();
+
+        let requests = batch_of(&asks).into_requests();
+
+        let sizes: Vec<(usize, usize)> = requests
+            .iter()
+            .map(|(_, asks)| {
+                let sidecars = asks.iter().map(|ask| ask.columns.len()).sum();
+                (asks.len(), sidecars)
+            })
+            .collect();
+        assert_eq!(sizes, vec![(16, 128), (4, 32)]);
+        let sent: Vec<ColumnAsk> = requests.into_iter().flat_map(|(_, asks)| asks).collect();
+        let planned: Vec<ColumnAsk> = asks.into_iter().map(|(_, ask)| ask).collect();
+        assert_eq!(sent, planned, "every ask once, whole, in order");
+    }
+
+    /// Both bounds are 128, so blocks asked for one column each meet them
+    /// together. Asks for no column, which nothing plans, count towards the
+    /// blocks alone, and hold that bound to splitting on its own.
+    #[test]
+    fn a_request_names_at_most_max_request_blocks_deneb_blocks() {
+        let peer = PeerId::random();
+        let root = |n: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            H256(bytes)
+        };
+        for columns in [&[0][..], &[]] {
+            let asks: Vec<(PeerId, ColumnAsk)> = (0..MAX_BLOCKS_PER_COLUMN_REQUEST + 2)
+                .map(|n| (peer, ask(root(n), columns)))
+                .collect();
+
+            let requests = batch_of(&asks).into_requests();
+
+            let blocks: Vec<usize> = requests.iter().map(|(_, asks)| asks.len()).collect();
+            assert_eq!(blocks, vec![MAX_BLOCKS_PER_COLUMN_REQUEST, 2]);
+            for (_, asks) in &requests {
+                let identifiers = column_identifiers(asks).expect("each is one block's columns");
+                assert!(
+                    crate::beacon::messages::DataColumnsByRootIdentifiers::try_from(identifiers)
+                        .is_ok()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_whose_columns_fill_a_request_goes_alone() {
+        // A supernode's ask of one custodian can be every column of a block:
+        // it gets a request of its own, as it always did.
+        let peer = PeerId::random();
+        let every: Vec<u64> = (0..NUMBER_OF_COLUMNS as u64).collect();
+        let [x, y] = [0x85, 0x86].map(H256::repeat_byte);
+        let batch = batch_of(&[(peer, ask(x, &[1])), (peer, ask(y, &every))]);
+
+        assert_eq!(
+            batch.into_requests(),
+            vec![(peer, vec![ask(x, &[1])]), (peer, vec![ask(y, &every)])]
+        );
+    }
+
+    #[test]
+    fn an_answer_is_split_by_the_block_each_sidecar_names() {
+        let (one, x) = sidecar_of(1);
+        let (three, _) = sidecar_of(3);
+        let elsewhere = range_sidecar(6, 1, 1);
+        let y = elsewhere.block_root();
+        let silent = H256::repeat_byte(0x87);
+        let asks = [ask(silent, &[1]), ask(y, &[1, 2]), ask(x, &[1, 3])];
+        let split = |sidecars: &[&DataColumnSidecar]| {
+            split_column_answer(sidecars.iter().copied().cloned().collect(), &asks)
+        };
+
+        assert_eq!(
+            split(&[&three, &elsewhere, &one]),
+            Ok(vec![
+                Vec::new(),
+                vec![elsewhere.clone()],
+                vec![three.clone(), one.clone()]
+            ])
+        );
+        assert_eq!(split(&[]), Ok(vec![Vec::new(); 3]));
+
+        // Refused whole for one block's fault, whatever the others brought.
+        let refused = |reason: String| Err(reason);
+        let stray = range_sidecar(7, 1, 1);
+        assert_eq!(
+            split(&[&one, &stray]),
+            refused(format!(
+                "column 1 is of block {}, which was not asked about",
+                stray.block_root()
+            ))
+        );
+        assert_eq!(
+            split(&[&elsewhere, &one, &one]),
+            refused(format!("block {x}: column 1 sent twice"))
+        );
+        // Asked of another block of the request, not of this one.
+        let swapped = range_sidecar(6, 3, 1);
+        assert_eq!(swapped.block_root(), y);
+        assert_eq!(
+            split(&[&one, &swapped]),
+            refused(format!("block {y}: column 3 was not asked for"))
+        );
+        // Five columns asked for in all: a sixth sidecar is over the count
+        // before any is looked at.
+        assert_eq!(
+            split(&[&stray; 6]),
+            refused("6 items, more than the 5 the request allows".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_combined_answer_settles_each_block_on_its_own_share() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let context = elsewhere().await;
+        let (sidecar, delivered) = sidecar_of(1);
+        let left_out = H256::repeat_byte(0x88);
+        for root in [delivered, left_out] {
+            let lookup = column_lookup(vec![1], &[(1, peer)]);
+            server.pending_column_requests.insert(root, lookup);
+        }
+        let id = request_id(&server, ReqRespProtocol::DataColumnSidecarsByRoot).await;
+        let asks = vec![ask(delivered, &[1]), ask(left_out, &[1])];
+        server
+            .outbound_requests
+            .insert(id, PendingRequestKind::Columns(asks));
+
+        let answer = ResponsePayload::DataColumnSidecars(vec![sidecar]);
+        let from = (peer, connection(CONNECTION));
+        let response = Response::success(answer);
+        deliver(&mut server, &context.context(), from, id, response).await;
+
+        // Its sidecar is with the checks, so its column is still on the wire.
+        let pending = &server.pending_column_requests[&delivered];
+        assert_eq!(pending.asked, HashMap::from([(1, peer)]));
+        assert!(pending.missed.is_empty());
+        // The answer carried nothing for the other block, as a request of its
+        // own could have come back: missed, not written off, asked again.
+        let pending = &server.pending_column_requests[&left_out];
+        assert!(pending.asked.is_empty());
+        assert_eq!(pending.missed, HashSet::from([(peer, 1)]));
+        assert!(pending.failed_peers.is_empty());
+        assert!(pending.retry_due);
+        assert_eq!(pending.attempts, 2);
+        assert!(server.outbound_requests.is_empty());
+    }
+
+    /// `answer`, over [`CONNECTION`], to a request of `peer` for each of
+    /// `asks`, taken as [`handle_data_column_sidecars_response`] takes it.
+    /// Returns what was settled at once, and every report the checks gave.
+    async fn taken(
+        server: &mut P2PServer,
+        peer: PeerId,
+        asks: &[ColumnAsk],
+        answer: Vec<DataColumnSidecar>,
+    ) -> (
+        Vec<(ColumnRequest, ColumnAttemptOutcome)>,
+        Vec<ColumnReport>,
+    ) {
+        let asks = asks.to_vec();
+        let (reports, mut checked) = tokio::sync::mpsc::unbounded_channel();
+        let settled = take_combined_column_answer(
+            server,
+            SentColumnRequest { peer, asks },
+            column_answer(answer),
+            move |report| {
+                let _ = reports.send(report);
+            },
+        );
+        let mut reported = Vec::new();
+        while let Some(report) = checked.recv().await {
+            reported.push(report);
+        }
+        (settled, reported)
+    }
+
+    /// Two held blocks past the tip, one custodian asked for column 5 of
+    /// both, one empty answer from it already counted: what a second and a
+    /// third would do is what tells whom an answer was held against.
+    async fn two_blocks_asked_of_one_custodian() -> (P2PServer, PeerId, [u64; 2], [H256; 2]) {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let (mut server, roots) = held_to_empty_answers().await;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let peer = connect(&mut server, Instant::now());
+        server.peer_custody.insert(peer, vec![5]);
+        answer_empty(&mut server, peer, roots[&(WALL_SLOT - 10)]);
+        server.pending_column_requests.clear();
+        let slots = [WALL_SLOT - 6, WALL_SLOT - 5];
+        let asked = slots.map(|slot| roots[&slot]);
+        for root in asked {
+            let lookup = column_lookup(vec![5], &[(5, peer)]);
+            server.pending_column_requests.insert(root, lookup);
+        }
+        (server, peer, slots, asked)
+    }
+
+    /// Both blocks want the same column and the answer has it for one of them.
+    /// The checks report by column index alone, so the other block must not
+    /// hear of it: it is answered empty, and that alone is held against the
+    /// custodian.
+    #[tokio::test]
+    async fn one_blocks_column_never_answers_for_another_blocks() {
+        let (mut server, peer, slots, [a, b]) = two_blocks_asked_of_one_custodian().await;
+        let context = elsewhere().await;
+        let sidecar = sidecar_at(slots[0], 5);
+        server.store.put_data_column(&sidecar).expect("stored");
+
+        let asks = [ask(a, &[5]), ask(b, &[5])];
+        let (settled, reports) = taken(&mut server, peer, &asks, vec![sidecar]).await;
+
+        let [(empty, ColumnAttemptOutcome::Retry { .. })] = settled.as_slice() else {
+            panic!("one block settled at once: {settled:?}");
+        };
+        assert_eq!(empty.block_root, b);
+        let [report] = reports.as_slice() else {
+            panic!("one block was checked: {reports:?}");
+        };
+        assert_eq!(report.request, column_request(a, peer, &[5]));
+        settle_column_request(&mut server, report.clone(), &context.context());
+
+        assert!(!server.pending_column_requests.contains_key(&a), "complete");
+        let pending = &server.pending_column_requests[&b];
+        assert_eq!(pending.columns, vec![5], "still missing");
+        assert_eq!(pending.missed, HashSet::from([(peer, 5)]));
+        assert!(pending.failed_peers.is_empty());
+
+        // Two strikes: the one it had and the block left out. The block it
+        // delivered for is not a third.
+        assert!(!cooled(&server, &peer), "held to a block it delivered for");
+        let another = fulu_block_at(WALL_SLOT - 9).message_hash_tree_root();
+        answer_empty(&mut server, peer, another);
+        assert!(cooled(&server, &peer), "the block left out was counted");
+    }
+
+    /// One block's sidecar passes the checks and the other's, of the same
+    /// column, is refused by them: only the second block writes the peer off.
+    #[tokio::test]
+    async fn an_invalid_sidecar_writes_its_sender_off_for_its_own_block_only() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let context = elsewhere().await;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let (valid, a) = sidecar_of(1);
+        server.store.put_data_column(&valid).expect("stored");
+        let mut invalid = crate::test_support::valid_shaped_sidecar(6, 1);
+        invalid.kzg_commitments = Default::default();
+        let invalid = DataColumnSidecar::Fulu(invalid);
+        let b = invalid.block_root();
+        assert_ne!(a, b);
+        for root in [a, b] {
+            // Column 2 is with another request, so neither lookup ends here.
+            let lookup = column_lookup(vec![1, 2], &[(1, peer), (2, PeerId::random())]);
+            server.pending_column_requests.insert(root, lookup);
+        }
+
+        let asks = [ask(a, &[1]), ask(b, &[1])];
+        let (settled, reports) = taken(&mut server, peer, &asks, vec![valid, invalid]).await;
+        assert!(settled.is_empty(), "both had something to check");
+        assert_eq!(reports.len(), 2, "each block reports on its own");
+        for report in reports {
+            settle_column_request(&mut server, report, &context.context());
+        }
+
+        let pending = &server.pending_column_requests[&a];
+        assert_eq!(pending.columns, vec![2], "delivered");
+        assert!(pending.failed_peers.is_empty() && pending.missed.is_empty());
+        let pending = &server.pending_column_requests[&b];
+        assert_eq!(pending.columns, vec![1, 2]);
+        assert_eq!(pending.failed_peers, HashSet::from([peer]));
+    }
+
+    /// A combined answer is refused whole, whichever block the fault is
+    /// about: none of it is checked, not even what it had for a block it
+    /// answered as asked, and every block the request named writes its sender
+    /// off. It is no empty answer, so it is no strike against the custodian.
+    #[tokio::test]
+    async fn a_combined_answer_the_request_does_not_allow_fails_every_block_it_named() {
+        let slots = [WALL_SLOT - 6, WALL_SLOT - 5];
+        let [good, other] = slots.map(|slot| sidecar_at(slot, 5));
+        let stray = range_sidecar(7, 5, 1);
+        for (what, answer) in [
+            ("a block not asked about", vec![good.clone(), stray.clone()]),
+            ("nothing but a block not asked about", vec![stray]),
+            (
+                "a column not asked of the block",
+                vec![good.clone(), sidecar_at(slots[1], 6)],
+            ),
+            ("one block's column twice", vec![good.clone(), good.clone()]),
+            (
+                "more than asked in all",
+                vec![good.clone(), other.clone(), other],
+            ),
+        ] {
+            let (mut server, peer, _, roots) = two_blocks_asked_of_one_custodian().await;
+            let asks = roots.map(|root| ask(root, &[5]));
+            let (settled, reports) = taken(&mut server, peer, &asks, answer).await;
+
+            assert!(reports.is_empty(), "{what}: nothing is checked");
+            assert_eq!(settled.len(), 2, "{what}: every block is settled");
+            for root in roots {
+                let pending = &server.pending_column_requests[&root];
+                assert_eq!(pending.columns, vec![5], "{what}: nothing is delivered");
+                assert!(pending.asked.is_empty(), "{what}: free to ask again");
+                assert_eq!(pending.failed_peers, HashSet::from([peer]), "{what}");
+            }
+            // One strike before, and one more leaves it short of the third.
+            let another = fulu_block_at(WALL_SLOT - 9).message_hash_tree_root();
+            answer_empty(&mut server, peer, another);
+            assert!(!cooled(&server, &peer), "{what}: held as an empty answer");
+        }
+    }
+
+    /// Two blocks each asked for a column, answered with each other's: both
+    /// columns were asked for, but neither of the block it came for.
+    #[tokio::test]
+    async fn a_combined_answer_with_its_columns_swapped_delivers_neither() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1, 2]))]).await;
+        let (_, a) = sidecar_of(1);
+        let b = range_sidecar(6, 1, 1).block_root();
+        for (root, column) in [(a, 1), (b, 2)] {
+            let lookup = column_lookup(vec![column], &[(column, peer)]);
+            server.pending_column_requests.insert(root, lookup);
+        }
+
+        let asks = [ask(a, &[1]), ask(b, &[2])];
+        let answer = vec![sidecar_of(2).0, range_sidecar(6, 1, 1)];
+        let (settled, reports) = taken(&mut server, peer, &asks, answer).await;
+
+        assert!(reports.is_empty(), "nothing is checked");
+        assert_eq!(settled.len(), 2);
+        for (root, column) in [(a, 1), (b, 2)] {
+            let pending = &server.pending_column_requests[&root];
+            assert_eq!(pending.columns, vec![column], "nothing is delivered");
+            assert_eq!(pending.failed_peers, HashSet::from([peer]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_combined_request_that_fails_fails_every_block_it_named() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let context = elsewhere().await;
+        let roots = [0x89, 0x8A, 0x8B].map(H256::repeat_byte);
+        let busy = Response::error(ResponseCode::RESOURCE_UNAVAILABLE, error_message("busy"));
+        let ends = [
+            OutboundOutcome::Failed {
+                connection_id: None,
+                error: request_response::OutboundFailure::Timeout,
+            },
+            // Its peer left.
+            OutboundOutcome::Failed {
+                connection_id: Some(connection(CONNECTION)),
+                error: request_response::OutboundFailure::ConnectionClosed,
+            },
+            // An answer of another protocol, which `retire_unanswered` ends.
+            OutboundOutcome::Answered {
+                connection_id: connection(CONNECTION),
+                response: Response::success(ResponsePayload::Blocks(Vec::new())),
+            },
+            OutboundOutcome::Answered {
+                connection_id: connection(CONNECTION),
+                response: busy,
+            },
+        ];
+        for outcome in ends {
+            for root in roots {
+                let lookup = column_lookup(vec![1], &[(1, peer)]);
+                server.pending_column_requests.insert(root, lookup);
+            }
+            // The last one's lookup ended while the request was out.
+            server.pending_column_requests.remove(&roots[2]);
+            let request_id = request_id(&server, ReqRespProtocol::DataColumnSidecarsByRoot).await;
+            let asks = roots.iter().map(|&root| ask(root, &[1])).collect();
+            server
+                .outbound_requests
+                .insert(request_id, PendingRequestKind::Columns(asks));
+
+            let end = OutboundEnd {
+                peer,
+                request_id,
+                outcome,
+            };
+            handle_outbound_end(&mut server, end, &context.context()).await;
+
+            for root in &roots[..2] {
+                let pending = &server.pending_column_requests[root];
+                assert!(pending.asked.is_empty());
+                assert_eq!(pending.failed_peers, HashSet::from([peer]));
+                assert_eq!(pending.missed, HashSet::from([(peer, 1)]));
+                assert_eq!(pending.attempts, 2, "each spent an attempt of its own");
+                assert!(pending.retry_due);
+            }
+            assert!(
+                !server.pending_column_requests.contains_key(&roots[2]),
+                "an ended lookup is not brought back"
+            );
+            assert!(server.outbound_requests.is_empty());
+            server.pending_column_requests.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_due_together_are_asked_in_one_request_per_peer() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1, 2]))]).await;
+        let roots = [0x8C, 0x8D].map(H256::repeat_byte);
+        for root in roots {
+            let mut pending = column_lookup(vec![1, 2], &[]);
+            pending.retry_due = true;
+            server.pending_column_requests.insert(root, pending);
+        }
+
+        let lookups = roots.iter().map(|&root| (root, LOOKUP)).collect();
+        retry_column_lookups(&mut server, lookups).await;
+
+        let sent: Vec<&PendingRequestKind> = server.outbound_requests.values().collect();
+        let [PendingRequestKind::Columns(asks)] = sent.as_slice() else {
+            panic!("one request, got {}", sent.len());
+        };
+        assert_eq!(*asks, vec![ask(roots[0], &[1, 2]), ask(roots[1], &[1, 2])]);
+        for root in &roots {
+            let pending = &server.pending_column_requests[root];
+            assert!(!pending.retry_due);
+            assert_eq!(pending.asked, HashMap::from([(1, peer), (2, peer)]));
+        }
+    }
+
+    /// Blocks whose request failed together are asked again together only when
+    /// they back off alike: one further up its ladder waits longer.
+    #[tokio::test]
+    async fn lookups_that_fail_together_retry_together_only_after_the_same_backoff() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let roots = [0x92, 0x93, 0x94].map(H256::repeat_byte);
+        for (root, attempts) in roots.into_iter().zip([1, 2, 1]) {
+            let mut lookup = column_lookup(vec![1], &[(1, peer)]);
+            lookup.attempts = attempts;
+            server.pending_column_requests.insert(root, lookup);
+        }
+
+        let asks = roots.map(|root| ask(root, &[1])).to_vec();
+        let settled = fail_column_request(&mut server, SentColumnRequest { peer, asks });
+
+        assert_eq!(
+            column_retries_due(settled),
+            vec![
+                (FIRST_BACKOFF, vec![(roots[0], LOOKUP), (roots[2], LOOKUP)]),
+                (FIRST_BACKOFF * 2, vec![(roots[1], LOOKUP)]),
+            ]
+        );
+    }
+
+    /// A lookup that ended, or was replaced, while a shared retry waited is
+    /// passed over, and the others of the retry still go out together.
+    #[tokio::test]
+    async fn a_shared_retry_passes_over_lookups_that_ended_or_were_replaced() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let [ended, replaced, one, two] = [0x95, 0x96, 0x97, 0x98].map(H256::repeat_byte);
+        for root in [replaced, one, two] {
+            let mut lookup = column_lookup(vec![1], &[]);
+            lookup.retry_due = true;
+            server.pending_column_requests.insert(root, lookup);
+        }
+
+        let lookups = vec![
+            (ended, LOOKUP),
+            (replaced, LOOKUP + 1),
+            (one, LOOKUP),
+            (two, LOOKUP),
+        ];
+        retry_column_lookups(&mut server, lookups).await;
+
+        let expected = vec![vec![ask(one, &[1]), ask(two, &[1])]];
+        assert_eq!(sent_column_asks(&server), expected);
+        assert!(!server.pending_column_requests.contains_key(&ended));
+        let pending = &server.pending_column_requests[&replaced];
+        assert!(pending.retry_due, "its own retry is still to come");
+        assert!(pending.asked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_lookup_none_of_whose_requests_went_out_ends() {
+        // The swarm adapter has stopped. No request will report back to the
+        // lookup and no retry is due, so it is not left holding the root: the
+        // next ask starts a new one.
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+        let running = std::mem::replace(
+            &mut server.swarm_handle,
+            crate::swarm_adapter::SwarmHandle::capturing().0,
+        );
+        let roots = [0x8E, 0x8F].map(H256::repeat_byte);
+
+        // Asked for the first time, and asked again after a backoff.
+        fetch_data_columns_from_peer(&mut server, roots[0], vec![1]).await;
+        let mut lookup = column_lookup(vec![1], &[]);
+        lookup.retry_due = true;
+        server.pending_column_requests.insert(roots[1], lookup);
+        retry_column_lookup(&mut server, roots[1], LOOKUP).await;
+
+        assert!(server.pending_column_requests.is_empty());
+        assert!(server.outbound_requests.is_empty());
+
+        server.swarm_handle = running;
+        fetch_data_columns_from_peer(&mut server, roots[0], vec![1]).await;
+        let pending = &server.pending_column_requests[&roots[0]];
+        assert_eq!(pending.asked, HashMap::from([(1, peer)]));
+        assert_eq!(server.outbound_requests.len(), 1);
+    }
+
+    /// Have the swarm take every request but the ones to `refused`, whose
+    /// sends fail as they do once it has stopped.
+    fn refuse_requests_to(server: &mut P2PServer, refused: PeerId) {
+        use crate::swarm_adapter::SwarmCommand;
+        let mut commands = capture(server);
+        tokio::spawn(async move {
+            let mut taken = 0;
+            while let Some(command) = commands.recv().await {
+                if let SwarmCommand::SendRequest {
+                    peer,
+                    protocol,
+                    request_id_tx: Some(id_tx),
+                    ..
+                } = command
+                    && peer != refused
+                {
+                    taken += 1;
+                    let id = crate::RequestId(taken);
+                    let _ = id_tx.send(ReqRespRequestId { protocol, id });
+                }
+            }
+        });
+    }
+
+    /// Of one lookup's two requests one goes out and one does not. Only the
+    /// second is undone: its column counts as unasked, the lookup's one ask
+    /// beyond custody is still to be spent, and its peer keeps its place in
+    /// line.
+    #[tokio::test]
+    async fn only_the_request_that_did_not_go_out_is_undone() {
+        let [holder, elsewhere] = [PeerId::random(), PeerId::random()];
+        let custody = [(holder, Some(vec![1])), (elsewhere, Some(vec![9]))];
+        let mut server = beacon_server_with(&custody).await;
+        refuse_requests_to(&mut server, elsewhere);
+        server.custody_ledger.assigned(elsewhere);
+        let root = H256::repeat_byte(0x99);
+        let stood = |server: &P2PServer, peer| server.custody_ledger.turn(peer, &root).0;
+        let before = [&holder, &elsewhere].map(|peer| stood(&server, peer));
+        // Column 2 is kept by nobody, and the holder of 1 has said it has no 2.
+        let mut lookup = column_lookup(vec![1, 2], &[]);
+        lookup.missed.insert((holder, 2));
+        server.pending_column_requests.insert(root, lookup);
+
+        ask_unasked_columns(&mut server, root).await;
+
+        let expected = vec![vec![ask(root, &[1])]];
+        assert_eq!(sent_column_asks(&server), expected);
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.asked, HashMap::from([(1, holder)]));
+        assert_eq!(pending.unasked(), vec![2]);
+        assert!(!pending.asked_beyond_custody, "nobody was asked beyond it");
+        assert!(stood(&server, &holder) > before[0], "its turn was taken");
+        assert_eq!(stood(&server, &elsewhere), before[1], "its turn was not");
+
+        // So the next ask can still spend it, and once it has gone out it is
+        // spent.
+        refuse_requests_to(&mut server, holder);
+        ask_unasked_columns(&mut server, root).await;
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.asked[&2], elsewhere);
+        assert!(pending.asked_beyond_custody);
+        assert!(stood(&server, &elsewhere) > before[1]);
+    }
+
+    /// Asks taken back name the lookup they were planned for. One that took
+    /// its place is left alone, though it asked the same peer for the same
+    /// column.
+    #[tokio::test]
+    async fn an_unsent_ask_is_not_taken_back_from_a_later_lookup() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let root = H256::repeat_byte(0x9A);
+        let mut lookup = column_lookup(vec![1], &[(1, peer)]);
+        lookup.asked_beyond_custody = true;
+        server.pending_column_requests.insert(root, lookup);
+
+        let unsent = ColumnAsk {
+            lookup: LOOKUP + 1,
+            ..ask(root, &[1])
+        };
+        let beyond_custody = HashSet::from([(peer, unsent.lookup)]);
+        take_back_unsent_asks(&mut server, peer, &[unsent], &beyond_custody);
+
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.asked, HashMap::from([(1, peer)]));
+        assert!(pending.asked_beyond_custody);
+    }
+
+    /// An identifier lists [`NUMBER_OF_COLUMNS`] columns at most. Repeats do
+    /// not count towards that, so they are dropped before anything is planned.
+    #[tokio::test]
+    async fn a_column_named_over_and_over_is_asked_for_once() {
+        let peer = PeerId::random();
+        let mut server = beacon_server_with(&[(peer, Some(vec![1, 2]))]).await;
+        let root = H256::repeat_byte(0x9B);
+        let mut columns = vec![1; NUMBER_OF_COLUMNS + 1];
+        columns.extend([2, 1]);
+
+        fetch_data_columns_from_peer(&mut server, root, columns).await;
+
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.columns, vec![1, 2]);
+        let expected = vec![vec![ColumnAsk {
+            lookup: pending.lookup,
+            ..ask(root, &[1, 2])
+        }]];
+        assert_eq!(sent_column_asks(&server), expected);
+    }
+
+    /// More distinct columns than an identifier lists can never be asked of
+    /// one peer. The lookup ends rather than stay behind with nothing on the
+    /// wire, and the other blocks of the batch are asked for all the same.
+    #[tokio::test]
+    async fn an_ask_no_identifier_can_carry_ends_its_lookup_alone() {
+        let peer = PeerId::random();
+        let too_many: Vec<u64> = (0..=NUMBER_OF_COLUMNS as u64).collect();
+        let mut server = beacon_server_with(&[(peer, Some(too_many.clone()))]).await;
+        let [x, y] = [0x9C, 0x9D].map(H256::repeat_byte);
+
+        let mut batch = ColumnBatch::default();
+        assert!(queue_column_lookup(&mut server, x, too_many, &mut batch));
+        assert!(queue_column_lookup(&mut server, y, vec![1], &mut batch));
+        send_column_batch(&mut server, batch).await;
+
+        assert!(!server.pending_column_requests.contains_key(&x));
+        let pending = &server.pending_column_requests[&y];
+        assert_eq!(pending.asked, HashMap::from([(1, peer)]));
+        assert_eq!(server.outbound_requests.len(), 1);
     }
 
     #[tokio::test]

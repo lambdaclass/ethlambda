@@ -28,6 +28,7 @@ pub mod aggregation;
 pub mod aggregation_selection;
 pub mod attestation;
 pub mod beacon_node;
+pub mod bls_credentials;
 pub mod builder_config;
 pub mod chain_check;
 pub mod client_health;
@@ -1119,6 +1120,20 @@ where
                     );
                 }
             }
+
+            // The slashing-protection record's logs folded into its rows and
+            // its write-ahead log checkpointed, about once an epoch: here,
+            // with the slot's duties done, so the fold delays no signature.
+            // A fold that fails costs nothing but a longer write-ahead log:
+            // every write is already durable, and a start reads the logs.
+            if !shutdown.is_cancelled() {
+                let compacted =
+                    slashing_protection::blocking(&protection, |record| record.compact_if_due())
+                        .await;
+                let _ = compacted.inspect_err(|err| {
+                    warn!(%err, "Could not fold the slashing-protection record's write-ahead log")
+                });
+            }
         }
     };
 
@@ -1197,6 +1212,20 @@ where
         &tasks,
     )
     .await;
+    // With the duties and the keymanager stopped, nothing records anything
+    // more: close the record, folding its logs and leaving it a single file.
+    // Every write after this is refused. A record already unusable has been
+    // reported; it is closed when the last handle to it drops.
+    let closed = slashing_protection::blocking(&protection, |record| record.close()).await;
+    if let Err(err) = closed
+        && !matches!(err, Error::SlashingProtectionUnusable { .. })
+    {
+        warn!(
+            %err,
+            "Could not close the slashing-protection record cleanly; the next start recovers it \
+             from its write-ahead log"
+        );
+    }
     // Whatever stopped the client, the check and the probe stop with it rather
     // than polling the beacon node for a runtime that outlives `run`.
     if let Some(check) = check {
@@ -1874,8 +1903,9 @@ async fn beside_slot_duties<T>(
 /// leaves owing for [`send_owed`].
 ///
 /// One that got through marks `epoch` refreshed and replaces the validators
-/// whose preparations are re-sent every slot. One that failed leaves both as
-/// they were, so the held schedule stays in use and the next slot tries again.
+/// whose preparations are re-sent every slot, warning first about any it is
+/// the first to find on BLS withdrawal credentials (see [`bls_credentials`]).
+/// One that failed leaves both as they were, so the held schedule stays in use and the next slot tries again.
 /// Only a failure that will not fix itself is returned, to stop the client.
 ///
 /// `node_syncing` is set by a refresh that found the node syncing or
@@ -1892,6 +1922,11 @@ fn settle_refresh(
     match outcome {
         Ok(mut refreshed) => {
             *last_epoch = Some(epoch);
+            // Against what the last refresh that got through resolved, so a
+            // key is warned about once while it stays loaded, and an
+            // abandoned refresh, which never reaches here, warns about
+            // nothing. See `bls_credentials`.
+            bls_credentials::warn_newly_found(resolved, &refreshed.resolved);
             *resolved = Arc::new(std::mem::take(&mut refreshed.resolved));
             *node_syncing = false;
             Ok(Some(refreshed))
@@ -2603,12 +2638,14 @@ mod tests {
                 pubkey: pubkey(1),
                 status: "active_ongoing".to_string(),
                 slashed: false,
+                withdrawal_prefix: None,
             },
             ValidatorEntry {
                 index: 22,
                 pubkey: pubkey(2),
                 status: "active_ongoing".to_string(),
                 slashed: false,
+                withdrawal_prefix: None,
             },
         ];
         node
@@ -2971,12 +3008,14 @@ mod tests {
             pubkey: pubkey(3),
             status: "pending_queued".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         });
         node.validators.push(ValidatorEntry {
             index: 44,
             pubkey: pubkey(4),
             status: "withdrawal_done".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         });
         // Exiting is still active: the relay loads validators with
         // `status=active,pending`, which takes it in. So is slashed, but
@@ -2986,12 +3025,14 @@ mod tests {
             pubkey: pubkey(5),
             status: "active_exiting".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         });
         node.validators.push(ValidatorEntry {
             index: 66,
             pubkey: pubkey(6),
             status: "active_slashed".to_string(),
             slashed: true,
+            withdrawal_prefix: None,
         });
         let node = Arc::new(node);
         let mut duties = DutiesService::new(node.clone(), Vec::new());

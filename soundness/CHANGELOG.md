@@ -46,8 +46,303 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 - `soundness-registry check-roadmap`: 36 invariants match; `check-changelog`
   for S0, S1 and S2: the tables match the registry's 14, 8 and 14 enforced
   invariants.
+- After merging `main` with `DA-004`, `EVENT-001`, `STORE-003` and `SYNC-002`,
+  the `soundness/` tests pass: every one of the 350 planted patches is
+  registered once and still applies. The roadmap matches the 40 invariants, and
+  the changelog's tables match the 14, 9 and 17 of S0, S1 and S2. The registered
+  tests and the planted patches were not run again on the merged tree.
 - `./soundness/verify.sh --full` has not been recorded with `POOL-001` in the
   registry; the last full run is the one at `1b39b5cf` below.
+
+## S1, S2 — four invariants enforced together
+
+`DA-004` (S1), `EVENT-001`, `STORE-003` and `SYNC-002` (S2) are described one by
+one in the four sections below. This is the evidence for the registry that holds
+all of them: 39 enforced invariants, 14 in S0, 9 in S1 and 16 in S2.
+
+- Lean prunes its states behind the finalized checkpoint the justified block's
+  state records, so `finality_never_prunes_the_genesis_block_or_state`
+  (`STORE-001`) moves the justified checkpoint along with the finalized one.
+  Left behind, it would keep the prune under test from running.
+
+### Evidence
+
+- `./soundness/planted/run.sh`, given the 50 patches of the four invariants, the
+  17 of `DA-003`, the 7 `net-004-column-root-*` ones, the 3 of `STORE-001`,
+  `fc-001-speculation-skips-the-check` and the two of `PEER-006` refreshed for
+  the lines around them (`peer-006-counted-before-its-status`,
+  `peer-006-counted-under-a-past-digest`): 80 of 80 killed, each with its
+  expected test, after a baseline of 451 registered tests passed.
+- `./soundness/verify.sh --structural` passes: every one of the 339 planted
+  patches is registered once and still applies, the roadmap matches the 39
+  invariants, and the changelog's tables match the 14, 9 and 16 of S0, S1 and
+  S2.
+- `./soundness/verify.sh --full` has not been recorded with all 39 in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
+## S1 — combined column requests
+
+`DA-004` joins S1. Its row is in the `S1 invariants` table under "S1 — peer
+lifecycle, connection admission and custody fairness".
+
+- What one step asks of one custodian, for however many blocks, goes out as one
+  `DataColumnsByRoot` request, where it was one request per block. The
+  once-a-slot re-ask of held blocks and envelopes, a replay's re-ask of its
+  contested keys, and the retries due after one backoff are each one message to
+  the P2P actor.
+- A request names each block once, 128 blocks and 128 sidecars at most. Asks of
+  one step about one block are merged before they are planned, and a column
+  named twice is asked for once.
+- An answer is judged whole, then split by block before it is checked. A
+  refused answer, a failure, an error response or a timeout fails every block
+  the request named, and otherwise each block is settled on its own share.
+- A request that never went out is undone: its columns, the lookup's one ask
+  beyond a peer's custody and the peer's turn. A lookup left with nothing on
+  the wire ends.
+- Three `NET-004` patches (`column-root-answer-filtered-before-it-is-judged`,
+  `column-root-other-block-taken`, `column-root-refused-answer-spares-its-sender`)
+  were rewritten against the code that judges an answer about several blocks.
+  What each plants, and the test it must fail, are unchanged.
+
+### Evidence
+
+- The 29 tests registered for `DA-004` pass by exact name.
+- `./soundness/planted/run.sh` on its 22 patches, the 17 of `DA-003` and the 7
+  `net-004-column-root-*` ones, the 3 rewritten ones included: 46 of 46
+  killed.
+- Two `PEER-003` tests, `a_disconnect_that_comes_late_spares_the_peer_that_came_back`
+  and `a_request_that_comes_late_is_not_sent_to_the_peer_that_came_back`, fail
+  now and then on macOS, before this change as after it: each dials a loopback
+  peer again right after a close, the dial can fail with `Address already in
+  use`, and nothing in the test dials once more. A planted run whose baseline
+  meets it stops there and has to be started again; it was, for this one.
+
+### Remaining limitations
+
+- `DA-004`: a retry due after its lookup's checks finish goes out on its own,
+  since each block's checks finish on their own, so blocks answered together
+  are not always asked again together. A peer that answers one block of a
+  request and never the rest is held to it only by the strikes of `DA-003`. The
+  bound on sidecars is this node's own, well under the specification's: it
+  keeps an answer within one response timeout, and nothing measures whether a
+  slow peer still meets it.
+
+## S2 — heads announced before `forkchoiceUpdated` answers
+
+`EVENT-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- A head whose payload the execution client already answered `VALID` for is
+  announced before `forkchoiceUpdated` is sent, provided no payload below it,
+  nor the finalized block's record, is still waiting for a verdict. Any other
+  head waits for the answer, as every head did before.
+- `head_v2` is sent again when a gloas head announced with its payload loses it,
+  and not only when the payload arrives.
+
+7 tests, four patches.
+
+### Evidence
+
+- The 7 tests registered for `EVENT-001`, all in `ethlambda-blockchain`, pass by
+  exact name.
+- `soundness/planted/run.sh`, given the four `EVENT-001` patches, killed 4 of 4,
+  each with its expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `event-001-announced-with-ancestors-undecided.patch` | `events::tests::a_head_is_validated_only_with_nothing_below_it_undecided` |
+| `event-001-announced-without-a-verdict.patch` | `tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated` |
+| `event-001-lost-payload-not-reported.patch` | `events::tests::a_full_head_that_lost_its_payload_is_reported_empty` |
+| `event-001-validated-head-waits.patch` | `tests::a_validated_head_is_announced_before_forkchoice_updated_answers` |
+
+## S2 — known blocks found without a disk read
+
+`STORE-003` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- Import asks whether it already holds a block's post-state by slot and root, so
+  a new block is answered from the state tables' keys. The block's own row,
+  keyed by root alone, is read only when a state row exists.
+
+4 tests, three patches.
+
+### Evidence
+
+- The 4 tests registered for `STORE-003`, all in `ethlambda-storage`, pass by
+  exact name.
+- `soundness/planted/run.sh`, given the three `STORE-003` patches and
+  `fc-001-speculation-skips-the-check.patch`, killed 4 of 4, each with its
+  expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `store-003-block-row-not-consulted.patch` | `store::tests::has_state_at_finds_a_stored_state_only_at_its_blocks_slot` |
+| `store-003-block-row-read-first.patch` | `store::tests::has_state_at_never_looks_up_the_block_row_of_an_absent_state` |
+| `store-003-write-buffer-not-consulted.patch` | `store::tests::has_state_at_agrees_with_has_state` |
+
+- `fc-001-speculation-skips-the-check.patch` was refreshed for the lines around
+  it, planting the same bug.
+
+## S2 — Anchor pairing and finalized state export
+
+`SYNC-002` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- Checkpoint sync's `verify_beacon_anchor_pairing` read the header's
+  `state_root` whenever it was not zero, and filled a zero one in with the
+  state's own root, whatever the two slots. It now follows the slots. At the
+  block's own slot the root is recomputed from the state with that field
+  zeroed, so a block's authentic root cached in the header no longer vouches
+  for a state whose other fields were changed. Past it the historical root is
+  used unchanged and a zero one is refused. A header ahead of its state is
+  refused here too, not only by `verify_beacon_checkpoint_state`, which runs
+  before it.
+- `get_forkchoice_store` already recomputed the root at the block's own slot,
+  but took a state past its block with a zero header root, and a header ahead
+  of its state, as long as the block committed to that same header. Both are a
+  `SpecAssert` naming the condition.
+- Both checks refused every pair whose forks differ. When the slots from a
+  fork's activation epoch on are empty, the finalized state has been upgraded
+  and its latest block is still on the older fork, so a node could not
+  checkpoint-sync there. `verify_anchor_forks`, which both now call, accepts
+  such a pair when the state is past the block, its fork is the later one, and
+  the schedule gives each slot the fork found there. The anchor's fork-choice
+  records follow the block's fork, not the state's.
+- `get_forkchoice_store` panicked on a lean state with a lean block. A lean
+  state or block is a `SpecAssert` there, and an `AnchorForkMismatch` in
+  checkpoint sync.
+- `get_forkchoice_store` wrote the anchor in seven commits, eight for a gloas
+  one, the state's on the writer thread, and panicked when one failed, so a
+  crash or a full disk could leave metadata naming a head with no block or
+  state. `Store::init_beacon_anchor` writes everything in one batch, the delete
+  of a diff an earlier chain left under the anchor state's key included, and a
+  write the backend refuses is `Error::Storage`, which startup reports as
+  `CheckpointSyncError::AnchorWrite` rather than as a mismatched pair.
+- `get_forkchoice_store` saturated a clock that does not fit in milliseconds,
+  and `Config::genesis_time_ms` wrapped a genesis that does not (or panicked,
+  where overflow checks are on). Both are an `ArithmeticOverflow`, returned
+  before anything is written, and `genesis_time_ms` saturates. Startup reports
+  it as `CheckpointSyncError::AnchorClockOverflow`, naming what overflowed.
+- `GET /lean/v0/states/finalized` zeroed `latest_block_header.state_root`
+  whatever the state's slot. Past the block's slot that root is part of the
+  state, so what was served merkleized to another root than the state's. It is
+  cleared only when `state.slot == state.latest_block_header.slot`. A state
+  whose header is ahead of it, or that is past its block with a zero root, is a
+  `500`.
+- The same route panicked when the store held no state for the finalized
+  checkpoint, failed to read the checkpoint or the state, or held a state that
+  is not lean's. The first is a `404`, the others a `500`, logged.
+- `anchor_pair_is_consistent`, which holds a lean anchor to its block in
+  checkpoint sync, in the Hive test driver and in `Store::get_forkchoice_store`,
+  did not look at the state's slot. A state past its block whose header never got
+  the block's root paired with a block that committed to the advanced state. It
+  requires `state.slot == block.slot`.
+- Rebuilding a lean state from its diffs trusted the rows. `base_root` links
+  that form a cycle were followed until memory ran out, a diff whose slot did
+  not advance, or was far ahead, panicked, and one naming an older ancestor than
+  its block's parent, or another slot than its block's, rebuilt a state the
+  chain never had. `reconstruct_state` reads each block's header once and
+  requires it to hash to the root it is kept under, a diff to have its slot and
+  its `parent_root`, a snapshot under a diff to have its slot, each hop to go
+  down in slot, and none to be more than `HISTORICAL_ROOTS_LIMIT` slots before
+  the target. The first of those alone refuses a cycle, and a header damaged in a
+  field no diff repeats, such as its `body_root`. It keeps the slot and base root
+  of the diffs before the target's, not their justification fields.
+  `state_diff::reconstruct` returns an error for a slot that does not advance
+  and for a history longer than the limit, before growing it. They are
+  `Error::CorruptState`, as is a header on the way that does not decode.
+- A lean snapshot was taken for its block's state whatever block it was of, read
+  directly or as the base of a diff, so another block's stored under the
+  finalized block's key was served as the finalized state, and an older block's
+  state advanced to the base's slot gave a history the chain never had.
+  `rebuild_state`, before the state is cached or returned, and
+  `reconstruct_state` both require every field of the snapshot's
+  `latest_block_header` to be the header stored for the block, a zero
+  `state_root` at the block's own slot aside, and are `Error::CorruptState`
+  otherwise. With no diff over it the state can be past its block, as an anchor
+  state can, but not with a zero root, and never before it. A lean header that
+  does not decode is `Error::CorruptState` there too, no longer a failed read, and
+  so is one that does not hash to its root.
+- A lean snapshot read back with a zero `state_root` in its header at its block's
+  own slot was handed on like that. The next child's diff is based on the root
+  that header hashes to, which was then not the block's, and the state writer
+  panicked on the child's history. The snapshot now has to hash to the
+  `state_root` of the header stored for its block, and gets it before it is cached
+  or returned. No block with a state has a zero `state_root`, so a snapshot under
+  a stored header with one is `Error::CorruptState`. The export clears the root
+  again at the block's own slot, so what is served is unchanged.
+- A diff under such a header was still rebuilt and served. It is
+  `Error::CorruptState` too, for the target and for every block on the way to the
+  snapshot. The header alone is not refused: one of a block waiting for its
+  parent is what a peer sent, and an error there would reach the attestation
+  checks, which expect a target's state to read, where `None` is a vote refused.
+- The state writer panicked on the first child of a lean state past its own
+  block. The child's history grows from that block's slot, and
+  `StateDiff::from_states` measures it from the state's. `plan_lean_state_write`
+  writes that child as a snapshot with no diff.
+- A test group's `target` may be `bin:<name>`, for the unit tests of a binary
+  target: `ethlambda` has no library, so its tests could not be registered.
+  The registry crate refuses a `bin:` or `test:` name that is empty, starts
+  with `-`, or holds anything but ASCII letters, digits, `_` and `-`. The drift
+  guard finds the binary's crate root from the crate's `Cargo.toml` as cargo
+  does, a `path` spelled `./src/main.rs` included, and refuses one that is not
+  there or that leaves the package. It looks for the tests only in the files the
+  root's `mod` declarations reach, so a test in a library's module beside the
+  binary, which `--bin` never runs, does not count as the binary's. The shell
+  that runs a group passes its arguments as an array, quoted.
+- A `lib` target is found the same way, from the `[lib]` table or `src/lib.rs`,
+  and refused for a package with no library. It used to stand for every file
+  under `src`, so a `lib` group on `ethlambda`, or one naming a test in the
+  package's binary or in a file no module declares, passed the guard.
+- The walk along `mod` declarations passes over the tokens of a macro, so
+  `stringify!(mod name;)` declares nothing, and takes the `path` of an inline
+  module for the directory its own modules are in. A module named by a raw
+  identifier has its files under the bare name, and in its tests' names keeps the
+  `r#` only in front of one of Rust 2024's strict or reserved keywords, as the
+  test harness prints them. Two files that would each define one binary are
+  refused for that binary alone.
+- The guard looks for a registered test among the same tokens, in the inline
+  modules its name gives and no others. It used to read lines, so a `mod` and a
+  `#[test]` function inside a `stringify!` or a string literal of several lines
+  passed for a test, and it asked for the modules and the function apart, so a
+  test in a sibling module, or in a module of the same names nested otherwise,
+  passed for one that was gone.
+- Both walks take a `mod` for one only where a module's items are, so a module in
+  the body of a function neither declares a file nor holds a registered test,
+  and a `#[path]` on it is not the next module's. Both pass over an attribute
+  whole, `#[...]` or `#![...]`, so a `mod` or a `#[test]` function among the
+  tokens of a `cfg_attr` is not one either.
+
+Fifty-four tests, twenty-one patches.
+
+### Remaining limitations
+
+- Past its block's slot an anchor state is tied to the block by its header
+  alone: the block commits to its own post-state, not to the state some empty
+  slots later, so nothing here checks the advanced state's other fields. They
+  rest on the checkpoint provider, as the choice of anchor does
+  (`docs/checkpoint_sync.md`, "Trust model").
+- `Store::init_store` on lean takes an anchor state to be at its block's own
+  slot, and recomputes the header's `state_root` from the state whatever its
+  slot. `anchor_pair_is_consistent` refuses any other state before it gets
+  there, but `Store::from_anchor_state`, which the node calls with a genesis
+  state, has no block to ask about: a state past its block panics there on its
+  historical root, and with a zero root has the advanced state's own filled in.
+  Lean's finalized state is its finalized block's post-state, at that slot.
+- A lean state read back is hashed against its block's `state_root` only when it
+  is a snapshot whose header has a zero one. A snapshot with the root filled in,
+  or a diff, that is damaged in a field its block's header does not repeat (a
+  checkpoint, the justification fields) and still decodes is taken as it is.
+- The beacon walk back to a snapshot (`reconstruct_beacon_state_bytes`,
+  `nearest_snapshot_root`) follows its frames' `base_root` links without asking
+  that they go down in slot, so rows damaged into a cycle would still be
+  followed for ever there.
+- `GET /lean/v0/blocks/finalized` and `GET /lean/v0/checkpoints/justified`
+  still expect their checkpoint to read, and the first a lean block, and panic
+  otherwise.
+- `GET /eth/v2/debug/beacon/states/{state_id}`, the route beacon checkpoint
+  sync reads, is not covered here: it exports every state through
+  `BeaconState::to_canonical`, which clears the root on the same condition.
 
 ## S2 — attester slashings disabled from gloas
 
@@ -1113,6 +1408,7 @@ The changed crates' own tests and lints at `0d0af9cc`, each exit 0:
 | `PEER-006` | Beacon | The subnet hunt and the ranking counted a peer on every subnet its `attnets` named, in its record or its `MetaData`, whether or not it had joined any, so three peers claiming every subnet ended the search. | Coverage is the topics gossipsub reports each peer joining and leaving, kept per peer and digest, and counted only for peers whose last accepted `Status` is on the digest asked about, which is the wall clock's and not the one this node's topics are on. Attestation, sync committee and column subnets are kept apart, a topic name is accepted only in its one spelling, for a subnet that exists, under a scheduled digest, and a switch counts what was joined under the new digest ahead of it. The target stays 3. Lean has only records to go by and is unchanged. |
 | `PEER-007` | Beacon | Every start of `ethlambda beacon` served `MetaData` `seq_number` 0, below the number Prysm peers held from before the restart, and Prysm disconnects a node after five such pings (one Prysm node did so about 650 times in 3 hours on a devnet). The first fix recorded the number, but read an unreadable or corrupt record as nothing recorded, served 0 and wrote it over the record, so every later start began low too. | The number is recorded in the `Metadata` row `p2p_metadata_seq_number`. A start serves 0 with no row and one past the row otherwise, staying at `u64::MAX` with a warning rather than wrapping, and `P2P::spawn` resumes and records it before discovery or the swarm starts. A digest switch, a `syncnets` change and a validator custody raise record their bump before it is served; a failed runtime write is logged and the number served anyway. `Store::raise_p2p_metadata_seq_number` never lowers the row and never writes over one that does not decode. A row that cannot be read or does not decode, or a failed startup write, is `SpawnError::MetadataSeqNumber`: the node does not start, and the row is left as it was. |
 | `DA-003` | Beacon | Custodians with the same load were ordered by peer id, so one of them was asked for every block, and a peer could grind an id to be it. A custodian that kept answering with nothing was asked first again for the next block. The dial loop counted every peer whose custody group count covered a column, so ten claiming all 128 ended the search with nobody to ask. | The custodian asked longest ago goes first, reconnecting or not, ties broken by a hash keyed per process and block; within a lookup one not asked yet goes before one that missed a column, and one whose `Status` starts after the block goes behind the others. A `Status` is taken at its word about where its columns start, past its head and the current slot too, as this node's own lies after its custody grew across a restart: an empty answer for an earlier block is not held against it, and it is asked for one after the others. The same goes for a peer whose custody is not known, asked for a column no known custodian covers: one whose `Status` starts after the block, or after the first slot of a range, is asked only when no other such peer can be. Three distinct blocks answered empty within 120 s put that column of that peer behind the others for 60 s, the only custodian still being asked. Both the empty answers and the cooldown outlive the connection, at most 4,096 of each. An answer counts only from a known custodian, over a held connection, for the current lookup, for a block older than the previous slot that its `Status` claims to serve, and not when it ended in an error chunk, which now makes a column or envelope answer an error as it does a block answer. A custodian counts towards the target of 10 with a `Status` on this fork, the column's topic joined or the column delivered during this stay, by root or by range and whichever of its transports the answer came over, and neither a cooldown on it nor a disconnect under way, nor a start past the next slot: a peer whose `Status` names the last slot there is serves nothing to come, and would otherwise fill a target for good. A `metadata/3` answer replaces the record's count and a record never replaces it. |
+| `DA-004` | Beacon | Each block's columns were asked for in requests of their own, so with several blocks held one custodian got a request per block every slot, past the two it takes at once. Asking for them together would have let one block's column answer for another's, since the checks report by column index alone. | One request a custodian for every block of a step, each block named once, 128 blocks and 128 sidecars at most, a larger ask on its own. Requests of one step for one block are merged before it is planned, and a column named twice is asked for once. The answer is judged whole, so a sidecar of a block or column not asked for, a repeat or one too many fails every block named, and is then split by block, each share checked and settled on its own: a block the checks refuse leaves the others as they were, and one left out is an empty answer of its own, a strike like any other. A failure, a timeout or an error response fails every block named whose lookup still waits on it. Blocks settled together are asked again together after the same backoff, and one whose lookup ended or was replaced is passed over. A request that never went out leaves its columns, its ask beyond custody and its peer's turn as they were, ends a lookup with nothing else on the wire, and touches no lookup that came after. |
 
 ### Evidence
 
@@ -1453,6 +1749,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
 | `NET-005` | Shared | Requests went to libp2p as they were asked for, with no count of what a peer already had open. The specification allows two concurrent requests per protocol ID, and a responder may penalise a third: Lighthouse refuses it with `RateLimited` and lowers the requester's score until it disconnects and bans it. One data column lookup per held block, all to the same custodian, passes that limit in ordinary operation. | At most two requests open per peer and beacon protocol, versions counted together, on every path that asks; lean's protocols are uncapped. The rest wait oldest first, at most 256 per peer and protocol and no longer than the protocol's response timeout, and each ends exactly once under the id its caller was given. A place frees once per request, and only for a request of the present stay. |
 | `FC-001` | Beacon | EIP-8560 disables attester slashings from the gloas fork, and one reaches a node by seven paths: block import and its speculative transition, block gossip, the publish route, block production, the slashing topic, the Beacon API's pool route and the chain actor's own queue. A path that misses the rule imports, relays or proposes a block its peers refuse. A clock read without the gossip disparity, or before genesis, starts the rule at another moment than the network does. | From `GLOAS_FORK_EPOCH` a block carrying an attester slashing is refused by import, speculation, gossip and the publish route, judged by its own slot's epoch, and produced blocks carry none. A standalone slashing is ignored from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before the fork, never before genesis, without reaching the pool, a peer or fork choice. Pre-gloas blocks are unaffected, and `--disable-eip-8560` turns all of it off. |
+| `SYNC-002` | Shared | `verify_beacon_anchor_pairing` trusted any non-zero `state_root` in the state's `latest_block_header` and filled a zero one in with the state's own root, whatever the slots, so a same-slot state with changed fields passed beside the genuine block when its header cached that block's root, and a state past its block with an unfilled header passed beside a block committing to it. `get_forkchoice_store` took a zero historical root, and a header ahead of its state, when the block committed to that header. Both refused the genuine pair of a fork's empty first slot, whose state is on the new fork and block on the old one, and `get_forkchoice_store` panicked on a lean pair. It wrote the anchor in seven commits or more, panicking when one failed, and saturated a clock past the millisecond range. `GET /lean/v0/states/finalized` zeroed the header's root whatever the state's slot, so a state past its block was served with its historical root gone, and panicked on a finalized state that was missing, unreadable or not lean's. The lean rebuild from diffs followed cyclic links for ever, rebuilt a state from a diff that names another base or slot than its block's header, and panicked on a slot that did not advance or outgrew the history's limit; another block's snapshot was served as the finalized block's state, or taken for the base of its diffs, a damaged block header was taken for the block's, and a snapshot with no root in its header was handed on without it, over which the state writer panicked on the next child, as it did on the first child of a state past its block. A state was rebuilt from a diff under a header with a zero `state_root`. `anchor_pair_is_consistent` paired a lean state past its block with a block committing to that state | Both beacon checks recompute the root at the block's own slot from the state with the field zeroed, use the historical root past it, and refuse a zero historical root (checked with a block committing to zero in both, and to the state's own root in the pairing check) and a header ahead of its state. A same-slot state caching its real root is accepted, and the store keeps the recomputed one. A phase0 block at the last slot of epoch 0 pairs with the altair state at the first of epoch 1 when the schedule activates altair there, and with none of three other schedules; a fulu block under a gloas state gets no gloas records; two forks at one slot, and a lean state or block, are refused. Times past `u64::MAX` milliseconds are refused with nothing written, up to the last that fits. The anchor goes in as one commit, holding row for row what the separate writers put down, and with the backend refusing the batch, the write to any one of its seven tables, the delete of a stale diff or the commit, the error is returned and the rows there before are there unchanged, with none added. The lean export clears the root only when `state.slot == state.latest_block_header.slot` and serves a state advanced by `process_slots` byte for byte as stored, its historical root distinct from its own; a missing finalized state is a `404`, and a checkpoint or state row that does not decode, a state that is not lean's, a header ahead of its state, a zero root past the block, a diff that skips its block's parent, one at another slot than its block's, a block at an impossible slot, a header whose `body_root` changed (the finalized block's or its parent's), a cycle of one or two and the sound snapshot of the block one slot later, or of a sibling at the same slot, are each a `500`, the last two on a second request too. A diff over an older block's state advanced to its base's slot is refused, and a snapshot whose header differs from the stored one in any one field is refused at and past the block's slot, as every snapshot is before it. A zero `state_root` is taken at that slot alone and in the state the block commits to, and a child is written and read back over such a snapshot. The child at slot 6 of a block at slot 3, over that block's state advanced to slot 4 and read from cold, is written as a snapshot with no diff, its own child at slot 7 as a diff, and both read back whole. A diff under a header with a zero `state_root` is refused, the target's own or its parent's, while the same header with no state row is a block with no state. What is refused is not cached. A lean state one slot before its block, or one or four past it, is not paired with a block that commits to it |
+| `STORE-003` | Shared | Import asked whether it already held a block's post-state by looking up the block's row first, by root alone. For a new block no row exists, and finding that out read a data block from disk on every import. | The state tables are asked by slot and root, and a block with no state is answered without looking up its row. The answer is the same wherever a state can be, a state on disk counts only at its block's own slot, and a failed read is an error. |
+| `EVENT-001` | Beacon | A head's events waited for the `forkchoiceUpdated` answer even when its payload was already `VALID`. Sent before the answer on that payload's verdict alone, they can report the head or the finalized block optimistic for good, or not optimistic when nothing vouched for it, and a gloas head whose payload was then refused stayed announced as full. | A head is announced early only when its payload is `VALID` on record and nothing else the store tracks, the finalized block's record included, is waiting for a verdict. Any other waits for the answer. A gloas head that gains or loses its payload gets another `head_v2`. |
 | `POOL-001` | Beacon | The pool aggregated every bucket it held from its votes' bytes at each block request, credited and unincludable ones included. Keeping a running sum instead lets one wrong addition (a repeated vote, a signature that was never verified, one that cancels another) make every later aggregate of that bucket invalid, and a remembered sum can be served with bits it does not carry. | Only signatures a pairing or subgroup check passed join a sum, each once and with its own vote, and an aggregate equals one made from scratch over the votes its bits name. Votes a block cannot include, or that the chain already credited, are left out before any aggregation and stay pooled. |
 
 ### Evidence

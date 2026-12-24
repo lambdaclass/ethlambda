@@ -26,7 +26,7 @@ path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
-toml = "0.8.23"
+toml = "1.1.3"
 
 # The root's `release-fast`, which `verify.sh` runs this crate under.
 [profile.release-fast]

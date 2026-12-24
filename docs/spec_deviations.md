@@ -163,14 +163,31 @@ anything that does not advance past them.
 - **ethlambda:** the minimal rule. An attestation is signed only if its target
   is above the recorded target and its source is not below the recorded source;
   a block only if its slot is above the recorded slot. The record is
-  `<validators-dir>/slashing_protection.json`, an EIP-3076 version 5 minimal
-  interchange naming the chain's `genesis_validators_root`. It is written to a
-  temporary file, flushed, renamed into place and the directory flushed, all
-  before the signature exists, and a write that fails leaves the message
-  unsigned. A file that is empty, malformed, of another version or for another
-  chain stops the client at startup rather than being read as "nothing
-  signed". An exclusive `flock` on the validators directory itself, the one
-  inode nothing replaces or deletes, keeps a second process away from it. See
+  `<validators-dir>/slashing_protection.sqlite`, a SQLite database holding each
+  validator's three watermarks (`validators`, `watermarks`, joined by the
+  `validator_watermarks` view) and the chain's `genesis_validators_root`;
+  import and export speak EIP-3076 version 5. While the client runs the
+  database is in WAL mode (exclusive locking, `synchronous = FULL`, and
+  `fullfsync` on macOS): each write is one commit to the write-ahead log,
+  flushed before the signature exists, an attestation batch as one
+  `attestation_log` row naming the validators it raised and a block as one
+  `block_log` row, and a write that fails leaves the message unsigned. A start
+  reads every watermark with the logs replayed on top; about once an epoch the
+  logs are folded into the watermarks, off the signing path. A clean stop
+  folds them and leaves `slashing_protection.sqlite` alone, in rollback mode;
+  after a crash `slashing_protection.sqlite-wal` is beside it, holds the latest
+  commits, and must be kept and backed up with it. A database that is empty,
+  that this client did not create, of another schema version, that fails
+  SQLite's `quick_check`, whose rows or log rows name validators that do not
+  exist or a source at or past its target, that is for another chain, or that
+  is in WAL mode without its `-wal` and was not shut down cleanly (a copy
+  taken without the write-ahead log) stops the client at startup rather than
+  being read as "nothing signed", or as older than it is. An exclusive `flock`
+  on the validators directory itself,
+  the one inode nothing replaces or deletes, keeps a second process away from
+  it. Up to v3.0.0-rc.4 the record was `slashing_protection.json`, an EIP-3076
+  minimal interchange; the first start of a later release moves it into the
+  database and leaves in its place a marker those releases refuse. See
   `crate::slashing_protection`.
 - **What the strictness costs:** a byte-identical re-sign is refused. A client
   that recorded an attestation, crashed before publishing it, and restarted
@@ -188,22 +205,21 @@ anything that does not advance past them.
   beacon node, the same trust every attestation already places in it; the
   symptom is the `SourceRegressed` refusal in the log and a non-zero
   `attestations_refused_total`. There is no tool that lowers a watermark, by
-  design: stop the client, edit `slashing_protection.json` by hand, and start
-  it again. Lowering a watermark is only safe for a key that has not signed
+  design: stop the client cleanly, so the logs are folded and the database is
+  a single file, lower it with the `sqlite3` shell (`UPDATE watermarks SET
+  source_epoch = ..., target_epoch = ... WHERE validator_id = (SELECT id FROM
+  validators WHERE pubkey = x'...');`), and start it again. Lowering a watermark is only safe for a key that has not signed
   past the value written. The same holds for a clock that jumps forward: the
   target is pinned to the slot the local clock asked for, so a beacon node
   that answers for a slot far ahead lets the record run ahead of the chain.
   A bound against the clock would be circular; the guard would be the beacon
   node's own view of the head, which nothing here checks the clock against
   yet.
-- **No checksum, and rewritten minimal at every start:** the record is an
-  EIP-3076 minimal interchange and nothing more, by design: readable by other
-  tools and editable by the operator, which the hand edit above relies on. A
-  checksum or a generation counter would make it this client's private format
-  and refuse that edit, to guard against a flipped digit that still parses,
-  which the disk's and the filesystem's own integrity checks are there for.
-  Every start rewrites the file in the minimal shape, so signing roots and
-  extra entries dropped in by hand collapse to their maxima.
+- **No checksum of the watermarks:** SQLite's `quick_check` at every start
+  finds a damaged database's structure, not a flipped digit inside a row that
+  still reads; the disk's and the filesystem's own integrity checks are there
+  for that. A checksum of our own would refuse the hand edit above. The
+  database is plain SQLite, readable by any SQLite tool.
 - **Keys with no record:** refused at startup. `--init-slashing-protection`
   registers them as never having signed, and a key imported through the
   keymanager API with no history is registered the same way before it is
@@ -507,15 +523,32 @@ from the Beacon API, and no other way.
 
 ## `payload_present` is judged by the envelope's arrival time
 
-- **The specification:** a PTC member sets `payload_present` when it has
-  received the block's envelope by `get_payload_due_ms()` into the slot.
+- **The specification:** a PTC member sets `payload_present` when an envelope
+  for the block was seen before `get_payload_due_ms()` into the slot. It need
+  not check the payload's full validity, but the envelope must pass the
+  networking specification's checks.
 - **ethlambda:** `GET payload_attestation_data` compares the time the envelope
-  reached the node (`Store::beacon_envelope_seen_ms`, recorded by the chain
-  actor from the arrival time of the envelope, not the time it finished
-  verifying; the earliest arrival wins) with the slot's start plus
-  `get_payload_due_ms()`. An envelope held for its block or columns is
-  therefore judged by when it came, as the rule intends. The record lives in
-  memory only, pruned with the execution block hash cache.
+  reached the node (`Store::beacon_envelope_seen_ms`) with the slot's start
+  plus `get_payload_due_ms()` (`fork_choice::payload_due_ms_since_genesis`).
+  The chain actor records that time once the envelope's block is imported and
+  the envelope passes the gossip rules: it matches the bid, the builder signed
+  it, it fits the block's post-state, it carries no more transactions than the
+  parent payload's gas limit allows, and its payload hashes to its block hash
+  (recomputed by the node, since gossip validation queues an envelope whose
+  block it cannot judge yet before reaching these). That is where it parks for
+  its sampled columns, or else just before the execution client is asked about
+  it. Neither the columns (`blob_data_available` reports those) nor the
+  client's verdict holds the record back. An envelope that came before its
+  block is recorded when the block imports, still from its own arrival; held
+  copies are tried earliest first, and the earliest recorded arrival wins.
+  - An `INVALID` verdict after the record leaves it standing: the payload's
+    execution validity is not the committee's question. So does
+    `INVALID_BLOCK_HASH`: the node recomputed the block hash before recording,
+    so that answer is the client disagreeing with the gossip rule.
+  - Only an arrival before the deadline is recorded, since a later one answers
+    `false` as no record does. Range sync's envelopes skip the checks.
+  - The record lives in memory only, pruned with the execution block hash
+    cache.
 - **Consequence:** a restart forgets it. Only the slot in flight can be wrong
   (a member asked after a restart answers `payload_present = false` for an
   envelope that arrived before it), and the next slot's record starts fresh.
@@ -542,9 +575,9 @@ when the head lags a period boundary, from a copy advanced across it.
 `Store::update_checkpoints` is its only writer. That writer computes its delta
 by walking from the old head to the new one (`block_root_index_changes`,
 `crates/storage/src/store.rs`) and returns early when the two are the same
-root, which is exactly the situation at bootstrap: `Store::init_beacon` seeds
-`KEY_HEAD` with the anchor. `Store::index_beacon_anchor` writes the anchor's
-row at bootstrap now, but a directory bootstrapped before it existed has none.
+root, which is exactly the situation at bootstrap: `Store::init_beacon_anchor`
+seeds `KEY_HEAD` with the anchor. It writes the anchor's row as well now, but a
+directory bootstrapped by a build from before that has none.
 
 That slot is the one `checkpoint_sync.rs` asks a peer for immediately after
 reading that peer's finalized state, so a `404` there would make this node
@@ -1061,6 +1094,20 @@ contributions only.
   optimistic block (`require_validated` in `crates/net/rpc/src/beacon/ptc.rs`),
   so this matters against other implementations. A node that turns optimistic
   between its probe and the vote is not caught by the client.
+
+## The keymanager API keeps a deleted keystore's files
+
+- **The specification:** `DELETE /eth/v1/keystores` in the
+  [keymanager API](https://github.com/ethereum/keymanager-APIs) deletes the
+  keys it names from the client's storage.
+- **ethlambda:** the key is dropped from the running client and from
+  `validator_definitions.yml`, so a restart does not load it, and the answer
+  is `deleted` with the key's slashing-protection record. The keystore file and
+  its password file stay where they are.
+- **Why:** `deleted` means the client has stopped using the key, not that it
+  destroys an operator's key material on an HTTP call.
+- **What it means for tooling:** an operator moving a key to another machine
+  removes the two files by hand after the delete.
 
 ## The validator client's builder proposals
 

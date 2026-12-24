@@ -1,0 +1,16 @@
+# Planted bug: a block a combined answer left out is no empty answer when the answer had something for another
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::one_blocks_column_never_answers_for_another_blocks
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..a58bc7a9 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -5012,7 +5012,7 @@ fn take_combined_column_answer(
+             // Before the answer settles the lookup, which says what the block
+             // is. One over a connection the peer no longer holds is no
+             // answer of the peer that came back.
+-            if stay.is_some() {
++            if stay.is_some() && received == 0 {
+                 note_empty_column_answer(server, &request, received_at);
+             }
+             let report = ColumnReport {
