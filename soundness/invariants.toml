@@ -2569,3 +2569,34 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "VC-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A subnet subscription round names no duty whose slot has passed"
+summary = """
+Every `beacon_committee_subscriptions` round the validator client sends, at an
+epoch's start or again in the middle of it, names the attester duties held from
+the first slot still to be served on, that slot's included, and none before it,
+with distributed mode on or off. A round left with none is not sent. A beacon
+node that refuses a stale entry then has nothing to refuse, and the entries
+that would have followed it are not lost.
+"""
+covers = [
+    "crates/validator/src/lib.rs",
+]
+min_executed = 2
+planted_patches = [
+    "vc-001-current-slot-left-out.patch",
+    "vc-001-passed-duties-subscribed.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-validator"
+target = "lib"
+names = [
+    "tests::a_mid_epoch_resend_leaves_out_the_duties_that_passed",
+    "tests::in_distributed_mode_the_subscriptions_go_through_the_selection_round",
+]
