@@ -296,6 +296,7 @@ different checkpoints.
 | `config`                       | `Config`     | both   | The node's runtime configuration, except the keys below that have rows of their own |
 | `config_gas_limit_schedule`    | `List[GasLimitScheduleEntry, 32]` | both | `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261); absent in a directory written before it |
 | `config_min_transaction_gas`   | `u64`        | both   | `MIN_TRANSACTION_GAS` (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it |
+| `config_attester_slashings_disabled_epoch` | `u64` | both | `ATTESTER_SLASHINGS_DISABLED_EPOCH` (fulu, EIP-8560); absent in a directory written before it |
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
 | `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0 |

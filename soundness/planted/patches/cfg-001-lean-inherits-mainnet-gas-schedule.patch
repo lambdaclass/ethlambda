@@ -2,14 +2,14 @@
 # Invariant: CFG-001
 # Expect: beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets
 diff --git a/crates/common/types/src/beacon/config.rs b/crates/common/types/src/beacon/config.rs
-index 7d5fa7b3e..b7b2d81b8 100644
+index 464cce9..3459f76 100644
 --- a/crates/common/types/src/beacon/config.rs
 +++ b/crates/common/types/src/beacon/config.rs
-@@ -1357,7 +1357,6 @@ impl Config {
+@@ -1450,7 +1450,6 @@ impl Config {
              gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
              // Mainnet's entry is at its gloas epoch, which this config never
              // reaches.
 -            gas_limit_schedule: GasLimitSchedule::default(),
+             attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch::default(),
              ..Config::mainnet()
          }
-     }

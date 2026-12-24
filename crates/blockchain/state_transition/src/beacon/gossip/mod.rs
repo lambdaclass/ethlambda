@@ -398,7 +398,7 @@ pub enum RejectReason {
     /// `SYNC_COMMITTEE_SUBNET_COUNT`.
     SubcommitteeIndex,
     /// A block subject to EIP-8560 (its slot's epoch at or after
-    /// `GLOAS_FORK_EPOCH`) whose body carries an attester slashing.
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`) whose body carries an attester slashing.
     AttesterSlashingsDisabled,
 }
 
