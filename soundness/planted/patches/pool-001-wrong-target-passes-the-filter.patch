@@ -1,0 +1,16 @@
+# Planted bug: a vote for another target root passes the filter and is aggregated for the block
+# Invariant: POOL-001
+# Expect: beacon::block_production::tests::an_attestation_already_credited_on_chain_is_not_packed_again
+diff --git a/crates/blockchain/state_transition/src/beacon/block_production.rs b/crates/blockchain/state_transition/src/beacon/block_production.rs
+index a3bedfe83..e3db89e95 100644
+--- a/crates/blockchain/state_transition/src/beacon/block_production.rs
++++ b/crates/blockchain/state_transition/src/beacon/block_production.rs
+@@ -247,7 +247,7 @@ impl IncludableAttestationFilter {
+         self.slot.saturating_sub(data.slot) >= preset::MIN_ATTESTATION_INCLUSION_DELAY
+             && data.target.epoch == compute_epoch_at_slot(data.slot)
+             && data.source == *source
+-            && Some(data.target.root) == *root
++            && root.is_some()
+     }
+ }
+ 

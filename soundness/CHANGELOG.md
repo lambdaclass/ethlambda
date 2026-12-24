@@ -3,6 +3,57 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — attestation pool aggregates
+
+`POOL-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- The attestation pool keeps each bucket's votes with their running signature
+  sum. A block request compresses the sums of the votes it can include, where it
+  used to aggregate every bucket the pool held from the votes' bytes.
+- A vote joins a sum as a `CheckedSignature`, which only a passed pairing check
+  makes, with the attestation and committee position it was checked for. A
+  signature given as bytes alone is checked for its subgroup first.
+- Block packing still verifies each attestation it selects.
+
+17 tests, eleven patches.
+
+### Evidence
+
+- The 17 tests registered for `POOL-001` pass by exact name:
+  `ethlambda-storage` 8, `ethlambda-crypto` 3, `ethlambda-state-transition` 3,
+  `ethlambda-p2p` 1 and `ethlambda-rpc` 2.
+- `soundness/planted/run.sh`, given the eleven `POOL-001` patches and
+  `fc-001-proposal-packs-attester-slashings.patch`, whose code this change also
+  touches, killed 12 of 12, each with its expected test:
+
+| Patch | Expected failure |
+|---|---|
+| `pool-001-batch-check-skips-the-pairing.patch` | `beacon::gossip::signatures::tests::settle_checked_hands_back_each_passing_items_signatures` |
+| `pool-001-cancelled-sum-served-with-new-bits.patch` | `pools::attestation::tests::a_vote_cancelling_the_remembered_aggregate_leaves_that_aggregate` |
+| `pool-001-credited-buckets-aggregated.patch` | `beacon::block_production::tests::an_attestation_already_credited_on_chain_is_not_packed_again` |
+| `pool-001-gloas-same-slot-index-ignored.patch` | `beacon::gloas_block_production::gloas_block_production_tests::attestations_honor_the_gloas_payload_index_rules` |
+| `pool-001-mismatched-signature-pooled.patch` | `pools::attestation::tests::a_verified_signature_goes_in_only_with_its_own_attestation` |
+| `pool-001-raw-bytes-summed-without-a-subgroup-check.patch` | `bls::tests::validated_sum_matches_serialized_aggregation` |
+| `pool-001-repeat-vote-summed-again.patch` | `pools::attestation::tests::a_repeated_position_keeps_the_first_signature` |
+| `pool-001-single-check-skips-the-pairing.patch` | `bls::tests::checked_signatures_come_only_from_a_verified_pairing` |
+| `pool-001-sum-at-infinity-served.patch` | `pools::attestation::tests::votes_whose_signatures_cancel_aggregate_to_nothing_and_are_not_remembered` |
+| `pool-001-undecodable-vote-left-out-of-the-sum.patch` | `pools::attestation::tests::invalid_bytes_poison_only_an_inserted_vote` |
+| `pool-001-wrong-target-passes-the-filter.patch` | `beacon::block_production::tests::an_attestation_already_credited_on_chain_is_not_packed_again` |
+
+- The `soundness/` tests pass, 13 of 13: every one of the 300 planted patches
+  is registered once and still applies, none of the earlier 289 rewritten.
+- `soundness-registry check-roadmap`: 36 invariants match; `check-changelog`
+  for S0, S1 and S2: the tables match the registry's 14, 8 and 14 enforced
+  invariants.
+- After merging `main` with `DA-004`, `EVENT-001`, `STORE-003` and `SYNC-002`,
+  the `soundness/` tests pass: every one of the 350 planted patches is
+  registered once and still applies. The roadmap matches the 40 invariants, and
+  the changelog's tables match the 14, 9 and 17 of S0, S1 and S2. The registered
+  tests and the planted patches were not run again on the merged tree.
+- `./soundness/verify.sh --full` has not been recorded with `POOL-001` in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
 ## S1, S2 — four invariants enforced together
 
 `DA-004` (S1), `EVENT-001`, `STORE-003` and `SYNC-002` (S2) are described one by
@@ -1701,6 +1752,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `SYNC-002` | Shared | `verify_beacon_anchor_pairing` trusted any non-zero `state_root` in the state's `latest_block_header` and filled a zero one in with the state's own root, whatever the slots, so a same-slot state with changed fields passed beside the genuine block when its header cached that block's root, and a state past its block with an unfilled header passed beside a block committing to it. `get_forkchoice_store` took a zero historical root, and a header ahead of its state, when the block committed to that header. Both refused the genuine pair of a fork's empty first slot, whose state is on the new fork and block on the old one, and `get_forkchoice_store` panicked on a lean pair. It wrote the anchor in seven commits or more, panicking when one failed, and saturated a clock past the millisecond range. `GET /lean/v0/states/finalized` zeroed the header's root whatever the state's slot, so a state past its block was served with its historical root gone, and panicked on a finalized state that was missing, unreadable or not lean's. The lean rebuild from diffs followed cyclic links for ever, rebuilt a state from a diff that names another base or slot than its block's header, and panicked on a slot that did not advance or outgrew the history's limit; another block's snapshot was served as the finalized block's state, or taken for the base of its diffs, a damaged block header was taken for the block's, and a snapshot with no root in its header was handed on without it, over which the state writer panicked on the next child, as it did on the first child of a state past its block. A state was rebuilt from a diff under a header with a zero `state_root`. `anchor_pair_is_consistent` paired a lean state past its block with a block committing to that state | Both beacon checks recompute the root at the block's own slot from the state with the field zeroed, use the historical root past it, and refuse a zero historical root (checked with a block committing to zero in both, and to the state's own root in the pairing check) and a header ahead of its state. A same-slot state caching its real root is accepted, and the store keeps the recomputed one. A phase0 block at the last slot of epoch 0 pairs with the altair state at the first of epoch 1 when the schedule activates altair there, and with none of three other schedules; a fulu block under a gloas state gets no gloas records; two forks at one slot, and a lean state or block, are refused. Times past `u64::MAX` milliseconds are refused with nothing written, up to the last that fits. The anchor goes in as one commit, holding row for row what the separate writers put down, and with the backend refusing the batch, the write to any one of its seven tables, the delete of a stale diff or the commit, the error is returned and the rows there before are there unchanged, with none added. The lean export clears the root only when `state.slot == state.latest_block_header.slot` and serves a state advanced by `process_slots` byte for byte as stored, its historical root distinct from its own; a missing finalized state is a `404`, and a checkpoint or state row that does not decode, a state that is not lean's, a header ahead of its state, a zero root past the block, a diff that skips its block's parent, one at another slot than its block's, a block at an impossible slot, a header whose `body_root` changed (the finalized block's or its parent's), a cycle of one or two and the sound snapshot of the block one slot later, or of a sibling at the same slot, are each a `500`, the last two on a second request too. A diff over an older block's state advanced to its base's slot is refused, and a snapshot whose header differs from the stored one in any one field is refused at and past the block's slot, as every snapshot is before it. A zero `state_root` is taken at that slot alone and in the state the block commits to, and a child is written and read back over such a snapshot. The child at slot 6 of a block at slot 3, over that block's state advanced to slot 4 and read from cold, is written as a snapshot with no diff, its own child at slot 7 as a diff, and both read back whole. A diff under a header with a zero `state_root` is refused, the target's own or its parent's, while the same header with no state row is a block with no state. What is refused is not cached. A lean state one slot before its block, or one or four past it, is not paired with a block that commits to it |
 | `STORE-003` | Shared | Import asked whether it already held a block's post-state by looking up the block's row first, by root alone. For a new block no row exists, and finding that out read a data block from disk on every import. | The state tables are asked by slot and root, and a block with no state is answered without looking up its row. The answer is the same wherever a state can be, a state on disk counts only at its block's own slot, and a failed read is an error. |
 | `EVENT-001` | Beacon | A head's events waited for the `forkchoiceUpdated` answer even when its payload was already `VALID`. Sent before the answer on that payload's verdict alone, they can report the head or the finalized block optimistic for good, or not optimistic when nothing vouched for it, and a gloas head whose payload was then refused stayed announced as full. | A head is announced early only when its payload is `VALID` on record and nothing else the store tracks, the finalized block's record included, is waiting for a verdict. Any other waits for the answer. A gloas head that gains or loses its payload gets another `head_v2`. |
+| `POOL-001` | Beacon | The pool aggregated every bucket it held from its votes' bytes at each block request, credited and unincludable ones included. Keeping a running sum instead lets one wrong addition (a repeated vote, a signature that was never verified, one that cancels another) make every later aggregate of that bucket invalid, and a remembered sum can be served with bits it does not carry. | Only signatures a pairing or subgroup check passed join a sum, each once and with its own vote, and an aggregate equals one made from scratch over the votes its bits name. Votes a block cannot include, or that the chain already credited, are left out before any aggregation and stay pooled. |
 
 ### Evidence
 

@@ -1,0 +1,17 @@
+# Planted bug: a signature is handed out as checked without its pairing
+# Invariant: POOL-001
+# Expect: bls::tests::checked_signatures_come_only_from_a_verified_pairing
+diff --git a/crates/common/crypto/src/bls/batch.rs b/crates/common/crypto/src/bls/batch.rs
+index 73f899628..e7f00c5af 100644
+--- a/crates/common/crypto/src/bls/batch.rs
++++ b/crates/common/crypto/src/bls/batch.rs
+@@ -212,9 +212,6 @@ impl SignatureSet {
+     /// `true`: one of the two places a [`CheckedSignature`] is made, and only
+     /// once the pairing held.
+     pub fn verify_checked(&self) -> Option<CheckedSignature> {
+-        if !self.verify() {
+-            return None;
+-        }
+         Some(CheckedSignature {
+             point: self.signature,
+             bytes: self.signature_bytes,

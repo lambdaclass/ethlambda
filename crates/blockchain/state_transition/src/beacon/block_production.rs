@@ -26,7 +26,7 @@ use ethlambda_types::beacon::{
             ConsolidationRequest, DepositRequest, ExecutionRequests, WithdrawalRequest,
         },
         gloas,
-        shared::{ProposerSlashing, SignedVoluntaryExit},
+        shared::{AttestationData, Checkpoint, ProposerSlashing, SignedVoluntaryExit},
     },
     preset,
     primitives::{
@@ -41,9 +41,9 @@ use super::bls;
 use super::config::Config;
 use super::error::{Error, Result, verify};
 use super::helpers::accessors::{
-    ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_beacon_proposer_index,
-    get_block_root, get_block_root_at_slot, get_current_epoch, get_domain, get_previous_epoch,
-    get_randao_mix,
+    ActiveBalanceCache, CommitteeCache, CommitteeCacheExt as _, PubkeyIndexCache,
+    get_beacon_proposer_index, get_block_root, get_block_root_at_slot, get_current_epoch,
+    get_domain, get_previous_epoch, get_randao_mix,
 };
 use super::helpers::electra::{
     get_attesting_indices, get_indexed_attestation, is_valid_indexed_attestation,
@@ -54,7 +54,7 @@ use super::helpers::predicates::is_slashable_validator;
 use super::lean_boundary::lean_state_unreachable;
 use super::stf::signatures::SignatureBatch;
 use super::stf::{self, BlockCaches, ExecutionEngine, OwnedBlockCaches};
-use ethlambda_storage::pools::single_committee;
+use ethlambda_storage::pools::{BlockCandidatesSnapshot, single_committee};
 
 /// `state` advanced through empty slots to `slot`, as a block for `slot` is
 /// applied to it. A state already at `slot` is returned as it is.
@@ -212,6 +212,82 @@ pub fn parse_execution_requests(list: &[Vec<u8>]) -> Result<ExecutionRequests> {
     Ok(requests)
 }
 
+/// State-dependent data checks that need no committee or signature work.
+pub struct IncludableAttestationFilter {
+    slot: Slot,
+    // Current first so genesis uses the current justified checkpoint.
+    epochs: [(u64, Checkpoint, Option<Root>); 2],
+}
+
+impl IncludableAttestationFilter {
+    pub fn for_state(state: &BeaconState) -> Self {
+        let current = get_current_epoch(state);
+        let previous = get_previous_epoch(state);
+        Self {
+            slot: state.slot(),
+            epochs: [
+                (
+                    current,
+                    state.current_justified_checkpoint(),
+                    get_block_root(state, current).ok(),
+                ),
+                (
+                    previous,
+                    state.previous_justified_checkpoint(),
+                    get_block_root(state, previous).ok(),
+                ),
+            ],
+        }
+    }
+
+    pub fn matches(&self, data: &AttestationData) -> bool {
+        let Some((_, source, root)) = self.epochs.iter().find(|e| e.0 == data.target.epoch) else {
+            return false;
+        };
+        self.slot.saturating_sub(data.slot) >= preset::MIN_ATTESTATION_INCLUSION_DELAY
+            && data.target.epoch == compute_epoch_at_slot(data.slot)
+            && data.source == *source
+            && Some(data.target.root) == *root
+    }
+}
+
+/// After releasing the pool lock, skip buckets with no uncredited voters.
+pub fn aggregate_block_candidates(
+    state: &BeaconState,
+    snapshot: BlockCandidatesSnapshot,
+    committees: &CommitteeCache,
+) -> Vec<Attestation> {
+    let Ok((previous, current, _)) = state.altair_validator_lists() else {
+        return Vec::new();
+    };
+    let current_epoch = get_current_epoch(state);
+    let filter = IncludableAttestationFilter::for_state(state);
+    snapshot.aggregate_where(|entry| {
+        let data = &entry.data;
+        if !filter.matches(data)
+            || (matches!(state, BeaconState::Gloas(_))
+                && !super::gloas_block_production::is_includable_gloas_data(state, data))
+        {
+            return false;
+        }
+        let epoch = data.target.epoch;
+        let participation = if epoch == current_epoch {
+            current
+        } else {
+            previous
+        };
+        let cached = committees.committees(state, epoch);
+        let Ok(members) = cached.committee(data.slot, entry.committee_index) else {
+            return false;
+        };
+        entry.any_voted_position(|i| {
+            members
+                .get(i)
+                .is_some_and(|&index| participation.get(index as usize) == Some(&0))
+        })
+    })
+}
+
 /// Pick the attestations for a block at `state`'s slot from `candidates`,
 /// each covering a single committee.
 ///
@@ -238,22 +314,17 @@ pub fn parse_execution_requests(list: &[Vec<u8>]) -> Result<ExecutionRequests> {
 /// state, not this one. That is one signature check per packed attestation,
 /// plus one per dropped one.
 pub fn pack_attestations(state: &BeaconState, candidates: Vec<Attestation>) -> Vec<Attestation> {
+    pack_attestations_with_cache(state, candidates, &CommitteeCache::default())
+}
+
+pub fn pack_attestations_with_cache(
+    state: &BeaconState,
+    candidates: Vec<Attestation>,
+    committees: &CommitteeCache,
+) -> Vec<Attestation> {
     let current_epoch = get_current_epoch(state);
-    let previous_epoch = get_previous_epoch(state);
-    let includable = |attestation: &Attestation| {
-        let data = &attestation.data;
-        let target_epoch = data.target.epoch;
-        let expected_source = if target_epoch == current_epoch {
-            state.current_justified_checkpoint()
-        } else {
-            state.previous_justified_checkpoint()
-        };
-        data.slot + preset::MIN_ATTESTATION_INCLUSION_DELAY <= state.slot()
-            && (target_epoch == current_epoch || target_epoch == previous_epoch)
-            && target_epoch == compute_epoch_at_slot(data.slot)
-            && data.source == expected_source
-            && get_block_root(state, target_epoch).is_ok_and(|root| root == data.target.root)
-    };
+    let filter = IncludableAttestationFilter::for_state(state);
+    let includable = |attestation: &Attestation| filter.matches(&attestation.data);
 
     // How many of an attestation's attesters the state has not yet credited
     // for its target epoch: a participation byte of zero is a validator no
@@ -262,14 +333,13 @@ pub fn pack_attestations(state: &BeaconState, candidates: Vec<Attestation>) -> V
     else {
         return Vec::new();
     };
-    let committees = CommitteeCache::default();
     let new_attesters = |attestation: &Attestation| -> usize {
         let participation = if attestation.data.target.epoch == current_epoch {
             current_participation
         } else {
             previous_participation
         };
-        get_attesting_indices(state, attestation, &committees)
+        get_attesting_indices(state, attestation, committees)
             .map(|indices| {
                 indices
                     .iter()
@@ -316,7 +386,7 @@ pub fn pack_attestations(state: &BeaconState, candidates: Vec<Attestation>) -> V
         .into_iter()
         .map(|(_, attestation)| attestation)
         .filter(|attestation| {
-            get_indexed_attestation(state, attestation, &committees)
+            get_indexed_attestation(state, attestation, committees)
                 .is_ok_and(|indexed| is_valid_indexed_attestation(state, &indexed))
         })
         .take(preset::MAX_ATTESTATIONS_ELECTRA)
@@ -906,8 +976,7 @@ mod tests {
     use crate::beacon::stf::block::{BlockProcessingOptions, RandaoVerification};
     use ethlambda_types::beacon::containers::bellatrix::Transaction;
     use ethlambda_types::beacon::containers::shared::{
-        AttestationData, BeaconBlockHeader, Checkpoint, Eth1Data, SignedBeaconBlockHeader,
-        VoluntaryExit,
+        BeaconBlockHeader, Eth1Data, SignedBeaconBlockHeader, VoluntaryExit,
     };
     use ethlambda_types::beacon::primitives::{BlsPubkey, ExecutionAddress};
 
@@ -1235,6 +1304,28 @@ mod tests {
         let candidate = committee_aggregate(&state, data, 0, &everyone);
         assert_eq!(pack_attestations(&state, vec![candidate.clone()]).len(), 1);
 
+        let mut pool = ethlambda_storage::pools::AttestationPool::default();
+        assert!(pool.insert_aggregate(candidate.clone()));
+        let mut bad_source = candidate.clone();
+        bad_source.data.source.epoch += 1;
+        let mut bad_target = candidate.clone();
+        bad_target.data.target.root = Root::repeat_byte(123);
+        let mut recent = candidate.clone();
+        recent.data.slot = state.slot();
+        let filter = IncludableAttestationFilter::for_state(&state);
+        for invalid in [bad_source, bad_target, recent] {
+            assert!(!filter.matches(&invalid.data));
+            assert!(pool.insert_aggregate(invalid));
+        }
+        let cache = CommitteeCache::default();
+        let snapshot = pool.snapshot_block_candidates_where(|data| filter.matches(data));
+        let eligible = aggregate_block_candidates(&state, snapshot, &cache);
+        assert_eq!(eligible, vec![candidate.clone()]);
+        assert_eq!(
+            pack_attestations_with_cache(&state, eligible, &cache),
+            pack_attestations(&state, pool.block_candidates())
+        );
+
         // Every validator credited for the current epoch, as if the same
         // votes had already been included.
         let BeaconState::Fulu(inner) = &mut state else {
@@ -1242,6 +1333,8 @@ mod tests {
         };
         let count = inner.current_epoch_participation.len();
         inner.current_epoch_participation = vec![0b111; count].try_into().unwrap();
+        let snapshot = pool.snapshot_block_candidates_where(|data| filter.matches(data));
+        assert!(aggregate_block_candidates(&state, snapshot, &cache).is_empty());
         assert!(pack_attestations(&state, vec![candidate]).is_empty());
     }
 

@@ -150,7 +150,9 @@ use ethlambda_types::beacon::primitives::{
 };
 
 mod batch;
-pub use batch::{EthFastAggregate, SignatureSet, verify_signature_sets};
+pub use batch::{
+    EthFastAggregate, SignatureSet, verify_signature_sets, verify_signature_sets_checked,
+};
 
 /// The ciphersuite the specification pins BLS signatures to: the IETF BLS
 /// draft's proof-of-possession scheme over BLS12-381's G2, using SHA-256 in
@@ -553,6 +555,109 @@ const fn g2_point_at_infinity() -> [u8; BLS_SIGNATURE_SIZE] {
 /// the identity element of G2.
 pub const G2_POINT_AT_INFINITY: [u8; BLS_SIGNATURE_SIZE] = g2_point_at_infinity();
 
+/// A signature a pairing check in this module verified: the decoded G2
+/// subgroup point, with the compressed bytes it was decoded from.
+///
+/// Only [`SignatureSet::verify_checked`] and [`verify_signature_sets_checked`]
+/// make one, and only once the signature verified against its key and
+/// message. There is deliberately no constructor from bytes: a point that
+/// passed `sig_validate` alone is in the subgroup but proves nothing about who
+/// signed what, and whoever holds a `CheckedSignature` (the attestation pool's
+/// running sums) adds its point without checking it again. Holding one is
+/// proof that the pairing ran and held, not only that the bytes decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CheckedSignature {
+    point: Signature,
+    bytes: BlsSignature,
+}
+
+impl std::fmt::Debug for CheckedSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CheckedSignature")
+            .field(&self.bytes)
+            .finish()
+    }
+}
+
+impl CheckedSignature {
+    /// The compressed signature, exactly the bytes that were verified.
+    pub fn bytes(&self) -> &BlsSignature {
+        &self.bytes
+    }
+}
+
+/// A running sum of G2 subgroup points, each checked on its way in: a
+/// [`CheckedSignature`] by the pairing that made it, raw bytes by
+/// `sig_validate` here. Adding one never re-checks a point, and
+/// [`Self::to_bls_signature`] compresses once, so a sum that grows one vote at
+/// a time costs one point addition per vote rather than a decompression and a
+/// subgroup check of every vote each time it is read.
+///
+/// Every element is checked before it is added for the reason [`aggregate`]
+/// checks each one: two points outside the subgroup can sum back into it, so a
+/// check of the sum alone would let an invalid share through.
+#[derive(Clone, Copy)]
+pub struct ValidatedAggregateSignature(AggregateSignature);
+
+impl std::fmt::Debug for ValidatedAggregateSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ValidatedAggregateSignature(..)")
+    }
+}
+
+impl From<CheckedSignature> for ValidatedAggregateSignature {
+    fn from(signature: CheckedSignature) -> Self {
+        Self(AggregateSignature::from_signature(&signature.point))
+    }
+}
+
+impl TryFrom<&BlsSignature> for ValidatedAggregateSignature {
+    type Error = Error;
+
+    /// A sum of one signature given as raw bytes, which must decode to a
+    /// subgroup point (`sig_validate`).
+    fn try_from(bytes: &BlsSignature) -> Result<Self> {
+        let point = Signature::sig_validate(bytes.as_ref(), false)
+            .map_err(|_| Error::InvalidSignature("not a valid, subgroup-correct point"))?;
+        Ok(Self(AggregateSignature::from_signature(&point)))
+    }
+}
+
+impl ValidatedAggregateSignature {
+    /// Add a verified signature, with no further check.
+    pub fn add_checked(&mut self, signature: CheckedSignature) {
+        self.add_point(&signature.point);
+    }
+
+    /// Add a signature given as raw bytes once they decode to a subgroup point
+    /// (`sig_validate`). `false`, and the sum unchanged, when they do not.
+    pub fn add_serialized(&mut self, bytes: &BlsSignature) -> bool {
+        match Signature::sig_validate(bytes.as_ref(), false) {
+            Ok(point) => {
+                self.add_point(&point);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// `point` already passed its subgroup check, so blst is told not to
+    /// repeat it, and without that check the addition cannot fail.
+    fn add_point(&mut self, point: &Signature) {
+        self.0
+            .add_signature(point, false)
+            .expect("adding a subgroup point without a group check cannot fail");
+    }
+
+    /// The sum, compressed: `None` at the point at infinity, which valid
+    /// signatures reach when their keys cancel, and which must never be served
+    /// (`bls_aggregate_signatures`, consensus-specs #5906).
+    pub fn to_bls_signature(self) -> Option<BlsSignature> {
+        let bytes = self.0.to_signature().to_bytes();
+        (bytes != G2_POINT_AT_INFINITY).then_some(BlsSignature(bytes))
+    }
+}
+
 /// The specification's `bls.Verify(pubkey, message, signature) -> bool`.
 ///
 /// Deserializes and fully validates both inputs (subgroup membership for the
@@ -921,14 +1026,99 @@ mod tests {
         assert!(!fast_aggregate_verify(&[pubkey], message, &signature));
     }
 
+    /// A decodable curve point outside the prime-order subgroup.
+    fn outside_the_subgroup() -> BlsSignature {
+        (0..=255)
+            .find_map(|x| {
+                let mut bytes = [0; BLS_SIGNATURE_SIZE];
+                bytes[0] = 0x80;
+                bytes[BLS_SIGNATURE_SIZE - 1] = x;
+                let point = Signature::from_bytes(&bytes).ok()?;
+                point
+                    .validate(false)
+                    .is_err()
+                    .then_some(BlsSignature(bytes))
+            })
+            .expect("some x decodes to a point outside the subgroup")
+    }
+
+    /// A [`CheckedSignature`] comes only out of a pairing that held: one set
+    /// alone, or a whole batch, whose answers keep the sets' order and bytes.
+    #[test]
+    fn checked_signatures_come_only_from_a_verified_pairing() {
+        let message = Root::repeat_byte(4);
+        let set = |seed: u64, signer: u64| {
+            SignatureSet::single(
+                &fresh_pubkey(seed),
+                message,
+                &fresh_signature(signer, message),
+            )
+            .unwrap()
+        };
+
+        let checked = set(1, 1).verify_checked().expect("a valid signature");
+        assert_eq!(checked.bytes(), &fresh_signature(1, message));
+        assert!(set(1, 2).verify_checked().is_none(), "another key's");
+
+        let valid = [set(1, 1), set(2, 2), set(3, 3)];
+        let batch = verify_signature_sets_checked(&valid).expect("a valid batch");
+        let bytes: Vec<_> = batch.iter().map(|checked| *checked.bytes()).collect();
+        assert_eq!(bytes, [1, 2, 3].map(|seed| fresh_signature(seed, message)));
+        let one_bad = [set(1, 1), set(2, 9), set(3, 3)];
+        assert!(verify_signature_sets_checked(&one_bad).is_none());
+        assert_eq!(verify_signature_sets_checked(&[]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn validated_sum_matches_serialized_aggregation() {
+        assert!(ValidatedAggregateSignature::try_from(&BlsSignature::default()).is_err());
+        let outside = outside_the_subgroup();
+        assert!(ValidatedAggregateSignature::try_from(&outside).is_err());
+
+        let message = Root::repeat_byte(4);
+        let signatures = [1, 2, 3].map(|seed| fresh_signature(seed, message));
+        let checked = |seed: u64| {
+            SignatureSet::single(&fresh_pubkey(seed), message, &signatures[seed as usize - 1])
+                .unwrap()
+                .verify_checked()
+                .unwrap()
+        };
+        let mut sum = ValidatedAggregateSignature::from(checked(1));
+        sum.add_checked(checked(2));
+        assert!(!sum.add_serialized(&outside), "refused before it is added");
+        assert!(!sum.add_serialized(&BlsSignature::default()));
+        assert!(sum.add_serialized(&signatures[2]));
+        assert_eq!(
+            sum.to_bls_signature(),
+            Some(aggregate(&signatures).unwrap())
+        );
+
+        let mut raw = ValidatedAggregateSignature::try_from(&signatures[0]).unwrap();
+        assert!(raw.add_serialized(&signatures[1]));
+        assert!(raw.add_serialized(&signatures[2]));
+        assert_eq!(raw.to_bls_signature(), sum.to_bls_signature());
+    }
+
     #[test]
     fn signatures_that_cancel_have_no_aggregate() {
         let message = ethlambda_types::beacon::primitives::H256([4u8; 32]);
         let secret = blst::min_pk::SecretKey::key_gen(&[0x44u8; 32], &[]).unwrap();
         let signature = BlsSignature(secret.sign(message.as_slice(), DST, &[]).to_bytes());
+        let key = BlsPubkey(secret.sk_to_pk().to_bytes());
+        let checked = SignatureSet::single(&key, message, &signature)
+            .unwrap()
+            .verify_checked()
+            .unwrap();
+        assert_eq!(checked.bytes(), &signature);
+        let mut sum = ValidatedAggregateSignature::from(checked);
         // `-P`'s signature over the same message: the sort flag flipped.
         let mut negated = signature;
         negated.0[0] ^= 0b0010_0000;
+        assert!(sum.add_serialized(&negated));
+        assert!(sum.to_bls_signature().is_none());
+        let other = fresh_signature(10, message);
+        assert!(sum.add_serialized(&other));
+        assert_eq!(sum.to_bls_signature(), Some(other));
         assert_eq!(
             aggregate(&[signature, negated]).unwrap().0,
             G2_POINT_AT_INFINITY

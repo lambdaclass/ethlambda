@@ -1,0 +1,17 @@
+# Planted bug: a batch's signatures are handed out as checked whether or not the batch verified
+# Invariant: POOL-001
+# Expect: beacon::gossip::signatures::tests::settle_checked_hands_back_each_passing_items_signatures
+diff --git a/crates/common/crypto/src/bls/batch.rs b/crates/common/crypto/src/bls/batch.rs
+index 73f899628..6d8014193 100644
+--- a/crates/common/crypto/src/bls/batch.rs
++++ b/crates/common/crypto/src/bls/batch.rs
+@@ -306,9 +306,6 @@ pub fn verify_signature_sets(sets: &[SignatureSet]) -> bool {
+ /// [`CheckedSignature`] is made, and only once the whole batch held. `None`
+ /// when any set fails, since a batch cannot say which.
+ pub fn verify_signature_sets_checked(sets: &[SignatureSet]) -> Option<Vec<CheckedSignature>> {
+-    if !verify_signature_sets(sets) {
+-        return None;
+-    }
+     let checked = sets
+         .iter()
+         .map(|set| CheckedSignature {

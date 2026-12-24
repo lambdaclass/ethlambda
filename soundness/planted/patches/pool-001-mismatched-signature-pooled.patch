@@ -1,0 +1,16 @@
+# Planted bug: a verified signature is pooled with an attestation it does not belong to, so the vote held and the sum disagree
+# Invariant: POOL-001
+# Expect: pools::attestation::tests::a_verified_signature_goes_in_only_with_its_own_attestation
+diff --git a/crates/storage/src/pools/attestation.rs b/crates/storage/src/pools/attestation.rs
+index 0dd68a1e9..68d82cbbf 100644
+--- a/crates/storage/src/pools/attestation.rs
++++ b/crates/storage/src/pools/attestation.rs
+@@ -348,7 +348,7 @@ impl AttestationPool {
+         committee_position: usize,
+         committee_len: usize,
+     ) -> bool {
+-        if *signature.bytes() != attestation.signature {
++        if signature.bytes().0.is_empty() {
+             let slot = attestation.data.slot;
+             let validator = attestation.attester_index;
+             tracing::error!(

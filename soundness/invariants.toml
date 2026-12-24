@@ -2569,3 +2569,99 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "POOL-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A pooled attestation aggregate is the sum of exactly the votes whose bits it carries"
+summary = """
+The attestation pool keeps, per attestation data and committee, the votes it
+holds and their running signature sum, which each vote joins as it is
+inserted, so packing a block only compresses sums. Production callers insert a
+signature that a pairing check verified, together with the attestation and
+committee position it was verified for; the pool itself refuses one whose
+bytes are not that attestation's, and one given as bytes alone is checked for
+its subgroup first. A position voted twice keeps its first vote, and a bucket
+holding a vote whose bytes are no signature serves no sum of its votes. An
+aggregate equals the one made from scratch over the same votes: a sum at the
+point at infinity is never served, and the last compressed sum, kept to answer
+a repeated request or votes that cancel, is served only with its own bits and
+never to a bucket that replaced its own. Block production aggregates only
+votes the block can include, gloas's payload index rule among the conditions,
+that the chain has not credited, and leaves the rest pooled.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/block_production.rs",
+    "crates/blockchain/state_transition/src/beacon/gloas_block_production.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/attestation.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/signatures.rs",
+    "crates/common/crypto/src/bls.rs",
+    "crates/common/crypto/src/bls/batch.rs",
+    "crates/net/p2p/src/beacon/verdict.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
+    "crates/net/rpc/src/beacon/proposal.rs",
+    "crates/storage/src/pools/attestation.rs",
+]
+min_executed = 17
+planted_patches = [
+    "pool-001-batch-check-skips-the-pairing.patch",
+    "pool-001-cancelled-sum-served-with-new-bits.patch",
+    "pool-001-credited-buckets-aggregated.patch",
+    "pool-001-gloas-same-slot-index-ignored.patch",
+    "pool-001-mismatched-signature-pooled.patch",
+    "pool-001-raw-bytes-summed-without-a-subgroup-check.patch",
+    "pool-001-repeat-vote-summed-again.patch",
+    "pool-001-single-check-skips-the-pairing.patch",
+    "pool-001-sum-at-infinity-served.patch",
+    "pool-001-undecodable-vote-left-out-of-the-sum.patch",
+    "pool-001-wrong-target-passes-the-filter.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "pools::attestation::tests::a_pruned_buckets_memo_never_reaches_its_successor",
+    "pools::attestation::tests::a_repeated_position_keeps_the_first_signature",
+    "pools::attestation::tests::a_verified_signature_goes_in_only_with_its_own_attestation",
+    "pools::attestation::tests::a_vote_cancelling_the_remembered_aggregate_leaves_that_aggregate",
+    "pools::attestation::tests::each_aggregate_builds_on_the_last_and_equals_one_from_scratch",
+    "pools::attestation::tests::filter_before_compression_and_omit_dominated_votes",
+    "pools::attestation::tests::invalid_bytes_poison_only_an_inserted_vote",
+    "pools::attestation::tests::votes_whose_signatures_cancel_aggregate_to_nothing_and_are_not_remembered",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-crypto"
+target = "lib"
+names = [
+    "bls::tests::checked_signatures_come_only_from_a_verified_pairing",
+    "bls::tests::signatures_that_cancel_have_no_aggregate",
+    "bls::tests::validated_sum_matches_serialized_aggregation",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::block_production::tests::an_attestation_already_credited_on_chain_is_not_packed_again",
+    "beacon::gloas_block_production::gloas_block_production_tests::attestations_honor_the_gloas_payload_index_rules",
+    "beacon::gossip::signatures::tests::settle_checked_hands_back_each_passing_items_signatures",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::verdict::tests::an_accepted_subnet_attestation_is_pooled_with_its_verified_signature",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::gloas_proposal::tests::v4_packs_only_uncredited_eligible_votes_and_times_each_phase",
+    "beacon::proposal::tests::v3_packs_only_uncredited_eligible_votes_and_times_each_phase",
+]

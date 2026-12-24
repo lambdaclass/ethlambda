@@ -341,6 +341,7 @@ mod tests {
                 kind: "beacon_attestation",
             },
             object: Validated::Attestation {
+                checked: None,
                 attestation: Box::new(SingleAttestation {
                     committee_index: 0,
                     attester_index: attester,

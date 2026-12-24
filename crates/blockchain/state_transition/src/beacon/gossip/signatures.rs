@@ -19,8 +19,9 @@
 //! has it.
 //!
 //! Nothing here skips a check (see `bls`'s module documentation): an
-//! [`Unverified`] answer can be read only through [`settle`], which hands it
-//! back only once every one of its checks has verified.
+//! [`Unverified`] answer can be read only through [`settle`] or
+//! [`settle_checked`], which hand it back only once every one of its checks
+//! has verified.
 //!
 //! A collected rule that fails a later check cannot tell whether one of its
 //! earlier, still unverified signatures would have failed first, so its
@@ -30,7 +31,10 @@
 //! the collected rule the same way.
 
 use super::Outcome;
-use crate::beacon::bls::{EthFastAggregate, SignatureSet, verify_signature_sets};
+use crate::beacon::bls::{
+    CheckedSignature, EthFastAggregate, SignatureSet, verify_signature_sets,
+    verify_signature_sets_checked,
+};
 
 /// How a rule runs its signature checks.
 pub trait Signatures {
@@ -98,7 +102,7 @@ impl Collect {
 }
 
 /// A rule's answer whose signature checks have not run yet. Readable only
-/// through [`settle`].
+/// through [`settle`] or [`settle_checked`].
 #[must_use = "an unverified answer is usable only once `settle` has verified it"]
 pub struct Unverified<T> {
     value: T,
@@ -136,6 +140,46 @@ pub fn settle<T>(items: Vec<Unverified<T>>) -> Vec<Result<T, Outcome>> {
                 None => Ok(item.value),
             },
         )
+        .collect()
+}
+
+/// [`settle`], also handing back each item's verified signatures, in the order
+/// its rule collected the checks: for a caller that keeps a signature once it
+/// verifies (an attestation's, which the attestation pool sums without
+/// checking it again).
+///
+/// The same verdicts as [`settle`]: one batch over every check first, and only
+/// when it fails each item's checks verified one at a time, up to its first
+/// failure. Each signature is checked by exactly one pairing, the batch's or
+/// its own, and comes out of that pairing (`verify_signature_sets_checked`,
+/// `SignatureSet::verify_checked`), so none is handed back unverified.
+pub(super) fn settle_checked<T>(
+    items: Vec<Unverified<T>>,
+) -> Vec<Result<(T, Vec<CheckedSignature>), Outcome>> {
+    let sets: Vec<SignatureSet> = items
+        .iter()
+        .flat_map(|item| item.checks.iter().map(|(set, _)| set.clone()))
+        .collect();
+    if let Some(checked) = verify_signature_sets_checked(&sets) {
+        let mut checked = checked.into_iter();
+        return items
+            .into_iter()
+            .map(|item| {
+                let signatures = checked.by_ref().take(item.checks.len()).collect();
+                Ok((item.value, signatures))
+            })
+            .collect();
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let signatures = item
+                .checks
+                .iter()
+                .map(|(set, failure)| set.verify_checked().ok_or(*failure))
+                .collect::<Result<Vec<_>, Outcome>>()?;
+            Ok((item.value, signatures))
+        })
         .collect()
 }
 
@@ -229,6 +273,59 @@ mod tests {
             ]
         );
         assert!(settle::<u32>(Vec::new()).is_empty());
+    }
+
+    /// [`settle_checked`] gives [`settle`]'s verdicts, through the batch and
+    /// through its one-at-a-time fallback alike, and hands each item that
+    /// passes its own verified signatures, in its rule's order.
+    #[test]
+    fn settle_checked_hands_back_each_passing_items_signatures() {
+        let signed = |signer: u8, message: u8| sign(signer, Root::repeat_byte(message));
+        let bytes = |settled: Vec<Result<(u32, Vec<CheckedSignature>), Outcome>>| {
+            settled
+                .into_iter()
+                .map(|item| {
+                    item.map(|(value, signatures)| {
+                        let bytes: Vec<_> = signatures.iter().map(|s| *s.bytes()).collect();
+                        (value, bytes)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let valid = vec![
+            held(
+                0,
+                vec![(set(1, 1, 1), SELECTION), (set(1, 1, 2), AGGREGATOR)],
+            ),
+            held(1, vec![(set(2, 2, 1), SELECTION)]),
+            held(2, Vec::new()),
+        ];
+        assert_eq!(
+            bytes(settle_checked(valid)),
+            vec![
+                Ok((0, vec![signed(1, 1), signed(1, 2)])),
+                Ok((1, vec![signed(2, 1)])),
+                Ok((2, Vec::new())),
+            ]
+        );
+
+        let mixed = vec![
+            held(
+                0,
+                vec![(set(1, 1, 1), SELECTION), (set(1, 9, 2), AGGREGATOR)],
+            ),
+            held(1, vec![(set(2, 2, 1), SELECTION)]),
+            held(
+                2,
+                vec![(set(3, 9, 1), SELECTION), (set(3, 3, 2), AGGREGATOR)],
+            ),
+        ];
+        assert_eq!(
+            bytes(settle_checked(mixed)),
+            vec![Err(AGGREGATOR), Ok((1, vec![signed(2, 1)])), Err(SELECTION)]
+        );
+        assert!(settle_checked::<u32>(Vec::new()).is_empty());
     }
 
     /// A batch that settles verifies the same checks [`VerifyNow`] does, one

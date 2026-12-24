@@ -76,7 +76,8 @@ use ethlambda_engine::{
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
-        Operations, empty_sync_aggregate, pack_operations, verified_sync_aggregate,
+        IncludableAttestationFilter, Operations, aggregate_block_candidates, empty_sync_aggregate,
+        pack_operations, verified_sync_aggregate,
     },
     bls,
     builder_market::SharedBuilderMarket,
@@ -85,7 +86,7 @@ use ethlambda_state_transition::beacon::{
     gloas_block_production::{
         GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
         assemble_gloas_block, assemble_gloas_block_on_bid, bid_is_includable,
-        gloas_data_column_sidecars, pack_gloas_attestations, pack_payload_attestations,
+        gloas_data_column_sidecars, pack_gloas_attestations_with_cache, pack_payload_attestations,
         parse_gloas_execution_requests,
     },
     gossip::execution_payload_bid::is_gas_limit_target_compatible,
@@ -865,8 +866,14 @@ async fn produce(
     admission
         .proposal_jobs
         .run_blocking(move || {
-            let candidates =
-                gather_candidates(&store, &ptc_pool, &sync_pool, slot, prepared.head_root);
+            let candidates = gather_candidates(
+                &store,
+                &prepared.state,
+                &ptc_pool,
+                &sync_pool,
+                slot,
+                prepared.head_root,
+            );
             let production = assemble_production(
                 &store.config(),
                 &prepared,
@@ -886,19 +893,34 @@ async fn produce(
 /// Every pool's candidates for a block at `slot` on `head_root`: each copied
 /// out under its pool's lock, the attestation buckets' BLS aggregation and
 /// the sync aggregate's run after the attestation pool's lock is released.
-/// Blocking.
+///
+/// The attestations are packed here, against `state` (the block's pre-state)
+/// as they are aggregated, since the snapshot is filtered by and the buckets
+/// aggregated against that same state; everything else is packed by
+/// [`pack`]. Observes the `snapshot` and `aggregate` phases; `pack`'s
+/// caller observes the whole. Blocking.
 fn gather_candidates(
     store: &Store,
+    state: &BeaconState,
     ptc_pool: &SharedPayloadAttestationPool,
     sync_pool: &SharedSyncCommitteePool,
     slot: Slot,
     head_root: H256,
 ) -> Candidates {
-    // The pool's lock is held only for the copy: every bucket's BLS
-    // aggregation runs after the guard is dropped, so gossip inserts and API
-    // reads never wait on it.
-    let snapshot = store.attestation_pool().snapshot_block_candidates();
-    let attestations = snapshot.aggregate();
+    use crate::metrics::observe_block_production_pack;
+
+    let started = Instant::now();
+    let filter = IncludableAttestationFilter::for_state(state);
+    let snapshot = store
+        .attestation_pool()
+        .snapshot_block_candidates_where(|data| data.index < 2 && filter.matches(data));
+    observe_block_production_pack("snapshot", started.elapsed());
+
+    let aggregating = Instant::now();
+    let committees = store.committee_cache();
+    let candidates = aggregate_block_candidates(state, snapshot, &committees);
+    observe_block_production_pack("aggregate", aggregating.elapsed());
+    let attestations = pack_gloas_attestations_with_cache(state, candidates, &committees);
     // Without attester slashings while EIP-8560 applies to the block.
     let operations = operation_candidates(store, slot);
     let payload_attestations = ptc_pool
@@ -912,6 +934,7 @@ fn gather_candidates(
         .expect("sync committee pool lock poisoned")
         .sync_aggregate(slot.saturating_sub(1), head_root);
     Candidates {
+        gather_elapsed: started.elapsed(),
         attestations,
         operations,
         payload_attestations,
@@ -922,6 +945,11 @@ fn gather_candidates(
 /// The block `choice` names, built from `candidates`: on the winning bid,
 /// falling back to the local payload when that block fails to build, or on
 /// the local payload. Blocking: packing and the block's state transition.
+///
+/// The candidates are packed once, and only when a block is to be built:
+/// a bid block that fails hands the same packed contents to the local one,
+/// which packing does not depend on. So the `pack` phase, gathering
+/// included, is observed once per production that builds a block.
 #[allow(clippy::too_many_arguments)]
 fn assemble_production(
     config: &Config,
@@ -934,16 +962,27 @@ fn assemble_production(
     graffiti: Bytes32,
     slot: Slot,
 ) -> Result<Production, ApiError> {
+    let bid_wins = matches!(choice, Some(PayloadChoice::Bid(_)));
+    if !bid_wins && local.is_none() {
+        return Err(local_error.unwrap_or(ApiError::ServiceUnavailable(
+            "no execution client and no viable builder bid for the slot",
+        )));
+    }
+    let packing = Instant::now();
+    let gather_elapsed = candidates.gather_elapsed;
+    let packed = pack(config, prepared, candidates);
+    crate::metrics::observe_block_production_pack("pack", gather_elapsed + packing.elapsed());
+
     // Moved into the local block's assembly when no bid wins, cloned only
     // for a bid block that a failed bid may yet hand back to the local one.
-    let mut candidates = Some(candidates);
+    let mut packed = Some(packed);
     if let Some(PayloadChoice::Bid(bid)) = choice {
         let builder_index = bid.message.builder_index;
         let value_gwei = bid_total_gwei(&bid.message);
         let for_bid = if local.is_some() {
-            candidates.clone()
+            packed.clone()
         } else {
-            candidates.take()
+            packed.take()
         };
         // Isolated, as its own task used to be: a bid block that panics in
         // its assembly falls back to the local payload rather than taking
@@ -992,13 +1031,13 @@ fn assemble_production(
         execution_requests,
     } = local;
     let payload_value = decimal(&built.block_value);
-    let candidates = candidates.ok_or(ApiError::Internal("the block's candidates were lost"))?;
+    let packed = packed.ok_or(ApiError::Internal("the block's packed contents were lost"))?;
     let GloasProduced { block, envelope } = assemble(
         config,
         prepared,
         &built,
         execution_requests,
-        candidates,
+        packed,
         randao_reveal,
         graffiti,
     )?;
@@ -1437,11 +1476,14 @@ async fn build_payload(
     })
 }
 
-/// What the pools offer a block, before it is checked against the block's
-/// pre-state.
-#[derive(Clone)]
+/// What the pools offer a block, gathered by [`gather_candidates`]: the
+/// attestations already packed against the block's pre-state, everything else
+/// still to be checked against it by [`pack`].
 struct Candidates {
-    attestations: Vec<containers::electra::Attestation>,
+    /// How long [`gather_candidates`] took, which the `pack` phase includes.
+    gather_elapsed: Duration,
+    /// Packed against the block's pre-state as they were aggregated.
+    attestations: Vec<containers::gloas::Attestation>,
     /// Slashings, exits and credential changes, in the pool's electra shapes.
     operations: Operations,
     payload_attestations: Vec<containers::gloas::PayloadAttestationMessage>,
@@ -1450,6 +1492,7 @@ struct Candidates {
 }
 
 /// The body contents [`Candidates`] pack to against a block's pre-state.
+#[derive(Clone)]
 struct Packed {
     attestations: Vec<containers::gloas::Attestation>,
     operations: Operations,
@@ -1477,13 +1520,16 @@ impl Packed {
     }
 }
 
-/// Each candidate list packed against `prepared.state`, the block's pre-state:
-/// what `process_block` would accept, in the order it applies them. The sync
-/// aggregate is verified exactly as `process_sync_aggregate` will check it; a
-/// candidate that fails becomes the empty aggregate rather than a block the
-/// chain would refuse. The slashings, exits and credential changes are packed
-/// against that state with the parent payload applied (see
-/// [`parent_payload_applied`]).
+/// The rest of the candidates packed against `prepared.state`, the block's
+/// pre-state: what `process_block` would accept, in the order it applies
+/// them. The attestations come already packed ([`gather_candidates`] packs
+/// them against the same state) and pass through. The sync aggregate is
+/// verified exactly as `process_sync_aggregate` will check it; a candidate
+/// that fails becomes the empty aggregate rather than a block the chain would
+/// refuse. The slashings, exits and credential changes are packed against
+/// that state with the parent payload applied (see
+/// [`parent_payload_applied`]). Does not depend on the payload, so a bid
+/// block and a local one share one packing.
 fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed {
     let Prepared {
         state,
@@ -1493,7 +1539,7 @@ fn pack(config: &Config, prepared: &Prepared, candidates: Candidates) -> Packed 
     } = prepared;
     let applied = parent_payload_applied(config, prepared);
     Packed {
-        attestations: pack_gloas_attestations(state, candidates.attestations),
+        attestations: candidates.attestations,
         operations: pack_operations(
             applied.as_ref().unwrap_or(state),
             candidates.operations,
@@ -1545,8 +1591,8 @@ fn parent_payload_applied(config: &Config, prepared: &Prepared) -> Option<Beacon
     Some(applied)
 }
 
-/// The pure half: the pooled operations and the built payload into a block and
-/// its envelope.
+/// The pure half: the packed body contents and the built payload into a block
+/// and its envelope.
 ///
 /// Takes the built payload by reference: its blobs bundle stays with the
 /// caller, which keeps it for the envelope routes, and only the payload and
@@ -1556,7 +1602,7 @@ fn assemble(
     prepared: &Prepared,
     built: &BuiltGloasPayload,
     execution_requests: ExecutionRequests,
-    candidates: Candidates,
+    packed: Packed,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
 ) -> Result<GloasProduced, ApiError> {
@@ -1580,7 +1626,6 @@ fn assemble(
         blob_kzg_commitments: commitments.clone(),
         execution_requests: execution_requests.clone(),
     };
-    let packed = pack(config, prepared, candidates);
     let bare = packed.is_bare();
     match assemble_gloas_block(state, inputs(packed), config, pubkey_indices, *options) {
         Ok(produced) => Ok(produced),
@@ -1611,7 +1656,7 @@ fn assemble_on_bid(
     config: &Config,
     prepared: &Prepared,
     signed_bid: SignedExecutionPayloadBid,
-    candidates: Candidates,
+    packed: Packed,
     randao_reveal: BlsSignature,
     graffiti: Bytes32,
 ) -> Result<BeaconBlock, ApiError> {
@@ -1632,7 +1677,6 @@ fn assemble_on_bid(
         signed_bid: signed_bid.clone(),
         sync_aggregate: packed.sync_aggregate,
     };
-    let packed = pack(config, prepared, candidates);
     let bare = packed.is_bare();
     match assemble_gloas_block_on_bid(state, inputs(packed), config, pubkey_indices, *options) {
         Ok(block) => Ok(block),
@@ -3072,10 +3116,21 @@ mod tests {
     }
 
     async fn producing_node() -> ProducingNode {
+        producing_node_with_votes(false).await
+    }
+
+    async fn producing_node_with_votes(seed_votes: bool) -> ProducingNode {
         use crate::test_utils::{beacon_store_with_head_block, gloas_beacon_block};
         use ethlambda_state_transition::beacon::gloas_block_production::test_support::parent_state;
 
-        let head = parent_state();
+        let mut head = parent_state();
+        if seed_votes {
+            let BeaconState::Gloas(inner) = &mut head else {
+                unreachable!()
+            };
+            let count = inner.previous_epoch_participation.len();
+            inner.previous_epoch_participation = vec![7; count].into();
+        }
         let block = gloas_beacon_block(
             head.slot(),
             Default::default(),
@@ -3090,6 +3145,9 @@ mod tests {
         let clock_slot = head.slot() + 2;
         let store =
             beacon_store_with_head_block(head.clone(), config(), block, head_root, clock_slot);
+        if seed_votes {
+            crate::beacon::proposal::test_support::seed_proposal_votes(&store, &head);
+        }
         let engine = crate::beacon::validator_client_tests::fake_execution_client(0).await;
         // `routes()` layers a cache of its own, which a test cannot read.
         let cache = PayloadCache::default();
@@ -3103,6 +3161,24 @@ mod tests {
             .with_state(store);
         let app = with_node_extensions(app, Some(engine), SyncStatus::Synced);
         ProducingNode { app, cache, head }
+    }
+
+    #[tokio::test]
+    async fn v4_packs_only_uncredited_eligible_votes_and_times_each_phase() {
+        let node = producing_node_with_votes(true).await;
+        let slot = node.head.slot() + 1;
+        let request = Request::post(format!(
+            "/eth/v4/validator/blocks/{slot}?randao_reveal=0x{}&include_payload=true&skip_randao_verification",
+            hex::encode(bls::G2_POINT_AT_INFINITY)
+        ))
+        .header("eth-consensus-version", "gloas")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(EMPTY_CONFIG))
+        .unwrap();
+        let before = crate::metrics::pack_samples();
+        let (status, json) = respond(node.app, request).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        crate::beacon::proposal::test_support::assert_packed_vote(&json, slot - 1, before);
     }
 
     impl ProducingNode {
@@ -3792,6 +3868,7 @@ mod tests {
         assembled_from(
             state,
             Candidates {
+                gather_elapsed: Duration::ZERO,
                 attestations: Vec::new(),
                 operations: Operations::default(),
                 payload_attestations: Vec::new(),
@@ -3834,12 +3911,13 @@ mod tests {
             pubkey_indices: Default::default(),
             active_balances: Default::default(),
         };
+        let packed = pack(&config(), &prepared, candidates);
         assemble(
             &config(),
             &prepared,
             &built,
             requests,
-            candidates,
+            packed,
             randao_reveal(state),
             Bytes32::ZERO,
         )
@@ -3888,6 +3966,7 @@ mod tests {
         let produced = assembled_from(
             &state,
             Candidates {
+                gather_elapsed: Duration::ZERO,
                 attestations: Vec::new(),
                 operations: Operations {
                     proposer_slashings: vec![slashing.clone(), forged],
@@ -3997,6 +4076,7 @@ mod tests {
                 active_balances: Default::default(),
             };
             let candidates = Candidates {
+                gather_elapsed: Duration::ZERO,
                 attestations: Vec::new(),
                 operations: Operations {
                     voluntary_exits: vec![exit.clone()],

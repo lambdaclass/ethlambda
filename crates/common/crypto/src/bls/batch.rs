@@ -33,8 +33,13 @@
 //!
 //! Only whether every set holds. When it fails it cannot say which set did;
 //! callers that need to name one check smaller batches or single sets
-//! afterwards ([`SignatureSet::verify`]). A single set's check is the
-//! standalone one: [`super::verify`], [`super::fast_aggregate_verify`] and
+//! afterwards ([`SignatureSet::verify`]). A caller that keeps the verified
+//! signatures (the attestation pool sums them without checking them again)
+//! asks [`SignatureSet::verify_checked`] or [`verify_signature_sets_checked`]
+//! instead, which answer with them only when the pairing holds.
+//!
+//! A single set's check is the standalone one: [`super::verify`],
+//! [`super::fast_aggregate_verify`] and
 //! [`super::eth_fast_aggregate_verify`] are built on [`SignatureSet`], so a
 //! signature gossip accepts and one a block's batch accepts are decided by
 //! the same code.
@@ -47,7 +52,8 @@ use rand::RngExt;
 use ethlambda_types::beacon::primitives::{BlsSignature, Root};
 
 use super::{
-    AggregatePubkey, DST, G2_POINT_AT_INFINITY, PubkeySource, validated_pubkey, validated_pubkeys,
+    AggregatePubkey, CheckedSignature, DST, G2_POINT_AT_INFINITY, PubkeySource, validated_pubkey,
+    validated_pubkeys,
 };
 
 /// How many bits of each random weight the batch check uses.
@@ -62,13 +68,17 @@ const RAND_BITS: usize = 64;
 /// caller decide *when* to pay for the pairing: at once ([`Self::verify`]) or
 /// together with the other sets of a block ([`verify_signature_sets`]).
 ///
-/// `Clone` but not `Copy`: at about 300 bytes, a copy should be one the code
+/// `Clone` but not `Copy`: at about 400 bytes, a copy should be one the code
 /// asks for.
 #[derive(Clone)]
 pub struct SignatureSet {
     pubkey: PublicKey,
     message: Root,
     signature: Signature,
+    /// `signature` as the caller gave it, compressed: what a
+    /// [`CheckedSignature`] carries once the set verifies, kept so that needs
+    /// no second compression.
+    signature_bytes: BlsSignature,
     /// Whether `pubkey` is a sum of keys, checked the way
     /// `bls.FastAggregateVerify` checks one, rather than a single registry key.
     aggregated: bool,
@@ -85,11 +95,13 @@ impl SignatureSet {
         signature: &BlsSignature,
     ) -> Option<Self> {
         let pubkey = validated_pubkey(pubkey)?;
+        let signature_bytes = *signature;
         let signature = Signature::sig_validate(signature.as_ref(), false).ok()?;
         Some(Self {
             pubkey,
             message,
             signature,
+            signature_bytes,
             aggregated: false,
         })
     }
@@ -107,6 +119,7 @@ impl SignatureSet {
         if pubkeys.is_empty() {
             return None;
         }
+        let signature_bytes = *signature;
         let signature = Signature::sig_validate(signature.as_ref(), false).ok()?;
         let points = validated_pubkeys(pubkeys)?;
         // Every point above already passed `key_validate`, so the sum does
@@ -116,6 +129,7 @@ impl SignatureSet {
             pubkey,
             message,
             signature,
+            signature_bytes,
             aggregated: true,
         })
     }
@@ -132,11 +146,13 @@ impl SignatureSet {
         message: Root,
         signature: &BlsSignature,
     ) -> Option<Self> {
+        let signature_bytes = *signature;
         let signature = Signature::sig_validate(signature.as_ref(), false).ok()?;
         Some(Self {
             pubkey: key.to_public_key(),
             message,
             signature,
+            signature_bytes,
             aggregated: true,
         })
     }
@@ -190,6 +206,19 @@ impl SignatureSet {
             )
         };
         result == BLST_ERROR::BLST_SUCCESS
+    }
+
+    /// [`Self::verify`], answering with the verified signature rather than
+    /// `true`: one of the two places a [`CheckedSignature`] is made, and only
+    /// once the pairing held.
+    pub fn verify_checked(&self) -> Option<CheckedSignature> {
+        if !self.verify() {
+            return None;
+        }
+        Some(CheckedSignature {
+            point: self.signature,
+            bytes: self.signature_bytes,
+        })
     }
 }
 
@@ -270,6 +299,24 @@ pub fn verify_signature_sets(sets: &[SignatureSet]) -> bool {
         RAND_BITS,
     );
     result == BLST_ERROR::BLST_SUCCESS
+}
+
+/// [`verify_signature_sets`], answering with every set's verified signature,
+/// in the sets' order, rather than `true`: the other place a
+/// [`CheckedSignature`] is made, and only once the whole batch held. `None`
+/// when any set fails, since a batch cannot say which.
+pub fn verify_signature_sets_checked(sets: &[SignatureSet]) -> Option<Vec<CheckedSignature>> {
+    if !verify_signature_sets(sets) {
+        return None;
+    }
+    let checked = sets
+        .iter()
+        .map(|set| CheckedSignature {
+            point: set.signature,
+            bytes: set.signature_bytes,
+        })
+        .collect();
+    Some(checked)
 }
 
 #[cfg(test)]

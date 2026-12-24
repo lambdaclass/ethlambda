@@ -38,11 +38,18 @@ struct Votes {
     data: AttestationData,
     /// One slot per committee member, by committee position.
     signatures: Vec<Option<BlsSignature>>,
-    /// The last aggregate computed from these votes, so the next one adds
-    /// only the votes since ([`AggregateMemo`]). Shared with the snapshots
-    /// that compute it, which fill it in after the pool's lock is released;
-    /// it goes with the bucket when a prune drops it, and a bucket made again
-    /// under the same key starts with a cell of its own.
+    /// The positions `signatures` holds a vote at, one bit each.
+    covered: Vec<u64>,
+    /// How many positions `covered` names.
+    count: usize,
+    /// Every recorded vote's signature summed, each added as it is recorded;
+    /// `None` before the first. Meaningless once `poisoned`.
+    aggregate: Option<bls::ValidatedAggregateSignature>,
+    /// A recorded vote's bytes do not decode to a subgroup point, so no
+    /// aggregate of every vote exists, as aggregating them from scratch would
+    /// find. Nothing more is added to `aggregate` once set.
+    poisoned: bool,
+    /// Last usable compressed sum. Snapshots share this cell until prune.
     memo: MemoCell,
 }
 
@@ -53,15 +60,8 @@ type MemoCell = Arc<Mutex<Option<AggregateMemo>>>;
 /// The BLS aggregate of the signatures at the positions `covered` names, as
 /// last computed for a bucket.
 ///
-/// A position's signature is written once and never changed or removed (a
-/// bucket only grows, until a prune drops it whole), so every position a
-/// memo covers was voted when it was computed and is voted still. The votes
-/// since are therefore exactly the voted positions it does not cover, which
-/// it shares none of: adding their signatures to its aggregate gives the
-/// aggregate of every vote, with no signature counted twice, and the same
-/// point (so the same bytes) as aggregating every vote from scratch. Memos
-/// computed from two snapshots of one bucket cover nested sets, the later
-/// snapshot's the larger, so keeping whichever covers more keeps the newest.
+/// Positions are write-once until prune, so equal counts imply identical
+/// coverage and the larger of two counts always belongs to the newer sum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AggregateMemo {
     /// One bit per committee position.
@@ -71,33 +71,46 @@ struct AggregateMemo {
     signature: BlsSignature,
 }
 
-impl AggregateMemo {
-    fn covers(&self, position: usize) -> bool {
-        self.covered
-            .get(position / 64)
-            .is_some_and(|word| word & (1 << (position % 64)) != 0)
+impl Votes {
+    /// Add the signature of a vote just recorded to the running sum: `checked`
+    /// as it is, when a pairing verified the attestation's signature, else
+    /// `bytes`, the attestation's, decoded and subgroup-checked first. `false`
+    /// when those bytes do not decode to a subgroup point, which leaves the
+    /// sum as it was.
+    fn add_to_sum(&mut self, checked: Option<bls::CheckedSignature>, bytes: &BlsSignature) -> bool {
+        match &mut self.aggregate {
+            Some(sum) => match checked {
+                Some(checked) => {
+                    sum.add_checked(checked);
+                    true
+                }
+                None => sum.add_serialized(bytes),
+            },
+            None => {
+                let first = match checked {
+                    Some(checked) => Some(checked.into()),
+                    None => bls::ValidatedAggregateSignature::try_from(bytes).ok(),
+                };
+                self.aggregate = first;
+                first.is_some()
+            }
+        }
     }
-}
 
-/// What a snapshot copies of a bucket's votes under the pool's lock: its
-/// memo as it stands, and the voted positions the memo does not cover yet.
-fn copy_votes(votes: &Votes) -> (Option<AggregateMemo>, Vec<(usize, BlsSignature)>) {
-    let memo = votes
-        .memo
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let since = votes
-        .signatures
-        .iter()
-        .enumerate()
-        .filter_map(|(position, signature)| {
-            let signature = (*signature)?;
-            let covered = memo.as_ref().is_some_and(|memo| memo.covers(position));
-            (!covered).then_some((position, signature))
-        })
-        .collect();
-    (memo, since)
+    fn snapshot(&self) -> VoteSnapshot {
+        VoteSnapshot {
+            committee_len: self.signatures.len(),
+            covered: self.covered.clone(),
+            vote_count: self.count,
+            aggregate: if self.poisoned { None } else { self.aggregate },
+            memo: self
+                .memo
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            cell: Arc::clone(&self.memo),
+        }
+    }
 }
 
 /// Keep `memo` for its bucket, unless the one held already covers as much:
@@ -154,13 +167,13 @@ impl Default for AttestationPool {
 }
 
 /// What one committee's vote entry costs: the entry, one signature slot per
-/// member, and its aggregate memo (the cell, the memo and its bitset).
+/// member, the live bitset and the memo cell with its own bitset.
 fn votes_bytes(committee_len: usize) -> usize {
     std::mem::size_of::<Votes>()
         + committee_len.saturating_mul(std::mem::size_of::<Option<BlsSignature>>())
         + std::mem::size_of::<Mutex<Option<AggregateMemo>>>()
         + 2 * std::mem::size_of::<usize>()
-        + committee_len.div_ceil(64) * std::mem::size_of::<u64>()
+        + 2 * committee_len.div_ceil(64) * std::mem::size_of::<u64>()
 }
 
 /// What one held aggregate costs: the container and its bitlist.
@@ -303,9 +316,64 @@ impl AttestationPool {
     /// Returns whether the vote was recorded: `false` when its position
     /// already holds one, or when a new data and committee entry would take
     /// the pool past its byte budget.
+    ///
+    /// The signature is decoded and subgroup-checked only once the vote is
+    /// recorded, so a repeat or a vote refused for the budget costs no BLS
+    /// work. Bytes that do not decode are still recorded at their position,
+    /// and leave the bucket with no aggregate, as aggregating its votes from
+    /// scratch would. A caller that verified the signature passes it to
+    /// [`Self::insert_validated`] instead, which skips the check.
     pub fn insert(
         &mut self,
         attestation: &SingleAttestation,
+        committee_position: usize,
+        committee_len: usize,
+    ) -> bool {
+        self.insert_vote(attestation, None, committee_position, committee_len)
+    }
+
+    /// [`Self::insert`] for an attestation whose signature a pairing verified,
+    /// `signature` being that verification's answer: added to the bucket's
+    /// sum as it is, with no decode or subgroup check.
+    ///
+    /// `signature` must be `attestation.signature`. One that is not is refused
+    /// (`false`, the pool unchanged), since the vote held at the position and
+    /// the bucket's sum would then disagree; it is a caller's bug, but refused
+    /// rather than a panic, which under the pool's lock would poison it for
+    /// every later caller.
+    pub fn insert_validated(
+        &mut self,
+        attestation: &SingleAttestation,
+        signature: bls::CheckedSignature,
+        committee_position: usize,
+        committee_len: usize,
+    ) -> bool {
+        if *signature.bytes() != attestation.signature {
+            let slot = attestation.data.slot;
+            let validator = attestation.attester_index;
+            tracing::error!(
+                %slot,
+                validator,
+                "Refused a vote whose verified signature is not the attestation's"
+            );
+            return false;
+        }
+        self.insert_vote(
+            attestation,
+            Some(signature),
+            committee_position,
+            committee_len,
+        )
+    }
+
+    /// [`Self::insert`] and [`Self::insert_validated`]: `checked` is
+    /// `attestation.signature` as a pairing verified it, `None` when only its
+    /// bytes are known, which are then checked if, and only if, the vote is
+    /// recorded.
+    fn insert_vote(
+        &mut self,
+        attestation: &SingleAttestation,
+        checked: Option<bls::CheckedSignature>,
         committee_position: usize,
         committee_len: usize,
     ) -> bool {
@@ -326,11 +394,21 @@ impl AttestationPool {
         let votes = self.votes.entry(key).or_insert_with(|| Votes {
             data: attestation.data,
             signatures: vec![None; committee_len],
+            covered: vec![0; committee_len.div_ceil(64)],
+            count: 0,
+            aggregate: None,
+            poisoned: false,
             memo: MemoCell::default(),
         });
         match votes.signatures.get_mut(committee_position) {
             Some(position @ None) => {
                 *position = Some(attestation.signature);
+                votes.covered[committee_position / 64] |= 1 << (committee_position % 64);
+                votes.count += 1;
+                // A poisoned bucket has no aggregate to add to.
+                if !votes.poisoned && !votes.add_to_sum(checked, &attestation.signature) {
+                    votes.poisoned = true;
+                }
                 true
             }
             Some(Some(_)) | None => false,
@@ -389,7 +467,15 @@ impl AttestationPool {
     /// statement; chaining `.aggregate()` onto the same expression would hold
     /// the lock through the aggregation.
     pub fn snapshot_block_candidates(&self) -> BlockCandidatesSnapshot {
-        BlockCandidatesSnapshot(self.snapshot(None, None))
+        self.snapshot_block_candidates_where(|_| true)
+    }
+
+    /// Filter by data before copying any votes or recorded aggregates.
+    pub fn snapshot_block_candidates_where(
+        &self,
+        keep: impl Fn(&AttestationData) -> bool,
+    ) -> BlockCandidatesSnapshot {
+        BlockCandidatesSnapshot(self.snapshot_where(|data, _| keep(data), true))
     }
 
     /// Drop everything more than an epoch older than `slot`.
@@ -448,7 +534,7 @@ impl AttestationPool {
     /// aggregation runs after the pool's lock is released
     /// ([`VoteBucketSnapshot::aggregate`]).
     ///
-    /// Copies only the positions that voted. `None` exactly when
+    /// Copies the running sum and bitsets. `None` exactly when
     /// [`Self::aggregate`] finds no bucket: nothing held for that data and
     /// committee, or data that is not for `slot`. Recorded aggregates are not
     /// consulted, as [`Self::aggregate`] never did.
@@ -462,53 +548,95 @@ impl AttestationPool {
         if votes.data.slot != slot {
             return None;
         }
-        let (memo, since) = copy_votes(votes);
         Some(VoteBucketSnapshot {
             data: votes.data,
             committee_index,
-            committee_len: votes.signatures.len(),
-            memo,
-            votes: since,
-            cell: Arc::clone(&votes.memo),
+            votes: votes.snapshot(),
         })
     }
 }
 
-/// One data and committee's pooled votes, copied out of the pool by
-/// [`AttestationPool::snapshot_votes`] so the aggregation that turns them
-/// into an `Attestation` runs without the pool's lock.
+/// A point-in-time sum and its positions, independent of later inserts.
 #[derive(Debug, Clone)]
 pub struct VoteBucketSnapshot {
     data: AttestationData,
     committee_index: CommitteeIndex,
-    /// The committee's length, the aggregation bitlist's.
-    committee_len: usize,
-    /// The bucket's last aggregate when the snapshot was taken.
-    memo: Option<AggregateMemo>,
-    /// The positions holding a vote `memo` does not cover, with their
-    /// signatures, in position order: every vote, when there is no memo.
-    votes: Vec<(usize, BlsSignature)>,
-    /// Where this snapshot's aggregate is remembered for the next one.
-    cell: MemoCell,
+    votes: VoteSnapshot,
 }
 
 impl VoteBucketSnapshot {
-    /// The votes aggregated into electra's single-committee `Attestation`,
-    /// exactly as [`AttestationPool::aggregate`] answers: `None` when no
-    /// signature aggregates (no position voted, or one does not decode).
-    /// Only the votes since the bucket's last aggregate are added to it, and
-    /// the result is remembered for the next. Aggregates BLS signatures, so
-    /// call it off the lock and off an async worker.
     pub fn aggregate(self) -> Option<Attestation> {
-        let (attestation, memo) = aggregate_votes(
-            &self.data,
-            self.committee_index,
-            self.committee_len,
-            self.memo.as_ref(),
-            &self.votes,
-        )?;
-        remember(&self.cell, memo);
-        Some(attestation)
+        self.votes.aggregate(self.data, self.committee_index)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VoteSnapshot {
+    committee_len: usize,
+    covered: Vec<u64>,
+    vote_count: usize,
+    aggregate: Option<bls::ValidatedAggregateSignature>,
+    memo: Option<AggregateMemo>,
+    cell: MemoCell,
+}
+
+fn positions(covered: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    covered.iter().enumerate().flat_map(|(i, &word)| {
+        let mut remaining = word;
+        std::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let bit = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            Some(i * 64 + bit)
+        })
+    })
+}
+
+impl VoteSnapshot {
+    /// Compress at most once. If valid votes cancel, serve only the last
+    /// usable subset, including its original positions (consensus-specs #5906).
+    fn aggregate(
+        &self,
+        data: AttestationData,
+        committee_index: CommitteeIndex,
+    ) -> Option<Attestation> {
+        let memo = self.memo.as_ref();
+        let fresh = if memo.is_some_and(|held| held.count == self.vote_count) {
+            None
+        } else {
+            self.aggregate?.to_bls_signature()
+        };
+        let (signature, covered) = match fresh {
+            Some(signature) => (signature, &self.covered),
+            None => {
+                let held = memo?;
+                (held.signature, &held.covered)
+            }
+        };
+        let mut aggregation_bits = AggregationBits::with_length(self.committee_len).ok()?;
+        for position in positions(covered) {
+            aggregation_bits.set(position, true).ok()?;
+        }
+        let mut committee_bits = CommitteeBits::default();
+        committee_bits.set(committee_index as usize, true).ok()?;
+        if fresh.is_some() {
+            remember(
+                &self.cell,
+                AggregateMemo {
+                    signature,
+                    covered: self.covered.clone(),
+                    count: self.vote_count,
+                },
+            );
+        }
+        Some(Attestation {
+            aggregation_bits,
+            data,
+            signature,
+            committee_bits,
+        })
     }
 }
 
@@ -523,8 +651,13 @@ impl BlockCandidatesSnapshot {
     /// [`AttestationPool::block_candidates`] answers. Aggregates BLS
     /// signatures, so call it off the lock and off an async worker.
     pub fn aggregate(self) -> Vec<Attestation> {
+        self.aggregate_where(|_| true)
+    }
+
+    pub fn aggregate_where(self, keep: impl FnMut(&PoolEntrySnapshot) -> bool) -> Vec<Attestation> {
         self.0
             .into_iter()
+            .filter(keep)
             .filter_map(PoolEntrySnapshot::into_best_aggregate)
             .collect()
     }
@@ -537,22 +670,24 @@ impl BlockCandidatesSnapshot {
 pub struct PoolEntrySnapshot {
     pub data: AttestationData,
     pub committee_index: CommitteeIndex,
-    /// The committee's length, the aggregation bitlist's.
-    committee_len: usize,
-    /// The votes' last aggregate when the snapshot was taken.
-    memo: Option<AggregateMemo>,
-    /// The positions holding a vote `memo` does not cover, with their
-    /// signatures, in position order: every vote, when there is no memo.
-    votes: Vec<(usize, BlsSignature)>,
-    /// Where this snapshot's aggregate of the votes is remembered for the
-    /// next one; `None` for an entry with a recorded aggregate alone.
-    cell: Option<MemoCell>,
+    votes: Option<VoteSnapshot>,
     /// The best single-committee aggregate recorded for this data and
     /// committee.
     recorded: Option<Attestation>,
 }
 
 impl PoolEntrySnapshot {
+    /// Inspect both possible sources without compressing the running sum.
+    pub fn any_voted_position(&self, pred: impl Fn(usize) -> bool) -> bool {
+        self.votes
+            .as_ref()
+            .is_some_and(|votes| positions(&votes.covered).any(&pred))
+            || self.recorded.as_ref().is_some_and(|recorded| {
+                let bits = &recorded.aggregation_bits;
+                (0..bits.len()).any(|i| bits.get(i).unwrap_or(false) && pred(i))
+            })
+    }
+
     /// The best aggregate this entry makes: whichever of the votes aggregated
     /// and the recorded aggregate covers more members, as
     /// [`AttestationPool::block_candidates`] picks. Aggregates BLS signatures,
@@ -568,24 +703,16 @@ impl PoolEntrySnapshot {
         better_covered(from_votes, self.recorded)
     }
 
-    /// The pooled votes aggregated, `None` when none voted: only the votes
-    /// since the bucket's last aggregate are added to it, and the result is
-    /// remembered for the next.
     fn votes_aggregate(&self) -> Option<Attestation> {
-        if self.votes.is_empty() && self.memo.is_none() {
+        let votes = self.votes.as_ref()?;
+        if self
+            .recorded
+            .as_ref()
+            .is_some_and(|a| set_bits(a) > votes.vote_count)
+        {
             return None;
         }
-        let (attestation, memo) = aggregate_votes(
-            &self.data,
-            self.committee_index,
-            self.committee_len,
-            self.memo.as_ref(),
-            &self.votes,
-        )?;
-        if let Some(cell) = &self.cell {
-            remember(cell, memo);
-        }
-        Some(attestation)
+        votes.aggregate(self.data, self.committee_index)
     }
 }
 
@@ -607,79 +734,13 @@ fn better_covered(
     }
 }
 
-/// `memo`'s positions and `votes` (committee positions and their signatures,
-/// none of them `memo`'s) aggregated into electra's single-committee
-/// `Attestation`, with the memo that covers them all. `None` when there is
-/// nothing to aggregate or a signature does not decode, as aggregating every
-/// vote from scratch would answer.
-///
-/// With no vote since the memo, its signature is the aggregate as it is: no
-/// BLS work at all.
-///
-/// Valid votes whose signers' keys cancel (`P` and `-P`) add up to the point
-/// at infinity, which `bls_aggregate_signatures` (consensus-specs #5906)
-/// refuses: an aggregate there fails verification, so it must not be served
-/// or remembered. The memo alone is then the answer, a valid aggregate of
-/// the votes it covers; with no memo there is none.
-fn aggregate_votes(
-    data: &AttestationData,
-    committee_index: CommitteeIndex,
-    committee_len: usize,
-    memo: Option<&AggregateMemo>,
-    votes: &[(usize, BlsSignature)],
-) -> Option<(Attestation, AggregateMemo)> {
-    let mut aggregation_bits = AggregationBits::with_length(committee_len).ok()?;
-    let mut covered = vec![0u64; committee_len.div_ceil(64)];
-    let mut count = 0;
-    let mut signatures = Vec::with_capacity(votes.len() + 1);
-    if let Some(memo) = memo {
-        for position in (0..committee_len).filter(|&position| memo.covers(position)) {
-            aggregation_bits.set(position, true).ok()?;
-            covered[position / 64] |= 1 << (position % 64);
-            count += 1;
-        }
-        signatures.push(memo.signature);
-    }
-    for &(position, signature) in votes {
-        aggregation_bits.set(position, true).ok()?;
-        covered[position / 64] |= 1 << (position % 64);
-        count += 1;
-        signatures.push(signature);
-    }
-    let signature = match (memo, votes) {
-        (Some(memo), []) => memo.signature,
-        _ => match bls::bls_aggregate_signatures(&signatures).ok()? {
-            Some(signature) => signature,
-            None => {
-                let memo = memo?;
-                return aggregate_votes(data, committee_index, committee_len, Some(memo), &[]);
-            }
-        },
-    };
-    let mut committee_bits = CommitteeBits::default();
-    committee_bits.set(committee_index as usize, true).ok()?;
-    let attestation = Attestation {
-        aggregation_bits,
-        data: *data,
-        signature,
-        committee_bits,
-    };
-    let memo = AggregateMemo {
-        covered,
-        count,
-        signature,
-    };
-    Some((attestation, memo))
-}
-
 impl AttestationPool {
     /// Every data and committee the pool holds votes or an aggregate for,
     /// narrowed to `slot` and `committee_index` when given, copied out so the
     /// caller can aggregate them after releasing the lock.
     ///
     /// Holds the lock only for the copy, which is bounded by the pool's byte
-    /// budget and copies just the positions that voted; no signature is
-    /// aggregated under it.
+    /// budget. The per-position signatures stay in the pool.
     pub fn snapshot(
         &self,
         slot: Option<Slot>,
@@ -689,43 +750,38 @@ impl AttestationPool {
             slot.is_none_or(|slot| data.slot == slot)
                 && committee_index.is_none_or(|index| committee == index)
         };
-        let mut entries: HashMap<(Root, CommitteeIndex), PoolEntrySnapshot> = HashMap::new();
-        for (&(data_root, committee), votes) in &self.votes {
-            if !wanted(&votes.data, committee) {
+        self.snapshot_where(wanted, false)
+    }
+
+    fn snapshot_where(
+        &self,
+        wanted: impl Fn(&AttestationData, CommitteeIndex) -> bool,
+        omit_dominated: bool,
+    ) -> Vec<PoolEntrySnapshot> {
+        let mut entries = Vec::new();
+        for (key, votes) in &self.votes {
+            if !wanted(&votes.data, key.1) {
                 continue;
             }
-            let (memo, since) = copy_votes(votes);
-            entries.insert(
-                (data_root, committee),
-                PoolEntrySnapshot {
-                    data: votes.data,
-                    committee_index: committee,
-                    committee_len: votes.signatures.len(),
-                    memo,
-                    votes: since,
-                    cell: Some(Arc::clone(&votes.memo)),
-                    recorded: None,
-                },
-            );
+            let recorded = self.aggregates.get(key);
+            let dominated = omit_dominated && recorded.is_some_and(|a| set_bits(a) > votes.count);
+            entries.push(PoolEntrySnapshot {
+                data: votes.data,
+                committee_index: key.1,
+                votes: (!dominated).then(|| votes.snapshot()),
+                recorded: recorded.cloned(),
+            });
         }
-        for (&(data_root, committee), aggregate) in &self.aggregates {
-            if !wanted(&aggregate.data, committee) {
-                continue;
-            }
-            entries
-                .entry((data_root, committee))
-                .or_insert_with(|| PoolEntrySnapshot {
+        for (key, aggregate) in &self.aggregates {
+            if wanted(&aggregate.data, key.1) && !self.votes.contains_key(key) {
+                entries.push(PoolEntrySnapshot {
                     data: aggregate.data,
-                    committee_index: committee,
-                    committee_len: aggregate.aggregation_bits.len(),
-                    memo: None,
-                    votes: Vec::new(),
-                    cell: None,
-                    recorded: None,
-                })
-                .recorded = Some(aggregate.clone());
+                    committee_index: key.1,
+                    votes: None,
+                    recorded: Some(aggregate.clone()),
+                });
+            }
         }
-        let mut entries: Vec<_> = entries.into_values().collect();
         entries.sort_by_key(|entry| (entry.data.slot, entry.committee_index));
         entries
     }
@@ -741,9 +797,7 @@ pub fn single_committee(attestation: &Attestation) -> Option<CommitteeIndex> {
 }
 
 fn set_bits(attestation: &Attestation) -> usize {
-    (0..attestation.aggregation_bits.len())
-        .filter(|&i| attestation.aggregation_bits.get(i).unwrap_or(false))
-        .count()
+    attestation.aggregation_bits.count_ones()
 }
 
 #[cfg(test)]
@@ -751,14 +805,30 @@ mod tests {
     use super::*;
     use ethlambda_types::beacon::containers::shared::Checkpoint;
 
-    /// Validator `index`'s signature over `message` under a key derived from
-    /// the index, so every call for one validator signs with the same key.
-    fn sign_for(index: usize, message: Root) -> BlsSignature {
+    /// Validator `index`'s key, derived from the index, so every call for
+    /// one validator signs with the same key.
+    fn secret_key(index: usize) -> blst::min_pk::SecretKey {
         let mut ikm = [0u8; 32];
         ikm[..8].copy_from_slice(&(index as u64 + 1).to_le_bytes());
-        let secret = blst::min_pk::SecretKey::key_gen(&ikm, &[])
-            .expect("32 bytes of input material is enough for key generation");
-        BlsSignature(secret.sign(message.as_slice(), bls::DST, &[]).to_bytes())
+        blst::min_pk::SecretKey::key_gen(&ikm, &[])
+            .expect("32 bytes of input material is enough for key generation")
+    }
+
+    /// Validator `index`'s signature over `message`.
+    fn sign_for(index: usize, message: Root) -> BlsSignature {
+        let signature = secret_key(index).sign(message.as_slice(), bls::DST, &[]);
+        BlsSignature(signature.to_bytes())
+    }
+
+    /// `attestation`'s signature as a pairing against its attester's key
+    /// verifies it, the only way to get a [`bls::CheckedSignature`].
+    fn checked(attestation: &SingleAttestation) -> bls::CheckedSignature {
+        let key = secret_key(attestation.attester_index as usize).sk_to_pk();
+        let pubkey = ethlambda_types::beacon::primitives::BlsPubkey(key.to_bytes());
+        let message = attestation.data.hash_tree_root();
+        bls::SignatureSet::single(&pubkey, message, &attestation.signature)
+            .and_then(|set| set.verify_checked())
+            .expect("signed by its attester")
     }
 
     fn data(slot: Slot) -> AttestationData {
@@ -1165,8 +1235,66 @@ mod tests {
         }
     }
 
-    /// Each aggregate adds only the votes since the bucket's last one to
-    /// that one's signature, and still comes out exactly as aggregating every
+    #[test]
+    fn invalid_bytes_poison_only_an_inserted_vote() {
+        let mut pool = AttestationPool::default();
+        let valid = vote(5, 2, 10);
+        let mut invalid = vote(5, 2, 11);
+        invalid.signature = BlsSignature::default();
+        assert!(pool.insert(&valid, 0, 2));
+        assert!(!pool.insert(&invalid, 0, 2));
+        assert_eq!(pool.block_candidates()[0].signature, valid.signature);
+        assert!(pool.insert(&invalid, 1, 2));
+        assert!(pool.block_candidates().is_empty());
+    }
+
+    /// A verified signature goes in only with the attestation it verified:
+    /// another's is refused before the pool changes at all, so the vote held
+    /// at a position and the bucket's sum cannot disagree.
+    #[test]
+    fn a_verified_signature_goes_in_only_with_its_own_attestation() {
+        let mut pool = AttestationPool::default();
+        let (own, other) = (vote(5, 2, 10), vote(5, 2, 11));
+        assert!(!pool.insert_validated(&own, checked(&other), 0, 2));
+        assert_eq!(pool.bytes(), 0, "no bucket was made for it");
+        assert!(!pool.holds_vote(&own));
+
+        assert!(pool.insert_validated(&own, checked(&own), 0, 2));
+        assert!(pool.insert(&other, 1, 2));
+        assert_eq!(
+            pool.block_candidates(),
+            vec![from_scratch(&[(0, own), (1, other)], 2, 2)],
+            "verified and serialized votes sum alike"
+        );
+    }
+
+    #[test]
+    fn filter_before_compression_and_omit_dominated_votes() {
+        let mut pool = AttestationPool::default();
+        let first = vote(5, 2, 10);
+        assert!(pool.insert_validated(&first, checked(&first), 65, 70));
+        assert!(!pool.insert_validated(&first, checked(&first), 65, 70));
+        assert!(pool.holds_vote(&first));
+        pool.insert(&vote(6, 2, 11), 0, 70);
+        let snapshot = pool.snapshot_block_candidates_where(|data| data.slot == 5);
+        assert_eq!(snapshot.0.len(), 1);
+        assert!(snapshot.0[0].any_voted_position(|i| i == 65));
+        assert!(
+            snapshot
+                .aggregate_where(|entry| entry.any_voted_position(|i| i == 0))
+                .is_empty()
+        );
+        let root = data(5).hash_tree_root();
+        assert!(pool.votes[&(root, 2)].memo.lock().unwrap().is_none());
+        let recorded = from_scratch(&[(0, vote(5, 2, 12)), (1, vote(5, 2, 13))], 70, 2);
+        assert!(pool.insert_aggregate(recorded.clone()));
+        let snapshot = pool.snapshot_block_candidates_where(|data| data.slot == 5);
+        assert!(snapshot.0[0].votes.is_none());
+        assert!(snapshot.0[0].any_voted_position(|i| i == 1));
+        assert_eq!(snapshot.aggregate(), vec![recorded]);
+    }
+
+    /// The running sum comes out exactly as aggregating every
     /// vote from scratch does, bits and bytes, through the aggregate route
     /// and through the block candidates alike, with votes arriving between
     /// aggregates and positions across more than one bitset word. A
@@ -1190,8 +1318,8 @@ mod tests {
 
         insert(&mut pool, &voted[..2]);
         let stale = pool.snapshot_votes(root, 5, 2).unwrap();
-        assert_eq!(stale.votes.len(), 2);
-        assert!(stale.memo.is_none());
+        assert_eq!(stale.votes.vote_count, 2);
+        assert!(stale.votes.memo.is_none());
         let first = pool
             .snapshot_votes(root, 5, 2)
             .unwrap()
@@ -1201,12 +1329,11 @@ mod tests {
 
         insert(&mut pool, &voted[2..4]);
         let snapshot = pool.snapshot_votes(root, 5, 2).unwrap();
-        assert_eq!(snapshot.memo.as_ref().unwrap().count, 2);
+        let held = snapshot.votes.memo.as_ref().unwrap();
+        assert_eq!(held.count, 2);
         assert_eq!(
-            snapshot
-                .votes
-                .iter()
-                .map(|(position, _)| *position)
+            positions(&snapshot.votes.covered)
+                .filter(|&i| !positions(&held.covered).any(|p| p == i))
                 .collect::<Vec<_>>(),
             [64, 65],
             "only the votes since"
@@ -1217,8 +1344,13 @@ mod tests {
         );
 
         // Nothing new: the memo is the aggregate, with nothing to add.
-        let unchanged = pool.snapshot_votes(root, 5, 2).unwrap();
-        assert!(unchanged.votes.is_empty());
+        let mut unchanged = pool.snapshot_votes(root, 5, 2).unwrap();
+        assert_eq!(
+            unchanged.votes.vote_count,
+            unchanged.votes.memo.as_ref().unwrap().count
+        );
+        // With an up-to-date memo no projective point should be needed.
+        unchanged.votes.aggregate = None;
         assert_eq!(
             unchanged.aggregate().unwrap(),
             from_scratch(&voted[..4], len, 2)
@@ -1226,11 +1358,8 @@ mod tests {
 
         insert(&mut pool, &voted[4..]);
         let entries = pool.snapshot(Some(5), Some(2));
-        assert_eq!(
-            entries[0].votes.len(),
-            2,
-            "the candidates add only the votes since too"
-        );
+        let votes = entries[0].votes.as_ref().unwrap();
+        assert_eq!(votes.vote_count - votes.memo.as_ref().unwrap().count, 2);
         assert_eq!(
             entries[0].best_aggregate().unwrap(),
             from_scratch(&voted, len, 2)
@@ -1269,7 +1398,7 @@ mod tests {
         );
 
         let fresh = pool.snapshot_votes(root, 5, 0).unwrap();
-        assert!(fresh.memo.is_none());
+        assert!(fresh.votes.memo.is_none());
         assert_eq!(
             fresh.aggregate().unwrap(),
             from_scratch(&[(2, c)], 4, 0),

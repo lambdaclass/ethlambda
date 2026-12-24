@@ -21,13 +21,13 @@
 
 use std::collections::BTreeMap;
 
-use super::block_production::{Operations, pack_attestations};
+use super::block_production::{Operations, pack_attestations_with_cache};
 use super::bls;
 use super::config::Config;
 use super::error::{Error, Result, verify};
 use super::helpers::accessors::{
-    ActiveBalanceCache, PubkeyIndexCache, get_beacon_proposer_index, get_current_epoch,
-    get_randao_mix,
+    ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_beacon_proposer_index,
+    get_current_epoch, get_randao_mix,
 };
 use super::helpers::gloas::{
     can_builder_cover_bid, get_indexed_payload_attestation, get_ptc, gloas_state_ref,
@@ -175,7 +175,7 @@ pub fn parse_gloas_execution_requests(list: &[Vec<u8>]) -> Result<ExecutionReque
 /// Pick the attestations for a gloas block at `state`'s slot from the
 /// electra-shaped pool `candidates`.
 ///
-/// Everything [`pack_attestations`] enforces, plus gloas `process_attestation`'s
+/// Everything [`pack_attestations_with_cache`] enforces, plus gloas `process_attestation`'s
 /// payload-availability rule: `data.index` is `0` or `1`, and `0` when the
 /// vote is for the block of its own slot (`is_attestation_same_slot`), which
 /// `get_attestation_participation_flag_indices` asserts. A vote failing that
@@ -184,13 +184,27 @@ pub fn pack_gloas_attestations(
     state: &BeaconState,
     candidates: Vec<electra::Attestation>,
 ) -> Vec<gloas::Attestation> {
-    let includable = |attestation: &electra::Attestation| {
-        let data = &attestation.data;
-        data.index < 2
-            && is_attestation_same_slot(state, data)
-                .is_ok_and(|same_slot| !same_slot || data.index == 0)
-    };
-    pack_attestations(state, candidates.into_iter().filter(includable).collect())
+    pack_gloas_attestations_with_cache(state, candidates, &CommitteeCache::default())
+}
+
+pub fn is_includable_gloas_data(
+    state: &BeaconState,
+    data: &ethlambda_types::beacon::containers::shared::AttestationData,
+) -> bool {
+    data.index < 2
+        && is_attestation_same_slot(state, data)
+            .is_ok_and(|same_slot| !same_slot || data.index == 0)
+}
+
+pub fn pack_gloas_attestations_with_cache(
+    state: &BeaconState,
+    candidates: Vec<electra::Attestation>,
+    committees: &CommitteeCache,
+) -> Vec<gloas::Attestation> {
+    let eligible = candidates
+        .into_iter()
+        .filter(|a| is_includable_gloas_data(state, &a.data));
+    pack_attestations_with_cache(state, eligible.collect(), committees)
         .iter()
         .map(gloas::Attestation::from)
         .collect()
@@ -693,7 +707,7 @@ pub mod test_support {
     use super::*;
     use crate::beacon::ForkName;
     use crate::beacon::block_production::{advance_to_slot, empty_sync_aggregate};
-    use crate::beacon::helpers::accessors::{CommitteeCache, get_domain};
+    use crate::beacon::helpers::accessors::get_domain;
     use crate::beacon::helpers::fulu::initialize_proposer_lookahead;
     use crate::beacon::helpers::gloas::compute_ptc;
     use crate::beacon::helpers::misc::compute_signing_root;
@@ -1379,6 +1393,20 @@ mod gloas_block_production_tests {
             1
         );
         assert!(pack_gloas_attestations(&state, vec![vote(&state, elsewhere, 2)]).is_empty());
+
+        let mut pool = ethlambda_storage::pools::AttestationPool::default();
+        for index in 0..=2 {
+            assert!(pool.insert_aggregate(vote(&state, parent_root, index)));
+        }
+        let cache = CommitteeCache::default();
+        let snapshot = pool.snapshot_block_candidates_where(|data| data.index < 2);
+        let eligible =
+            crate::beacon::block_production::aggregate_block_candidates(&state, snapshot, &cache);
+        assert_eq!(eligible, vec![vote(&state, parent_root, 0)]);
+        assert_eq!(
+            pack_gloas_attestations_with_cache(&state, eligible, &cache),
+            pack_gloas_attestations(&state, pool.block_candidates())
+        );
 
         // The packed vote rides in a block that passes the full STF.
         let packed = pack_gloas_attestations(&state, vec![vote(&state, parent_root, 0)]);

@@ -1,0 +1,16 @@
+# Planted bug: a sum at the point at infinity is compressed and served as an aggregate
+# Invariant: POOL-001
+# Expect: pools::attestation::tests::votes_whose_signatures_cancel_aggregate_to_nothing_and_are_not_remembered
+diff --git a/crates/common/crypto/src/bls.rs b/crates/common/crypto/src/bls.rs
+index 6ca38fe9b..49cd60d88 100644
+--- a/crates/common/crypto/src/bls.rs
++++ b/crates/common/crypto/src/bls.rs
+@@ -654,7 +654,7 @@ impl ValidatedAggregateSignature {
+     /// (`bls_aggregate_signatures`, consensus-specs #5906).
+     pub fn to_bls_signature(self) -> Option<BlsSignature> {
+         let bytes = self.0.to_signature().to_bytes();
+-        (bytes != G2_POINT_AT_INFINITY).then_some(BlsSignature(bytes))
++        (!bytes.is_empty()).then_some(BlsSignature(bytes))
+     }
+ }
+ 
