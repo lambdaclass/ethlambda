@@ -1,0 +1,33 @@
+name: "Install kurtosis"
+description: "Install a pinned kurtosis CLI from its apt repository"
+
+inputs:
+  version:
+    description: "Version of the kurtosis-cli package"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install kurtosis
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        echo "deb [trusted=yes] https://sdk.kurtosis.com/kurtosis-cli-release-artifacts/ /" \
+          | sudo tee /etc/apt/sources.list.d/kurtosis.list
+        # Both commands together: `apt-get update` exits 0 when it cannot reach
+        # a repository, and only the install then fails.
+        attempt=1
+        until sudo apt-get update && sudo apt-get install -y "kurtosis-cli=$VERSION"; do
+          if (( attempt >= 5 )); then
+            echo "::error::could not install kurtosis-cli $VERSION after $attempt attempts"
+            exit 1
+          fi
+          attempt=$((attempt + 1))
+          echo "kurtosis install failed, attempt $attempt in 15 s"
+          sleep 15
+        done
+        kurtosis analytics disable
+        kurtosis version
