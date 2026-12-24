@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use ethlambda_types::time::unix_now_ms;
+use ethrex_common::H256;
 use ethrex_p2p::discovery::{
     DiscoveryHandle, DiscoveryServer, PeerEvent, lookup_interval_function,
 };
@@ -378,19 +379,24 @@ fn outbound_reservation(wire: &Wire, target_peers: usize) -> Option<usize> {
         .map(|_| crate::beacon::swarm::max_outbound_connections(target_peers) as usize)
 }
 
-/// How long the poll task waits after discovery offers nothing.
+/// How long the poll task waits after discovery offers nothing, which ends a
+/// pass over the nodes it knows.
 ///
-/// Not an end: ethrex clears its tried set once a full scan finds nothing
-/// eligible, and discv5 keeps crawling underneath, so contacts reappear on
-/// their own. This is only the rate of asking whether they have.
+/// Not an end: ethrex then clears its tried set, so the next draw starts over
+/// with every node it is not connected to, and discv5 keeps crawling
+/// underneath. Doubled, up to [`CONTACT_POLL_IDLE_MAX`], for each pass in a row
+/// that had next to nobody to dial ([`ContactPasses::end_pass`]).
 ///
-/// Under ethrex's own lookup interval, which is bounded by
-/// `INITIAL_LOOKUP_INTERVAL_MS` and `LOOKUP_INTERVAL_MS`, so the crawl stays
-/// the thing that decides when a new peer is available and this poll is never
-/// what delays one. It matters most on an empty table at startup, where the
-/// dial loop previously re-asked on every 20ms tick and this task is the only
-/// thing asking at all.
+/// Short, because on an empty table at startup this task is the only thing
+/// asking whether the crawl has found anyone.
 const CONTACT_POLL_IDLE: Duration = Duration::from_millis(250);
+
+/// The longest wait between two passes, and so the most the poll can delay a
+/// peer the crawl has just found.
+const CONTACT_POLL_IDLE_MAX: Duration = Duration::from_secs(2);
+
+/// How long [`ContactPasses`] remembers what a node came to.
+const CONTACT_MEMORY: Duration = Duration::from_secs(60);
 
 /// Record the attestation subnets `peer` says it is on, from its `MetaData`
 /// answer.
@@ -1273,6 +1279,10 @@ fn keep_the_best(candidates: &mut Vec<DiscoveredPeer>) {
 /// down for candidates nobody ever dialed. A full buffer stops it asking
 /// instead.
 ///
+/// Once a pass is over, the next one draws the same nodes again, so the task
+/// waits longer between passes with next to nobody to dial, and does not look
+/// again for the record of a node that had none ([`ContactPasses`]).
+///
 /// The task ends when the receiver does, which is when the `P2PServer` holding
 /// [`DiscoveryState`] is dropped.
 fn spawn_contact_poll(
@@ -1281,10 +1291,11 @@ fn spawn_contact_poll(
 ) -> mpsc::Receiver<DiscoveredPeer> {
     let (contacts, receiver) = mpsc::channel(DISCOVERY_CANDIDATE_BATCH);
     tokio::spawn(async move {
+        let mut passes = ContactPasses::new(Instant::now());
         while let Ok(permit) = contacts.reserve().await {
             let Some(node) = handle.next_dial_candidate().await else {
                 drop(permit);
-                tokio::time::sleep(CONTACT_POLL_IDLE).await;
+                tokio::time::sleep(passes.end_pass(Instant::now())).await;
                 continue;
             };
             // A node whose filed record the policy no longer admits is on a
@@ -1298,15 +1309,84 @@ fn spawn_contact_poll(
             let node_id = node.node_id();
             let peer = if filter.is_filed(&node_id) {
                 filter.dial_target_for(&node_id)
+            } else if passes.missed.contains(&node_id) {
+                None
             } else {
-                refile_from_discovery(&handle, &filter, &node).await
+                let refiled = refile_from_discovery(&handle, &filter, &node).await;
+                if refiled.is_none() {
+                    passes.missed.insert(node_id);
+                }
+                refiled
             };
             if let Some(peer) = peer {
+                passes.offer(node_id);
                 permit.send(peer);
             }
         }
     });
     receiver
+}
+
+/// What [`spawn_contact_poll`]'s passes over discovery's nodes came to lately.
+///
+/// Both sets are emptied at the end of a pass, once every [`CONTACT_MEMORY`],
+/// which is what bounds them: they hold no more nodes than discovery offers in
+/// that time.
+struct ContactPasses {
+    /// Nodes with nothing filed and no record to file. Most of what discovery
+    /// offers on a small network: its pool keeps every node it has heard of,
+    /// those of other networks included, long after dropping their contacts.
+    /// Forgetting one late costs nothing, since a record that arrives for it is
+    /// filed by the filter, and a filed node is not looked up here.
+    missed: HashSet<H256>,
+    /// Nodes handed to the dial loop.
+    offered: HashSet<H256>,
+    forget_at: Instant,
+    /// Whether this pass has offered a node that was not in `offered`.
+    found_new: bool,
+    /// How many nodes this pass has offered.
+    offers: usize,
+    idle: Duration,
+}
+
+impl ContactPasses {
+    fn new(now: Instant) -> Self {
+        Self {
+            missed: HashSet::new(),
+            offered: HashSet::new(),
+            forget_at: now + CONTACT_MEMORY,
+            found_new: false,
+            offers: 0,
+            idle: CONTACT_POLL_IDLE,
+        }
+    }
+
+    fn offer(&mut self, node_id: H256) {
+        self.found_new |= self.offered.insert(node_id);
+        self.offers += 1;
+    }
+
+    /// Close a pass, and say how long to wait before the next.
+    ///
+    /// Longer each time, unless the pass offered somebody new, or enough peers
+    /// to fill the channel. The dial loop's own rate paces a pass like that
+    /// one, and dialing the same peers again soon is worth it: those that were
+    /// full a moment ago may have room now. A handful of known peers is not
+    /// worth drawing the whole pool again for.
+    fn end_pass(&mut self, now: Instant) -> Duration {
+        let filled = std::mem::take(&mut self.offers) >= DISCOVERY_CANDIDATE_BATCH;
+        if std::mem::take(&mut self.found_new) || filled {
+            self.idle = CONTACT_POLL_IDLE;
+        }
+        if now >= self.forget_at {
+            self.missed.clear();
+            self.offered.clear();
+            self.forget_at = now + CONTACT_MEMORY;
+        }
+        let idle = self.idle;
+        self.idle = (idle * 2).min(CONTACT_POLL_IDLE_MAX);
+        idle
+    }
 }
 
 /// The dial target for a node discovery offers and nothing is filed for, from
@@ -1590,6 +1670,53 @@ mod tests {
         // A close reported for a peer no longer held changes nothing.
         report_connection_closed(&mut server, &peer, ConnectionDirection::Outbound);
         assert!(!has_reported(&server, &peer));
+    }
+
+    #[test]
+    fn the_contact_poll_slows_down_only_while_there_is_next_to_nobody_to_dial() {
+        let start = Instant::now();
+        let mut passes = ContactPasses::new(start);
+        let (known, newcomer) = (H256::repeat_byte(1), H256::repeat_byte(2));
+
+        passes.offer(known);
+        assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE);
+        // The same peer again, or nobody at all, is no news.
+        passes.offer(known);
+        assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE * 2);
+        assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE * 4);
+        assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE_MAX);
+        assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE_MAX);
+
+        passes.offer(known);
+        passes.offer(newcomer);
+        assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE);
+
+        // Known peers, but enough of them to keep the dial loop busy.
+        for _ in 0..2 {
+            for seed in 0..DISCOVERY_CANDIDATE_BATCH as u8 {
+                passes.offer(H256::repeat_byte(seed));
+            }
+            assert_eq!(passes.end_pass(start), CONTACT_POLL_IDLE);
+        }
+    }
+
+    #[test]
+    fn the_contact_poll_forgets_what_nodes_came_to_after_a_while() {
+        let start = Instant::now();
+        let mut passes = ContactPasses::new(start);
+        let (missed, offered) = (H256::repeat_byte(1), H256::repeat_byte(2));
+        passes.missed.insert(missed);
+        passes.offer(offered);
+
+        passes.end_pass(start + CONTACT_MEMORY - Duration::from_millis(1));
+        assert!(passes.missed.contains(&missed));
+
+        passes.end_pass(start + CONTACT_MEMORY);
+        assert!(passes.missed.is_empty());
+        // Its record may be found by now, and a peer offered again after this
+        // long is worth being quick about.
+        passes.offer(offered);
+        assert!(passes.found_new);
     }
 
     /// A queued candidate for `peer_id`. The queue reads nothing else.
