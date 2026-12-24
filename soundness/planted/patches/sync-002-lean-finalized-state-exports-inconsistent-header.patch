@@ -1,0 +1,30 @@
+# Planted bug: the lean finalized state is served whatever its header says, so one with a header ahead of it, or past its block with no root for it, is handed to checkpoint-sync peers
+# Invariant: SYNC-002
+# Expect: tests::test_get_latest_finalized_state_with_an_inconsistent_header_is_a_500
+diff --git a/crates/net/rpc/src/base.rs b/crates/net/rpc/src/base.rs
+index 6ead795c..369468d4 100644
+--- a/crates/net/rpc/src/base.rs
++++ b/crates/net/rpc/src/base.rs
+@@ -60,21 +60,7 @@ pub(crate) async fn get_latest_finalized_state(
+     let header_slot = state.latest_block_header.slot;
+     match state.slot.cmp(&header_slot) {
+         Ordering::Equal => state.latest_block_header.state_root = H256::ZERO,
+-        Ordering::Greater if state.latest_block_header.state_root != H256::ZERO => {}
+-        Ordering::Greater => {
+-            error!(
+-                slot = state.slot,
+-                header_slot, "The finalized state is past its block with no root for it"
+-            );
+-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+-        }
+-        Ordering::Less => {
+-            error!(
+-                slot = state.slot,
+-                header_slot, "The finalized state's block header is ahead of it"
+-            );
+-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+-        }
++        Ordering::Greater | Ordering::Less => {}
+     }
+
+     ssz_response(state.to_ssz())

@@ -40,12 +40,11 @@ use crate::req_resp::Request;
 /// not to ask this node for anything older; naming zero would claim genesis
 /// is in reach.
 ///
-/// [`Store::beacon_head`] answers `None` in one window: between
-/// [`Store::init_beacon`] seeding `KEY_HEAD` with the anchor root and the
-/// beacon fork choice's own `get_forkchoice_store` inserting the block that
-/// root names. There is no chain to derive anything from yet in that window,
-/// so every field but the fork digest falls back to zero, which stays honest
-/// for it: lighthouse's relevance check explicitly exempts a zero
+/// [`Store::beacon_head`] answers `None` for a store whose head names no
+/// stored block, as [`Store::init_beacon`] alone leaves one (a node's anchor
+/// block is written in the batch that seeds `KEY_HEAD`). There is no chain to
+/// derive anything from then, so every field but the fork digest falls back
+/// to zero, which stays honest: lighthouse's relevance check exempts a zero
 /// `finalized_root` from its finalized-root comparison, reading it as "this
 /// peer is syncing" rather than as a conflicting chain, so a zero Status keeps
 /// the connection instead of earning an `IrrelevantPeer` disconnect.
@@ -531,10 +530,9 @@ mod tests {
         }
     }
 
-    /// A beacon store past `Store::init_beacon` but before the beacon fork
-    /// choice's `get_forkchoice_store` has inserted the anchor block: `KEY_HEAD`
-    /// names a root no block row exists for, so `Store::beacon_head` answers
-    /// `None`.
+    /// A beacon store `Store::init_beacon` built, with no anchor block
+    /// inserted: `KEY_HEAD` names a root no block row exists for, so
+    /// `Store::beacon_head` answers `None`.
     fn store_with_no_head() -> Store {
         store_with_no_head_on(Arc::new(InMemoryBackend::default()))
     }

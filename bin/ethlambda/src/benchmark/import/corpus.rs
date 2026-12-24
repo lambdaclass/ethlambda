@@ -64,7 +64,7 @@ impl Manifest {
 ///
 /// Shared with `fetch`, which fills the manifest, and `replay`, which checks
 /// the recorded root against the network it was asked to replay against.
-pub(crate) fn hex_root(root: ethlambda_types::primitives::H256) -> String {
+pub(crate) fn hex_root(root: ethlambda_types::beacon::primitives::Root) -> String {
     format!("0x{}", hex::encode(root.0))
 }
 

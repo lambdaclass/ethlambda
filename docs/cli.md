@@ -519,11 +519,12 @@ performs duties against a beacon node's standard REST API. It works against any
 conformant beacon node, this repository's `beacon` subcommand or another
 implementation's, so none of the [common flags](#common-flags) apply to it.
 
-> **Slashing protection** lives in `--validators-dir/slashing_protection.json`,
-> locked to one process, so `--validators-dir` must be writable: a read-only
-> mount of the keys (a Kubernetes Secret, a `:ro` volume) fails at startup, as
-> does a record that is a symlink (say, onto another volume) rather than a
-> regular file, since a dangling one would read as "no record"; and
+> **Slashing protection** lives in `--validators-dir/slashing_protection.sqlite`,
+> a SQLite database locked to one process, so `--validators-dir` must be
+> writable: a read-only mount of the keys (a Kubernetes Secret, a `:ro` volume)
+> fails at startup, as does a record, or a SQLite file beside it, that is a
+> symlink (say, onto another volume) rather than a regular file, since a
+> dangling one would read as "no record"; and
 > the directory should be a local disk, since every signature waits for the
 > record to be flushed to it, and the lock that keeps a second process off it
 > is an `flock`, which a network filesystem may not honour. Unix only. Run the
@@ -537,6 +538,52 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 > brings its history with [`slashing-protection import`](#slashing-protection),
 > or in the same keymanager API request that imports the key. See
 > [Spec Deviations](./spec_deviations.md#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history).
+>
+> While the client runs, the database is in SQLite's WAL mode, with
+> `slashing_protection.sqlite-wal` beside it (exclusive locking, so no `-shm`
+> file; `synchronous = FULL`, and `fullfsync` on macOS, so every commit is on
+> the disk before the signature exists). A signature waits for one small
+> commit to that write-ahead log: an attestation batch is one row naming the
+> validators it raised, a block another. About once an epoch, at the end of a
+> slot, the client folds those rows into each validator's watermarks and
+> checkpoints the write-ahead log. Stopped cleanly (a shutdown signal, or the
+> end of an `import`), the record is `slashing_protection.sqlite` alone, every
+> row folded, in rollback mode, readable by any SQLite tool. After a crash,
+> `slashing_protection.sqlite-wal` is still there and holds the latest
+> commits: the next start reads both and folds them. **Back up the two files
+> together, and restore them together**, never one beside the other's. A
+> `slashing_protection.sqlite` copied without its `-wal` while the client ran,
+> or after a crash, may lack the newest watermarks, and every start and
+> `slashing-protection` command refuses it, naming the missing file, rather
+> than read it as complete. If that `-wal` is truly lost, rebuild the record
+> from a history: remove the database and import an interchange exported
+> elsewhere (with `--init-slashing-protection` only for keys that have signed
+> nothing since, as for any key without a record).
+>
+> The tables, for inspecting or repairing the record by hand with the
+> `sqlite3` shell, the client stopped: `chain` (the
+> `genesis_validators_root`, a start counter and `clean_shutdown`),
+> `validators` (`id`, `pubkey`), `watermarks` (`validator_id`, `block_slot`,
+> `source_epoch`, `target_epoch`, `NULL` for never signed), and the two logs,
+> `attestation_log` (a source, a target and the validators' ids packed as
+> little-endian `u32`s) and `block_log` (`validator_id`, `slot`), empty after a
+> clean stop. The `validator_watermarks` view joins the first two: `SELECT
+> hex(pubkey), block_slot, source_epoch, target_epoch FROM
+> validator_watermarks;`. Slots and epochs are stored as the signed 64-bit
+> integer with the same bits, so values below 2^63 read as themselves. A
+> crashed record should be opened by the client first, which folds it; a
+> `sqlite3` session on one must end with `PRAGMA journal_mode = DELETE;`,
+> since the shell's own close otherwise checkpoints and deletes the `-wal`
+> and leaves a database the next start refuses as a copy taken without it.
+>
+> Up to v3.0.0-rc.4 the record was `slashing_protection.json`, a JSON file.
+> The first start of a later release moves it into the database and leaves a
+> marker under that name, which those releases refuse to start with rather
+> than take the directory for one with nothing signed. To go back to one of
+> them, export the history with this release, stop it cleanly, remove the
+> database and the marker, and import it with the older one. Keep the marker
+> otherwise: it is how an older binary started on this directory by mistake
+> knows to stop.
 
 ### Several beacon nodes: the chain check
 
@@ -1244,6 +1291,34 @@ takes the first that answers, and nothing confirms it against another. A node
 that wrongly reports a key slashed stops the client with the flag on, and
 costs that key an epoch of duties without it.
 
+### BLS (0x00) withdrawal credentials
+
+The same refresh reads each loaded key's `validator.withdrawal_credentials`,
+and warns about every validator still on `0x00` (BLS) credentials, in a line
+starting `Validators with 0x00 (BLS) withdrawal credentials loaded` whose
+`validators` field lists their indices and `count` how many there are. It
+says that `0x00` withdrawal credentials are in the process of being
+deprecated, that the operation to change them is being removed in a later
+fork, and to migrate them as soon as possible, and links
+[deprecatebls.com](https://deprecatebls.com/).
+
+Such a validator has no execution address to be paid to: its rewards, and its
+balance once it exits, stay locked until its BLS withdrawal key signs a
+`BLSToExecutionChange` to `0x01` credentials. The warning names validator
+indices, which is what the tools that sign the change ask for.
+
+A key is warned about by the first refresh that finds it on `0x00`
+credentials, not every epoch, in one line for every key that refresh finds:
+at startup, at the first refresh after a keymanager import (normally within
+an epoch), or at the first refresh after its deposit is processed. Its status
+does not matter: pending and exited validators are as stuck. A key deleted
+and imported again is warned about again if a refresh ran while it was gone;
+one re-imported before the next refresh is not, since both refreshes found
+it. The warning changes nothing else:
+the key keeps every duty, and a node that leaves the credentials out of its
+answer, or sends malformed ones, warns about nothing rather than costing the
+key its duties.
+
 ### Duty offsets come from the network
 
 The slot length and the duty offsets are read from the beacon node's
@@ -1356,7 +1431,7 @@ signature behind it.
 
 Because the message travels in full, the signer's own slashing protection
 applies to it, on top of this client's: a remote key has a record in
-[`slashing_protection.json`](#slashing-protection) like a local one, and a
+[`slashing_protection.sqlite`](#slashing-protection) like a local one, and a
 block or attestation is checked against it and recorded before the signer is
 asked. So a remote key written into the definitions file by hand is refused at
 startup until it has a record, the same as a local keystore; one imported
@@ -1598,10 +1673,13 @@ the enabled entry, the one a restart reads.
 The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file but which
-this client does not run, one that enables a disabled entry say, keeps the
-entry's values and runs with them at once; if one of them is malformed the
-import is refused and nothing is written.
+values with it. The keystore file and its password file stay on disk: `deleted`
+means this client has stopped using the key, and a restart does not load it
+again. Whoever moves the key to another machine removes the two files by hand.
+Importing a key whose entry is already in the file but which this client does
+not run, one that enables a disabled entry say, keeps the entry's values and
+runs with them at once; if one of them is malformed the import is refused and
+nothing is written.
 
 A few answers worth knowing: `GET feerecipient` is a `500` when the validator
 has no address and there is no `--suggested-fee-recipient` default, as
@@ -1998,8 +2076,8 @@ ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xa
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
-| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain. Written through a rollback journal, folding first whatever a crash left in the `-wal`, and leaves the database a single file |
+| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. A record a crash left with its `-wal` is read with it, which needs the database file to be writable by the process (still writing nothing); where it is not, the export fails, naming the `-wal`, rather than read the database without it: copy both files to a writable directory and export there. Refuses to overwrite an existing file |
 
 ## `benchmark import` flags
 

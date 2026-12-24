@@ -15,7 +15,7 @@ than repeating it.
 
 ## Codebase structure
 
-The workspace has 17 crates:
+The workspace has 16 crates:
 
 ```text
 bin/ethlambda/              # Entry point, CLI, orchestration
@@ -70,7 +70,7 @@ crates/
 
 ```bash
 make fmt     # cargo fmt --all
-make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
+make lint    # clippy with -D warnings, plus inert-paths-check, prost-limit-check and git-deps-check
 make test    # test-consensus + test-node
 ```
 
@@ -124,6 +124,7 @@ state transition chapter.
 | `make test-beacon` | Beacon Chain spec tests, both presets (`test-beacon-mainnet`, `test-beacon-minimal` for one) |
 | `make update UPDATE_ARGS="-p <crate>"` | Bump dependencies under the 14-day publish-age cooldown (nightly resolver) |
 | `make cooldown-check` | Fail if a lockfile pins crates younger than the cooldown (same check as CI) |
+| `make git-deps-check` | Fail if cargo reads a git dependency's crate differently on its own than `Cargo.lock` records it (part of `make lint`) |
 | `make docker-build` | Build the Docker image (`DOCKER_TAG=local`) |
 | `make run-devnet` | Run a local lean devnet with lean-quickstart |
 | `make bench` | Benchmark block building offline (see [Benchmarking](./benchmarking.md)) |
@@ -419,16 +420,24 @@ The validator keys themselves come from [`ethlambda keygen`](./keygen.md).
   `main`, because the Beacon Chain containers need mutable element access that
   no published release has: `DerefMut`/`IndexMut` on `SszList`
   (lambdaclass/libssz#33), the same on `ProgressiveList` for gloas's progressive
-  state lists (#37), plus `as_chunks` in the merkleize fold loop (#35). A
+  state lists (#37). The pinned revision also has libssz's own SHA-256 kernels
+  (#43), which hash up to four pairs of nodes at a time and which
+  `ethlambda-ssz-tree` hashes the state's lists with. A
   routine `cargo update` must not be able to move the code that decides every
   state root, hence the `rev`. They are git dependencies rather than a
   `[patch.crates-io]` override because nothing outside this workspace depends
   on libssz, so there is no second copy to unify, and because the Shadow build
   appends its own `[patch.crates-io]` table (`shadow/cargo-patch.toml`) to the
   workspace manifest, which a second table would collide with. Return them to a
-  crates.io version once a release carries #33 and #37.
+  crates.io version once a release carries #33, #37 and #43.
 - **`ethrex`**: one pin for its three crates, which p2p's discovery runs on; see
   [Peer discovery](./discovery.md).
+- **`rusqlite`**: the validator client's slashing-protection record
+  (`crate::slashing_protection::database`; its layout and what a crash leaves
+  are in [`slashing-protection`](./cli.md#slashing-protection)). It keeps the
+  `bundled` feature, which compiles SQLite into the binary, so the version and
+  the durability behaviour the record relies on are the same on every platform
+  and image.
 - **`spawned-concurrency`**: the actor (GenServer) framework behind the chain
   and P2P actors.
 - **`libp2p`**: the upstream crates.io release.
@@ -459,6 +468,18 @@ checkpoint-sync and engine clients parse JSON from the network).
 `bin/ethlambda/tests/protobuf_nesting.rs` pins prost's default limit in the
 binary's feature set as the behavioural half of the same check. A new dependency
 that trips it needs the same treatment, kept out of the node, not an exception.
+
+### Git dependencies read as locked
+
+`cargo install --locked` resolves twice in one process. When a git dependency's
+repository has a nested workspace, and a crate under it that belongs to the
+outer one, cargo can read that crate at one workspace's version the first time
+and at the other's the second, and the install fails. A build resolves once, so
+nothing else notices. `make git-deps-check` (part of `make lint`, and run by CI)
+reads each git dependency's crate on its own and compares it with what
+`Cargo.lock` records. A crate it reports needs its fix in the dependency's
+repository; until the pin carries that fix, list it in the script's `KNOWN`,
+which fails once the entry is no longer needed.
 
 ### RocksDB is a feature
 

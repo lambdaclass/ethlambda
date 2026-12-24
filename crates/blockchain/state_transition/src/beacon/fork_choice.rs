@@ -167,7 +167,8 @@ use std::sync::Arc;
 use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_storage::fork_choice_snapshot::NodeExecutionHashes;
 use ethlambda_storage::{
-    CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances, WeightRules,
+    BeaconAnchor, CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances,
+    WeightRules,
 };
 use ethlambda_types::ShortRoot;
 use tracing::{debug, error, warn};
@@ -195,6 +196,7 @@ use crate::beacon::helpers::target_balances::{
 };
 use crate::beacon::kzg;
 use crate::beacon::lean_boundary::{lean_block_unreachable, lean_fork_unreachable};
+use crate::beacon::light_client::fork_at_slot;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     Epoch, ExecutionBlockHash, Gwei, HashTreeRoot as _, KzgCommitment, KzgProof, Root, Slot,
@@ -1225,6 +1227,45 @@ fn precomputed_epoch_state(
 // get_forkchoice_store
 // ---------------------------------------------------------------------------
 
+/// Refuses an anchor pair whose forks cannot belong together: what
+/// [`get_forkchoice_store`] asks of them, and what checkpoint sync asks of the
+/// pair a provider served.
+///
+/// The specification's `BeaconState` and `BeaconBlock` are already one fork's
+/// own types, so a mismatch between them cannot even be expressed there; here
+/// both are enums, so the invariant is enforced by hand, the same way
+/// `stf::state_transition` does for every later block. A lean state or block
+/// is no beacon anchor at all.
+///
+/// The two forks differ in one legitimate case. `process_slots` upgrades a
+/// state at a fork's first slot whether or not a block is proposed there, so
+/// when the slots from the activation epoch's start on are empty, the state has
+/// moved on to a fork its latest block is older than. That pair is accepted
+/// only when `config` puts each of the two at its own slot's fork, so a pair no
+/// upgrade explains is still refused.
+pub fn verify_anchor_forks(
+    state: &BeaconState,
+    block: &SignedBeaconBlock,
+    config: &Config,
+) -> Result<()> {
+    let state_fork = state.fork_name();
+    let block_fork = block.fork_name();
+    verify(
+        state_fork != ForkName::Lean && block_fork != ForkName::Lean,
+        "anchor is a beacon fork",
+    )?;
+    if state_fork == block_fork {
+        return Ok(());
+    }
+    verify(
+        block.slot() < state.slot()
+            && block_fork < state_fork
+            && fork_at_slot(block.slot(), config) == block_fork
+            && fork_at_slot(state.slot(), config) == state_fork,
+        "anchor_block's fork matches anchor_state's, or anchor_state was upgraded past it",
+    )
+}
+
 /// Builds the initial store from a trusted anchor state and block.
 ///
 /// "Trusted" means fork choice will never roll back past this point: a full
@@ -1238,24 +1279,22 @@ fn precomputed_epoch_state(
 /// from there is the caller's question, not this function's: the live follower
 /// refuses a gloas anchor at startup, since its node wiring cannot deliver
 /// payload envelopes yet.
+///
+/// Everything is checked before `backend` is touched, and written to it in one
+/// batch ([`Store::init_beacon_anchor`]): a refused anchor or a failed write
+/// leaves it as it was, the latter as [`Error::Storage`].
 pub fn get_forkchoice_store(
     backend: Arc<dyn StorageBackend>,
     mut anchor_state: BeaconState,
     anchor_block: SignedBeaconBlock,
     config: &Config,
 ) -> Result<Store> {
-    // The specification's `BeaconState` and `BeaconBlock` are already one
-    // fork's own types, so a mismatch between them cannot even be expressed
-    // there; here both are enums, so this module has to enforce the invariant
-    // by hand, the same way `stf::state_transition` does for every later
-    // block.
-    verify(
-        anchor_block.fork_name() == anchor_state.fork_name(),
-        "anchor_block's fork matches anchor_state's",
-    )?;
+    verify_anchor_forks(&anchor_state, &anchor_block, config)?;
 
     let anchor_root = anchor_block.message_hash_tree_root();
-    let anchor_rules = ForkRules::of(anchor_state.fork_name());
+    // The block's fork, which an upgraded state can be past: what the rules
+    // record for the anchor is about the block.
+    let anchor_rules = ForkRules::of(anchor_block.fork_name());
     let anchor_slot = anchor_block.slot();
 
     // The specification asserts `anchor_block.state_root ==
@@ -1267,8 +1306,9 @@ pub fn get_forkchoice_store(
     //
     // So the header is validated instead: the block's root must be the root
     // of the state's `latest_block_header` (with that header's `state_root`
-    // filled in). The header root still pins the pair, since it names
-    // exactly one block.
+    // filled in). That names exactly one block, and inside the block's own
+    // slot it covers the whole state too. Past it, only the header is checked:
+    // the advanced state's other fields rest on whoever served the anchor.
     //
     // While the state is inside its block's own slot the header's `state_root`
     // is this state's own root, which the specification leaves zero;
@@ -1279,31 +1319,57 @@ pub fn get_forkchoice_store(
     // anchor arriving with it populated is not a shape the specification
     // produces, and the value would land unchecked in `state_roots` a slot
     // later.
+    //
+    // Past that slot `process_slot` has filled the field in with the block's
+    // real post-state root, which is used unchanged. A zero there, or a header
+    // ahead of its state, is a state the state transition never produces: both
+    // are refused even when the block commits to exactly that header.
     let mut header = anchor_state.latest_block_header().clone();
-    if anchor_state.slot() == header.slot {
-        anchor_state.latest_block_header_mut().state_root = Root::ZERO;
-        let anchor_state_root = anchor_state.hash_tree_root();
-        anchor_state.latest_block_header_mut().state_root = anchor_state_root;
-        header.state_root = anchor_state_root;
+    match anchor_state.slot().cmp(&header.slot) {
+        std::cmp::Ordering::Less => {
+            verify(
+                false,
+                "anchor_state.slot >= anchor_state.latest_block_header.slot",
+            )?;
+        }
+        std::cmp::Ordering::Equal => {
+            anchor_state.latest_block_header_mut().state_root = Root::ZERO;
+            let anchor_state_root = anchor_state.hash_tree_root();
+            anchor_state.latest_block_header_mut().state_root = anchor_state_root;
+            header.state_root = anchor_state_root;
+        }
+        std::cmp::Ordering::Greater => {
+            verify(
+                header.state_root != Root::ZERO,
+                "anchor_state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+            )?;
+        }
     }
     verify(
         header.hash_tree_root() == anchor_root,
         "hash_tree_root(anchor_state.latest_block_header) == hash_tree_root(anchor_block.message)",
     )?;
 
-    let anchor_epoch = get_current_epoch(&anchor_state);
-    let justified_checkpoint = Checkpoint {
-        epoch: anchor_epoch,
+    // The anchor is the store's first head and its justified and finalized
+    // checkpoint at once, unrealized ones included. The specification gives
+    // finality the same starting value as justification: a trusted anchor is
+    // finalized by fiat, not by having actually gone through the FFG rules.
+    let checkpoint = Checkpoint {
+        epoch: get_current_epoch(&anchor_state),
         root: anchor_root,
     };
-    // The specification gives finality the same starting value as
-    // justification: a trusted anchor is finalized by fiat, not by having
-    // actually gone through the FFG rules.
-    let finalized_checkpoint = justified_checkpoint;
 
     // `SECONDS_PER_SLOT * anchor_state.slot` is arithmetic over values that
     // ultimately come from an externally supplied anchor, so this fails
-    // loudly on overflow rather than silently wrapping the store's clock.
+    // loudly on overflow rather than silently wrapping the store's clock. The
+    // same goes for the milliseconds the store keeps both times in: genesis,
+    // which every tick is measured from, and the clock itself.
+    anchor_state
+        .genesis_time()
+        .checked_mul(1_000)
+        .ok_or(Error::ArithmeticOverflow(
+            "anchor_state.genesis_time in milliseconds",
+        ))?;
     let time = config
         .seconds_per_slot
         .checked_mul(anchor_state.slot())
@@ -1311,36 +1377,10 @@ pub fn get_forkchoice_store(
         .ok_or(Error::ArithmeticOverflow(
             "anchor_state.genesis_time + SECONDS_PER_SLOT * anchor_state.slot",
         ))?;
+    let time_ms = time
+        .checked_mul(1_000)
+        .ok_or(Error::ArithmeticOverflow("store.time in milliseconds"))?;
 
-    // The anchor is the store's first head and its justified and finalized
-    // checkpoint at once, so `init_beacon` seeds all three rows, the same way
-    // `init_store` does on a lean directory. That is what lets
-    // `update_checkpoints` below read a head to move *from*.
-    // `anchor_state.slot()`, not the checkpoint's: the stored checkpoint is
-    // epoch-denominated, so an anchor taken mid-epoch would record its epoch's
-    // start slot and advertise a floor below anything this directory holds.
-    let mut store = Store::init_beacon(
-        backend,
-        anchor_state.genesis_time(),
-        config.clone(),
-        anchor_root,
-        Store::beacon_checkpoint_as_stored(justified_checkpoint),
-        anchor_state.slot(),
-    );
-    // The store's row is milliseconds; `time` above is the specification's
-    // seconds, computed with its own overflow check just as the specification
-    // writes it.
-    store
-        .set_time_ms(seconds_to_milliseconds(time))
-        .expect("set time");
-
-    store.set_beacon_unrealized_checkpoints(Some(justified_checkpoint), Some(finalized_checkpoint));
-
-    // The specification stores the anchor state under both `block_states` and
-    // `checkpoint_states` (`copy(anchor_state)` in each), which used to be
-    // this file's only outright whole-`BeaconState` clone. `checkpoint_state`
-    // now derives that second copy on demand instead of caching it, so the
-    // anchor is written once.
     let anchor_el_hash = anchor_block.execution_block_hash_if_execution_block();
     // What the Beacon API's fork-choice debug snapshot reports for the
     // anchor, read before the block and state move into the store.
@@ -1349,14 +1389,25 @@ pub fn get_forkchoice_store(
         anchor_state.current_justified_checkpoint(),
         anchor_state.finalized_checkpoint(),
     );
-    store
-        .insert_signed_block(anchor_root, anchor_block)
-        .expect("insert");
-    // The anchor heads the canonical chain, but the head-diff that maintains
-    // `BlockRoots` never writes the block it starts from.
-    store
-        .index_beacon_anchor(anchor_root)
-        .expect("index anchor");
+
+    // The specification stores the anchor state under both `block_states` and
+    // `checkpoint_states` (`copy(anchor_state)` in each). `checkpoint_state`
+    // derives that second copy on demand instead of caching it, so the anchor
+    // is written once.
+    let anchor = BeaconAnchor {
+        root: anchor_root,
+        block: anchor_block,
+        state: anchor_state,
+        checkpoint,
+        time_ms,
+        gloas_timeliness: match anchor_rules {
+            ForkRules::Gloas => Some([true, true]),
+            ForkRules::PreGloas => None,
+        },
+    };
+    let mut store = Store::init_beacon_anchor(backend, config.clone(), anchor)
+        .map_err(|err| Error::Storage(Box::new(err)))?;
+
     // Only the hash, not a verdict: the specification's `is_execution_block`
     // reads the block body, and the anchor is the one block that never goes
     // through `on_block`, which is what fills this cache. Without it the first
@@ -1366,16 +1417,13 @@ pub fn get_forkchoice_store(
     if let Some(hash) = anchor_el_hash {
         store.insert_beacon_el_block_hash(anchor_root, anchor_slot, hash);
     }
-    store
-        .insert_state(anchor_root, anchor_state)
-        .expect("insert");
-    store.set_unrealized_justification(anchor_root, anchor_slot, justified_checkpoint);
 
-    // [New in Gloas:EIP7732] `block_timeliness={anchor_root: [True, True]}`,
-    // both vote vectors seeded with `[None] * PTC_SIZE`, and `payloads={}`
-    // (nothing to insert: the anchor's own payload is not verified until an
-    // envelope arrives for it). Earlier forks record none of these for the
-    // anchor, and nothing reads them there.
+    // [New in Gloas:EIP7732] `block_timeliness={anchor_root: [True, True]}`
+    // (persisted, so written with the anchor above), both vote vectors seeded
+    // with `[None] * PTC_SIZE`, and `payloads={}` (nothing to insert: the
+    // anchor's own payload is not verified until an envelope arrives for it).
+    // Earlier forks record none of these for the anchor, and nothing reads
+    // them there.
     //
     // The anchor's payload link is recorded here as well. Its parent is not in
     // this store, so a gloas anchor has no parent status to compare bids for;
@@ -1390,7 +1438,6 @@ pub fn get_forkchoice_store(
     );
     match anchor_rules {
         ForkRules::Gloas => {
-            store.set_gloas_block_timeliness(anchor_root, [true, true]);
             store.set_payload_timeliness_vote(anchor_root, vec![None; preset::ptc_size()]);
             store.set_payload_data_availability_vote(anchor_root, vec![None; preset::ptc_size()]);
         }
@@ -4482,6 +4529,16 @@ pub fn get_payload_due_ms(config: &Config) -> u64 {
     get_slot_component_duration_ms(config.payload_due_bps, config)
 }
 
+/// When `slot`'s envelope is due, in milliseconds past genesis: the slot's
+/// start plus [`get_payload_due_ms`]. An envelope seen before it is on time
+/// for the committee's `payload_present`. The chain actor records arrivals
+/// against it and `GET payload_attestation_data` judges them by it, so the two
+/// share this one deadline.
+pub fn payload_due_ms_since_genesis(slot: Slot, config: &Config) -> u64 {
+    slot.saturating_mul(config.slot_duration_ms)
+        .saturating_add(get_payload_due_ms(config))
+}
+
 // ---------------------------------------------------------------------------
 // Merge transition helpers (bellatrix)
 // ---------------------------------------------------------------------------
@@ -5754,7 +5811,10 @@ pub fn speculate_transition(
 ) -> Option<SpeculativeTransition> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
-    if !matches!(store.has_state(&block_root), Ok(false)) {
+    if !matches!(
+        store.has_state_at(signed_block.slot(), &block_root),
+        Ok(false)
+    ) {
         return None;
     }
     check_eip_8560(store, signed_block).ok()?;
@@ -5862,13 +5922,13 @@ pub fn on_block_speculative(
     // not re-run `set_block_timeliness`/`update_proposer_boost_root` below
     // on a block already fully imported. The chain actor's own import cascade
     // already deduplicates a known root before ever reaching here
-    // (`Store::has_state`, which also skips re-running `state_transition`;
+    // (`Store::has_state_at`, which also skips re-running `state_transition`;
     // see its own call site's documentation for the cost of not having that
     // check), so in practice this rarely fires from that path; it is the
     // specification's own guard, for every caller, mapped onto what
     // `store.blocks` membership means here.
     //
-    // `Store::has_state`, not `Store::has_block`: the specification's
+    // `Store::has_state_at`, not `Store::has_block`: the specification's
     // `store.blocks` only gains a root at the very end of `on_block`, once a
     // post-state has been computed for it, so membership there is really "has
     // been imported". This store's own `blocks` table does not line up with
@@ -5880,7 +5940,10 @@ pub fn on_block_speculative(
     // starved every later delivery naming it as an ancestor: none of them
     // could see a post-state either, so each walked back to this root, found
     // it "already known", and gave up without importing anything, forever.
-    if store.has_state(&block_root).expect("get") {
+    if store
+        .has_state_at(signed_block.slot(), &block_root)
+        .expect("get")
+    {
         return Ok(());
     }
 
@@ -8270,6 +8333,106 @@ mod tests {
         assert!(store.is_ok(), "{:?}", store.err());
     }
 
+    /// Points `block` at `state_root`, the way a forged pair's block commits to
+    /// whatever state comes with it.
+    fn commit_block_to(block: &mut SignedBeaconBlock, state_root: Root) {
+        let SignedBeaconBlock::Phase0(inner) = block else {
+            unreachable!("`anchor_pair` builds a phase0 signed block");
+        };
+        inner.message.state_root = state_root;
+    }
+
+    /// The assertion [`get_forkchoice_store`] refuses this pair on. The store
+    /// is not `Debug`, so `expect_err` cannot be called on the result itself.
+    fn anchor_refusal(state: BeaconState, block: SignedBeaconBlock) -> &'static str {
+        let backend = Arc::new(InMemoryBackend::new());
+        match get_forkchoice_store(backend, state, block, &Config::active()).err() {
+            Some(Error::SpecAssert(assertion)) => assertion,
+            other => panic!("expected a refused assertion, got {other:?}"),
+        }
+    }
+
+    /// A header can never lead its state. The block commits to the very header
+    /// the state carries, so the slots alone are what refuses the pair.
+    #[test]
+    fn get_forkchoice_store_rejects_a_header_ahead_of_its_state() {
+        let (mut state, block) = anchor_pair();
+        state.latest_block_header_mut().state_root = block.state_root();
+        *state.slot_mut() -= 1;
+        assert_eq!(
+            state.latest_block_header().hash_tree_root(),
+            block.message_hash_tree_root()
+        );
+
+        assert_eq!(
+            anchor_refusal(state, block),
+            "anchor_state.slot >= anchor_state.latest_block_header.slot"
+        );
+    }
+
+    /// `process_slot` fills the header's `state_root` in as the slot moves on,
+    /// so a state past its block whose header still holds zero is refused, even
+    /// when the block commits to a zero root and so matches that header.
+    #[test]
+    fn get_forkchoice_store_rejects_an_advanced_state_with_an_unfilled_header_root() {
+        let (mut state, mut block) = anchor_pair();
+        *state.slot_mut() += 1;
+        commit_block_to(&mut block, Root::ZERO);
+        assert_eq!(
+            state.latest_block_header().hash_tree_root(),
+            block.message_hash_tree_root()
+        );
+
+        assert_eq!(
+            anchor_refusal(state, block),
+            "anchor_state.latest_block_header.state_root != Root::ZERO when state advanced past its block"
+        );
+    }
+
+    /// Inside the block's slot the header's `state_root` is recomputed, never
+    /// read: the block's authentic root cached there cannot vouch for a state
+    /// whose other fields were changed.
+    #[test]
+    fn get_forkchoice_store_rejects_an_altered_same_slot_state_caching_the_authentic_root() {
+        let (mut state, block) = anchor_pair();
+        state.finalized_checkpoint_mut().root = Root::repeat_byte(0xBB);
+        state.latest_block_header_mut().state_root = block.state_root();
+        assert_eq!(
+            state.latest_block_header().hash_tree_root(),
+            block.message_hash_tree_root()
+        );
+
+        assert_eq!(
+            anchor_refusal(state, block),
+            "hash_tree_root(anchor_state.latest_block_header) == hash_tree_root(anchor_block.message)"
+        );
+    }
+
+    /// A same-slot state whose header already caches its genuine root gives the
+    /// same root once that field is cleared, so the pair anchors a store, and
+    /// the stored state caches the recomputed root.
+    #[test]
+    fn get_forkchoice_store_accepts_a_same_slot_state_caching_its_real_root() {
+        let (mut state, block) = anchor_pair();
+        let state_root = state.hash_tree_root();
+        let anchor_root = block.message_hash_tree_root();
+        state.latest_block_header_mut().state_root = state_root;
+
+        let store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state,
+            block,
+            &Config::active(),
+        )
+        .expect("the pair matches");
+
+        let stored = store
+            .get_state(&anchor_root)
+            .expect("the state reads")
+            .expect("the anchor state is stored");
+        assert_eq!(stored.latest_block_header().state_root, state_root);
+    }
+
     /// Relaxing the state-root check must not accept any block at all: the
     /// header still names exactly one.
     #[test]
@@ -8285,6 +8448,370 @@ mod tests {
         );
 
         assert!(store.is_err());
+    }
+
+    /// A lean state or block is refused by name, before anything dispatches on
+    /// its fork: the rules this module picks by fork have none for lean, and
+    /// panic on it.
+    #[test]
+    fn get_forkchoice_store_refuses_a_lean_anchor() {
+        use ethlambda_types::block::{Block, BlockBody, MultiMessageAggregate, SignedBlock};
+        use ethlambda_types::state::State;
+
+        let lean_state = || BeaconState::Lean(State::from_genesis(0, Vec::new()));
+        let lean_block = || {
+            SignedBeaconBlock::Lean(SignedBlock {
+                message: Block {
+                    slot: 0,
+                    proposer_index: 0,
+                    parent_root: Root::ZERO,
+                    state_root: Root::ZERO,
+                    body: BlockBody::default(),
+                },
+                proof: MultiMessageAggregate::default(),
+            })
+        };
+        let (state, block) = anchor_pair();
+
+        for (state, block) in [
+            (lean_state(), lean_block()),
+            (lean_state(), block),
+            (state, lean_block()),
+        ] {
+            assert_eq!(anchor_refusal(state, block), "anchor is a beacon fork");
+        }
+    }
+
+    /// A phase0 block at the last slot of epoch 0 and the state it leaves,
+    /// moved on by the state transition into epoch 1's empty first slot, where
+    /// `config` activates altair.
+    fn cross_fork_anchor_pair(config: &Config) -> (BeaconState, SignedBeaconBlock) {
+        let mut state = test_state::with_validators(4);
+        *state.slot_mut() = preset::slots_per_epoch() - 1;
+        let (mut state, block) = anchor_pair_from(state);
+        stf::process_slots(&mut state, preset::slots_per_epoch(), config)
+            .expect("the state advances into the next epoch");
+        (state, block)
+    }
+
+    /// A fork's first slot can be empty, and the finalized state at that slot
+    /// is then on the new fork while its latest block is on the old one. The
+    /// block is what the store records rules for, so an anchor block from
+    /// before gloas gets none of gloas's vectors, whatever its state's fork.
+    #[test]
+    fn get_forkchoice_store_accepts_a_state_upgraded_past_its_anchor_block() {
+        let config = Config::active().with_fork_epoch(ForkName::Altair, 1);
+        let (state, block) = cross_fork_anchor_pair(&config);
+        assert_eq!(block.fork_name(), ForkName::Phase0);
+        assert_eq!(state.fork_name(), ForkName::Altair);
+        let anchor_root = block.message_hash_tree_root();
+
+        let store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state.clone(),
+            block,
+            &config,
+        )
+        .expect("the upgrade explains the two forks");
+        let stored = store.get_state(&anchor_root).expect("the state reads");
+        assert_eq!(stored.as_deref(), Some(&state));
+
+        // The same boundary at gloas, whose rules do record something.
+        let config = Config::active()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 1);
+        // The upgrade picks a payload committee for each slot out of that
+        // slot's committees, so no slot of an epoch may be without a member.
+        let validators = 2 * preset::slots_per_epoch() as usize;
+        let mut state = test_state::with_validators_at(ForkName::Fulu, validators);
+        *state.slot_mut() = preset::slots_per_epoch() - 1;
+        let el_hash = ExecutionBlockHash::repeat_byte(0xaa);
+        let (mut state, block) = fulu_anchor_pair_from(state, el_hash);
+        let anchor_root = block.message_hash_tree_root();
+        stf::process_slots(&mut state, preset::slots_per_epoch(), &config)
+            .expect("the state advances into the next epoch");
+        assert_eq!(state.fork_name(), ForkName::Gloas);
+
+        let store = get_forkchoice_store(Arc::new(InMemoryBackend::new()), state, block, &config)
+            .expect("the upgrade explains the two forks");
+        assert_eq!(store.block_timeliness(&anchor_root), None);
+        assert_eq!(store.payload_timeliness_vote(&anchor_root), None);
+        assert_eq!(store.payload_data_availability_vote(&anchor_root), None);
+        assert_eq!(
+            store.payload_link(&anchor_root),
+            Some(BlockPayloadLink::PreGloas)
+        );
+    }
+
+    /// Two forks no upgrade explains are refused, though the header names the
+    /// block either way: a pair at one slot, and one whose slots `config` puts
+    /// on other forks than the pair's own.
+    #[test]
+    fn get_forkchoice_store_refuses_forks_the_schedule_does_not_explain() {
+        const MISMATCH: &str =
+            "anchor_block's fork matches anchor_state's, or anchor_state was upgraded past it";
+        let config = Config::active().with_fork_epoch(ForkName::Altair, 1);
+        let refusal = |state, block, config: &Config| {
+            let backend = Arc::new(InMemoryBackend::new());
+            match get_forkchoice_store(backend, state, block, config).err() {
+                Some(Error::SpecAssert(assertion)) => assertion,
+                other => panic!("expected a refused assertion, got {other:?}"),
+            }
+        };
+
+        let (state, mut block) = anchor_pair();
+        let state = crate::beacon::upgrade::upgrade_state(&state, ForkName::Altair, &config)
+            .expect("a phase0 state upgrades");
+        commit_block_to(&mut block, state.hash_tree_root());
+        assert_eq!(state.slot(), block.slot());
+        assert_eq!(refusal(state, block, &config), MISMATCH);
+
+        // Altair already active at the block, not yet active at the state, and
+        // superseded by a later fork at the state.
+        for other in [
+            config.clone().with_fork_epoch(ForkName::Altair, 0),
+            config.clone().with_fork_epoch(ForkName::Altair, 2),
+            config.clone().with_fork_epoch(ForkName::Bellatrix, 1),
+        ] {
+            let (state, block) = cross_fork_anchor_pair(&config);
+            assert_eq!(refusal(state, block, &other), MISMATCH);
+        }
+    }
+
+    /// Every row of `backend`, table by table.
+    fn all_rows(
+        backend: &dyn StorageBackend,
+    ) -> Vec<(ethlambda_storage::Table, ethlambda_storage::StorageEntry)> {
+        let view = backend.begin_read().expect("read view");
+        ethlambda_storage::ALL_TABLES
+            .into_iter()
+            .flat_map(|table| {
+                let rows = view.prefix_iterator(table, &[]).expect("iterator");
+                rows.map(move |row| (table, row.expect("row")))
+            })
+            .collect()
+    }
+
+    /// Genesis and the clock are kept in milliseconds, and an anchor whose
+    /// seconds do not fit is refused before anything is written, rather than
+    /// saturated or wrapped into a clock no slot matches.
+    #[test]
+    fn get_forkchoice_store_refuses_a_time_past_the_millisecond_range() {
+        let largest = u64::MAX / 1_000;
+        let config = Config::active();
+        let anchored_at = |genesis_time| {
+            let mut state = test_state::with_validators(4);
+            *state.genesis_time_mut() = genesis_time;
+            let (state, block) = anchor_pair_from(state);
+            let slot_seconds = config.seconds_per_slot * state.slot();
+            let backend = Arc::new(InMemoryBackend::new());
+            let store = get_forkchoice_store(backend.clone(), state, block, &config);
+            (store, backend, slot_seconds)
+        };
+
+        let (_, _, slot_seconds) = anchored_at(0);
+        assert_ne!(slot_seconds, 0, "the anchor's clock is past its genesis");
+
+        // The last genesis whose clock still fits.
+        let (store, _, _) = anchored_at(largest - slot_seconds);
+        let store = store.expect("the clock fits");
+        assert_eq!(store.time_ms().expect("time"), largest * 1_000);
+
+        for (genesis_time, overflowing) in [
+            (largest - slot_seconds + 1, "store.time in milliseconds"),
+            (largest, "store.time in milliseconds"),
+            (largest + 1, "anchor_state.genesis_time in milliseconds"),
+            (u64::MAX, "anchor_state.genesis_time in milliseconds"),
+        ] {
+            let (store, backend, _) = anchored_at(genesis_time);
+            match store.err() {
+                Some(Error::ArithmeticOverflow(what)) => assert_eq!(what, overflowing),
+                other => panic!("genesis_time {genesis_time}: {other:?}"),
+            }
+            assert_eq!(all_rows(backend.as_ref()), [], "{genesis_time}");
+        }
+    }
+
+    /// Where a [`FailingWrites`] backend refuses a write.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FailedWrite {
+        Begin,
+        Put(ethlambda_storage::Table),
+        Delete(ethlambda_storage::Table),
+        Commit,
+    }
+
+    /// A backend that refuses one step of every write, as a full disk would,
+    /// and counts the batches it commits.
+    struct FailingWrites {
+        inner: InMemoryBackend,
+        refused: Option<FailedWrite>,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailingWrites {
+        fn new(refused: Option<FailedWrite>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: InMemoryBackend::new(),
+                refused,
+                commits: Default::default(),
+            })
+        }
+    }
+
+    struct FailingBatch {
+        inner: Box<dyn ethlambda_storage::StorageWriteBatch>,
+        refused: Option<FailedWrite>,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StorageBackend for FailingWrites {
+        fn begin_read(
+            &self,
+        ) -> std::result::Result<Box<dyn ethlambda_storage::StorageReadView + '_>, StorageError>
+        {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(
+            &self,
+        ) -> std::result::Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            StorageError,
+        > {
+            if self.refused == Some(FailedWrite::Begin) {
+                return Err("the disk is full".into());
+            }
+            Ok(Box::new(FailingBatch {
+                inner: self.inner.begin_write()?,
+                refused: self.refused,
+                commits: self.commits.clone(),
+            }))
+        }
+    }
+
+    impl ethlambda_storage::StorageWriteBatch for FailingBatch {
+        fn put_batch(
+            &mut self,
+            table: ethlambda_storage::Table,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> std::result::Result<(), StorageError> {
+            if self.refused == Some(FailedWrite::Put(table)) {
+                return Err("the disk is full".into());
+            }
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete_batch(
+            &mut self,
+            table: ethlambda_storage::Table,
+            keys: Vec<Vec<u8>>,
+        ) -> std::result::Result<(), StorageError> {
+            if self.refused == Some(FailedWrite::Delete(table)) {
+                return Err("the disk is full".into());
+            }
+            self.inner.delete_batch(table, keys)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: ethlambda_storage::Table,
+            from: &[u8],
+            to: &[u8],
+        ) -> std::result::Result<(), StorageError> {
+            self.inner.delete_range(table, from, to)
+        }
+
+        fn commit(self: Box<Self>) -> std::result::Result<(), StorageError> {
+            if self.refused == Some(FailedWrite::Commit) {
+                return Err("the disk is full".into());
+            }
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.commit()
+        }
+    }
+
+    /// Whichever write of the anchor the backend refuses, its delete included,
+    /// the caller gets the error and the backend keeps exactly the rows it had:
+    /// metadata without the block and state it names would be resumed as a
+    /// chain. When nothing is refused the anchor goes in whole, in one commit,
+    /// the diff an earlier chain left under its state's key goes out with it,
+    /// and the directory then resumes.
+    #[test]
+    fn get_forkchoice_store_writes_the_whole_anchor_or_nothing() {
+        use ethlambda_storage::Table;
+        let config = Config::active().with_fork_epoch(ForkName::Gloas, 0);
+        let (state, block) = gloas_anchor_pair();
+        let root = block.message_hash_tree_root();
+
+        // A directory being re-anchored: it holds the anchor's state as a diff,
+        // and another block's diff beside it.
+        let diff_row = |root: Root, value: Vec<u8>| {
+            let key = [&block.slot().to_be_bytes()[..], &root.0].concat();
+            let row = (key.into_boxed_slice(), value.into_boxed_slice());
+            (Table::StateDiffs, row)
+        };
+        let stale = diff_row(root, vec![0xff; 3]);
+        let unrelated = diff_row(Root::repeat_byte(0xcc), vec![0xee; 5]);
+        let re_anchored = |refused| {
+            let backend = FailingWrites::new(refused);
+            let mut batch = backend.inner.begin_write().expect("write batch");
+            for (table, (key, value)) in [&stale, &unrelated] {
+                let row = (key.to_vec(), value.to_vec());
+                batch.put_batch(*table, vec![row]).expect("put row");
+            }
+            batch.commit().expect("commit");
+            backend
+        };
+
+        let refusals = [
+            FailedWrite::Begin,
+            FailedWrite::Put(Table::Metadata),
+            FailedWrite::Put(Table::BlockHeaders),
+            FailedWrite::Put(Table::LiveChain),
+            FailedWrite::Put(Table::BlockRoots),
+            FailedWrite::Delete(Table::StateDiffs),
+            FailedWrite::Put(Table::States),
+            FailedWrite::Put(Table::BeaconUnrealizedJustifications),
+            FailedWrite::Put(Table::BlockTimeliness),
+            FailedWrite::Commit,
+        ];
+        for refused in refusals {
+            let backend = re_anchored(Some(refused));
+            let before = all_rows(backend.as_ref());
+            assert_eq!(before.len(), 2);
+            assert!(before.contains(&stale) && before.contains(&unrelated));
+
+            let store =
+                get_forkchoice_store(backend.clone(), state.clone(), block.clone(), &config);
+            match store.err() {
+                Some(Error::Storage(source)) => assert!(
+                    source.to_string().contains("the disk is full"),
+                    "{refused:?}: {source}"
+                ),
+                other => panic!("{refused:?}: {other:?}"),
+            }
+            assert_eq!(all_rows(backend.as_ref()), before, "{refused:?}");
+        }
+
+        let backend = re_anchored(None);
+        let store = get_forkchoice_store(backend.clone(), state, block, &config)
+            .expect("nothing is refused");
+        let time_ms = store.time_ms().expect("time");
+        // Joins the state writer: whatever it was handed is down too.
+        drop(store);
+        let commits = backend.commits.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(commits, 1);
+        let rows = all_rows(backend.as_ref());
+        assert!(!rows.contains(&stale) && rows.contains(&unrelated));
+
+        let resumed = Store::from_db_state(backend)
+            .expect("reopen")
+            .expect("populated directory");
+        assert_eq!(resumed.time_ms().expect("time"), time_ms);
+        assert_eq!(resumed.beacon_head().map(|(_, root)| root), Some(root));
+        resumed.verify_anchor_states().expect("the state is there");
     }
 
     /// A store anchored one slot before a genuinely valid child block, with the
@@ -9122,7 +9649,14 @@ mod tests {
     /// `get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone`
     /// builds its gloas one.
     fn fulu_anchor_pair(el_hash: ExecutionBlockHash) -> (BeaconState, SignedBeaconBlock) {
-        let mut state = test_state::with_validators_at(ForkName::Fulu, 1);
+        fulu_anchor_pair_from(test_state::with_validators_at(ForkName::Fulu, 1), el_hash)
+    }
+
+    /// [`fulu_anchor_pair`] over a caller-built fulu `state`.
+    fn fulu_anchor_pair_from(
+        mut state: BeaconState,
+        el_hash: ExecutionBlockHash,
+    ) -> (BeaconState, SignedBeaconBlock) {
         let mut signed = fulu_block(state.slot(), Root::ZERO);
         let SignedBeaconBlock::Fulu(inner) = &mut signed else {
             unreachable!("`fulu_block` builds a fulu signed block");
@@ -10981,9 +11515,9 @@ mod tests {
         assert_eq!(store.payload_timeliness_vote(&root).unwrap()[2], Some(true));
     }
 
-    #[test]
-    fn get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone() {
-        // An exact anchor pair, built as `anchor_pair_with` builds a phase0 one.
+    /// An exact gloas anchor pair, built as [`anchor_pair_with`] builds a phase0
+    /// one.
+    fn gloas_anchor_pair() -> (BeaconState, SignedBeaconBlock) {
         let mut state = test_state::with_validators_at(ForkName::Gloas, 1);
         let mut signed = gloas_block(
             state.slot(),
@@ -11002,6 +11536,12 @@ mod tests {
             body_root: inner.message.body.hash_tree_root(),
         };
         inner.message.state_root = state.hash_tree_root();
+        (state, signed)
+    }
+
+    #[test]
+    fn get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone() {
+        let (state, signed) = gloas_anchor_pair();
         let anchor_root = signed.message_hash_tree_root();
 
         let store = get_forkchoice_store(

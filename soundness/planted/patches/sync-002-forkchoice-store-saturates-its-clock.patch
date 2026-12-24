@@ -1,0 +1,31 @@
+# Planted bug: get_forkchoice_store saturates an anchor time that does not fit in milliseconds, so the store starts on a clock no slot of its chain matches
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_refuses_a_time_past_the_millisecond_range
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..ce8ad022 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1364,12 +1364,6 @@ pub fn get_forkchoice_store(
+     // loudly on overflow rather than silently wrapping the store's clock. The
+     // same goes for the milliseconds the store keeps both times in: genesis,
+     // which every tick is measured from, and the clock itself.
+-    anchor_state
+-        .genesis_time()
+-        .checked_mul(1_000)
+-        .ok_or(Error::ArithmeticOverflow(
+-            "anchor_state.genesis_time in milliseconds",
+-        ))?;
+     let time = config
+         .seconds_per_slot
+         .checked_mul(anchor_state.slot())
+@@ -1377,9 +1371,7 @@ pub fn get_forkchoice_store(
+         .ok_or(Error::ArithmeticOverflow(
+             "anchor_state.genesis_time + SECONDS_PER_SLOT * anchor_state.slot",
+         ))?;
+-    let time_ms = time
+-        .checked_mul(1_000)
+-        .ok_or(Error::ArithmeticOverflow("store.time in milliseconds"))?;
++    let time_ms = seconds_to_milliseconds(time);
+
+     let anchor_el_hash = anchor_block.execution_block_hash_if_execution_block();
+     // What the Beacon API's fork-choice debug snapshot reports for the

@@ -52,7 +52,7 @@ use ethlambda_types::{
             gloas,
         },
         fork::ForkName,
-        primitives::{CommitteeIndex, Root, Slot, ValidatorIndex},
+        primitives::{CommitteeIndex, HASH_SIZE, Root, Slot, ValidatorIndex},
         signing::compute_epoch_at_slot,
     },
     primitives::HashTreeRoot as _,
@@ -1554,10 +1554,10 @@ async fn get_aggregate_attestation(
     headers: HeaderMap,
 ) -> Response {
     let Ok(Query(query)) = query else {
-        return ApiError::BadRequest(
-            "attestation_data_root, slot and committee_index are required: a 32-byte hex root \
-             and unsigned integers",
-        )
+        return ApiError::BadRequestDetail(format!(
+            "attestation_data_root, slot and committee_index are required: a {HASH_SIZE}-byte hex \
+             root and unsigned integers"
+        ))
         .into_response();
     };
     // Before anything is aggregated: an `Accept` refusing both encodings can

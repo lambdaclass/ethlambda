@@ -1113,6 +1113,7 @@ mod tests {
             pubkey: pubkeys[1],
             status: "active_slashed".to_string(),
             slashed: true,
+            withdrawal_prefix: None,
         };
         service
             .context

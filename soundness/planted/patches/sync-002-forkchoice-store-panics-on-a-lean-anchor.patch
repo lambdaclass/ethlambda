@@ -1,0 +1,18 @@
+# Planted bug: a lean anchor is not refused by name, so it reaches fork rules and accessors that have no lean arm and panic
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_refuses_a_lean_anchor
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..b81d0f74 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1250,10 +1250,6 @@ pub fn verify_anchor_forks(
+ ) -> Result<()> {
+     let state_fork = state.fork_name();
+     let block_fork = block.fork_name();
+-    verify(
+-        state_fork != ForkName::Lean && block_fork != ForkName::Lean,
+-        "anchor is a beacon fork",
+-    )?;
+     if state_fork == block_fork {
+         return Ok(());
+     }

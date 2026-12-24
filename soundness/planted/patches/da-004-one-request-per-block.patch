@@ -1,0 +1,21 @@
+# Planted bug: each block of one step is sent on its own, a request per block per custodian
+# Invariant: DA-004
+# Expect: tests::held_roots_re_asked_together_cost_each_peer_one_request
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 570014ce..b2560773 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3072,11 +3072,11 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
+             None => missing.push((block_root, columns)),
+         }
+     }
+-    let mut batch = ColumnBatch::default();
+     for (block_root, columns) in missing {
++        let mut batch = ColumnBatch::default();
+         queue_missing_columns(server, block_root, columns, &mut batch);
++        send_column_batch(server, batch).await;
+     }
+-    send_column_batch(server, batch).await;
+ }
+ 
+ /// The by-root block half of a [`FetchRequest`].

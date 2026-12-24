@@ -1,0 +1,16 @@
+# Planted bug: a combined request names any number of blocks
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_request_names_at_most_max_request_blocks_deneb_blocks
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..37a762cd 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2181,7 +2181,7 @@ impl ColumnBatch {
+             let mut request: Vec<ColumnAsk> = Vec::new();
+             let mut sidecars: usize = 0;
+             for ask in asks {
+-                let full = request.len() >= MAX_BLOCKS_PER_COLUMN_REQUEST
++                let full = request.len() >= usize::MAX
+                     || MAX_COLUMNS_PER_REQUEST.saturating_sub(sidecars) < ask.columns.len();
+                 if full && !request.is_empty() {
+                     requests.push((peer, std::mem::take(&mut request)));

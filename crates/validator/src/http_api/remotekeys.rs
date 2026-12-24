@@ -1622,16 +1622,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(RwLock::new(ValidatorStore::new()));
         let (context, protection) = context_with_record(store.clone(), dir.path());
-        // A directory in the record's place makes the registration's rename
-        // fail, whoever runs the test.
-        let record = protection
-            .lock()
-            .expect("lock")
-            .path()
-            .expect("persisted")
-            .to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        // A record SQLite refuses to write makes the write fail.
+        protection.lock().expect("lock").refuse_writes();
 
         let (_, body) = send(
             router(context, TOKEN.to_string()),
@@ -1766,14 +1758,7 @@ mod tests {
         let (_, body) = import_keys(app.clone(), &[2]).await;
         assert_eq!(statuses(&body), ["imported"]);
         // As in `a_failed_registration_rolls_the_remote_import_back`.
-        let record = protection
-            .lock()
-            .expect("lock")
-            .path()
-            .expect("persisted")
-            .to_path_buf();
-        std::fs::remove_file(&record).expect("removes the record");
-        std::fs::create_dir(&record).expect("a directory in its place");
+        protection.lock().expect("lock").refuse_writes();
 
         let (status, body) = import_keys(app, &[1, 1, 2]).await;
         assert_eq!(status, StatusCode::OK);

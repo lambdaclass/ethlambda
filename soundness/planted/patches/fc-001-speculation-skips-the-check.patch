@@ -2,11 +2,11 @@
 # Invariant: FC-001
 # Expect: beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off
 diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
-index 0fd52ddd5..5f33dc977 100644
+index 6d17cf61e..d23fcd593 100644
 --- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
 +++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
-@@ -5757,7 +5757,7 @@ pub fn speculate_transition(
-     if !matches!(store.has_state(&block_root), Ok(false)) {
+@@ -5760,7 +5760,7 @@ pub fn speculate_transition(
+     ) {
          return None;
      }
 -    check_eip_8560(store, signed_block).ok()?;

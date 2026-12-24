@@ -25,6 +25,11 @@
 //! binary levels, so a node rebuilt from it rehashes only the paths of the
 //! children it replaced, not all of its levels.
 //!
+//! A bottom inner node and its unhashed leaves are hashed together, one
+//! binary level at a time, each level's pairs from every leaf in one SHA-256
+//! call, wide enough for multi-message kernels; above them, changed subtrees
+//! are hashed in parallel. See `Tree::hash`.
+//!
 //! The result is shaped much like a B+-tree over indices: page-sized nodes
 //! with a high fan-out, and every element in the leaves. Unlike one, it has no
 //! keys to search and never splits or rebalances. An index's bits pick the
@@ -160,6 +165,7 @@ impl<T> Value for T where
 
 /// Whether `T` is packed several to a chunk (an SSZ basic type) rather than
 /// stored one per leaf (a composite).
+#[inline]
 pub(crate) fn is_packed<T: Value>() -> bool {
     T::is_basic_type()
 }
@@ -168,10 +174,11 @@ pub(crate) fn is_packed<T: Value>() -> bool {
 ///
 /// # Panics
 ///
-/// On a basic type whose size does not divide 32, such as a 20-byte address.
+/// On a type that reports itself basic with a size that does not divide 32.
 /// `libssz_types::SszList` packs those across chunk boundaries, which a tree
 /// with one chunk per leaf cannot reproduce, so accepting one would silently
 /// produce a different root.
+#[inline]
 pub(crate) fn packing_factor<T: Value>() -> usize {
     if !is_packed::<T>() {
         return 1;
@@ -211,13 +218,11 @@ pub(crate) const LEAF_BYTES: usize = 4096;
 pub(crate) const WIDE_PACKED_LEAF_BYTES: usize = 1024;
 
 /// The height of `T`'s leaves in a tree tall enough to hold them: the largest
-/// power-of-two run of elements whose in-memory size fits in a leaf (see
-/// [`leaf_bytes`]), counted in chunks. At least one chunk, so a leaf is never
-/// below height 0.
+/// power-of-two count of chunks whose elements' in-memory size fits in a leaf
+/// (see [`leaf_bytes`]). At least one chunk, so a leaf is never below height 0.
 pub(crate) fn max_leaf_height<T: Value>() -> usize {
     let fits = (leaf_bytes::<T>() / size_of::<T>().max(1)).max(1);
-    let elements = 1usize << fits.ilog2();
-    let chunks = (elements / packing_factor::<T>()).max(1);
+    let chunks = (fits / packing_factor::<T>()).max(1);
     chunks.ilog2() as usize
 }
 
@@ -296,8 +301,24 @@ mod tests {
         assert_eq!(max_leaf_height::<[u8; 32]>(), 7);
         // 4096 / 48 = 85, rounded down to 64.
         assert_eq!(max_leaf_height::<[u8; 48]>(), 6);
+        // 4096 / 100 = 40, rounded down to 32.
+        assert_eq!(max_leaf_height::<[u8; 100]>(), 5);
         // Wider than a page: one element per leaf.
         assert_eq!(max_leaf_height::<[u8; 5000]>(), 0);
+    }
+
+    #[test]
+    fn max_leaf_height_formula_matches_power_of_two_packing_for_all_sizes() {
+        // For every power-of-two packing factor, dividing `fits` directly gives
+        // the exact same chunk height as rounding `fits` down to a power of two
+        // first, while also staying valid when `packing` is not a power of two.
+        for packing in [1usize, 2, 4, 8, 16, 32] {
+            for fits in 1..=LEAF_BYTES {
+                let via_elements = ((1usize << fits.ilog2()) / packing).max(1).ilog2();
+                let direct = (fits / packing).max(1).ilog2();
+                assert_eq!(direct, via_elements, "packing {packing}, fits {fits}");
+            }
+        }
     }
 
     #[test]
@@ -320,6 +341,27 @@ mod tests {
     #[test]
     #[should_panic(expected = "must divide 32")]
     fn a_basic_type_that_straddles_chunks_is_refused() {
-        packing_factor::<[u8; 20]>();
+        /// Reports itself basic at a size that does not divide a chunk.
+        #[derive(Clone, PartialEq, libssz_derive::SszEncode, libssz_derive::SszDecode)]
+        #[ssz(transparent)]
+        struct Straddling([u8; 20]);
+
+        impl libssz_merkle::HashTreeRoot for Straddling {
+            fn hash_tree_root(&self, hasher: &impl libssz_merkle::Sha256Hasher) -> Hash256 {
+                libssz_merkle::HashTreeRoot::hash_tree_root(&self.0, hasher)
+            }
+
+            fn is_basic_type() -> bool {
+                true
+            }
+        }
+
+        packing_factor::<Straddling>();
+    }
+
+    #[test]
+    fn a_short_byte_array_is_composite() {
+        assert_eq!(packing_factor::<[u8; 20]>(), 1);
+        assert_eq!(tree_depth::<[u8; 20]>(3), 2);
     }
 }
