@@ -1537,9 +1537,6 @@ mod tests {
         assert_eq!(beacon.mainnet.builder_fallback_epochs_since_finalization, 2);
     }
 
-    /// `--allow-private-builder-urls` is off unless given, needs no
-    /// `--builder` (the builders it concerns come from requests), and is a
-    /// beacon flag: `node` refuses it.
     #[test]
     fn heap_dumps_are_served_only_when_asked_for() {
         assert!(!parse_beacon(beacon_args()).common.enable_heap_profiling);
@@ -1553,6 +1550,9 @@ mod tests {
         assert!(parse_node(args).common.enable_heap_profiling);
     }
 
+    /// `--allow-private-builder-urls` is off unless given, needs no
+    /// `--builder` (the builders it concerns come from requests), and is a
+    /// beacon flag: `node` refuses it.
     #[test]
     fn private_builder_urls_are_refused_unless_allowed() {
         assert!(
