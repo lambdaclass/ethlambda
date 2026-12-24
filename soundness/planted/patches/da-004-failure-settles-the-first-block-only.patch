@@ -1,0 +1,16 @@
+# Planted bug: a failed combined request fails only the first block it named
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_combined_request_that_fails_fails_every_block_it_named
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..bffe28ce 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3220,7 +3220,7 @@ fn fail_column_request(
+     asked: SentColumnRequest,
+ ) -> Vec<(ColumnRequest, ColumnAttemptOutcome)> {
+     let mut settled = Vec::new();
+-    for request in asked.into_requests() {
++    for request in asked.into_requests().take(1) {
+         let report = ColumnReport {
+             request,
+             reply: ColumnReply::Failed,

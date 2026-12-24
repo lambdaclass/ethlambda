@@ -550,6 +550,50 @@ impl std::fmt::Debug for HezeForkVersion {
 
 zero_width_in_the_config_row!(HezeForkVersion);
 
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` (fulu, EIP-8560, consensus-specs
+/// #6072): the epoch attester slashings are temporarily disabled from.
+///
+/// Stored as [`MinTransactionGas`] is, and for its reason: zero bytes in
+/// `Metadata["config"]`, with a `Metadata` row of its own
+/// ([`Self::to_row_ssz`]).
+///
+/// [`Default`] is [`constants::FAR_FUTURE_EPOCH`], which never comes. It is
+/// what a `config.yaml` without the key means: a network that does not set it
+/// never disables attester slashings, so the key is never filled in from
+/// mainnet's value the way a missing one otherwise is.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct AttesterSlashingsDisabledEpoch(
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")] pub Epoch,
+);
+
+impl AttesterSlashingsDisabledEpoch {
+    /// The stored row: the value as an SSZ `uint64`.
+    pub fn to_row_ssz(self) -> Vec<u8> {
+        libssz::SszEncode::to_ssz(&self.0)
+    }
+
+    /// Decode a stored row.
+    pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        <u64 as libssz::SszDecode>::from_ssz_bytes(bytes).map(Self)
+    }
+}
+
+impl Default for AttesterSlashingsDisabledEpoch {
+    fn default() -> Self {
+        Self(constants::FAR_FUTURE_EPOCH)
+    }
+}
+
+/// Prints the number alone, so a mismatch report reads like any other key's.
+impl std::fmt::Debug for AttesterSlashingsDisabledEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+zero_width_in_the_config_row!(AttesterSlashingsDisabledEpoch);
+
 /// How many bytes a [`ConfigName`] can hold.
 ///
 /// A storage bound, not a consensus one, for the same reason as
@@ -790,7 +834,14 @@ pub struct Config {
     pub gloas_fork_version: Version,
     /// The epoch gloas activates at, or [`constants::FAR_FUTURE_EPOCH`] if it
     /// is not scheduled.
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    ///
+    /// Unscheduled when the file omits it, not mainnet's epoch: a network
+    /// that does not name gloas has not scheduled it, and inheriting
+    /// mainnet's date would fork it there.
+    #[serde(
+        with = "crate::beacon::serde_helpers::quoted_or_bare",
+        default = "unscheduled"
+    )]
     pub gloas_fork_epoch: Epoch,
     /// The `Fork.current_version` a heze block or attestation signs under.
     /// Stored in a row of its own: see [`HezeForkVersion`].
@@ -1053,6 +1104,11 @@ pub struct Config {
     /// transaction count on gossip (consensus-specs #5802). Zero bytes in
     /// `Metadata["config"]`, with a row of its own: see [`MinTransactionGas`].
     pub min_transaction_gas: MinTransactionGas,
+    /// Fulu (EIP-8560): the epoch attester slashings are disabled from. Unlike
+    /// every other key, one the file leaves out is not mainnet's value but
+    /// "never": see [`AttesterSlashingsDisabledEpoch`].
+    #[serde(default)]
+    pub attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub subnets_per_node: u64,
 
@@ -1106,18 +1162,30 @@ pub struct Config {
     // of its own, so a directory that predates the key loads, and a resume
     // adds the config file's value instead of failing.
     /// Gloas (EIP-8261): the gas limit schedule, a validator client's default
-    /// gas limit per epoch. Empty when the file omits it, as mainnet's does.
-    /// See [`GasLimitSchedule`].
+    /// gas limit per epoch. See [`GasLimitSchedule`].
+    ///
+    /// Empty when the file omits it, not mainnet's schedule: mainnet's entry
+    /// is at its own gloas epoch, and [`GasLimitSchedule::check`] refuses an
+    /// entry before gloas, so a network with gloas later or unscheduled that
+    /// inherited it would fail to start.
+    #[serde(default)]
     pub gas_limit_schedule: GasLimitSchedule,
 }
 
+/// The `GLOAS_FORK_EPOCH` an absent key reads as: not scheduled.
+fn unscheduled() -> Epoch {
+    constants::FAR_FUTURE_EPOCH
+}
+
 /// Mainnet's values, which is what an absent key in a `config.yaml` falls back
-/// to.
+/// to, except `GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to
+/// unscheduled and empty.
 ///
 /// Deserialization is deliberately permissive: no client surveyed rejects a
 /// configuration for a missing key, and a network that predates a field should
 /// still load. Mainnet is the right fallback because every other network is
-/// described as a deviation from it.
+/// described as a deviation from it. The two exceptions are mainnet's own
+/// fork date: a file that does not name gloas has not scheduled it.
 impl Default for Config {
     fn default() -> Self {
         Self::mainnet()
@@ -1170,6 +1238,10 @@ where
 const MAINNET_TERMINAL_TOTAL_DIFFICULTY: Uint256 =
     Uint256::from_u128(58_750_000_000_000_000_000_000);
 
+/// Mainnet's `GLOAS_FORK_EPOCH`, January 26, 2027, 02:40:23pm UTC
+/// (ethereum/consensus-specs#6010). Its `GAS_LIMIT_SCHEDULE` starts here too.
+const MAINNET_GLOAS_FORK_EPOCH: Epoch = 505_600;
+
 /// Minimal's `TERMINAL_TOTAL_DIFFICULTY`, 2^256 - 2^10.
 ///
 /// Past 128 bits, so written as the little-endian bytes [`Uint256`] stores
@@ -1185,7 +1257,8 @@ const MINIMAL_TERMINAL_TOTAL_DIFFICULTY: Uint256 = {
 
 impl Config {
     /// The configuration matching Ethereum mainnet, as of the pinned
-    /// specification version's `configs/mainnet.yaml`.
+    /// specification version's `configs/mainnet.yaml`, plus the gloas
+    /// schedule ethereum/consensus-specs#6010 set after that release.
     pub fn mainnet() -> Self {
         Config {
             preset_base: ConfigName::fixed("mainnet"),
@@ -1208,7 +1281,8 @@ impl Config {
             fulu_fork_version: [0x06, 0x00, 0x00, 0x00],
             fulu_fork_epoch: 411_392,
             gloas_fork_version: [0x07, 0x00, 0x00, 0x00],
-            gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
+            // January 26, 2027, 02:40:23pm UTC (ethereum/consensus-specs#6010).
+            gloas_fork_epoch: MAINNET_GLOAS_FORK_EPOCH,
             heze_fork_version: HezeForkVersion([0x08, 0x00, 0x00, 0x00]),
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
 
@@ -1287,6 +1361,8 @@ impl Config {
             min_epochs_for_blob_sidecars_requests: 4_096,
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
+            // January 7, 2027, 06:27:35am UTC.
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch(501_248),
             subnets_per_node: 2,
 
             deposit_chain_id: 1,
@@ -1310,7 +1386,10 @@ impl Config {
             max_request_data_column_sidecars: 16_384,
             min_epochs_for_block_requests: 33_024,
 
-            gas_limit_schedule: GasLimitSchedule::default(),
+            gas_limit_schedule: GasLimitSchedule::from(vec![GasLimitScheduleEntry {
+                epoch: MAINNET_GLOAS_FORK_EPOCH,
+                gas_limit: 200_000_000,
+            }]),
         }
     }
 
@@ -1413,6 +1492,9 @@ impl Config {
             min_epochs_for_blob_sidecars_requests: 4_096,
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch(
+                constants::FAR_FUTURE_EPOCH,
+            ),
             subnets_per_node: 2,
 
             // configs/minimal.yaml: Ethereum Goerli testnet's chain and
@@ -1476,14 +1558,22 @@ impl Config {
             fulu_fork_epoch: constants::FAR_FUTURE_EPOCH,
             gloas_fork_epoch: constants::FAR_FUTURE_EPOCH,
             heze_fork_epoch: HezeForkEpoch(constants::FAR_FUTURE_EPOCH),
+            // Mainnet's entry is at its gloas epoch, which this config never
+            // reaches.
+            gas_limit_schedule: GasLimitSchedule::default(),
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch::default(),
             ..Config::mainnet()
         }
     }
 
     /// Genesis as a millisecond timestamp, the zero point every tick
     /// computation measures from.
+    ///
+    /// Saturates: a genesis time past `u64::MAX` milliseconds must not wrap
+    /// into a small one. No beacon store is built over such a value, since
+    /// `get_forkchoice_store` refuses the anchor that carries it.
     pub fn genesis_time_ms(&self) -> u64 {
-        self.genesis_time * 1_000
+        self.genesis_time.saturating_mul(1_000)
     }
 
     /// Interval duration in milliseconds.
@@ -1592,8 +1682,7 @@ impl Config {
     ///
     /// For the `transition` fixture suite, which starts from
     /// [`Config::minimal`] (where every fork after phase0 defaults to
-    /// unscheduled) and overrides exactly the one boundary each test case
-    /// exercises.
+    /// unscheduled) and schedules the forks each test case runs through.
     ///
     /// Phase0's activation is not stored as a field (it is always
     /// [`constants::GENESIS_EPOCH`], see [`Config::fork_epoch`]), so passing
@@ -1611,6 +1700,12 @@ impl Config {
             ForkName::Heze => self.heze_fork_epoch = HezeForkEpoch(epoch),
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_epoch"),
         }
+        self
+    }
+
+    /// Override the epoch EIP-8560 disables attester slashings from.
+    pub fn with_attester_slashings_disabled_epoch(mut self, epoch: Epoch) -> Self {
+        self.attester_slashings_disabled_epoch = AttesterSlashingsDisabledEpoch(epoch);
         self
     }
 
@@ -1880,14 +1975,26 @@ mod tests {
         );
     }
 
+    /// Mainnet as `Metadata["config"]`'s encoding carries it: everything but
+    /// the gas limit schedule, which is stored in a row of its own.
+    fn mainnet_as_its_config_row() -> Config {
+        Config {
+            gas_limit_schedule: GasLimitSchedule::default(),
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch::default(),
+            ..Config::mainnet()
+        }
+    }
+
     #[test]
     fn a_config_round_trips_through_ssz() {
-        let config = Config::mainnet();
+        let config = mainnet_as_its_config_row();
         let bytes = config.to_ssz();
         assert_eq!(
             Config::from_ssz_bytes(&bytes).expect("valid config"),
             config
         );
+        // Mainnet's own schedule is what the encoding leaves out.
+        assert_eq!(bytes, Config::mainnet().to_ssz());
     }
 
     #[test]
@@ -1912,6 +2019,23 @@ mod tests {
             Config::from_ssz_bytes(&bytes).expect("valid config"),
             config
         );
+    }
+
+    /// A genesis time whose milliseconds do not fit reads as the latest time
+    /// there is, never as one wrapped back near zero.
+    #[test]
+    fn genesis_time_ms_saturates_past_the_millisecond_range() {
+        let genesis_time_ms = |genesis_time| {
+            let config = Config {
+                genesis_time,
+                ..Config::mainnet()
+            };
+            config.genesis_time_ms()
+        };
+        let largest = u64::MAX / 1_000;
+        assert_eq!(genesis_time_ms(largest), largest * 1_000);
+        assert_eq!(genesis_time_ms(largest + 1), u64::MAX);
+        assert_eq!(genesis_time_ms(u64::MAX), u64::MAX);
     }
 
     #[test]
@@ -2265,7 +2389,44 @@ mod tests {
 
         let empty: Config = serde_yaml_ng::from_str("GAS_LIMIT_SCHEDULE: []").unwrap();
         assert!(empty.gas_limit_schedule.is_empty());
-        assert!(Config::mainnet().gas_limit_schedule.is_empty());
+    }
+
+    /// Mainnet schedules gloas and a gas limit entry at it, but a file that
+    /// names neither has scheduled neither: both read as unscheduled, not as
+    /// mainnet's, so a network with gloas unscheduled or later than mainnet's
+    /// still passes the schedule's check.
+    #[test]
+    fn an_absent_gloas_schedule_is_unscheduled_not_mainnets() {
+        let mainnet = Config::mainnet();
+        assert_eq!(mainnet.gloas_fork_epoch, 505_600);
+        assert_eq!(
+            mainnet.gas_limit_schedule.entries(),
+            [gas_limit_entry(505_600, 200_000_000)]
+        );
+
+        let absent: Config = serde_yaml_ng::from_str("SECONDS_PER_SLOT: 12").unwrap();
+        assert_eq!(absent.gloas_fork_epoch, constants::FAR_FUTURE_EPOCH);
+        assert!(absent.gas_limit_schedule.is_empty());
+
+        let unscheduled: Config =
+            serde_yaml_ng::from_str("GLOAS_FORK_EPOCH: 18446744073709551615").unwrap();
+        assert!(unscheduled.gas_limit_schedule.is_empty());
+        assert_eq!(
+            unscheduled
+                .gas_limit_schedule
+                .check(unscheduled.gloas_fork_epoch),
+            Ok(())
+        );
+
+        let later: Config = serde_yaml_ng::from_str("GLOAS_FORK_EPOCH: 600000").unwrap();
+        assert_eq!(
+            later.gas_limit_schedule.check(later.gloas_fork_epoch),
+            Ok(())
+        );
+
+        let lean = Config::lean(0, 4_000);
+        assert_eq!(lean.gloas_fork_epoch, constants::FAR_FUTURE_EPOCH);
+        assert!(lean.gas_limit_schedule.is_empty());
     }
 
     #[test]
@@ -2361,7 +2522,7 @@ mod tests {
 
         let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
         assert!(decoded.gas_limit_schedule.is_empty());
-        assert_eq!(decoded, Config::mainnet());
+        assert_eq!(decoded, mainnet_as_its_config_row());
         // `PartialEq` still compares the field, so a resume that finds the
         // stored schedule (its row's) differing from the file's rewrites it.
         assert_ne!(decoded, scheduled);
@@ -2383,7 +2544,7 @@ mod tests {
 
         let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
         assert_eq!(decoded.min_transaction_gas, MinTransactionGas::default());
-        assert_eq!(decoded, Config::mainnet());
+        assert_eq!(decoded, mainnet_as_its_config_row());
         assert_ne!(decoded, changed);
         assert_eq!(
             Config::lean(0, 4_000).min_transaction_gas,
@@ -2403,6 +2564,51 @@ mod tests {
             Ok(value)
         );
         assert!(MinTransactionGas::from_row_ssz(&[0]).is_err());
+    }
+
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` came after `DB_VERSION` 7 too: it
+    /// leaves `Metadata["config"]`'s encoding alone, decodes from it as
+    /// "never", which `Config::lean` also carries, and has a row of its own.
+    #[test]
+    fn the_config_row_leaves_the_attester_slashings_epoch_to_its_own_row() {
+        let never = AttesterSlashingsDisabledEpoch(constants::FAR_FUTURE_EPOCH);
+        let changed = Config::mainnet().with_attester_slashings_disabled_epoch(7);
+        let bytes = changed.to_ssz();
+        assert_eq!(bytes, Config::mainnet().to_ssz());
+        let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
+        assert_eq!(decoded.attester_slashings_disabled_epoch, never);
+        assert_eq!(
+            Config::lean(0, 4_000).attester_slashings_disabled_epoch,
+            never
+        );
+        assert!(AttesterSlashingsDisabledEpoch::from_ssz_bytes(&[0]).is_err());
+
+        let value = changed.attester_slashings_disabled_epoch;
+        assert_eq!(value.to_row_ssz(), 7u64.to_le_bytes());
+        assert_eq!(
+            AttesterSlashingsDisabledEpoch::from_row_ssz(&value.to_row_ssz()),
+            Ok(value)
+        );
+        assert!(AttesterSlashingsDisabledEpoch::from_row_ssz(&[0]).is_err());
+    }
+
+    /// A network that leaves the key out never disables attester slashings
+    /// (consensus-specs #6072), where every other key left out is mainnet's.
+    #[test]
+    fn an_absent_attester_slashings_epoch_is_never_and_a_set_one_is_read() {
+        let absent: Config = serde_yaml_ng::from_str("CONFIG_NAME: devnet\n").expect("parses");
+        assert_eq!(
+            absent.attester_slashings_disabled_epoch.0,
+            constants::FAR_FUTURE_EPOCH
+        );
+        let set: Config =
+            serde_yaml_ng::from_str("ATTESTER_SLASHINGS_DISABLED_EPOCH: 12\n").expect("parses");
+        assert_eq!(set.attester_slashings_disabled_epoch.0, 12);
+        let json = serde_json::to_value(Config::mainnet()).expect("serializes");
+        assert_eq!(
+            json["ATTESTER_SLASHINGS_DISABLED_EPOCH"],
+            serde_json::json!("501248")
+        );
     }
 
     /// Quoted on the way out, as the Beacon API writes integers. On the way
@@ -2488,7 +2694,7 @@ mod tests {
         );
 
         // An empty schedule is still reported, as the file may carry it.
-        let json = serde_json::to_value(Config::mainnet()).expect("serializes");
+        let json = serde_json::to_value(mainnet_as_its_config_row()).expect("serializes");
         assert_eq!(json["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 

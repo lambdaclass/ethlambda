@@ -1,0 +1,16 @@
+# Planted bug: GET /eth/v1/validator/payload_attestation_data reads slot with Rust's u64 parser, which takes a leading +, so slot=%2BN (a + once decoded) is answered rather than refused with a 400
+# Invariant: API-007
+# Expect: beacon::ptc::tests::the_data_slot_is_one_unsigned_decimal
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..9eec5747 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -365,7 +365,7 @@ async fn get_payload_attestation_data(
+         Err(err) => return err.into_response(),
+     };
+     // Required, named once, and an unsigned decimal ([`query_u64`]).
+-    let slot = match query_u64(&pairs, "slot") {
++    let slot = match crate::beacon::query_scalar(&pairs, "slot").and_then(|value| value.map(str::parse::<u64>).transpose().map_err(|_| ApiError::BadRequest("invalid slot"))) {
+         Ok(Some(slot)) => slot,
+         Ok(None) => return ApiError::BadRequest("slot is required").into_response(),
+         Err(err) => return err.into_response(),

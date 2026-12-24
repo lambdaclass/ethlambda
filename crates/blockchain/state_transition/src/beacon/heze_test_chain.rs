@@ -19,8 +19,8 @@ use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::bellatrix::{ExtraData, LogsBloom};
 use crate::beacon::containers::{
-    BeaconBlockHeader, BeaconState, Fork, SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
-    heze,
+    AttestationData, BeaconBlockHeader, BeaconState, Checkpoint, Fork, SignedBeaconBlock,
+    SignedExecutionPayloadEnvelope, gloas, heze,
 };
 use crate::beacon::execution_block_hash::compute_execution_block_hash;
 use crate::beacon::fork::ForkName;
@@ -64,6 +64,7 @@ pub fn config() -> Config {
         .fold(Config::mainnet(), |config, fork| {
             config.with_fork_epoch(fork, 0)
         })
+        .with_attester_slashings_disabled_epoch(0)
 }
 
 /// The address [`REGISTRANT`]'s withdrawal credentials pay.
@@ -74,7 +75,7 @@ pub fn registrant_address() -> ExecutionAddress {
 /// A registration request [`REGISTRANT`] may make on `state`'s chain, with
 /// `key` as the key half of its material.
 pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRegistrationRequest {
-    let mut pq_data = [0x5a; 72];
+    let mut pq_data = [0x5a; 80];
     pq_data[..heze::PQ_PUBKEY_LENGTH].fill(key);
     heze::ValidatorPqRegistrationRequest {
         source_address: registrant_address(),
@@ -83,6 +84,7 @@ pub fn registration_request(state: &BeaconState, key: u8) -> heze::ValidatorPqRe
             .expect("the registrant is in the registry")
             .pubkey,
         pq_data,
+        sweep_threshold: 0,
     }
 }
 
@@ -189,6 +191,38 @@ impl Link {
     }
 }
 
+/// A double vote by `validator`, signed under `state`'s domain for its current
+/// epoch: an attester slashing a block on `state` may carry as far as the
+/// state transition goes.
+pub fn double_vote(state: &BeaconState, validator: ValidatorIndex) -> gloas::AttesterSlashing {
+    let epoch = get_current_epoch(state);
+    let domain = get_domain(state, constants::DOMAIN_BEACON_ATTESTER, Some(epoch));
+    let vote = |head: u8| {
+        let data = AttestationData {
+            slot: state.slot() - 1,
+            index: 0,
+            beacon_block_root: Root::repeat_byte(head),
+            source: state.current_justified_checkpoint(),
+            target: Checkpoint {
+                epoch,
+                root: Root::ZERO,
+            },
+        };
+        gloas::IndexedAttestation {
+            attesting_indices: vec![validator].try_into().expect("one index"),
+            data,
+            signature: sign_for(
+                validator as usize,
+                compute_signing_root(data.hash_tree_root(), domain),
+            ),
+        }
+    };
+    gloas::AttesterSlashing {
+        attestation_1: vote(1),
+        attestation_2: vote(2),
+    }
+}
+
 /// A self-built block one slot after `parent_post`'s, on the parent node
 /// `parent` names, whose own payload carries `requests`.
 ///
@@ -198,6 +232,18 @@ pub fn build_on(
     parent_post: &BeaconState,
     parent: Parent<'_>,
     requests: heze::ExecutionRequests,
+) -> Link {
+    build_on_slashing(parent_post, parent, requests, None)
+}
+
+/// [`build_on`], with the block's body carrying a [`double_vote`] by `slashed`
+/// when there is one. The state transition takes such a block; EIP-8560 is what
+/// refuses it.
+pub fn build_on_slashing(
+    parent_post: &BeaconState,
+    parent: Parent<'_>,
+    requests: heze::ExecutionRequests,
+    slashed: Option<ValidatorIndex>,
 ) -> Link {
     let config = config();
     let slot = parent_post.slot() + 1;
@@ -222,12 +268,20 @@ pub fn build_on(
         compute_signing_root(get_current_epoch(&state).hash_tree_root(), randao_domain),
     );
 
+    let attester_slashings: gloas::AttesterSlashings = slashed
+        .map(|validator| double_vote(&state, validator))
+        .into_iter()
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("at most one slashing");
+
     // The block for a payload with `block_hash`, and its post-state.
     let assemble = |block_hash: ExecutionBlockHash| {
         let mut body = heze::BeaconBlockBody::empty();
         body.randao_reveal = randao_reveal;
         body.sync_aggregate = empty_sync_aggregate();
         body.parent_execution_requests = parent_execution_requests.clone();
+        body.attester_slashings = attester_slashings.clone();
         body.signed_execution_payload_bid = gloas::SignedExecutionPayloadBid {
             message: gloas::ExecutionPayloadBid {
                 parent_block_hash,
@@ -344,7 +398,7 @@ mod tests {
         self, DataAvailability, PayloadStatus, PayloadValidity, Store,
     };
     use crate::beacon::gossip::test_support::{seen_blocks, seen_envelopes, slot_start_ms};
-    use crate::beacon::gossip::{self, IgnoreReason, Outcome, RejectReason};
+    use crate::beacon::gossip::{self, Outcome, RejectReason};
     use crate::beacon::helpers::accessors::CommitteeCache;
     use crate::beacon::stf::ExecutionEngine;
 
@@ -410,7 +464,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let child = build_on(
             &first.post,
@@ -456,7 +511,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let child = build_on(&first.post, Parent::Empty, Default::default());
         let mut store = store_at(anchor, anchor_slot + 2);
@@ -516,7 +572,8 @@ mod tests {
         let mut requests = ProposalRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let child = build_on(
             &first.post,
@@ -594,7 +651,8 @@ mod tests {
         let mut requests = heze::ExecutionRequests::default();
         requests
             .validator_pq_registrations
-            .push(registration_request(&anchor.state, 0xa4));
+            .push(registration_request(&anchor.state, 0xa4))
+            .unwrap();
         let first = build_on(&anchor.state, Parent::Empty, requests);
         let mut store = store_at(anchor, anchor_slot + 1);
         let now_ms = slot_start_ms(&store, anchor_slot + 1);
@@ -615,47 +673,48 @@ mod tests {
         );
     }
 
-    /// Heze's two request lists are bounded on gossip like gloas's, in a
-    /// block's parent requests and in an envelope's own.
+    /// Heze keeps the EIP-8560 rules: a heze block carrying an attester
+    /// slashing, valid in every other way, is rejected on gossip, refused by
+    /// the publish route's checks and by fork choice, and leaves nothing
+    /// behind. The same block without the slashing passes all three, and with
+    /// enforcement off the very block that was refused imports.
     #[test]
-    fn gossip_bounds_the_registration_request_lists() {
+    fn eip_8560_refuses_a_heze_block_carrying_an_attester_slashing() {
         let anchor = anchor();
-        let anchor_slot = anchor.state.slot();
-        let first = build_on(&anchor.state, Parent::Empty, Default::default());
-        let store = store_at(anchor, anchor_slot + 1);
-        let now_ms = slot_start_ms(&store, anchor_slot + 1);
-        let too_many = preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize + 1;
-
-        let SignedBeaconBlock::Heze(mut block) = first.block.clone() else {
-            panic!("built as heze");
+        let slot = anchor.state.slot() + 1;
+        let anchor_state = anchor.state.clone();
+        let build =
+            |slashed| build_on_slashing(&anchor_state, Parent::Empty, Default::default(), slashed);
+        let (plain, slashing) = (build(None), build(Some(5)));
+        assert!(!plain.block.has_attester_slashings());
+        assert!(slashing.block.has_attester_slashings());
+        assert!(slashing.post.validator(5).unwrap().slashed);
+        let mut store = store_at(anchor, slot);
+        let now_ms = slot_start_ms(&store, slot);
+        assert!(store.enforce_eip_8560(), "on by default");
+        let cheap = |store: &Store, link: &Link| {
+            gossip::block::cheap_checks(&seen_blocks(), store, &link.block, now_ms)
         };
-        block
-            .message
-            .body
-            .parent_execution_requests
-            .builder_pq_registrations =
-            libssz_types::ProgressiveList::from(vec![Default::default(); too_many]).into();
-        assert_eq!(
-            gossip::block::cheap_checks(
-                &seen_blocks(),
-                &store,
-                &SignedBeaconBlock::Heze(block),
-                now_ms
-            ),
-            Err(Outcome::Reject(RejectReason::OperationLimit))
-        );
+        let publish = |store: &Store, link: &Link| {
+            gossip::block::publication_checks(store, &link.block, &anchor_state)
+        };
+        let refused = Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled));
 
-        let mut envelope = first.envelope.as_heze().unwrap().clone();
-        envelope.message.execution_requests.builder_pq_registrations =
-            libssz_types::ProgressiveList::from(vec![Default::default(); too_many]).into();
-        assert_eq!(
-            gossip::envelope::cheap_checks(&seen_envelopes(), &store, &envelope.into()),
-            Err(Outcome::Reject(RejectReason::OperationLimit))
-        );
-        // Nothing here is this build's gap any more.
-        assert_ne!(
-            gossip::envelope::validate(&seen_envelopes(), &store, &first.envelope),
-            Outcome::Ignore(IgnoreReason::UnsupportedFork)
-        );
+        assert_eq!(cheap(&store, &plain), Ok(()));
+        assert_eq!(publish(&store, &plain), Ok(()));
+        assert_eq!(cheap(&store, &slashing), refused);
+        assert_eq!(publish(&store, &slashing), refused);
+        let err = import(&mut store, &slashing.block).expect_err("refused");
+        assert!(format!("{err:?}").contains("EIP-8560"), "{err:?}");
+        assert!(!store.has_state(&slashing.root).unwrap());
+        assert!(!store.block_index().contains_key(&slashing.root));
+        assert!(store.equivocating_indices().is_empty());
+
+        store.set_enforce_eip_8560(false);
+        assert_eq!(cheap(&store, &slashing), Ok(()));
+        assert_eq!(publish(&store, &slashing), Ok(()));
+        import(&mut store, &slashing.block).expect("imports with enforcement off");
+        store.set_enforce_eip_8560(true);
+        import(&mut store, &plain.block).expect("a block without one imports");
     }
 }

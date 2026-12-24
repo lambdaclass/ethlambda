@@ -1,0 +1,16 @@
+# Planted bug: BodyEncoding::from_headers reads the first Content-Type line alone, so a vote under application/json and a second, different Content-Type line is pooled and published
+# Invariant: API-007
+# Expect: beacon::ptc::tests::a_content_type_named_twice_is_a_415_and_pools_nothing
+diff --git a/crates/net/rpc/src/beacon/mod.rs b/crates/net/rpc/src/beacon/mod.rs
+index 5587d5e4..345bd0f5 100644
+--- a/crates/net/rpc/src/beacon/mod.rs
++++ b/crates/net/rpc/src/beacon/mod.rs
+@@ -299,7 +299,7 @@ impl BodyEncoding {
+                 "Content-Type must be application/json or application/octet-stream",
+             )
+         };
+-        let Some(raw) = single_content_type(headers)? else {
++        let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+             return Ok(Self::Json);
+         };
+         let content_type = raw.to_str().map_err(|_| unsupported())?;

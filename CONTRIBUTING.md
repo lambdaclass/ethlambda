@@ -17,27 +17,38 @@ ethlambda follows the [LambdaClass work ethos](https://blog.lambdaclass.com/lamb
 
 ## Project Structure
 
+The workspace has 17 crates:
+
 ```
 bin/ethlambda/                  # Entry point, CLI, orchestration
 crates/
-  blockchain/                   # Fork processing actor
-  ├─ fork_choice/               # LMD GHOST implementation
-  └─ state_transition/          # Process slots, blocks, attestations
+  blockchain/                   # Chain actor: block/attestation processing, Lean validator duties
+  ├─ fork_choice/               # LMD GHOST implementation (3SF-mini)
+  └─ state_transition/          # Lean STF, plus the Beacon Chain STF under src/beacon/
   common/
-  ├─ types/                     # Core types
-  ├─ crypto/                    # XMSS sign/verify + aggregation (leanVM wrapper)
-  └─ metrics/                   # Prometheus metrics
+  ├─ types/                     # Core Lean and Beacon Chain types
+  ├─ crypto/                    # XMSS sign/verify + aggregation (leanVM wrapper), BLS wrapper
+  ├─ ssz-tree/                  # Persistent Merkle tree behind the beacon registry and balances
+  ├─ metrics/                   # Prometheus re-exports, TimingGuard
+  ├─ telemetry/                 # ClickHouse block_events rows (opt-in)
+  └─ test-fixtures/             # Spec-fixture loading
   net/
-  ├─ p2p/                       # libp2p: gossipsub + req-resp
-  └─ rpc/                       # HTTP REST API
-  storage/                      # Storage API (RocksDB and InMemory backends)
+  ├─ api/                       # Actor protocols between the chain actor and P2P
+  ├─ engine/                    # Engine API client: JSON-RPC over HTTP
+  ├─ p2p/                       # libp2p: gossipsub + req/resp, discv5
+  └─ rpc/                       # HTTP API server + metrics server
+  storage/                      # Storage API (RocksDB and in-memory backends)
+  validator/                    # Beacon Chain validator client (`ethlambda validator`)
 ```
+
+For a file-level map, the build and test workflow, and the codebase's idioms, see the
+[Development Guide](docs/development.md).
 
 ## Getting Started
 
 ### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) (stable toolchain)
+- [Rust](https://www.rust-lang.org/tools/install) via `rustup`: `rust-toolchain.toml` pins the exact Rust version, which `rustup` selects automatically
 - [Docker](https://docs.docker.com/get-docker/) (for local devnets)
 - [Git](https://git-scm.com/)
 
@@ -46,39 +57,21 @@ crates/
 ```bash
 git clone https://github.com/lambdaclass/ethlambda.git
 cd ethlambda
-make lint
-make test
+make lint   # clippy with -D warnings over several feature sets, plus repository checks
+make test   # downloads test fixtures on first run
 ```
 
 ## How to Submit a Pull Request
 
 1. **Fork** the repository and create your branch from `main`.
 2. Make your changes, following the code style and philosophy guidelines.
-3. **Run tests locally** to ensure nothing is broken: `make test`
-4. **Open a pull request** with a title following the naming rules below, and link related issues.
-5. Keep PRs small and focused — one logical change per PR.
-
-### Pull Request Naming Rules
-
-All PR titles must follow the enforced semantic format:
-
-```
-<type>: <subject>
-```
-
-- **Allowed types:** `feat`, `fix`, `perf`, `refactor`, `revert`, `deps`, `build`, `ci`, `test`, `style`, `chore`, `docs`
-- **Subject** must not start with an uppercase character.
-- An exclamation mark may be added before the colon to indicate **breaking changes**, e.g. `perf!: change db schema`
-
-**Examples:**
-
-```
-fix: handle edge case in signature aggregation
-feat: add req-resp protocol for state sync
-docs: update leanMetrics coverage notes
-```
-
-PRs not following this convention will fail automated checks.
+3. **Run the checks locally** to ensure nothing is broken: `make fmt`, `make lint` and `make test`.
+   For Beacon Chain changes, also run `make test-beacon` (spec tests for both presets; downloads
+   its fixtures).
+4. **Update the docs.** If your change alters behavior, update the relevant page under `docs/` in
+   the same PR.
+5. **Open a pull request** with a clear, concise title that describes the change, and link related issues.
+6. Keep PRs small and focused — one logical change per PR.
 
 ### Commit Signature Verification
 
@@ -98,16 +91,17 @@ All commits must have a verified signature.
 - **Dependencies:** Adding a new crate requires justification in the PR description.
   Resolve version bumps with `make update` (optionally `UPDATE_ARGS="-p <crate>"`): it runs
   the resolver under a 14-day publish-age cooldown (`.cargo/config.toml`) that excludes
-  freshly published crate versions as a supply-chain precaution. A plain `cargo update` or
-  `cargo add` on stable bypasses the cooldown; `make lint`/`make test` and CI build
-  `--locked` so an unresolved manifest change fails loudly instead of silently re-resolving.
-  Git dependencies have no publish age and are not covered.
+  freshly published crate versions as a supply-chain precaution. Then run `make cooldown-check`,
+  the same lockfile check CI runs. A plain `cargo update` or `cargo add` on stable bypasses the
+  cooldown; `make lint`/`make test` and CI build `--locked` so an unresolved manifest change
+  fails loudly instead of silently re-resolving. Git dependencies have no publish age and are
+  not covered.
 
 ### Review Process
 
 - All PRs require review and approval by at least one maintainer.
 - You may be asked to make changes before merging.
-- Automated checks (fmt, lint, tests, PR title) must pass before merge.
+- Automated CI checks (formatting, lint, tests and the dependency cooldown) must pass before merge.
 
 
 ## Getting Started: Good First Issues
@@ -158,7 +152,7 @@ If you discover a security vulnerability, **do not open a public issue**. Instea
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions will be dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), like the rest of ethlambda.
 
 ---
 

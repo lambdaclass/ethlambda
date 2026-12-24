@@ -282,49 +282,111 @@ jobs:
         if: always()
         run: kurtosis enclave rm -f "$COMMIT_BOOST_ENCLAVE" || true
 
+  # This job reports every push to main that was not cancelled: a failure to
+  # #ethereum_clients_interno with the failed tests and conditions, which only
+  # this run knows, and a pass to #ethereum_clients_notifications.
+  # ci_slack_notifications.yml reports only this workflow's startup failures,
+  # which never get as far as running this job.
   notify:
-    name: Post failure to Slack
+    name: Post result to Slack
     needs: [image, assertoor, commit-boost]
-    if: failure() && github.event_name == 'push'
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
 
-      - name: Build Slack payload
-        # Values go through the environment and the JSON is built with jq, as in
-        # daily_ci.yml, so a failed-test name cannot break the payload.
-        # Each battery is reported by its own job result: a job that passed
-        # still has a `failed` output, which then says it produced no result.
+      # Values go through the environment and the formatter builds the JSON,
+      # so a failed-test name cannot break the payload. Each battery is
+      # reported by its own job result: a job that passed still has a `failed`
+      # output, which then says it produced no result. A job cancelled in a
+      # run that was not is one that hit its timeout, so it counts as failed.
+      # The run and its jobs are details: when the API does not answer, the
+      # card is built from what this run knows and still goes out.
+      - name: Build the Slack message
+        id: message
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORKFLOW: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
           IMAGE_RESULT: ${{ needs.image.result }}
           ASSERTOOR_RESULT: ${{ needs.assertoor.result }}
           ASSERTOOR_FAILED: ${{ needs.assertoor.outputs.failed }}
           COMMIT_BOOST_RESULT: ${{ needs.commit-boost.result }}
           COMMIT_BOOST_FAILED: ${{ needs.commit-boost.outputs.failed }}
-          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          set -euo pipefail
           join() { paste -sd, - | sed 's/,/, /g'; }
-          lines=()
+          failed() { [ "$1" = "failure" ] || [ "$1" = "cancelled" ]; }
+          details=()
           if [ "$IMAGE_RESULT" != "success" ]; then
-            lines+=("no image: the sha-${SHA::7} tag never appeared")
+            details+=("No image: the sha-${SHA::7} tag never appeared")
           fi
-          if [ "$ASSERTOOR_RESULT" = "failure" ]; then
-            lines+=("Assertoor: $(join <<<"$ASSERTOOR_FAILED")")
+          if failed "$ASSERTOOR_RESULT"; then
+            details+=("Assertoor: $(join <<<"$ASSERTOOR_FAILED")")
           fi
-          if [ "$COMMIT_BOOST_RESULT" = "failure" ]; then
-            lines+=("Commit-Boost: $(join <<<"$COMMIT_BOOST_FAILED")")
+          if failed "$COMMIT_BOOST_RESULT"; then
+            details+=("Commit-Boost: $(join <<<"$COMMIT_BOOST_FAILED")")
           fi
-          # The backticks are literal Slack mrkdwn, not command substitution.
-          # shellcheck disable=SC2016
-          text=$(printf '❌ *Kurtosis Assertoor* failed on <%s|`%s`>\n%s\n<%s|View run>' \
-            "$COMMIT_URL" "${SHA::7}" "$(printf '%s\n' "${lines[@]}")" "$RUN_URL")
-          jq -n --arg text "$text" \
-            '{blocks: [{type: "section", text: {type: "mrkdwn", text: $text}}]}' \
-            > assertoor_slack.json
+          if [ "${#details[@]}" -gt 0 ]; then
+            outcome=failure
+          elif [ "$ASSERTOOR_RESULT" = "success" ] && [ "$COMMIT_BOOST_RESULT" = "success" ]; then
+            outcome=success
+          else
+            outcome=none
+          fi
+          echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          if [ "$outcome" = "none" ]; then
+            echo "Nothing to report: assertoor=$ASSERTOOR_RESULT commit-boost=$COMMIT_BOOST_RESULT"
+            exit 0
+          fi
 
+          if ! gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"; then
+            echo "::warning::could not read run $RUN_ID; the card is built without it"
+            rm -f "$RUNNER_TEMP/run.json"
+          fi
+          if ! gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"; then
+            echo "::warning::could not list the jobs of run $RUN_ID attempt $RUN_ATTEMPT; the card has no job list"
+            rm -f "$RUNNER_TEMP/jobs.jsonl"
+          fi
+          context=(
+            --run "$RUNNER_TEMP/run.json" --jobs "$RUNNER_TEMP/jobs.jsonl"
+            --workflow "$WORKFLOW" --event "$EVENT_NAME" --branch "$REF_NAME" --sha "$SHA"
+            --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL"
+          )
+          if [ "$outcome" = "failure" ]; then
+            detail_args=()
+            for detail in "${details[@]}"; do
+              detail_args+=(--detail "$detail")
+            done
+            python3 .github/scripts/format_slack_message.py workflow-failure "${context[@]}" \
+              --conclusion failure --detail-title "Failed checks" "${detail_args[@]}" \
+              --output "$RUNNER_TEMP/slack.json"
+          else
+            python3 .github/scripts/format_slack_message.py workflow-success "${context[@]}" \
+              --note "Assertoor and Commit-Boost batteries passed" \
+              --output "$RUNNER_TEMP/slack.json"
+          fi
+
+      # Each secret in its own variable, and the one to post to chosen by
+      # name: publish_slack.sh reads only that one, so a missing secret fails
+      # the step rather than posting to the other channel.
       - name: Post to Slack
+        if: steps.message.outputs.outcome != 'none'
         env:
-          SLACK_WEBHOOK: ${{ secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK }}
-        run: bash .github/scripts/publish_slack.sh assertoor_slack.json
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          WEBHOOK_NOTIFICATIONS: ${{ secrets.ETHLAMBDA_NOTIFICATIONS_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ${{ steps.message.outputs.outcome == 'success' && 'ETHLAMBDA_NOTIFICATIONS_SLACK_WEBHOOK' || 'ETHLAMBDA_INTERNO_SLACK_WEBHOOK' }}
+        run: bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/slack.json"

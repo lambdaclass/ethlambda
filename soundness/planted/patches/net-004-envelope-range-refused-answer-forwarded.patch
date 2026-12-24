@@ -1,0 +1,15 @@
+# Planted bug: an envelope range answer its request does not allow is still checked and forwarded
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..70084bbc 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -681,7 +681,6 @@ pub(super) async fn handle_envelopes_by_range_response(
+             "Refusing an ExecutionPayloadEnvelopesByRange answer"
+         );
+         release_envelope_gate(server, ctx, session).await;
+-        return;
+     }
+     if let Some((earlier_slot, later_slot)) = unlinked_neighbours(&envelopes) {
+         debug!(

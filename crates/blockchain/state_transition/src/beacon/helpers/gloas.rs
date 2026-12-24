@@ -95,8 +95,12 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, Bytes32, Epoch, ExecutionAddress, Gwei, HashTreeRoot as _, Slot, ValidatorIndex,
+    BlsPubkey, Bytes32, Epoch, ExecutionAddress, Gwei, HASH_SIZE, HashTreeRoot as _, Slot,
+    ValidatorIndex,
 };
+
+/// Number of two-byte random draws yielded by one hash digest.
+const DRAWS_PER_HASH: usize = HASH_SIZE / 2;
 
 use super::accessors::{
     CommitteeCache, CommitteeCacheExt, EpochCommittees, get_active_validator_indices,
@@ -132,7 +136,7 @@ pub fn is_valid_indexed_attestation(
 /// The signature check [`is_valid_indexed_attestation`] makes, resolved but
 /// not yet run, so a block can verify every attestation's signature in one
 /// batch. See [`super::attestation::attesters_signature_set`], which holds the
-/// checks every fork shares, the length bound included.
+/// checks every fork shares.
 pub fn indexed_attestation_signature_set(
     state: &BeaconState,
     indexed_attestation: &gloas::IndexedAttestation,
@@ -147,18 +151,13 @@ pub fn indexed_attestation_signature_set(
 }
 
 /// [`super::electra::electra_attestation_signature_set`] for a gloas
-/// attestation: the same checks, plus the length bound the container no longer
-/// enforces (`MAX_VALIDATORS_PER_SLOT`), checked first as
-/// [`super::attestation::attesters_signature_set`] does.
+/// attestation: the same checks over gloas's containers.
 pub fn gloas_attestation_signature_set(
     state: &BeaconState,
     attestation: &gloas::Attestation,
     indexed_attestation: &gloas::IndexedAttestation,
     committees: &CommitteeCache,
 ) -> Option<SignatureSet> {
-    if indexed_attestation.attesting_indices.len() > preset::max_validators_per_slot() {
-        return None;
-    }
     super::electra::attestation_signature_set(
         state,
         &indexed_attestation.data,
@@ -180,7 +179,7 @@ pub fn gloas_attestation_signature_set(
 /// Not modified by gloas's own `beacon-chain.md` (which names no
 /// `get_attesting_indices` of its own): [`gloas::Attestation`]'s
 /// [`gloas::AggregationBits`] is a different Rust type from
-/// [`super::electra::get_attesting_indices`]'s bounded bitlist (EIP-7688), but
+/// [`super::electra::get_attesting_indices`]'s bitlist (EIP-7688), but
 /// that is the one thing
 /// [`super::electra::attesting_indices_from_committee_bits`] already
 /// abstracts over (see its own doc), so this is a thin wrapper over that
@@ -487,11 +486,11 @@ fn draw_by_effective_balance(
     let mut random_bytes = Bytes32::ZERO;
     let mut i: u64 = 0;
     while (selected.len() as u64) < size {
-        let offset = (i % 16) * 2;
+        let offset = (i % DRAWS_PER_HASH as u64) * 2;
         if offset == 0 {
-            let mut input = Vec::with_capacity(32 + 8);
+            let mut input = Vec::with_capacity(HASH_SIZE + 8);
             input.extend_from_slice(&seed.0);
-            input.extend_from_slice(&(i / 16).to_le_bytes());
+            input.extend_from_slice(&(i / DRAWS_PER_HASH as u64).to_le_bytes());
             random_bytes = hash(&input);
         }
 
@@ -544,7 +543,7 @@ pub fn compute_proposer_indices(
             .ok_or(Error::ArithmeticOverflow(
                 "compute_proposer_indices: start_slot + offset",
             ))?;
-        let mut input = Vec::with_capacity(32 + 8);
+        let mut input = Vec::with_capacity(HASH_SIZE + 8);
         input.extend_from_slice(&seed.0);
         input.extend_from_slice(&slot.to_le_bytes());
         let slot_seed = hash(&input);
@@ -641,7 +640,7 @@ fn ptc_candidates(
     epoch_committees: &EpochCommittees,
 ) -> Result<(Bytes32, Vec<ValidatorIndex>)> {
     let epoch = compute_epoch_at_slot(slot);
-    let mut input = Vec::with_capacity(32 + 8);
+    let mut input = Vec::with_capacity(HASH_SIZE + 8);
     input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
     input.extend_from_slice(&slot.to_le_bytes());
     let seed = hash(&input);
@@ -1006,10 +1005,6 @@ pub(crate) fn consolidation_churn_limit_for(total_active_balance: Gwei, config: 
 /// epoch [`Config::min_builder_withdrawability_delay`] epochs out, the
 /// builder-registry counterpart of
 /// [`crate::beacon::helpers::mutators::initiate_validator_exit`].
-///
-/// Gloas's own. Heze's also removes the builder's post-quantum registration
-/// (EIP-8483), which is not a gloas-family field: the caller does that, with
-/// [`crate::beacon::helpers::mutators::remove_builder_pq_registration`].
 pub fn initiate_builder_exit(
     state: &mut GloasFamilyMut<'_>,
     builder_index: gloas::BuilderIndex,

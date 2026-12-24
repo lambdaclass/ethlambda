@@ -50,8 +50,8 @@ use ethlambda_types::beacon::containers::{
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{
-    BlsPubkey, BlsSignature, Bytes32, DomainType, Epoch, ExecutionAddress, H160, HashTreeRoot as _,
-    KzgCommitment, Root, Slot, ValidatorIndex,
+    BlsPubkey, BlsSignature, Bytes32, DomainType, Epoch, ExecutionAddress, H160, HASH_SIZE,
+    HashTreeRoot as _, KzgCommitment, Root, Slot, ValidatorIndex,
 };
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
@@ -401,13 +401,13 @@ fn edit(
     match input.u8() % 20 {
         0 => body.graffiti = Bytes32::from(input.array::<32>()),
         1 => block.proposer_index = validator_index(input),
-        2 => block.parent_root = Root::from(input.array::<32>()),
+        2 => block.parent_root = Root::from(input.array::<HASH_SIZE>()),
         3 => body.randao_reveal = signature(input),
         4 => {
             body.eth1_data = shared::Eth1Data {
-                deposit_root: Root::from(input.array::<32>()),
+                deposit_root: Root::from(input.array::<HASH_SIZE>()),
                 deposit_count: input.below(64),
-                block_hash: Root::from(input.array::<32>()),
+                block_hash: Root::from(input.array::<HASH_SIZE>()),
             };
         }
         5 => {
@@ -517,7 +517,7 @@ fn edit(
             let _ = body.blob_kzg_commitments.push(KzgCommitment(input.array()));
         }
         18 => block.slot = base_slot + input.below(MAX_SLOT_ADVANCE + 1),
-        _ => block.state_root = Root::from(input.array::<32>()),
+        _ => block.state_root = Root::from(input.array::<HASH_SIZE>()),
     }
 }
 
@@ -603,9 +603,9 @@ fn proposer_slashing(input: &mut Input, advanced: &BeaconState) -> shared::Propo
         let message = shared::BeaconBlockHeader {
             slot,
             proposer_index: proposer,
-            parent_root: Root::from(input.array::<32>()),
+            parent_root: Root::from(input.array::<HASH_SIZE>()),
             state_root: Root::ZERO,
-            body_root: Root::from([input.u8() & 1; 32]),
+            body_root: Root::from([input.u8() & 1; HASH_SIZE]),
         };
         let signature = sign_at(
             advanced,
@@ -641,7 +641,7 @@ fn attester_slashing(input: &mut Input, advanced: &BeaconState) -> electra::Atte
     };
     let first = indexed(data);
     let second_data = shared::AttestationData {
-        beacon_block_root: Root::from([input.u8(); 32]),
+        beacon_block_root: Root::from([input.u8(); HASH_SIZE]),
         ..data
     };
     let second = indexed(second_data);
@@ -659,7 +659,7 @@ mod tests {
 
     #[test]
     fn a_forged_seal_spelling_the_honest_signature_is_changed_and_fails_verification() {
-        let message = Root::from([7; 32]);
+        let message = Root::from([7; HASH_SIZE]);
         let pubkey = BlsPubkey(secret_key_for(0).sk_to_pk().to_bytes());
         let honest = sign_for(0, message);
         assert!(bls::verify(&pubkey, message, &honest));

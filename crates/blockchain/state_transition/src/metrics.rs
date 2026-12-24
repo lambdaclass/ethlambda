@@ -173,7 +173,7 @@ pub fn inc_epoch_precompute_lookups(result: &str) {
 static LEAN_BEACON_EPOCH_PRECOMPUTE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
     register_histogram!(
         "lean_beacon_epoch_precompute_seconds",
-        "Duration of one epoch-transition precompute: advance, flush and hash",
+        "Duration of one epoch-transition precompute: advance, flush and hash the state, or wait for the same state's advancement already under way and hash it",
         vec![0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0]
     )
     .unwrap()

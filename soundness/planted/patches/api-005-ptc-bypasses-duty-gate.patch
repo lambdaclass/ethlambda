@@ -1,0 +1,27 @@
+# Planted bug: PTC duties are computed on an unbounded blocking task instead of under the API's duty gate
+# Invariant: API-005
+# Expect: beacon::ptc::tests::ptc_duties_are_admitted_through_the_duty_gate
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 93ba493d..1a18f3bf 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -160,11 +160,17 @@ async fn post_ptc_duties(
+     let now_ms = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .map_or(0, |elapsed| elapsed.as_millis() as u64);
+-    duties_response(admission, move || {
++    let _ = admission;
++    let computed = tokio::task::spawn_blocking(move || {
+         let wanted = parse_validator_indices(&body)?;
+         to_json_bytes(&ptc_duties(&store, epoch, &wanted, now_ms)?)
+     })
+-    .await
++    .await;
++    match computed {
++        Ok(Ok(body)) => crate::beacon::body_response(body.into(), crate::JSON_CONTENT_TYPE),
++        Ok(Err(err)) => err.into_response(),
++        Err(_) => ApiError::Internal("computing the duties failed").into_response(),
++    }
+ }
+ 
+ fn parse_validator_indices(body: &[u8]) -> Result<HashSet<ValidatorIndex>, ApiError> {

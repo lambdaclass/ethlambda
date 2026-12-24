@@ -10,9 +10,10 @@
 //! # Leaves hold a run of elements
 //!
 //! A leaf is not one SSZ chunk but a whole subtree's worth of elements, about
-//! `LEAF_BYTES` of them, stored contiguously. The Merkle shape is still the
-//! SSZ one: a leaf hashes its elements up to its own height, so the root is
-//! unchanged, but there are far fewer nodes to walk and allocate. A lookup
+//! `LEAF_BYTES` of them (a page; 1 KiB for `u64`s, see
+//! `WIDE_PACKED_LEAF_BYTES`), stored contiguously. The Merkle shape is still
+//! the SSZ one: a leaf hashes its elements up to its own height, so the root
+//! is unchanged, but there are far fewer nodes to walk and allocate. A lookup
 //! descends to the leaf and indexes into it, and iteration walks each leaf as
 //! a slice. The cost is on writes: a rebuilt leaf copies its run and rehashes
 //! its own subtree, so a composite leaf keeps each element's root to rehash
@@ -20,8 +21,14 @@
 //!
 //! Inner nodes are wide in the same way: each holds about `NODE_BYTES` of
 //! child pointers and spans that many binary levels at once, so a lookup
-//! crosses a handful of nodes. A rebuilt inner node rehashes its binary levels
-//! from its children's cached roots.
+//! crosses a handful of nodes. A hashed inner node keeps every one of those
+//! binary levels, so a node rebuilt from it rehashes only the paths of the
+//! children it replaced, not all of its levels.
+//!
+//! A bottom inner node and its unhashed leaves are hashed together, one
+//! binary level at a time, each level's pairs from every leaf in one SHA-256
+//! call, wide enough for multi-message kernels; above them, changed subtrees
+//! are hashed in parallel. See `Tree::hash`.
 //!
 //! The result is shaped much like a B+-tree over indices: page-sized nodes
 //! with a high fan-out, and every element in the leaves. Unlike one, it has no
@@ -89,7 +96,7 @@ pub use list::{List, ListOf};
 pub use progressive_list::{
     ProgressiveIter, ProgressiveIterCow, ProgressiveList, ProgressiveSortedReader,
 };
-pub use update_map::{UpdateMap, VecMap};
+pub use update_map::{SparseMap, UpdateMap, VecMap};
 pub use vector::{Vector, VectorOf};
 
 use libssz::{SszDecode, SszEncode};
@@ -115,6 +122,7 @@ pub trait Length: 'static {
 }
 
 /// A [`Length`] fixed at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Const<const N: usize>;
 
 impl<const N: usize> Length for Const<N> {
@@ -157,6 +165,7 @@ impl<T> Value for T where
 
 /// Whether `T` is packed several to a chunk (an SSZ basic type) rather than
 /// stored one per leaf (a composite).
+#[inline]
 pub(crate) fn is_packed<T: Value>() -> bool {
     T::is_basic_type()
 }
@@ -165,10 +174,11 @@ pub(crate) fn is_packed<T: Value>() -> bool {
 ///
 /// # Panics
 ///
-/// On a basic type whose size does not divide 32, such as a 20-byte address.
+/// On a type that reports itself basic with a size that does not divide 32.
 /// `libssz_types::SszList` packs those across chunk boundaries, which a tree
 /// with one chunk per leaf cannot reproduce, so accepting one would silently
 /// produce a different root.
+#[inline]
 pub(crate) fn packing_factor<T: Value>() -> usize {
     if !is_packed::<T>() {
         return 1;
@@ -193,14 +203,41 @@ pub(crate) fn tree_depth<T: Value>(limit: usize) -> usize {
 /// in one contiguous run and iteration walks few nodes.
 pub(crate) const LEAF_BYTES: usize = 4096;
 
+/// The leaf size for packed elements of eight or sixteen bytes (the `u64`
+/// balances, inactivity scores and slashings), smaller than [`LEAF_BYTES`].
+///
+/// A packed leaf keeps only its root, so writing one element rehashes the
+/// whole leaf: 127 hashes for a 4 KiB leaf, 31 for a 1 KiB one. A mainnet
+/// block writes about 530 balances at scattered positions, which at 4 KiB was
+/// 53k hashes a block and at 1 KiB is 16k (with inner nodes rehashing only
+/// changed paths, see `tree::Base`). Smaller still saves fewer hashes than it
+/// costs: an epoch rewrites most balances, and every leaf adds its own node,
+/// so 512 and 256 bytes were slower per epoch than they were faster per block,
+/// and held more memory. Participation flags keep [`LEAF_BYTES`]: a block's
+/// ~27k writes dirty nearly every leaf at any size.
+pub(crate) const WIDE_PACKED_LEAF_BYTES: usize = 1024;
+
 /// The height of `T`'s leaves in a tree tall enough to hold them: the largest
-/// power-of-two run of elements whose in-memory size fits in [`LEAF_BYTES`],
-/// counted in chunks. At least one chunk, so a leaf is never below height 0.
+/// power-of-two count of chunks whose elements' in-memory size fits in a leaf
+/// (see [`leaf_bytes`]). At least one chunk, so a leaf is never below height 0.
 pub(crate) fn max_leaf_height<T: Value>() -> usize {
-    let fits = (LEAF_BYTES / size_of::<T>().max(1)).max(1);
-    let elements = 1usize << fits.ilog2();
-    let chunks = (elements / packing_factor::<T>()).max(1);
+    let fits = (leaf_bytes::<T>() / size_of::<T>().max(1)).max(1);
+    let chunks = (fits / packing_factor::<T>()).max(1);
     chunks.ilog2() as usize
+}
+
+/// How many bytes of elements a leaf of `T` holds: [`WIDE_PACKED_LEAF_BYTES`]
+/// for a packed type of eight or sixteen bytes, [`LEAF_BYTES`] otherwise.
+///
+/// Not every packed type: a 32-byte root is packed one to a chunk too, and
+/// the root vectors (block roots, state roots, randao mixes) were not
+/// measured at the smaller size.
+fn leaf_bytes<T: Value>() -> usize {
+    if is_packed::<T>() && (8..32).contains(&size_of::<T>()) {
+        WIDE_PACKED_LEAF_BYTES
+    } else {
+        LEAF_BYTES
+    }
 }
 
 /// The height of the leaves in a tree of height `depth`: [`max_leaf_height`],
@@ -256,38 +293,75 @@ mod tests {
 
     #[test]
     fn a_leaf_holds_about_a_page_of_elements() {
-        // 512 u64s = 128 chunks.
-        assert_eq!(max_leaf_height::<u64>(), 7);
+        // A wide packed type gets the smaller leaf: 128 u64s = 32 chunks.
+        assert_eq!(max_leaf_height::<u64>(), 5);
         // 4096 u8s = 128 chunks.
         assert_eq!(max_leaf_height::<u8>(), 7);
         // 128 roots, one chunk each.
         assert_eq!(max_leaf_height::<[u8; 32]>(), 7);
         // 4096 / 48 = 85, rounded down to 64.
         assert_eq!(max_leaf_height::<[u8; 48]>(), 6);
+        // 4096 / 100 = 40, rounded down to 32.
+        assert_eq!(max_leaf_height::<[u8; 100]>(), 5);
         // Wider than a page: one element per leaf.
         assert_eq!(max_leaf_height::<[u8; 5000]>(), 0);
     }
 
     #[test]
+    fn max_leaf_height_formula_matches_power_of_two_packing_for_all_sizes() {
+        // For every power-of-two packing factor, dividing `fits` directly gives
+        // the exact same chunk height as rounding `fits` down to a power of two
+        // first, while also staying valid when `packing` is not a power of two.
+        for packing in [1usize, 2, 4, 8, 16, 32] {
+            for fits in 1..=LEAF_BYTES {
+                let via_elements = ((1usize << fits.ilog2()) / packing).max(1).ilog2();
+                let direct = (fits / packing).max(1).ilog2();
+                assert_eq!(direct, via_elements, "packing {packing}, fits {fits}");
+            }
+        }
+    }
+
+    #[test]
     fn an_inner_node_holds_about_a_page_of_children() {
         assert_eq!(NODE_LEVELS, 9);
-        // u64 leaves sit at height 7: nodes at 16, 25, 34, and the root at 38.
-        assert_eq!(child_height::<u64>(8), 7);
-        assert_eq!(child_height::<u64>(16), 7);
-        assert_eq!(child_height::<u64>(17), 16);
-        assert_eq!(child_height::<u64>(25), 16);
-        assert_eq!(child_height::<u64>(38), 34);
+        // u64 leaves sit at height 5: nodes at 14, 23, 32, and the root at 38.
+        assert_eq!(child_height::<u64>(6), 5);
+        assert_eq!(child_height::<u64>(14), 5);
+        assert_eq!(child_height::<u64>(15), 14);
+        assert_eq!(child_height::<u64>(23), 14);
+        assert_eq!(child_height::<u64>(38), 32);
     }
 
     #[test]
     fn a_tree_shorter_than_a_leaf_is_one_leaf() {
         assert_eq!(leaf_height::<u64>(3), 3);
-        assert_eq!(leaf_height::<u64>(38), 7);
+        assert_eq!(leaf_height::<u64>(38), 5);
     }
 
     #[test]
     #[should_panic(expected = "must divide 32")]
     fn a_basic_type_that_straddles_chunks_is_refused() {
-        packing_factor::<[u8; 20]>();
+        /// Reports itself basic at a size that does not divide a chunk.
+        #[derive(Clone, PartialEq, libssz_derive::SszEncode, libssz_derive::SszDecode)]
+        #[ssz(transparent)]
+        struct Straddling([u8; 20]);
+
+        impl libssz_merkle::HashTreeRoot for Straddling {
+            fn hash_tree_root(&self, hasher: &impl libssz_merkle::Sha256Hasher) -> Hash256 {
+                libssz_merkle::HashTreeRoot::hash_tree_root(&self.0, hasher)
+            }
+
+            fn is_basic_type() -> bool {
+                true
+            }
+        }
+
+        packing_factor::<Straddling>();
+    }
+
+    #[test]
+    fn a_short_byte_array_is_composite() {
+        assert_eq!(packing_factor::<[u8; 20]>(), 1);
+        assert_eq!(tree_depth::<[u8; 20]>(3), 2);
     }
 }

@@ -473,7 +473,8 @@ pub struct GloasBidBlockInputs {
 
 impl Operations {
     /// The four lists in a gloas body's progressive containers, attester
-    /// slashings converted to gloas's `AttesterSlashing`.
+    /// slashings converted to gloas's `AttesterSlashing`. Fails when a list is
+    /// past its limit.
     fn into_gloas_lists(
         self,
     ) -> Result<(
@@ -901,7 +902,9 @@ pub mod test_support {
 
     /// The schedule these fixtures assume: gloas from epoch 0.
     pub fn config() -> Config {
-        Config::mainnet().with_fork_epoch(ForkName::Gloas, 0)
+        Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0)
     }
 
     /// A gloas state at slot 32, the post-state of a parent block whose
@@ -1696,7 +1699,8 @@ mod gloas_block_production_tests {
             validator_pq_registrations: vec![heze::ValidatorPqRegistrationRequest {
                 source_address: Default::default(),
                 validator_pubkey: Default::default(),
-                pq_data: [7; 72],
+                pq_data: [7; 80],
+                sweep_threshold: 0,
             }]
             .try_into()
             .unwrap(),

@@ -1,15 +1,15 @@
-//! What [`ethlambda_rpc::start_http_servers`] serves when it is given no API
-//! router.
+//! What [`ethlambda_rpc::start_http_servers`] serves, and how it stops.
 //!
-//! The difference from the `Some(api_router)` case has to be exactly "the lean
-//! API is absent", with the metrics and debug routers still up: a chain with no
-//! lean `Store` to answer from would otherwise have a lean route reachable on
-//! its listener, answering for the wrong chain. `ethlambda beacon` used to be
-//! that caller and reaches `start_rpc_server` today, off placeholder state, so
-//! that one HTTP call site serves both chains; this is the shape it goes back
-//! to once the beacon follower has a surface of its own. These tests bind a
-//! real socket, because binding is the part that differs and a router-level
-//! `oneshot` would not exercise it.
+//! With no API router, the difference from the `Some(api_router)` case has to
+//! be exactly "the API is absent", with the metrics and debug routers still
+//! up. No caller in the binary passes `None` any more: `ethlambda node` serves
+//! the lean API through `start_rpc_server`, and `ethlambda beacon` its own
+//! Beacon API through `start_beacon_rpc_server`. The tests below also pin that
+//! the Beacon API router answers `/eth/v1` and is a `404` on `/lean/v0`, and
+//! that shutdown is not held up by a connected event stream or a stalled
+//! response. The server tests bind a real socket, because binding is the part
+//! that differs and a router-level `oneshot` would not exercise it; the router
+//! check is a `oneshot`, since it asks only what the router routes.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;

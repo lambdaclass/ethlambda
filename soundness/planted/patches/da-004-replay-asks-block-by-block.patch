@@ -1,0 +1,20 @@
+# Planted bug: a replay asks for its contested keys in one message per block
+# Invariant: DA-004
+# Expect: beacon_columns::tests::one_replay_asks_for_every_contested_key_in_one_message
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+index 8dae1328..941f5100 100644
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -511,8 +511,10 @@ impl BlockChainServer {
+                 columns.dedup();
+                 (block_root, columns)
+             })
+-            .collect();
+-        self.request_missing_columns_together(contested);
++            .collect::<Vec<_>>();
++        for asked in contested {
++            self.request_missing_columns_together(vec![asked]);
++        }
+ 
+         let mut sidecars = Vec::with_capacity(parked_columns.len());
+         for parked in parked_columns {

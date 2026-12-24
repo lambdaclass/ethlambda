@@ -1,0 +1,16 @@
+# Planted bug: on_block drops the EIP-8560 check, so a gloas block carrying an attester slashing imports
+# Invariant: FC-001
+# Expect: beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 3b6917b..6f5f568 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -5951,7 +5951,7 @@ pub fn on_block_speculative(
+     // [New in Fulu:EIP8560] A block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on
+     // carries no attester slashing, on a node enforcing it. Ahead of every read below and of the
+     // state transition, which EIP-8560 leaves unchanged.
+-    check_eip_8560(store, &signed_block)?;
++    let _ = check_eip_8560(store, &signed_block);
+ 
+     // Parent block must be known. `get_state` hands back a shared `Arc`, which
+     // both checks the parent is known and gives the value to clone the copy

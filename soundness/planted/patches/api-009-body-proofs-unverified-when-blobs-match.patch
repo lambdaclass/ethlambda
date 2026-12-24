@@ -1,0 +1,16 @@
+# Planted bug: an envelope's body is taken from the cache when its blobs match the cached ones, whatever proofs it sent
+# Invariant: API-009
+# Expect: beacon::gloas_proposal::tests::cell_proofs_unlike_the_cached_ones_are_verified_even_with_the_cached_blob
+diff --git a/crates/net/rpc/src/beacon/gloas_proposal.rs b/crates/net/rpc/src/beacon/gloas_proposal.rs
+index b1d577804..4bd83e735 100644
+--- a/crates/net/rpc/src/beacon/gloas_proposal.rs
++++ b/crates/net/rpc/src/beacon/gloas_proposal.rs
+@@ -2088,7 +2088,7 @@ async fn post_envelope_emitting(
+     // the caller's, and are verified.
+     let blob_source = match supplied {
+         Some((blobs, cell_proofs)) => match cache.get(block_slot, block_root) {
+-            Some(cached) if cached.blobs == blobs && cached.cell_proofs == cell_proofs => {
++            Some(cached) if cached.blobs == blobs => {
+                 BlobSource::Cached(cached)
+             }
+             _ => BlobSource::Supplied(blobs, cell_proofs),

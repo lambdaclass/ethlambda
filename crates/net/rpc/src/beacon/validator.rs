@@ -9,14 +9,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::{
-    Extension, Json, Router,
-    extract::{Path, Query, State, rejection::QueryRejection},
+    Extension, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_engine::EngineClient;
-use ethlambda_storage::{AttesterAssignment, AttesterDutyIndex, Store};
+use ethlambda_storage::{AttesterAssignment, AttesterDutyIndex, CacheKey, Store};
 use ethlambda_types::{
     beacon::{
         committees::EpochCommittees,
@@ -31,7 +33,8 @@ use ethlambda_types::{
     },
     primitives::H256,
 };
-use serde::{Deserialize, Serialize};
+use libssz::SszEncode as _;
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use ethlambda_network_api::{AttachedValidators, RpcToP2PRef};
@@ -44,48 +47,249 @@ use ethlambda_state_transition::beacon::{
     helpers::altair::compute_sync_committee_period,
 };
 
-use crate::beacon::{ApiError, admission::RpcAdmission, body_response, to_json_bytes};
+use crate::{
+    beacon::{
+        ApiError, BodyEncoding, accepted_encoding, admission::RpcAdmission, body_response,
+        decode_list, parse_strict_u64, query_u64, to_json_bytes,
+    },
+    shared::content::{Encoding, ssz_response, with_consensus_version},
+};
 
 pub(crate) fn routes() -> Router<Store> {
+    // Every `POST` reading a JSON body has its `Content-Type` checked on the
+    // headers before the body is read, so a body of another type is a `415`
+    // however long it is, never the `413` reading it would answer first.
+    let json_body = || axum::middleware::from_fn(super::json_body_only);
+    // The routes whose answer is a JSON body: an `Accept` refusing JSON is a
+    // `406`. Layered after the body check, so it runs first: a request
+    // refused on both is a `406`.
+    let json_answer = || axum::middleware::from_fn(super::json_only);
+    // Both are layers of a method's route, never of a router: a router's
+    // layer also wraps each path's answer to a method it does not serve, which
+    // then comes back a `406` or `415` instead of the `405` it is.
     Router::new()
         .route(
             "/eth/v1/validator/duties/proposer/{epoch}",
-            get(get_proposer_duties),
+            get(get_proposer_duties).route_layer(json_answer()),
         )
         .route(
             "/eth/v2/validator/duties/proposer/{epoch}",
-            get(get_proposer_duties_v2),
+            get(get_proposer_duties_v2).route_layer(json_answer()),
         )
         .route(
             "/eth/v1/validator/duties/attester/{epoch}",
-            post(post_attester_duties),
+            post(post_attester_duties)
+                .route_layer(json_body())
+                .route_layer(json_answer()),
         )
         .route(
             "/eth/v1/validator/duties/sync/{epoch}",
-            post(post_sync_duties),
+            post(post_sync_duties)
+                .route_layer(json_body())
+                .route_layer(json_answer()),
         )
-        .route("/eth/v1/validator/liveness/{epoch}", post(post_liveness))
+        .route(
+            "/eth/v1/validator/liveness/{epoch}",
+            post(post_liveness)
+                .route_layer(json_body())
+                .route_layer(json_answer()),
+        )
+        .route(
+            "/eth/v1/validator/beacon_committee_selections",
+            post(post_beacon_committee_selections).route_layer(json_answer()),
+        )
+        .route(
+            "/eth/v1/validator/sync_committee_selections",
+            post(post_sync_committee_selections).route_layer(json_answer()),
+        )
+        // A `200` with no body: there is no answer an `Accept` could refuse.
+        .route(
+            "/eth/v1/validator/beacon_committee_subscriptions",
+            post(post_committee_subscriptions).route_layer(json_body()),
+        )
+        .route(
+            "/eth/v1/validator/prepare_beacon_proposer",
+            post(post_prepare_beacon_proposer).route_layer(json_body()),
+        )
+        // JSON or SSZ, negotiated by the handler itself.
         .route(
             "/eth/v1/validator/attestation_data",
             get(get_attestation_data),
         )
-        .route(
-            "/eth/v1/validator/beacon_committee_subscriptions",
-            post(post_committee_subscriptions),
-        )
-        .route(
-            "/eth/v1/validator/prepare_beacon_proposer",
-            post(post_prepare_beacon_proposer),
-        )
-        .route(
-            "/eth/v1/validator/beacon_committee_selections",
-            post(post_beacon_committee_selections),
-        )
-        .route(
-            "/eth/v1/validator/sync_committee_selections",
-            post(post_sync_committee_selections),
-        )
         .layer(Extension(AttestationDataFlight::default()))
+}
+
+/// A request body read as JSON (on these routes, after their
+/// [`super::json_body_only`] layer has checked its `Content-Type`): a `400`
+/// in the Beacon API's error shape when it is not `T`, malformed or of the
+/// wrong schema alike, never a bare-text `422`.
+///
+/// Read as text first: `serde_json` reading bytes skips a member `T` does
+/// not define without checking that it is UTF-8 (RFC 8259, section 8.1), so
+/// a body whose ignored member is not would be read as the text around it.
+/// Such a body is the same `400`, which does not quote it.
+pub(crate) fn json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    const INVALID: ApiError = ApiError::BadRequest("invalid request body");
+    let text = std::str::from_utf8(body).map_err(|_| INVALID)?;
+    serde_json::from_str(text).map_err(|_| INVALID)
+}
+
+/// The array a submission route takes, by its `Content-Type`: the SSZ list
+/// as [`decode_list`] reads it, or a JSON array whose entries are read as
+/// `J`, the entry's JSON form, through [`json_objects`]. The container's own
+/// `Deserialize` is not held to the Beacon API's JSON: it also takes an
+/// object (the entry or one nested in it) as a positional array, a number
+/// signed, padded or bare, and a byte string without its `0x`. `J` reads
+/// every object of the entry as a [`JsonObject`], every number with
+/// [`strict_quoted`] and every byte string with [`strict_hex`], so a body is
+/// one shape however a client writes it. Read as UTF-8 text first
+/// ([`json_body`]): one that is not is a `400` wherever its bytes sit.
+pub(crate) fn decode_strict_list<T, J>(headers: &HeaderMap, body: &[u8]) -> Result<Vec<T>, ApiError>
+where
+    T: DeserializeOwned + libssz::SszDecode + From<J>,
+    J: DeserializeOwned,
+{
+    match BodyEncoding::from_headers(headers)? {
+        BodyEncoding::Json => Ok(json_objects::<J>(body)?.into_iter().map(T::from).collect()),
+        BodyEncoding::Ssz => decode_list(headers, body),
+    }
+}
+
+/// An object of a request body these routes read, read from a JSON object
+/// only: serde's derived `Deserialize` for a struct also takes its fields by
+/// position from an array, which is no shape the Beacon API defines. The
+/// object's members go to `T`'s own map visitor, and members `T` does not
+/// define are ignored. A member named twice is a refusal, whether `T` defines
+/// it or not (RFC 8259, section 4, leaves which one counts to the reader):
+/// `T`'s visitor alone refuses a repeat only of a member it defines, and
+/// skips a repeated one it does not. The check covers the object's own
+/// members; an object nested in it is checked where `T` reads it as a
+/// `JsonObject` too, and the value of a member `T` skips is not looked into.
+pub(crate) struct JsonObject<T>(pub(crate) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = T;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, members: A) -> Result<T, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    UniqueMembers {
+                        members,
+                        seen: HashSet::new(),
+                    },
+                ))
+            }
+        }
+
+        deserializer
+            .deserialize_map(ObjectVisitor(std::marker::PhantomData))
+            .map(JsonObject)
+    }
+}
+
+/// A JSON object's members, as [`JsonObject`] hands them on: each name read
+/// as text and refused when the object has named it before, then given to
+/// the reader as that text.
+struct UniqueMembers<A> {
+    members: A,
+    seen: HashSet<String>,
+}
+
+impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for UniqueMembers<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        use serde::de::{Error as _, IntoDeserializer as _};
+        let Some(name) = self.members.next_key::<String>()? else {
+            return Ok(None);
+        };
+        if !self.seen.insert(name.clone()) {
+            return Err(A::Error::custom("an object names a member twice"));
+        }
+        let name: serde::de::value::StringDeserializer<A::Error> = name.into_deserializer();
+        seed.deserialize(name).map(Some)
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, A::Error> {
+        self.members.next_value_seed(seed)
+    }
+}
+
+/// [`json_body`] for an array of [`JsonObject`] entries.
+fn json_objects<T: DeserializeOwned>(body: &[u8]) -> Result<Vec<T>, ApiError> {
+    let entries: Vec<JsonObject<T>> = json_body(body)?;
+    Ok(entries.into_iter().map(|JsonObject(entry)| entry).collect())
+}
+
+/// A quoted unsigned decimal of a request body, read with
+/// [`parse_strict_u64`]: no sign, no padding or other whitespace, nothing
+/// past `u64::MAX`. The Beacon API writes every `uint64` as such a string;
+/// `quoted_or_bare`, which a `config.yaml` is read with, also trims it and
+/// takes a leading `+`.
+pub(crate) mod strict_quoted {
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        super::parse_strict_u64(&text)
+            .ok_or_else(|| D::Error::custom(format!("not an unsigned decimal: {text:?}")))
+    }
+}
+
+/// A fixed-width byte string of a request body as the Beacon API writes one
+/// (`Root`, `Signature`, `ExecutionAddress`): `0x`, then exactly two hex
+/// digits per byte, in either case, and nothing else. The types' own
+/// `Deserialize` also takes the digits without their `0x`.
+pub(crate) mod strict_hex {
+    use ethlambda_types::{
+        beacon::primitives::{BlsSignature, ExecutionAddress, H160},
+        primitives::H256,
+    };
+    use serde::{Deserialize, Deserializer, de::Error as _};
+
+    /// The `WIDTH` bytes a `0x`-prefixed string of `2 * WIDTH` hex digits
+    /// writes.
+    fn bytes<'de, D: Deserializer<'de>, const WIDTH: usize>(
+        deserializer: D,
+    ) -> Result<[u8; WIDTH], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.strip_prefix("0x")
+            .and_then(|digits| hex::decode(digits).ok())
+            .and_then(|bytes| <[u8; WIDTH]>::try_from(bytes).ok())
+            .ok_or_else(|| D::Error::custom(format!("not 0x and {} hex digits", 2 * WIDTH)))
+    }
+
+    /// A `Root`: `0x` and 64 hex digits.
+    pub(crate) fn root<'de, D: Deserializer<'de>>(deserializer: D) -> Result<H256, D::Error> {
+        bytes(deserializer).map(H256)
+    }
+
+    /// A BLS `Signature`: `0x` and 192 hex digits.
+    pub(crate) fn signature<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BlsSignature, D::Error> {
+        bytes(deserializer).map(BlsSignature)
+    }
+
+    /// An `ExecutionAddress`: `0x` and 40 hex digits.
+    pub(crate) fn address<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ExecutionAddress, D::Error> {
+        bytes(deserializer).map(H160)
+    }
 }
 
 /// `POST /eth/v1/validator/beacon_committee_selections`: a distributed
@@ -156,8 +360,12 @@ async fn post_sync_duties(
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
     Extension(sync_status): Extension<SyncStatusController>,
-    Json(indices): Json<Vec<String>>,
+    body: Bytes,
 ) -> Response {
+    let indices: Vec<String> = match json_body(&body) {
+        Ok(indices) => indices,
+        Err(err) => return err.into_response(),
+    };
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
@@ -166,12 +374,9 @@ async fn post_sync_duties(
 
 fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let indices = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let indices: Vec<ValidatorIndex> = parse_validator_indices(indices)?;
     let (head_root, head_state) = head(store)?;
+    let head_slot = head_state.slot();
 
     // Bounded by the wall clock, as the Beacon API defines it: up to the
     // period after the current one. The head lags the clock at a period
@@ -239,7 +444,9 @@ fn sync_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>
     }
 
     to_json_bytes(&SyncDutiesResponse {
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        execution_optimistic: crate::shared::optimistic::head_at_is_optimistic(
+            store, head_slot, head_root,
+        ),
         data: duties,
     })
 }
@@ -278,8 +485,12 @@ async fn post_liveness(
     State(store): State<Store>,
     Extension(sync_status): Extension<SyncStatusController>,
     admission: Option<Extension<RpcAdmission>>,
-    Json(indices): Json<Vec<String>>,
+    body: Bytes,
 ) -> Response {
+    let indices: Vec<String> = match json_body(&body) {
+        Ok(indices) => indices,
+        Err(err) => return err.into_response(),
+    };
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
@@ -306,11 +517,7 @@ fn liveness_request(
     indices: &[String],
 ) -> Result<(Epoch, Vec<ValidatorIndex>), ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let indices = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let indices: Vec<ValidatorIndex> = parse_validator_indices(indices)?;
 
     let current = get_current_store_epoch(store, &store.config());
     if epoch.saturating_add(1) < current || epoch > current.saturating_add(1) {
@@ -370,17 +577,19 @@ fn liveness(store: &Store, epoch: Epoch, indices: &[ValidatorIndex]) -> Result<V
     to_json_bytes(&LivenessResponse { data })
 }
 
-/// One entry of `beacon_committee_subscriptions`.
+/// One entry of `beacon_committee_subscriptions`, read from a JSON object
+/// only ([`JsonObject`]), every number a quoted unsigned decimal
+/// ([`strict_quoted`]).
 #[derive(Debug, Deserialize)]
 struct CommitteeSubscription {
     /// Recorded as attached to this node, for validator custody.
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
     validator_index: ValidatorIndex,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
     committee_index: CommitteeIndex,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
     committees_at_slot: u64,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
     slot: Slot,
     is_aggregator: bool,
 }
@@ -415,15 +624,17 @@ fn last_slot_of_epoch(epoch: Epoch) -> Slot {
 ///
 /// Every entry's validator, aggregator or not, is recorded as attached to
 /// this node: a validator client subscribes for each of its validators' duties
-/// every epoch, which is what fulu validator custody counts. An index the head
-/// state's registry does not hold is left out of that record, silently (the
-/// Beacon API's own rule for `prepare_beacon_proposer`), so the record is
-/// bounded by the registry rather than by what callers make up.
+/// every epoch, which is what fulu validator custody counts.
 ///
 /// Every entry must name a committee that can exist at its slot
 /// (`0 < committees_at_slot <= MAX_COMMITTEES_PER_SLOT`, `committee_index <
-/// committees_at_slot`), or the whole request is a `400` and nothing is
-/// recorded or joined.
+/// committees_at_slot`), and a validator the head state's registry holds, or
+/// the whole request is a `400` and nothing is recorded or joined. Unlike
+/// `prepare_beacon_proposer`, the endpoint has no rule accepting an unknown
+/// validator, and a subscription is for an attestation duty, which only a
+/// registered validator has: an aggregator's entry naming any other index
+/// would have the node join a subnet for no duty, and every entry is
+/// judged before anything is recorded or joined.
 ///
 /// The subnet is the one the entry's own slot names. How long the node stays
 /// on it is bounded: an aggregator's entry whose slot is already past joins
@@ -435,8 +646,12 @@ async fn post_committee_subscriptions(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     attached: Option<Extension<AttachedValidators>>,
-    Json(subscriptions): Json<Vec<CommitteeSubscription>>,
+    body: Bytes,
 ) -> Response {
+    let subscriptions: Vec<CommitteeSubscription> = match json_objects(&body) {
+        Ok(subscriptions) => subscriptions,
+        Err(err) => return err.into_response(),
+    };
     if let Some(index) = subscriptions
         .iter()
         .position(|entry| !entry.names_a_possible_committee())
@@ -452,11 +667,21 @@ async fn post_committee_subscriptions(
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
+    let known = state.validator_count();
+    if let Some(index) = subscriptions
+        .iter()
+        .position(|entry| !is_registered(entry.validator_index, known))
+    {
+        return ApiError::BadRequestDetail(format!(
+            "subscription {index} names a validator the head state's registry does not hold"
+        ))
+        .into_response();
+    }
     record_attached(
         &store,
         attached,
         subscriptions.iter().map(|entry| entry.validator_index),
-        state.validator_count(),
+        known,
     );
     let config = store.config();
     let head_epoch = compute_epoch_at_slot(state.slot());
@@ -483,11 +708,14 @@ async fn post_committee_subscriptions(
 
 pub(crate) use ethlambda_blockchain::FeeRecipients;
 
-/// One entry of `prepare_beacon_proposer`.
+/// One entry of `prepare_beacon_proposer`, read from a JSON object only
+/// ([`JsonObject`]), its index a quoted unsigned decimal ([`strict_quoted`])
+/// and its fee recipient `0x` and 40 hex digits ([`strict_hex`]).
 #[derive(Debug, Deserialize)]
 struct ProposerPreparation {
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
+    #[serde(deserialize_with = "strict_quoted::deserialize")]
     validator_index: ValidatorIndex,
+    #[serde(deserialize_with = "strict_hex::address")]
     fee_recipient: ExecutionAddress,
 }
 
@@ -505,8 +733,12 @@ async fn post_prepare_beacon_proposer(
     State(store): State<Store>,
     Extension(fee_recipients): Extension<FeeRecipients>,
     attached: Option<Extension<AttachedValidators>>,
-    Json(preparations): Json<Vec<ProposerPreparation>>,
+    body: Bytes,
 ) -> Response {
+    let preparations: Vec<ProposerPreparation> = match json_objects(&body) {
+        Ok(preparations) => preparations,
+        Err(err) => return err.into_response(),
+    };
     let known = match head(&store) {
         Ok((_head_root, state)) => state.validator_count(),
         Err(err) => return err.into_response(),
@@ -558,10 +790,27 @@ fn record_attached(
     }
 }
 
+/// The epoch of a duty route's path, as an unsigned decimal
+/// ([`parse_strict_u64`]): no sign, no padding, nothing past `u64::MAX`.
 fn parse_epoch(epoch: &str) -> Result<Epoch, ApiError> {
-    epoch
-        .parse()
-        .map_err(|_| ApiError::BadRequest("invalid epoch"))
+    parse_strict_u64(epoch).ok_or(ApiError::BadRequest("invalid epoch"))
+}
+
+/// The validator indices of a body the Beacon API types as an array of at
+/// least one: an empty one is a `400`, not an answer about no validator. Each
+/// is an unsigned decimal ([`parse_strict_u64`]), so `+1` is refused.
+fn parse_validator_indices<C>(indices: &[String]) -> Result<C, ApiError>
+where
+    C: FromIterator<ValidatorIndex>,
+{
+    if indices.is_empty() {
+        return Err(ApiError::BadRequest("no validator indices"));
+    }
+    indices
+        .iter()
+        .map(|index| parse_strict_u64(index))
+        .collect::<Option<_>>()
+        .ok_or(ApiError::BadRequest("invalid validator index"))
 }
 
 /// The fork-choice head's block root and post-state.
@@ -632,7 +881,13 @@ pub(crate) fn epoch_upper_bound(store: &Store, head_epoch: Epoch) -> Epoch {
 /// start `attestation_data` already advanced to, does no epoch processing.
 ///
 /// Runs `process_slots` on a miss, which is seconds on a mainnet registry, so
-/// callers run on a blocking thread.
+/// callers run on a blocking thread. The miss goes through the store's
+/// checkpoint single flight (`Store::advance_checkpoint_state_shared`):
+/// duty and attestation data requests for one `(epoch, head_root)`, the
+/// chain actor's epoch precompute and gossip checks that need the same state
+/// share one advancement rather than each running its own epoch transition.
+/// Admitted requests are never refused by the gossip checks' cap; their own
+/// gates bound them.
 pub(crate) fn state_for_epoch(
     store: &Store,
     head_root: H256,
@@ -642,8 +897,15 @@ pub(crate) fn state_for_epoch(
         epoch,
         root: head_root,
     };
-    checkpoint_state(store, &target, &store.config())
-        .map_err(|_| ApiError::Internal("advancing the head state failed"))
+    let key = CacheKey::CheckpointState {
+        epoch,
+        root: head_root,
+    };
+    store
+        .advance_checkpoint_state_shared(key, || {
+            checkpoint_state(store, &target, &store.config()).ok()
+        })
+        .ok_or(ApiError::Internal("advancing the head state failed"))
 }
 
 /// Runs `compute`, which computes duties and encodes them as JSON, on the
@@ -655,7 +917,10 @@ pub(crate) fn state_for_epoch(
 /// same, so a flood of duty requests is a `503` rather than an unbounded pile
 /// of blocking tasks, each of which may advance a state. The encoding happens
 /// inside `compute` too, off the async runtime.
-async fn duties_response<F>(admission: Option<Extension<RpcAdmission>>, compute: F) -> Response
+pub(crate) async fn duties_response<F>(
+    admission: Option<Extension<RpcAdmission>>,
+    compute: F,
+) -> Response
 where
     F: FnOnce() -> Result<Vec<u8>, ApiError> + Send + 'static,
 {
@@ -715,11 +980,16 @@ struct ProposerDutiesResponse {
 /// `dependent_root` is v1's definition, the block root at
 /// `compute_start_slot_at_epoch(epoch) - 1` (the genesis block's at epoch 0).
 /// It is what `ethlambda validator` compares across fetches to notice a reorg.
+/// `503` while syncing, as the Beacon API lists and v2 answers.
 async fn get_proposer_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
+    Extension(sync_status): Extension<SyncStatusController>,
 ) -> Response {
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     duties_response(admission, move || {
         proposer_duties(&store, &epoch, DependentRoot::V1)
     })
@@ -844,7 +1114,11 @@ fn proposer_duties(
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent.slot(epoch))?;
     to_json_bytes(&ProposerDutiesResponse {
         dependent_root,
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        execution_optimistic: crate::shared::optimistic::head_at_is_optimistic(
+            store,
+            head_state.slot(),
+            head_root,
+        ),
         data: duties,
     })
 }
@@ -875,7 +1149,9 @@ struct AttesterDutiesResponse {
 }
 
 /// `POST /eth/v1/validator/duties/attester/{epoch}`, with the validator
-/// indices to report on as a JSON array of decimal strings.
+/// indices to report on as a JSON array of decimal strings. An index the
+/// head state's registry does not hold is a `400`, as for sync duties and
+/// liveness, rather than an index answered with no duty.
 ///
 /// The head state answers for its previous, current and next epoch as it is:
 /// an epoch's committees depend only on its seed, whose RANDAO mix is fixed a
@@ -900,22 +1176,29 @@ struct AttesterDutiesResponse {
 /// rather than a walk over every committee. Where no index can be had (an
 /// unkeyable state, an evicted shuffling, one too large to pack) the
 /// committees are scanned, which answers the same.
+///
+/// `503` while the node is syncing, as the Beacon API lists: the head state's
+/// committees are not yet the chain's.
 async fn post_attester_duties(
     Path(epoch): Path<String>,
     State(store): State<Store>,
     admission: Option<Extension<RpcAdmission>>,
-    Json(indices): Json<Vec<String>>,
+    Extension(sync_status): Extension<SyncStatusController>,
+    body: Bytes,
 ) -> Response {
+    let indices: Vec<String> = match json_body(&body) {
+        Ok(indices) => indices,
+        Err(err) => return err.into_response(),
+    };
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     duties_response(admission, move || attester_duties(&store, &epoch, &indices)).await
 }
 
 fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec<u8>, ApiError> {
     let epoch = parse_epoch(epoch)?;
-    let wanted = indices
-        .iter()
-        .map(|index| index.parse::<ValidatorIndex>())
-        .collect::<Result<HashSet<_>, _>>()
-        .map_err(|_| ApiError::BadRequest("invalid validator index"))?;
+    let wanted: HashSet<ValidatorIndex> = parse_validator_indices(indices)?;
     let (head_root, head_state) = head(store)?;
 
     let head_epoch = compute_epoch_at_slot(head_state.slot());
@@ -923,6 +1206,13 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
         return Err(ApiError::BadRequest(
             "epoch is outside the range the node serves duties for",
         ));
+    }
+    // Every index must name a validator of the head's registry, which a state
+    // advanced from it (below) holds as well: an unknown one is a `400`, as
+    // for sync duties and liveness, not an index quietly left without a duty.
+    let known = head_state.validator_count();
+    if wanted.iter().any(|&index| !is_registered(index, known)) {
+        return Err(ApiError::BadRequest("unknown validator index"));
     }
 
     // The head answers as it is up to its next epoch (see the endpoint's doc);
@@ -962,7 +1252,11 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
     let dependent_root = block_root_at_or_before(&head_state, head_root, dependent_slot)?;
     to_json_bytes(&AttesterDutiesResponse {
         dependent_root,
-        execution_optimistic: crate::shared::optimistic::block_is_optimistic(store, head_root),
+        execution_optimistic: crate::shared::optimistic::head_at_is_optimistic(
+            store,
+            head_state.slot(),
+            head_root,
+        ),
         data: duties,
     })
 }
@@ -1024,17 +1318,6 @@ fn scanned_assignments(
     Ok(found)
 }
 
-#[derive(Debug, Deserialize)]
-struct AttestationDataQuery {
-    slot: Slot,
-    /// Ignored, and optional since gloas's beacon-APIs dropped it: from electra
-    /// on the committee travels outside `AttestationData`, whose `index` no
-    /// longer names it, so every committee of a slot attests to the same data.
-    /// Parsed rather than dropped so a malformed value is still a `400`.
-    #[allow(dead_code)]
-    committee_index: Option<CommitteeIndex>,
-}
-
 /// `GET /eth/v1/validator/attestation_data?slot&committee_index`.
 ///
 /// Built as phase0's `validator.md` ("Attestation data") describes, with the
@@ -1054,15 +1337,26 @@ struct AttestationDataQuery {
 ///
 /// A slot before the head's, or more than one slot past the wall clock, is
 /// refused: neither is a slot a validator is asked to attest to. So is an
-/// optimistic head, with a `503` (see [`require_validated`]); because of the
-/// first refusal, the head is always the `beacon_block_root` answered. So is
-/// a node with no head block yet, with a `503`.
+/// optimistic head, with a `503`: from gloas on the head node fork choice
+/// picked, so a FULL head whose own payload is not yet `VALID` (see
+/// [`attestable_head`]); because of the first refusal, the head is always the
+/// `beacon_block_root` answered. So is a node with no head block yet, with a
+/// `503`.
 ///
 /// So is every request, with a `503`, on a node run without an execution
-/// client (see [`require_execution_client`]). Block production refuses the
-/// same way, for its own reason. A query without a `slot`, or with a value
-/// that is not an unsigned integer, is a `400` in the Beacon API's error
-/// shape.
+/// client (see [`require_execution_client`]), or while the node is syncing,
+/// as the Beacon API lists. Block production refuses the same way, for its
+/// own reason. A query without a `slot`, or naming `slot` or
+/// `committee_index` twice, empty or as anything but an unsigned decimal
+/// ([`query_u64`]), is a `400` in the Beacon API's error shape.
+/// `committee_index` is otherwise ignored, and optional since gloas's
+/// beacon-APIs dropped it: from electra on the committee travels outside
+/// `AttestationData`, whose `index` no longer names it, so every committee of
+/// a slot attests to the same data.
+///
+/// The answer is `{data}` as JSON, or the SSZ `AttestationData` on `Accept:
+/// application/octet-stream`, tagged `Eth-Consensus-Version` with `slot`'s
+/// fork; an `Accept` refusing both is a `406`, before anything else.
 ///
 /// Those checks need no state, so they run first, on the request's own task.
 /// The answer itself is computed on a blocking thread: an attestation for a
@@ -1074,40 +1368,65 @@ struct AttestationDataQuery {
 /// for a pair being computed wait for that computation, and one that would
 /// start a computation past [`MAX_CONCURRENT_ATTESTATION_DATA`] is a `503`.
 async fn get_attestation_data(
-    query: Result<Query<AttestationDataQuery>, QueryRejection>,
+    Query(pairs): Query<Vec<(String, String)>>,
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
     Extension(flight): Extension<AttestationDataFlight>,
+    Extension(sync_status): Extension<SyncStatusController>,
+    headers: HeaderMap,
 ) -> Response {
-    let Ok(Query(query)) = query else {
-        return ApiError::BadRequest(
-            "slot is required, and committee_index when given, as unsigned integers",
-        )
-        .into_response();
+    let encoding = match accepted_encoding(&headers) {
+        Ok(encoding) => encoding,
+        Err(err) => return err.into_response(),
     };
+    let slot = match query_u64(&pairs, "slot") {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return ApiError::BadRequest("slot is required").into_response(),
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = query_u64(&pairs, "committee_index") {
+        return err.into_response();
+    }
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
     }
-    let slot = query.slot;
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
+    }
     let head_root = match attestable_head(&store, slot) {
         Ok(head_root) => head_root,
         Err(err) => return err.into_response(),
     };
+    // The SSZ answer's `Eth-Consensus-Version`, read before the store moves
+    // into the computation.
+    let fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
     // The head root keyed by is the one computed for, so every request that
     // joins the computation gets the data for the head it was checked against.
     let compute = move || {
         attestation_data_for_head(&store, head_root, slot).map_err(AttestationFlightError::from)
     };
-    match flight.answer((head_root, slot), compute).await {
-        Ok(data) => crate::json_response(serde_json::json!({ "data": data })),
-        Err(err) => err.into_response(),
+    let data = match flight.answer((head_root, slot), compute).await {
+        Ok(data) => data,
+        Err(err) => return err.into_response(),
+    };
+    match encoding {
+        Encoding::Json => crate::json_response(serde_json::json!({ "data": data })),
+        Encoding::Ssz => with_consensus_version(ssz_response(data.to_ssz()), fork),
     }
 }
 
 /// The head block a request for attestation data at `slot` votes for, after
 /// the checks that need no state: there is a head (`503`), `slot` is neither
-/// before it nor more than one slot past the wall clock (`400`), and its
-/// payload is validated (`503`, see [`require_validated`]).
+/// before it nor more than one slot past the wall clock (`400`), and the head
+/// is not optimistic (`503`).
+///
+/// The head node fork choice picked, not the block alone
+/// ([`crate::shared::optimistic::head_at_is_optimistic`]): a gloas FULL head
+/// is optimistic while its own payload is, though the payload it builds on is
+/// `VALID`, and is not once its own is `VALID`, though the verdict on the one
+/// it builds on lags. Refused for the vote in the head block's own slot too,
+/// which votes for the block and not its payload: the head is what an
+/// optimistic node must not attest to (`optimistic-sync.md`).
 fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
     let (head_slot, head_root) = store
         .try_beacon_head()
@@ -1121,14 +1440,18 @@ fn attestable_head(store: &Store, slot: Slot) -> Result<H256, ApiError> {
     if slot > crate::beacon::node::wall_slot(store).saturating_add(1) {
         return Err(ApiError::BadRequest("slot is in the future"));
     }
-    require_validated(store, head_root)?;
+    if crate::shared::optimistic::head_at_is_optimistic(store, head_slot, head_root) {
+        return Err(ApiError::ServiceUnavailable(
+            "the head's execution payload has not been validated yet",
+        ));
+    }
     Ok(head_root)
 }
 
 /// The attestation data for `slot` voting for `head_root`, which
-/// [`attestable_head`] has checked `slot` against. Runs `checkpoint_state`
-/// on a miss when `slot` is in a later epoch than the head, so it runs on a
-/// blocking thread.
+/// [`attestable_head`] has checked `slot` against. Advances the head state
+/// to the epoch's start on a miss when `slot` is in a later epoch than the
+/// head ([`state_for_epoch`]), so it runs on a blocking thread.
 fn attestation_data_for_head(
     store: &Store,
     head_root: H256,
@@ -1144,13 +1467,7 @@ fn attestation_data_for_head(
     let source = if compute_epoch_at_slot(state.slot()) == epoch {
         state.current_justified_checkpoint()
     } else {
-        let boundary = Checkpoint {
-            epoch,
-            root: head_root,
-        };
-        checkpoint_state(store, &boundary, &store.config())
-            .map_err(|_| ApiError::Internal("advancing the head state failed"))?
-            .current_justified_checkpoint()
+        state_for_epoch(store, head_root, epoch)?.current_justified_checkpoint()
     };
     let target = Checkpoint {
         epoch,
@@ -1193,13 +1510,18 @@ type InFlight = HashMap<(H256, Slot), watch::Receiver<SharedAnswer>>;
 /// Why a shared attestation data computation answered no data.
 ///
 /// Every refusal of a request (a bad slot, an optimistic head, no execution
-/// client, no permit) is decided before it joins or starts a computation, so
-/// what is left is the node's own failure, a `500`. Not [`ApiError`], which is
-/// not `Clone`: every request that joined the computation answers with a copy.
+/// client, no permit) is decided before it joins or starts a computation,
+/// except a vote for a head payload that is not yet `VALID`, which only the
+/// computation can name (see [`payload_present_index`]), a `503`. What is
+/// left is the node's own failure, a `500`. Not [`ApiError`], which is not
+/// `Clone`: every request that joined the computation answers with a copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttestationFlightError {
     /// The computation failed: a store read, the state advance, fork choice.
     Failed(&'static str),
+    /// The data would vote for a payload the execution client has not
+    /// validated.
+    Unavailable(&'static str),
     /// The computation ended without an answer: it panicked, or never ran
     /// because the runtime was shutting down.
     Abandoned,
@@ -1209,9 +1531,10 @@ impl From<ApiError> for AttestationFlightError {
     fn from(err: ApiError) -> Self {
         match err {
             ApiError::Internal(message) => Self::Failed(message),
-            // The checks that refuse a request run before the computation, so
-            // none of their errors comes from it; should one, the node still
-            // failed to answer.
+            ApiError::ServiceUnavailable(message) => Self::Unavailable(message),
+            // The other checks that refuse a request run before the
+            // computation, so none of their errors comes from it; should one,
+            // the node still failed to answer.
             _ => Self::Failed("computing the attestation data failed"),
         }
     }
@@ -1221,6 +1544,7 @@ impl From<AttestationFlightError> for ApiError {
     fn from(err: AttestationFlightError) -> Self {
         match err {
             AttestationFlightError::Failed(message) => ApiError::Internal(message),
+            AttestationFlightError::Unavailable(message) => ApiError::ServiceUnavailable(message),
             AttestationFlightError::Abandoned => {
                 ApiError::Internal("computing the attestation data failed")
             }
@@ -1389,6 +1713,13 @@ impl Drop for Flight {
 /// votes `0`. A pre-gloas head counts as FULL, the boundary rule this node's
 /// fork choice applies too (`docs/spec_deviations.md`), so the first gloas
 /// slots vote for the last fulu block's payload.
+///
+/// A vote of `1` for a gloas head whose own payload is not yet `VALID` is a
+/// `503` instead: it is a vote for that payload. [`attestable_head`] refuses
+/// such a head before the computation when fork choice recorded it FULL; the
+/// walk above, and a status recorded after that check, name a FULL head it
+/// read as not FULL. A pre-gloas head's payload is the block's own, which
+/// that check read.
 fn payload_present_index(
     store: &Store,
     head_root: H256,
@@ -1410,7 +1741,13 @@ fn payload_present_index(
             (walked.root == head_root).then_some(walked.payload_status)
         }
     };
-    Ok(u64::from(status == Some(PayloadStatus::Full)))
+    let full = status == Some(PayloadStatus::Full);
+    if full && crate::shared::optimistic::envelope_is_optimistic(store, head_root) {
+        return Err(ApiError::ServiceUnavailable(
+            "the head's execution payload has not been validated yet",
+        ));
+    }
+    Ok(u64::from(full))
 }
 
 #[cfg(test)]
@@ -1427,6 +1764,7 @@ mod tests {
     };
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
     use futures_util::{FutureExt as _, future::join_all};
     use http_body_util::BodyExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1472,6 +1810,7 @@ mod tests {
         let request = Request::get(uri).body(Body::empty()).unwrap();
         let app = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(SyncStatusController::default()));
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
@@ -1530,7 +1869,10 @@ mod tests {
         let request = Request::get(format!("/eth/v2/validator/duties/proposer/{epoch}"))
             .body(Body::empty())
             .unwrap();
-        let app = routes().with_state(store).layer(Extension(sync_status));
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(sync_status));
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -1601,7 +1943,13 @@ mod tests {
         let request = Request::get(format!("/eth/v1/validator/duties/proposer/{next}"))
             .body(Body::empty())
             .unwrap();
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["dependent_root"], format!("{head_root}"));
@@ -1625,7 +1973,13 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&body).unwrap())
@@ -1721,15 +2075,17 @@ mod tests {
     }
 
     /// Through the endpoint: one duty per validator named however often,
-    /// none for an inactive or unknown one, listed by slot, then committee,
-    /// then position, whatever order the request names them in.
+    /// none for an inactive one, listed by slot, then committee, then
+    /// position, whatever order the request names them in. (An index the
+    /// registry does not hold is a `400`; see
+    /// `an_unknown_validator_index_is_a_400`.)
     #[tokio::test]
     async fn attester_duties_list_each_active_validator_once_in_committee_order() {
         use ethlambda_storage::CommitteeCache;
 
         let state = fulu_state_with_inactive_validators();
         let epoch = compute_epoch_at_slot(state.slot());
-        let ids = ["17", "3", "17", "63", "5", "100000", "0", "63", "1"];
+        let ids = ["17", "3", "17", "63", "5", "0", "63", "1"];
         let (status, json) = post(
             state.clone(),
             &format!("/eth/v1/validator/duties/attester/{epoch}"),
@@ -1759,18 +2115,389 @@ mod tests {
         assert_eq!(json["data"], serde_json::json!(expected));
     }
 
+    /// An index past the head state's registry is a `400` in the Beacon
+    /// API's error shape, alone or beside known ones; the registry's last
+    /// validator is answered.
     #[tokio::test]
-    async fn an_unknown_validator_has_no_duty() {
+    async fn an_unknown_validator_index_is_a_400() {
         let state = fulu_state();
         let epoch = compute_epoch_at_slot(state.slot());
-        let (status, json) = post(
-            state,
-            &format!("/eth/v1/validator/duties/attester/{epoch}"),
+        let count = state.validator_count() as u64;
+        let uri = format!("/eth/v1/validator/duties/attester/{epoch}");
+        for indices in [
             serde_json::json!(["100000"]),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(json["data"].as_array().unwrap().is_empty());
+            serde_json::json!([count.to_string()]),
+            serde_json::json!(["3", u64::MAX.to_string()]),
+        ] {
+            let (status, json) = post(state.clone(), &uri, indices.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{indices}: {json}");
+            assert_eq!(json["code"], 400, "{json}");
+            assert_eq!(json["message"], "unknown validator index", "{json}");
+        }
+        let last = (count - 1).to_string();
+        let (status, json) = post(state, &uri, serde_json::json!([last])).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    /// The duty routes' answers, for a request built in full.
+    async fn send_to_duty_routes(request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let (store, _) = beacon_store_at(fulu_state());
+        let network: RpcToP2PRef = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(network))
+            .layer(Extension(FeeRecipients::default()))
+            .layer(Extension(SyncStatusController::default()))
+            .layer(Extension(idle_engine()));
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    /// The `POST`s of [`duty_posts`] answered with a `200` and no body, which
+    /// no `Accept` can refuse.
+    const NO_BODY_ANSWER: [&str; 2] = [
+        "/eth/v1/validator/beacon_committee_subscriptions",
+        "/eth/v1/validator/prepare_beacon_proposer",
+    ];
+
+    /// Every `POST` of these routes with a body it would accept, so a test
+    /// can vary one header or the body alone.
+    fn duty_posts(epoch: Epoch) -> Vec<(String, serde_json::Value)> {
+        vec![
+            (
+                format!("/eth/v1/validator/duties/attester/{epoch}"),
+                serde_json::json!(["3"]),
+            ),
+            (
+                format!("/eth/v1/validator/duties/sync/{epoch}"),
+                serde_json::json!(["3"]),
+            ),
+            (
+                format!("/eth/v1/validator/liveness/{epoch}"),
+                serde_json::json!(["3"]),
+            ),
+            (
+                "/eth/v1/validator/beacon_committee_subscriptions".to_string(),
+                serde_json::json!([{
+                    "validator_index": "1", "committee_index": "0",
+                    "committees_at_slot": "1", "slot": "33", "is_aggregator": false
+                }]),
+            ),
+            (
+                "/eth/v1/validator/prepare_beacon_proposer".to_string(),
+                serde_json::json!([{
+                    "validator_index": "1",
+                    "fee_recipient": "0x000000000000000000000000000000000000dead"
+                }]),
+            ),
+        ]
+    }
+
+    /// The two selection routes, which answer every `POST` with a JSON `501`.
+    const SELECTIONS: [&str; 2] = [
+        "/eth/v1/validator/beacon_committee_selections",
+        "/eth/v1/validator/sync_committee_selections",
+    ];
+
+    /// Each route answering a JSON body answers JSON only, so an `Accept`
+    /// refusing JSON is a `406`, before anything else about the request is
+    /// looked at, the selection routes' `501` included; attestation data,
+    /// which also answers SSZ, is a `406` for an `Accept` refusing both.
+    #[tokio::test]
+    async fn an_accept_refusing_json_is_a_406() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        let mut requests: Vec<Request<Body>> = duty_posts(epoch)
+            .into_iter()
+            .filter(|(uri, _)| !NO_BODY_ANSWER.contains(&uri.as_str()))
+            .map(|(uri, body)| {
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .header("accept", "text/html")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            })
+            .collect();
+        for uri in [
+            format!("/eth/v1/validator/duties/proposer/{epoch}"),
+            format!("/eth/v2/validator/duties/proposer/{epoch}"),
+        ] {
+            requests.push(
+                Request::get(uri)
+                    .header("accept", "application/octet-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+        }
+        for uri in SELECTIONS {
+            requests.push(
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .header("accept", "application/octet-stream")
+                    .body(Body::from("[]"))
+                    .unwrap(),
+            );
+        }
+        requests.push(
+            Request::get("/eth/v1/validator/attestation_data?slot=33&committee_index=0")
+                .header("accept", "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        for request in requests {
+            let uri = request.uri().clone();
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{uri}: {json}");
+            assert_eq!(json["code"], 406, "{uri}: {json}");
+        }
+    }
+
+    /// A method a route does not serve is a `405`, whatever the request's
+    /// `Accept` and `Content-Type` say: the media-type checks guard each
+    /// method's own route, never a path's answer to another method.
+    #[tokio::test]
+    async fn a_method_a_route_does_not_serve_is_a_405_whatever_the_media_types() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        let mut requests: Vec<Request<Body>> = Vec::new();
+        let post_only = duty_posts(epoch)
+            .into_iter()
+            .map(|(uri, _)| uri)
+            .chain(SELECTIONS.map(str::to_owned));
+        for uri in post_only {
+            requests.push(Request::get(uri).body(Body::empty()).unwrap());
+        }
+        for uri in [
+            format!("/eth/v1/validator/duties/proposer/{epoch}"),
+            format!("/eth/v2/validator/duties/proposer/{epoch}"),
+            "/eth/v1/validator/attestation_data?slot=33&committee_index=0".to_string(),
+        ] {
+            requests.push(Request::post(uri).body(Body::from("[]")).unwrap());
+        }
+        for mut request in requests {
+            let headers = request.headers_mut();
+            headers.insert("accept", "text/plain".parse().unwrap());
+            headers.insert("content-type", "text/plain".parse().unwrap());
+            let case = format!("{} {}", request.method(), request.uri());
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{case}: {json}");
+        }
+    }
+
+    /// A request naming `Content-Type` more than once is a `415` on every
+    /// route reading a JSON body, whichever line comes first and even when
+    /// the lines agree: a body is in one media type, and the handler never
+    /// runs.
+    #[tokio::test]
+    async fn a_content_type_named_twice_is_a_415() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        for (uri, body) in duty_posts(epoch) {
+            for lines in [
+                ["application/json", "text/plain"],
+                ["text/plain", "application/json"],
+                ["application/json", "application/json"],
+            ] {
+                let mut request = Request::post(uri.as_str())
+                    .header("content-type", lines[0])
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                request
+                    .headers_mut()
+                    .append("content-type", lines[1].parse().unwrap());
+                let (status, json) = send_to_duty_routes(request).await;
+                assert_eq!(
+                    status,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{uri} {lines:?}: {json}"
+                );
+                assert_eq!(json["code"], 415, "{uri} {lines:?}: {json}");
+            }
+        }
+    }
+
+    /// A route answering a `200` with no body has no answer an `Accept` could
+    /// refuse, so whatever it names, the request is served.
+    #[tokio::test]
+    async fn a_route_answering_no_body_ignores_accept() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        for (uri, body) in duty_posts(epoch) {
+            if !NO_BODY_ANSWER.contains(&uri.as_str()) {
+                continue;
+            }
+            for accept in ["text/html", "application/octet-stream"] {
+                let request = Request::post(uri.as_str())
+                    .header("content-type", "application/json")
+                    .header("accept", accept)
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let (status, json) = send_to_duty_routes(request).await;
+                assert_eq!(status, StatusCode::OK, "{uri} {accept}: {json}");
+            }
+        }
+    }
+
+    /// A body these routes read as JSON is a `415` under any other
+    /// `Content-Type`, in the Beacon API's error shape. Judged on the headers
+    /// before the body is read, so a body past the size limit is a `415` too,
+    /// not the `413` reading it would answer.
+    #[tokio::test]
+    async fn a_body_that_is_not_json_is_a_415() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        let oversized = "[".repeat(3 * 1024 * 1024);
+        for (uri, body) in duty_posts(epoch) {
+            for body in [body.to_string(), oversized.clone()] {
+                let length = body.len();
+                let request = Request::post(uri.as_str())
+                    .header("content-type", "text/plain")
+                    .body(Body::from(body))
+                    .unwrap();
+                let (status, json) = send_to_duty_routes(request).await;
+                let case = format!("{uri} ({length} bytes): {json}");
+                assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{case}");
+                assert_eq!(json["code"], 415, "{case}");
+            }
+        }
+    }
+
+    /// A committee subscription's and a proposer preparation's numbers are
+    /// quoted unsigned decimals, and each entry is a JSON object: a sign, a
+    /// padded or bare number, or an entry written as an array of its members
+    /// is a `400` in the Beacon API's error shape.
+    #[tokio::test]
+    async fn subscription_and_preparation_entries_are_objects_of_unsigned_decimals() {
+        let subscription = |validator: serde_json::Value, slot: serde_json::Value| {
+            serde_json::json!([{
+                "validator_index": validator, "committee_index": "0",
+                "committees_at_slot": "1", "slot": slot, "is_aggregator": false
+            }])
+        };
+        let preparation = |validator: serde_json::Value| {
+            serde_json::json!([{
+                "validator_index": validator,
+                "fee_recipient": "0x000000000000000000000000000000000000dead"
+            }])
+        };
+        const SUBSCRIPTIONS: &str = "/eth/v1/validator/beacon_committee_subscriptions";
+        const PREPARATIONS: &str = "/eth/v1/validator/prepare_beacon_proposer";
+        let refused = [
+            (SUBSCRIPTIONS, subscription("+1".into(), "33".into())),
+            (SUBSCRIPTIONS, subscription(" 1 ".into(), "33".into())),
+            (SUBSCRIPTIONS, subscription("1".into(), "+33".into())),
+            (SUBSCRIPTIONS, subscription("1".into(), " 33".into())),
+            (SUBSCRIPTIONS, subscription(1.into(), "33".into())),
+            (
+                SUBSCRIPTIONS,
+                serde_json::json!([["1", "0", "1", "33", false]]),
+            ),
+            (PREPARATIONS, preparation("+0".into())),
+            (PREPARATIONS, preparation(" 1 ".into())),
+            (PREPARATIONS, preparation("1 ".into())),
+            (PREPARATIONS, preparation(1.into())),
+            (
+                PREPARATIONS,
+                serde_json::json!([["1", "0x000000000000000000000000000000000000dead"]]),
+            ),
+        ];
+        // A member named twice, which a JSON value cannot hold, so written out.
+        let repeated = [
+            (
+                SUBSCRIPTIONS,
+                r#"[{"validator_index": "1", "validator_index": "2", "committee_index": "0",
+                    "committees_at_slot": "1", "slot": "33", "is_aggregator": false}]"#,
+            ),
+            (
+                PREPARATIONS,
+                r#"[{"validator_index": "1", "validator_index": "2",
+                    "fee_recipient": "0x000000000000000000000000000000000000dead"}]"#,
+            ),
+        ];
+        let refused = refused
+            .into_iter()
+            .map(|(uri, body)| (uri, body.to_string()))
+            .chain(repeated.map(|(uri, body)| (uri, body.to_string())));
+        for (uri, body) in refused {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}: {json}");
+            assert_eq!(json["code"], 400, "{uri} {body}: {json}");
+        }
+        for (uri, body) in [
+            (SUBSCRIPTIONS, subscription("1".into(), "33".into())),
+            (PREPARATIONS, preparation("1".into())),
+        ] {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {body}: {json}");
+        }
+    }
+
+    /// A body that is not JSON, or JSON of another shape, is a `400` in the
+    /// Beacon API's error shape, never a bare-text `422`; the bodies
+    /// [`duty_posts`] lists are accepted.
+    #[tokio::test]
+    async fn a_body_of_the_wrong_shape_is_a_json_400() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        for (uri, body) in duty_posts(epoch) {
+            for wrong in [
+                "not json".to_string(),
+                serde_json::json!({ "indices": ["3"] }).to_string(),
+                serde_json::json!([3]).to_string(),
+                serde_json::json!([{ "validator_index": true }]).to_string(),
+            ] {
+                let request = Request::post(uri.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(wrong.clone()))
+                    .unwrap();
+                let (status, json) = send_to_duty_routes(request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {wrong}: {json}");
+                assert_eq!(json["code"], 400, "{uri} {wrong}: {json}");
+            }
+            let request = Request::post(uri.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+        }
+    }
+
+    /// An epoch or an index is an unsigned decimal: the leading `+` Rust's
+    /// own parser takes is a `400`.
+    #[tokio::test]
+    async fn a_signed_epoch_or_index_is_a_400() {
+        let epoch = compute_epoch_at_slot(fulu_state().slot());
+        let mut requests = Vec::new();
+        for route in ["duties/attester", "duties/sync", "liveness"] {
+            for (path_epoch, index) in [(format!("+{epoch}"), "3"), (epoch.to_string(), "+3")] {
+                requests.push(
+                    Request::post(format!("/eth/v1/validator/{route}/{path_epoch}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!([index]).to_string()))
+                        .unwrap(),
+                );
+            }
+        }
+        for version in ["v1", "v2"] {
+            requests.push(
+                Request::get(format!("/eth/{version}/validator/duties/proposer/+{epoch}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            );
+        }
+        for request in requests {
+            let uri = request.uri().clone();
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {json}");
+            assert_eq!(json["code"], 400, "{uri}: {json}");
+        }
     }
 
     #[tokio::test]
@@ -1897,7 +2624,13 @@ mod tests {
         let epoch = head_epoch + 2;
         let uri = format!("/eth/v1/validator/duties/proposer/{epoch}");
         let request = Request::get(uri).body(Body::empty()).unwrap();
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1946,7 +2679,11 @@ mod tests {
     ) -> (StatusCode, serde_json::Value) {
         let uri = format!("/eth/v1/validator/attestation_data?slot={slot}&committee_index=0");
         let request = Request::get(uri).body(Body::empty()).unwrap();
-        let app = routes().with_state(store).layer(Extension(engine));
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
+            .layer(Extension(engine));
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -2104,6 +2841,92 @@ mod tests {
         assert_eq!(json["code"], 503);
     }
 
+    /// Attestation data is served as SSZ on `Accept: application/octet-stream`:
+    /// the `AttestationData` the JSON answer carries, tagged with the slot's
+    /// fork.
+    #[tokio::test]
+    async fn attestation_data_is_served_as_ssz_when_asked() {
+        use libssz::SszDecode as _;
+
+        let state = fulu_state_at(0);
+        let slot = state.slot();
+        // Fulu from genesis, so the slot's fork is the state's own.
+        let config = [
+            ForkName::Altair,
+            ForkName::Bellatrix,
+            ForkName::Capella,
+            ForkName::Deneb,
+            ForkName::Electra,
+            ForkName::Fulu,
+        ]
+        .into_iter()
+        .fold(
+            ethlambda_types::beacon::config::Config::mainnet(),
+            |config, fork| config.with_fork_epoch(fork, 0),
+        );
+        let (store, _root) = crate::test_utils::beacon_store_with_config(state, config);
+        let fetch = |accept: &str| {
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(SyncStatusController::default()))
+                .layer(Extension(idle_engine()));
+            let request = Request::get(format!("/eth/v1/validator/attestation_data?slot={slot}"))
+                .header("accept", accept)
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request)
+        };
+
+        let response = fetch("application/octet-stream").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let header = |name: &str| response.headers()[name].to_str().unwrap().to_string();
+        assert_eq!(header("content-type"), crate::SSZ_CONTENT_TYPE);
+        assert_eq!(header("eth-consensus-version"), "fulu");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let from_ssz = AttestationData::from_ssz_bytes(&bytes).expect("an AttestationData");
+
+        let response = fetch("application/json").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("application/json")
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"], serde_json::to_value(from_ssz).unwrap());
+    }
+
+    /// The attestation data query is read as the other duty queries are: a
+    /// `slot` or `committee_index` that is signed (`%2B` is `+`), empty or
+    /// named twice, or a missing `slot`, is a `400` in the Beacon API's error
+    /// shape.
+    #[tokio::test]
+    async fn the_attestation_data_query_is_strict() {
+        let state = fulu_state_at(0);
+        let slot = state.slot();
+        for query in [
+            format!("slot=%2B{slot}"),
+            format!("slot=+{slot}"),
+            format!("slot={slot}&slot={slot}"),
+            "slot=".to_string(),
+            "committee_index=0".to_string(),
+            String::new(),
+            format!("slot={slot}&committee_index=%2B0"),
+            format!("slot={slot}&committee_index=0&committee_index=0"),
+            format!("slot={slot}&committee_index="),
+        ] {
+            let request = Request::get(format!("/eth/v1/validator/attestation_data?{query}"))
+                .body(Body::empty())
+                .unwrap();
+            let (status, json) = send_to_duty_routes(request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {json}");
+            assert_eq!(json["code"], 400, "{query}: {json}");
+        }
+    }
+
     /// `committee_index` is deprecated and optional, and gloas clients are
     /// told to omit it, so a request without one is answered. A malformed one
     /// is still refused.
@@ -2115,6 +2938,8 @@ mod tests {
         let fetch = |uri: String| {
             let app = routes()
                 .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(SyncStatusController::default()))
                 .layer(Extension(idle_engine()));
             app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
         };
@@ -2497,7 +3322,9 @@ mod tests {
             )
             .layer(Extension(flight.clone()))
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(idle_engine()))
+            .layer(Extension(SyncStatusController::default()))
     }
 
     /// `GET /eth/v1/validator/attestation_data` for `slot`. The request
@@ -2632,6 +3459,7 @@ mod tests {
         let fee_recipients = FeeRecipients::default();
         let app = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(fee_recipients.clone()));
         let body = serde_json::json!([
             { "validator_index": "7", "fee_recipient": format!("0x{}", "ab".repeat(20)) }
@@ -2658,6 +3486,7 @@ mod tests {
         let p2p: RpcToP2PRef = Arc::new(crate::test_utils::RecordingNetwork::default());
         let app = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(p2p))
             .layer(Extension(FeeRecipients::default()))
             .layer(Extension(attached.clone()));
@@ -2689,6 +3518,93 @@ mod tests {
         assert_eq!(attached.at(epoch), vec![2, 4, 9]);
     }
 
+    /// `serde_json` reading bytes skips a member an entry does not define
+    /// without checking that it is UTF-8 (RFC 8259, section 8.1). Both entry
+    /// bodies are read as text first: one whose ignored member is not UTF-8,
+    /// at the entry's top level or nested deeper, is a JSON `400` that does
+    /// not quote it, and nothing is recorded, prepared or joined. The same
+    /// bodies with text in its place record all of it.
+    #[tokio::test]
+    async fn an_entry_body_that_is_not_utf8_is_refused_and_changes_nothing() {
+        // The wall clock a slot before the subscription's slot, so the
+        // aggregator's entry joins its subnet once it is read.
+        let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
+        let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+        let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let p2p: RpcToP2PRef = network.clone();
+        let fee_recipients = FeeRecipients::default();
+        let attached = AttachedValidators::default();
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(p2p))
+            .layer(Extension(fee_recipients.clone()))
+            .layer(Extension(attached.clone()))
+            .layer(Extension(RpcAdmission::default()));
+        let subscription = r#"[{"validator_index":"1","committee_index":"3","committees_at_slot":"4","slot":"34","is_aggregator":true"#;
+        let preparation = format!(
+            r#"[{{"validator_index":"7","fee_recipient":"0x{}""#,
+            "ab".repeat(20)
+        );
+        // Each body with `payload` inside a member neither entry defines.
+        let bodies = |payload: &[u8]| {
+            let with = |entry: &str, end: &str| {
+                let mut body = entry.as_bytes().to_vec();
+                body.extend_from_slice(payload);
+                body.extend_from_slice(end.as_bytes());
+                body
+            };
+            [
+                (
+                    "/eth/v1/validator/beacon_committee_subscriptions",
+                    with(&format!(r#"{subscription},"note":""#), r#""}]"#),
+                ),
+                (
+                    "/eth/v1/validator/beacon_committee_subscriptions",
+                    with(&format!(r#"{subscription},"note":{{"deep":[""#), r#""]}}]"#),
+                ),
+                (
+                    "/eth/v1/validator/prepare_beacon_proposer",
+                    with(&format!(r#"{preparation},"note":""#), r#""}]"#),
+                ),
+            ]
+        };
+        let post = |uri: &str, body: Vec<u8>| {
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        for (uri, body) in bodies(b"\xff") {
+            let response = app.clone().oneshot(post(uri, body)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let answer = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(!answer.contains(&0xff), "{uri}");
+            let json: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            assert_eq!(json["code"], 400, "{uri}");
+            assert_eq!(json["message"], "invalid request body", "{uri}");
+        }
+        assert!(network.subscriptions.lock().unwrap().is_empty());
+        assert_eq!(fee_recipients.prepared(7), None);
+        assert!(attached.at(epoch).is_empty());
+
+        for (uri, body) in bodies(b"text") {
+            let response = app.clone().oneshot(post(uri, body)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
+        // Slot 34 is offset 2 in its epoch: committee 3 of 4 per slot is the
+        // epoch's committee 11, joined once per subscription body.
+        assert_eq!(
+            *network.subscriptions.lock().unwrap(),
+            vec![(11, 34), (11, 34)]
+        );
+        assert_eq!(
+            fee_recipients.prepared(7),
+            Some(ExecutionAddress::from_slice(&[0xab; 20]))
+        );
+        assert_eq!(attached.at(epoch), vec![1, 7]);
+    }
+
     async fn post_raw(uri: &str, body: serde_json::Value) -> (StatusCode, axum::body::Bytes) {
         let (store, _) = beacon_store_at(fulu_state());
         let request = Request::post(uri)
@@ -2698,6 +3614,7 @@ mod tests {
         let network: RpcToP2PRef = Arc::new(crate::test_utils::RecordingNetwork::default());
         let app = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(network))
             .layer(Extension(FeeRecipients::default()));
         let response = app.oneshot(request).await.unwrap();
@@ -2717,7 +3634,10 @@ mod tests {
         let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
         let network = Arc::new(crate::test_utils::RecordingNetwork::default());
         let p2p: RpcToP2PRef = network.clone();
-        let app = routes().with_state(store).layer(Extension(p2p));
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(p2p));
         let body = serde_json::json!([
             { "validator_index": "1", "committee_index": "3", "committees_at_slot": "4",
               "slot": "34", "is_aggregator": true },
@@ -2750,6 +3670,8 @@ mod tests {
         let (store, _root) = crate::test_utils::beacon_store_with_config(state, config);
         let response = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
             .layer(Extension(crate::test_utils::idle_engine()))
             .oneshot(request(head_epoch, head_slot))
             .await
@@ -2813,7 +3735,13 @@ mod tests {
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
         let (store, _) = crate::test_utils::beacon_store_with_config(state, config);
         let request = get_request(format!("/eth/v1/validator/duties/proposer/{epoch}"));
-        let response = routes().with_state(store).oneshot(request).await.unwrap();
+        let response = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2828,7 +3756,9 @@ mod tests {
 
     /// A store whose head is a gloas state `slots_past_boundary` into its
     /// epoch, under a schedule with gloas from epoch 0, and the payload status
-    /// fork choice recorded for that head.
+    /// fork choice recorded for that head. The head's own payload is `VALID`,
+    /// as a payload fork choice holds FULL is once its envelope verified and
+    /// the execution client agreed, so the head is attestable either way.
     fn gloas_head(
         slots_past_boundary: u64,
         recorded: Option<PayloadStatus>,
@@ -2839,7 +3769,13 @@ mod tests {
         };
         gloas.slot += slots_past_boundary;
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
-        let (store, head_root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
+        let (mut store, head_root) =
+            crate::test_utils::beacon_store_with_config(state.clone(), config);
+        store.insert_beacon_block_payload_status(
+            head_root,
+            state.slot(),
+            ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+        );
         if let Some(status) = recorded {
             store.set_head_payload_status(head_root, status);
         }
@@ -2851,6 +3787,8 @@ mod tests {
         let request = get_request(format!("/eth/v1/validator/attestation_data?slot={slot}"));
         let response = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(SyncStatusController::default()))
             .layer(Extension(idle_engine()))
             .oneshot(request)
             .await
@@ -2923,6 +3861,7 @@ mod tests {
             ));
             let response = routes()
                 .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
                 .layer(Extension(SyncStatusController::default()))
                 .oneshot(request)
                 .await
@@ -2962,7 +3901,10 @@ mod tests {
                 .unwrap();
             let response = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                routes().with_state(store.clone()).oneshot(request),
+                routes()
+                    .with_state(store.clone())
+                    .layer(Extension(RpcAdmission::default()))
+                    .oneshot(request),
             )
             .await
             .expect("answered without reading the body")
@@ -2977,10 +3919,11 @@ mod tests {
 
     // --- what the two per-epoch calls record ---------------------------------
 
-    /// Indices past the head's registry, `u64::MAX` among them, are skipped
-    /// without an error (the Beacon API forbids one for an unknown validator)
-    /// and stored nowhere, so neither record grows with indices a caller made
-    /// up. The known ones beside them are recorded as before.
+    /// Preparations for indices past the head's registry, `u64::MAX` among
+    /// them, are skipped without an error (`prepare_beacon_proposer` accepts
+    /// unknown validators, which may become active later) and stored nowhere,
+    /// so neither record grows with indices a caller made up. The known one
+    /// beside them is recorded as before.
     #[tokio::test]
     async fn unknown_validator_indices_are_accepted_and_stored_nowhere() {
         let (store, _) = beacon_store_at(fulu_state());
@@ -2990,6 +3933,7 @@ mod tests {
         let p2p: RpcToP2PRef = Arc::new(crate::test_utils::RecordingNetwork::default());
         let app = routes()
             .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
             .layer(Extension(p2p))
             .layer(Extension(fee_recipients.clone()))
             .layer(Extension(attached.clone()));
@@ -2997,39 +3941,197 @@ mod tests {
         let past_registry = COUNT.to_string();
         let max = u64::MAX.to_string();
         let preparations = serde_json::json!([
+            { "validator_index": max, "fee_recipient": address },
             { "validator_index": "7", "fee_recipient": address },
             { "validator_index": past_registry, "fee_recipient": address },
-            { "validator_index": max, "fee_recipient": address },
         ]);
-        let subscription = |index: &str| {
-            serde_json::json!({ "validator_index": index, "committee_index": "0",
-                "committees_at_slot": "1", "slot": "33", "is_aggregator": false })
-        };
-        let subscriptions = serde_json::json!([
-            subscription(&max),
-            subscription(&past_registry),
-            subscription("5")
-        ]);
-        for (uri, body) in [
-            ("/eth/v1/validator/prepare_beacon_proposer", preparations),
-            (
-                "/eth/v1/validator/beacon_committee_subscriptions",
-                subscriptions,
-            ),
-        ] {
-            let request = Request::post(uri)
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap();
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK, "{uri}");
-        }
+        let request = Request::post("/eth/v1/validator/prepare_beacon_proposer")
+            .header("content-type", "application/json")
+            .body(Body::from(preparations.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
 
         let paid = ExecutionAddress::from_slice(&[0xab; 20]);
         assert_eq!(fee_recipients.prepared(7), Some(paid));
         assert_eq!(fee_recipients.prepared(COUNT as u64), None);
         assert_eq!(fee_recipients.prepared(u64::MAX), None);
-        assert_eq!(attached.at(epoch), vec![5, 7]);
+        assert_eq!(attached.at(epoch), vec![7]);
+    }
+
+    /// A subscription naming a validator the head state's registry does not
+    /// hold (the first index past it, or `u64::MAX`) refuses the whole
+    /// request with a `400` before anything is recorded or joined: the
+    /// unknown aggregator's entry joins no subnet, and the known aggregator's
+    /// and attester's entries beside it are neither recorded nor joined
+    /// either. The same request without it is recorded and joined.
+    #[tokio::test]
+    async fn an_unknown_subscription_index_refuses_the_whole_request() {
+        let entry = |validator: &str, committee: &str, is_aggregator: bool| {
+            serde_json::json!({ "validator_index": validator, "committee_index": committee,
+                "committees_at_slot": "4", "slot": "34", "is_aggregator": is_aggregator })
+        };
+        let known = [entry("1", "3", true), entry("2", "0", false)];
+        let past_registry = COUNT.to_string();
+        let max = u64::MAX.to_string();
+        let post = |entries: Vec<serde_json::Value>| {
+            Request::post("/eth/v1/validator/beacon_committee_subscriptions")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::Value::Array(entries).to_string()))
+                .unwrap()
+        };
+        let app_at_clock = || {
+            // The wall clock a slot before the entries' slot, so each
+            // aggregator's entry joins its subnet once it is read.
+            let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
+            let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+            let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let attached = AttachedValidators::default();
+            let app = routes()
+                .with_state(store)
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(p2p))
+                .layer(Extension(attached.clone()));
+            (app, network, attached, epoch)
+        };
+
+        for unknown in [past_registry.as_str(), max.as_str()] {
+            let (app, network, attached, epoch) = app_at_clock();
+            let mut entries = known.to_vec();
+            entries.push(entry(unknown, "2", true));
+            let response = app.oneshot(post(entries)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{unknown}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], 400, "{unknown}: {json}");
+            assert!(
+                json["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("subscription 2 "),
+                "{unknown}: {json}"
+            );
+            assert!(
+                network.subscriptions.lock().unwrap().is_empty(),
+                "{unknown}"
+            );
+            assert!(attached.at(epoch).is_empty(), "{unknown}");
+        }
+
+        let (app, network, attached, epoch) = app_at_clock();
+        let response = app.oneshot(post(known.to_vec())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Slot 34 is offset 2 in its epoch: committee 3 of 4 per slot is the
+        // epoch's committee 11.
+        assert_eq!(*network.subscriptions.lock().unwrap(), vec![(11, 34)]);
+        assert_eq!(attached.at(epoch), vec![1, 2]);
+    }
+
+    /// Every member of an entry is named once, whether the entry defines it
+    /// or not, and a fee recipient is `0x` and exactly 40 hex digits: a
+    /// member named twice, or a fee recipient without its prefix, padded, cut
+    /// short or too long, is a `400` in the Beacon API's error shape, and
+    /// nothing is recorded, prepared or joined. The same entries written
+    /// strictly take effect.
+    #[tokio::test]
+    async fn a_repeated_member_or_a_loose_fee_recipient_changes_nothing() {
+        const SUBSCRIPTIONS: &str = "/eth/v1/validator/beacon_committee_subscriptions";
+        const PREPARATIONS: &str = "/eth/v1/validator/prepare_beacon_proposer";
+        // The wall clock a slot before the subscription's slot, so the
+        // aggregator's entry joins its subnet once it is read.
+        let (store, _) = crate::test_utils::beacon_store_at_clock(fulu_state(), 33);
+        let epoch = compute_epoch_at_slot(crate::beacon::node::wall_slot(&store));
+        let network = Arc::new(crate::test_utils::RecordingNetwork::default());
+        let p2p: RpcToP2PRef = network.clone();
+        let fee_recipients = FeeRecipients::default();
+        let attached = AttachedValidators::default();
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(p2p))
+            .layer(Extension(fee_recipients.clone()))
+            .layer(Extension(attached.clone()));
+        let digits = "ab".repeat(20);
+        let address = format!("0x{digits}");
+        let subscription = r#"{"validator_index":"1","committee_index":"3","committees_at_slot":"4","slot":"34","is_aggregator":true"#;
+        let preparation = |fee_recipient: &str| {
+            format!(r#"{{"validator_index":"7","fee_recipient":"{fee_recipient}""#)
+        };
+        let refused = [
+            (
+                SUBSCRIPTIONS,
+                format!(r#"[{subscription},"note":1,"note":2}}]"#),
+            ),
+            (
+                SUBSCRIPTIONS,
+                format!(r#"[{subscription},"note":{{}},"other":0,"note":{{}}}}]"#),
+            ),
+            (
+                PREPARATIONS,
+                format!(r#"[{},"note":"a","note":"a"}}]"#, preparation(&address)),
+            ),
+            (PREPARATIONS, format!("[{}}}]", preparation(&digits))),
+            (
+                PREPARATIONS,
+                format!("[{}}}]", preparation(&format!("0X{digits}"))),
+            ),
+            (
+                PREPARATIONS,
+                format!("[{}}}]", preparation(&format!(" {address}"))),
+            ),
+            (
+                PREPARATIONS,
+                format!("[{}}}]", preparation(&format!("{address} "))),
+            ),
+            (PREPARATIONS, format!("[{}}}]", preparation(&address[..40]))),
+            (
+                PREPARATIONS,
+                format!("[{}}}]", preparation(&format!("{address}ab"))),
+            ),
+            (PREPARATIONS, format!("[{}}}]", preparation("0x"))),
+        ];
+        for (uri, body) in refused {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri} {body}");
+            let answer = response.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            assert_eq!(json["code"], 400, "{uri} {body}");
+            assert_eq!(json["message"], "invalid request body", "{uri} {body}");
+        }
+        assert!(network.subscriptions.lock().unwrap().is_empty());
+        assert_eq!(fee_recipients.prepared(7), None);
+        assert!(attached.at(epoch).is_empty());
+
+        for (uri, body) in [
+            (
+                SUBSCRIPTIONS,
+                format!(r#"[{subscription},"note":1,"other":2}}]"#),
+            ),
+            (
+                PREPARATIONS,
+                format!("[{}}}]", preparation(&format!("0x{}", "AB".repeat(20)))),
+            ),
+        ] {
+            let request = Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri} {body}");
+        }
+        // Slot 34 is offset 2 in its epoch: committee 3 of 4 per slot is the
+        // epoch's committee 11.
+        assert_eq!(*network.subscriptions.lock().unwrap(), vec![(11, 34)]);
+        assert_eq!(
+            fee_recipients.prepared(7),
+            Some(ExecutionAddress::from_slice(&[0xab; 20]))
+        );
+        assert_eq!(attached.at(epoch), vec![1, 7]);
     }
 
     /// A subscription naming a committee that cannot exist at its slot (none
@@ -3055,6 +4157,7 @@ mod tests {
             let attached = AttachedValidators::default();
             let app = routes()
                 .with_state(store)
+                .layer(Extension(RpcAdmission::default()))
                 .layer(Extension(p2p))
                 .layer(Extension(attached.clone()));
             let body = serde_json::json!([
@@ -3092,7 +4195,10 @@ mod tests {
         let config = store.config();
         let network = Arc::new(crate::test_utils::RecordingNetwork::default());
         let p2p: RpcToP2PRef = network.clone();
-        let app = routes().with_state(store).layer(Extension(p2p));
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(RpcAdmission::default()))
+            .layer(Extension(p2p));
         let entry = |committee: u64, slot: u64| {
             serde_json::json!({ "validator_index": "1", "committee_index": committee.to_string(),
                 "committees_at_slot": "4", "slot": slot.to_string(), "is_aggregator": true })
@@ -3160,6 +4266,7 @@ mod tests {
             let uri = request.uri().to_string();
             let response = routes()
                 .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
                 .layer(Extension(SyncStatusController::default()))
                 .oneshot(request)
                 .await
@@ -3169,6 +4276,352 @@ mod tests {
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(json["execution_optimistic"], true, "{uri}");
         }
+    }
+
+    // --- the gloas head node ---------------------------------------------------
+
+    /// A gloas head `h` at a gloas state's slot, on a parent `p` one slot
+    /// before it whose FULL payload `h` builds on, over a gloas anchor: `p`'s
+    /// and `h`'s payloads have the verdicts given, and fork choice recorded
+    /// `recorded` for the head. The state carries its proposer lookahead, so
+    /// every duty can be read off it; gloas runs from epoch 0 on mainnet's
+    /// clock, so every slot of the state's epoch has started. Returns the
+    /// store, `h`'s post-state and its root.
+    ///
+    /// ```text
+    /// anchor - p - h
+    /// ```
+    fn gloas_head_on_parent(
+        parent_verdict: PayloadStatusEnum,
+        head_verdict: PayloadStatusEnum,
+        recorded: PayloadStatus,
+    ) -> (Store, BeaconState, H256) {
+        let mut state = with_signing_validators_at(ForkName::Gloas, COUNT);
+        let lookahead = initialize_proposer_lookahead(&state).unwrap();
+        let BeaconState::Gloas(gloas) = &mut state else {
+            unreachable!("built as gloas")
+        };
+        gloas.slot += 2;
+        gloas.proposer_lookahead = lookahead.try_into().unwrap();
+        let slot = state.slot();
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let hash = |n: u8| H256::repeat_byte(n);
+        let block = crate::test_utils::gloas_beacon_block;
+
+        let anchor = block(slot - 2, H256::ZERO, hash(0), hash(1));
+        let anchor_root = anchor.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(ethlambda_storage::backend::InMemoryBackend::default()),
+            1_606_824_023,
+            config,
+            anchor_root,
+            ethlambda_types::checkpoint::Checkpoint {
+                root: anchor_root,
+                slot: slot - 2,
+            },
+            slot - 2,
+        );
+        store
+            .insert_signed_block(anchor_root, anchor)
+            .expect("insert anchor");
+        let parent = block(slot - 1, anchor_root, hash(1), hash(2));
+        let parent_root = parent.message_hash_tree_root();
+        store
+            .insert_signed_block(parent_root, parent)
+            .expect("insert parent");
+        let head = block(slot, parent_root, hash(2), hash(3));
+        let head_root = head.message_hash_tree_root();
+        store
+            .insert_signed_block(head_root, head)
+            .expect("insert head");
+        store
+            .insert_state(head_root, state.clone())
+            .expect("insert head state");
+        store.insert_beacon_block_payload_status(parent_root, slot - 1, parent_verdict);
+        store.insert_beacon_block_payload_status(head_root, slot, head_verdict);
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(head_root))
+            .expect("set head");
+        store.set_head_payload_status(head_root, recorded);
+        (store, state, head_root)
+    }
+
+    /// Attestation data is refused while the head node fork choice picked is
+    /// optimistic (gloas `optimistic-sync.md`): a FULL head reads its own
+    /// payload alone, an EMPTY one the payload its block builds on. So a FULL
+    /// head whose own payload is `SYNCING` is a `503` though its parent's is
+    /// `VALID`, in its own slot too, and one whose own payload is `VALID` is
+    /// answered, with the payload vote, though the verdict on its parent's
+    /// lags.
+    #[tokio::test]
+    async fn attestation_data_reads_the_gloas_head_node() {
+        use PayloadStatusEnum::{Syncing, Valid};
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let cases = [
+            (Valid, Syncing, PayloadStatus::Full, None),
+            (Syncing, Valid, PayloadStatus::Full, Some("1")),
+            (Valid, Syncing, PayloadStatus::Empty, Some("0")),
+            (Syncing, Valid, PayloadStatus::Empty, None),
+        ];
+        for (parent, head, recorded, index) in cases {
+            let case = format!("parent {parent:?}, head {head:?}, {recorded:?}");
+            let (store, state, head_root) = gloas_head_on_parent(parent, head, recorded);
+            let (status, json) = gloas_index(store.clone(), state.slot() + 1).await;
+            let (own_slot, own_json) = gloas_index(store, state.slot()).await;
+            match index {
+                None => {
+                    assert_eq!(status, unavailable, "{case}: {json}");
+                    assert_eq!(json["code"], 503, "{case}");
+                    assert_eq!(own_slot, unavailable, "{case}: {own_json}");
+                }
+                Some(index) => {
+                    assert_eq!(status, StatusCode::OK, "{case}: {json}");
+                    assert_eq!(json["data"]["index"], index, "{case}");
+                    assert_eq!(
+                        json["data"]["beacon_block_root"],
+                        serde_json::json!(head_root),
+                        "{case}"
+                    );
+                    assert_eq!(own_slot, StatusCode::OK, "{case}: {own_json}");
+                    assert_eq!(own_json["data"]["index"], "0", "{case}");
+                }
+            }
+        }
+    }
+
+    /// The computation refuses a vote for a gloas head payload that is not
+    /// `VALID` on its own, whatever the check before it read: that check
+    /// reads the status fork choice recorded, which can be recorded after it
+    /// ran, and with none recorded the computation's walk may still name the
+    /// head FULL.
+    #[test]
+    fn a_vote_for_a_head_payload_that_is_not_valid_is_refused_by_the_computation() {
+        let (store, state, head_root) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Syncing,
+            PayloadStatus::Full,
+        );
+        assert_eq!(
+            attestation_data_for_head(&store, head_root, state.slot() + 1)
+                .map_err(AttestationFlightError::from)
+                .err(),
+            Some(AttestationFlightError::Unavailable(
+                "the head's execution payload has not been validated yet"
+            ))
+        );
+        // Shared through the flight, the refusal stays a `503`.
+        assert!(matches!(
+            ApiError::from(AttestationFlightError::Unavailable("x")),
+            ApiError::ServiceUnavailable("x")
+        ));
+        // A vote for the block alone does not read the payload.
+        assert_eq!(
+            attestation_data_for_head(&store, head_root, state.slot())
+                .map(|data| data.index)
+                .ok(),
+            Some(0)
+        );
+    }
+
+    /// Every duties answer flags the head node fork choice picked: a FULL
+    /// gloas head reads its own payload alone, whichever verdict its parent's
+    /// has.
+    #[tokio::test]
+    async fn every_duties_answer_flags_the_gloas_head_node() {
+        use PayloadStatusEnum::{Syncing, Valid};
+        for (parent, head, optimistic) in [(Valid, Syncing, true), (Syncing, Valid, false)] {
+            let (store, state, _) = gloas_head_on_parent(parent, head, PayloadStatus::Full);
+            let epoch = compute_epoch_at_slot(state.slot());
+            let post = |uri: String| {
+                Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"["0"]"#))
+                    .unwrap()
+            };
+            let requests = [
+                post(format!("/eth/v1/validator/duties/sync/{epoch}")),
+                get_request(format!("/eth/v1/validator/duties/proposer/{epoch}")),
+                get_request(format!("/eth/v2/validator/duties/proposer/{epoch}")),
+                post(format!("/eth/v1/validator/duties/attester/{epoch}")),
+                post(format!("/eth/v1/validator/duties/ptc/{epoch}")),
+            ];
+            for request in requests {
+                let uri = request.uri().to_string();
+                let response = routes()
+                    .merge(crate::beacon::ptc::routes())
+                    .with_state(store.clone())
+                    .layer(Extension(RpcAdmission::default()))
+                    .layer(Extension(SyncStatusController::default()))
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(status, StatusCode::OK, "{uri}: {json}");
+                assert_eq!(
+                    json["execution_optimistic"], optimistic,
+                    "{uri}, parent {parent:?}, head {head:?}"
+                );
+            }
+        }
+    }
+
+    /// The duty and data routes the Beacon API lists `503` for while the node
+    /// is syncing refuse then, and answer once it is synced.
+    #[tokio::test]
+    async fn the_validator_duty_routes_are_a_503_while_syncing() {
+        let (store, state, _) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+            PayloadStatus::Full,
+        );
+        let epoch = compute_epoch_at_slot(state.slot());
+        let slot = state.slot() + 1;
+        let request = |method: &str, uri: String| {
+            let body = if method == "POST" { r#"["0"]"# } else { "" };
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let routes_and_requests = || {
+            [
+                request(
+                    "GET",
+                    format!("/eth/v1/validator/attestation_data?slot={slot}"),
+                ),
+                request("GET", format!("/eth/v1/validator/duties/proposer/{epoch}")),
+                request("POST", format!("/eth/v1/validator/duties/attester/{epoch}")),
+                request("POST", format!("/eth/v1/validator/duties/ptc/{epoch}")),
+            ]
+        };
+        for (sync, expected) in [
+            (SyncStatus::Syncing, StatusCode::SERVICE_UNAVAILABLE),
+            (SyncStatus::Synced, StatusCode::OK),
+        ] {
+            for request in routes_and_requests() {
+                let uri = request.uri().to_string();
+                let response = routes()
+                    .merge(crate::beacon::ptc::routes())
+                    .with_state(store.clone())
+                    .layer(Extension(RpcAdmission::default()))
+                    .layer(Extension(idle_engine()))
+                    .layer(Extension(SyncStatusController::new(sync)))
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(
+                    status,
+                    expected,
+                    "{uri} while {sync:?}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        }
+    }
+
+    /// The Beacon API types these bodies as an array of at least one validator
+    /// index, and the payload committee's as one of distinct indices: a body
+    /// that breaks that is a `400`, never a `200` about nobody or about fewer
+    /// validators than it named, and so is an index the registry does not
+    /// hold. One that keeps to it is answered even when no validator in it has
+    /// a duty, and a syncing node is a `503` whatever the body holds.
+    #[tokio::test]
+    async fn the_index_list_routes_hold_their_bodies_to_the_schema() {
+        const ATTESTER: &str = "duties/attester";
+        const SYNC: &str = "duties/sync";
+        const LIVENESS: &str = "liveness";
+        const PTC: &str = "duties/ptc";
+        let (mut store, state, _) = gloas_head_on_parent(
+            PayloadStatusEnum::Valid,
+            PayloadStatusEnum::Valid,
+            PayloadStatus::Full,
+        );
+        // Liveness is bounded by the store's clock, not the head.
+        let config = store.config();
+        store
+            .set_time_ms(config.genesis_time_ms() + state.slot() * config.slot_duration_ms)
+            .unwrap();
+        let epoch = compute_epoch_at_slot(state.slot());
+        let send = |route: &str, body: &str, sync: SyncStatus| {
+            let request = Request::post(format!("/eth/v1/validator/{route}/{epoch}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_owned()))
+                .unwrap();
+            let app = routes()
+                .merge(crate::beacon::ptc::routes())
+                .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(SyncStatusController::new(sync)));
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        const EMPTY: &str = "no validator indices";
+        const REPEATED: &str = "repeated validator index";
+        const MALFORMED: &str = "invalid validator index";
+        const UNKNOWN: &str = "unknown validator index";
+        let refused = [
+            (ATTESTER, "[]", EMPTY),
+            (SYNC, "[]", EMPTY),
+            (LIVENESS, "[]", EMPTY),
+            (PTC, "[]", EMPTY),
+            (PTC, r#"["0","0"]"#, REPEATED),
+            (PTC, r#"["1","0","1"]"#, REPEATED),
+            (ATTESTER, r#"["x"]"#, MALFORMED),
+            (SYNC, r#"["0","-1"]"#, MALFORMED),
+            (LIVENESS, r#"["18446744073709551616"]"#, MALFORMED),
+            (PTC, r#"["0",""]"#, MALFORMED),
+            (ATTESTER, r#"["+0"]"#, MALFORMED),
+            (PTC, r#"["+1"]"#, MALFORMED),
+            (ATTESTER, r#"["999999"]"#, UNKNOWN),
+            (SYNC, r#"["0","999999"]"#, UNKNOWN),
+            (LIVENESS, r#"["999999"]"#, UNKNOWN),
+            (PTC, r#"["999999"]"#, UNKNOWN),
+        ];
+        // Every row is judged before the test fails, so a failure names each
+        // route that takes a body it must not.
+        let mut taken = Vec::new();
+        for (route, body, reason) in refused {
+            let (status, json) = send(route, body, SyncStatus::Synced).await;
+            let message = json["message"].as_str().unwrap_or_default();
+            if status != StatusCode::BAD_REQUEST || !message.contains(reason) {
+                taken.push(format!("{route} {body}: {status} {json}"));
+            }
+        }
+        assert!(taken.is_empty(), "{taken:#?}");
+
+        for route in [ATTESTER, SYNC, LIVENESS, PTC] {
+            for body in [r#"["0"]"#, r#"["0","1"]"#] {
+                let (status, json) = send(route, body, SyncStatus::Synced).await;
+                assert_eq!(status, StatusCode::OK, "{route} {body}: {json}");
+                assert!(json["data"].is_array(), "{route} {body}: {json}");
+            }
+            for body in ["[]", r#"["0"]"#, r#"["0","0"]"#] {
+                let (status, json) = send(route, body, SyncStatus::Syncing).await;
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{route} {body}: {json}"
+                );
+            }
+        }
+
+        // No duty is an empty answer, not a refusal: a validator of the
+        // registry outside the sync committee has none there.
+        let (status, json) = send(SYNC, r#"["0"]"#, SyncStatus::Synced).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"], serde_json::json!([]));
     }
 
     // --- the largest values --------------------------------------------------
@@ -3200,6 +4653,7 @@ mod tests {
             let uri = request.uri().to_string();
             let response = routes()
                 .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
                 .layer(Extension(SyncStatusController::default()))
                 .layer(Extension(idle_engine()))
                 .oneshot(request)
@@ -3221,6 +4675,8 @@ mod tests {
             let request = get_request(format!("/eth/v1/validator/attestation_data{query}"));
             let response = routes()
                 .with_state(store.clone())
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(SyncStatusController::default()))
                 .layer(Extension(idle_engine()))
                 .oneshot(request)
                 .await
@@ -3277,7 +4733,10 @@ mod tests {
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::json!(indices).to_string()))
                 .unwrap();
-            let app = routes().with_state(store).layer(Extension(sync_status));
+            let app = routes()
+                .with_state(store)
+                .layer(Extension(RpcAdmission::default()))
+                .layer(Extension(sync_status));
             let response = app.oneshot(request).await.unwrap();
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -3346,6 +4805,7 @@ mod tests {
                 .unwrap();
             let app = routes()
                 .with_state(store)
+                .layer(Extension(RpcAdmission::default()))
                 .layer(Extension(SyncStatusController::default()));
             let response = app.oneshot(request).await.unwrap();
             let status = response.status();
@@ -3572,6 +5032,82 @@ mod tests {
         assert_eq!(jobs_full.jobs.available(), 0, "jobs stayed full throughout");
     }
 
+    /// A duty request's state advance goes through the store's checkpoint
+    /// single flight: with the advancement of `(epoch, head_root)` under way
+    /// (a gossip check's here, held open), [`state_for_epoch`] joins it,
+    /// waits for it and answers with its state rather than running
+    /// `process_slots` beside it. The advancement is held until the store
+    /// counts the request inside it, or the request has answered, so the
+    /// outcome does not depend on timing: one that advanced on its own
+    /// answers before the advancement it should share ends, with a state of
+    /// its own.
+    #[test]
+    fn a_duty_state_advance_joins_the_stores_single_flight() {
+        use std::sync::atomic::AtomicBool;
+        let state = fulu_state();
+        let epoch = compute_epoch_at_slot(state.slot()) + 1;
+        let (store, head_root) = beacon_store_at(state);
+        let key = CacheKey::CheckpointState {
+            epoch,
+            root: head_root,
+        };
+        // A state of its own behind its own `Arc`, told apart by pointer.
+        let shared = Arc::new(BeaconState::Lean(
+            ethlambda_types::state::State::from_genesis(0, vec![]),
+        ));
+        let entered = AtomicBool::new(false);
+        let released = AtomicBool::new(false);
+        // Released on every way out of the scope, a failed assertion
+        // included, so the held advancement never keeps the scope waiting.
+        struct ReleaseOnDrop<'a>(&'a AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let (led, answered) = std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(&released);
+            let leader = scope.spawn(|| {
+                store.advance_checkpoint_state(key, || {
+                    entered.store(true, Ordering::SeqCst);
+                    while !released.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Some(Arc::clone(&shared))
+                })
+            });
+            wait_until("the advancement never started", &|| {
+                entered.load(Ordering::SeqCst)
+            });
+            let duty = scope.spawn(|| state_for_epoch(&store, head_root, epoch));
+            wait_until("the request neither joined nor answered", &|| {
+                store.checkpoint_advance_callers(key) >= 2 || duty.is_finished()
+            });
+            assert!(
+                !duty.is_finished(),
+                "the request waits for the advancement under way"
+            );
+            released.store(true, Ordering::SeqCst);
+            (leader.join().unwrap(), duty.join().unwrap())
+        });
+
+        let led = led.expect("the held advancement gives its state");
+        let answered = answered.expect("the request is answered");
+        assert!(Arc::ptr_eq(&led, &shared));
+        assert!(
+            Arc::ptr_eq(&answered, &shared),
+            "with the shared advancement's state"
+        );
+    }
+
     // --- liveness --------------------------------------------------------
 
     mod liveness {
@@ -3628,10 +5164,10 @@ mod tests {
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::json!(indices).to_string()))
                 .unwrap();
-            let mut app = routes().with_state(store).layer(Extension(sync_status));
-            if let Some(admission) = admission {
-                app = app.layer(Extension(admission));
-            }
+            let app = routes()
+                .with_state(store)
+                .layer(Extension(admission.unwrap_or_default()))
+                .layer(Extension(sync_status));
             let response = app.oneshot(request).await.unwrap();
             let status = response.status();
             let body = response.into_body().collect().await.unwrap().to_bytes();

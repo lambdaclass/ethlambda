@@ -1,0 +1,16 @@
+# Planted bug: GET /eth/v1/beacon/proposer_preferences reads its slot filter with Rust's u64 parser, which takes a leading +, so slot=%2BN (a + once decoded) is answered rather than refused with a 400
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::each_filter_is_named_once_and_slot_is_unsigned
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index 03dab936..98b67b4e 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -131,7 +131,7 @@ async fn get_proposer_preferences(
+         Ok(encoding) => encoding,
+         Err(err) => return err.into_response(),
+     };
+-    let slot = match query_u64(&pairs, "slot") {
++    let slot = match query_scalar(&pairs, "slot").and_then(|value| value.map(str::parse::<u64>).transpose().map_err(|_| ApiError::BadRequest("invalid slot"))) {
+         Ok(slot) => slot,
+         Err(err) => return err.into_response(),
+     };

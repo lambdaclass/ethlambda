@@ -1,0 +1,15 @@
+# Planted bug: another request's submission no peer has yet counts as a cover, so a contribution it covers succeeds
+# Invariant: API-006
+# Expect: beacon::sync_committee::tests::a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it
+diff --git a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+--- a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
++++ b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+@@ -759,7 +759,7 @@ impl SyncCommitteePool {
+                     && data.subcommittee_index == contribution.subcommittee_index
+                     && !admitted.contains(held)
+             });
+-        self.seen_contributions.covered_except(signed, unbroadcast)
++        self.seen_contributions.covered_except(signed, unbroadcast.take(0))
+     }
+ 
+     /// [`Self::holds_unbroadcast_message`] for a contribution.

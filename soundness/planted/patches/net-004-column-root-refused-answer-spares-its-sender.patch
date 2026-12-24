@@ -1,0 +1,16 @@
+# Planted bug: a refused column by-root answer settles as an empty one, so its sender stays in the lookup
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..2af3e7b1 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4997,7 +4997,7 @@ fn take_combined_column_answer(
+         Ok(shares) => shares,
+         Err(reason) => {
+             debug!(%peer, blocks, received, %reason, "Refusing a DataColumnsByRoot answer");
+-            return fail_column_request(server, asked);
++            vec![Vec::new(); blocks]
+         }
+     };
+ 

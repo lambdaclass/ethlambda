@@ -1,0 +1,23 @@
+# Planted bug: POST /eth/v1/validator/beacon_committee_subscriptions takes an entry naming a validator the head state's registry does not hold, so an unknown aggregator's entry joins its subnet and the known entries beside it are recorded
+# Invariant: API-007
+# Expect: beacon::validator::tests::an_unknown_subscription_index_refuses_the_whole_request
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..f5ebf79a 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -669,15 +669,6 @@ async fn post_committee_subscriptions(
+         Err(err) => return err.into_response(),
+     };
+     let known = state.validator_count();
+-    if let Some(index) = subscriptions
+-        .iter()
+-        .position(|entry| !is_registered(entry.validator_index, known))
+-    {
+-        return ApiError::BadRequestDetail(format!(
+-            "subscription {index} names a validator the head state's registry does not hold"
+-        ))
+-        .into_response();
+-    }
+     record_attached(
+         &store,
+         attached,

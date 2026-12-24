@@ -1,0 +1,19 @@
+# Planted bug: DELETE /eth/v1/remotekeys reads its body through axum::Json again, which skips a member the request does not define without checking it is UTF-8, so such a request deletes its keys
+# Invariant: API-006
+# Expect: http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole
+diff --git a/crates/validator/src/http_api/remotekeys.rs b/crates/validator/src/http_api/remotekeys.rs
+index 96166ee2..f69a287b 100644
+--- a/crates/validator/src/http_api/remotekeys.rs
++++ b/crates/validator/src/http_api/remotekeys.rs
+@@ -530,9 +530,9 @@ fn prepare_import(
+ /// status.
+ pub async fn delete(
+     State(context): State<KeymanagerContext>,
+-    body: Result<Utf8Json<DeletePubkeysRequest>, Utf8JsonRejection>,
++    body: Result<Json<DeletePubkeysRequest>, axum::extract::rejection::JsonRejection>,
+ ) -> Result<Json<StatusResponse>, ApiError> {
+-    let Utf8Json(request) = body?;
++    let Json(request) = body?;
+     // Checked before the lock is taken or any key is touched, as
+     // `DELETE /eth/v1/keystores` checks its own: a malformed key refuses the
+     // whole request rather than leaving the well-formed ones deleted.

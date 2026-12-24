@@ -1,0 +1,17 @@
+# Planted bug: a lookup none of whose requests went out stays, holding its block with nothing to end it
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_lookup_none_of_whose_requests_went_out_ends
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..bc91c591 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2301,9 +2301,6 @@ fn take_back_unsent_asks(
+         if beyond_custody.contains(&(peer, ask.lookup)) {
+             pending.asked_beyond_custody = false;
+         }
+-        if pending.asked.is_empty() {
+-            retire_column_lookup(server, ask.block_root, Retirement::NotSent);
+-        }
+     }
+ }
+ 

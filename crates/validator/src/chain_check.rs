@@ -761,8 +761,17 @@ mod tests {
         }
     }
 
+    /// Mainnet before it scheduled gloas, and with it its gas limit schedule:
+    /// these tests start from a client and nodes that do not know the fork
+    /// yet and schedule it on top, per test.
+    fn pre_gloas_mainnet() -> Config {
+        let mut config = Config::mainnet().with_fork_epoch(ForkName::Gloas, FAR_FUTURE_EPOCH);
+        config.gas_limit_schedule = GasLimitSchedule::default();
+        config
+    }
+
     fn mainnet() -> ChainId {
-        chain(Config::mainnet())
+        chain(pre_gloas_mainnet())
     }
 
     /// A current epoch after every mainnet fork up to fulu, before gloas.
@@ -799,7 +808,7 @@ mod tests {
 
     #[test]
     fn a_different_slot_duration_or_genesis_version_is_named() {
-        let mut config = Config::mainnet();
+        let mut config = pre_gloas_mainnet();
         config.slot_duration_ms = 6_000;
         let difference = first_chain_difference(&mainnet(), &chain(config), NOW).expect("differs");
         assert!(
@@ -807,7 +816,7 @@ mod tests {
             "got {difference}"
         );
 
-        let config = Config::mainnet().with_fork_version(ForkName::Phase0, [9, 9, 9, 9]);
+        let config = pre_gloas_mainnet().with_fork_version(ForkName::Phase0, [9, 9, 9, 9]);
         let difference = first_chain_difference(&mainnet(), &chain(config), NOW).expect("differs");
         assert!(
             difference.starts_with("GENESIS_FORK_VERSION"),
@@ -817,15 +826,15 @@ mod tests {
 
     #[test]
     fn a_moved_active_fork_is_a_difference_in_epoch_or_version() {
-        let epoch = Config::mainnet().fork_epoch(ForkName::Electra);
-        let moved = Config::mainnet().with_fork_epoch(ForkName::Electra, epoch + 1);
+        let epoch = pre_gloas_mainnet().fork_epoch(ForkName::Electra);
+        let moved = pre_gloas_mainnet().with_fork_epoch(ForkName::Electra, epoch + 1);
         let difference = first_chain_difference(&mainnet(), &chain(moved), NOW).expect("differs");
         assert!(
             difference.starts_with("ELECTRA_FORK_EPOCH"),
             "got {difference}"
         );
 
-        let reversioned = Config::mainnet().with_fork_version(ForkName::Electra, [1, 2, 3, 4]);
+        let reversioned = pre_gloas_mainnet().with_fork_version(ForkName::Electra, [1, 2, 3, 4]);
         let difference =
             first_chain_difference(&mainnet(), &chain(reversioned), NOW).expect("differs");
         assert!(
@@ -836,12 +845,12 @@ mod tests {
 
     #[test]
     fn a_fork_in_the_future_under_both_schedules_may_differ() {
-        let scheduled = Config::mainnet().with_fork_epoch(ForkName::Gloas, NOW + 100);
+        let scheduled = pre_gloas_mainnet().with_fork_epoch(ForkName::Gloas, NOW + 100);
         assert_eq!(
             first_chain_difference(&mainnet(), &chain(scheduled.clone()), NOW),
             None
         );
-        let later = Config::mainnet().with_fork_epoch(ForkName::Gloas, NOW + 200);
+        let later = pre_gloas_mainnet().with_fork_epoch(ForkName::Gloas, NOW + 200);
         assert_eq!(
             first_chain_difference(&chain(scheduled), &chain(later), NOW),
             None
@@ -852,7 +861,7 @@ mod tests {
     /// node still holding it as unscheduled is the one that was not upgraded.
     #[test]
     fn a_fork_that_has_arrived_must_be_on_both_schedules() {
-        let scheduled = Config::mainnet().with_fork_epoch(ForkName::Gloas, NOW + 100);
+        let scheduled = pre_gloas_mainnet().with_fork_epoch(ForkName::Gloas, NOW + 100);
         let difference = first_chain_difference(&chain(scheduled.clone()), &mainnet(), NOW + 100)
             .expect("differs");
         assert!(
@@ -869,7 +878,7 @@ mod tests {
     }
 
     fn with_gloas(epoch: Epoch, version: Version) -> Config {
-        Config::mainnet()
+        pre_gloas_mainnet()
             .with_fork_epoch(ForkName::Gloas, epoch)
             .with_fork_version(ForkName::Gloas, version)
     }
@@ -882,7 +891,7 @@ mod tests {
 
     #[test]
     fn a_newly_scheduled_fork_is_taken_from_the_nodes() {
-        let current = Config::mainnet();
+        let current = pre_gloas_mainnet();
         let nodes = [(0, with_gloas(NOW + 100, [8, 0, 0, 0]))];
         let merge = merge(&current, &nodes, NOW);
 
@@ -910,9 +919,9 @@ mod tests {
     /// refused once its epoch arrived.
     #[test]
     fn a_fork_only_some_nodes_schedule_is_not_taken() {
-        let current = Config::mainnet();
+        let current = pre_gloas_mainnet();
         let nodes = [
-            (0, Config::mainnet()),
+            (0, pre_gloas_mainnet()),
             (1, with_gloas(NOW + 100, [7, 0, 0, 0])),
             (2, with_gloas(NOW + 300, [7, 0, 0, 0])),
         ];
@@ -940,7 +949,7 @@ mod tests {
     /// do not agree, so neither version is taken.
     #[test]
     fn nodes_scheduling_a_fork_differently_hold_it_off() {
-        let current = Config::mainnet();
+        let current = pre_gloas_mainnet();
         let nodes = [
             (0, with_gloas(NOW + 100, [7, 0, 0, 0])),
             (1, with_gloas(NOW + 100, [8, 0, 0, 0])),
@@ -953,7 +962,7 @@ mod tests {
     /// Every node with a say scheduling the fork alike is what takes it.
     #[test]
     fn a_fork_every_node_schedules_alike_is_taken() {
-        let current = Config::mainnet();
+        let current = pre_gloas_mainnet();
         let upgraded = with_gloas(NOW + 100, [7, 0, 0, 0]);
         let nodes = [(0, upgraded.clone()), (1, upgraded)];
         let merge = merge(&current, &nodes, NOW);
@@ -965,9 +974,9 @@ mod tests {
     /// upgrade, say) does not hold a fork off with what it served before.
     #[test]
     fn a_node_without_a_say_does_not_hold_a_fork_off() {
-        let current = Config::mainnet();
+        let current = pre_gloas_mainnet();
         let nodes = [
-            (0, Config::mainnet()),
+            (0, pre_gloas_mainnet()),
             (1, with_gloas(NOW + 100, [7, 0, 0, 0])),
         ];
         let merge = merge_schedule(&current, &nodes, &[1], NOW);
@@ -979,34 +988,34 @@ mod tests {
     fn a_fork_that_is_not_in_the_future_is_never_moved() {
         // Fulu is active in the client's schedule; a node reporting another
         // epoch for it has no say here (it is incompatible by the check).
-        let current = Config::mainnet();
-        let moved = Config::mainnet().with_fork_epoch(ForkName::Fulu, NOW + 5);
+        let current = pre_gloas_mainnet();
+        let moved = pre_gloas_mainnet().with_fork_epoch(ForkName::Fulu, NOW + 5);
         let merge = merge(&current, &[(0, moved)], NOW);
         assert_eq!(merge.config, current);
     }
 
     #[test]
     fn a_fork_every_node_leaves_unscheduled_stays_as_it_is() {
-        let current = Config::mainnet();
-        let mut node = Config::mainnet();
+        let current = pre_gloas_mainnet();
+        let mut node = pre_gloas_mainnet();
         node.gloas_fork_version = [9, 9, 9, 9];
-        let merge = merge(&current, &[(0, node), (1, Config::mainnet())], NOW);
+        let merge = merge(&current, &[(0, node), (1, pre_gloas_mainnet())], NOW);
         assert_eq!(merge.config, current);
         assert!(merge.disagreements.is_empty());
     }
 
     #[test]
     fn the_duty_offsets_follow_the_first_node() {
-        let current = Config::mainnet();
-        let mut upgraded = Config::mainnet();
+        let current = pre_gloas_mainnet();
+        let mut upgraded = pre_gloas_mainnet();
         upgraded.attestation_due_bps_gloas = 2_000;
-        let merge = merge(&current, &[(0, upgraded), (1, Config::mainnet())], NOW);
+        let merge = merge(&current, &[(0, upgraded), (1, pre_gloas_mainnet())], NOW);
         assert_eq!(merge.config.attestation_due_bps_gloas, 2_000);
         assert_eq!(merge.changes.len(), 1, "got {:?}", merge.changes);
     }
 
     fn with_gas_limit_schedule(epoch: Epoch, gas_limit: u64) -> Config {
-        let mut config = Config::mainnet();
+        let mut config = pre_gloas_mainnet();
         config.gas_limit_schedule =
             vec![ethlambda_types::beacon::config::GasLimitScheduleEntry { epoch, gas_limit }]
                 .into();
@@ -1020,7 +1029,7 @@ mod tests {
     /// the key cannot erase a schedule another one serves.
     #[test]
     fn the_gas_limit_schedule_follows_the_first_node() {
-        let current = Config::mainnet();
+        let current = pre_gloas_mainnet();
         let served = with_gas_limit_schedule(NOW + 10, 200_000_000);
         let taken = merge(&current, &[(0, served.clone()), (1, current.clone())], NOW);
         assert_eq!(taken.config.gas_limit_schedule, served.gas_limit_schedule);
@@ -1101,7 +1110,7 @@ mod tests {
     #[test]
     fn an_adopted_fork_is_never_unscheduled() {
         let current = with_gloas(NOW + 10, [8, 0, 0, 0]);
-        let merge = merge(&current, &[(1, Config::mainnet())], NOW);
+        let merge = merge(&current, &[(1, pre_gloas_mainnet())], NOW);
         assert_eq!(merge.config, current);
         assert!(merge.changes.is_empty(), "got {:?}", merge.changes);
         assert_eq!(merge.disagreements.len(), 1, "the node without it");
@@ -1130,7 +1139,7 @@ mod tests {
         let current = with_gloas(NOW + 10, [8, 0, 0, 0]);
         let nodes = [
             (0, with_gloas(NOW + 100, [8, 0, 0, 0])),
-            (1, Config::mainnet()),
+            (1, pre_gloas_mainnet()),
             (2, with_gloas(NOW + 100, [8, 0, 0, 0])),
         ];
         let merge = merge(&current, &nodes, NOW);
@@ -1143,7 +1152,7 @@ mod tests {
     /// scheduled fulu.
     #[test]
     fn a_merge_that_puts_forks_out_of_order_is_refused() {
-        let current = Config::mainnet()
+        let current = pre_gloas_mainnet()
             .with_fork_epoch(ForkName::Fulu, NOW + 100)
             .with_fork_epoch(ForkName::Gloas, NOW + 200);
         let early_gloas = current.clone().with_fork_epoch(ForkName::Gloas, NOW + 50);
@@ -1165,8 +1174,8 @@ mod tests {
     /// fork: a moved fork is a schedule change the nodes may be ahead of.
     #[test]
     fn the_identity_leaves_the_forks_out() {
-        let epoch = Config::mainnet().fork_epoch(ForkName::Electra);
-        let moved = Config::mainnet().with_fork_epoch(ForkName::Electra, epoch + 1);
+        let epoch = pre_gloas_mainnet().fork_epoch(ForkName::Electra);
+        let moved = pre_gloas_mainnet().with_fork_epoch(ForkName::Electra, epoch + 1);
         assert_eq!(first_identity_difference(&mainnet(), &chain(moved)), None);
 
         let mut other = mainnet();
@@ -1177,7 +1186,7 @@ mod tests {
             "got {difference}"
         );
 
-        let config = Config::mainnet().with_fork_version(ForkName::Phase0, [9, 9, 9, 9]);
+        let config = pre_gloas_mainnet().with_fork_version(ForkName::Phase0, [9, 9, 9, 9]);
         let difference = first_identity_difference(&mainnet(), &chain(config)).expect("differs");
         assert!(
             difference.starts_with("GENESIS_FORK_VERSION"),
@@ -1192,7 +1201,7 @@ mod tests {
 
         // The nodes not upgraded yet, or this binary older than the network's
         // schedule: either way both values are named.
-        let differences = schedule_differences(&Config::mainnet(), &network);
+        let differences = schedule_differences(&pre_gloas_mainnet(), &network);
         assert_eq!(differences.len(), 1, "got {differences:?}");
         assert!(
             differences[0].starts_with("GLOAS_FORK_EPOCH")
@@ -1214,9 +1223,9 @@ mod tests {
     /// both leave the fork out agree whatever it holds.
     #[test]
     fn an_unscheduled_forks_version_is_no_schedule_difference() {
-        let mut placeholder = Config::mainnet();
+        let mut placeholder = pre_gloas_mainnet();
         placeholder.gloas_fork_version = [9, 9, 9, 9];
-        assert!(schedule_differences(&placeholder, &Config::mainnet()).is_empty());
+        assert!(schedule_differences(&placeholder, &pre_gloas_mainnet()).is_empty());
     }
 
     // The checks through the fallback, against scripted mock nodes.
@@ -1235,9 +1244,9 @@ mod tests {
         }
     }
 
-    /// A node on mainnet's schedule and `genesis()`'s chain.
+    /// A node on pre-gloas mainnet's schedule and `genesis()`'s chain.
     fn node() -> MockBeaconNode {
-        let mut node = MockBeaconNode::new();
+        let mut node = MockBeaconNode::new().with_spec(pre_gloas_mainnet());
         node.genesis = Some(genesis());
         node
     }
@@ -1252,7 +1261,7 @@ mod tests {
     }
 
     fn context_and_clock() -> (Arc<SigningContext>, SlotClock) {
-        let shared = SharedConfig::new(Config::mainnet());
+        let shared = SharedConfig::new(pre_gloas_mainnet());
         let context = Arc::new(SigningContext::with_shared(
             shared.clone(),
             genesis().genesis_validators_root,
@@ -1261,7 +1270,7 @@ mod tests {
         (context, clock)
     }
 
-    /// Proposer settings on `Config::mainnet()`'s empty gas limit schedule,
+    /// Proposer settings on `pre_gloas_mainnet()`'s empty gas limit schedule,
     /// as startup leaves them for `context_and_clock()`'s configuration.
     fn settings() -> ProposerSettings {
         ProposerSettings::new(ethlambda_types::beacon::primitives::Bytes32::ZERO, None)
@@ -1293,7 +1302,7 @@ mod tests {
         let (context, _) = context_and_clock();
         // Both nodes now claim another chain.
         for node in fallback.nodes() {
-            node.set_spec(Config::mainnet().with_fork_version(ForkName::Phase0, [5, 5, 5, 5]));
+            node.set_spec(pre_gloas_mainnet().with_fork_version(ForkName::Phase0, [5, 5, 5, 5]));
         }
         check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
 
@@ -1313,7 +1322,7 @@ mod tests {
             name: "testnet".to_string(),
             chain: ChainId {
                 genesis: genesis(),
-                config: Config::mainnet(),
+                config: pre_gloas_mainnet(),
             },
         }
     }
@@ -1376,7 +1385,7 @@ mod tests {
     async fn the_named_networks_schedule_does_not_pick_the_reference() {
         let network = named_network();
         let gloas_at = network.chain.config.fork_epoch(ForkName::Gloas);
-        let moved = Config::mainnet().with_fork_epoch(ForkName::Gloas, NOW + 10);
+        let moved = pre_gloas_mainnet().with_fork_epoch(ForkName::Gloas, NOW + 10);
         assert_ne!(moved.fork_epoch(ForkName::Gloas), gloas_at);
 
         let fallback = FallbackBeaconNode::new(vec![node().with_spec(moved), node()]);
@@ -1559,7 +1568,7 @@ mod tests {
 
         let chain = fallback.establish(|_| Ok(NOW)).await.expect("answers");
 
-        assert_eq!(chain.config, Config::mainnet());
+        assert_eq!(chain.config, pre_gloas_mainnet());
 
         let answers = fallback
             .check_nodes(|| chain.clone(), || gloas_epoch, |_| {})
@@ -1622,7 +1631,7 @@ mod tests {
         check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
 
         assert!(!clock.is_gloas(gloas_epoch * slots_per_epoch()));
-        assert_eq!(*context.config(), Config::mainnet());
+        assert_eq!(*context.config(), pre_gloas_mainnet());
     }
 
     /// The same for a fork the client already has: one node postponing it
@@ -1698,7 +1707,7 @@ mod tests {
     #[tokio::test]
     async fn the_duty_offsets_do_not_move_when_the_first_node_misses_a_round() {
         let (context, _) = context_and_clock();
-        let mut other = Config::mainnet();
+        let mut other = pre_gloas_mainnet();
         other.attestation_due_bps_gloas = 2_000;
         let fallback = established(vec![node(), node().with_spec(other)]).await;
         fallback.nodes()[0]
@@ -1709,7 +1718,7 @@ mod tests {
 
         check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
 
-        assert_eq!(*context.config(), Config::mainnet());
+        assert_eq!(*context.config(), pre_gloas_mainnet());
     }
 
     /// A node that stops answering does not hold a fork at the epoch it last
@@ -1915,13 +1924,13 @@ mod tests {
     async fn a_node_moving_an_active_fork_is_incompatible_and_the_schedule_stays() {
         let (context, _) = context_and_clock();
         let fallback = established(vec![node()]).await;
-        let electra = Config::mainnet().fork_epoch(ForkName::Electra);
+        let electra = pre_gloas_mainnet().fork_epoch(ForkName::Electra);
         fallback.nodes()[0]
-            .set_spec(Config::mainnet().with_fork_epoch(ForkName::Electra, electra + 1));
+            .set_spec(pre_gloas_mainnet().with_fork_epoch(ForkName::Electra, electra + 1));
 
         check_once(&fallback, genesis(), &context, &settings(), || NOW, true).await;
 
-        assert_eq!(*context.config(), Config::mainnet());
+        assert_eq!(*context.config(), pre_gloas_mainnet());
         let err = fallback
             .attester_duties(3, &[])
             .await

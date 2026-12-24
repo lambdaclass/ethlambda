@@ -17,7 +17,6 @@
 - [Beacon Chain State Transition](./beacon_stf.md)
 - [The mainnet wire](./beacon_wire.md)
 - [The execution layer pairing](./beacon_engine.md)
-- [Embedded ethrex](./ethrex.md)
 
 # Operations
 
@@ -33,6 +32,7 @@
 
 # Development
 
+- [Development Guide](./development.md)
 - [Benchmarking](./benchmarking.md)
 - [Era Replay](./era_replay.md)
 - [Spec Deviations](./spec_deviations.md)

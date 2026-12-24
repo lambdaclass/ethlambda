@@ -1,0 +1,16 @@
+# Planted bug: An Accept media range whose q is malformed or out of range weighs 1, so application/json;q=abc or q=2 is read as full acceptance rather than a refusal
+# Invariant: API-007
+# Expect: shared::content::tests::a_malformed_weight_refuses_its_range
+diff --git a/crates/net/rpc/src/shared/content.rs b/crates/net/rpc/src/shared/content.rs
+index 6a86f62c..aa2c93cf 100644
+--- a/crates/net/rpc/src/shared/content.rs
++++ b/crates/net/rpc/src/shared/content.rs
+@@ -133,7 +133,7 @@ fn acceptances(accept: &str) -> (Acceptance, Acceptance) {
+                         .strip_prefix("q=")
+                         .or_else(|| parameter.strip_prefix("Q="))
+                         .and_then(parse_qvalue)
+-                        .unwrap_or(0.0)
++                        .unwrap_or(1.0)
+                 })
+         };
+         json.consider(&media, "application/json", weight, position);

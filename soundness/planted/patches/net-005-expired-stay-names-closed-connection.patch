@@ -1,0 +1,20 @@
+# Planted bug: a request that waited too long names the first connection of its stay though it has closed, so its failure reads as an earlier stay's
+# Invariant: NET-005
+# Expect: swarm_adapter::tests::a_request_that_waited_too_long_names_a_connection_still_open
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index b051ce4e..f59e525f 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -1438,10 +1438,8 @@ pub(crate) fn waited_too_long(
+     stay: Option<&[ConnectionId]>,
+     live: &LiveConnections,
+ ) -> OutboundEnd {
+-    let connection_id = stay.and_then(|connections| {
+-        let open = connections.iter().find(|c| live.0.contains(c));
+-        open.or_else(|| connections.first()).copied()
+-    });
++    let _ = live;
++    let connection_id = stay.and_then(|connections| connections.first().copied());
+     not_sent(peer, connection_id, request_id, OutboundFailure::Timeout)
+ }
+ 

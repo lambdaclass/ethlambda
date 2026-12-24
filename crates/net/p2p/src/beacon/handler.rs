@@ -33,21 +33,18 @@ use crate::req_resp::Request;
 /// Derived from `store`: `head_root`/`head_slot` come from
 /// [`Store::beacon_head`], `finalized_root`/`finalized_epoch` from
 /// [`Store::beacon_finalized_checkpoint`], and (on v2) `earliest_available_slot`
-/// from [`Store::latest_finalized`]'s own slot rather than
-/// `finalized_epoch * SLOTS_PER_EPOCH`: this node anchors at a checkpoint and
-/// keeps only the unfinalized window above it, so the epoch's first slot is
-/// not necessarily a slot it holds, while the anchor checkpoint written by
-/// [`Store::init_beacon`] and only ever advanced forward by finality is
-/// exactly the oldest block this directory can still produce. Naming that
-/// slot is what tells a peer not to ask this node for anything older; naming
-/// zero would claim genesis is in reach.
+/// from [`earliest_available_slot`]: the oldest block this directory can
+/// still serve, its anchor block, rather than genesis or the finalized
+/// epoch's first slot, or a later slot while its columns do not yet reach
+/// back across the retention window. Naming that slot is what tells a peer
+/// not to ask this node for anything older; naming zero would claim genesis
+/// is in reach.
 ///
-/// [`Store::beacon_head`] answers `None` in one window: between
-/// [`Store::init_beacon`] seeding `KEY_HEAD` with the anchor root and the
-/// beacon fork choice's own `get_forkchoice_store` inserting the block that
-/// root names. There is no chain to derive anything from yet in that window,
-/// so every field but the fork digest falls back to zero, which stays honest
-/// for it: lighthouse's relevance check explicitly exempts a zero
+/// [`Store::beacon_head`] answers `None` for a store whose head names no
+/// stored block, as [`Store::init_beacon`] alone leaves one (a node's anchor
+/// block is written in the batch that seeds `KEY_HEAD`). There is no chain to
+/// derive anything from then, so every field but the fork digest falls back
+/// to zero, which stays honest: lighthouse's relevance check exempts a zero
 /// `finalized_root` from its finalized-root comparison, reading it as "this
 /// peer is syncing" rather than as a conflicting chain, so a zero Status keeps
 /// the connection instead of earning an `IrrelevantPeer` disconnect.
@@ -112,12 +109,16 @@ pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
 ///
 /// - Every custodied column held across the whole column retention window
 ///   ([`column_availability_floor`] at or before the window's first slot):
-///   the earliest block this directory holds, its anchor (nothing below it
-///   was ever written, and blocks above it are never pruned). Pruning columns
-///   that have left the window, which moves the column floor, does not move
-///   this.
+///   the earliest block this directory holds, its anchor block (nothing
+///   below it was ever written, and blocks above it are never pruned), the
+///   slot `BeaconBlocksByRange` serves from ([`earliest_servable_block_slot`]).
+///   That is below the anchor state's slot when the checkpoint's own slot was
+///   empty. Pruning columns that have left the window, which moves the column
+///   floor, does not move this.
 /// - Otherwise (a node anchored inside the window, or whose custody set grew
-///   inside it): the column floor.
+///   inside it): the column floor, which starts at the anchor state's slot
+///   whatever block sits below it, since nothing backfills columns below the
+///   checkpoint.
 ///
 /// The sidecar half of the rule also names the blob retention window. This
 /// node serves no blob sidecars, so only the column window is weighed.
@@ -132,9 +133,36 @@ pub fn earliest_available_slot_at(store: &Store, wire: &BeaconWire, current_slot
         store.anchor_slot().max(wire.custody_since_slot)
     });
     if columns_from <= column_retention_start(&wire.config, current_slot) {
-        store.anchor_slot()
+        earliest_servable_block_slot(store)
     } else {
         columns_from
+    }
+}
+
+/// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
+/// slot the canonical index names, which is the anchor block's.
+///
+/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot
+/// was empty the anchor block sits below it, held and indexed at its own
+/// slot, and a window starting there can be served. Never above the anchor
+/// slot either: an index with no row yet, or none at the anchor block (a
+/// directory indexed before the anchor's row was written), is served from
+/// the anchor slot on, as before.
+///
+/// Also what `Status` v2 advertises once its columns cover the retention
+/// window ([`earliest_available_slot_at`]), so the slot a peer reads off
+/// `Status` is the one this node serves blocks from.
+pub fn earliest_servable_block_slot(store: &Store) -> u64 {
+    let anchor_slot = store.anchor_slot();
+    match store.earliest_canonical_block_slot() {
+        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
+        Err(err) => {
+            warn!(
+                ?err,
+                anchor_slot, "Failed to read the earliest canonical block slot"
+            );
+            anchor_slot
+        }
     }
 }
 
@@ -235,7 +263,8 @@ pub(crate) fn status_protocol(version: StatusVersion) -> ReqRespProtocol {
 /// until one asks.
 ///
 /// `custody_group_count` is [`BeaconWire::custody_group_count`]: the count the
-/// ENR's `cgc` carries, unless validator custody has raised it since startup.
+/// ENR's `cgc` carries too. When validator custody raises it at runtime,
+/// `validator_custody::publish_enr_custody` republishes the record with it.
 /// It used to be `CUSTODY_REQUIREMENT` whatever `--custody-group-count` said,
 /// so a node started with a higher count told peers two different numbers.
 /// It never overstates what the node holds: `sampling_size` makes what it
@@ -460,11 +489,12 @@ pub async fn retry_status_on_other_version(server: &mut P2PServer, peer_id: Peer
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::beacon::{constants, topics};
     use ethlambda_storage::backend::InMemoryBackend;
-    use ethlambda_storage::{StorageBackend, Table};
+    use ethlambda_storage::{StorageBackend, StorageReadView, StorageWriteBatch, Table};
     use ethlambda_types::beacon::config::Config;
     use ethlambda_types::beacon::containers::{SignedBeaconBlock, phase0};
     use ethlambda_types::beacon::fork::ForkName;
@@ -500,13 +530,18 @@ mod tests {
         }
     }
 
-    /// A beacon store past `Store::init_beacon` but before the beacon fork
-    /// choice's `get_forkchoice_store` has inserted the anchor block: `KEY_HEAD`
-    /// names a root no block row exists for, so `Store::beacon_head` answers
-    /// `None`.
+    /// A beacon store `Store::init_beacon` built, with no anchor block
+    /// inserted: `KEY_HEAD` names a root no block row exists for, so
+    /// `Store::beacon_head` answers `None`.
     fn store_with_no_head() -> Store {
+        store_with_no_head_on(Arc::new(InMemoryBackend::default()))
+    }
+
+    /// [`store_with_no_head`] on `backend`, for a test that writes rows the
+    /// store would not.
+    fn store_with_no_head_on(backend: Arc<dyn StorageBackend>) -> Store {
         Store::init_beacon(
-            Arc::new(InMemoryBackend::default()),
+            backend,
             1_606_824_023,
             Config::mainnet(),
             Root::ZERO,
@@ -527,25 +562,7 @@ mod tests {
     /// would not.
     fn anchored_store_on(backend: Arc<dyn StorageBackend>) -> (Store, u64, Root) {
         let anchor_slot = 2 * slots_per_epoch();
-        let block = SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
-            message: phase0::BeaconBlock {
-                slot: anchor_slot,
-                proposer_index: 0,
-                parent_root: Root::ZERO,
-                state_root: Root::ZERO,
-                body: phase0::BeaconBlockBody {
-                    randao_reveal: Default::default(),
-                    eth1_data: Default::default(),
-                    graffiti: Root::ZERO,
-                    proposer_slashings: Default::default(),
-                    attester_slashings: Default::default(),
-                    attestations: Default::default(),
-                    deposits: Default::default(),
-                    voluntary_exits: Default::default(),
-                },
-            },
-            signature: Default::default(),
-        });
+        let block = phase0_block_at(anchor_slot);
         let anchor_root = block.message_hash_tree_root();
 
         let mut store = Store::init_beacon(
@@ -564,6 +581,56 @@ mod tests {
             .expect("insert anchor block");
 
         (store, anchor_slot, anchor_root)
+    }
+
+    /// A store checkpoint-synced to a state whose own slot was empty: the
+    /// anchor state is at slot 64 and its latest block, the anchor block, at
+    /// slot 62, held and indexed there as `get_forkchoice_store` indexes it.
+    /// Returns the store and the two slots, block first.
+    fn anchored_below_its_state() -> (Store, u64, u64) {
+        let anchor_slot = 2 * slots_per_epoch();
+        let block_slot = anchor_slot - 2;
+        let block = phase0_block_at(block_slot);
+        let root = block.message_hash_tree_root();
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::default()),
+            1_606_824_023,
+            Config::mainnet(),
+            root,
+            Checkpoint {
+                root,
+                slot: anchor_slot,
+            },
+            anchor_slot,
+        );
+        store
+            .insert_signed_block(root, block)
+            .expect("insert anchor block");
+        store.index_beacon_anchor(root).expect("index anchor block");
+        (store, block_slot, anchor_slot)
+    }
+
+    /// An empty phase0 block at `slot`.
+    fn phase0_block_at(slot: u64) -> SignedBeaconBlock {
+        SignedBeaconBlock::Phase0(phase0::SignedBeaconBlock {
+            message: phase0::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body: phase0::BeaconBlockBody {
+                    randao_reveal: Default::default(),
+                    eth1_data: Default::default(),
+                    graffiti: Root::ZERO,
+                    proposer_slashings: Default::default(),
+                    attester_slashings: Default::default(),
+                    attestations: Default::default(),
+                    deposits: Default::default(),
+                    voluntary_exits: Default::default(),
+                },
+            },
+            signature: Default::default(),
+        })
     }
 
     #[test]
@@ -690,7 +757,7 @@ mod tests {
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), None);
         let mut wire = wire();
 
-        wire.resume_metadata_seq_number(&store);
+        wire.resume_metadata_seq_number(&store).expect("resumes");
 
         assert_eq!(served_seq_numbers(&wire), [0; 3]);
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(0));
@@ -702,16 +769,18 @@ mod tests {
     #[test]
     fn the_metadata_seq_number_starts_above_the_recorded_one() {
         let store = store_with_no_head();
-        store.set_p2p_metadata_seq_number(5).expect("writes");
+        store.raise_p2p_metadata_seq_number(5).expect("writes");
         let mut first = wire();
 
-        first.resume_metadata_seq_number(&store);
+        first.resume_metadata_seq_number(&store).expect("resumes");
 
         assert_eq!(served_seq_numbers(&first), [6; 3]);
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(6));
 
         let mut restarted = wire();
-        restarted.resume_metadata_seq_number(&store);
+        restarted
+            .resume_metadata_seq_number(&store)
+            .expect("resumes");
         assert_eq!(served_seq_numbers(&restarted), [7; 3]);
     }
 
@@ -721,7 +790,7 @@ mod tests {
     fn a_bump_is_recorded_and_a_restart_starts_above_it() {
         let store = store_with_no_head();
         let mut first = wire();
-        first.resume_metadata_seq_number(&store);
+        first.resume_metadata_seq_number(&store).expect("resumes");
 
         first.bump_metadata_seq_number(&store);
         assert_eq!(served_seq_numbers(&first), [1; 3]);
@@ -730,7 +799,9 @@ mod tests {
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(2));
 
         let mut restarted = wire();
-        restarted.resume_metadata_seq_number(&store);
+        restarted
+            .resume_metadata_seq_number(&store)
+            .expect("resumes");
         assert_eq!(served_seq_numbers(&restarted), [3; 3]);
     }
 
@@ -745,6 +816,122 @@ mod tests {
         assert_eq!(starting_metadata_seq_number(Some(0)), 1);
         assert_eq!(starting_metadata_seq_number(Some(5_000)), 5_001);
         assert_eq!(starting_metadata_seq_number(Some(u64::MAX)), u64::MAX);
+    }
+
+    /// A recorded number at the top starts there, and a bump after it stays
+    /// there too, rather than wrapping to 0 below every number peers hold.
+    /// The record stays at the top.
+    #[test]
+    fn a_metadata_seq_number_at_the_top_stays_there() {
+        let store = store_with_no_head();
+        store
+            .raise_p2p_metadata_seq_number(u64::MAX)
+            .expect("writes");
+        let mut wire = wire();
+
+        wire.resume_metadata_seq_number(&store).expect("resumes");
+        assert_eq!(served_seq_numbers(&wire), [u64::MAX; 3]);
+
+        wire.bump_metadata_seq_number(&store);
+        assert_eq!(served_seq_numbers(&wire), [u64::MAX; 3]);
+        assert_eq!(
+            store.p2p_metadata_seq_number().expect("reads"),
+            Some(u64::MAX)
+        );
+    }
+
+    /// The key the store records the `MetaData` sequence number under, for a
+    /// test that writes the row as no `Store` method would.
+    const METADATA_SEQ_NUMBER_KEY: &[u8] = b"p2p_metadata_seq_number";
+
+    /// A recorded number that does not decode refuses the start, with the
+    /// row kept byte for byte and the wire serving what it did before: taking
+    /// the row for nothing recorded would serve 0, and recording that 0 would
+    /// carry the loss into every later start.
+    #[test]
+    fn a_corrupt_metadata_seq_number_refuses_the_start_and_is_kept() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let store = store_with_no_head_on(Arc::clone(&backend));
+        let corrupt = vec![1, 2, 3];
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(METADATA_SEQ_NUMBER_KEY.to_vec(), corrupt.clone())];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+        let mut wire = wire();
+        wire.metadata_seq_number = 17;
+        wire.publish_metadata();
+
+        let resumed = wire.resume_metadata_seq_number(&store);
+
+        assert!(
+            matches!(
+                resumed,
+                Err(ethlambda_storage::Error::CorruptMetadata(
+                    "p2p_metadata_seq_number"
+                ))
+            ),
+            "{resumed:?}"
+        );
+        let view = backend.begin_read().expect("read view");
+        let row = view
+            .get(Table::Metadata, METADATA_SEQ_NUMBER_KEY)
+            .expect("reads");
+        assert_eq!(row, Some(corrupt));
+        assert_eq!(served_seq_numbers(&wire), [17; 3]);
+    }
+
+    /// A backend whose writes can be made to fail, as a full disk would make
+    /// RocksDB's. Reads always go through.
+    struct FailingWrites {
+        inner: InMemoryBackend,
+        failing: AtomicBool,
+    }
+
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    impl StorageBackend for FailingWrites {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            if self.failing.load(Ordering::Acquire) {
+                return Err("the backend refuses writes".into());
+            }
+            self.inner.begin_write()
+        }
+    }
+
+    /// A start whose own number cannot be recorded is refused, with nothing
+    /// recorded before it or something, and leaves the record and the wire as
+    /// they were: serving a number the record does not hold would let the
+    /// next start serve it again, or one below it.
+    #[test]
+    fn a_metadata_seq_number_that_cannot_be_recorded_refuses_the_start() {
+        for recorded in [None, Some(5)] {
+            let backend = Arc::new(FailingWrites {
+                inner: InMemoryBackend::default(),
+                failing: AtomicBool::new(false),
+            });
+            // Bootstrapping writes, so the backend fails only once it is done.
+            let store = store_with_no_head_on(backend.clone());
+            if let Some(seq_number) = recorded {
+                store
+                    .raise_p2p_metadata_seq_number(seq_number)
+                    .expect("writes");
+            }
+            backend.failing.store(true, Ordering::Release);
+            let mut wire = wire();
+            wire.metadata_seq_number = 17;
+            wire.publish_metadata();
+
+            let resumed = wire.resume_metadata_seq_number(&store);
+
+            assert!(resumed.is_err(), "recorded {recorded:?}: {resumed:?}");
+            assert_eq!(store.p2p_metadata_seq_number().expect("reads"), recorded);
+            assert_eq!(wire.metadata_seq_number, 17, "recorded {recorded:?}");
+            assert_eq!(wire.metadata.get().seq_number, 17, "recorded {recorded:?}");
+        }
     }
 
     /// A custody set raised past what the directory held is complete only
@@ -847,6 +1034,56 @@ mod tests {
         assert_eq!(
             earliest_available_slot_at(&fresh, &wire, 100 * spe),
             fresh_anchor
+        );
+    }
+
+    /// A checkpoint whose own slot was empty puts the anchor block below the
+    /// anchor state. Once the columns cover the retention window, `Status`
+    /// advertises that block's slot, the one `BeaconBlocksByRange` serves
+    /// from, not the state's: a peer would otherwise never ask for the blocks
+    /// in between. While they do not, the column floor, which starts at the
+    /// state's slot, since nothing backfills columns below the checkpoint.
+    #[test]
+    fn status_advertises_an_anchor_block_below_the_anchor_state() {
+        let (store, block_slot, anchor_slot) = anchored_below_its_state();
+        assert_eq!((block_slot, anchor_slot), (62, 64));
+        assert_eq!(store.anchor_slot(), anchor_slot);
+        assert_eq!(earliest_servable_block_slot(&store), block_slot);
+        let spe = slots_per_epoch();
+        let mut wire = wire();
+        wire.config.fulu_fork_epoch = 0;
+        wire.config.min_epochs_for_data_column_sidecars_requests = 4;
+
+        // Epoch 100: the window starts at epoch 96, long after the anchor, so
+        // every column of it is held.
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 100 * spe),
+            block_slot
+        );
+        // The Status this node sends, at the wall clock's slot, far past it.
+        assert_eq!(
+            build_status_v2(&store, &wire).earliest_available_slot,
+            block_slot
+        );
+
+        // Epoch 3: the window starts at the fork, slot 0, below the anchor.
+        assert_eq!(
+            column_availability_floor(&store, &wire).unwrap(),
+            anchor_slot
+        );
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 3 * spe),
+            anchor_slot
+        );
+        wire.custody_since_slot = anchor_slot + 10;
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 3 * spe),
+            anchor_slot + 10
+        );
+        // Grown long before the window, the custody set no longer decides.
+        assert_eq!(
+            earliest_available_slot_at(&store, &wire, 100 * spe),
+            block_slot
         );
     }
 

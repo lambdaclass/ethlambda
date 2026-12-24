@@ -789,7 +789,8 @@ impl<'a> Source<'a> {
     }
 
     /// The block a finalized checkpoint with `root` names, if it is stored:
-    /// genesis while the checkpoint is still empty.
+    /// genesis while the checkpoint is still empty, and genesis by its own
+    /// root on a chain with an empty first epoch, which can finalize it.
     fn finalized_block(&self, root: H256) -> Result<Option<SignedBeaconBlock>, Error> {
         if root.is_zero() {
             let Some(genesis) = self.store.canonical_root_at_slot(0)? else {

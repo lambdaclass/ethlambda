@@ -1,0 +1,17 @@
+# Planted bug: a column named more than once takes that many places in an identifier
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_column_named_over_and_over_is_asked_for_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..c6354b0b 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2043,9 +2043,6 @@ pub(crate) fn queue_column_lookup(
+         return false;
+     }
+ 
+-    let mut named = HashSet::with_capacity(columns.len());
+-    columns.retain(|&column| named.insert(column));
+-
+     let plan = plan_column_requests(server, block_root, &columns);
+     let excluded = plan.excluded;
+     let lookup = plan.lookup;

@@ -42,17 +42,18 @@ use std::{
 use either::Either;
 use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
-    P2PToBlockChainRef, PeerDirection, PeerTableController, SidecarOrigin,
+    P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
     block_chain_to_p2p::{
-        BlockStateReady, CheckDataColumnSidecars, FetchBlock, PublishAggregatedAttestation,
-        PublishAttestation, PublishBlock,
+        BlockStateReady, CheckDataColumnSidecars, FetchBlock, FetchBlocks,
+        PublishAggregatedAttestation, PublishAttestation, PublishBlock,
     },
     rpc_to_p2p::{
         PublishBeaconAggregate, PublishBeaconAttestation, PublishBeaconBlock,
         PublishBeaconOperation, PublishExecutionPayloadBid, PublishExecutionPayloadEnvelope,
         PublishPayloadAttestationMessage, PublishProposerPreferences,
-        PublishSyncCommitteeContribution, PublishSyncCommitteeMessage, SubscribeAttestationSubnets,
-        SubscribeSyncCommitteeSubnets,
+        PublishSyncCommitteeContribution, PublishSyncCommitteeContributionReporting,
+        PublishSyncCommitteeMessage, PublishSyncCommitteeMessageReporting,
+        SubscribeAttestationSubnets, SubscribeSyncCommitteeSubnets,
     },
 };
 use ethlambda_state_transition::beacon::aggregate::max_aggregates_per_slot;
@@ -84,7 +85,6 @@ use libp2p::{
     gossipsub::{MessageAuthenticity, ValidationMode},
     identity::{Keypair, PublicKey, secp256k1},
     multiaddr::Protocol,
-    request_response::OutboundRequestId,
     swarm::{ConnectionError, ConnectionId, NetworkBehaviour, SwarmEvent},
 };
 use sha2::Digest;
@@ -107,7 +107,7 @@ use crate::{
             on_dial_denied, report_connection_closed, report_peer_connected,
             report_peer_disconnected, save_served_enr, save_served_enr_on_tick,
         },
-        enr::{dialable_port, read_ip, read_public_key, read_quic_port, read_tcp_port},
+        enr::{EnrEndpoints, dialable_port, read_public_key},
         spawn_discovery,
     },
     gossipsub::{
@@ -118,9 +118,12 @@ use crate::{
     lean::{messages::Status, protocols::MAX_REQUEST_BLOCKS},
     peer_lifecycle::PeerLifecycles,
     req_resp::{
-        Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, ReqRespEvent, Request, build_status,
-        fetch_block_from_peer, fetch_data_columns_from_peer, fetch_envelope_from_peer,
-        handlers::{ColumnReport, columns_custodied_by, resume_range_batch_held_for_custody},
+        Codec, MAX_COMPRESSED_PAYLOAD_SIZE, ReqResp, Request, build_status, fetch_block_from_peer,
+        fetch_envelope_from_peer,
+        handlers::{
+            ColumnBatch, ColumnReport, columns_custodied_by, queue_column_lookup,
+            queue_unasked_columns, resume_range_batch_held_for_custody, send_column_batch,
+        },
     },
     swarm_adapter::{DialDenial, SwarmHandle},
 };
@@ -273,6 +276,21 @@ const _: () = assert!(
 /// `lean_beacon_gossip_validation_seconds` has data from a follower.
 const GOSSIP_VALIDATION_PERMITS: usize = 128;
 
+/// How many gossiped data column sidecars may be waiting for their stateful
+/// checks or in them. They are checked in batches ([`beacon::batched`]) by a
+/// few workers, so this bounds what waits, not what runs: four blocks' worth
+/// for a node that custodies every column, at up to about 45 KiB each with 21
+/// blobs. One arriving with none free goes on to the chain checks instead (see
+/// [`beacon::verdict::spawn_stateful_checks`]).
+const COLUMN_VALIDATION_PERMITS: usize = 512;
+
+/// How many `sync_committee_{subnet_id}` messages may be waiting for their
+/// stateful checks or in them. Like [`COLUMN_VALIDATION_PERMITS`], a bound on
+/// what waits: the committee's 512 members all send at about the same moment,
+/// so a pool smaller than that drops honest messages on a node subscribed to
+/// every subnet. Four committees' worth.
+const SYNC_MESSAGE_VALIDATION_PERMITS: usize = 2048;
+
 /// How many blocking threads the chain checks of fetched and parked data
 /// column sidecars, and of fetched execution payload envelopes, may occupy at
 /// once (see [`beacon::column_checks`] and [`beacon::envelope_checks`]). A
@@ -346,8 +364,8 @@ const BUILDER_VALIDATION_PERMITS: usize = 32;
 /// gossiped by many peers and packed by the next proposer that has it.
 const ATTESTER_SLASHING_VALIDATION_PERMITS: usize = 2;
 
-/// How many `sync_committee_{subnet_id}` and
-/// `sync_committee_contribution_and_proof` stateful checks may run at once.
+/// How many `sync_committee_contribution_and_proof` stateful checks may run at
+/// once. The messages have [`SYNC_MESSAGE_VALIDATION_PERMITS`].
 ///
 /// A pool of its own: the sync committee's burst comes a third of the way into
 /// the slot, where the attestations' does, so sharing
@@ -536,6 +554,23 @@ impl PendingColumnRequest {
     }
 }
 
+/// One block's share of a `DataColumnsByRoot` request: the columns one
+/// lookup asked one peer for.
+///
+/// A lookup's bookkeeping lives in `pending_column_requests`, keyed by the
+/// root, but one lookup fans out across peers with a subset each, and an
+/// answer is judged against its own request's subset (whether its peer left
+/// anything out), so the subset travels with the request. So does the
+/// lookup's id: a lookup can be replaced while its requests are still open,
+/// and their reports must not be taken for the new one's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnAsk {
+    pub(crate) block_root: H256,
+    pub(crate) columns: Vec<u64>,
+    /// The lookup that asked (see [`PendingColumnRequest::lookup`]).
+    pub(crate) lookup: u64,
+}
+
 pub(crate) enum PendingRequestKind {
     Root(H256),
     Range {
@@ -548,19 +583,12 @@ pub(crate) enum PendingRequestKind {
         /// ending a session leaves it out.
         session: Option<u64>,
     },
-    /// A `DataColumnsByRoot` request of one lookup for this block's missing
-    /// columns. The lookup's bookkeeping lives in `pending_column_requests`,
-    /// keyed by the root, but one lookup fans out across peers with a subset
-    /// each, and an answer is judged against its own request's subset
-    /// (whether its peer left anything out), so the subset travels with the
-    /// request. So does the lookup's id: a lookup can be replaced while its
-    /// requests are still open, and their reports must not be taken for the
-    /// new one's.
-    Columns {
-        block_root: H256,
-        columns: Vec<u64>,
-        lookup: u64,
-    },
+    /// A `DataColumnsByRoot` request for missing columns of one or more
+    /// blocks, one [`ColumnAsk`] per block, each of its own lookup: what one
+    /// step asked of one peer travels in one request (see
+    /// `req_resp::handlers::ColumnBatch`). Its answer, or its failure, is
+    /// settled block by block, as if each ask had been a request of its own.
+    Columns(Vec<ColumnAsk>),
     /// A `DataColumnsByRange` sweep for a range sync batch, covering the same
     /// slots the matching `BlocksByRange` asked for.
     ///
@@ -609,17 +637,15 @@ pub(crate) enum PendingRequestKind {
 /// Splitting one shared `request_response::Behaviour` into one per protocol
 /// (see [`ReqResp`]'s doc comment) gives each field its own
 /// `OutboundRequestId` sequence, starting at 1: two different protocols can
-/// now legitimately mint the same numeric id for two unrelated requests. A
-/// bare `OutboundRequestId` is therefore no longer a safe map key on its own,
-/// and every place that names one names this alongside it instead, forming
-/// [`ReqRespRequestId`].
+/// mint the same numeric id for two unrelated requests. The swarm adapter
+/// therefore keys libp2p's ids by this too when it pairs them with its own
+/// ([`RequestId`]), and [`ReqRespRequestId`] carries it beside the adapter's.
 ///
 /// One variant per field, sharing that field's name so the two stay easy to
-/// line up by eye; [`crate::swarm_adapter::execute_command`] matches
-/// exhaustively on this to choose which field actually sends, and
-/// [`handle_behaviour_event`] matches exhaustively on the derived
-/// `ReqRespEvent` to tag every inbound event with the variant that produced
-/// it. Public because [`request_beacon_block_by_root`] and
+/// line up by eye; `swarm_adapter::send_on_swarm` matches exhaustively on this
+/// to choose which field actually sends, and [`req_resp::ReqRespEvent::into_tagged`]
+/// matches exhaustively on the derived `ReqRespEvent` to tag every event with
+/// the variant that produced it. Public because [`request_beacon_block_by_root`] and
 /// [`request_beacon_blocks_by_range`] carry a [`ReqRespRequestId`] in their
 /// return type and are themselves public, for the reason their own doc
 /// comments give.
@@ -643,16 +669,22 @@ pub enum ReqRespProtocol {
     ExecutionPayloadEnvelopesByRoot,
 }
 
-/// An outbound request id, namespaced by the protocol it was sent on.
-///
-/// See [`ReqRespProtocol`] for why the protocol has to be carried alongside
-/// the id rather than trusted to be unique on its own now that each protocol
-/// has its own `Behaviour` field and so its own id sequence.
+/// An outbound request's id, with the protocol it was sent on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReqRespRequestId {
     pub protocol: ReqRespProtocol,
-    pub id: OutboundRequestId,
+    pub id: RequestId,
 }
+
+/// The id the swarm adapter gives an outbound request when it takes it.
+///
+/// Not libp2p's `OutboundRequestId`, which libp2p mints only when the request
+/// is handed to it: a request may first wait for a free place under
+/// `MAX_CONCURRENT_REQUESTS` (see `req_resp::request_gate`), and its caller
+/// needs the id at once. The adapter pairs the two when the request goes out,
+/// and reports every end under this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(pub(crate) u64);
 
 /// How long the store's head has stayed where it is while blocks were being
 /// handed over above it, as the once-a-slot refresh timer sees it; see
@@ -1294,6 +1326,26 @@ pub enum SwarmBuildError {
     Subscription(#[from] libp2p::gossipsub::SubscriptionError),
 }
 
+/// Why [`P2P::spawn`] could not start the P2P layer. Every variant is fatal
+/// at startup.
+#[derive(Debug, thiserror::Error)]
+pub enum SpawnError {
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    /// The beacon `MetaData` sequence number recorded in the data directory
+    /// could not be read or does not decode, or this start's own number could
+    /// not be recorded. Starting anyway could serve a number below one peers
+    /// hold, which Prysm counts against the node, so the start is refused and
+    /// the row left as it was. See
+    /// [`beacon::BeaconWire::resume_metadata_seq_number`].
+    #[error(
+        "could not resume the MetaData sequence number from the data directory's \
+         p2p_metadata_seq_number row (left as it was; a corrupt row means the data directory \
+         is damaged): {0}"
+    )]
+    MetadataSeqNumber(#[source] ethlambda_storage::Error),
+}
+
 /// Gossipsub's target mesh size, the spec's `D`. Named because beacon peer
 /// scoring sizes its first-delivery caps by it; see
 /// [`beacon::scoring::ScoreSettings`].
@@ -1824,6 +1876,10 @@ impl P2P {
     /// published mainnet bootnode ENRs carry no `quic` entry, so none of them
     /// is statically dialable. Opt-in on lean, where nothing else speaks discv5
     /// and co-located devnet nodes would otherwise all claim one UDP port.
+    ///
+    /// On beacon, the `MetaData` sequence number is resumed from `store`
+    /// before anything else ([`beacon::BeaconWire::resume_metadata_seq_number`]);
+    /// a record that cannot be read or written is [`SpawnError::MetadataSeqNumber`].
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         mut built: BuiltSwarm,
@@ -1834,7 +1890,15 @@ impl P2P {
         builder_market: SharedBuilderMarket,
         sync_committee_pool: SharedSyncCommitteePool,
         gossip_events: Option<Arc<dyn GossipEventSink>>,
-    ) -> Result<P2P, DiscoveryError> {
+    ) -> Result<P2P, SpawnError> {
+        // First, before discovery or the swarm starts, so no peer is answered
+        // under a number a previous run of this directory may have passed,
+        // and a record that cannot be read or written refuses the start
+        // before anything is bound or spawned.
+        if let Wire::Beacon(wire) = &mut built.wire {
+            wire.resume_metadata_seq_number(&store)
+                .map_err(SpawnError::MetadataSeqNumber)?;
+        }
         let (discovery, local_enr) = match discovery {
             Some(config) => {
                 let lookup_target = lookup_target(&built.wire, config.target_peers);
@@ -1861,11 +1925,6 @@ impl P2P {
                 (None, None)
             }
         };
-        // Before the swarm is first polled, below, so no peer is answered
-        // under a number a previous run of this directory may have passed.
-        if let Wire::Beacon(wire) = &mut built.wire {
-            wire.resume_metadata_seq_number(&store);
-        }
         let (swarm_stream, swarm_handle) =
             swarm_adapter::start_swarm_adapter(built.swarm, node_names.clone());
 
@@ -1939,11 +1998,20 @@ impl P2P {
                 backbone_attestation_subnets,
             )),
             seen_operations: SeenOperations::default(),
-            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY),
+            seen_sync_messages: SeenSyncCommitteeMessages::new(SEEN_SYNC_MESSAGES_CAPACITY)
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions: SeenSyncContributions::new(
                 SEEN_SYNC_AGGREGATORS_CAPACITY,
                 SEEN_SYNC_DATA_CAPACITY,
-            ),
+            )
+            .with_shared_pool(sync_committee_pool.clone()),
+            column_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::COLUMN_VALIDATION_PERMITS,
+            )),
+            sync_message_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SYNC_MESSAGE_VALIDATION_PERMITS,
+            )),
+            batched_checks: Default::default(),
             gossip_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 GOSSIP_VALIDATION_PERMITS,
             )),
@@ -2073,9 +2141,10 @@ impl P2P {
     }
 }
 
-/// Message wrapper for swarm events. Not part of the protocol because
-/// `SwarmEvent` contains non-Clone types (e.g. `ResponseChannel`).
-pub(crate) struct WrappedSwarmEvent(SwarmEvent<BehaviourEvent>);
+/// Message wrapper for what the swarm adapter reports. Not part of the
+/// protocol because `SwarmEvent` contains non-Clone types (e.g.
+/// `ResponseChannel`).
+pub(crate) struct WrappedSwarmEvent(swarm_adapter::AdapterEvent);
 impl Message for WrappedSwarmEvent {
     type Result = ();
 }
@@ -2148,10 +2217,10 @@ pub struct P2PServer {
     pub(crate) payload_vote_fetches: req_resp::PayloadVoteFetches,
     /// One entry per block root with an in-flight or backed-off
     /// `DataColumnsByRoot` lookup. Mirrors `pending_root_requests`'s role for
-    /// the block path: `fetch_missing_columns` dedupes against it, and
+    /// the block path: `queue_missing_columns` dedupes against it, and
     /// `retire_column_lookup` is the only place an entry is retired, once its
     /// columns have all arrived, its ladder has run out, or nobody is left to
-    /// ask (`fetch_missing_columns` also drops a stale one to replace it).
+    /// ask (`queue_missing_columns` also drops a stale one to replace it).
     pub(crate) pending_column_requests: HashMap<H256, PendingColumnRequest>,
     pub(crate) outbound_requests: HashMap<ReqRespRequestId, PendingRequestKind>,
     pub(crate) range_sync_state: Option<RangeSyncState>,
@@ -2221,14 +2290,24 @@ pub struct P2PServer {
     /// credentials, so it is bounded by the registry.
     pub(crate) seen_operations: SeenOperations,
     /// Accepted `sync_committee_{subnet_id}` messages, by `(slot, validator
-    /// index, subnet)`.
+    /// index, subnet)`. A cache beside [`Self::sync_committee_pool`]'s own
+    /// record, which it reads first: the Beacon API admits there.
     pub(crate) seen_sync_messages: SeenSyncCommitteeMessages,
     /// Accepted `sync_committee_contribution_and_proof`s, by aggregator and by
-    /// the bits seen for `(slot, root, subcommittee)`.
+    /// the bits seen for `(slot, root, subcommittee)`. Beside the pool's
+    /// record, like [`Self::seen_sync_messages`].
     pub(crate) seen_sync_contributions: SeenSyncContributions,
-    /// Permits for block and column stateful gossip checks in flight on
+    /// Permits for block and envelope stateful gossip checks in flight on
     /// blocking threads.
     pub(crate) gossip_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for data columns waiting for their stateful gossip checks or in
+    /// them; see [`COLUMN_VALIDATION_PERMITS`].
+    pub(crate) column_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// Permits for sync committee messages waiting for their stateful gossip
+    /// checks or in them; see [`SYNC_MESSAGE_VALIDATION_PERMITS`].
+    pub(crate) sync_message_validation_permits: Arc<tokio::sync::Semaphore>,
+    /// The queues those two kinds are checked through, many at a time.
+    pub(crate) batched_checks: beacon::batched::BatchedChecks,
     /// Permits for data column chain checks in flight on blocking threads.
     pub(crate) column_check_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for beacon by-root answers being hashed on blocking threads;
@@ -2242,9 +2321,9 @@ pub struct P2PServer {
     /// Permits for batches of parked votes checked again once their block's
     /// post-state is ready. See [`RECHECK_PERMITS`].
     pub(crate) recheck_permits: Arc<tokio::sync::Semaphore>,
-    /// Permits for sync committee message and contribution stateful gossip
-    /// checks in flight on blocking threads. Separate from the other two
-    /// pools; see [`SYNC_VALIDATION_PERMITS`].
+    /// Permits for sync committee contribution stateful gossip checks in
+    /// flight on blocking threads. Separate from the other pools; see
+    /// [`SYNC_VALIDATION_PERMITS`].
     pub(crate) sync_validation_permits: Arc<tokio::sync::Semaphore>,
 
     /// Accepted `payload_attestation_message` votes, shared with the Beacon
@@ -2459,8 +2538,10 @@ impl P2PServer {
 pub(crate) trait P2PProtocol: Send + Sync {
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn retry_block_fetch(&self, root: H256, after: ReqRespRequestId) -> Result<(), ActorError>;
+    /// The retries column lookups scheduled for the same moment, each
+    /// `(block_root, lookup)`, asked for together.
     #[allow(dead_code)] // invoked via send_after, not called directly
-    fn retry_data_column_fetch(&self, block_root: H256, lookup: u64) -> Result<(), ActorError>;
+    fn retry_data_column_fetch(&self, lookups: Vec<(H256, u64)>) -> Result<(), ActorError>;
     /// A `DataColumnsByRoot` answer has been through the chain checks: settle
     /// its lookup on what passed.
     #[allow(dead_code)] // sent by the column checks' completion callback
@@ -2659,7 +2740,7 @@ impl P2PServer {
         msg: p2p_protocol::RetryDataColumnFetch,
         _ctx: &Context<Self>,
     ) {
-        req_resp::handlers::retry_column_lookup(self, msg.block_root, msg.lookup).await;
+        req_resp::handlers::retry_column_lookups(self, msg.lookups).await;
     }
 
     #[send_handler]
@@ -2820,7 +2901,7 @@ impl P2PServer {
     }
 
     /// A validator custody run's state read and computation, done off the
-    /// actor, came back.
+    /// actor, came back. A count it raised goes into the ENR at once.
     #[send_handler]
     async fn handle_validator_custody_computed(
         &mut self,
@@ -2830,6 +2911,7 @@ impl P2PServer {
         if let Wire::Beacon(wire) = &mut self.wire {
             beacon::validator_custody::finish(wire, &self.store, msg.epoch, msg.run);
         }
+        beacon::validator_custody::publish_enr_custody(self);
     }
 
     /// Re-ask the connected peers whose `Status` is an interval old, so the
@@ -2960,13 +3042,35 @@ impl Handler<SubscribeAttestationSubnets> for P2PServer {
 
 impl Handler<PublishSyncCommitteeMessage> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeMessage, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message);
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeMessageReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeMessageReporting,
+        _ctx: &Context<Self>,
+    ) -> Vec<(u64, PublishOutcome)> {
+        beacon::sync_committee::publish_sync_committee_message(self, msg.subnet_ids, msg.message)
+            .await
     }
 }
 
 impl Handler<PublishSyncCommitteeContribution> for P2PServer {
     async fn handle(&mut self, msg: PublishSyncCommitteeContribution, _ctx: &Context<Self>) {
-        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution);
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await;
+    }
+}
+
+impl Handler<PublishSyncCommitteeContributionReporting> for P2PServer {
+    async fn handle(
+        &mut self,
+        msg: PublishSyncCommitteeContributionReporting,
+        _ctx: &Context<Self>,
+    ) -> PublishOutcome {
+        beacon::sync_committee::publish_sync_committee_contribution(self, msg.contribution).await
     }
 }
 
@@ -2984,7 +3088,13 @@ impl Handler<PublishBeaconAttestation> for P2PServer {
 
 impl Handler<FetchBlock> for P2PServer {
     async fn handle(&mut self, msg: FetchBlock, _ctx: &Context<Self>) {
-        fetch_missing(self, msg.request).await;
+        fetch_missing(self, vec![msg.request]).await;
+    }
+}
+
+impl Handler<FetchBlocks> for P2PServer {
+    async fn handle(&mut self, msg: FetchBlocks, _ctx: &Context<Self>) {
+        fetch_missing(self, msg.requests).await;
     }
 }
 
@@ -3014,30 +3124,53 @@ impl Handler<BlockStateReady> for P2PServer {
     }
 }
 
-/// Ask for whatever a [`FetchRequest`] says is missing.
+/// Ask for whatever each [`FetchRequest`] says is missing.
 ///
-/// Both halves are by-root lookups with their own dedup and retry ladder, and
-/// a request may name either or both. There is no by-range arm here: a caller
-/// on the chain side has a root, not a span, and the span worth asking for is
+/// Every half is a by-root lookup with its own dedup and retry ladder, and a
+/// request may name any of them. There is no by-range arm here: a caller on
+/// the chain side has a root, not a span, and the span worth asking for is
 /// the one this crate is already syncing, so
 /// [`req_resp::request_beacon_data_columns_by_range`] rides every
 /// `BeaconBlocksByRange` batch instead of waiting to be asked.
-async fn fetch_missing(server: &mut P2PServer, request: FetchRequest) {
-    let FetchRequest {
-        block_root,
-        needs_block,
-        needs_envelope,
-        columns,
-    } = request;
-    if needs_envelope {
-        fetch_missing_envelope(server, block_root).await;
+///
+/// The column halves of all the requests are planned first and sent last, in
+/// one [`ColumnBatch`]: each peer gets one `DataColumnsByRoot` request for
+/// every block it is asked about here. A lone request is a batch of one,
+/// sent at once like any other.
+///
+/// Requests naming one block are one ask for all their columns, since each
+/// ask may end the block's lookup and start another: what the first planned
+/// would be sent for a lookup nothing waits on.
+async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
+    let mut missing: Vec<(H256, Vec<u64>)> = Vec::new();
+    let mut asked_about: HashMap<H256, usize> = HashMap::new();
+    for request in requests {
+        let FetchRequest {
+            block_root,
+            needs_block,
+            needs_envelope,
+            columns,
+        } = request;
+        if needs_envelope {
+            fetch_missing_envelope(server, block_root).await;
+        }
+        if needs_block {
+            fetch_missing_block(server, block_root).await;
+        }
+        if columns.is_empty() {
+            continue;
+        }
+        let index = *asked_about.entry(block_root).or_insert(missing.len());
+        match missing.get_mut(index) {
+            Some((_, merged)) => merged.extend(columns),
+            None => missing.push((block_root, columns)),
+        }
     }
-    if needs_block {
-        fetch_missing_block(server, block_root).await;
+    let mut batch = ColumnBatch::default();
+    for (block_root, columns) in missing {
+        queue_missing_columns(server, block_root, columns, &mut batch);
     }
-    if !columns.is_empty() {
-        fetch_missing_columns(server, block_root, columns).await;
-    }
+    send_column_batch(server, batch).await;
 }
 
 /// The by-root block half of a [`FetchRequest`].
@@ -3061,8 +3194,13 @@ async fn fetch_missing_envelope(server: &mut P2PServer, block_root: H256) {
     fetch_envelope_from_peer(server, block_root).await;
 }
 
-/// The by-root column half of a [`FetchRequest`].
-async fn fetch_missing_columns(server: &mut P2PServer, block_root: H256, columns: Vec<u64>) {
+/// The by-root column half of a [`FetchRequest`], planned into `batch`.
+fn queue_missing_columns(
+    server: &mut P2PServer,
+    block_root: H256,
+    columns: Vec<u64>,
+    batch: &mut ColumnBatch,
+) {
     // Same one-lookup-per-root rule as the block half, but merged rather
     // than dropped: the availability gate may re-ask for a root already
     // in flight with a wider column set than the first ask named, as
@@ -3086,14 +3224,14 @@ async fn fetch_missing_columns(server: &mut P2PServer, block_root: H256, columns
                 }
             }
             if !pending.retry_due {
-                req_resp::handlers::ask_unasked_columns(server, block_root).await;
+                queue_unasked_columns(server, block_root, batch);
             }
             return;
         }
         debug!(%block_root, "Replacing a data column lookup that stopped asking");
         server.pending_column_requests.remove(&block_root);
     }
-    fetch_data_columns_from_peer(server, block_root, columns).await;
+    queue_column_lookup(server, block_root, columns, batch);
 }
 
 // --- Manual Handler for swarm events ---
@@ -3464,7 +3602,12 @@ impl P2PServer {
 
 impl Handler<WrappedSwarmEvent> for P2PServer {
     async fn handle(&mut self, msg: WrappedSwarmEvent, ctx: &Context<Self>) {
-        handle_swarm_event(self, msg.0, ctx).await;
+        match msg.0 {
+            swarm_adapter::AdapterEvent::Swarm(event) => handle_swarm_event(self, event, ctx).await,
+            swarm_adapter::AdapterEvent::Outbound(end) => {
+                req_resp::handle_outbound_end(self, end, ctx).await;
+            }
+        }
     }
 }
 
@@ -3836,32 +3979,7 @@ async fn handle_behaviour_event(
             return server.peer_left_topic(&peer_id, topic.as_str());
         }
         BehaviourEvent::Gossipsub(_) => return,
-        BehaviourEvent::ReqResp(event) => match event {
-            ReqRespEvent::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
-            ReqRespEvent::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
-            ReqRespEvent::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
-            ReqRespEvent::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
-            ReqRespEvent::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
-            ReqRespEvent::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
-            ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
-            ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
-            ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
-            ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
-            ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
-            ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
-            ReqRespEvent::DataColumnSidecarsByRange(e) => {
-                (ReqRespProtocol::DataColumnSidecarsByRange, e)
-            }
-            ReqRespEvent::DataColumnSidecarsByRoot(e) => {
-                (ReqRespProtocol::DataColumnSidecarsByRoot, e)
-            }
-            ReqRespEvent::ExecutionPayloadEnvelopesByRange(e) => {
-                (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
-            }
-            ReqRespEvent::ExecutionPayloadEnvelopesByRoot(e) => {
-                (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
-            }
-        },
+        BehaviourEvent::ReqResp(event) => event.into_tagged(),
     };
 
     req_resp::handle_req_resp_message(server, protocol, event, ctx).await;
@@ -3872,11 +3990,11 @@ async fn handle_behaviour_event(
 /// Derive each entry's `PeerId` from its secp256k1 private key.
 ///
 /// Drops entries whose key fails to parse, with a `warn!` per drop.
-pub fn derive_peer_ids(names_and_privkeys: HashMap<String, H256>) -> HashMap<PeerId, String> {
+pub fn derive_peer_ids(names_and_privkeys: HashMap<String, [u8; 32]>) -> HashMap<PeerId, String> {
     names_and_privkeys
         .into_iter()
         .filter_map(|(name, mut privkey)| {
-            match secp256k1::SecretKey::try_from_bytes(&mut privkey.0) {
+            match secp256k1::SecretKey::try_from_bytes(&mut privkey) {
                 Ok(privkey) => {
                     let pubkey = Keypair::from(secp256k1::Keypair::from(privkey)).public();
                     Some((PeerId::from_public_key(&pubkey), name))
@@ -3999,40 +4117,35 @@ fn parse_enr(enr_str: &str) -> Result<Bootnode, String> {
         .ok_or_else(|| "missing enr: prefix".to_string())?;
     let decoded = ethrex_common::base64::decode(stripped.as_bytes());
     let record = NodeRecord::decode(&decoded).map_err(|err| format!("RLP decode failed: {err}"))?;
-    let pairs = record.pairs();
 
-    // A record with no dialable `quic` entry is not an error: it may still
-    // advertise `tcp`, and even a record with neither is worth keeping as a
-    // discv5 seed. Keep it and let `build_swarm` skip it when it picks static
-    // dial targets.
-    let quic_port = read_quic_port(&record);
-
-    // An explicit `udp: 0` is no more reachable than a `quic: 0`, which
-    // `read_quic_port` already rejects. Reading it verbatim would seed discv5
-    // with a contact on a port nothing listens on.
-    let udp_port = pairs.udp_port.and_then(dialable_port);
-
-    // Same rule for `tcp`, the transport every published beacon-chain bootnode
-    // advertises and none of them pairs with a `quic` entry.
-    let tcp_port = read_tcp_port(pairs);
-
-    let public_key = read_public_key(pairs)
+    let public_key = read_public_key(record.pairs())
         .ok_or_else(|| "node record missing or malformed public key".to_string())?;
 
-    let ip = read_ip(pairs).ok_or_else(|| "node record missing IP address".to_string())?;
-
-    // `quic`, `tcp` and `udp` are independently optional, but a record with none
-    // of them is reachable by nothing we speak: it can be neither dialed nor
-    // seeded. Drop it here rather than carry a contact no code path can use.
-    if quic_port.is_none() && tcp_port.is_none() && udp_port.is_none() {
-        return Err("node advertises none of quic, tcp, or udp".to_string());
+    let mut endpoints = EnrEndpoints::of(&record).iter().peekable();
+    if endpoints.peek().is_none() {
+        return Err("node record missing IP address".to_string());
     }
 
+    // A bootnode is kept at one address: IPv4 when the record names both, unless
+    // only the IPv6 one has a port.
+    //
+    // Its ports are independently optional. A record with no dialable `quic`
+    // entry is not an error: it may still advertise `tcp`, the transport every
+    // published beacon-chain bootnode advertises, and even a record with neither
+    // is worth keeping as a discv5 seed. Keep it and let `build_swarm` skip it
+    // when it picks static dial targets. But one with none of `quic`, `tcp` and
+    // `udp`, a `0` counting as none, is reachable by nothing we speak: it can be
+    // neither dialed nor seeded. Drop it here rather than carry a contact no
+    // code path can use.
+    let endpoint = endpoints
+        .find(|endpoint| endpoint.is_dialable() || endpoint.udp_port.is_some())
+        .ok_or_else(|| "node advertises none of quic, tcp, or udp".to_string())?;
+
     Ok(Bootnode {
-        ip,
-        quic_port,
-        tcp_port,
-        udp_port,
+        ip: endpoint.ip,
+        quic_port: endpoint.quic_port,
+        tcp_port: endpoint.tcp_port,
+        udp_port: endpoint.udp_port,
         public_key: public_key.into(),
         fork: crate::discovery::admission::record_fork(&record),
     })
@@ -4655,9 +4768,7 @@ pub(crate) mod test_support {
     /// its first event once nothing receives them, which takes the command
     /// channel down with it and leaves `send_request` racing a dead task.
     pub(crate) fn drain_swarm_events(
-        stream: impl futures::Stream<Item = libp2p::swarm::SwarmEvent<crate::BehaviourEvent>>
-        + Send
-        + 'static,
+        stream: impl futures::Stream<Item = crate::swarm_adapter::AdapterEvent> + Send + 'static,
     ) {
         use futures::StreamExt as _;
         tokio::spawn(async move {
@@ -4760,6 +4871,7 @@ pub(crate) mod test_support {
             &self,
             _envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             _arrival: ethlambda_network_api::BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
@@ -4942,6 +5054,7 @@ pub(crate) mod test_support {
             .wire
             .beacon()
             .map_or(0, |beacon| beacon.attestation_subnets.len());
+        let sync_committee_pool = crate::SharedSyncCommitteePool::default();
 
         P2PServer {
             swarm_handle,
@@ -5006,6 +5119,13 @@ pub(crate) mod test_support {
                     crate::seen_attestations_capacity(backbone_attestation_subnets),
                 ),
             seen_operations: Default::default(),
+            column_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::COLUMN_VALIDATION_PERMITS,
+            )),
+            sync_message_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SYNC_MESSAGE_VALIDATION_PERMITS,
+            )),
+            batched_checks: Default::default(),
             gossip_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::GOSSIP_VALIDATION_PERMITS,
             )),
@@ -5024,12 +5144,14 @@ pub(crate) mod test_support {
             seen_sync_messages:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncCommitteeMessages::new(
                     crate::SEEN_SYNC_MESSAGES_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             seen_sync_contributions:
                 ethlambda_state_transition::beacon::gossip::sync_committee::SeenSyncContributions::new(
                     crate::SEEN_SYNC_AGGREGATORS_CAPACITY,
                     crate::SEEN_SYNC_DATA_CAPACITY,
-                ),
+                )
+                .with_shared_pool(sync_committee_pool.clone()),
             sync_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::SYNC_VALIDATION_PERMITS,
             )),
@@ -5041,7 +5163,7 @@ pub(crate) mod test_support {
             attester_slashing_validation_permits: std::sync::Arc::new(
                 tokio::sync::Semaphore::new(crate::ATTESTER_SLASHING_VALIDATION_PERMITS),
             ),
-            sync_committee_pool: Default::default(),
+            sync_committee_pool,
             gossip_events: None,
             aggregator_subnets: HashMap::new(),
             parked_votes: Default::default(),
@@ -5141,6 +5263,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::req_resp::ReqRespEvent;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
@@ -5400,6 +5523,20 @@ mod tests {
         }
     }
 
+    /// `node`'s QUIC listen address, for a test that dials it again right after
+    /// closing the first connection. Over TCP that second dial can fail: both
+    /// leave from the dialer's own listen port, so they share one address pair,
+    /// and macOS answers `EADDRINUSE` while the closed one is in `TIME_WAIT`.
+    async fn next_quic_listen_addr(node: &mut BuiltSwarm) -> Multiaddr {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.swarm.select_next_some().await
+                && address.iter().any(|p| matches!(p, Protocol::QuicV1))
+            {
+                return address;
+            }
+        }
+    }
+
     /// A disconnect closes the connections it names and no others: one asked
     /// for during an earlier stay of the peer, and carried out only once it has
     /// come back, leaves the connection it came back over open.
@@ -5408,13 +5545,10 @@ mod tests {
         let mut listener = test_swarm(true, 1, 200);
         let mut dialer = test_swarm(true, 2, 200);
         let listener_id = listener.local_peer_id;
-        let address = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } =
-                listener.swarm.select_next_some().await
-            {
-                break address.with_p2p(listener_id).expect("a peer id");
-            }
-        };
+        let address = next_quic_listen_addr(&mut listener)
+            .await
+            .with_p2p(listener_id)
+            .expect("a peer id");
         let disconnect = |connections| swarm_adapter::SwarmCommand::Disconnect {
             peer: listener_id,
             connections,
@@ -5439,6 +5573,9 @@ mod tests {
                         SwarmEvent::ConnectionClosed { connection_id, .. } => {
                             assert_eq!(connection_id, connections[0]);
                             dialer.swarm.dial(address.clone()).expect("the dial is taken");
+                        }
+                        SwarmEvent::OutgoingConnectionError { error, .. } => {
+                            panic!("a dial failed: {error:?}");
                         }
                         _ => {}
                     },
@@ -5479,13 +5616,7 @@ mod tests {
         let mut listener = test_swarm(true, 1, 200);
         let dialer = test_swarm(true, 2, 200);
         let listener_id = listener.local_peer_id;
-        let address = loop {
-            if let SwarmEvent::NewListenAddr { address, .. } =
-                listener.swarm.select_next_some().await
-            {
-                break address;
-            }
-        };
+        let address = next_quic_listen_addr(&mut listener).await;
         let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
@@ -5518,7 +5649,12 @@ mod tests {
                 assert_eq!(outcome, swarm_adapter::DialOutcome::Queued);
                 // Closed as soon as it is up, the first time.
                 loop {
-                    match events.next().await.expect("the swarm runs") {
+                    let swarm_adapter::AdapterEvent::Swarm(event) =
+                        events.next().await.expect("the swarm runs")
+                    else {
+                        continue;
+                    };
+                    match event {
                         SwarmEvent::ConnectionEstablished { connection_id, .. } => {
                             connections.push(connection_id);
                             if connections.len() == 2 {
@@ -5527,6 +5663,9 @@ mod tests {
                             handle.disconnect(listener_id, vec![connection_id]);
                         }
                         SwarmEvent::ConnectionClosed { .. } => break,
+                        SwarmEvent::OutgoingConnectionError { error, .. } => {
+                            panic!("a dial failed: {error:?}");
+                        }
                         _ => {}
                     }
                 }
@@ -5722,6 +5861,100 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), connected)
             .await
             .expect("the bootnode is reached within the timeout");
+    }
+
+    /// A beacon data directory's store over `backend`, as a start finds it
+    /// when `P2P::spawn` runs.
+    fn beacon_store_on(backend: Arc<dyn ethlambda_storage::StorageBackend>) -> Store {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        Store::init_beacon(
+            backend,
+            config.genesis_time,
+            config,
+            H256::ZERO,
+            ethlambda_types::checkpoint::Checkpoint::default(),
+            0,
+        )
+    }
+
+    /// A beacon node started on `store` the way the binary starts one, with
+    /// discovery off.
+    async fn spawn_beacon_node(store: Store) -> Result<P2P, SpawnError> {
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let built =
+            build_swarm(test_support::beacon_test_swarm_config(&config)).expect("swarm builds");
+        P2P::spawn(
+            built,
+            store,
+            HashMap::new(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            None,
+        )
+        .await
+    }
+
+    /// A started beacon node serves `MetaData` above the number its data
+    /// directory recorded, and has recorded what it serves, by the time
+    /// `P2P::spawn` returns: before any peer can be answered. Above rather
+    /// than one past, since the actor's first fork schedule step may already
+    /// have bumped it.
+    #[tokio::test]
+    async fn a_started_beacon_node_serves_metadata_above_the_recorded_number() {
+        use ethlambda_storage::backend::InMemoryBackend;
+
+        let store = beacon_store_on(Arc::new(InMemoryBackend::new()));
+        store.raise_p2p_metadata_seq_number(41).expect("writes");
+
+        let p2p = spawn_beacon_node(store.clone())
+            .await
+            .expect("the node starts");
+
+        let served = p2p
+            .local_metadata()
+            .expect("a beacon node serves MetaData")
+            .get()
+            .seq_number;
+        assert!(served > 41, "serves {served}");
+        let recorded = store
+            .p2p_metadata_seq_number()
+            .expect("the record reads")
+            .expect("a number is recorded");
+        assert!(recorded >= served, "records {recorded}, serves {served}");
+    }
+
+    /// A beacon node whose recorded `MetaData` sequence number does not
+    /// decode refuses to start, and leaves the row as it was.
+    #[tokio::test]
+    async fn a_beacon_node_refuses_to_start_on_a_corrupt_metadata_seq_number() {
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend, Table};
+
+        let key: &[u8] = b"p2p_metadata_seq_number";
+        let corrupt = vec![1, 2, 3];
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let store = beacon_store_on(Arc::clone(&backend));
+        let mut batch = backend.begin_write().expect("write batch");
+        let entries = vec![(key.to_vec(), corrupt.clone())];
+        batch.put_batch(Table::Metadata, entries).expect("put");
+        batch.commit().expect("commit");
+
+        let Err(err) = spawn_beacon_node(store).await else {
+            panic!("the node started on a corrupt MetaData sequence number");
+        };
+
+        assert!(
+            matches!(
+                err,
+                SpawnError::MetadataSeqNumber(ethlambda_storage::Error::CorruptMetadata(_))
+            ),
+            "{err}"
+        );
+        let view = backend.begin_read().expect("read view");
+        let row = view.get(Table::Metadata, key).expect("reads");
+        assert_eq!(row, Some(corrupt));
     }
 
     /// What `server` sent the swarm since the last call, as each request's
@@ -7166,42 +7399,14 @@ mod tests {
         }
 
         /// Every [`BehaviourEvent`] variant that carries a req/resp event,
-        /// tagged with the [`ReqRespProtocol`] that names it. A test-local
-        /// mirror of [`handle_behaviour_event`]'s own tagging match, kept
-        /// separate because that one needs a live `P2PServer` and this test
-        /// drives bare swarms.
+        /// tagged with the [`ReqRespProtocol`] that names it.
         fn tag_req_resp_event(
             event: BehaviourEvent,
         ) -> Option<(ReqRespProtocol, request_response::Event<Request, Response>)> {
             let BehaviourEvent::ReqResp(event) = event else {
                 return None;
             };
-            Some(match event {
-                ReqRespEvent::LeanStatus(e) => (ReqRespProtocol::LeanStatus, e),
-                ReqRespEvent::LeanBlocksByRoot(e) => (ReqRespProtocol::LeanBlocksByRoot, e),
-                ReqRespEvent::LeanBlocksByRange(e) => (ReqRespProtocol::LeanBlocksByRange, e),
-                ReqRespEvent::BeaconStatusV1(e) => (ReqRespProtocol::BeaconStatusV1, e),
-                ReqRespEvent::BeaconStatusV2(e) => (ReqRespProtocol::BeaconStatusV2, e),
-                ReqRespEvent::BeaconPing(e) => (ReqRespProtocol::BeaconPing, e),
-                ReqRespEvent::BeaconMetadataV1(e) => (ReqRespProtocol::BeaconMetadataV1, e),
-                ReqRespEvent::BeaconMetadataV2(e) => (ReqRespProtocol::BeaconMetadataV2, e),
-                ReqRespEvent::BeaconMetadataV3(e) => (ReqRespProtocol::BeaconMetadataV3, e),
-                ReqRespEvent::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
-                ReqRespEvent::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
-                ReqRespEvent::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
-                ReqRespEvent::DataColumnSidecarsByRange(e) => {
-                    (ReqRespProtocol::DataColumnSidecarsByRange, e)
-                }
-                ReqRespEvent::DataColumnSidecarsByRoot(e) => {
-                    (ReqRespProtocol::DataColumnSidecarsByRoot, e)
-                }
-                ReqRespEvent::ExecutionPayloadEnvelopesByRange(e) => {
-                    (ReqRespProtocol::ExecutionPayloadEnvelopesByRange, e)
-                }
-                ReqRespEvent::ExecutionPayloadEnvelopesByRoot(e) => {
-                    (ReqRespProtocol::ExecutionPayloadEnvelopesByRoot, e)
-                }
-            })
+            Some(event.into_tagged())
         }
 
         /// Answer whatever the listener actually decoded, so even a garbled,
@@ -7281,18 +7486,20 @@ mod tests {
                 head_root: Root::ZERO,
                 head_slot: 0,
             }));
-            let status_id = ReqRespRequestId {
-                protocol: ReqRespProtocol::BeaconStatusV1,
-                id: dialer
+            // Sent on the fields directly, as the adapter's `send_on_swarm`
+            // does, so the ids are libp2p's own.
+            let status_id = (
+                ReqRespProtocol::BeaconStatusV1,
+                dialer
                     .swarm
                     .behaviour_mut()
                     .req_resp
                     .beacon_status_v1
                     .send_request(&listener.local_peer_id, status),
-            };
-            let metadata_id = ReqRespRequestId {
-                protocol: ReqRespProtocol::BeaconMetadataV3,
-                id: dialer
+            );
+            let metadata_id = (
+                ReqRespProtocol::BeaconMetadataV3,
+                dialer
                     .swarm
                     .behaviour_mut()
                     .req_resp
@@ -7301,7 +7508,7 @@ mod tests {
                         &listener.local_peer_id,
                         Request::MetaData(protocols::METADATA_V3),
                     ),
-            };
+            );
 
             let (mut status_correct, mut metadata_correct) = (None, None);
             let drive = async {
@@ -7318,7 +7525,7 @@ mod tests {
                                     message: request_response::Message::Response { request_id, response },
                                     ..
                                 } => {
-                                    let id = ReqRespRequestId { protocol, id: request_id };
+                                    let id = (protocol, request_id);
                                     // Correct means both "answered" and
                                     // "answered with the payload shape this
                                     // id's own request expects": a response
@@ -7342,7 +7549,7 @@ mod tests {
                                     }
                                 }
                                 request_response::Event::OutboundFailure { request_id, .. } => {
-                                    let id = ReqRespRequestId { protocol, id: request_id };
+                                    let id = (protocol, request_id);
                                     if id == status_id {
                                         status_correct = Some(false);
                                     } else if id == metadata_id {
@@ -7853,6 +8060,83 @@ mod tests {
         );
     }
 
+    /// The bootnode `parse_enrs` makes of a signed record holding `ip`, `ip6`,
+    /// `tcp`, `udp`, and `extra_ports` under their own keys.
+    fn bootnode_of(
+        ip: Option<Ipv4Addr>,
+        ip6: Option<std::net::Ipv6Addr>,
+        tcp_port: Option<u16>,
+        udp_port: Option<u16>,
+        extra_ports: &[(&[u8], u64)],
+    ) -> Option<Bootnode> {
+        let signer = ::secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut pairs = ethrex_p2p::types::NodeRecordPairs {
+            ip,
+            ip6,
+            tcp_port,
+            udp_port,
+            ..Default::default()
+        };
+        for (key, port) in extra_ports {
+            assert!(pairs.set_extra_int(key, *port));
+        }
+        let record = NodeRecord::from_pairs(1, &signer, pairs).unwrap();
+        parse_enrs(vec![record.enr_url().unwrap()]).pop()
+    }
+
+    #[test]
+    fn parse_enrs_reads_an_ipv6_records_ports_as_the_ipv6_ones() {
+        let v6: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let ports = |bootnode: &Bootnode| {
+            assert_eq!(bootnode.ip, IpAddr::from(v6));
+            (bootnode.tcp_port, bootnode.udp_port, bootnode.quic_port)
+        };
+
+        let own: [(&[u8], u64); 3] = [(b"tcp6", 9001), (b"udp6", 9000), (b"quic6", 9002)];
+        let bootnode = bootnode_of(None, Some(v6), None, None, &own).expect("kept");
+        assert_eq!(ports(&bootnode), (Some(9001), Some(9000), Some(9002)));
+        let peer_id = bootnode.peer_id();
+        assert_eq!(
+            bootnode_dial_addrs(&bootnode, peer_id),
+            [
+                format!("/ip6/2001:db8::7/udp/9002/quic-v1/p2p/{peer_id}"),
+                format!("/ip6/2001:db8::7/tcp/9001/p2p/{peer_id}"),
+            ]
+            .map(|addr| addr.parse::<Multiaddr>().unwrap())
+        );
+        let seed = bootnode.as_discovery_node().expect("seeds discv5");
+        assert_eq!((seed.ip, seed.udp_port), (v6.into(), 9000));
+
+        // Its own entries win over the shared ones, which fill in for a missing
+        // `tcp6` or `udp6`. Nothing fills in for a missing `quic6`.
+        let both = bootnode_of(None, Some(v6), Some(1), Some(2), &own).expect("kept");
+        assert_eq!(ports(&both), (Some(9001), Some(9000), Some(9002)));
+        let shared = bootnode_of(None, Some(v6), Some(1), Some(2), &[(b"quic", 3)]).expect("kept");
+        assert_eq!(ports(&shared), (Some(1), Some(2), None));
+
+        // So a record with `quic` alone names no port at its IPv6 address.
+        assert!(bootnode_of(None, Some(v6), None, None, &[(b"quic", 3)]).is_none());
+    }
+
+    #[test]
+    fn parse_enrs_keeps_a_dual_stack_record_at_the_address_it_can_reach() {
+        let v4 = Ipv4Addr::new(203, 0, 113, 7);
+        let v6: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let v6_ports: [(&[u8], u64); 2] = [(b"tcp6", 9001), (b"udp6", 9000)];
+
+        let bootnode = bootnode_of(Some(v4), Some(v6), Some(1), Some(2), &v6_ports).expect("kept");
+        assert_eq!(bootnode.ip, IpAddr::from(v4));
+        assert_eq!((bootnode.tcp_port, bootnode.udp_port), (Some(1), Some(2)));
+
+        // With no port for the IPv4 address there is nothing to reach there.
+        let bootnode = bootnode_of(Some(v4), Some(v6), None, None, &v6_ports).expect("kept");
+        assert_eq!(bootnode.ip, IpAddr::from(v6));
+        assert_eq!(
+            (bootnode.tcp_port, bootnode.udp_port),
+            (Some(9001), Some(9000))
+        );
+    }
+
     #[test]
     fn parse_enrs_drops_a_record_whose_only_ports_are_zero() {
         use ::secp256k1 as raw_secp256k1;
@@ -8356,6 +8640,38 @@ mod tests {
         );
     }
 
+    /// A column ask for `block_root`'s `columns`, alone, as `fetch_block`
+    /// hands it over.
+    async fn fetch_missing_columns(server: &mut P2PServer, block_root: H256, columns: Vec<u64>) {
+        fetch_missing(server, vec![column_fetch(block_root, columns)]).await;
+    }
+
+    fn column_fetch(block_root: H256, columns: Vec<u64>) -> FetchRequest {
+        FetchRequest {
+            block_root,
+            needs_block: false,
+            needs_envelope: false,
+            columns,
+        }
+    }
+
+    /// Each `DataColumnsByRoot` request on the wire, as the blocks it asks
+    /// about with the columns asked of each.
+    fn column_requests(server: &P2PServer) -> Vec<Vec<(H256, Vec<u64>)>> {
+        server
+            .outbound_requests
+            .values()
+            .filter_map(|kind| match kind {
+                PendingRequestKind::Columns(asks) => Some(
+                    asks.iter()
+                        .map(|ask| (ask.block_root, ask.columns.clone()))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A beacon server with a custodian of column 1 and a peer that has said
     /// nothing about its custody.
     async fn column_server() -> (P2PServer, PeerId, PeerId) {
@@ -8412,5 +8728,71 @@ mod tests {
         // of this one's.
         assert_ne!(server.pending_column_requests[&root].lookup, stale);
         assert_eq!(server.outbound_requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn held_roots_re_asked_together_cost_each_peer_one_request() {
+        // The once-a-slot re-ask of three held blocks used to send each
+        // custodian three requests at once, one past the two a peer takes.
+        let (mut server, holder, silent) = column_server().await;
+        let roots = [0x63, 0x64, 0x65].map(H256::repeat_byte);
+
+        let requests = roots
+            .iter()
+            .map(|&root| column_fetch(root, vec![1, 2]))
+            .collect();
+        fetch_missing(&mut server, requests).await;
+
+        let mut sent = column_requests(&server);
+        assert_eq!(sent.len(), 2, "one request per peer: {sent:?}");
+        sent.sort_by_key(|asks| asks[0].1.clone());
+        for (asks, column) in sent.iter().zip([1, 2]) {
+            let expected: Vec<(H256, Vec<u64>)> =
+                roots.iter().map(|&root| (root, vec![column])).collect();
+            assert_eq!(*asks, expected, "every block, in the order asked");
+        }
+        // Each block keeps a lookup of its own, as if asked on its own.
+        let lookups: HashSet<u64> = roots
+            .iter()
+            .map(|root| {
+                let pending = &server.pending_column_requests[root];
+                assert_eq!(pending.asked, HashMap::from([(1, holder), (2, silent)]));
+                pending.lookup
+            })
+            .collect();
+        assert_eq!(lookups.len(), roots.len());
+    }
+
+    #[tokio::test]
+    async fn a_lone_ask_goes_out_at_once_in_a_request_of_its_own() {
+        // A block asked about on its own (a fresh hold) waits for nothing: two
+        // such asks are two requests to each peer, as they always were.
+        let (mut server, _, _) = column_server().await;
+
+        fetch_missing_columns(&mut server, H256::repeat_byte(0x66), vec![1, 2]).await;
+        assert_eq!(column_requests(&server).len(), 2);
+        fetch_missing_columns(&mut server, H256::repeat_byte(0x67), vec![1, 2]).await;
+
+        let sent = column_requests(&server);
+        assert_eq!(sent.len(), 4);
+        assert!(sent.iter().all(|asks| asks.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn one_root_twice_in_one_batch_is_one_lookup_asked_once() {
+        // A held block and a held envelope can name the same root; the second
+        // ask merges into the lookup the first started.
+        let (mut server, holder, silent) = column_server().await;
+        let root = H256::repeat_byte(0x68);
+
+        let requests = vec![column_fetch(root, vec![1]), column_fetch(root, vec![1, 2])];
+        fetch_missing(&mut server, requests).await;
+
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.columns, vec![1, 2]);
+        assert_eq!(pending.asked, HashMap::from([(1, holder), (2, silent)]));
+        let sent = column_requests(&server);
+        assert_eq!(sent.len(), 2, "one request per peer: {sent:?}");
+        assert!(sent.iter().all(|asks| asks.len() == 1));
     }
 }

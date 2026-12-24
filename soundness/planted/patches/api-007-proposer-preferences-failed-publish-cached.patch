@@ -1,0 +1,17 @@
+# Planted bug: POST /eth/v1/validator/proposer_preferences keeps preferences whose publish the network actor did not take, so the retry finds them cached and is answered 200 without a publish
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::a_failed_publish_is_not_cached_and_the_retry_goes_out
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index d6353b44..6924341c 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -310,9 +310,6 @@ impl Turn<'_> {
+     /// unless [`Self::published`] is called first.
+     fn record(&mut self, signed: &SignedProposerPreferences, wall_slot: Slot) -> bool {
+         let recorded = self.market.record_preferences(signed.clone(), wall_slot);
+-        if recorded {
+-            self.unpublished = Some(signed.clone());
+-        }
+         recorded
+     }
+ 

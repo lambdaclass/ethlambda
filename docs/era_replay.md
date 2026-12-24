@@ -54,14 +54,12 @@ first post-fork blocks are in file `F+1`, which is why CI chains `F+F+1`:
 
 | Network | altair | bellatrix | capella | deneb | electra | fulu | gloas |
 |---|---|---|---|---|---|---|---|
-| mainnet | 290 (not in CI, see Known limits) | 566 | 758 | 1053 | 1422 | 1607 | n/a |
+| mainnet | 290 (not in CI, see Known limits) | 566 | 758 | 1053 | 1422 | 1607 | 1975 |
 | sepolia | in era 0 | in era 0 | 222 | 518 | 869 | 1065 | 1379 |
-| hoodi | genesis | genesis | genesis | genesis | 8 | 198 | n/a |
+| hoodi | genesis | genesis | genesis | genesis | 8 | 198 | 561 |
 
-An era whose closing state is at or past a fork this build cannot process
-(Sepolia gloas, era 1379 and later) is refused up front with the last
-replayable era named. The check reads `GLOAS_FORK_EPOCH` from the network's
-`config.yaml`, which `Config` itself drops.
+Gloas eras replay from the blocks alone: a block carries its parent's execution
+requests, so the state transition never needs the payload envelopes.
 
 ## Command line
 
@@ -92,22 +90,25 @@ whole; only the one state being decoded is.
 
 `.github/workflows/era_replay.yml` runs on pushes to `main` that touch the
 state transition, the types, the ssz-tree or the era module, and on manual
-dispatch. It builds nothing: it waits for `docker_publish.yaml`'s
+dispatch. It builds nothing: it waits for `release.yaml`'s
 `ghcr.io/lambdaclass/ethlambda:sha-<7>` tag and runs `replay-era` in it, one job
-per entry:
+per entry. A commit whose release run was replaced while queued never gets an
+image, so a push run falls back to the first later commit on `main` that has one:
 
 | Network | Entries |
 |---|---|
 | mainnet | 566, 758, 1053, 1422, 1607+1608, latest (full eras) |
-| sepolia | 222, 518, 869, 1065+1066, 1378 (full eras) |
-| hoodi | 8, 198+199, latest (full eras, need the #648 cache, see Known limits) |
+| sepolia | 222, 518, 869, 1065+1066, 1379, 1380 (full eras) |
+| hoodi | 8, 198+199, 561+562, latest (full eras, need the #648 cache, see Known limits) |
 
 Hoodi era 8 is the last deneb blocks, with the electra upgrade (epoch 2048) in
 our closing `process_slots`; `198+199` is the fulu upgrade (epoch 50688) plus
-the first fulu era.
+the first fulu era, and `561+562` is the same for gloas (epoch 143616). Sepolia
+1379 and 1380 are not chained, see Known limits.
 
-Each job uploads its `report.json`; a failed push run posts the commit, the
-failing entries and the run URL to Slack. Manual dispatch takes an `image` and
+Each job uploads its `report.json`. A push run's result goes to Slack through
+`ci_slack_notifications.yml`: a failure lists the commit, each failing entry
+with the step it failed at, and the run URL. Manual dispatch takes an `image` and
 an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.
 `mainnet:290 hoodi:199 hoodi:9@512`.
@@ -121,6 +122,12 @@ an `eras` override of space-separated `network:era[+era...][@K]` entries, where
   against 0.65 s on mainnet, because `get_base_reward_per_increment` scans the
   whole registry once per attestation (`stf/deneb.rs:359`,
   `stf/electra.rs:764`). A full era would then exceed the job limit.
+- **Sepolia's gloas upgrade does not replay.** Sepolia forked on 2026-10-06,
+  before consensus-specs #5808 made `upgrade_to_gloas` clear the fork slot's
+  `execution_payload_availability` bit. We implement the current rule, so
+  `1379+1380` chained rejects the first gloas block (slot 11296768) on its state
+  root. Each era passes on its own, since 1380 then starts from the stored gloas
+  state. Hoodi forked after the change, so `561+562` covers the upgrade.
 - **Smoke runs do not cross fork boundaries.** A `--max-blocks` run stops
   mid-era, so it never reaches the closing `process_slots` where the upgrade
   runs, and it skips the end-of-era checks. The CI matrix has no smoke entries;
