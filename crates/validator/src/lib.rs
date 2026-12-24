@@ -2027,16 +2027,20 @@ fn send_owed<B: BeaconNodeApi + 'static>(
     }
 }
 
-/// Send the subnet subscriptions of every attester duty held, from a task of
-/// its own: after the attester schedule moved, a node was let back in, or the
-/// schedule was swapped. See [`send_owed`] for why nothing waits on it.
+/// Send the subnet subscriptions of every attester duty held from `slot` on,
+/// from a task of its own: after the attester schedule moved, a node was let
+/// back in, or the schedule was swapped. See [`send_owed`] for why nothing
+/// waits on it.
 ///
-/// In distributed mode, the epoch's selection round for the duties from
-/// `slot` on instead: the subscriptions go out, the middleware's combined
-/// proofs are asked for, and those they select are subscribed again with
-/// the role (see [`distributed::Distributed::spawn_round`]). `slot` is the
-/// first slot whose duties are still to be served, so a caller that runs
-/// after the slot's duties passes the next one.
+/// `slot` is the first slot whose duties are still to be served, so a caller
+/// that runs after the slot's duties passes the next one. The duties before it
+/// are left out, not only as useless: Nimbus refuses an entry two slots old
+/// with a 400, and drops every entry after it in the request.
+///
+/// In distributed mode, the epoch's selection round for those duties instead:
+/// the subscriptions go out, the middleware's combined proofs are asked for,
+/// and those they select are subscribed again with the role (see
+/// [`distributed::Distributed::spawn_round`]).
 fn spawn_subscriptions<B: BeaconNodeApi + 'static>(
     slot: u64,
     epoch: u64,
@@ -2046,7 +2050,8 @@ fn spawn_subscriptions<B: BeaconNodeApi + 'static>(
     context: &Arc<SigningContext>,
     distributed: Option<&Arc<distributed::Distributed<B>>>,
 ) {
-    let schedule = duties.all();
+    let mut schedule = duties.all();
+    schedule.retain(|duty| duty.slot >= slot);
     if let Some(distributed) = distributed {
         distributed.spawn_round(slot, schedule, store);
         return;
@@ -4457,10 +4462,10 @@ mod tests {
         assert_eq!(before.elapsed(), std::time::Duration::ZERO);
     }
 
-    /// What `spawn_subscriptions` sent, from slot 3201, for a schedule of two
-    /// duties in epoch 100: one at slot 3200, which has passed, and one at
-    /// 3205. In distributed mode when `context` is.
-    async fn subscriptions_spawned_from_3201(context: SigningContext) -> Arc<MockBeaconNode> {
+    /// What `spawn_subscriptions` sent, from `slot`, for a schedule of two
+    /// duties in epoch 100, at slots 3200 and 3205. In distributed mode when
+    /// `context` is.
+    async fn subscriptions_spawned_from(slot: u64, context: SigningContext) -> Arc<MockBeaconNode> {
         let mut store = ValidatorStore::new();
         let secret: [u8; 32] =
             hex::decode("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
@@ -4487,7 +4492,7 @@ mod tests {
             .then(|| Arc::new(distributed::Distributed::new(node.clone(), context.clone())));
 
         let distributed = distributed.as_ref();
-        spawn_subscriptions(3201, 100, &node, &duties, &store, &context, distributed);
+        spawn_subscriptions(slot, 100, &node, &duties, &store, &context, distributed);
         // On the paused clock: back once the task it spawned has run.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         node
@@ -4499,7 +4504,7 @@ mod tests {
     /// it passes the next slot.
     #[tokio::test(start_paused = true)]
     async fn in_distributed_mode_the_subscriptions_go_through_the_selection_round() {
-        let node = subscriptions_spawned_from_3201(context().with_distributed()).await;
+        let node = subscriptions_spawned_from(3201, context().with_distributed()).await;
 
         let asked: Vec<u64> = node
             .selection_requests()
@@ -4516,19 +4521,27 @@ mod tests {
         assert_eq!(subscribed, vec![3205]);
     }
 
-    /// With the mode off the whole schedule held is subscribed as it is, and
-    /// no middleware is asked for anything.
+    /// With the mode off, a round sent mid-epoch names the duties from its slot
+    /// on, that slot's included, and none that has passed: Nimbus refuses the
+    /// request at the first stale entry. No middleware is asked for anything.
     #[tokio::test(start_paused = true)]
-    async fn with_distributed_mode_off_the_schedule_is_subscribed_without_an_exchange() {
-        let node = subscriptions_spawned_from_3201(context()).await;
+    async fn a_mid_epoch_resend_leaves_out_the_duties_that_passed() {
+        for (slot, expected) in [
+            (3200, vec![3200, 3205]),
+            (3201, vec![3205]),
+            (3205, vec![3205]),
+            (3206, vec![]),
+        ] {
+            let node = subscriptions_spawned_from(slot, context()).await;
 
-        assert!(node.selection_requests().is_empty());
-        let mut subscribed: Vec<u64> = node
-            .subscriptions()
-            .iter()
-            .map(|entry| entry.slot)
-            .collect();
-        subscribed.sort_unstable();
-        assert_eq!(subscribed, vec![3200, 3205]);
+            assert!(node.selection_requests().is_empty());
+            let mut subscribed: Vec<u64> = node
+                .subscriptions()
+                .iter()
+                .map(|entry| entry.slot)
+                .collect();
+            subscribed.sort_unstable();
+            assert_eq!(subscribed, expected, "from slot {slot}");
+        }
     }
 }
