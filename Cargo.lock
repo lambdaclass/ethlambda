@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "clap",
  "ethlambda-blockchain",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-blockchain"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "bytes",
  "datatest-stable",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-crypto"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "blst",
  "ethlambda-metrics",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-engine"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "ethlambda-types",
@@ -2224,14 +2224,14 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-fork-choice"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "ethlambda-types",
 ]
 
 [[package]]
 name = "ethlambda-metrics"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "prometheus",
  "thiserror 2.0.21",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-network-api"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "ethlambda-types",
  "spawned-concurrency",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-p2p"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "either",
  "ethlambda-metrics",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-rpc"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "axum",
  "bs58",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-ssz-tree"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
  "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=70102bd65813ffa21cd33230dd579bf685275291)",
@@ -2334,7 +2334,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-state-transition"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "blst",
  "c-kzg",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-storage"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "arc-swap",
  "blst",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-telemetry"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "axum",
  "ethlambda-metrics",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-test-fixtures"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "ethlambda-state-transition",
  "ethlambda-types",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-types"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "datatest-stable",
  "ethlambda-ssz-tree",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "ethlambda-validator"
-version = "2.0.1"
+version = "3.0.0"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
