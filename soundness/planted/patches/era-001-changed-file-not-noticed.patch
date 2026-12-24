@@ -2,10 +2,10 @@
 # Invariant: ERA-001
 # Expect: era::download::tests::an_interrupted_download_resumes_where_it_stopped
 diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
-index 50f544c0f..2ccc59b18 100644
+index afd05523b..f981c4ed4 100644
 --- a/bin/ethlambda/src/era/download.rs
 +++ b/bin/ethlambda/src/era/download.rs
-@@ -182,8 +182,8 @@ impl Download {
+@@ -184,8 +184,8 @@ impl Download {
              && self.written > 0
          {
              request = request
@@ -14,5 +14,5 @@ index 50f544c0f..2ccc59b18 100644
 +                .header(RANGE, format!("bytes={}-", self.written));
 +            let _ = (IF_RANGE, etag);
          }
-         let mut response = request
-             .send()
+         let response = request.send().await;
+         // Cut off after its last byte, a file has no rest to ask for.

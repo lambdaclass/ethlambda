@@ -71,6 +71,8 @@ fn is_transient(err: &eyre::Report) -> bool {
             status.is_server_error()
                 || status == StatusCode::TOO_MANY_REQUESTS
                 || status == StatusCode::REQUEST_TIMEOUT
+                // The next attempt asks for the whole file.
+                || status == StatusCode::RANGE_NOT_SATISFIABLE
         })
     })
 }
@@ -185,9 +187,14 @@ impl Download {
                 .header(RANGE, format!("bytes={}-", self.written))
                 .header(IF_RANGE, etag);
         }
-        let mut response = request
-            .send()
-            .await
+        let response = request.send().await;
+        // Cut off after its last byte, a file has no rest to ask for.
+        if let Ok(response) = &response
+            && response.status() == StatusCode::RANGE_NOT_SATISFIABLE
+        {
+            self.etag = None;
+        }
+        let mut response = response
             .and_then(|response| response.error_for_status())
             .wrap_err_with(|| format!("downloading {url}"))?;
         let total = if response.status() == StatusCode::PARTIAL_CONTENT {
@@ -352,6 +359,22 @@ mod tests {
             assert!(result.is_err());
             assert_eq!(bytes, b"0123");
         }
+    }
+
+    /// Cut off between its last byte and the end of its chunked framing, a
+    /// file has all its bytes here and no rest to ask for.
+    #[tokio::test]
+    async fn a_download_cut_off_after_its_last_byte_starts_over() {
+        let (result, bytes, requests) = download_from(&[
+            "HTTP/1.1 200 OK\r\netag: \"a\"\r\ntransfer-encoding: chunked\r\n\r\n4\r\n0123\r\n",
+            "HTTP/1.1 416 Range Not Satisfiable\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\netag: \"a\"\r\ncontent-length: 4\r\n\r\n0123",
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(bytes, b"0123");
+        assert!(requests[1].contains("\r\nrange: bytes=4-\r\n"));
+        assert!(!requests[2].contains("range:"));
     }
 
     #[tokio::test]
