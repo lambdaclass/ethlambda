@@ -10,7 +10,11 @@
 //! attester slashing from [`P2PServer::attester_slashing_validation_permits`],
 //! a sync committee message or contribution from
 //! [`P2PServer::sync_validation_permits`]. Either way
-//! the blocking task sends a [`GossipVerdict`] back to the actor. Every beacon
+//! the blocking task sends a [`GossipVerdict`] back to the actor. The kinds
+//! that arrive in bursts and cost a pairing or a KZG proof each (subnet
+//! attestations, aggregates, sync committee messages, data columns) are queued
+//! instead and verified in batches by [`crate::beacon::batched`], which draws
+//! its drainer's permit from the same pool. Every beacon
 //! gossip message ends in exactly one [`report`]: gossipsub holds each one
 //! until then. A gloas data column sidecar judged `Queue` is reported later
 //! than the rest, once its deferred validation decides, or when gossipsub's
@@ -53,7 +57,7 @@ use tracing::{debug, error, warn};
 
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
 use crate::beacon::sync_committee::{scheduled_contribution_id, scheduled_message_id};
-use crate::beacon::{column_checks, deferred_columns, topics};
+use crate::beacon::{batched, column_checks, deferred_columns, topics};
 use crate::gossipsub::operation_kind;
 use crate::swarm_adapter::OwedRelay;
 use crate::{P2PServer, metrics, p2p_protocol};
@@ -702,10 +706,10 @@ pub(crate) enum Dispatch {
 
 /// A blocking task's verdict, sent back to the p2p actor.
 pub(crate) struct GossipVerdict {
-    id: GossipId,
-    outcome: Outcome,
-    object: Validated,
-    check: Check,
+    pub(crate) id: GossipId,
+    pub(crate) outcome: Outcome,
+    pub(crate) object: Validated,
+    pub(crate) check: Check,
 }
 
 impl Message for GossipVerdict {
@@ -1195,7 +1199,7 @@ fn take_duplicate_relay(server: &P2PServer, id: &GossipId) -> Option<Submitted> 
 /// operation topics but one) from the attestation pool, attester slashings
 /// from a small pool of their own, and the sync committee's messages and
 /// contributions from a pool of their own, so no burst starves another.
-fn permits_for<'a>(
+pub(crate) fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
 ) -> &'a std::sync::Arc<tokio::sync::Semaphore> {
@@ -1211,7 +1215,7 @@ fn permits_for<'a>(
 /// The label (see [`metrics::VALIDATION_POOLS`]) of the permit pool
 /// [`permits_for`] draws `object`'s permit from. The one `match` on the
 /// object kind, so the pool metrics and the pool actually used cannot differ.
-fn pool_of(object: &Validated) -> &'static str {
+pub(crate) fn pool_of(object: &Validated) -> &'static str {
     match object {
         Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
         // Before the other operations: see `ATTESTER_SLASHING_VALIDATION_PERMITS`.
@@ -1255,13 +1259,15 @@ pub(crate) fn spawn_stateful_checks(
     id: GossipId,
     object: Validated,
 ) {
+    // The kinds that arrive in bursts and cost a pairing or a KZG proof each
+    // are verified in batches; see [`batched`].
+    let object = match batched::Kind::of(&object) {
+        Some(kind) => return batched::enqueue(server, ctx, kind, id, object),
+        None => object,
+    };
     let pool = pool_of(&object);
     let Ok(permit) = permits_for(server, &object).clone().try_acquire_owned() else {
-        metrics::inc_validation_permit_exhausted(pool);
-        let received_at = id.received_at;
-        let outcome = Outcome::Ignore(IgnoreReason::Overloaded);
-        report(server, id, outcome);
-        object.forward(server, received_at, outcome);
+        report_overloaded(server, pool, id, object);
         return;
     };
     let store = server.store.clone();
@@ -1273,56 +1279,7 @@ pub(crate) fn spawn_stateful_checks(
         let _in_use = in_use;
         let _run = task.start();
         let mut object = object;
-        let mut check = Check::First;
-        // One `guarded` around the probe too: `has_state` panics, rather
-        // than returning an error, on a storage failure.
-        let outcome = guarded(|| {
-            let outcome = object.stateful_checks(&store);
-            // A missing post-state means the block is still importing only
-            // when it has no stored state either. With one, it was imported:
-            // its state left the cache since, and no release will come for
-            // it, or it landed while this check ran, and its release may
-            // already be gone. Either way the vote is checked once more now
-            // and not parked.
-            let imported = outcome == Outcome::Ignore(IgnoreReason::StateUnavailable)
-                && parkable_root(&object, outcome)
-                    .is_some_and(|root| store.has_state(&root).is_ok_and(|stored| stored));
-            if !imported {
-                return outcome;
-            }
-            check = Check::Repeated;
-            // An aggregate's votes go to fork choice, so for one the evicted
-            // state is read back from storage, under the gates
-            // `recheck_with_evicted_state` documents. A subnet attestation is
-            // only relayed, and is not worth a load.
-            if let Validated::Aggregate {
-                aggregate,
-                attesting_indices,
-            } = &mut object
-            {
-                let pace = gossip::aggregate::evicted_state_pace(&store.config());
-                return match gossip::aggregate::recheck_with_evicted_state(&store, aggregate, pace)
-                {
-                    Ok(indices) => {
-                        crate::metrics::inc_evicted_state_rechecks("accepted");
-                        *attesting_indices = indices;
-                        Outcome::Accept
-                    }
-                    Err(outcome) => {
-                        let unavailable =
-                            outcome == Outcome::Ignore(IgnoreReason::StateUnavailable);
-                        let result = if unavailable {
-                            "unavailable"
-                        } else {
-                            "refused"
-                        };
-                        crate::metrics::inc_evicted_state_rechecks(result);
-                        outcome
-                    }
-                };
-            }
-            object.stateful_checks(&store)
-        });
+        let (outcome, check) = check_alone(&store, &mut object);
         let _ = actor
             .send(GossipVerdict {
                 id,
@@ -1334,6 +1291,72 @@ pub(crate) fn spawn_stateful_checks(
     });
 }
 
+/// `object`'s stateful checks on their own, and which check of its message the
+/// outcome answers.
+pub(crate) fn check_alone(store: &Store, object: &mut Validated) -> (Outcome, Check) {
+    let mut check = Check::First;
+    // One `guarded` around the probe too: `has_state` panics, rather
+    // than returning an error, on a storage failure.
+    let outcome = guarded(|| {
+        let outcome = object.stateful_checks(store);
+        // A missing post-state means the block is still importing only
+        // when it has no stored state either. With one, it was imported:
+        // its state left the cache since, and no release will come for
+        // it, or it landed while this check ran, and its release may
+        // already be gone. Either way the vote is checked once more now
+        // and not parked.
+        let imported = outcome == Outcome::Ignore(IgnoreReason::StateUnavailable)
+            && parkable_root(object, outcome)
+                .is_some_and(|root| store.has_state(&root).is_ok_and(|stored| stored));
+        if !imported {
+            return outcome;
+        }
+        check = Check::Repeated;
+        // An aggregate's votes go to fork choice, so for one the evicted
+        // state is read back from storage, under the gates
+        // `recheck_with_evicted_state` documents. A subnet attestation is
+        // only relayed, and is not worth a load.
+        if let Validated::Aggregate {
+            aggregate,
+            attesting_indices,
+        } = object
+        {
+            let pace = gossip::aggregate::evicted_state_pace(&store.config());
+            return match gossip::aggregate::recheck_with_evicted_state(store, aggregate, pace) {
+                Ok(indices) => {
+                    crate::metrics::inc_evicted_state_rechecks("accepted");
+                    *attesting_indices = indices;
+                    Outcome::Accept
+                }
+                Err(outcome) => {
+                    let unavailable = outcome == Outcome::Ignore(IgnoreReason::StateUnavailable);
+                    let result = if unavailable {
+                        "unavailable"
+                    } else {
+                        "refused"
+                    };
+                    crate::metrics::inc_evicted_state_rechecks(result);
+                    outcome
+                }
+            };
+        }
+        object.stateful_checks(store)
+    });
+    (outcome, check)
+}
+
+/// Answer `object` `Ignore(Overloaded)`: its pool had no permit (or its batch
+/// queue was full), and holding it for later would only make its verdict
+/// arrive after gossipsub's cache has evicted the message. Forwarded as
+/// [`Validated::forward`] documents for that outcome.
+pub(crate) fn report_overloaded(server: &P2PServer, pool: &str, id: GossipId, object: Validated) {
+    metrics::inc_validation_permit_exhausted(pool);
+    let received_at = id.received_at;
+    let outcome = Outcome::Ignore(IgnoreReason::Overloaded);
+    report(server, id, outcome);
+    object.forward(server, received_at, outcome);
+}
+
 /// `checks()`, with a panic turned into `Ignore(Internal)`.
 ///
 /// A panic inside validation (a `Store` read's `.expect()` on a DB error, say)
@@ -1341,7 +1364,14 @@ pub(crate) fn spawn_stateful_checks(
 /// cache evicts it. The blocking thread's permit is unaffected either way: it
 /// drops on unwind exactly as it would on a normal return.
 pub(crate) fn guarded(checks: impl FnOnce() -> Outcome) -> Outcome {
-    catch_unwind(AssertUnwindSafe(checks)).unwrap_or_else(|payload| {
+    guarded_try(checks).unwrap_or_else(|outcome| outcome)
+}
+
+/// `checks()`, with a panic turned into `Err(Ignore(Internal))`: [`guarded`]
+/// for a closure that returns more than a verdict, such as one stage of a
+/// batch, whose panic must cost only the object it was working on.
+pub(crate) fn guarded_try<T>(checks: impl FnOnce() -> T) -> Result<T, Outcome> {
+    catch_unwind(AssertUnwindSafe(checks)).map_err(|payload| {
         let panic_message = payload
             .downcast_ref::<&str>()
             .copied()

@@ -98,6 +98,69 @@ pub fn cheap_checks(
 /// storage, so a bad proof costs this path no cold read. The chain checks are
 /// the ones that may rebuild a parent state, and bound how many at once.
 pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
+    let proven = match fulu_before_kzg(store, sidecar) {
+        Ok(proven) => proven,
+        Err(outcome) => return outcome,
+    };
+    // [REJECT] Every cell matches its commitment and proof.
+    let kzg = {
+        let _timing = metrics::time_data_column_kzg_verify();
+        fork_choice::verify_data_column_sidecar_kzg_proofs(sidecar)
+    };
+    if !matches!(kzg, Ok(true)) {
+        return Outcome::Reject(RejectReason::Kzg);
+    }
+    proven
+}
+
+/// [`stateful_checks`] or [`stateful_checks_gloas`] of many sidecars, one
+/// verdict each and in order, with their KZG proofs verified in batches
+/// ([`kzg_verdicts_in_parallel`]).
+pub fn stateful_checks_batch(store: &Store, sidecars: &[&AnyDataColumnSidecar]) -> Vec<Outcome> {
+    let prepared: Vec<Result<(PendingKzg, Outcome), Outcome>> = sidecars
+        .par_iter()
+        .map(|sidecar| {
+            let (commitments, proven) = match sidecar {
+                AnyDataColumnSidecar::Fulu(sidecar) => {
+                    let proven = fulu_before_kzg(store, sidecar)?;
+                    (sidecar.kzg_commitments.to_vec(), proven)
+                }
+                AnyDataColumnSidecar::Gloas(sidecar) => {
+                    let block = gloas_block(store, &sidecar.beacon_block_root);
+                    let commitments = gloas_before_kzg(sidecar, &block)?.to_vec();
+                    (commitments, Outcome::Accept)
+                }
+            };
+            let pending = PendingKzg {
+                commitments,
+                awaits_parent: None,
+            };
+            Ok((pending, proven))
+        })
+        .collect();
+    let pending: Vec<(&AnyDataColumnSidecar, &PendingKzg)> = sidecars
+        .iter()
+        .zip(&prepared)
+        .filter_map(|(sidecar, prepared)| Some((*sidecar, &prepared.as_ref().ok()?.0)))
+        .collect();
+    let mut verdicts = kzg_verdicts_in_parallel(&pending).into_iter();
+    prepared
+        .iter()
+        .map(|prepared| match prepared {
+            Err(outcome) => *outcome,
+            Ok((_, proven)) => match verdicts.next() {
+                Some(ChainVerdict::Keep) => *proven,
+                Some(ChainVerdict::Drop(outcome)) => outcome,
+                _ => Outcome::Ignore(IgnoreReason::Internal),
+            },
+        })
+        .collect()
+}
+
+/// Every rule of [`stateful_checks`] but the KZG proofs. `Ok` is the verdict
+/// if they verify: the lookahead's, the one rule after them, which is a pure
+/// read. An `Err` is the verdict whatever they say.
+fn fulu_before_kzg(store: &Store, sidecar: &DataColumnSidecar) -> Result<Outcome, Outcome> {
     let signed_header = &sidecar.signed_block_header;
     let header = &signed_header.message;
     let parent_known = store.has_block(&header.parent_root);
@@ -118,35 +181,22 @@ pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
         } else {
             QueueReason::ParentUnknown
         };
-        return match recent_signature(store, signed_header) {
+        return Err(match recent_signature(store, signed_header) {
             RecentSignature::Verified => Outcome::Queue(reason),
             RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
             RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
-        };
+        });
     };
-    if let Err(outcome) =
-        judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Queue)
-    {
-        return outcome;
-    }
+    judge_header_against_parent(store, signed_header, &parent_state, PastLookahead::Queue)?;
     // [REJECT] The commitments are the ones the block committed to.
     if !fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar) {
-        return Outcome::Reject(RejectReason::InclusionProof);
-    }
-    // [REJECT] Every cell matches its commitment and proof.
-    let kzg = {
-        let _timing = metrics::time_data_column_kzg_verify();
-        fork_choice::verify_data_column_sidecar_kzg_proofs(sidecar)
-    };
-    if !matches!(kzg, Ok(true)) {
-        return Outcome::Reject(RejectReason::Kzg);
+        return Err(Outcome::Reject(RejectReason::InclusionProof));
     }
     // [IGNORE] The sidecar's slot is outside the parent state's proposer
     // lookahead window (MAY queue).
-    if let Err(outcome) = lookahead_covers(&parent_state, header.slot) {
-        return outcome;
-    }
-    Outcome::Accept
+    Ok(lookahead_covers(&parent_state, header.slot)
+        .err()
+        .unwrap_or(Outcome::Accept))
 }
 
 /// What the chain may do with a sidecar [`chain_checks`] judged.

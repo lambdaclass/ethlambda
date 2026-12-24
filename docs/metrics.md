@@ -555,13 +555,17 @@ ethlambda-specific, not part of the leanMetrics spec.
 |------|------|-------|-------------------------|--------|---------|
 | `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck | |
 | `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,attester_slashing,builder,sync | |
+| `lean_beacon_gossip_batch_size` | Histogram | Gossip messages verified together in one drain pass | Before each batch is verified | kind=votes,sync_committee,column | 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 |
+| `lean_beacon_gossip_batch_fallback_total` | Counter | Batches of more than one message in which a signature or a proof failed, so messages were checked one by one | After such a batch | kind=votes,sync_committee,column | |
 | `lean_beacon_validation_queue_seconds` | Histogram | Time from `spawn_blocking` being called to the closure starting (tokio blocking-pool queueing) | When the closure starts | kind | 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4 |
 | `lean_beacon_validation_run_seconds` | Histogram | Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under `beacon_attestation_recheck` or `beacon_aggregate_and_proof_recheck` | When the closure ends (panic included) | kind | same as above |
 | `lean_beacon_column_check_permit_wait_seconds` | Histogram | Time a block's fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a `column_check` permit | When the permit is granted | kind=column_check,envelope_check | same as above |
 | `lean_beacon_epoch_precompute_running` | Gauge | 1 while an epoch precompute worker runs its advance | Worker start / end | | |
 
 `kind` on the queue and run histograms is the gossip topic kind above for gossip
-validation. `column_check` and `envelope_check` are the tasks of
+validation. For the kinds verified in batches (see
+[Gossip](beacon_wire.md)) a sample is one drainer's whole run, under the topic
+of the message that started it. `column_check` and `envelope_check` are the tasks of
 `check_and_forward` (fetched and replayed columns) and of the envelope checks:
 their queue delay is measured from `spawn_blocking`, after the permit wait, which
 has its own histogram, so the two add up. `column_check` covers both stages of a
@@ -785,6 +789,7 @@ ethlambda-specific, not part of the leanMetrics spec.
 | Name | Type | Usage | Sample collection event | Labels |
 |------|------|-------|-------------------------|--------|
 | `lean_beacon_pubkey_cache_lookups_total` | Counter | Public keys resolved for a signature check, by whether the cache already held them | Once per signature check, counting every signer | result=hit,miss |
+| `lean_beacon_hashed_message_cache_lookups_total` | Counter | Signing roots resolved to a G2 point for a signature check, by whether the hashed-message cache already held the hash | Once per distinct message of a check or batch | result=hit,miss |
 | `lean_beacon_pubkey_cache_entries` | Gauge | Validated public keys the cache holds, by structure: `table` for keys looked up by validator index, `map` for keys looked up by bytes. A key reached both ways is counted in both. It was one unlabeled series before the label existed; a dashboard or alert reading it needs `sum(lean_beacon_pubkey_cache_entries)` now | On each key added; the cache never removes one | structure=map,table |
 | `lean_beacon_pubkey_cache_index_chunks` | Gauge | Chunks of the index table allocated. The table's memory follows this rather than its entry count, since a chunk is allocated in full on its first key | On each chunk allocated; chunks are never freed | |
 

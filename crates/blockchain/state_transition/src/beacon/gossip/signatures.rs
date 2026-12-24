@@ -1,9 +1,11 @@
 //! A gossip rule's signature checks, run where the rule stands or collected
 //! so a whole batch of messages is verified together.
 //!
-//! Gossip judges one message at a time and checks each signature where its
-//! rule stands ([`VerifyNow`]). The Beacon API's submission endpoints judge a
-//! validator client's whole batch at once: there the same rules run with
+//! A message judged alone has each signature checked where its rule stands
+//! ([`VerifyNow`]). The Beacon API's submission endpoints judge a validator
+//! client's whole batch at once, and gossip drains its bursts (attestations,
+//! aggregates, sync committee messages) in batches: there the same rules run
+//! with
 //! their signature checks collected ([`Collect`]) into an [`Unverified`]
 //! answer, and [`settle`] verifies every check of the batch in one
 //! random-weighted pairing batch (`bls::verify_signature_sets`). Only when
@@ -28,6 +30,8 @@
 //! for that message, which costs its signatures only for a message that
 //! fails anyway. A check whose key or signature does not even decode fails
 //! the collected rule the same way.
+
+use rayon::prelude::*;
 
 use super::Outcome;
 use crate::beacon::bls::{EthFastAggregate, SignatureSet, verify_signature_sets};
@@ -120,7 +124,10 @@ impl<T> Unverified<T> {
 /// as a whole when any one check does, and only then is each item's checks
 /// verified one at a time, so a batch with a bad signature still names
 /// exactly which message and which check. An item with no checks passes.
-pub fn settle<T>(items: Vec<Unverified<T>>) -> Vec<Result<T, Outcome>> {
+///
+/// The one-at-a-time pass is spread over rayon's pool: a gossip batch holds up
+/// to a thousand messages, and one forged signature sends all of them there.
+pub fn settle<T: Send>(items: Vec<Unverified<T>>) -> Vec<Result<T, Outcome>> {
     let sets: Vec<SignatureSet> = items
         .iter()
         .flat_map(|item| item.checks.iter().map(|(set, _)| set.clone()))
@@ -129,7 +136,7 @@ pub fn settle<T>(items: Vec<Unverified<T>>) -> Vec<Result<T, Outcome>> {
         return items.into_iter().map(|item| Ok(item.value)).collect();
     }
     items
-        .into_iter()
+        .into_par_iter()
         .map(
             |item| match item.checks.iter().find(|(set, _)| !set.verify()) {
                 Some((_, failure)) => Err(*failure),

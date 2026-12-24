@@ -45,7 +45,9 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
-use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
+use rayon::prelude::*;
+
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow, settle};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
     is_gloas_slot, verify_attestation_payload_status, vote_descends_from_finalized,
@@ -186,6 +188,57 @@ pub fn stateful_checks(store: &Store, attestation: &SingleAttestation, subnet_id
         Ok(_) => Outcome::Accept,
         Err(outcome) => outcome,
     }
+}
+
+/// [`stateful_checks`] of many attestations, one verdict each and in order,
+/// with their signatures verified in one batch ([`settle`]). No committee is
+/// derived for an attestation whose signature has not verified, as alone.
+pub fn stateful_checks_batch(
+    store: &Store,
+    attestations: &[(&SingleAttestation, u64)],
+) -> Vec<Outcome> {
+    let (states, unverified): (Vec<_>, Vec<_>) = attestations
+        .par_iter()
+        .map(|(attestation, _)| {
+            let root = attestation.data.beacon_block_root;
+            if !store.has_block(&root) {
+                return (Err(Outcome::Ignore(IgnoreReason::UnknownBlock)), None);
+            }
+            let Some(state) = store.cached_state(CacheKey::BlockState(root)) else {
+                return (Err(Outcome::Ignore(IgnoreReason::StateUnavailable)), None);
+            };
+            // Exact even though collected: the signature is this stage's only
+            // check, and what fails before its pairing fails the same alone.
+            match attester_signature_unverified(store, &state, attestation) {
+                Ok(unverified) => (Ok(state), Some(unverified)),
+                Err(outcome) => (Err(outcome), None),
+            }
+        })
+        .unzip();
+    let mut settled = settle(unverified.into_iter().flatten().collect()).into_iter();
+    let verified: Vec<_> = states
+        .into_iter()
+        .map(|state| {
+            let state = state?;
+            let verified = settled
+                .next()
+                .unwrap_or(Err(Outcome::Ignore(IgnoreReason::Internal)))?;
+            Ok((state, verified))
+        })
+        .collect();
+    verified
+        .into_par_iter()
+        .zip(attestations)
+        .map(|(verified, (attestation, subnet_id))| {
+            let checked = verified.and_then(|(state, verified)| {
+                checks_after_signature(store, &state, attestation, verified, Some(*subnet_id))
+            });
+            match checked {
+                Ok(_) => Outcome::Accept,
+                Err(outcome) => outcome,
+            }
+        })
+        .collect()
 }
 
 /// What [`checks_against_vote_state`] establishes about an attestation it

@@ -26,7 +26,9 @@ use std::sync::MutexGuard;
 use ethlambda_storage::CacheKey;
 use lru::LruCache;
 
-use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
+use rayon::prelude::*;
+
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow, settle};
 use super::{IgnoreReason, Outcome, RejectReason, is_current_slot};
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -415,6 +417,51 @@ pub fn message_stateful_checks(
 ) -> Result<Vec<(u64, usize)>, Outcome> {
     let state = head_state(store)?;
     check_message(&state, &store.config(), message, Some(subnet_id))
+}
+
+/// [`message_stateful_checks`] of many messages, one answer each and in order,
+/// against one read of the head state and with their signatures verified in
+/// one batch ([`settle`]).
+pub fn message_stateful_checks_batch(
+    store: &Store,
+    messages: &[(&SyncCommitteeMessage, u64)],
+) -> Vec<Result<Vec<(u64, usize)>, Outcome>> {
+    let state = match head_state(store) {
+        Ok(state) => state,
+        Err(outcome) => return vec![Err(outcome); messages.len()],
+    };
+    let config = store.config();
+    // The signature is a message's last check, so an `Err` is exact.
+    let checked: Vec<Result<_, Outcome>> = messages
+        .par_iter()
+        .map(|(message, subnet_id)| {
+            let mut signatures = Collect::default();
+            let seats =
+                check_message_with(&state, &config, message, Some(*subnet_id), &mut signatures)?;
+            Ok(signatures.hold(seats))
+        })
+        .collect();
+    let mut failures = Vec::with_capacity(checked.len());
+    let mut unverified = Vec::with_capacity(checked.len());
+    for checked in checked {
+        match checked {
+            Ok(checked) => {
+                unverified.push(checked);
+                failures.push(None);
+            }
+            Err(outcome) => failures.push(Some(outcome)),
+        }
+    }
+    let mut settled = settle(unverified).into_iter();
+    failures
+        .into_iter()
+        .map(|failure| match failure {
+            Some(outcome) => Err(outcome),
+            None => settled
+                .next()
+                .unwrap_or(Err(Outcome::Ignore(IgnoreReason::Internal))),
+        })
+        .collect()
 }
 
 /// The state-dependent rules for one message. With `subnet_id`, the seats kept
