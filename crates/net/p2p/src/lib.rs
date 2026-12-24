@@ -2041,6 +2041,7 @@ impl P2P {
             lifecycles: PeerLifecycles::default(),
             coverage: Default::default(),
             custody_ledger: Default::default(),
+            bad_column_peers: HashMap::new(),
             peer_table: peer_table.clone(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
@@ -2262,6 +2263,9 @@ pub struct P2PServer {
     /// What came of asking each peer for the columns it custodies. Beacon
     /// only. See [`beacon::coverage`].
     pub(crate) custody_ledger: beacon::coverage::CustodyLedger,
+    /// When each peer that served an invalid column may be asked for columns
+    /// again. Kept across a disconnect, or reconnecting would clear it.
+    pub(crate) bad_column_peers: HashMap<PeerId, Instant>,
     /// [`Self::connected_peers`] plus what the Beacon API reports about each
     /// peer, shared with the RPC layer. This actor is its only writer.
     pub(crate) peer_table: PeerTableController,
@@ -2879,7 +2883,7 @@ impl P2PServer {
         msg: p2p_protocol::RangeColumnsChecked,
         _ctx: &Context<Self>,
     ) {
-        req_resp::handlers::credit_range_columns(self, msg.peer, msg.stay, &msg.verdicts);
+        req_resp::handlers::settle_range_columns(self, msg.peer, msg.stay, &msg.verdicts);
     }
 
     #[send_handler]
@@ -5259,6 +5263,7 @@ pub(crate) mod test_support {
             lifecycles: Default::default(),
             coverage: Default::default(),
             custody_ledger: Default::default(),
+            bad_column_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
