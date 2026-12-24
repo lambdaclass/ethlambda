@@ -15,7 +15,10 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 
 ### Evidence
 
-EVIDENCE
+- The 4 tests registered for `ERA-001`, in `ethlambda`, pass by exact name.
+- Each of its 4 planted patches, applied by hand, fails its expected test.
+- `./soundness/verify.sh --full` has not been recorded with `ERA-001` in the
+  registry.
 
 ## S2 — payload attestations verified once
 
