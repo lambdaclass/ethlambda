@@ -1927,7 +1927,7 @@ fn publish_lean_head_change(
 /// `None` when the new head descends from the previous one.
 ///
 /// Not gated on recency, as beacon's is not. Missing the previous head's
-/// block reports nothing rather than a guess: headers are never pruned, so
+/// block reports nothing rather than a guess: lean headers are never pruned, so
 /// that is a store inconsistency, not a reorg.
 fn lean_reorg(
     store: &Store,
@@ -2023,7 +2023,7 @@ fn publish_lean_checkpoint(
 
 /// Look up the state root of a checkpoint's block for the `{block, state}`
 /// event shape. Returns `None` if the block is absent so the caller can skip
-/// emission; finalized/justified blocks are never pruned from
+/// emission; the finalized and justified blocks are never pruned from
 /// `Table::BlockHeaders`, so this only fails on genuine store inconsistency.
 ///
 /// Chain-generic, for the reason [`publish_lean_head`] gives where it reads

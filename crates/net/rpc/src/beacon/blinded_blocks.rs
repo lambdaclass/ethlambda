@@ -547,8 +547,8 @@ enum FinalizedDescent {
 ///
 /// A walk that falls off `LiveChain` is told apart by the slot of the block
 /// it could not look up, against the finalized block's own, both read from
-/// `BlockHeaders`, which is never pruned. Finality pruning drops the rows
-/// below the finalized block's own slot, so a block at or below it other than
+/// `BlockHeaders`, which outlives `LiveChain`'s rows by months. Finality
+/// pruning drops the latter below the finalized block's own slot, so a block at or below it other than
 /// the finalized block is on a fork: a conflict. Above it the row went some
 /// other way (`invalidate_subtree` deletes a refused parent's rows while its
 /// state stays), so the descent is not shown, and neither is it when either

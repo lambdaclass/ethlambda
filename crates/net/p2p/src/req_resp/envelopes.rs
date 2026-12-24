@@ -220,9 +220,9 @@ pub(super) async fn handle_execution_payload_envelopes_by_range_request(
 enum RangeRefusal {
     /// A `count` of zero asks for nothing.
     EmptyWindow,
-    /// The `start_slot` is below the store's anchor block, which this chain
-    /// does not reach back past ([`earliest_servable_slot`]).
-    BeforeAnchor,
+    /// The `start_slot` is below the earliest block held
+    /// ([`Store::earliest_servable_block_slot`]).
+    BeforeEarliest,
     /// The store failed to plan the answer.
     Storage,
 }
@@ -231,7 +231,7 @@ impl RangeRefusal {
     fn code(self) -> ResponseCode {
         match self {
             Self::EmptyWindow => ResponseCode::INVALID_REQUEST,
-            Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+            Self::BeforeEarliest => ResponseCode::RESOURCE_UNAVAILABLE,
             Self::Storage => ResponseCode::SERVER_ERROR,
         }
     }
@@ -239,7 +239,7 @@ impl RangeRefusal {
     fn reason(self) -> &'static str {
         match self {
             Self::EmptyWindow => "invalid ExecutionPayloadEnvelopesByRange request",
-            Self::BeforeAnchor => {
+            Self::BeforeEarliest => {
                 "requested range starts before this node's earliest available slot"
             }
             Self::Storage => "failed to read execution payload envelopes",
@@ -268,8 +268,13 @@ fn envelopes_by_range_within(
     let Some(last_offset) = count.min(MAX_REQUEST_PAYLOADS).checked_sub(1) else {
         return Err(RangeRefusal::EmptyWindow);
     };
-    if start_slot < earliest_servable_slot(store) {
-        return Err(RangeRefusal::BeforeAnchor);
+    // As for `BeaconBlocksByRange`: an envelope is held as long as its block.
+    let earliest = store.earliest_servable_block_slot().map_err(|err| {
+        warn!(start_slot, %err, "Failed to read the earliest servable slot");
+        RangeRefusal::Storage
+    })?;
+    if start_slot < earliest {
+        return Err(RangeRefusal::BeforeEarliest);
     }
     // A window running past `u64::MAX` is attacker-supplied, and ends there.
     let end_slot = start_slot.saturating_add(last_offset);
@@ -285,28 +290,6 @@ fn envelopes_by_range_within(
             RangeRefusal::Storage
         })?;
     Ok(EnvelopeAnswer::new(envelopes, budget))
-}
-
-/// The lowest slot an `ExecutionPayloadEnvelopesByRange` window may start at:
-/// the earliest slot the canonical index names, which is the anchor block's,
-/// as for `BeaconBlocksByRange`.
-///
-/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot was
-/// empty the anchor block, and its envelope, sit below it, and a window
-/// starting there can be served. Never above the anchor slot either: an index
-/// with no row yet, or a read that failed, leaves the anchor slot.
-fn earliest_servable_slot(store: &Store) -> u64 {
-    let anchor_slot = store.anchor_slot();
-    match store.earliest_canonical_block_slot() {
-        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
-        Err(err) => {
-            warn!(
-                ?err,
-                anchor_slot, "Failed to read the earliest canonical block slot"
-            );
-            anchor_slot
-        }
-    }
 }
 
 /// Answer `execution_payload_envelopes_by_root/1` with whichever of the named
@@ -706,13 +689,13 @@ mod tests {
         let store = beacon_store_on(Arc::new(InMemoryBackend::new()), 10);
 
         let refusal = |start_slot, count| envelopes_by_range(&store, start_slot, count).err();
-        assert_eq!(refusal(9, 1), Some(RangeRefusal::BeforeAnchor));
+        assert_eq!(refusal(9, 1), Some(RangeRefusal::BeforeEarliest));
         assert_eq!(refusal(10, 1), None);
         // An empty window is refused wherever it starts.
         assert_eq!(refusal(10, 0), Some(RangeRefusal::EmptyWindow));
         assert_eq!(refusal(9, 0), Some(RangeRefusal::EmptyWindow));
         assert_eq!(
-            RangeRefusal::BeforeAnchor.code(),
+            RangeRefusal::BeforeEarliest.code(),
             ResponseCode::RESOURCE_UNAVAILABLE
         );
         assert_eq!(
@@ -751,8 +734,8 @@ mod tests {
         assert_eq!(served(&store, 3199, 1), vec![envelope.clone()]);
         assert_eq!(served(&store, 3199, 4), vec![envelope]);
         let refusal = |start_slot, count| envelopes_by_range(&store, start_slot, count).err();
-        assert_eq!(refusal(3198, 1), Some(RangeRefusal::BeforeAnchor));
-        assert_eq!(refusal(3198, 4), Some(RangeRefusal::BeforeAnchor));
+        assert_eq!(refusal(3198, 1), Some(RangeRefusal::BeforeEarliest));
+        assert_eq!(refusal(3198, 4), Some(RangeRefusal::BeforeEarliest));
     }
 
     /// The answer stops once the budget has gone out: it overshoots by less

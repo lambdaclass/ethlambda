@@ -2040,8 +2040,9 @@ status = "enforced"
 title = "A genesis-anchored directory keeps its genesis block and state"
 summary = """
 Finality prunes the states of finalized snapshot intervals and, on lean, the
-block proofs past the retention window, and neither takes the genesis block
-or state: the state prune never deletes slot 0, and lean's genesis block,
+block proofs past the retention window, and a beacon node prunes blocks past
+the window peers may ask for. None of these takes the genesis block or state:
+the state and the block prune never delete slot 0, and lean's genesis block,
 which has no proof row, is read with an empty proof. A directory anchored at
 genesis serves both for its whole life, and the Beacon API's `genesis` state
 and block ids resolve however far finality has moved. A directory anchored

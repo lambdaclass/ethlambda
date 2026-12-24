@@ -3887,8 +3887,8 @@ pub(super) fn beacon_block_store_or_refuse(
 /// on the requester is a MUST.
 ///
 /// A `start_slot` below the earliest canonical block this node holds (see
-/// [`beacon_handler::earliest_servable_block_slot`]) is
-/// `RESOURCE_UNAVAILABLE`: no block below it was ever written, and
+/// [`Store::earliest_servable_block_slot`]) is
+/// `RESOURCE_UNAVAILABLE`: a block below it was never written or is pruned, and
 /// `phase0/p2p-interface.md` names that code for a peer unable to reply to
 /// block requests. An empty or partial answer would read as skipped slots
 /// instead. A window that starts below that block and ends above it is
@@ -3941,9 +3941,8 @@ enum BlocksRangeRefusal {
     InvalidCount,
     /// A `step` other than 1.
     DeprecatedStep,
-    /// The `start_slot` is below the anchor block, the earliest canonical
-    /// block this chain reaches back to.
-    BeforeAnchor,
+    /// The `start_slot` is below the earliest canonical block held.
+    BeforeEarliest,
     /// The canonical index could not be read to plan the answer.
     StoreFailed,
 }
@@ -3952,7 +3951,7 @@ impl BlocksRangeRefusal {
     fn code(self) -> ResponseCode {
         match self {
             Self::InvalidCount | Self::DeprecatedStep => ResponseCode::INVALID_REQUEST,
-            Self::BeforeAnchor => ResponseCode::RESOURCE_UNAVAILABLE,
+            Self::BeforeEarliest => ResponseCode::RESOURCE_UNAVAILABLE,
             Self::StoreFailed => ResponseCode::SERVER_ERROR,
         }
     }
@@ -3961,7 +3960,7 @@ impl BlocksRangeRefusal {
         match self {
             Self::InvalidCount => "invalid BeaconBlocksByRange request",
             Self::DeprecatedStep => "BeaconBlocksByRange step must be 1",
-            Self::BeforeAnchor => {
+            Self::BeforeEarliest => {
                 "requested range starts before this node's earliest available slot"
             }
             Self::StoreFailed => "failed to read the canonical chain",
@@ -3991,8 +3990,12 @@ fn beacon_blocks_by_range(
     if request.step != 1 {
         return Err(BlocksRangeRefusal::DeprecatedStep);
     }
-    if request.start_slot < beacon_handler::earliest_servable_block_slot(store) {
-        return Err(BlocksRangeRefusal::BeforeAnchor);
+    let earliest = store.earliest_servable_block_slot().map_err(|err| {
+        warn!(start_slot = request.start_slot, %err, "Failed to read the earliest servable slot");
+        BlocksRangeRefusal::StoreFailed
+    })?;
+    if request.start_slot < earliest {
+        return Err(BlocksRangeRefusal::BeforeEarliest);
     }
     let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
     let end_slot = request.start_slot.saturating_add(count - 1);
@@ -8605,21 +8608,21 @@ pub(crate) mod tests {
         // checkpoint asks for.
         assert_eq!(
             served_slots(&store, blocks_by_range(0, 64, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
         assert_eq!(
             served_slots(&store, blocks_by_range(63, 1, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
         // Starting below it and ending above it: the first slots cannot be
         // served, so the window is refused rather than answered from the
         // anchor on.
         assert_eq!(
             served_slots(&store, blocks_by_range(60, 10, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
         assert_eq!(
-            BlocksRangeRefusal::BeforeAnchor.code(),
+            BlocksRangeRefusal::BeforeEarliest.code(),
             ResponseCode::RESOURCE_UNAVAILABLE
         );
     }
@@ -8729,7 +8732,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             served_slots(&store, blocks_by_range(59, 8, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
     }
 
@@ -8752,7 +8755,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             served_slots(&store, blocks_by_range(59, 8, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
     }
 
@@ -8769,7 +8772,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             served_slots(&unindexed, blocks_by_range(63, 8, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
 
         let indexed_above = beacon_store_anchored_at(64, &[70, 71]);
@@ -8779,7 +8782,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             served_slots(&indexed_above, blocks_by_range(63, 8, 1)),
-            Err(BlocksRangeRefusal::BeforeAnchor)
+            Err(BlocksRangeRefusal::BeforeEarliest)
         );
     }
 

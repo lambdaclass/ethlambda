@@ -2,6 +2,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Table {
     /// Block header storage: H256 -> BlockHeader
+    ///
+    /// On a beacon directory the whole signed block, pruned once it leaves the
+    /// window peers must serve (`Store::prune_block_history_before`), unless
+    /// the node runs with `--history archive`. Lean headers are kept forever.
     BlockHeaders,
     /// Block body storage: H256 -> BlockBody
     BlockBodies,
@@ -13,7 +17,8 @@ pub enum Table {
     /// finalized boundary are pruned (`prune_old_block_proofs`), while
     /// headers and bodies are kept forever.
     BlockProof,
-    /// Canonical block index: slot -> block root
+    /// Canonical block index: slot -> block root. On a beacon directory pruned
+    /// with the blocks it names.
     BlockRoots,
     /// State storage: slot || root -> State
     ///
@@ -84,7 +89,7 @@ pub enum Table {
     /// the block the envelope fulfills (the envelope carries none itself), so
     /// a by-range handler can scan a slot window, like `DataColumns`.
     ///
-    /// Never pruned, as beacon block rows are not either.
+    /// Pruned with the beacon block rows (`Store::prune_block_history_before`).
     ExecutionPayloadEnvelopes,
     /// Block timeliness: beacon_block_root -> one byte per deadline (0 or 1)
     ///
@@ -92,7 +97,8 @@ pub enum Table {
     /// reads it on the ordinary head-computation path, and a block whose entry
     /// is lost fails the whole head walk, so it cannot be left to memory.
     ///
-    /// Never pruned; a row is a few bytes.
+    /// A row is a few bytes, and goes with its block
+    /// (`Store::prune_block_history_before`).
     BlockTimeliness,
     /// Beacon per-block unrealized justified checkpoint: root ->
     /// `(slot, Checkpoint)`.

@@ -35,7 +35,10 @@ use ethlambda_types::beacon::containers::BeaconState;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest, Root, Slot};
 use ethlambda_types::enr::EnrForkId;
+use ethlambda_types::time::unix_now_ms;
 use tracing::{info, warn};
+
+use crate::cli::History;
 
 /// The epoch containing wall-clock second `now`.
 ///
@@ -214,6 +217,32 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
         group_count,
         since_slot,
     }
+}
+
+/// Apply `--history` to `store`, and say once what will be kept: pruning is on
+/// by default, and an upgrade is what first turns it on for a directory that
+/// has kept every block so far.
+///
+/// Call it before the store is cloned into any actor.
+pub fn set_block_history(store: &mut Store, history: History) {
+    let prune = history == History::Prune;
+    store.set_prunes_block_history(prune);
+    if !prune {
+        info!("Keeping every beacon block and execution payload envelope (--history archive)");
+        return;
+    }
+    let config = store.config();
+    // The wall clock's slot, not the store's: that one still reads whatever
+    // time the last run stopped at.
+    let since_genesis_ms = unix_now_ms().saturating_sub(config.genesis_time_ms());
+    let current_slot = since_genesis_ms / config.slot_duration_ms;
+    let epoch = current_slot / preset::slots_per_epoch();
+    info!(
+        window_epochs = config.compute_min_epochs_for_block_requests(epoch),
+        below_slot = config.block_history_cutoff(current_slot),
+        "Finalized beacon blocks and execution payload envelopes older than the window peers may \
+         ask for are deleted; run with --history archive to keep them"
+    );
 }
 
 /// The first slot from which a directory holds every column of `held`

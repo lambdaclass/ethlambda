@@ -82,6 +82,7 @@ mod beacon_payloads;
 pub use beacon_payloads::checkpoint_hash;
 mod beacon_reconstruction;
 pub mod block_builder;
+mod block_history;
 pub(crate) mod coverage;
 mod epoch_precompute;
 pub mod events;
@@ -469,6 +470,7 @@ impl BlockChain {
             last_tick_instant: None,
             epoch_precompute_in_flight: None,
             key_sums_warming: Default::default(),
+            block_history_prune: None,
             sync_status,
             sync_status_controller,
             events,
@@ -626,6 +628,10 @@ pub struct BlockChainServer {
     /// epoch's state was already cached, so no precompute worker ran to warm
     /// the sums. At most one runs at a time; see [`epoch_precompute`].
     key_sums_warming: std::sync::Arc<std::sync::atomic::AtomicBool>,
+
+    /// The last block history prune: the epoch it ran in and its task
+    /// (beacon only). See [`Self::prune_block_history_past_retention`].
+    block_history_prune: Option<(u64, tokio::task::JoinHandle<()>)>,
 
     /// Stateful sync heuristic used by `lean_node_sync_status`. Also gates
     /// validator duties while syncing, unless that gating was disabled at
@@ -2364,6 +2370,7 @@ impl BlockChainServer {
             last_tick_instant: None,
             epoch_precompute_in_flight: None,
             key_sums_warming: Default::default(),
+            block_history_prune: None,
             sync_status: SyncStatusTracker::new(false, SyncThresholds::beacon()),
             sync_status_controller: SyncStatusController::default(),
             events: ChainEvents::new(EventBus::default(), &store),
@@ -4424,6 +4431,7 @@ impl BlockChainServer {
         // read and one block-row read.
         if self.store.chain() == Chain::Beacon {
             self.prune_data_columns_past_retention(finalized_slot, finalized.root);
+            self.prune_block_history_past_retention();
         }
 
         if self.blocks_awaiting_columns.is_empty() {
@@ -5839,6 +5847,7 @@ mod tests {
             last_tick_instant: None,
             epoch_precompute_in_flight: None,
             key_sums_warming: Default::default(),
+            block_history_prune: None,
             sync_status: SyncStatusTracker::new(false, SyncThresholds::beacon()),
             sync_status_controller: SyncStatusController::default(),
             duties: ChainDuties::Beacon,

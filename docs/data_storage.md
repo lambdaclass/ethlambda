@@ -124,18 +124,18 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 
 | Table              | Key                        | Value                                     | Pruned?                          |
 | ------------------ | --------------------------- | ----------------------------------------- | --------------------------------- |
-| `BlockHeaders`     | root                        | `BlockHeader`, or a whole beacon block    | never                            |
+| `BlockHeaders`     | root                        | `BlockHeader`, or a whole beacon block    | lean: never; beacon: [past the window peers must serve](#block-history-pruning) |
 | `BlockBodies`      | root                        | `BlockBody` (lean only)                   | never                            |
 | `BlockProof`       | slot ‖ root                 | aggregate proof (`MultiMessageAggregate`) | yes: finalized older than ~1 day |
-| `BlockRoots`       | slot                        | block root (`H256`)                       | never                            |
+| `BlockRoots`       | slot                        | block root (`H256`)                       | with the beacon blocks; lean: never |
 | `States`           | slot ‖ root                 | full `State` snapshot                     | yes: finalized snapshot intervals |
 | `StateDiffs`       | slot ‖ root                 | `StateDiff`                               | yes: finalized snapshot intervals |
 | `Metadata`         | string                      | SSZ scalars                               | never                            |
 | `LiveChain`        | slot ‖ root                 | `parent_root`                             | yes: below finalized             |
 | `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | yes: below the retention window, at finality (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
-| `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | no: beacon block rows are kept too |
-| `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
+| `ExecutionPayloadEnvelopes` | slot ‖ root          | gloas `SignedExecutionPayloadEnvelope` (SSZ), verified only | with the beacon blocks |
+| `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | with the beacon blocks |
 | `BeaconUnrealizedJustifications` | root | `(slot, Checkpoint)` (beacon only) | yes: below the finalized block's own slot (see [below](#beaconunrealizedjustifications)) |
 
 ### Key encoding
@@ -164,9 +164,9 @@ Four key layouts are used:
   touching any other block's, and everything below a slot is one key range
   the retention pruner drops with a single range delete.
 - **Slot-only** (`BlockRoots`) uses `encode_block_root_key`: just the 8-byte
-  big-endian slot, since the value already holds the root. This table is
-  never pruned, so the ordering buys nothing here; it is kept only for
-  consistency with the other slot-prefixed keys.
+  big-endian slot, since the value already holds the root. The order makes
+  "the earliest canonical block" one seek and lets the beacon block prune drop
+  a run of slots with one range delete.
 - **Root-keyed with the slot in the value** (`BeaconUnrealizedJustifications`)
   is the inverse trade from the slot-prefixed tables above: both of this
   table's readers (`get_voting_source`, `is_ffg_competitive`) look up a root
@@ -181,7 +181,8 @@ Four key layouts are used:
 ### BlockHeaders
 
 `root → BlockHeader`. Written for every block, including the genesis/anchor
-block, and never pruned: headers are the permanent record of the chain.
+block. Lean headers are never pruned: they are the permanent record of the
+chain. Beacon blocks are, see [Block history pruning](#block-history-pruning).
 Headers are also read back during state reconstruction (see
 [State Storage](#state-storage-snapshots--diffs)).
 
@@ -232,7 +233,7 @@ update inside `update_checkpoints`: `block_root_index_changes` walks the old
 and new head's branches back to their common ancestor, deleting the slots
 that leave the canonical chain and writing the ones that join it. A reorg
 therefore touches only the affected slot range, not the whole table. Never
-pruned.
+pruned on lean; on beacon a pruned block's row goes with it.
 
 That walk never writes the common ancestor itself, and at bootstrap the head
 is the anchor, so the anchor's own slot is written separately: by `init_store`
@@ -298,6 +299,7 @@ different checkpoints.
 | `config_min_transaction_gas`   | `u64`        | both   | `MIN_TRANSACTION_GAS` (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it |
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
+| `block_history_pruned_below`   | `u64`        | beacon | Exclusive upper bound of the slots whose beacon blocks and envelopes have been deleted, except slot 0; absent means 0 (see [Block history pruning](#block-history-pruning)) |
 | `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0 |
 | `safe_target`                  | `H256`       | lean   | Current safe target (see [lmd_ghost.md](lmd_ghost.md))        |
 | `latest_justified`             | `Checkpoint` | both   | Latest justified checkpoint                                   |
@@ -385,7 +387,7 @@ guess about an old layout corrupts silently.
 A `Metadata` row that an older directory simply lacks needs no bump, as long as
 its absence reads as the right answer there. The `config_*` rows above, the
 validator custody rows, `beacon_fast_confirmed_root`, `local_enr`,
-`data_columns_pruned_below`, the
+`data_columns_pruned_below`, `block_history_pruned_below`, the
 [Beacon API indexes](#beacon-api-indexes) and the
 [light client data](#light-client-data) were all added that way. The
 `ExecutionPayloadEnvelopes` and `BlockTimeliness` tables were added without a
@@ -466,9 +468,10 @@ slot — `anchor_state.latest_block_header.slot` on lean, `anchor_state.slot()`
 on beacon — rather than from the anchor checkpoint, whose beacon form is
 epoch-denominated and would name the epoch's start slot instead. `from_db_state`
 reads it back into a `Store` field, so `Store::anchor_slot()` costs no backend
-round trip; the `Status` message's `earliest_available_slot` and the
-`data_column_sidecars_by_range/1` floor are both that one value, which is what
-keeps a refusal from contradicting an advertisement. A directory's finalized state root, whichever chain it
+round trip. The `Status` message's `earliest_available_slot` and the
+`data_column_sidecars_by_range/1` floor both start from that value, which is
+what keeps a refusal from contradicting an advertisement, and both move past it
+once [block history pruning](#block-history-pruning) does. A directory's finalized state root, whichever chain it
 holds, is read through `Store::finalized_state_root`. That needs no
 chain-specific branch: both chains keep their finalized checkpoint in
 `latest_finalized`, and the epoch-to-slot conversion above touches only the
@@ -501,14 +504,16 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/pending_proposer/<slot be><proposer be>` | the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown | in `insert_pending_block`'s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves |
 | `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
 | `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
-| `beacon_api/v1/rewards/block/<root>` | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block's rewards; never pruned |
+| `beacon_api/v1/rewards/block/<root>` | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block's rewards |
 | `beacon_api/v1/lc/…` | light client data | see [Light client data](#light-client-data) |
 
 The state-root row is keyed by the state's **canonical** root
 (`BeaconState::compute_state_root`), never by the stored representation's
 plain merkle root, which differs whenever import cached the root in the
 state's `latest_block_header`. An advanced checkpoint anchor gets its own root,
-not its block's declared one. A row says where a state was stored, not that
+not its block's declared one. The rows about a block (all but the light client
+ones) are deleted with it by [block history pruning](#block-history-pruning).
+A row says where a state was stored, not that
 it still is: a reader rebuilding it must still find the block's state, which
 finalized-state pruning may have deleted (a `404`).
 
@@ -658,8 +663,8 @@ delete the finalized block's own row whenever that start slot was skipped,
 since the block then sits strictly below it, and every fork-choice walk that
 asks for the ancestor at that start slot (`get_checkpoint_block`) would fall
 through the gap into a hard `SpecAssert` instead of finding it. So the beacon
-arm looks up the finalized root's own slot (from `BlockHeaders`, which is
-never pruned) and prunes to that instead: lower than or equal to the epoch
+arm looks up the finalized root's own slot (from `BlockHeaders`, which always
+holds the finalized block) and prunes to that instead: lower than or equal to the epoch
 start slot, and always a slot some row actually occupies.
 
 Beacon gossip's finalized-ancestry rule (blocks, columns, and votes whose
@@ -808,8 +813,8 @@ restart.
 `Store::from_db_state` reloads both for every `LiveChain` block at or above the
 finalized block's slot, and reseeds the in-memory payload-committee vote
 vectors empty for each gloas block in that window. The votes themselves are not
-persisted: the next block's payload attestations refill them. Neither table is
-pruned; rows outside the window are simply not read.
+persisted: the next block's payload attestations refill them. Rows outside the
+window are not read here, and are pruned with their blocks.
 
 The execution client's verdict on each reloaded payload is in-memory scratch
 too, so the chain actor seeds one at startup: `SYNCING` when an execution
@@ -830,6 +835,49 @@ the refused envelope would be verified again. The head node's payload status (`S
 likewise not stored; it is unknown until the first head computation after a
 restart, and the envelope by-range server withholds the head's envelope until it
 is known.
+
+### Block history pruning
+
+Beacon only, and on unless the node runs with `--history archive` (see
+[cli.md](./cli.md)). Once an epoch the chain actor
+(`crates/blockchain/src/block_history.rs`) deletes the beacon blocks and
+execution payload envelopes below `Config::block_history_cutoff`: the first slot
+of epoch `current_epoch - compute_min_epochs_for_block_requests()`, by the wall
+clock. The specification computes that window from the config, with other
+arithmetic from gloas on: 33,024 epochs on mainnet before the fork (about 147
+days) and 14,299 from it (about 64). On a network whose column window
+(`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`) is the longer one, as in the
+minimal preset's config, blocks are kept for that instead, since a by-range
+column answer is planned off the canonical index.
+
+`Store::prune_block_history_before` does the deleting:
+
+- **What goes.** Every block of a pruned slot, canonical (named by `BlockRoots`)
+  or on a branch that lost (named by the Beacon API's `slot` index), with its
+  envelope, timeliness, canonical index row and Beacon API rows: summary, slot,
+  parent, post-state location, execution verdict and rewards.
+- **What stays.** Genesis (slot 0); every block at or above
+  `states_pruned_below`, whatever the cutoff, which covers the finalized block,
+  all after it, and the block of every state still stored; and the light client
+  rows, which are whole by themselves and kept for good. A block parked before
+  import that was never admitted is in neither index, so it stays too.
+- **The floor.** `block_history_pruned_below` commits in the same batch as the
+  deletes, so a crash never leaves it wrong and the next run goes on from it.
+  `Store::earliest_servable_block_slot` reads it: the `BeaconBlocksByRange` and
+  `ExecutionPayloadEnvelopesByRange` answers refuse a window starting below
+  with `RESOURCE_UNAVAILABLE`, and `Status` advertises the same slot once the
+  column window is whole. It may name an empty slot.
+- **How fast.** The work runs on the blocking pool, in batches of 256 slots and
+  at most 4,096 slots an epoch. Normally that is the 32 slots that just left
+  the window. A backlog (the first run over an old directory, or mainnet's
+  gloas fork, which makes about 83 days prunable at once) is worked off over
+  many epochs: those 83 days take about 146 of them, some 16 hours.
+- **When it waits.** Nothing is pruned while the Beacon API index is being
+  backfilled over a directory written before it existed: a losing block it
+  does not name yet would be passed over for good.
+
+RocksDB gives the space back as compaction reaches the deleted rows, not at
+once.
 
 ### PendingDataColumns
 
