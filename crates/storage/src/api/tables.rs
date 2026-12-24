@@ -107,10 +107,11 @@ pub enum Table {
     /// write-through cache over it, since `get_voting_source` reads this for
     /// every block from a prior epoch.
     ///
-    /// A miss is now possible only in one narrow crash window: the store
-    /// writer flushes a block's post-state, the process dies before that
-    /// block's own row here lands, and resume's `has_state` check then skips
-    /// re-importing it. `get_voting_source` no longer raises on that miss; it
+    /// An import writes a block's row in the block's own batch, so a miss is
+    /// possible only for a block an older build stored: it wrote the row after
+    /// the block, and a crash in between could leave the post-state on disk
+    /// without it, which resume's `has_state` check then takes for an imported
+    /// block. `get_voting_source` no longer raises on that miss; it
     /// falls back to the store's justified checkpoint (see its own doc
     /// comment). `is_ffg_competitive` still raises, since nothing in
     /// production calls it.
@@ -130,10 +131,25 @@ pub enum Table {
     /// finalized block's own slot): see `Store::update_checkpoints`'s
     /// `Chain::Beacon` arm.
     BeaconUnrealizedJustifications,
+    /// Beacon block headers: beacon_block_root -> `BeaconBlockHeader`, 112
+    /// bytes of SSZ
+    ///
+    /// One row per beacon block admitted to fork choice, written in the batch
+    /// that admits it. A block and its header have the same root, so a chain
+    /// walked through these rows is checked against its blocks' roots like one
+    /// walked through `BlockHeaders`, which holds whole signed blocks here,
+    /// without decoding and hashing each one
+    /// (`Store::try_block_entry_verified`).
+    ///
+    /// Never pruned, as beacon block rows are not either. A directory written
+    /// before this table has no row for the blocks it already held: a reader
+    /// goes on to the whole block, and a resume under a weak subjectivity
+    /// checkpoint writes the rows its walk found missing.
+    BeaconBlockHeaders,
 }
 
 /// All table variants.
-pub const ALL_TABLES: [Table; 13] = [
+pub const ALL_TABLES: [Table; 14] = [
     Table::BlockHeaders,
     Table::BlockBodies,
     Table::BlockProof,
@@ -147,6 +163,7 @@ pub const ALL_TABLES: [Table; 13] = [
     Table::ExecutionPayloadEnvelopes,
     Table::BlockTimeliness,
     Table::BeaconUnrealizedJustifications,
+    Table::BeaconBlockHeaders,
 ];
 
 impl Table {
@@ -166,6 +183,7 @@ impl Table {
             Table::ExecutionPayloadEnvelopes => "execution_payload_envelopes",
             Table::BlockTimeliness => "block_timeliness",
             Table::BeaconUnrealizedJustifications => "beacon_unrealized_justifications",
+            Table::BeaconBlockHeaders => "beacon_block_headers",
         }
     }
 }

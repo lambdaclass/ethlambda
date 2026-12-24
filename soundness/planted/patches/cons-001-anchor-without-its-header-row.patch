@@ -1,0 +1,15 @@
+# Planted bug: a new directory's anchor block is stored without its header's row
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::a_beacon_anchor_is_written_in_one_batch_or_not_at_all
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3908,7 +3908,7 @@ impl Store {
+         batch.put_batch(Table::BlockHeaders, block_entries)?;
+         batch.put_batch(Table::LiveChain, live_chain_entries)?;
+         batch.put_batch(Table::BlockRoots, block_root_entries)?;
+-        batch.put_batch(Table::BeaconBlockHeaders, header_entries)?;
++        let _ = header_entries;
+         // A directory being re-anchored may hold this state as a diff, and a
+         // root with a diff row does not read as a snapshot to the state writer
+         // (`nearest_snapshot_root`).

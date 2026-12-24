@@ -1,0 +1,16 @@
+# Planted bug: what follows a head computation runs on one that failed
+# Invariant: CONS-001
+# Expect: tests::a_head_computation_over_a_damaged_row_fails_without_a_panic
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -2786,9 +2786,6 @@ impl BlockChainServer {
+         // none, the execution client and the event subscribers hear of the
+         // next one instead, and nothing reads a store that has just failed to
+         // answer.
+-        if timings.head_failed {
+-            return timings;
+-        }
+         if run_fast_confirmation {
+             self.run_fast_confirmation(index);
+         }

@@ -1,0 +1,15 @@
+# Planted bug: a resume repairs the recorded head alone, and fork choice picks a block with no state
+# Invariant: CONS-001
+# Expect: tests::a_resume_recovers_from_a_child_whose_state_was_never_stored
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3362,7 +3362,7 @@ impl Store {
+     pub fn plan_head_repair(&self) -> Result<HeadRepairPlan, Error> {
+         let mut plan = self.plan_recorded_head_repair()?;
+         let hopped = plan.dropped.len();
+-        for block in self.blocks_never_given_a_state()? {
++        for block in self.blocks_never_given_a_state()?.into_iter().take(0) {
+             if block.1 != plan.head && !plan.dropped[..hopped].contains(&block) {
+                 plan.dropped.push(block);
+             }

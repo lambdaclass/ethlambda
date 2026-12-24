@@ -1,0 +1,15 @@
+# Planted bug: a pinned resume walks to its anchor only when none is on record
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1398,7 +1398,7 @@ fn judge_resumed_checkpoint(
+             anchor.block_root, anchor.block_slot
+         )));
+     }
+-    if anchor_slot > 0 {
++    if anchor_slot > 0 && anchor_provenance.is_none() {
+         let (block_slot, block_root) = chain.ancestor(cursor, anchor_slot)?;
+         if block_slot < anchor_slot {
+             return Err(CheckpointSyncError::WeakSubjectivitySkippedBoundarySlot {

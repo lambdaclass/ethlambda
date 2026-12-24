@@ -1,0 +1,17 @@
+# Planted bug: a state past its block whose header was never given a state root is taken when the block commits to that header
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1454,10 +1454,6 @@ pub fn verify_post_state(root: Root, state: &BeaconState, allow_advanced_slot: b
+         stored_state_root.is_zero() || stored_state_root == header.state_root,
+         "state.latest_block_header.state_root == hash_tree_root(state)",
+     )?;
+-    verify(
+-        !header.state_root.is_zero(),
+-        "state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+-    )?;
+     verify(
+         header.hash_tree_root() == root,
+         "hash_tree_root(state.latest_block_header) == root",

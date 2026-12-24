@@ -1,0 +1,25 @@
+# Planted bug: a pinned resume walks over a block stored under another's root
+# Invariant: CONS-001
+# Expect: tests::a_resume_over_a_misplaced_block_writes_nothing
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1172,9 +1172,17 @@ fn verified_entry(
+     if let Some(header) = without_row.get(&root) {
+         return Ok(Some((header.slot, header.parent_root)));
+     }
+-    let Some(found) = store.try_beacon_header_verified(&root)? else {
++    let Some((slot, parent_root)) = store.try_block_entry(&root)? else {
+         return Ok(None);
+     };
++    let found = ethlambda_storage::VerifiedHeader {
++        header: BeaconBlockHeader {
++            slot,
++            parent_root,
++            ..Default::default()
++        },
++        has_row: true,
++    };
+     let entry = (found.header.slot, found.header.parent_root);
+     if !found.has_row {
+         without_row.insert(root, found.header);

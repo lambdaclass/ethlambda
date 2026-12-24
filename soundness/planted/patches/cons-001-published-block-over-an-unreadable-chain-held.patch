@@ -1,0 +1,16 @@
+# Planted bug: the publish route's rules hold a block for its parent when the finalized chain it is placed by does not read back
+# Invariant: CONS-001
+# Expect: beacon::gossip::block::tests::a_block_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/block.rs b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/block.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+@@ -333,8 +333,7 @@ pub fn publication_checks(
+     parent_state: &BeaconState,
+ ) -> Result<(), Outcome> {
+     let config = store.config();
+-    let ancestry =
+-        || try_finalized_ancestry(store, block.parent_root()).and_then(FinalizedAncestry::verdict);
++    let ancestry = || super::finalized_ancestry(store, block.parent_root()).verdict();
+     let Some(gloas_block) = as_gloas(block, "block::publication_checks") else {
+         blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
+         eip_8560_rule(store, block.slot(), block.has_attester_slashings())

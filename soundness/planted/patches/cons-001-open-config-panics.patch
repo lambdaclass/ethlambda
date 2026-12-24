@@ -1,0 +1,16 @@
+# Planted bug: opening a directory panics on a config that does not decode
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_damaged_metadata_row_fails_the_open
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3148,8 +3148,7 @@ impl Store {
+                 .ok_or_else(|| Error::CorruptMetadata(metadata_name(KEY_CHAIN)))?;
+             let anchor_slot = metadata_in(view.as_ref(), KEY_ANCHOR_SLOT)?;
+ 
+-            let mut config = Config::from_ssz_bytes(&bytes)
+-                .map_err(|_| Error::CorruptMetadata(metadata_name(KEY_CONFIG)))?;
++            let mut config = Config::from_ssz_bytes(&bytes).expect("valid config");
+             // A key whose row is absent stays as `KEY_CONFIG` decoded it
+             // (empty): the directory predates it, and a resume fills it from
+             // the config file (`fill_missing_config_keys`).

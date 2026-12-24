@@ -1,0 +1,16 @@
+# Planted bug: a leaf off the pinned block's chain is viable for the head
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_resumed_store_never_reorgs_off_the_checkpoint
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -2400,7 +2400,8 @@ fn is_viable_leaf(
+         }
+     };
+ 
+-    Ok(correct_justified && correct_finalized && correct_weak_subjectivity)
++    let _ = correct_weak_subjectivity;
++    Ok(correct_justified && correct_finalized)
+ }
+ 
+ /// The filtered block tree: every block, from the justified checkpoint down,

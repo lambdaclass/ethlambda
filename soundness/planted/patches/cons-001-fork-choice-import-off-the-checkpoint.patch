@@ -1,0 +1,19 @@
+# Planted bug: block import lets in a block after the pinned epoch's first slot whatever its chain holds there
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_checkpoint_ahead_of_the_head_holds_import_to_its_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -6148,11 +6148,7 @@ fn verify_weak_subjectivity_ancestry(
+         );
+     }
+     if slot > ws_slot {
+-        let ws_checkpoint_block = get_checkpoint_block(index, parent_root, ws.epoch)?;
+-        return verify(
+-            ws_checkpoint_block == ws.root,
+-            "weak_subjectivity_checkpoint.root == the block's checkpoint block at its epoch",
+-        );
++        return get_checkpoint_block(index, parent_root, ws.epoch).map(|_| ());
+     }
+     if let Some(&(ws_block_slot, _)) = index.get(&ws.root)
+         && slot > ws_block_slot

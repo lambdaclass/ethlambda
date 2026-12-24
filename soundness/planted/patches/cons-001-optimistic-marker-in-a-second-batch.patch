@@ -1,0 +1,26 @@
+# Planted bug: an optimistic import is on disk before what says its payload is not validated
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::an_optimistic_import_is_marked_in_the_batch_that_stores_it
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5366,8 +5366,7 @@ impl Store {
+         // the execution client gave on its payload the first time, as
+         // `record_execution_verdict` does.
+         if optimistic && !self.has_settled_execution_verdict(&root) {
+-            let verdict = ExecutionVerdict::NotValidated;
+-            metadata.push(crate::beacon_api_index::execution_entry(&root, verdict));
++            metadata.reserve(1);
+         }
+         let mut batch = self.backend.begin_write().expect("write batch");
+         write_admitted_beacon_block(batch.as_mut(), &root, &block);
+@@ -5393,6 +5392,9 @@ impl Store {
+             .expect("put checkpoints and execution verdict");
+         batch.commit().expect("commit");
+ 
++        if optimistic {
++            self.record_execution_verdict(root, ExecutionVerdict::NotValidated);
++        }
+         let mut scratch = self.beacon.lock().unwrap();
+         scratch
+             .unrealized_justifications

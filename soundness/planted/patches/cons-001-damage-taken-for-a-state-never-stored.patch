@@ -1,0 +1,16 @@
+# Planted bug: the head repair drops a block with no state from under blocks that have theirs
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3401,7 +3401,8 @@ impl Store {
+             while let Some(&(_, parent_root)) = index.get(&cursor)
+                 && kept.insert(cursor)
+             {
+-                cursor = parent_root;
++                let _ = parent_root;
++                cursor = H256::ZERO;
+             }
+         }
+         let mut stateless: Vec<_> = index

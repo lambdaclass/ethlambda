@@ -1,0 +1,15 @@
+# Planted bug: a checkpoint is past its period at the period's own last epoch
+# Invariant: CONS-001
+# Expect: beacon::weak_subjectivity::tests::the_period_ends_at_the_state_epoch_plus_the_period
+diff --git a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+--- a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
++++ b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+@@ -338,7 +338,7 @@ pub fn is_within_weak_subjectivity_period(
+     }
+     let ws_period = compute_weak_subjectivity_period(ws_state, config)?;
+     let last_epoch = add(ws_state_epoch, ws_period, "ws_state_epoch + ws_period")?;
+-    Ok(current_epoch <= last_epoch)
++    Ok(current_epoch < last_epoch)
+ }
+ 
+ #[cfg(test)]

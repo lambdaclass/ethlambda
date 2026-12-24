@@ -1,0 +1,15 @@
+# Planted bug: a checkpoint epoch with no first slot is stored at an early one
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::a_checkpoint_epoch_with_no_first_slot_is_an_error
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5461,7 +5461,7 @@ impl Store {
+     pub fn try_beacon_checkpoint_as_stored(
+         checkpoint: BeaconCheckpoint,
+     ) -> Result<Checkpoint, Error> {
+-        let slot = checkpoint.epoch.checked_mul(slots_per_epoch()).ok_or(
++        let slot = Some(checkpoint.epoch.wrapping_mul(slots_per_epoch())).ok_or(
+             Error::CheckpointEpochOutOfRange {
+                 epoch: checkpoint.epoch,
+             },

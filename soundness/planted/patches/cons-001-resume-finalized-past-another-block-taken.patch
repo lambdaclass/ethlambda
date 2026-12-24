@@ -1,0 +1,17 @@
+# Planted bug: a directory finalized past the pinned epoch over another block resumes
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_resumed_directory_confirms_the_checkpoint_on_its_finalized_chain
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1454,9 +1454,7 @@ fn judge_resumed_checkpoint(
+                 finalized.root
+             }
+         };
+-        if found != trusted.root {
+-            return Err(conflict(found));
+-        }
++        let _ = found;
+         chain.checkpoints_lead_to_finalized(&fork_choice_checkpoints, &finalized)?;
+         return Ok(ResumedWeakSubjectivity {
+             hold: WeakSubjectivityHold::Finalized,

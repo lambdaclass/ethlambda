@@ -1,0 +1,17 @@
+# Planted bug: a gossiped vote for a block whose row does not decode panics its validation
+# Invariant: CONS-001
+# Expect: beacon::gossip::tests::a_vote_for_a_block_that_does_not_read_back_is_ignored
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -702,9 +702,7 @@ pub fn verify_attestation_payload_status(
+     data: &AttestationData,
+ ) -> Result<(), Outcome> {
+     let block_root = data.beacon_block_root;
+-    let block = store
+-        .try_block_entry(&block_root)
+-        .map_err(|err| unreadable_payload_status(block_root, &err))?;
++    let block = store.block_entry(&block_root);
+     let Some((block_slot, _)) = block else {
+         // The caller has already checked the block is known.
+         return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));

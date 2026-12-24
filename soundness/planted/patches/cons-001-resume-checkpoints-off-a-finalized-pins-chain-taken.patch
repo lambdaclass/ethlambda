@@ -1,0 +1,14 @@
+# Planted bug: a resume under a checkpoint that is final does not judge what fork choice moves to next
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1457,7 +1457,6 @@ fn judge_resumed_checkpoint(
+         if found != trusted.root {
+             return Err(conflict(found));
+         }
+-        chain.checkpoints_lead_to_finalized(&fork_choice_checkpoints, &finalized)?;
+         return Ok(ResumedWeakSubjectivity {
+             hold: WeakSubjectivityHold::Finalized,
+             rows,

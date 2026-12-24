@@ -1,0 +1,16 @@
+# Planted bug: the store clock's fallible reader panics on a row that does not read
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_damaged_fork_choice_row_is_an_error_to_its_reader
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4176,7 +4176,8 @@ impl Store {
+     /// clock back.
+     pub fn try_ms_since_genesis(&self) -> Result<u64, Error> {
+         Ok(self
+-            .time_ms()?
++            .time_ms()
++            .expect("store time exists")
+             .saturating_sub(self.config.genesis_time_ms()))
+     }
+ 

@@ -1,0 +1,15 @@
+# Planted bug: the head repair panics on a recorded head whose block row does not decode
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_walks_meet_a_damaged_block_row_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3432,7 +3432,7 @@ impl Store {
+         }
+ 
+         // See "A head with no block at all" on `repair_head`.
+-        let Some((mut slot, mut parent_root)) = self.try_block_entry(&start)? else {
++        let Some((mut slot, mut parent_root)) = self.block_entry(&start) else {
+             return match self.chain {
+                 Chain::Lean => Err(Error::UnexpectedMissingBlockHeader(start)),
+                 Chain::Beacon => Ok(unchanged),

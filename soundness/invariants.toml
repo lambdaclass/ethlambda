@@ -2569,3 +2569,446 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "CONS-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Weak subjectivity checkpoint pins are enforced fail-closed across sync, resume and fork choice"
+summary = """
+A state is safe to start from only within its weak subjectivity period, which
+every checkpoint sync anchor is held to, and an operator can name the
+checkpoint a node is to trust (`--weak-subjectivity-checkpoint
+<root>:<epoch>`), which every start is held to. A start that breaks either, or
+cannot judge it, does not happen and writes nothing.
+
+The period is each fork's own: phase0's validator churn and top-up rule
+through deneb, electra's balance churn through fulu, and gloas' weighted
+churn. Every operation is checked, so an overflow, an underflow or a division
+by zero is an error, never a wrapped period. A checkpoint is within its period
+up to and including the last epoch of it, and only judged on a state that is
+at its epoch and holds its root there.
+
+The flag takes `0x`, 64 hex digits, a colon and an unsigned decimal epoch, and
+nothing else.
+
+Checkpoint sync refuses, with or without the flag, an anchor past its period, one
+ahead of the wall clock's slot, and one with a validator balance no state
+transition leaves, and asks the next provider. The clock it goes by is read once
+the anchor is downloaded. No download holds more than a stated number of bytes,
+whatever length it declares: 1 GiB for a state, and the most one takes on the
+wire for a block or an envelope. With the flag it asks for the state at the
+checkpoint epoch's first slot, and for the finalized one only if the provider
+does not serve that, and takes the checkpoint's own state alone, down to every
+byte: at the epoch's first slot, its latest block at that slot, and the
+checkpoint's root that block's root with the state's own root filled in. A state
+advanced past its block through an empty first slot, or one whose header already
+carries a state root, is refused, since the root says nothing about its bytes.
+Without the flag, any pair `SYNC-002` accepts is taken, a state upgraded past its
+block included, and one it refuses costs that provider its turn and not the start.
+
+The one batch that creates a directory (`SYNC-002`) holds every row this rests on
+too: the anchor block's header, the record of which block the anchor is, the
+clock and a gloas block's timeliness.
+
+A data directory resumed under the flag must not contradict the checkpoint: not
+in its finalized chain, nor in its justified and unrealized checkpoints, nor in
+its head, and once it holds the checkpoint's block each of them must lead to that
+block. Wherever finality is, those checkpoints and the head computed again must
+be on the finalized block's chain. Its anchor must be a state a root can vouch
+for, and the block it records as its anchor the one its finalized chain has there.
+Each chain is walked by its blocks' headers, 112 bytes each, hashed to the root
+the block above names, and each link of the block index on the way must be the
+block's own. A block stored under another's root fails the start. Every start
+walks the finalized chain whole: nothing an earlier one found is taken on trust.
+A directory an older build wrote has no such headers, and is walked by its whole
+blocks, hashed too, the first time, which writes them. A genesis start is held to
+the checkpoint the same way. The directory is resumed however stale it is, a
+checkpoint provider configured or not. (The period itself is not asked of a
+resumed directory.)
+
+Until finality reaches the checkpoint's epoch, fork choice holds the chain to
+it. A block at or past the epoch's first slot is imported only on the
+checkpoint's chain, and none is imported between the checkpoint's block and
+that slot. A leaf past that slot off the chain is never viable, nor an earlier
+one other than the checkpoint's block once that block is here. With no viable
+leaf, the justified root is the head only if it is on that chain too.
+
+A stop can leave a block admitted to fork choice whose state was never stored. A
+resume, pinned or not, takes each unfinalized one out of fork choice, on whichever
+branch, so that no head without a state is picked, with any finalized ancestry
+settled through it forgotten, and runs on what is left. A justified or finalized block with no state still fails it, and a state that is
+there and damaged is never taken for one that was not stored.
+
+A resume, pinned or not, writes its config, its head repair, its head, the
+canonical index they need and the rows its walk found missing in one batch, once
+nothing is left to refuse it. Before that it reads back what it judges the
+directory by and what the running node needs first: the format version, the
+chain tag, the anchor slot, the config, the clock, the recorded head, each
+checkpoint, the finalized, justified and head states with the block rows and
+diffs they are found through, the block index, and the custody rows. One that is
+missing, cut short, linked to itself or another chain's, that the backend fails
+to read, or that holds a value nothing writes (a checkpoint epoch with no first
+slot, a custody count past the network's groups) fails the start with an error,
+never a panic, with no batch begun and every row as it was. So does a justified
+or head state its block does not commit to, or whose balances no transition
+leaves. A state past its block's slot, whose header says nothing of its bytes, is
+one of those, but for the anchor of an unpinned directory synced past an empty
+slot, whose header must hold a state root. A directory that lost its config is not taken for a new one.
+
+An import settles everything that can refuse its block before it writes any of
+it: the rows it reads, its unrealized justification, and every checkpoint it
+moves, with the block finality moves to on record and each epoch's first slot in
+range. The block, its header, those checkpoints, a gloas block's timeliness and the
+mark of a block the execution client has yet to vouch for then go to disk
+together, in one batch, so a refused block leaves no row, and a crash leaves no
+block whose checkpoints are behind it or that reopens as validated when it is not.
+Finality never moves to a block that is not in the store, by an import or a tick.
+
+Fork choice weighs votes by balances of at most 32 ETH before electra, and from
+it on of at most 2,048 ETH for a compounding withdrawal credential and 32 ETH
+for any other, summed exactly: anything else in a state is an error.
+
+The head computation and block import read the store the same way. A damaged row
+fails the one head computation that met it, the chain actor's read of the block
+index included, which leaves the recorded head where it is and runs nothing that
+follows one, or the one import. A block whose row does not read back has no
+payload status to answer with: a gossiped vote or block that asks is ignored, and
+a Beacon API request that does is answered with a `500`. The same goes for a
+gossiped or published block, or a gossiped vote or column, when the finalized
+checkpoint, the block index or an ancestor's row it is placed by does not read
+back. An envelope that passed every
+check is verified only once it is stored: one whose block does not read back is
+dropped, with no verdict, no event and nothing for a child to build on. That it
+arrived stays on record.
+
+A write that fails still stops the node, as everywhere in the store, a new
+directory's first one aside, which fails the start.
+"""
+covers = [
+    "bin/ethlambda/src/beacon.rs",
+    "bin/ethlambda/src/checkpoint_sync.rs",
+    "bin/ethlambda/src/cli.rs",
+    "bin/ethlambda/src/main.rs",
+    "crates/blockchain/src/beacon_envelope.rs",
+    "crates/blockchain/src/lib.rs",
+    "crates/blockchain/state_transition/src/beacon/fast_confirmation.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/block.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/envelope.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/mod.rs",
+    "crates/blockchain/state_transition/src/beacon/mod.rs",
+    "crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs",
+    "crates/net/rpc/src/beacon/blinded_blocks.rs",
+    "crates/net/rpc/src/beacon/proposal.rs",
+    "crates/storage/src/api/tables.rs",
+    "crates/storage/src/beacon_api_index.rs",
+    "crates/storage/src/beacon_state_delta.rs",
+    "crates/storage/src/state_codec.rs",
+    "crates/storage/src/state_writer.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 138
+planted_patches = [
+    "cons-001-phase0-period-takes-the-smaller-term.patch",
+    "cons-001-balance-churn-counted-once.patch",
+    "cons-001-gloas-activation-churn-counted-whole.patch",
+    "cons-001-total-balance-wraps.patch",
+    "cons-001-period-ends-an-epoch-early.patch",
+    "cons-001-checkpoint-root-not-held-to-its-state.patch",
+    "cons-001-cli-signed-epoch-taken.patch",
+    "cons-001-cli-root-without-its-prefix-taken.patch",
+    "cons-001-checkpoint-sync-other-root-taken.patch",
+    "cons-001-checkpoint-sync-provider-state-root-taken.patch",
+    "cons-001-checkpoint-sync-skipped-boundary-taken.patch",
+    "cons-001-checkpoint-sync-stale-anchor-taken.patch",
+    "cons-001-checkpoint-sync-freshness-not-read-again.patch",
+    "cons-001-resume-unrealized-checkpoints-not-judged.patch",
+    "cons-001-resume-head-off-the-checkpoint-taken.patch",
+    "cons-001-resume-ancestry-not-judged.patch",
+    "cons-001-resume-skipped-boundary-anchor-taken.patch",
+    "cons-001-resume-config-written-before-the-verdict.patch",
+    "cons-001-resume-committed-in-two-batches.patch",
+    "cons-001-fork-choice-import-off-the-checkpoint.patch",
+    "cons-001-fork-choice-import-into-the-gap.patch",
+    "cons-001-fork-choice-head-off-the-checkpoint.patch",
+    "cons-001-fork-choice-fallback-head-off-the-checkpoint.patch",
+    "cons-001-fork-choice-cold-block-panics.patch",
+    "cons-001-fork-choice-clock-panics.patch",
+    "cons-001-fork-choice-import-writes-before-its-checkpoints-read.patch",
+    "cons-001-fork-choice-impossible-balance-panics.patch",
+    "cons-001-store-clock-panics.patch",
+    "cons-001-store-unrealized-checkpoint-panics.patch",
+    "cons-001-resume-metadata-not-read-back.patch",
+    "cons-001-import-head-row-not-read-first.patch",
+    "cons-001-resume-block-index-read-only-when-pinned.patch",
+    "cons-001-resume-custody-rows-not-read-back.patch",
+    "cons-001-open-first-read-panics.patch",
+    "cons-001-open-anchor-slot-panics.patch",
+    "cons-001-open-lost-config-read-as-new.patch",
+    "cons-001-open-config-panics.patch",
+    "cons-001-head-repair-recorded-head-panics.patch",
+    "cons-001-head-repair-ancestor-panics.patch",
+    "cons-001-canonical-index-block-row-panics.patch",
+    "cons-001-lean-block-in-the-live-window-panics.patch",
+    "cons-001-lean-block-row-decodes.patch",
+    "cons-001-lean-state-row-decodes.patch",
+    "cons-001-live-chain-failed-read-skipped.patch",
+    "cons-001-live-chain-loop-taken.patch",
+    "cons-001-finality-moves-over-an-unreadable-block.patch",
+    "cons-001-finality-moves-to-an-absent-block.patch",
+    "cons-001-state-writer-base-panics.patch",
+    "cons-001-truncated-state-diff-panics.patch",
+    "cons-001-startup-custody-panics.patch",
+    "cons-001-checkpoint-sync-future-anchor-taken.patch",
+    "cons-001-checkpoint-sync-pinned-state-asked-for-as-finalized.patch",
+    "cons-001-checkpoint-sync-declared-length-not-read.patch",
+    "cons-001-checkpoint-sync-endless-body-read-whole.patch",
+    "cons-001-checkpoint-sync-impossible-balances-taken.patch",
+    "cons-001-anchor-clock-written-after-the-anchor.patch",
+    "cons-001-import-refused-once-its-block-is-stored.patch",
+    "cons-001-import-checkpoint-moves-at-its-own-epoch.patch",
+    "cons-001-checkpoint-epoch-wraps.patch",
+    "cons-001-resume-checkpoint-epoch-not-checked.patch",
+    "cons-001-head-block-index-panics.patch",
+    "cons-001-failed-head-followed-up.patch",
+    "cons-001-held-aggregates-block-index-panics.patch",
+    "cons-001-payload-status-panics.patch",
+    "cons-001-gossip-vote-block-row-panics.patch",
+    "cons-001-published-block-parent-row-panics.patch",
+    "cons-001-resume-impossible-balances-taken.patch",
+    "cons-001-resume-index-taken-over-its-blocks.patch",
+    "cons-001-stale-pinned-directory-synced-over.patch",
+    "cons-001-effective-balance-cap-of-a-later-fork.patch",
+    "cons-001-effective-balance-cap-ignores-the-credential.patch",
+    "cons-001-total-balance-saturates.patch",
+    "cons-001-custody-count-unbounded.patch",
+    "cons-001-custody-record-unbounded.patch",
+    "cons-001-resume-finalized-past-another-block-taken.patch",
+    "cons-001-resume-checkpoints-off-a-finalized-pins-chain-taken.patch",
+    "cons-001-resume-checkpoints-off-the-finalized-chain-taken.patch",
+    "cons-001-resume-unrealized-finalized-not-held-to-finality.patch",
+    "cons-001-resume-head-linked-by-the-index-alone-taken.patch",
+    "cons-001-resumed-head-block-not-hashed.patch",
+    "cons-001-resume-recorded-anchor-taken-on-its-word.patch",
+    "cons-001-resume-chain-not-walked-to-a-recorded-anchor.patch",
+    "cons-001-resume-anchor-recorded-past-its-state-taken.patch",
+    "cons-001-header-row-not-hashed.patch",
+    "cons-001-damaged-header-row-passed-over.patch",
+    "cons-001-block-identity-not-checked.patch",
+    "cons-001-missing-header-row-read-as-no-block.patch",
+    "cons-001-import-without-its-header-row.patch",
+    "cons-001-anchor-without-its-header-row.patch",
+    "cons-001-resume-headers-not-written.patch",
+    "cons-001-resume-misplaced-block-taken.patch",
+    "cons-001-resume-justified-state-not-read-back.patch",
+    "cons-001-resume-state-of-another-block-taken.patch",
+    "cons-001-post-state-root-not-computed.patch",
+    "cons-001-state-past-its-blocks-slot-taken.patch",
+    "cons-001-state-before-its-blocks-slot-taken.patch",
+    "cons-001-advanced-state-with-no-state-root-taken.patch",
+    "cons-001-resume-any-state-may-be-past-its-block.patch",
+    "cons-001-pinned-resume-takes-an-advanced-anchor-state.patch",
+    "cons-001-stateless-blocks-beside-the-head-kept.patch",
+    "cons-001-damage-taken-for-a-state-never-stored.patch",
+    "cons-001-stateless-justified-block-dropped.patch",
+    "cons-001-fresh-anchor-keeps-a-stale-diff.patch",
+    "cons-001-gloas-anchor-timeliness-in-a-second-batch.patch",
+    "cons-001-import-checkpoints-in-a-second-batch.patch",
+    "cons-001-optimistic-marker-in-a-second-batch.patch",
+    "cons-001-optimistic-marker-in-memory-alone.patch",
+    "cons-001-optimistic-marker-over-a-verdict.patch",
+    "cons-001-gloas-import-timeliness-in-a-second-batch.patch",
+    "cons-001-blinded-descent-index-panics.patch",
+    "cons-001-published-block-finalized-row-panics.patch",
+    "cons-001-gossip-ancestry-index-panics.patch",
+    "cons-001-gossip-unreadable-chain-held-for-its-parent.patch",
+    "cons-001-gossip-vote-finalized-row-panics.patch",
+    "cons-001-gossip-finalized-row-panics.patch",
+    "cons-001-gossip-ancestor-row-panics.patch",
+    "cons-001-gossip-block-over-an-unreadable-chain-held.patch",
+    "cons-001-gossip-column-over-an-unreadable-chain-held.patch",
+    "cons-001-published-block-over-an-unreadable-chain-held.patch",
+    "cons-001-resume-repair-keeps-settled-ancestry.patch",
+    "cons-001-unstored-envelope-accepted-in-silence.patch",
+    "cons-001-unstored-envelope-taken-for-verified.patch",
+]
+# From phase0 through deneb the implementation follows consensus-specs
+# v1.7.1, whose period adds `max(churn, top_ups)`, where EthLib's
+# `EthLib/Consensus/WeakSubjectivity.lean#phase0PeriodEpochs` takes the churn
+# branch alone. Electra, fulu and gloas, and `isWithinWeakSubjectivityPeriod`,
+# match EthLib exactly.
+ethlib_refs = [
+    "EthLib/Consensus/WeakSubjectivity.lean#computeWeakSubjectivityPeriod",
+    "EthLib/Consensus/WeakSubjectivity.lean#isWithinWeakSubjectivityPeriod",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::fork_choice::tests::a_checkpoint_ahead_of_the_head_holds_import_to_its_block",
+    "beacon::fork_choice::tests::a_checkpoint_before_an_empty_first_slot_refuses_the_gap",
+    "beacon::fork_choice::tests::a_cold_row_that_does_not_read_back_fails_the_head_without_a_panic",
+    "beacon::fork_choice::tests::a_gloas_anchor_and_import_reach_the_store_in_one_batch_each",
+    "beacon::fork_choice::tests::a_head_move_over_a_damaged_block_row_leaves_the_head",
+    "beacon::fork_choice::tests::a_metadata_row_that_does_not_read_fails_the_head_and_the_import",
+    "beacon::fork_choice::tests::a_payload_question_about_a_damaged_block_is_an_error",
+    "beacon::fork_choice::tests::a_refused_import_leaves_no_block_behind",
+    "beacon::fork_choice::tests::a_resumed_store_never_reorgs_off_the_checkpoint",
+    "beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block",
+    "beacon::fork_choice::tests::a_state_that_does_not_read_back_fails_the_head_without_a_panic",
+    "beacon::fork_choice::tests::a_total_balance_past_u64_is_an_error",
+    "beacon::fork_choice::tests::an_effective_balance_past_its_forks_cap_is_an_error",
+    "beacon::fork_choice::tests::an_envelope_whose_block_does_not_read_back_is_not_accepted",
+    "beacon::fork_choice::tests::an_epoch_tick_over_a_damaged_checkpoint_row_leaves_the_checkpoints",
+    "beacon::fork_choice::tests::an_import_moves_its_checkpoints_as_its_steps_would_one_by_one",
+    "beacon::fork_choice::tests::an_import_writes_its_checkpoints_with_its_block",
+    "beacon::fork_choice::tests::an_impossible_effective_balance_fails_the_head_without_a_panic",
+    "beacon::fork_choice::tests::an_optimistic_import_reaches_the_store_in_one_batch",
+    "beacon::fork_choice::tests::finality_past_the_checkpoint_takes_over_from_it",
+    "beacon::fork_choice::tests::the_anchor_reaches_the_store_in_one_batch",
+    "beacon::fork_choice::tests::with_no_viable_leaf_the_justified_root_must_be_on_the_checkpoint_chain",
+    "beacon::gossip::block::tests::a_block_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent",
+    "beacon::gossip::column::tests::a_sidecar_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent",
+    "beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored",
+    "beacon::gossip::tests::a_vote_for_a_block_that_does_not_read_back_is_ignored",
+    "beacon::weak_subjectivity::tests::a_gloas_state_takes_the_weighted_churn_rule",
+    "beacon::weak_subjectivity::tests::a_period_that_cannot_be_computed_is_an_error",
+    "beacon::weak_subjectivity::tests::a_phase0_state_short_of_the_largest_balance_takes_the_top_up_branch",
+    "beacon::weak_subjectivity::tests::a_phase0_state_whose_top_ups_outlast_its_churn_adds_the_top_ups",
+    "beacon::weak_subjectivity::tests::a_state_that_is_not_the_checkpoints_is_an_error",
+    "beacon::weak_subjectivity::tests::at_the_epochs_first_slot_the_root_is_the_latest_headers",
+    "beacon::weak_subjectivity::tests::electra_and_fulu_states_take_the_balance_churn_rule",
+    "beacon::weak_subjectivity::tests::gloas_weighs_exits_two_thirds_activations_one_third_and_consolidations_whole",
+    "beacon::weak_subjectivity::tests::past_the_epochs_first_slot_the_root_is_read_from_block_roots",
+    "beacon::weak_subjectivity::tests::phase0_arithmetic_errors_instead_of_wrapping_or_panicking",
+    "beacon::weak_subjectivity::tests::phase0_to_deneb_states_take_the_phase0_rule",
+    "beacon::weak_subjectivity::tests::the_balance_churn_period_is_the_decayed_margin_over_the_churn",
+    "beacon::weak_subjectivity::tests::the_block_roots_window_holds_at_the_top_of_u64",
+    "beacon::weak_subjectivity::tests::the_period_ends_at_the_state_epoch_plus_the_period",
+    "beacon::weak_subjectivity::tests::the_phase0_churn_branch_takes_the_larger_of_churn_and_top_ups",
+    "beacon::weak_subjectivity::tests::the_phase0_top_up_branch_counts_balances_short_of_the_largest",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "beacon_state_delta::tests::a_frame_shorter_than_its_header_does_not_unframe",
+    "store::tests::a_head_repair_is_planned_without_writing_and_applied_as_planned",
+    "store::tests::a_live_chain_row_that_does_not_read_fails_the_scan",
+    "store::tests::beacon_api_index::a_resume_commit_planned_from_another_head_panics",
+    "store::tests::beacon_api_index::a_resume_is_committed_in_one_batch_or_not_at_all",
+    "store::tests::damaged_rows::a_block_stored_under_anothers_root_does_not_verify",
+    "store::tests::damaged_rows::a_canonical_index_change_over_a_damaged_block_row_is_an_error",
+    "store::tests::damaged_rows::a_custody_count_outside_the_networks_groups_is_corrupt",
+    "store::tests::damaged_rows::a_damaged_custody_row_is_an_error_and_a_damaged_restart_root_is_none",
+    "store::tests::damaged_rows::a_damaged_fork_choice_row_is_an_error_to_its_reader",
+    "store::tests::damaged_rows::a_damaged_metadata_row_fails_the_open",
+    "store::tests::damaged_rows::a_head_repair_over_a_damaged_block_row_is_an_error",
+    "store::tests::damaged_rows::a_header_that_is_not_its_blocks_is_corrupt",
+    "store::tests::damaged_rows::a_lean_row_in_a_beacon_directory_is_corrupt",
+    "store::tests::damaged_rows::a_live_chain_row_that_is_not_above_its_parent_fails_the_index",
+    "store::tests::damaged_rows::a_state_diff_based_on_itself_is_corrupt",
+    "store::tests::damaged_rows::a_state_whose_base_does_not_read_is_stored_whole",
+    "store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice",
+    "store::tests::damaged_rows::finality_over_a_damaged_row_moves_whole_or_not_at_all",
+    "store::tests::one_batch::a_beacon_anchor_is_written_in_one_batch_or_not_at_all",
+    "store::tests::one_batch::a_checkpoint_epoch_with_no_first_slot_is_an_error",
+    "store::tests::one_batch::a_fresh_anchor_replaces_the_one_before_it",
+    "store::tests::one_batch::a_gloas_import_stores_its_timeliness_with_its_block",
+    "store::tests::one_batch::an_imported_block_is_written_in_one_batch_with_its_checkpoints",
+    "store::tests::one_batch::an_optimistic_import_is_marked_in_the_batch_that_stores_it",
+    "store::tests::one_batch::finality_never_moves_to_a_block_that_is_not_here",
+    "store::tests::the_weak_subjectivity_checkpoint_is_set_before_the_store_is_shared",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_envelope::tests::an_envelope_that_cannot_be_stored_leaves_nothing_behind",
+    "tests::a_head_computation_over_a_damaged_row_fails_without_a_panic",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::blinded_blocks::tests::a_finalized_chain_that_does_not_read_back_is_an_internal_error",
+    "beacon::blinded_blocks::tests::a_parent_that_does_not_read_back_is_an_internal_error",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "beacon::tests::startup_custody_over_a_damaged_row_is_an_error",
+    "checkpoint_sync::anchor_envelope_tests::a_body_past_the_limit_is_not_read_to_its_end",
+    "checkpoint_sync::anchor_envelope_tests::a_peer_serving_a_forged_state_root_is_skipped",
+    "checkpoint_sync::anchor_envelope_tests::a_peer_serving_a_state_from_the_future_is_skipped",
+    "checkpoint_sync::anchor_envelope_tests::a_state_upgraded_past_its_block_is_taken_only_without_a_checkpoint",
+    "checkpoint_sync::anchor_envelope_tests::a_peer_serving_impossible_balances_is_skipped",
+    "checkpoint_sync::anchor_envelope_tests::a_stale_beacon_anchor_is_refused_before_its_block_is_asked_for",
+    "checkpoint_sync::anchor_envelope_tests::a_trusted_checkpoint_is_asked_for_by_its_slot",
+    "checkpoint_sync::anchor_envelope_tests::an_anchor_whose_period_ends_during_its_download_is_refused",
+    "checkpoint_sync::anchor_envelope_tests::an_oversized_response_fails_over_to_the_next_peer",
+    "checkpoint_sync::tests::a_beacon_anchor_from_the_future_is_refused",
+    "checkpoint_sync::tests::a_beacon_anchor_past_its_weak_subjectivity_period_is_stale",
+    "checkpoint_sync::tests::a_checkpoint_at_the_finalized_epoch_needs_its_block_by_the_first_slot",
+    "checkpoint_sync::tests::a_checkpoint_before_a_second_anchor_is_unconfirmed",
+    "checkpoint_sync::tests::a_clock_before_the_unix_epoch_is_an_error",
+    "checkpoint_sync::tests::a_dangling_canonical_row_at_the_anchor_slot_is_not_its_block",
+    "checkpoint_sync::tests::a_directory_synced_again_is_judged_on_its_latest_anchor",
+    "checkpoint_sync::tests::a_directory_synced_from_a_skipped_boundary_is_refused_under_a_checkpoint",
+    "checkpoint_sync::tests::a_genesis_anchor_confirms_its_block_and_holds_later_checkpoints",
+    "checkpoint_sync::tests::a_genesis_state_past_slot_zero_is_refused_under_a_checkpoint",
+    "checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain",
+    "checkpoint_sync::tests::a_reopened_mid_epoch_anchor_is_not_its_epochs_checkpoint",
+    "checkpoint_sync::tests::a_reopened_skipped_boundary_directory_is_refused_under_a_checkpoint",
+    "checkpoint_sync::tests::a_resumed_directory_confirms_the_checkpoint_on_its_finalized_chain",
+    "checkpoint_sync::tests::a_resumed_directory_holds_an_unfinalized_checkpoint_it_does_not_contradict",
+    "checkpoint_sync::tests::a_resumed_directory_must_lead_to_an_indexed_checkpoint",
+    "checkpoint_sync::tests::a_skipped_boundary_slot_is_refused_under_a_trusted_checkpoint",
+    "checkpoint_sync::tests::a_state_root_filled_in_by_the_provider_is_computed_again",
+    "checkpoint_sync::tests::a_trusted_checkpoint_commits_to_the_whole_state",
+    "checkpoint_sync::tests::a_trusted_checkpoint_must_be_the_anchor_itself",
+    "checkpoint_sync::tests::an_index_that_disagrees_with_its_blocks_is_unconfirmed",
+    "checkpoint_sync::tests::every_resume_walks_its_whole_finalized_chain",
+    "checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused",
+    "checkpoint_sync::tests::the_check_is_held_at_the_wall_clocks_epoch",
+    "checkpoint_sync::tests::the_clock_is_read_afresh_for_every_attempt",
+    "cli::tests::a_malformed_weak_subjectivity_checkpoint_is_a_usage_error",
+    "cli::tests::a_weak_subjectivity_checkpoint_is_a_root_and_an_epoch",
+    "cli::tests::node_has_no_weak_subjectivity_checkpoint_flag",
+    "tests::a_genesis_anchor_is_held_to_the_weak_subjectivity_checkpoint",
+    "tests::a_held_resume_computes_its_head_again",
+    "tests::a_held_resume_refuses_a_checkpoint_off_the_finalized_chain",
+    "tests::a_held_resume_refuses_a_head_its_index_alone_puts_on_the_finalized_chain",
+    "tests::a_held_resume_whose_fork_choice_state_is_truncated_writes_nothing",
+    "tests::a_held_resume_whose_gloas_block_row_does_not_decode_writes_nothing",
+    "tests::a_held_resume_whose_live_chain_does_not_read_writes_nothing",
+    "tests::a_pinned_resume_writes_the_headers_an_older_build_did_not",
+    "tests::a_refused_held_resume_writes_neither_its_head_repair_nor_its_config",
+    "tests::a_resume_over_a_lean_row_writes_nothing",
+    "tests::a_resume_over_a_misplaced_block_writes_nothing",
+    "tests::a_resume_recovers_from_a_child_whose_state_was_never_stored",
+    "tests::a_resume_that_cannot_open_its_directory_writes_nothing",
+    "tests::a_resume_the_node_could_not_run_on_writes_nothing",
+    "tests::a_resume_whose_checkpoint_epoch_has_no_first_slot_writes_nothing",
+    "tests::a_resume_whose_clock_or_checkpoints_do_not_read_writes_nothing",
+    "tests::a_resume_whose_head_diff_is_truncated_writes_nothing",
+    "tests::a_resume_whose_head_diff_lost_its_snapshot_writes_nothing",
+    "tests::a_resume_whose_head_does_not_connect_writes_nothing",
+    "tests::a_resume_whose_head_state_does_not_decode_writes_nothing",
+    "tests::a_resume_whose_recorded_head_has_no_block_row_writes_nothing",
+    "tests::a_resume_whose_state_is_not_its_blocks_writes_nothing",
+    "tests::a_resume_whose_state_is_past_its_blocks_slot_writes_nothing",
+    "tests::a_resume_whose_walks_meet_a_damaged_block_row_writes_nothing",
+    "tests::a_resumed_directory_is_held_to_the_weak_subjectivity_checkpoint",
+    "tests::a_stale_directory_under_a_checkpoint_resumes_beside_a_provider",
+    "tests::an_accepted_resume_writes_its_head_repair",
+]

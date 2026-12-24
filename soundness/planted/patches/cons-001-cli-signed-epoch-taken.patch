@@ -1,0 +1,15 @@
+# Planted bug: `--weak-subjectivity-checkpoint` takes an epoch with a sign
+# Invariant: CONS-001
+# Expect: cli::tests::a_malformed_weak_subjectivity_checkpoint_is_a_usage_error
+diff --git a/bin/ethlambda/src/cli.rs b/bin/ethlambda/src/cli.rs
+--- a/bin/ethlambda/src/cli.rs
++++ b/bin/ethlambda/src/cli.rs
+@@ -641,7 +641,7 @@ fn parse_weak_subjectivity_checkpoint(value: &str) -> Result<Checkpoint, String>
+     }
+     let mut bytes = [0u8; 32];
+     hex::decode_to_slice(digits, &mut bytes).map_err(|err| format!("{SHAPE}: {err}"))?;
+-    if epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit()) {
++    if epoch.is_empty() {
+         return Err(format!(
+             "the epoch must be an unsigned decimal, got {epoch:?}"
+         ));

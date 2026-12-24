@@ -1,0 +1,15 @@
+# Planted bug: an import moves a checkpoint to another block at the epoch it is at
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::an_import_moves_its_checkpoints_as_its_steps_would_one_by_one
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -3503,7 +3503,7 @@ fn imported_checkpoint_moves(
+             .into_iter()
+             .flatten()
+             .fold(held, |newest, checkpoint| {
+-                if checkpoint.epoch > newest.epoch {
++                if checkpoint.epoch >= newest.epoch {
+                     checkpoint
+                 } else {
+                     newest

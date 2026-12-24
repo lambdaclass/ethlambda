@@ -3,6 +3,165 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — Weak subjectivity checkpoint enforcement and fail-closed beacon resume
+
+`CONS-001` joins S2. Its row is in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+
+- `beacon/weak_subjectivity.rs` computes the weak subjectivity period of
+  consensus-specs v1.7.1: phase0's churn and top-up rule through deneb,
+  electra's balance churn through fulu, and gloas' EIP-8061 weighted churn,
+  every operation checked. Nothing computed it before, so a checkpoint provider
+  could start a node from a state of any age. Checkpoint sync refuses an anchor
+  past its period and asks the next provider. The clock is read again once the
+  anchor is downloaded, and that read is the one that counts.
+- An anchor ahead of the wall clock's slot is refused too. The specification's
+  period check takes any later state, so a provider could hand over one from a
+  slot no chain has reached.
+- An anchor state with a balance no state transition leaves is refused before its
+  block is asked for, and so are a justified and a head state on a resume and a
+  network's genesis. Fork choice caps an effective balance by the state's fork and
+  the validator's withdrawal credential, 32 ETH or, for a compounding one from
+  electra on, 2,048, where it took anything up to 65,535, and sums balances
+  exactly, where the total stopped at `u64::MAX`.
+- Checkpoint sync read a provider's body to its end whatever its length. A state
+  is read up to 1 GiB, and a block or an envelope up to the 10 MiB one takes on
+  the wire. A longer one is refused by its `Content-Length`, or as soon as that
+  many bytes have arrived, and the next provider is asked.
+- `--weak-subjectivity-checkpoint <root>:<epoch>` names a checkpoint every
+  start is held to. Checkpoint sync takes only that checkpoint's own state,
+  which its root commits to byte for byte, and asks for it by the epoch's first
+  slot, since a provider's finalized state is that checkpoint's for one epoch
+  only. A provider that does not serve states by slot is asked for its finalized
+  one. A resumed directory is judged on its finalized chain, its justified and
+  unrealized checkpoints and its head, and a genesis on its block. Fork choice
+  holds imports and the head to the checkpoint until finality reaches its epoch.
+- Every block a pinned resume walks is hashed, so a row holding another block than
+  its key names is corrupt rather than a link of the chain, and each link the
+  block index gives is checked against the block's own. The walk covers the
+  finalized chain down to the checkpoint and the anchor, the justified and
+  unrealized checkpoints, wherever finality is, and the head computed again: one
+  well-formed link of the index that is not the block's could otherwise put a
+  head, or a checkpoint the next epoch's tick moves to, on the finalized chain.
+- Each admitted block's header has a row of its own, 112 bytes with the block's
+  root, in a new table, `beacon_block_headers`, written with the block and never
+  pruned. A walk hashes that where it decoded and hashed the whole block, so every
+  start walks its whole finalized chain and takes nothing an earlier one found on
+  trust. A directory without the rows is walked by its whole blocks the first time
+  and gets them. An older build cannot open a directory that has the table.
+- A directory records its anchor block, and a pinned resume checks that the
+  finalized chain has it there.
+- The justified and head states of any resume are held to the blocks they are the
+  post-states of. A state past its block's slot is refused, since its header then
+  says nothing of its bytes: only the anchor's, of an unpinned directory synced
+  past an empty slot, may be, one upgraded to a later fork than its block's
+  included, and not with a zero state root in its header.
+- An import admits its block to fork choice before its state is stored, so a hard
+  stop could leave a block with no state on a branch the recorded head does not
+  lead to. Fork choice picked it all the same: a pinned resume failed at every
+  start, and an unpinned one ran on it. A resume takes every such block out of
+  fork choice with its head repair. A state that is there and damaged still fails
+  the start.
+- A pinned directory is resumed however stale it is, with a checkpoint provider
+  configured or not. It used to be given up for checkpoint sync past 450 slots,
+  which then took only a state the provider had stopped serving.
+- The one batch that creates a directory (`SYNC-002`) also holds the anchor
+  block's header row and the record of which block the anchor is, and the test
+  that refuses each of that batch's writes in turn refuses the header row's too.
+- An import stored its block and then moved the checkpoints, in up to four more
+  batches, and could still fail in between, which left the block visible with its
+  checkpoints behind it. Everything that can refuse a block is settled before it
+  is stored, and the block, its unrealized justification and the checkpoints it
+  moves are one batch.
+- The one batch of an import also marks a block the execution client has not
+  vouched for, which went to disk after it: a stop in between reopened the block
+  as validated. It holds a gloas block's timeliness too, which used to be written
+  on its own after.
+- Finality moved to a block the store did not hold, with a warning and no prune.
+  It is refused. A checkpoint epoch whose first slot is past `u64::MAX` is an
+  error where it is stored, and where a resume or an import reads one back,
+  rather than a wrapped slot.
+- A resume wrote its config and its head repair as it went, before it had read
+  everything that could still fail it. It plans the repair, judges the directory
+  the repair would leave, reads the head's state, and writes the config, the
+  repair, the head and the canonical index in one batch.
+- Opening a directory, repairing its head and working out the canonical index
+  change panicked on a row that did not read or decode: the anchor slot, the
+  config, the chain tag, the format version, or a block row on either walk. So
+  did the readers of the store clock and of the justified, finalized and two
+  unrealized checkpoints, which a resume, the head computation and block import
+  all use. Each is an error now, with nothing written.
+- A directory that had lost its config row alone was taken for a new one, and a
+  fresh anchor was written over its chain. It is refused.
+- A resume, whether or not a checkpoint is pinned, reads back what the running
+  node needs first and mostly cannot report a damaged row of: the clock, the
+  head and the checkpoints, the justified state, the block index and the custody
+  rows. An import reads the clock, the head and the checkpoints back before it
+  stores its block.
+- A whole lean block under lean's tag decoded in a beacon directory and reached
+  an `unreachable!` when fork choice's window was restored; a whole lean state
+  did the same in the first beacon accessor that read it. Both are corrupt rows
+  to a beacon directory's readers now.
+- A justified state holding part of a balance increment, or more increments
+  than a balance can have, tripped an assertion in the head computation. Only a
+  damaged row or a checkpoint provider can supply one. It is an error.
+- A `LiveChain` row, a state diff or a block row that names itself as its own
+  parent or base left the walk over it with no end. The block index a resume and
+  fork choice read, the diffs a beacon state is rebuilt from and the canonical
+  index's walk must go down in slot at each step. That closes the limitation
+  `SYNC-002` records of the beacon walk back to a snapshot.
+- The state writer's thread died on a parent whose rows did not read, and every
+  later import with it. It stores the state whole instead, which needs none of
+  them.
+- Finality moves only once the finalized block's own slot reads, since the
+  prune that follows keeps from it. A row the prune cannot read leaves the
+  prune for the next advance, logged.
+- A start fails on a custody row that does not decode, on a custody count past the
+  network's 128 groups, on a custody record of none or on half of one, rather than
+  panic or guess, and a last confirmed root that does not decode reads as none
+  kept.
+- The chain actor read the block index for its head computation, and for the
+  aggregates a tick or gossip brings it, through a reader that panics. A row that
+  does not read back fails the one head computation, or drops the one aggregate.
+  Nothing that follows a head computation runs on a failed one: no
+  `forkchoiceUpdated`, no chain events, no Fast Confirmation Rule.
+- `is_payload_verified` and `block_payload_status` panicked on a block row that
+  does not decode. They return an error: gossip ignores the vote or block that
+  asked, publishing a blinded block over such a parent is a `500`, and a block
+  built on one is not held for its parent's envelope.
+- Placing a gossiped or a published block on the finalized chain read the finalized
+  checkpoint through a reader that panics, and a published one the block index and
+  an ancestor's row too. A gossiped block or column over a block row or a
+  `LiveChain` row that does not read back was held for its parent. Each is an
+  ignored message or a `500` now. So is a vote too far past finality for its own
+  state to place, which read that checkpoint the same way.
+- A resume's head repair deletes `LiveChain` rows, so it forgets the finalized
+  ancestry settled through them (`GOSSIP-001`), as every other such delete does.
+- An envelope whose block's row did not read back was not stored, and the chain
+  actor recorded and published its payload as verified all the same. It is
+  dropped, with no verdict, no execution hash and no event. When it arrived is
+  recorded before that, as for any envelope that passed every check.
+- Not changed: a write that fails still stops the node, a resumed directory is
+  not held to the period, and the other readers outside fork choice, block import
+  and the start (most gossip rules and Beacon API routes, the Fast Confirmation
+  Rule, the chain actor past its head computation) keep the accessors they had.
+  So do two readers of the p2p actor outside gossip, which panic on a finalized
+  checkpoint that does not read back: the req/resp `Status` it answers and sends
+  (`beacon/handler.rs`) and the validator custody refresh
+  (`beacon/validator_custody.rs`).
+- Not recovered: the state writer can hold the states of the last three imported
+  blocks, two queued and one being written, when a crash comes. If the unrealized
+  justified checkpoint's block is one of them, the head repair takes that block out
+  of fork choice, and a pinned restart, whose checkpoints must lead to the finalized
+  block, is refused with nothing written.
+- Not hashed: a resume decodes the finalized state and checks it against the
+  network's genesis, but computes its root again only when it is the justified or
+  the head state too.
+
+One hundred and thirty-eight tests, across the state transition, the store, the
+chain actor, the Beacon API and the binary, and one hundred and twenty-two
+patches.
+
 ## S1, S2 — four invariants enforced together
 
 `DA-004` (S1), `EVENT-001`, `STORE-003` and `SYNC-002` (S2) are described one by
@@ -1701,6 +1860,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `SYNC-002` | Shared | `verify_beacon_anchor_pairing` trusted any non-zero `state_root` in the state's `latest_block_header` and filled a zero one in with the state's own root, whatever the slots, so a same-slot state with changed fields passed beside the genuine block when its header cached that block's root, and a state past its block with an unfilled header passed beside a block committing to it. `get_forkchoice_store` took a zero historical root, and a header ahead of its state, when the block committed to that header. Both refused the genuine pair of a fork's empty first slot, whose state is on the new fork and block on the old one, and `get_forkchoice_store` panicked on a lean pair. It wrote the anchor in seven commits or more, panicking when one failed, and saturated a clock past the millisecond range. `GET /lean/v0/states/finalized` zeroed the header's root whatever the state's slot, so a state past its block was served with its historical root gone, and panicked on a finalized state that was missing, unreadable or not lean's. The lean rebuild from diffs followed cyclic links for ever, rebuilt a state from a diff that names another base or slot than its block's header, and panicked on a slot that did not advance or outgrew the history's limit; another block's snapshot was served as the finalized block's state, or taken for the base of its diffs, a damaged block header was taken for the block's, and a snapshot with no root in its header was handed on without it, over which the state writer panicked on the next child, as it did on the first child of a state past its block. A state was rebuilt from a diff under a header with a zero `state_root`. `anchor_pair_is_consistent` paired a lean state past its block with a block committing to that state | Both beacon checks recompute the root at the block's own slot from the state with the field zeroed, use the historical root past it, and refuse a zero historical root (checked with a block committing to zero in both, and to the state's own root in the pairing check) and a header ahead of its state. A same-slot state caching its real root is accepted, and the store keeps the recomputed one. A phase0 block at the last slot of epoch 0 pairs with the altair state at the first of epoch 1 when the schedule activates altair there, and with none of three other schedules; a fulu block under a gloas state gets no gloas records; two forks at one slot, and a lean state or block, are refused. Times past `u64::MAX` milliseconds are refused with nothing written, up to the last that fits. The anchor goes in as one commit, holding row for row what the separate writers put down, and with the backend refusing the batch, the write to any one of its seven tables, the delete of a stale diff or the commit, the error is returned and the rows there before are there unchanged, with none added. The lean export clears the root only when `state.slot == state.latest_block_header.slot` and serves a state advanced by `process_slots` byte for byte as stored, its historical root distinct from its own; a missing finalized state is a `404`, and a checkpoint or state row that does not decode, a state that is not lean's, a header ahead of its state, a zero root past the block, a diff that skips its block's parent, one at another slot than its block's, a block at an impossible slot, a header whose `body_root` changed (the finalized block's or its parent's), a cycle of one or two and the sound snapshot of the block one slot later, or of a sibling at the same slot, are each a `500`, the last two on a second request too. A diff over an older block's state advanced to its base's slot is refused, and a snapshot whose header differs from the stored one in any one field is refused at and past the block's slot, as every snapshot is before it. A zero `state_root` is taken at that slot alone and in the state the block commits to, and a child is written and read back over such a snapshot. The child at slot 6 of a block at slot 3, over that block's state advanced to slot 4 and read from cold, is written as a snapshot with no diff, its own child at slot 7 as a diff, and both read back whole. A diff under a header with a zero `state_root` is refused, the target's own or its parent's, while the same header with no state row is a block with no state. What is refused is not cached. A lean state one slot before its block, or one or four past it, is not paired with a block that commits to it |
 | `STORE-003` | Shared | Import asked whether it already held a block's post-state by looking up the block's row first, by root alone. For a new block no row exists, and finding that out read a data block from disk on every import. | The state tables are asked by slot and root, and a block with no state is answered without looking up its row. The answer is the same wherever a state can be, a state on disk counts only at its block's own slot, and a failed read is an error. |
 | `EVENT-001` | Beacon | A head's events waited for the `forkchoiceUpdated` answer even when its payload was already `VALID`. Sent before the answer on that payload's verdict alone, they can report the head or the finalized block optimistic for good, or not optimistic when nothing vouched for it, and a gloas head whose payload was then refused stayed announced as full. | A head is announced early only when its payload is `VALID` on record and nothing else the store tracks, the finalized block's record included, is waiting for a verdict. Any other waits for the answer. A gloas head that gains or loses its payload gets another `head_v2`. |
+| `CONS-001` | Beacon | Checkpoint sync took a provider's finalized state whatever its age, its balances or its length, one from a slot not reached yet included, and nothing let an operator say which checkpoint to trust, so a stale or hostile provider, or a directory left on another chain, could put a node on a chain finalized outside its weak subjectivity period. An import went to disk in several batches, so a crash or a late failure left a block without its checkpoints. A resume wrote its head repair and config before it was done judging the directory, took any block or state row that decoded for the one its key named, and panicked, as fork choice did, on a row that was missing, cut short or a lean chain's: the anchor slot, the config, the clock, a checkpoint, a block or a state | An anchor past its fork's period, ahead of the clock, with an impossible balance or longer than its cap is refused, at the slot the clock reads once it is downloaded. Under `--weak-subjectivity-checkpoint`, checkpoint sync takes only the checkpoint's own state, a resumed directory or a genesis that contradicts it or cannot judge it does not start, and until finality reaches its epoch fork choice imports no block from there on, and picks no head, off its chain. An import and a resume are each judged whole and written in one batch. A resume hashes the blocks and states it goes by. A row it needs that does not read back, or holds what nothing writes, fails the start with an error and nothing written, and one that the head computation or an import meets fails that call alone |
 
 ### Evidence
 

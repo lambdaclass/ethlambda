@@ -1,0 +1,15 @@
+# Planted bug: a state before its block's slot is taken where an anchor past it may be
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1412,7 +1412,7 @@ fn fill_latest_header_state_root(state: &mut BeaconState) {
+ pub fn verify_post_state(root: Root, state: &BeaconState, allow_advanced_slot: bool) -> Result<()> {
+     let (state_slot, header_slot) = (state.slot(), state.latest_block_header().slot);
+     verify(
+-        state_slot == header_slot || (allow_advanced_slot && state_slot > header_slot),
++        state_slot == header_slot || allow_advanced_slot,
+         "state.slot == state.latest_block_header.slot",
+     )?;
+     let stored_state_root = state.latest_block_header().state_root;

@@ -1,0 +1,15 @@
+# Planted bug: a block row is taken for the block its key names without hashing it
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_block_stored_under_anothers_root_does_not_verify
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -2456,7 +2456,7 @@ fn beacon_header_from_block_in(
+ ) -> Result<Option<BeaconBlockHeader>, Error> {
+     let header = view.read_with(Table::BlockHeaders, &root.0, |bytes| {
+         let block = try_decode_beacon_block_value(bytes)?;
+-        Some(BlockSummary::of(&block).header()).filter(|header| header.hash_tree_root() == *root)
++        Some(BlockSummary::of(&block).header())
+     })?;
+     match header {
+         Some(None) => Err(Error::CorruptBlock(*root)),

@@ -1,0 +1,16 @@
+# Planted bug: a resume runs on a state its block does not commit to
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_state_is_not_its_blocks_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2802,8 +2802,7 @@ fn resumed_state(
+             },
+         );
+     }
+-    fork_choice::verify_post_state(root, &state, advanced_anchor)
+-        .and_then(|()| fork_choice::verify_effective_balances(&state))
++    fork_choice::verify_effective_balances(&state)
+         .map_err(|err| ethlambda_storage::Error::CorruptState {
+             root,
+             reason: err.to_string(),

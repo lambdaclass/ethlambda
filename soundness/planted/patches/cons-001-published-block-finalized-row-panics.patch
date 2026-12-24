@@ -1,0 +1,17 @@
+# Planted bug: publishing a block over a finalized checkpoint that does not read panics its request
+# Invariant: CONS-001
+# Expect: beacon::blinded_blocks::tests::a_finalized_chain_that_does_not_read_back_is_an_internal_error
+diff --git a/crates/net/rpc/src/beacon/blinded_blocks.rs b/crates/net/rpc/src/beacon/blinded_blocks.rs
+--- a/crates/net/rpc/src/beacon/blinded_blocks.rs
++++ b/crates/net/rpc/src/beacon/blinded_blocks.rs
+@@ -231,9 +231,7 @@ impl PublishedProposals {
+ /// The store's finalized checkpoint. One that does not read back is this
+ /// node's fault, a `500`, not a panic and not a verdict on the block.
+ pub(super) fn finalized_checkpoint(store: &Store) -> Result<Checkpoint, ApiError> {
+-    store
+-        .try_beacon_finalized_checkpoint()
+-        .map_err(unreadable_finalized_chain)
++    Ok(store.beacon_finalized_checkpoint())
+ }
+ 
+ /// The `500` for a finalized checkpoint, a block index or a block row that does

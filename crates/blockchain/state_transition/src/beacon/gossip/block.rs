@@ -6,8 +6,8 @@ use ethlambda_storage::CacheKey;
 use tracing::warn;
 
 use super::{
-    IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks, finalized_ancestry,
-    finalized_start_slot, is_future_slot,
+    FinalizedAncestry, IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlocks,
+    finalized_start_slot, is_future_slot, try_finalized_ancestry,
 };
 use crate::beacon::config::Config;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
@@ -39,7 +39,7 @@ pub fn cheap_checks(
     }
     blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
     // [IGNORE] The block is from a slot greater than the latest finalized slot.
-    if slot <= finalized_start_slot(store) {
+    if slot <= finalized_start_slot(store)? {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     // [IGNORE] The block is the first with a valid signature for its slot and
@@ -104,7 +104,7 @@ fn cheap_checks_gloas(
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
     }
     // [IGNORE] The block is from a slot greater than the latest finalized slot.
-    if block.slot <= finalized_start_slot(store) {
+    if block.slot <= finalized_start_slot(store)? {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     gloas_body_rules(store, &config, block).map_err(Outcome::Reject)
@@ -204,7 +204,8 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     };
     // [REJECT] The finalized checkpoint is an ancestor of the block. Only a
     // conflict is answered here; a walk that could not finish queues after
-    // the gloas rules below. The verdict is never an IGNORE.
+    // the gloas rules below. The verdict is an IGNORE only when the store does
+    // not read back, which is answered after them too.
     //
     // The specification checks the gloas parent-payload rule first. Here it
     // comes after this rule and the bid's two, as it already did after the
@@ -213,7 +214,7 @@ pub fn stateful_checks(store: &Store, block: &SignedBeaconBlock, block_root: Roo
     // of the few places the chain actor holds per parent
     // (`MAX_BLOCKS_HELD_PER_PARENT_PAYLOAD`), only to fail on import once the
     // envelope verifies.
-    let ancestry = finalized_ancestry(store, parent_root).verdict();
+    let ancestry = try_finalized_ancestry(store, parent_root).and_then(FinalizedAncestry::verdict);
     if let Err(outcome @ Outcome::Reject(_)) = ancestry {
         return outcome;
     }
@@ -272,8 +273,11 @@ fn gloas_parent_rules(
         // fulu one whose parent "passed validation but its execution
         // payload is invalid", and a peer that relayed the block on an
         // optimistically verified envelope did nothing wrong.
-        if !fork_choice::is_payload_verified(store, parent_root) {
-            if fork_choice::block_payload_status(store, parent_root).is_invalidated() {
+        let unreadable = |err| super::unreadable_payload_status(parent_root, &err);
+        if !fork_choice::is_payload_verified(store, parent_root).map_err(unreadable)? {
+            let status =
+                fork_choice::block_payload_status(store, parent_root).map_err(unreadable)?;
+            if status.is_invalidated() {
                 return Err(Outcome::Ignore(IgnoreReason::ParentPayloadInvalid));
             }
             return Err(Outcome::Queue(QueueReason::ParentPayloadUnverified));
@@ -329,7 +333,8 @@ pub fn publication_checks(
     parent_state: &BeaconState,
 ) -> Result<(), Outcome> {
     let config = store.config();
-    let ancestry = || finalized_ancestry(store, block.parent_root()).verdict();
+    let ancestry =
+        || try_finalized_ancestry(store, block.parent_root()).and_then(FinalizedAncestry::verdict);
     let Some(gloas_block) = as_gloas(block, "block::publication_checks") else {
         blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
         eip_8560_rule(store, block.slot(), block.has_attester_slashings())
@@ -441,8 +446,8 @@ mod tests {
     use crate::beacon::containers::{BeaconState, electra};
     use crate::beacon::fork_choice;
     use crate::beacon::gossip::test_support::{
-        PastAFork, fulu_parent, insert_indexed_block, seen_blocks, slot_start_ms, store,
-        store_finalized_past_a_fork, store_with_config,
+        PastAFork, fulu_parent, insert_indexed_block, judged_over_a_damaged_chain, seen_blocks,
+        slot_start_ms, store, store_finalized_past_a_fork, store_with_config,
     };
     use crate::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
     use crate::beacon::helpers::misc::{
@@ -775,6 +780,29 @@ mod tests {
             stateful_checks(&store, &block, block.message_hash_tree_root()),
             Outcome::Queue(QueueReason::ParentNotReady)
         );
+    }
+
+    /// A finalized chain that does not read back says nothing about the block
+    /// over it: gossip ignores the block, and the publish route's rules say the
+    /// same of it, where a walk that could not finish holds it for its parent.
+    /// The row back in place, both let the same block through.
+    #[test]
+    fn a_block_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent() {
+        let proposer: ValidatorIndex = 3;
+        let parent = fulu_parent(proposer);
+        let parent_root = Root::repeat_byte(0x45);
+        let judge = |store: &Store| {
+            let block = signed_child(&parent, parent_root, proposer, &store.config());
+            (
+                stateful_checks(store, &block, block.message_hash_tree_root()),
+                publication_checks(store, &block, &parent),
+            )
+        };
+        let ignored = Outcome::Ignore(IgnoreReason::Internal);
+        for (row, damaged, whole) in judged_over_a_damaged_chain(&parent, parent_root, judge) {
+            assert_eq!(damaged, (ignored, Err(ignored)), "{row}");
+            assert_eq!(whole, (Outcome::Accept, Ok(())), "{row}");
+        }
     }
 
     /// A parent on a fork that split off below the finalized block, once

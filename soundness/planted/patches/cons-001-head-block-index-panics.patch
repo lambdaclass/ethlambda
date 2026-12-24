@@ -1,0 +1,15 @@
+# Planted bug: the chain actor reads the head computation's block index through the reader that panics
+# Invariant: CONS-001
+# Expect: tests::a_head_computation_over_a_damaged_row_fails_without_a_panic
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3050,7 +3050,7 @@ impl BlockChainServer {
+             ..HeadTimings::default()
+         };
+         let config = self.store.config();
+-        let index = match self.store.try_block_index() {
++        let index = match Ok::<_, ethlambda_storage::Error>(self.store.block_index()) {
+             Ok(index) => index,
+             Err(err) => {
+                 warn!(%err, "Failed to read block index for beacon head");

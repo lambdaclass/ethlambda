@@ -1,0 +1,14 @@
+# Planted bug: a pinned resume leaves an older build's directory without the headers it worked out
+# Invariant: CONS-001
+# Expect: tests::a_pinned_resume_writes_the_headers_an_older_build_did_not
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3606,6 +3606,7 @@ impl Store {
+         let headers: Vec<_> = weak_subjectivity
+             .headers
+             .iter()
++            .take(0)
+             .map(|(root, header)| (root.to_ssz(), header.to_ssz()))
+             .collect();
+         let live_chain_deletes: Vec<Vec<u8>> = dropped

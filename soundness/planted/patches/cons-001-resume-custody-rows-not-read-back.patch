@@ -1,0 +1,15 @@
+# Planted bug: a resume is written before the custody rows startup reads next are read back
+# Invariant: CONS-001
+# Expect: tests::a_resume_the_node_could_not_run_on_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2638,8 +2638,6 @@ async fn fetch_initial_beacon_state(
+             let justified = store.try_beacon_justified_checkpoint()?.root;
+             let justified_state = resumed_state(&store, justified, pinned)?;
+             let mut block_index = store.try_block_index()?;
+-            store.try_validator_custody_count()?;
+-            store.custody_record()?;
+ 
+             // Judged on the directory the planned repair leaves, before
+             // anything is written: a refusal returns here with the recorded

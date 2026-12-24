@@ -1,0 +1,15 @@
+# Planted bug: a pinned resume takes the block index's word for a block its row contradicts
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::an_index_that_disagrees_with_its_blocks_is_unconfirmed
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1304,7 +1304,7 @@ where
+         let mut above = None;
+         loop {
+             let entry = (self.block_entry)(root)?;
+-            if indexed && self.index.get(&root) != entry.as_ref() {
++            if indexed && !self.index.contains_key(&root) {
+                 return Err(self.unconfirmed(format!(
+                     "the chain of {from:?} cannot be walked back to slot {slot}: fork choice's \
+                      block index does not hold block {root:?} as it is stored"

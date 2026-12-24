@@ -1,0 +1,20 @@
+# Planted bug: an admitted block is stored without its header's row
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::an_imported_block_is_written_in_one_batch_with_its_checkpoints
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -10035,13 +10035,6 @@ fn write_admitted_beacon_block(
+ 
+     // One hash of the body serves the header and the summary.
+     let summary = BlockSummary::of(block);
+-    batch
+-        .put_batch(
+-            Table::BeaconBlockHeaders,
+-            vec![(root.to_ssz(), summary.header().to_ssz())],
+-        )
+-        .expect("put beacon block header");
+-
+     // The Beacon API's summary and its slot and parent rows, in the same batch,
+     // so an admitted block is never visible without them (see
+     // `beacon_api_index`).

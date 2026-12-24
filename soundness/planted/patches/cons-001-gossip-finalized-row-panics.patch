@@ -1,0 +1,17 @@
+# Planted bug: a gossiped block over a finalized checkpoint that does not read panics its first rule
+# Invariant: CONS-001
+# Expect: beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -800,9 +800,7 @@ fn unreadable_finalized_chain(err: ethlambda_storage::Error) -> Outcome {
+ /// The first slot of the store's finalized epoch. A finalized checkpoint that
+ /// does not read back is an `IGNORE`.
+ pub(crate) fn finalized_start_slot(store: &Store) -> Result<Slot, Outcome> {
+-    let finalized = store
+-        .try_beacon_finalized_checkpoint()
+-        .map_err(unreadable_finalized_chain)?;
++    let finalized = store.beacon_finalized_checkpoint();
+     Ok(compute_start_slot_at_epoch(finalized.epoch))
+ }
+ 

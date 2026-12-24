@@ -1,0 +1,28 @@
+# Planted bug: a resume takes the justified state for readable because it has a row
+# Invariant: CONS-001
+# Expect: tests::a_resume_the_node_could_not_run_on_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2636,7 +2636,7 @@ async fn fetch_initial_beacon_state(
+             store.verify_fork_choice_metadata()?;
+             let pinned = weak_subjectivity_checkpoint.is_some();
+             let justified = store.try_beacon_justified_checkpoint()?.root;
+-            let justified_state = resumed_state(&store, justified, pinned)?;
++            let _ = justified;
+             let mut block_index = store.try_block_index()?;
+             store.try_validator_custody_count()?;
+             store.custody_record()?;
+@@ -2676,11 +2676,7 @@ async fn fetch_initial_beacon_state(
+             // parentless block's signature from the first message on; see
+             // `Store::cache_head_state`, which does the same for the recorded
+             // head.
+-            let state = if head == justified {
+-                justified_state
+-            } else {
+-                resumed_state(&store, head, pinned)?
+-            };
++            let state = resumed_state(&store, head, pinned)?;
+             store.cache_state(ethlambda_storage::CacheKey::BlockState(head), state);
+             let replacement = replaces_config.then(|| config.clone());
+             store.commit_resumed_state(

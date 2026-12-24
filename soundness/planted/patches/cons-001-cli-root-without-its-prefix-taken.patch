@@ -1,0 +1,15 @@
+# Planted bug: `--weak-subjectivity-checkpoint` takes a root without its 0x
+# Invariant: CONS-001
+# Expect: cli::tests::a_malformed_weak_subjectivity_checkpoint_is_a_usage_error
+diff --git a/bin/ethlambda/src/cli.rs b/bin/ethlambda/src/cli.rs
+--- a/bin/ethlambda/src/cli.rs
++++ b/bin/ethlambda/src/cli.rs
+@@ -635,7 +635,7 @@ fn parse_execution_address(value: &str) -> Result<ExecutionAddress, String> {
+ fn parse_weak_subjectivity_checkpoint(value: &str) -> Result<Checkpoint, String> {
+     const SHAPE: &str = "expected <block root>:<epoch>, the root as 0x and 64 hex digits";
+     let (root, epoch) = value.split_once(':').ok_or(SHAPE)?;
+-    let digits = root.strip_prefix("0x").ok_or(SHAPE)?;
++    let digits = root.strip_prefix("0x").unwrap_or(root);
+     if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+         return Err(SHAPE.to_string());
+     }

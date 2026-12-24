@@ -1,0 +1,15 @@
+# Planted bug: gossip holds a column for its parent when the finalized chain it is placed by does not read back
+# Invariant: CONS-001
+# Expect: beacon::gossip::column::tests::a_sidecar_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -802,7 +802,7 @@ fn judge_header_against_parent(
+         return Err(Outcome::Reject(RejectReason::WrongProposer));
+     }
+     // [REJECT] The finalized checkpoint is an ancestor of the sidecar's block.
+-    try_finalized_ancestry(store, header.parent_root)?.verdict()
++    super::finalized_ancestry(store, header.parent_root).verdict()
+ }
+ 
+ /// The proposer `parent_state` names for `slot`, past the reach of its own

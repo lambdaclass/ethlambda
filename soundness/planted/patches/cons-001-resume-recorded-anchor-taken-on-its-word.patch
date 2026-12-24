@@ -1,0 +1,15 @@
+# Planted bug: a pinned resume does not hold the recorded anchor block to the one its finalized chain has there
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1413,7 +1413,7 @@ fn judge_resumed_checkpoint(
+         };
+         match anchor_provenance {
+             None => rows.anchor_provenance = Some(found),
+-            Some(recorded) if recorded == found => {}
++            Some(recorded) if recorded.block_slot <= anchor_slot => {}
+             Some(recorded) => {
+                 return Err(chain.unconfirmed(format!(
+                     "this data directory records block {:?} at slot {} as its anchor, where its \

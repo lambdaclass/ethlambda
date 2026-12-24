@@ -32,7 +32,9 @@ pub use sync_committee::{SeenSyncCommitteeMessages, SeenSyncContributions};
 use std::num::NonZeroUsize;
 
 use ethlambda_storage::LiveChainAncestor;
+use ethlambda_types::ShortRoot;
 use lru::LruCache;
+use tracing::warn;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::{GENESIS_EPOCH, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
@@ -677,22 +679,40 @@ pub(crate) fn is_gloas_slot(config: &Config, slot: Slot) -> bool {
 /// node knows of the voted block's payload.
 ///
 /// The specification lets a vote on an unseen envelope be queued and asks the
-/// node to request it by root; neither is done here, so it is an `IGNORE`.
+/// node to request it by root; neither is done here, so it is an `IGNORE`. So
+/// is a vote for a block whose row does not read back: this node cannot judge
+/// it, and whoever sent it did nothing wrong.
 pub fn verify_attestation_payload_status(
     store: &Store,
     data: &AttestationData,
 ) -> Result<(), Outcome> {
     let block_root = data.beacon_block_root;
-    let Some((block_slot, _)) = store.block_slot_and_state_root(&block_root) else {
+    let block = store
+        .try_block_entry(&block_root)
+        .map_err(|err| unreadable_payload_status(block_root, &err))?;
+    let Some((block_slot, _)) = block else {
         // The caller has already checked the block is known.
         return Err(Outcome::Ignore(IgnoreReason::UnknownBlock));
     };
     payload_vote_verdict(
         block_slot,
         data,
-        || fork_choice::is_payload_verified(store, block_root),
-        || fork_choice::block_payload_status(store, block_root),
+        || {
+            fork_choice::is_payload_verified(store, block_root)
+                .map_err(|err| unreadable_payload_status(block_root, &err))
+        },
+        || {
+            fork_choice::block_payload_status(store, block_root)
+                .map_err(|err| unreadable_payload_status(block_root, &err))
+        },
     )
+}
+
+/// The verdict on a message about the payload of `block_root` when a store
+/// read it needs fails.
+pub(crate) fn unreadable_payload_status(block_root: Root, err: &dyn std::fmt::Display) -> Outcome {
+    warn!(%err, block_root = %ShortRoot(&block_root.0), "A block's payload status does not read back");
+    Outcome::Ignore(IgnoreReason::Internal)
 }
 
 /// The branches of [`verify_attestation_payload_status`], over the facts it
@@ -701,8 +721,8 @@ pub fn verify_attestation_payload_status(
 fn payload_vote_verdict(
     block_slot: Slot,
     data: &AttestationData,
-    is_payload_verified: impl FnOnce() -> bool,
-    payload_status: impl FnOnce() -> PayloadStatusEnum,
+    is_payload_verified: impl FnOnce() -> Result<bool, Outcome>,
+    payload_status: impl FnOnce() -> Result<PayloadStatusEnum, Outcome>,
 ) -> Result<(), Outcome> {
     // [REJECT] For same-slot attestations, the payload cannot yet be present.
     if block_slot == data.slot && data.index != 0 {
@@ -712,10 +732,10 @@ fn payload_vote_verdict(
         return Ok(());
     }
     // [IGNORE] The envelope has been seen and verified.
-    if !is_payload_verified() {
+    if !is_payload_verified()? {
         return Err(Outcome::Ignore(IgnoreReason::PayloadEnvelopeUnseen));
     }
-    let status = payload_status();
+    let status = payload_status()?;
     // [IGNORE] The attested payload is optimistic.
     if status.is_not_validated() {
         return Err(Outcome::Ignore(IgnoreReason::PayloadOptimistic));
@@ -755,9 +775,20 @@ pub(crate) fn ancestor_at(state: &BeaconState, at_block_root: Root, slot: Slot) 
     }
 }
 
-/// The first slot of the store's finalized epoch.
-pub(crate) fn finalized_start_slot(store: &Store) -> Slot {
-    compute_start_slot_at_epoch(store.beacon_finalized_checkpoint().epoch)
+/// The verdict on a message whose place on the finalized chain cannot be told
+/// because a store read fails: this node's fault, and no peer's.
+fn unreadable_finalized_chain(err: ethlambda_storage::Error) -> Outcome {
+    warn!(%err, "The finalized checkpoint or the block index does not read back");
+    Outcome::Ignore(IgnoreReason::Internal)
+}
+
+/// The first slot of the store's finalized epoch. A finalized checkpoint that
+/// does not read back is an `IGNORE`.
+pub(crate) fn finalized_start_slot(store: &Store) -> Result<Slot, Outcome> {
+    let finalized = store
+        .try_beacon_finalized_checkpoint()
+        .map_err(unreadable_finalized_chain)?;
+    Ok(compute_start_slot_at_epoch(finalized.epoch))
 }
 
 /// The attestation and aggregate rule `[IGNORE] The current finalized_checkpoint
@@ -800,7 +831,9 @@ pub(crate) fn vote_descends_from_finalized(
     state: &BeaconState,
     beacon_block_root: Root,
 ) -> Result<(), Outcome> {
-    let finalized = store.beacon_finalized_checkpoint();
+    let finalized = store
+        .try_beacon_finalized_checkpoint()
+        .map_err(unreadable_finalized_chain)?;
     let finalized_start_slot = compute_start_slot_at_epoch(finalized.epoch);
     let descends = match ancestor_at(state, beacon_block_root, finalized_start_slot) {
         Some(finalized_block) => finalized_block == finalized.root,
@@ -931,9 +964,12 @@ impl FinalizedAncestry {
 ///
 /// If either block has no `BlockHeaders` row there is no slot to compare, so
 /// that is `Unknown` too, and so is a walk that falls off at the finalized
-/// block's own row, which pruning always keeps, and one that meets a row it
-/// cannot trust ([`LiveChainAncestor::Broken`]: unreadable, or a parent not
-/// below its child in slot).
+/// block's own row, which pruning always keeps.
+///
+/// A row that does not read back, `LiveChain`'s, a block's or the finalized
+/// checkpoint's, or a parent that is not below its child in slot
+/// ([`LiveChainAncestor::Broken`]), leaves the message unjudged: an `IGNORE`,
+/// as `Err`.
 ///
 /// The walk is [`Store::live_chain_ancestor`]: point reads down the parent
 /// links to the finalized epoch's start, never a scan of every `LiveChain`
@@ -941,42 +977,62 @@ impl FinalizedAncestry {
 /// their state's `block_roots` window all ask it, many for the same root, so
 /// its settled verdicts (`Descends`, `Conflicts`) are cached per
 /// `(finalized checkpoint, root)` by [`Store::settled_finalized_ancestry`]:
-/// a root asked about again costs a lookup, not a walk. `Unknown` is never
-/// cached, since a row arriving later can settle it. Every `LiveChain`
-/// delete (finality pruning, `fork_choice::invalidate_subtree`) forgets the
-/// cache, so a verdict read through a removed row does not outlive it, and a
-/// finality advance changes the key.
-pub(crate) fn finalized_ancestry(store: &Store, root: Root) -> FinalizedAncestry {
-    let finalized = store.beacon_finalized_checkpoint();
+/// a root asked about again costs a lookup, not a walk. `Unknown` and `Err`
+/// are never cached, since a row arriving later can settle either. Every
+/// `LiveChain` delete (finality pruning, `fork_choice::invalidate_subtree`, a
+/// resume's head repair) forgets the cache, so a verdict read through a
+/// removed row does not outlive it, and a finality advance changes the key.
+pub(crate) fn try_finalized_ancestry(
+    store: &Store,
+    root: Root,
+) -> Result<FinalizedAncestry, Outcome> {
+    let finalized = store
+        .try_beacon_finalized_checkpoint()
+        .map_err(unreadable_finalized_chain)?;
+    // Judged only when the cache does not answer, so `None` below is the walk's.
+    let mut walked = Ok(FinalizedAncestry::Unknown);
     let settled = store.settled_finalized_ancestry(finalized, root, || {
-        walk_finalized_ancestry(store, finalized, root).settled()
+        walked = walk_finalized_ancestry(store, finalized, root);
+        walked.as_ref().ok().and_then(|ancestry| ancestry.settled())
     });
     match settled {
-        Some(true) => FinalizedAncestry::Descends,
-        Some(false) => FinalizedAncestry::Conflicts,
-        None => FinalizedAncestry::Unknown,
+        Some(true) => Ok(FinalizedAncestry::Descends),
+        Some(false) => Ok(FinalizedAncestry::Conflicts),
+        None => walked.map_err(unreadable_finalized_chain),
     }
 }
 
-/// [`finalized_ancestry`]'s walk, uncached.
-fn walk_finalized_ancestry(store: &Store, finalized: Checkpoint, root: Root) -> FinalizedAncestry {
+/// [`try_finalized_ancestry`] for a vote, whose rule ignores a chain that does
+/// not read back as it does one it cannot place:
+/// [`FinalizedAncestry::Unknown`].
+pub(crate) fn finalized_ancestry(store: &Store, root: Root) -> FinalizedAncestry {
+    try_finalized_ancestry(store, root).unwrap_or(FinalizedAncestry::Unknown)
+}
+
+/// [`try_finalized_ancestry`]'s walk, uncached.
+fn walk_finalized_ancestry(
+    store: &Store,
+    finalized: Checkpoint,
+    root: Root,
+) -> Result<FinalizedAncestry, ethlambda_storage::Error> {
     let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
     match store.live_chain_ancestor(root, checkpoint_slot) {
         LiveChainAncestor::Found(ancestor) if ancestor == finalized.root => {
-            FinalizedAncestry::Descends
+            Ok(FinalizedAncestry::Descends)
         }
-        LiveChainAncestor::Found(_) => FinalizedAncestry::Conflicts,
+        LiveChainAncestor::Found(_) => Ok(FinalizedAncestry::Conflicts),
         LiveChainAncestor::Missing {
             root: missing,
             slot: Some(missing_slot),
         } => missing_row_ancestry(store, finalized.root, missing, missing_slot),
-        LiveChainAncestor::Missing { slot: None, .. } | LiveChainAncestor::Broken(_) => {
-            FinalizedAncestry::Unknown
-        }
+        LiveChainAncestor::Missing { slot: None, .. } => Ok(FinalizedAncestry::Unknown),
+        LiveChainAncestor::Broken(at) => Err(ethlambda_storage::Error::CorruptIndex(format!(
+            "live chain at block {at}"
+        ))),
     }
 }
 
-/// [`finalized_ancestry`]'s verdict for a walk that fell off `LiveChain` at
+/// [`try_finalized_ancestry`]'s verdict for a walk that fell off `LiveChain` at
 /// `missing`, a block at `missing_slot`. Reads the finalized block's slot out
 /// of its block row without decoding it, which only a walk that has already
 /// failed pays for.
@@ -985,14 +1041,14 @@ fn missing_row_ancestry(
     finalized_root: Root,
     missing: Root,
     missing_slot: Slot,
-) -> FinalizedAncestry {
-    let Ok(Some(finalized_slot)) = store.stored_block_slot(&finalized_root) else {
-        return FinalizedAncestry::Unknown;
+) -> Result<FinalizedAncestry, ethlambda_storage::Error> {
+    let Some(finalized_slot) = store.stored_block_slot(&finalized_root)? else {
+        return Ok(FinalizedAncestry::Unknown);
     };
     if missing != finalized_root && missing_slot <= finalized_slot {
-        FinalizedAncestry::Conflicts
+        Ok(FinalizedAncestry::Conflicts)
     } else {
-        FinalizedAncestry::Unknown
+        Ok(FinalizedAncestry::Unknown)
     }
 }
 
@@ -1004,8 +1060,8 @@ mod tests {
     use ethlambda_storage::{StorageBackend, Table};
 
     use super::test_support::{
-        FINALIZED_EPOCH, GENESIS_TIME, PastAFork, empty_block, store, store_finalized_past_a_fork,
-        store_finalized_past_a_fork_on,
+        FINALIZED_EPOCH, GENESIS_TIME, PastAFork, empty_block, insert_indexed_block, store,
+        store_finalized_past_a_fork, store_finalized_past_a_fork_on,
     };
     use super::*;
 
@@ -1021,11 +1077,11 @@ mod tests {
         }
     }
 
-    fn never() -> bool {
+    fn never() -> Result<bool, Outcome> {
         unreachable!("a vote that does not claim the full payload reads no envelope")
     }
 
-    fn no_status() -> PayloadStatusEnum {
+    fn no_status() -> Result<PayloadStatusEnum, Outcome> {
         unreachable!("a vote that does not claim the full payload reads no status")
     }
 
@@ -1049,17 +1105,63 @@ mod tests {
         );
     }
 
+    /// A vote for a block whose row does not decode, or a block built on one,
+    /// cannot be judged by this node, and is no fault of the peer that sent it:
+    /// it is ignored, where reading the row panicked the validation. Read after
+    /// a restart, which keeps no record of the block's fork in memory.
+    #[test]
+    fn a_vote_for_a_block_that_does_not_read_back_is_ignored() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let block_root = Root::repeat_byte(0x42);
+        let store = Store::init_beacon(
+            backend.clone(),
+            0,
+            Config::active(),
+            block_root,
+            Default::default(),
+            0,
+        );
+        let mut batch = backend.begin_write().unwrap();
+        let row = (block_root.0.to_vec(), vec![0xab, 0xcd]);
+        batch.put_batch(Table::BlockHeaders, vec![row]).unwrap();
+        batch.commit().unwrap();
+
+        let mut data = vote(5, 1);
+        data.beacon_block_root = block_root;
+        assert_eq!(
+            verify_attestation_payload_status(&store, &data),
+            Err(Outcome::Ignore(IgnoreReason::Internal))
+        );
+        for unreadable in [
+            payload_vote_verdict(
+                4,
+                &data,
+                || Err(unreadable_payload_status(block_root, &"cut")),
+                no_status,
+            ),
+            payload_vote_verdict(
+                4,
+                &data,
+                || Ok(true),
+                || Err(unreadable_payload_status(block_root, &"cut")),
+            ),
+        ] {
+            assert_eq!(unreadable, Err(Outcome::Ignore(IgnoreReason::Internal)));
+        }
+    }
+
     #[test]
     fn a_full_payload_vote_without_a_verified_envelope_is_ignored() {
         assert_eq!(
-            payload_vote_verdict(4, &vote(5, 1), || false, no_status),
+            payload_vote_verdict(4, &vote(5, 1), || Ok(false), no_status),
             Err(Outcome::Ignore(IgnoreReason::PayloadEnvelopeUnseen))
         );
     }
 
     #[test]
     fn a_full_payload_vote_judges_the_execution_verdict() {
-        let verdict = |status| payload_vote_verdict(4, &vote(5, 1), || true, move || status);
+        let verdict =
+            |status| payload_vote_verdict(4, &vote(5, 1), || Ok(true), move || Ok(status));
         assert_eq!(verdict(PayloadStatusEnum::Valid), Ok(()));
         for status in [PayloadStatusEnum::Syncing, PayloadStatusEnum::Accepted] {
             assert_eq!(
@@ -1282,6 +1384,115 @@ mod tests {
         );
     }
 
+    /// A `LiveChain` row, the finalized checkpoint's or a block's that does not
+    /// read back says nothing about the block a message brought, and is no
+    /// fault of the peer that sent it: gossip ignores the block, where reading
+    /// it panicked the validation or held the block for its parent. A vote past
+    /// its state's window is ignored too. No such answer is kept: the row back
+    /// in place, the walk settles it.
+    #[test]
+    fn a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored() {
+        let ignored = Outcome::Ignore(IgnoreReason::Internal);
+        // `indexed` leads to the finalized block; `unindexed`, whose row is
+        // gone, falls off above it.
+        let (indexed, unindexed) = (Root::repeat_byte(0x41), Root::repeat_byte(0x42));
+        let finalized = Root::ZERO;
+        let live_chain_key = [40u64.to_be_bytes().as_slice(), &indexed.0].concat();
+        let cut = vec![0xab, 0xcd];
+        for (case, table, key, value, root, whole) in [
+            (
+                "live chain",
+                Table::LiveChain,
+                live_chain_key.clone(),
+                cut.clone(),
+                indexed,
+                FinalizedAncestry::Descends,
+            ),
+            (
+                "live chain loop",
+                Table::LiveChain,
+                live_chain_key,
+                indexed.0.to_vec(),
+                indexed,
+                FinalizedAncestry::Descends,
+            ),
+            (
+                "block",
+                Table::BlockHeaders,
+                indexed.0.to_vec(),
+                cut.clone(),
+                indexed,
+                FinalizedAncestry::Descends,
+            ),
+            (
+                "finalized block",
+                Table::BlockHeaders,
+                finalized.0.to_vec(),
+                cut.clone(),
+                unindexed,
+                FinalizedAncestry::Unknown,
+            ),
+            (
+                "finalized checkpoint",
+                Table::Metadata,
+                b"latest_finalized".to_vec(),
+                cut,
+                indexed,
+                FinalizedAncestry::Descends,
+            ),
+        ] {
+            let backend = Arc::new(InMemoryBackend::new());
+            let mut store = Store::init_beacon(
+                backend.clone(),
+                GENESIS_TIME,
+                Config::active(),
+                finalized,
+                Default::default(),
+                0,
+            );
+            insert_indexed_block(&mut store, 0, finalized, Root::repeat_byte(0xff));
+            insert_indexed_block(&mut store, 40, indexed, finalized);
+            store
+                .insert_pending_block(unindexed, empty_block(41, indexed))
+                .expect("insert pending block");
+            let mut state = vote_state_at(past_the_window(0));
+            for record in justification_records() {
+                *record(&mut state) = Checkpoint {
+                    epoch: 2,
+                    root: Root::repeat_byte(0x55),
+                };
+            }
+            let put = |value: Vec<u8>| {
+                let mut batch = backend.begin_write().unwrap();
+                batch.put_batch(table, vec![(key.clone(), value)]).unwrap();
+                batch.commit().unwrap();
+            };
+            let row = backend.begin_read().unwrap().get(table, &key).unwrap();
+
+            put(value);
+            assert_eq!(try_finalized_ancestry(&store, root), Err(ignored), "{case}");
+            let vote = vote_descends_from_finalized(&store, &state, root);
+            let start = finalized_start_slot(&store);
+            if table == Table::Metadata {
+                assert_eq!(vote, Err(ignored));
+                assert_eq!(start, Err(ignored));
+                let now_ms = test_support::slot_start_ms(&store, 1);
+                let seen = test_support::seen_blocks();
+                assert_eq!(
+                    block::cheap_checks(&seen, &store, &empty_block(1, root), now_ms),
+                    Err(ignored)
+                );
+            } else {
+                let unknown = Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
+                assert_eq!(vote, unknown, "{case}");
+                assert_eq!(start, Ok(0), "{case}");
+            }
+
+            put(row.expect("the row was there"));
+            assert_eq!(try_finalized_ancestry(&store, root), Ok(whole), "{case}");
+        }
+    }
+
     #[test]
     fn a_walk_off_the_tree_above_the_finalized_block_is_unknown() {
         let PastAFork {
@@ -1328,7 +1539,7 @@ mod tests {
         let PastAFork {
             store, finalized, ..
         } = store_finalized_past_a_fork();
-        let finalized_start = finalized_start_slot(&store);
+        let finalized_start = finalized_start_slot(&store).unwrap();
         let mut state = vote_state_at(finalized_start + 3);
         let ring_index = finalized_start as usize % preset::slots_per_historical_root();
 
@@ -1356,9 +1567,9 @@ mod tests {
             fork_tip,
             ..
         } = store_finalized_past_a_fork();
-        let state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+        let state = vote_state_at(past_the_window(finalized_start_slot(&store).unwrap()));
         assert_eq!(
-            ancestor_at(&state, descendant, finalized_start_slot(&store)),
+            ancestor_at(&state, descendant, finalized_start_slot(&store).unwrap()),
             None,
             "the vote state's own history must not reach the finalized block"
         );
@@ -1392,7 +1603,7 @@ mod tests {
             BeaconState::previous_justified_checkpoint_mut,
         ];
         for record in record_slots {
-            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store).unwrap()));
             *record(&mut state) = finalized_checkpoint;
             assert_eq!(
                 vote_descends_from_finalized(&store, &state, UNPLACEABLE),
@@ -1472,7 +1683,7 @@ mod tests {
             root: Root::repeat_byte(0x55),
         };
         for placeholder in justification_records() {
-            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store).unwrap()));
             for record in justification_records() {
                 *record(&mut state) = elsewhere;
             }
@@ -1521,7 +1732,7 @@ mod tests {
             ..
         } = store_finalized_past_a_fork();
         let gossip_store = store.clone();
-        let state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+        let state = vote_state_at(past_the_window(finalized_start_slot(&store).unwrap()));
         for _ in 0..2 {
             assert_eq!(
                 vote_descends_from_finalized(&gossip_store, &state, descendant),
@@ -1574,7 +1785,7 @@ mod tests {
             .expect("delete row");
         batch.commit().expect("commit");
         assert_eq!(
-            walk_finalized_ancestry(&store, first, descendant),
+            walk_finalized_ancestry(&store, first, descendant).unwrap(),
             FinalizedAncestry::Unknown,
             "a walk now falls off at the vote block, above the finalized one"
         );
@@ -1595,7 +1806,7 @@ mod tests {
             epoch: FINALIZED_EPOCH + 1,
             root: finalized,
         };
-        fork_choice::update_checkpoints(&mut store, next, next);
+        fork_choice::update_checkpoints(&mut store, next, next).unwrap();
         assert_eq!(store.beacon_finalized_checkpoint(), next);
         assert_eq!(
             vote_descends_from_finalized(&store, &state, descendant),

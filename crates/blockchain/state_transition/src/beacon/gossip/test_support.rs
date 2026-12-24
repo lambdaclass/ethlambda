@@ -13,8 +13,8 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use ethlambda_storage::CacheKey;
 use ethlambda_storage::backend::InMemoryBackend;
+use ethlambda_storage::{CacheKey, StorageBackend, Table};
 use ethlambda_types::checkpoint::Checkpoint;
 
 use super::aggregate::SeenAggregates;
@@ -101,6 +101,57 @@ pub(crate) fn insert_indexed_block(store: &mut Store, slot: Slot, root: Root, pa
     store.insert_live_chain_entry(slot, root, parent_root);
 }
 
+/// What `judge` says of a child of `parent_root`, a block on the finalized chain
+/// with the post-state `parent`, while a row that places it there does not read
+/// back, and once that row is whole again: `(row, damaged, whole)`, for its
+/// `LiveChain` row and for the finalized checkpoint's.
+///
+/// Each row gets a store of its own, damaged before anything is asked of it: an
+/// ancestry the walk settles is kept, and would answer for the damaged row.
+pub(crate) fn judged_over_a_damaged_chain<V>(
+    parent: &BeaconState,
+    parent_root: Root,
+    judge: impl Fn(&Store) -> V,
+) -> Vec<(&'static str, V, V)> {
+    let live_chain_key = [parent.slot().to_be_bytes().as_slice(), &parent_root.0].concat();
+    [
+        ("live chain", Table::LiveChain, live_chain_key),
+        (
+            "finalized checkpoint",
+            Table::Metadata,
+            b"latest_finalized".to_vec(),
+        ),
+    ]
+    .into_iter()
+    .map(|(row, table, key)| {
+        let backend = Arc::new(InMemoryBackend::new());
+        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let mut store = store_on(backend.clone(), 0, config);
+        insert_indexed_block(&mut store, 0, Root::ZERO, Root::ZERO);
+        insert_indexed_block(&mut store, parent.slot(), parent_root, Root::ZERO);
+        store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
+        let put = |value: Vec<u8>| {
+            let mut batch = backend.begin_write().expect("write batch");
+            batch
+                .put_batch(table, vec![(key.clone(), value)])
+                .expect("put row");
+            batch.commit().expect("commit");
+        };
+        let whole = backend
+            .begin_read()
+            .expect("read view")
+            .get(table, &key)
+            .expect("read row")
+            .expect("the row is there");
+
+        put(vec![0xab, 0xcd]);
+        let damaged = judge(&store);
+        put(whole);
+        (row, damaged, judge(&store))
+    })
+    .collect()
+}
+
 /// The epoch [`store_finalized_past_a_fork`] finalizes.
 pub(crate) const FINALIZED_EPOCH: Epoch = 1;
 
@@ -165,7 +216,7 @@ pub(crate) fn store_finalized_past_a_fork_on(backend: Arc<InMemoryBackend>) -> P
         epoch: FINALIZED_EPOCH,
         root: finalized,
     };
-    fork_choice::update_checkpoints(&mut store, checkpoint, checkpoint);
+    fork_choice::update_checkpoints(&mut store, checkpoint, checkpoint).unwrap();
     let index = store.block_index();
     assert!(
         !index.contains_key(&fork_base) && index.contains_key(&finalized),

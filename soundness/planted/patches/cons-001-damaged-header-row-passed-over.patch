@@ -1,0 +1,16 @@
+# Planted bug: a header row that is not its block's is passed over for the whole block
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_header_that_is_not_its_blocks_is_corrupt
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5788,8 +5788,7 @@ impl Store {
+                 .ok()
+                 .filter(|header| header.hash_tree_root() == *root)
+         })?;
+-        if let Some(header) = row {
+-            let header = header.ok_or(Error::CorruptBlock(*root))?;
++        if let Some(header) = row.flatten() {
+             return Ok(Some(VerifiedHeader {
+                 header,
+                 has_row: true,

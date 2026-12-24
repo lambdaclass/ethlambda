@@ -1,0 +1,15 @@
+# Planted bug: fork choice reads the store clock through the accessor that panics on a damaged row
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_metadata_row_that_does_not_read_fails_the_head_and_the_import
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1185,7 +1185,7 @@ fn read_finalized_checkpoint(store: &Store) -> Result<Checkpoint> {
+ /// [`get_current_slot`], for a caller that can report a clock that does not
+ /// read.
+ fn read_current_slot(store: &Store, _config: &Config) -> Result<Slot> {
+-    let slots_since_genesis = store.try_current_slot().map_err(unreadable_metadata)?;
++    let slots_since_genesis = store.current_slot();
+     Ok(constants::GENESIS_SLOT + slots_since_genesis)
+ }
+ 

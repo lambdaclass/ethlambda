@@ -299,8 +299,8 @@ fn deliver_payload(
     let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&case.ssz_bytes(name))
         .map_err(|err| format!("decoding {name}: {err:?}"))?;
     if trusted {
-        fork_choice::accept_execution_payload_envelope(store, &envelope);
-        return Ok(());
+        return fork_choice::accept_execution_payload_envelope(store, &envelope)
+            .map_err(|err| format!("recording {name}: {err:?}"));
     }
     // No sampled columns are named, so the empty retrieval reads as available,
     // as in the fork-choice runner's envelope step.

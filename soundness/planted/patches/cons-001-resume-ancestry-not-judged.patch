@@ -1,0 +1,17 @@
+# Planted bug: a resume holding the pinned block takes checkpoints and a head that do not lead to it
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_resumed_directory_must_lead_to_an_indexed_checkpoint
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1519,9 +1519,7 @@ fn judge_resumed_checkpoint(
+             )));
+         };
+         let (_, ancestor) = chain.indexed_ancestor(trusted.root, slot)?;
+-        if ancestor != root {
+-            return Err(conflict(root));
+-        }
++        let _ = ancestor;
+     }
+     Ok(held)
+ }

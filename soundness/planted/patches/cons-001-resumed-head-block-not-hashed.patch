@@ -1,0 +1,16 @@
+# Planted bug: a pinned resume runs on a head whose block row it never read
+# Invariant: CONS-001
+# Expect: tests::a_resume_over_a_misplaced_block_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2901,9 +2901,6 @@ fn resumed_head(
+         }
+     })?;
+     checkpoint_sync::verify_resumed_head(store, head.root, checkpoint_epoch, index, rows)?;
+-    store.try_block_row_verified(&head.root)?.ok_or(
+-        ethlambda_storage::Error::UnexpectedMissingBlockHeader(head.root),
+-    )?;
+     Ok(head)
+ }
+ 

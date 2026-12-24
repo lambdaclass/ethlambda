@@ -1,0 +1,14 @@
+# Planted bug: a new directory gets its clock in a batch after its anchor
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::the_anchor_reaches_the_store_in_one_batch
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1605,6 +1605,7 @@ pub fn get_forkchoice_store(
+     };
+     let mut store = Store::init_beacon_anchor(backend, config.clone(), anchor)
+         .map_err(|err| Error::Storage(Box::new(err)))?;
++    store.set_time_ms(time_ms).expect("set time");
+ 
+     // Only the hash, not a verdict: the specification's `is_execution_block`
+     // reads the block body, and the anchor is the one block that never goes

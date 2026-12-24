@@ -1,0 +1,14 @@
+# Planted bug: the chain actor records and publishes a payload whose envelope it could not store
+# Invariant: CONS-001
+# Expect: beacon_envelope::tests::an_envelope_that_cannot_be_stored_leaves_nothing_behind
+diff --git a/crates/blockchain/src/beacon_envelope.rs b/crates/blockchain/src/beacon_envelope.rs
+--- a/crates/blockchain/src/beacon_envelope.rs
++++ b/crates/blockchain/src/beacon_envelope.rs
+@@ -582,7 +582,6 @@ impl BlockChainServer {
+                 %err,
+                 "Could not store a verified execution payload envelope; dropping it"
+             );
+-            return false;
+         }
+         info!(
+             %slot,

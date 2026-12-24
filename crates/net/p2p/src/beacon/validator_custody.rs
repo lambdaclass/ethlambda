@@ -553,12 +553,17 @@ mod tests {
             epoch: 2,
             root: Root::repeat_byte(0x42),
         };
-        let mut state =
-            ethlambda_state_transition::beacon::helpers::test_state::with_validators(16);
+        let mut state = ethlambda_state_transition::beacon::helpers::test_state::with_validators_at(
+            ethlambda_types::beacon::fork::ForkName::Electra,
+            16,
+        );
         // Ten validators at 64 ETH: 640 ETH, twenty groups, where the
-        // builder's 32 ETH each would give ten.
+        // builder's 32 ETH each would give ten. Compounding ones (0x02), which
+        // alone may hold more than 32 ETH.
         for index in 0..10 {
-            state.validator_mut(index).unwrap().effective_balance = 64_000_000_000;
+            let validator = state.validator_mut(index).unwrap();
+            validator.withdrawal_credentials.0[0] = 0x02;
+            validator.effective_balance = 64_000_000_000;
         }
         state.apply_pending_mutations();
         let key = ethlambda_storage::CacheKey::CheckpointState {

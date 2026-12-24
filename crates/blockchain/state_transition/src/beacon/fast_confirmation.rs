@@ -651,9 +651,8 @@ fn pulled_up_head_balances(fcr_store: &FastConfirmationStore) -> Result<Arc<Just
     }
     let state = get_pulled_up_head_state(fcr_store)?;
     let pulled_up = Checkpoint { epoch, root: head };
-    Ok(Arc::new(fork_choice::build_justified_balances(
-        pulled_up, &state,
-    )))
+    let balances = fork_choice::build_justified_balances(pulled_up, &state)?;
+    Ok(Arc::new(balances))
 }
 
 /// `get_previous_balance_source`: the state of the previous epoch's observed
@@ -1195,7 +1194,8 @@ fn attestation_scores(
 /// The read follows the head's own: the same balances snapshot, the same rule
 /// set and the same window, so it never forces the cache to rebuild. `None`,
 /// to fold instead, for any other balance source, and when the read fails
-/// where the head's would (a vote on a block whose payload link is unknown).
+/// where the head's would (a vote on a block whose payload link is unknown, a
+/// checkpoint that does not read back).
 fn cached_attestation_scores(
     fcr_store: &FastConfirmationStore,
     balance_source: &BalanceSource,
@@ -1216,7 +1216,7 @@ fn cached_attestation_scores(
         ForkRules::Gloas => WeightRules::Gloas,
     };
     let index = &fcr_store.run.index;
-    let bound = fork_choice::walk_bound(store, index);
+    let bound = fork_choice::walk_bound(store, index).ok()?;
     let weights = store
         .proto_array_weights(index, &balances, bound, rules)
         .ok()?;
@@ -2200,9 +2200,10 @@ mod tests {
             self.store
                 .set_unrealized_justification(root, slot, unrealized);
             let finalized_unrealized = self.store.beacon_unrealized_finalized_checkpoint();
-            update_unrealized_checkpoints(&mut self.store, unrealized, finalized_unrealized);
+            update_unrealized_checkpoints(&mut self.store, unrealized, finalized_unrealized)
+                .unwrap();
             let finalized = self.store.beacon_finalized_checkpoint();
-            update_checkpoints(&mut self.store, justified, finalized);
+            update_checkpoints(&mut self.store, justified, finalized).unwrap();
             root
         }
 
@@ -2797,7 +2798,8 @@ mod tests {
         assert_ne!(get_current_target(&fcr).unwrap().root, chain.head());
         let source = balance_source(&fcr, BalanceKey::PulledUpHead).unwrap();
         let state = get_pulled_up_head_state(&fcr).unwrap();
-        let expected = fork_choice::build_justified_balances(Checkpoint::default(), &state);
+        let expected =
+            fork_choice::build_justified_balances(Checkpoint::default(), &state).unwrap();
         assert_same_balances(&source, &expected);
 
         // A block that slashes validator 3, built the way the state transition
@@ -2823,7 +2825,8 @@ mod tests {
         let source = balance_source(&fcr, BalanceKey::PulledUpHead).unwrap();
         assert_eq!(source.unslashed(slashed), 0);
         let state = get_pulled_up_head_state(&fcr).unwrap();
-        let expected = fork_choice::build_justified_balances(Checkpoint::default(), &state);
+        let expected =
+            fork_choice::build_justified_balances(Checkpoint::default(), &state).unwrap();
         assert_same_balances(&source, &expected);
     }
 

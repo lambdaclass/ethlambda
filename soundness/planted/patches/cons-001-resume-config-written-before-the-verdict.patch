@@ -1,0 +1,16 @@
+# Planted bug: a resume writes the config file's config before it judges the directory
+# Invariant: CONS-001
+# Expect: tests::a_refused_held_resume_writes_neither_its_head_repair_nor_its_config
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2560,6 +2560,9 @@ async fn fetch_initial_beacon_state(
+             // is written with the rest of the config. Written below, once
+             // nothing is left to refuse the resume.
+             let replaces_config = persisted != config || !added.is_empty();
++            if replaces_config {
++                store.replace_config(config.clone());
++            }
+ 
+             // The head repair is planned here and written below with the
+             // config, once nothing is left to refuse the resume, so a refused

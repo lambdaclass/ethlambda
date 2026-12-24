@@ -1,0 +1,15 @@
+# Planted bug: a block stored before headers had rows reads as one that is not there
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::a_block_stored_under_anothers_root_does_not_verify
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5795,7 +5795,7 @@ impl Store {
+                 has_row: true,
+             }));
+         }
+-        let header = beacon_header_from_block_in(view.as_ref(), root)?;
++        let header = None::<BeaconBlockHeader>;
+         Ok(header.map(|header| VerifiedHeader {
+             header,
+             has_row: false,

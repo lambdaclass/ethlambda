@@ -1,0 +1,31 @@
+# Planted bug: an import finds out that its checkpoints cannot move once the block is stored
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::a_refused_import_leaves_no_block_behind
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -6652,7 +6652,7 @@ pub fn on_block_speculative(
+     let moves =
+         imported_checkpoint_moves(store, (current_justified, finalized), pulled_up, realize)?;
+     let checkpoints = store
+-        .plan_checkpoint_moves(moves)
++        .plan_checkpoint_moves(CheckpointMoves::default())
+         .map_err(unrecorded_checkpoints)?;
+ 
+     // [New in Gloas:EIP7732] The votes the payload attestations the block
+@@ -6753,9 +6753,12 @@ pub fn on_block_speculative(
+     }
+ 
+     // Last, once nothing here reads what lies below the finalized block.
+-    if let Some(finality) = finality {
+-        store.prune_to_finality(finality);
+-    }
++    let _ = finality;
++    update_checkpoints(
++        store,
++        moves.justified.unwrap_or(current_justified),
++        moves.finalized.unwrap_or(finalized),
++    )?;
+ 
+     Ok(())
+ }

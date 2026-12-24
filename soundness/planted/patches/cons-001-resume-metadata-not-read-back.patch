@@ -1,0 +1,14 @@
+# Planted bug: a resume starts the node on a clock row nothing has read back
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_clock_or_checkpoints_do_not_read_writes_nothing
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -2633,7 +2633,6 @@ async fn fetch_initial_beacon_state(
+             // back here, pinned or not, so that such a row fails the start with
+             // nothing written instead. The justified state stays cached for the
+             // first head computation, which weighs votes by it.
+-            store.verify_fork_choice_metadata()?;
+             let pinned = weak_subjectivity_checkpoint.is_some();
+             let justified = store.try_beacon_justified_checkpoint()?.root;
+             let justified_state = resumed_state(&store, justified, pinned)?;

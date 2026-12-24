@@ -1,0 +1,15 @@
+# Planted bug: finality moves to a block the store does not hold, and only the prune is left out
+# Invariant: CONS-001
+# Expect: store::tests::one_batch::finality_never_moves_to_a_block_that_is_not_here
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4514,7 +4514,7 @@ impl Store {
+         }
+         let block_slot = self
+             .stored_block_slot(&finalized.root)?
+-            .ok_or(Error::UnexpectedMissingBlockHeader(finalized.root))?;
++            .unwrap_or(finalized.slot);
+         Ok(Some(FinalityAdvance {
+             checkpoint: finalized,
+             block_slot,

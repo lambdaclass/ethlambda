@@ -26,7 +26,7 @@ use ethlambda_storage::Store;
 use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
-use ethlambda_types::beacon::containers::BeaconState;
+use ethlambda_types::beacon::containers::{BeaconState, Checkpoint};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{HashTreeRoot as _, Root, Slot};
 use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_start_slot_at_epoch};
@@ -228,9 +228,26 @@ impl PublishedProposals {
     }
 }
 
+/// The store's finalized checkpoint. One that does not read back is this
+/// node's fault, a `500`, not a panic and not a verdict on the block.
+pub(super) fn finalized_checkpoint(store: &Store) -> Result<Checkpoint, ApiError> {
+    store
+        .try_beacon_finalized_checkpoint()
+        .map_err(unreadable_finalized_chain)
+}
+
+/// The `500` for a finalized checkpoint, a block index or a block row that does
+/// not read back.
+fn unreadable_finalized_chain(err: ethlambda_storage::Error) -> ApiError {
+    warn!(%err, "Reading the finalized chain under a published block failed");
+    ApiError::Internal("store read failed")
+}
+
 /// The finalized checkpoint's start slot, below which no claim matters.
-pub(crate) fn finalized_slot(store: &Store) -> Slot {
-    compute_start_slot_at_epoch(store.beacon_finalized_checkpoint().epoch)
+pub(crate) fn finalized_slot(store: &Store) -> Result<Slot, ApiError> {
+    Ok(compute_start_slot_at_epoch(
+        finalized_checkpoint(store)?.epoch,
+    ))
 }
 
 /// Checked like `post_block`'s fulu path, before anything leaves this node:
@@ -312,7 +329,11 @@ pub(crate) async fn post_blinded_block(
         Ok(Err(err)) | Err(err) => return err.into_response(),
     };
     let slot = signed.message.slot;
-    let claim = match published.claim(slot, root, finalized_slot(&store)) {
+    let finalized_slot = match finalized_slot(&store) {
+        Ok(finalized_slot) => finalized_slot,
+        Err(err) => return err.into_response(),
+    };
+    let claim = match published.claim(slot, root, finalized_slot) {
         Ok(claim) => claim,
         Err(err) => {
             err.log(slot);
@@ -528,8 +549,7 @@ enum FinalizedDescent {
     /// block: a fork.
     Conflicts,
     /// The walk stopped short: a block on the way has no `LiveChain` row and
-    /// sits above the finalized block's own slot (or has no stored slot), or
-    /// a row does not step to a lower slot.
+    /// sits above the finalized block's own slot (or has no stored slot).
     Unproven,
 }
 
@@ -539,11 +559,11 @@ enum FinalizedDescent {
 /// finalized block.
 ///
 /// A parent that is the finalized block reads nothing. Any other reads
-/// `LiveChain`'s small rows once ([`Store::block_index`]), as gossip
-/// validation's walk does, never a block. Each step must go to a strictly
-/// lower slot, so the walk ends within the parent's distance from the
-/// checkpoint whatever the rows say: a row that does not (a cycle) shows
-/// nothing.
+/// `LiveChain`'s small rows once ([`Store::try_block_index`]), as gossip
+/// validation's walk does, never a block. That read refuses a row that does not
+/// step to a lower slot (a loop), so the walk ends within the parent's
+/// distance from the checkpoint. Such a row, one that does not decode and a
+/// read that fails are this node's fault, not the block's: a `500`.
 ///
 /// A walk that falls off `LiveChain` is told apart by the slot of the block
 /// it could not look up, against the finalized block's own, both read from
@@ -554,14 +574,15 @@ enum FinalizedDescent {
 /// state stays), so the descent is not shown, and neither is it when either
 /// block has no stored slot.
 fn finalized_descent(store: &Store, parent_root: Root) -> Result<FinalizedDescent, ApiError> {
-    let finalized = store.beacon_finalized_checkpoint();
+    let finalized = finalized_checkpoint(store)?;
     if parent_root == finalized.root {
         return Ok(FinalizedDescent::Descends);
     }
     let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let index = store.block_index();
+    let index = store
+        .try_block_index()
+        .map_err(unreadable_finalized_chain)?;
     let mut root = parent_root;
-    let mut previous_slot: Option<Slot> = None;
     loop {
         if root == finalized.root {
             return Ok(FinalizedDescent::Descends);
@@ -569,13 +590,9 @@ fn finalized_descent(store: &Store, parent_root: Root) -> Result<FinalizedDescen
         let Some(&(slot, parent)) = index.get(&root) else {
             return off_live_chain(store, finalized.root, root);
         };
-        if previous_slot.is_some_and(|previous| slot >= previous) {
-            return Ok(FinalizedDescent::Unproven);
-        }
         if slot <= checkpoint_slot {
             return Ok(FinalizedDescent::Conflicts);
         }
-        previous_slot = Some(slot);
         root = parent;
     }
 }
@@ -588,10 +605,9 @@ fn off_live_chain(
     missing: Root,
 ) -> Result<FinalizedDescent, ApiError> {
     let slot_of = |root: &Root| {
-        store.stored_block_slot(root).map_err(|err| {
-            warn!(%err, "Reading a published blinded block's ancestor failed");
-            ApiError::Internal("store read failed")
-        })
+        store
+            .stored_block_slot(root)
+            .map_err(unreadable_finalized_chain)
     };
     match (slot_of(&missing)?, slot_of(&finalized_root)?) {
         (Some(missing_slot), Some(finalized_block_slot))
@@ -642,16 +658,19 @@ fn recheck_before_hand_off(
 /// verdict reads `VALID` whenever fork choice still knows the block, even once
 /// `invalidate_subtree` has refused it, so its execution record answers too.
 fn parent_payload_invalidated(store: &Store, parent_root: Root) -> Result<bool, ApiError> {
-    if fork_choice::block_payload_status(store, parent_root).is_invalidated() {
+    let failed = |err: &dyn std::fmt::Display| {
+        warn!(%err, "Reading a published blinded block's parent verdict failed");
+        ApiError::Internal("store read failed")
+    };
+    let status =
+        fork_choice::block_payload_status(store, parent_root).map_err(|err| failed(&err))?;
+    if status.is_invalidated() {
         return Ok(true);
     }
-    match store.api_execution_verdict(&parent_root) {
-        Ok(verdict) => Ok(verdict == Some(ExecutionVerdict::Invalid)),
-        Err(err) => {
-            warn!(%err, "Reading a published blinded block's parent verdict failed");
-            Err(ApiError::Internal("store read failed"))
-        }
-    }
+    let verdict = store
+        .api_execution_verdict(&parent_root)
+        .map_err(|err| failed(&err))?;
+    Ok(verdict == Some(ExecutionVerdict::Invalid))
 }
 
 #[cfg(test)]
@@ -669,6 +688,105 @@ mod tests {
         published
             .claim(slot, root, finalized_slot)
             .map(ProposalClaim::commit)
+    }
+
+    /// Whether a parent's payload was found invalid starts with the parent's
+    /// fork, read off its block row. One that does not decode is this node's
+    /// fault, and a `500`, not a panic and not a verdict on the block.
+    #[test]
+    fn a_parent_that_does_not_read_back_is_an_internal_error() {
+        use ethlambda_storage::{StorageBackend as _, Table, backend::InMemoryBackend};
+
+        let backend = std::sync::Arc::new(InMemoryBackend::new());
+        let parent = Root::repeat_byte(0x42);
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        let store = Store::init_beacon(backend.clone(), 0, config, parent, Default::default(), 0);
+        assert!(!parent_payload_invalidated(&store, parent).unwrap());
+
+        let mut batch = backend.begin_write().unwrap();
+        let row = (parent.0.to_vec(), vec![0xab, 0xcd]);
+        batch.put_batch(Table::BlockHeaders, vec![row]).unwrap();
+        batch.commit().unwrap();
+        let verdict = parent_payload_invalidated(&store, parent);
+        assert!(matches!(verdict, Err(ApiError::Internal(_))), "{verdict:?}");
+    }
+
+    /// Whether a parent descends from the finalized checkpoint is read from
+    /// the checkpoint's row, `LiveChain`, and, for a chain that falls off it,
+    /// two block rows. One that does not decode, or a `LiveChain` row that is
+    /// its own parent, is this node's fault, and a `500`, not a panic and not a
+    /// verdict on the block. So is the finalized row to the checks and the slot
+    /// claim around it.
+    #[test]
+    fn a_finalized_chain_that_does_not_read_back_is_an_internal_error() {
+        use ethlambda_storage::{StorageBackend as _, Table, backend::InMemoryBackend};
+
+        let parent = Root::repeat_byte(0x42);
+        let finalized = Root::repeat_byte(0x41);
+        let live_chain_key = [40u64.to_be_bytes().as_slice(), &parent.0].concat();
+        for (case, table, key, value) in [
+            (
+                "finalized checkpoint",
+                Table::Metadata,
+                b"latest_finalized".to_vec(),
+                vec![0xab, 0xcd],
+            ),
+            (
+                "live chain",
+                Table::LiveChain,
+                live_chain_key.clone(),
+                vec![0xab, 0xcd],
+            ),
+            (
+                "live chain loop",
+                Table::LiveChain,
+                live_chain_key,
+                parent.0.to_vec(),
+            ),
+            (
+                "missing block",
+                Table::BlockHeaders,
+                parent.0.to_vec(),
+                vec![0xab, 0xcd],
+            ),
+        ] {
+            let backend = std::sync::Arc::new(InMemoryBackend::new());
+            let config = ethlambda_types::beacon::config::Config::mainnet();
+            let store =
+                Store::init_beacon(backend.clone(), 0, config, finalized, Default::default(), 0);
+            assert_eq!(
+                finalized_descent(&store, parent).unwrap(),
+                FinalizedDescent::Unproven,
+                "{case}: whole"
+            );
+
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(table, vec![(key, value)]).unwrap();
+            batch.commit().unwrap();
+            // Asked first, before the walk, which would never leave a loop.
+            assert_eq!(
+                store.try_block_index().is_err(),
+                table == Table::LiveChain,
+                "{case}"
+            );
+            let descent = finalized_descent(&store, parent);
+            assert!(
+                matches!(descent, Err(ApiError::Internal(_))),
+                "{case}: {descent:?}"
+            );
+            let refusals = [
+                refuse_finalized_slot(&store, 1),
+                refuse_parent_behind_finality(&store, parent, 1),
+                finalized_slot(&store).map(|_| ()),
+            ];
+            for refusal in refusals {
+                assert_eq!(
+                    matches!(refusal, Err(ApiError::Internal(_))),
+                    case == "finalized checkpoint",
+                    "{case}: {refusal:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1056,7 +1174,10 @@ mod gossip_rule_tests {
         let finalized = chain.import(chain.anchor_root, chain.anchor_slot + 1);
         let sibling = chain.import(chain.anchor_root, checkpoint_slot + 1);
         finalize_at(&mut chain.store, sibling, finalized, checkpoint_slot);
-        assert_eq!(super::finalized_slot(&chain.store), checkpoint_slot);
+        assert_eq!(
+            super::finalized_slot(&chain.store).unwrap(),
+            checkpoint_slot
+        );
 
         let slot = checkpoint_slot + 2;
         let refused = chain.blinded_on(sibling, slot, |_| {});
@@ -1121,10 +1242,12 @@ mod gossip_rule_tests {
     }
 
     /// A `LiveChain` row stepping up a slot instead of down (two blocks
-    /// naming each other as parent) ends the walk: the descent is not shown,
-    /// and the block is refused rather than walked forever.
+    /// naming each other as parent) is a damaged one: a `500` for a block whose
+    /// parent it is on the way from, rather than a walk that never ends or a
+    /// verdict on the block. Nothing reaches the builder, and the slot stays
+    /// free for a block on the finalized one, which reads no such row.
     #[tokio::test]
-    async fn a_cycle_in_the_live_chain_rows_is_refused_leaving_the_slot_free() {
+    async fn a_cycle_in_the_live_chain_rows_is_a_failed_read_leaving_the_slot_free() {
         let mut chain = Chain::new();
         let first_slot = chain.anchor_slot + 1;
         let first = chain.import(chain.anchor_root, first_slot);
@@ -1137,16 +1260,21 @@ mod gossip_rule_tests {
             Some((first_slot, second))
         );
 
+        assert!(chain.store.try_block_index().is_err(), "or it never ends");
+
         let slot = first_slot + 2;
-        let refused = chain.blinded_on(second, slot, |_| {});
+        let unjudged = chain.blinded_on(second, slot, |_| {});
         let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
-        refused_at_every_level_leaving_the_slot_free(
-            &chain.store,
-            &refused,
-            &honest,
-            super::DESCENT_UNPROVEN,
-        )
-        .await;
+        let (relay, app) = builder_app(&chain.store).await;
+        for level in LEVELS {
+            let (status, json) = post(&app, &unjudged, level).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{level}: {json}");
+            assert_eq!(json["message"], "store read failed", "{level}");
+        }
+        assert!(relay.blinded_blocks().is_empty());
+        let (status, json) = post(&app, &honest, "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(relay.blinded_blocks(), std::slice::from_ref(&honest));
     }
 
     /// Gossip keeps the first block per proposer and slot: one this node

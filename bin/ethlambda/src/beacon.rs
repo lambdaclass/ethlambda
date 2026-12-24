@@ -171,8 +171,15 @@ impl StartupCustody {
 /// after the highest block the directory holds, not after the head: a stored
 /// block on a branch that is not the head's was imported with the old set's
 /// columns only, and may become canonical after the restart.
-pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
-    let required = store.validator_custody_count();
+///
+/// A row it reads that does not read or decode is an error, which fails the
+/// start: guessing a custody set would have the node advertise columns it may
+/// not hold.
+pub fn startup_custody(
+    store: &Store,
+    flag: u64,
+) -> Result<StartupCustody, ethlambda_storage::Error> {
+    let required = store.try_validator_custody_count()?;
     let group_count = flag
         .max(required.unwrap_or(0))
         .min(constants::NUMBER_OF_CUSTODY_GROUPS);
@@ -191,11 +198,10 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
     // and the head is never below the finalized block, so this is the
     // highest block the directory holds.
     let highest_stored = store
-        .max_live_chain_slot()
-        .expect("live chain scan")
-        .max(store.beacon_head().map(|(head_slot, _)| head_slot));
-    let next_slot = highest_stored.map_or(anchor_slot, |slot| slot + 1);
-    let previous = store.custody_record();
+        .max_live_chain_slot()?
+        .max(store.try_beacon_head()?.map(|(head_slot, _)| head_slot));
+    let next_slot = highest_stored.map_or(anchor_slot, |slot| slot.saturating_add(1));
+    let previous = store.custody_record()?;
     let since_slot = custody_since_slot(previous, held, anchor_slot, next_slot);
     if let Some(previous) = previous
         && held > previous.group_count
@@ -210,10 +216,10 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
         );
     }
 
-    StartupCustody {
+    Ok(StartupCustody {
         group_count,
         since_slot,
-    }
+    })
 }
 
 /// The first slot from which a directory holds every column of `held`
@@ -395,7 +401,10 @@ pub fn wire_params(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use ethlambda_storage::backend::InMemoryBackend;
     use ethlambda_types::beacon::constants::{CUSTODY_REQUIREMENT, FAR_FUTURE_EPOCH};
     use ethlambda_types::beacon::fork::ForkName;
 
@@ -414,8 +423,13 @@ mod tests {
     /// it has no head: [`startup_custody`] then counts from the anchor until
     /// a block is stored.
     fn store_anchored_at(anchor_slot: Slot) -> Store {
+        store_anchored_on(Arc::new(InMemoryBackend::new()), anchor_slot)
+    }
+
+    /// [`store_anchored_at`] on `backend`.
+    fn store_anchored_on(backend: Arc<InMemoryBackend>, anchor_slot: Slot) -> Store {
         Store::init_beacon(
-            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+            backend,
             MAINNET_GENESIS_TIME,
             Config::mainnet(),
             Root::ZERO,
@@ -502,7 +516,7 @@ mod tests {
 
         // Fresh directory, default flag: the flag's count, held since the
         // anchor, and recorded at its sampling size.
-        let first = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let first = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(
             first,
             StartupCustody {
@@ -511,7 +525,7 @@ mod tests {
             }
         );
         // Settling the custody writes nothing.
-        assert_eq!(store.custody_record(), None);
+        assert_eq!(store.custody_record().unwrap(), None);
         assert_eq!(
             first.record(),
             CustodyRecord {
@@ -527,7 +541,7 @@ mod tests {
         // Validators required 8: the count rises, but 8 groups were already
         // held (the sampling size of 4), so the slot does not move.
         store.raise_validator_custody_count(8);
-        let second = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let second = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(second.group_count, 8);
         assert_eq!(second.since_slot, 64);
         store.set_custody_record(second.record());
@@ -536,12 +550,12 @@ mod tests {
         // from the slot after the highest stored block, which is not the
         // head's (there is no head here).
         store.raise_validator_custody_count(64);
-        let third = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let third = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(third.group_count, 64);
         assert_eq!(third.since_slot, 81);
         store.set_custody_record(third.record());
         assert_eq!(
-            store.custody_record(),
+            store.custody_record().unwrap(),
             Some(CustodyRecord {
                 group_count: 64,
                 since_slot: 81,
@@ -550,15 +564,48 @@ mod tests {
 
         // A flag above the requirement wins.
         store_block_at(&mut store, 90);
-        let fourth = startup_custody(&store, 128);
+        let fourth = startup_custody(&store, 128).unwrap();
         assert_eq!(fourth.group_count, 128);
         assert_eq!(fourth.since_slot, 91);
 
         // That start failed before recording its custody, so the next one
         // still compares against the 64 groups held since slot 81.
-        let fifth = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let fifth = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(fifth.group_count, 64);
         assert_eq!(fifth.since_slot, 81);
+    }
+
+    /// The start reads its custody set off rows nothing has read back before
+    /// it: one that does not decode is an error it can fail with, never a
+    /// panic, and never a custody set guessed without it.
+    #[test]
+    fn startup_custody_over_a_damaged_row_is_an_error() {
+        use ethlambda_storage::{Error, StorageBackend, Table};
+
+        for row in [
+            "validator_custody_count",
+            "custodied_group_count",
+            "custody_since_slot",
+            "head",
+        ] {
+            let backend = Arc::new(InMemoryBackend::new());
+            let store = store_anchored_on(backend.clone(), 64);
+            store.raise_validator_custody_count(8);
+            store.set_custody_record(CustodyRecord {
+                group_count: 8,
+                since_slot: 64,
+            });
+            startup_custody(&store, CUSTODY_REQUIREMENT).expect("whole rows");
+            let mut batch = backend.begin_write().unwrap();
+            let cut = vec![(row.as_bytes().to_vec(), vec![0xab, 0xcd])];
+            batch.put_batch(Table::Metadata, cut).unwrap();
+            batch.commit().unwrap();
+            let custody = startup_custody(&store, CUSTODY_REQUIREMENT);
+            assert!(
+                matches!(custody, Err(Error::CorruptMetadata(named)) if named == row),
+                "{row}: {custody:?}"
+            );
+        }
     }
 
     fn mainnet_gvr() -> Root {

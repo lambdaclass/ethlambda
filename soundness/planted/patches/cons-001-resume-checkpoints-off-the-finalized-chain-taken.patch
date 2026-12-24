@@ -1,0 +1,15 @@
+# Planted bug: a resume under a checkpoint that is not final yet leaves fork choice's own off the finalized chain
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1488,8 +1488,6 @@ fn judge_resumed_checkpoint(
+             return Err(conflict(found));
+         }
+     }
+-    chain.checkpoints_lead_to_finalized(&fork_choice_checkpoints, &finalized)?;
+-
+     // Once the checkpoint's block is here, every earlier root fork choice
+     // starts from, realizes next or holds as its head must lead to it: be
+     // that block's ancestor at its own slot, or the block itself. One past

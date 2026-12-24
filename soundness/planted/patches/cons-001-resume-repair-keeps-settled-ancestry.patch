@@ -1,0 +1,14 @@
+# Planted bug: a resume takes blocks out of fork choice and still answers with the finalized ancestry settled through them
+# Invariant: CONS-001
+# Expect: store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3636,7 +3636,6 @@ impl Store {
+         }
+         if !dropped.is_empty() {
+             // As `delete_live_chain_entries` does for the rows it deletes.
+-            self.forget_finalized_ancestry();
+             self.beacon
+                 .lock()
+                 .unwrap()

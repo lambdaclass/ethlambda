@@ -1,0 +1,15 @@
+# Planted bug: a resume commits its config and head in one batch and the index they need in another
+# Invariant: CONS-001
+# Expect: store::tests::beacon_api_index::a_resume_is_committed_in_one_batch_or_not_at_all
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3623,6 +3623,8 @@ impl Store {
+ 
+         let mut batch = self.backend.begin_write()?;
+         batch.put_batch(Table::Metadata, metadata)?;
++        batch.commit()?;
++        let mut batch = self.backend.begin_write()?;
+         batch.delete_batch(Table::LiveChain, live_chain_deletes)?;
+         // Deletes before puts, as in `update_checkpoints`: a slot both
+         // branches hold a block at is deleted, then written again.

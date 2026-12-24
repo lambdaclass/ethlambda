@@ -1,0 +1,15 @@
+# Planted bug: settling the custody set panics on a custody row that does not decode
+# Invariant: CONS-001
+# Expect: beacon::tests::startup_custody_over_a_damaged_row_is_an_error
+diff --git a/bin/ethlambda/src/beacon.rs b/bin/ethlambda/src/beacon.rs
+--- a/bin/ethlambda/src/beacon.rs
++++ b/bin/ethlambda/src/beacon.rs
+@@ -201,7 +201,7 @@ pub fn startup_custody(
+         .max_live_chain_slot()?
+         .max(store.try_beacon_head()?.map(|(head_slot, _)| head_slot));
+     let next_slot = highest_stored.map_or(anchor_slot, |slot| slot.saturating_add(1));
+-    let previous = store.custody_record()?;
++    let previous = store.custody_record().expect("the custody record reads");
+     let since_slot = custody_since_slot(previous, held, anchor_slot, next_slot);
+     if let Some(previous) = previous
+         && held > previous.group_count

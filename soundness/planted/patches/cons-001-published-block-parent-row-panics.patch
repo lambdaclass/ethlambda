@@ -1,0 +1,15 @@
+# Planted bug: publishing a blinded block over a parent whose row does not decode panics its request
+# Invariant: CONS-001
+# Expect: beacon::blinded_blocks::tests::a_parent_that_does_not_read_back_is_an_internal_error
+diff --git a/crates/net/rpc/src/beacon/blinded_blocks.rs b/crates/net/rpc/src/beacon/blinded_blocks.rs
+--- a/crates/net/rpc/src/beacon/blinded_blocks.rs
++++ b/crates/net/rpc/src/beacon/blinded_blocks.rs
+@@ -663,7 +663,7 @@ fn parent_payload_invalidated(store: &Store, parent_root: Root) -> Result<bool,
+         ApiError::Internal("store read failed")
+     };
+     let status =
+-        fork_choice::block_payload_status(store, parent_root).map_err(|err| failed(&err))?;
++        fork_choice::block_payload_status(store, parent_root).expect("the parent reads");
+     if status.is_invalidated() {
+         return Ok(true);
+     }

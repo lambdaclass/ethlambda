@@ -1,0 +1,15 @@
+# Planted bug: a validator before electra is weighed at up to 2,048 ETH
+# Invariant: CONS-001
+# Expect: beacon::fork_choice::tests::an_effective_balance_past_its_forks_cap_is_an_error
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1838,7 +1838,7 @@ fn max_effective_balance(fork: ForkName, validator: &Validator) -> Gwei {
+         | ForkName::Altair
+         | ForkName::Bellatrix
+         | ForkName::Capella
+-        | ForkName::Deneb => preset::MAX_EFFECTIVE_BALANCE,
++        | ForkName::Deneb => preset::MAX_EFFECTIVE_BALANCE_ELECTRA,
+         ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+             electra_helpers::get_max_effective_balance(validator)
+         }

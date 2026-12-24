@@ -1,0 +1,15 @@
+# Planted bug: the gloas period counts the activation churn whole rather than a third of it
+# Invariant: CONS-001
+# Expect: beacon::weak_subjectivity::tests::a_gloas_state_takes_the_weighted_churn_rule
+diff --git a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+--- a/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
++++ b/crates/blockchain/state_transition/src/beacon/weak_subjectivity.rs
+@@ -199,7 +199,7 @@ pub fn balance_churn_period(min_delay: Epoch, total: Gwei, churn: Gwei) -> Resul
+ /// churn limits in Gwei: `2 * exit // 3 + activation // 3 + consolidation`.
+ pub fn gloas_weighted_churn(exit: Gwei, activation: Gwei, consolidation: Gwei) -> Result<Gwei> {
+     let exit_part = mul(2, exit, "2 * exit churn")? / 3;
+-    let sum = add(exit_part, activation / 3, "the weighted churn")?;
++    let sum = add(exit_part, activation, "the weighted churn")?;
+     add(sum, consolidation, "the weighted churn")
+ }
+ 

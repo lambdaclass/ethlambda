@@ -87,7 +87,9 @@ use tracing::{debug, info, warn};
 
 use crate::beacon::admission::RpcAdmission;
 use crate::beacon::bid_selection::wei_u128;
-use crate::beacon::blinded_blocks::{self, ProposalClaim, PublishedProposals, finalized_slot};
+use crate::beacon::blinded_blocks::{
+    self, ProposalClaim, PublishedProposals, finalized_checkpoint, finalized_slot,
+};
 use crate::beacon::builder_client::VersionedBid;
 use crate::beacon::builder_flow::{
     Builder,
@@ -230,7 +232,11 @@ async fn post_block(
     };
     let root = signed_block.message.hash_tree_root();
     let slot = signed_block.message.slot;
-    let claim = match published.claim(slot, root, finalized_slot(&store)) {
+    let finalized_slot = match finalized_slot(&store) {
+        Ok(finalized_slot) => finalized_slot,
+        Err(err) => return err.into_response(),
+    };
+    let claim = match published.claim(slot, root, finalized_slot) {
         Ok(claim) => claim,
         Err(err) => {
             err.log(slot);
@@ -445,7 +451,11 @@ async fn post_gloas_block(
     };
     let slot = block.slot();
     let root = block.message_hash_tree_root();
-    let claim = match published.claim(slot, root, finalized_slot(store)) {
+    let finalized_slot = match finalized_slot(store) {
+        Ok(finalized_slot) => finalized_slot,
+        Err(err) => return err.into_response(),
+    };
+    let claim = match published.claim(slot, root, finalized_slot) {
         Ok(claim) => claim,
         Err(err) => {
             err.log(slot);
@@ -669,7 +679,7 @@ pub(super) fn refuse_future_slot(config: &Config, slot: Slot) -> Result<(), ApiE
 /// signature is checked, so for any caller. [`refuse_future_slot`] caps the
 /// block's slot; these cap how far back its parent may be.
 pub(super) fn refuse_finalized_slot(store: &Store, slot: Slot) -> Result<(), ApiError> {
-    if slot <= finalized_slot(store) {
+    if slot <= finalized_slot(store)? {
         return Err(ApiError::BadRequest(
             "the block is not after the finalized slot",
         ));
@@ -697,8 +707,8 @@ pub(super) fn refuse_parent_behind_finality(
     parent_root: H256,
     parent_slot: Slot,
 ) -> Result<(), ApiError> {
-    let finalized_root = store.beacon_finalized_checkpoint().root;
-    if parent_slot <= finalized_slot(store) && parent_root != finalized_root {
+    let finalized_root = finalized_checkpoint(store)?.root;
+    if parent_slot <= finalized_slot(store)? && parent_root != finalized_root {
         return Err(ApiError::BadRequest(
             "the block's parent does not descend from the finalized checkpoint",
         ));
@@ -2727,7 +2737,7 @@ mod tests {
             other_root
         };
         crate::test_utils::finalize_at(&mut store, anchor, finalized_root, 0);
-        assert_eq!(finalized_slot(&store), 0);
+        assert_eq!(finalized_slot(&store).unwrap(), 0);
         let signed = containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, &produced.block),
             message: produced.block,
@@ -3510,7 +3520,7 @@ mod tests {
     fn hold_parent_beside_finality(store: &mut Store) -> H256 {
         let (head_root, head_state) = super::super::validator::head(store).unwrap();
         assert_eq!(store.beacon_finalized_checkpoint().root, head_root);
-        assert_eq!(head_state.slot(), finalized_slot(store));
+        assert_eq!(head_state.slot(), finalized_slot(store).unwrap());
         let root = H256::repeat_byte(7);
         store.insert_state(root, (*head_state).clone()).unwrap();
         root
@@ -3626,7 +3636,7 @@ mod tests {
         };
         let checkpoints = ForkCheckpoints::new(head_root, None, Some(finalized));
         store.update_checkpoints(checkpoints).unwrap();
-        assert_eq!(finalized_slot(&store), next_epoch_start);
+        assert_eq!(finalized_slot(&store).unwrap(), next_epoch_start);
 
         let slot = next_epoch_start + 1;
         let state = advance_to_slot(&head_state, slot, &store.config()).unwrap();
@@ -3694,7 +3704,7 @@ mod tests {
             other_root
         };
         crate::test_utils::finalize_at(&mut store, parent_root, finalized_root, checkpoint_slot);
-        assert_eq!(finalized_slot(&store), checkpoint_slot);
+        assert_eq!(finalized_slot(&store).unwrap(), checkpoint_slot);
         let parent_state = store.get_state(&parent_root).unwrap().unwrap();
         let containers::SignedBeaconBlock::Fulu(block) =
             crate::test_utils::fulu_signed_block_on(&parent_state, parent_slot + 1, &config)

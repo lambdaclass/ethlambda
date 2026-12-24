@@ -1,0 +1,14 @@
+# Planted bug: checkpoint sync takes a state at the pinned epoch whose block is not the pinned one
+# Invariant: CONS-001
+# Expect: checkpoint_sync::tests::a_trusted_checkpoint_must_be_the_anchor_itself
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -1007,7 +1007,6 @@ fn verify_anchor_is_checkpoint(
+     if first_slot != Some(state.slot())
+         || header.slot != state.slot()
+         || !state_root_left_zero
+-        || anchor_root != trusted.root
+     {
+         return Err(CheckpointSyncError::WeakSubjectivityCheckpointMismatch {
+             expected_epoch: trusted.epoch,

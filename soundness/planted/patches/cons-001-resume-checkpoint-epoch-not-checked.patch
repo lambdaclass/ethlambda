@@ -1,0 +1,15 @@
+# Planted bug: a resume takes a checkpoint epoch with no first slot for the next tick to compute
+# Invariant: CONS-001
+# Expect: tests::a_resume_whose_checkpoint_epoch_has_no_first_slot_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5532,7 +5532,7 @@ impl Store {
+             self.try_beacon_unrealized_justified_checkpoint()?,
+             self.try_beacon_unrealized_finalized_checkpoint()?,
+         ] {
+-            Self::try_beacon_checkpoint_as_stored(checkpoint)?;
++            let _ = checkpoint;
+         }
+         Ok(())
+     }

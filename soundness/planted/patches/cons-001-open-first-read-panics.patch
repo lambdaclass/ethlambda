@@ -1,0 +1,15 @@
+# Planted bug: opening a directory panics when its first read fails
+# Invariant: CONS-001
+# Expect: tests::a_resume_that_cannot_open_its_directory_writes_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3091,7 +3091,7 @@ impl Store {
+         let (config, chain, anchor_slot) = {
+             // Written by both `init_store` and `init_beacon_anchor`, so a backend
+             // missing this has never held a chain of either kind.
+-            let view = backend.begin_read()?;
++            let view = backend.begin_read().expect("read view");
+             // Kept as raw bytes: it may only be decoded once the version and
+             // preset checks below have passed.
+             let Some(bytes) = view.get(Table::Metadata, KEY_CONFIG)? else {

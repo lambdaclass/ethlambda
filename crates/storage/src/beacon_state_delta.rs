@@ -111,8 +111,16 @@ pub(crate) fn frame(base_root: H256, slot: u64, target_len: u64, delta: &[u8]) -
     bytes
 }
 
-/// The inverse of [`frame`].
-pub(crate) fn unframe(bytes: &[u8]) -> (H256, u64, u64, &[u8]) {
+/// The inverse of [`frame`]. An error when `bytes` is too short to hold the
+/// frame's header, as a truncated row is: no store writes one, but a read must
+/// fail on it rather than panic.
+pub(crate) fn unframe(bytes: &[u8]) -> Result<(H256, u64, u64, &[u8]), String> {
+    if bytes.len() < FRAME_HEADER_LEN {
+        return Err(format!(
+            "a {}-byte frame is shorter than its {FRAME_HEADER_LEN}-byte header",
+            bytes.len()
+        ));
+    }
     let base_root = H256::from_slice(&bytes[0..HASH_SIZE]);
     let slot = u64::from_be_bytes(
         bytes[HASH_SIZE..HASH_SIZE + 8]
@@ -124,7 +132,7 @@ pub(crate) fn unframe(bytes: &[u8]) -> (H256, u64, u64, &[u8]) {
             .try_into()
             .expect("frame carries an 8-byte target_len"),
     );
-    (base_root, slot, target_len, &bytes[FRAME_HEADER_LEN..])
+    Ok((base_root, slot, target_len, &bytes[FRAME_HEADER_LEN..]))
 }
 
 #[cfg(test)]
@@ -176,11 +184,22 @@ pub(crate) mod tests {
     fn a_frame_round_trips() {
         let base_root = H256::from([4u8; 32]);
         let framed = frame(base_root, 77, 4096, &[1, 2, 3]);
-        let (root, slot, target_len, delta) = unframe(&framed);
+        let (root, slot, target_len, delta) = unframe(&framed).expect("a whole frame");
         assert_eq!(
             (root, slot, target_len, delta),
             (base_root, 77, 4096, &[1, 2, 3][..])
         );
+    }
+
+    #[test]
+    fn a_frame_shorter_than_its_header_does_not_unframe() {
+        let framed = frame(H256::from([4u8; 32]), 77, 4096, &[]);
+        assert_eq!(framed.len(), 48);
+        for len in [0, 2, 32, 47] {
+            assert!(unframe(&framed[..len]).is_err(), "{len} bytes");
+        }
+        let (_, _, _, delta) = unframe(&framed).expect("a header alone is a frame");
+        assert!(delta.is_empty());
     }
 
     proptest! {
