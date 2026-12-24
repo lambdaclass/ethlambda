@@ -1,0 +1,16 @@
+# Planted bug: an operator who opted out loses the validator client's own graffiti
+# Invariant: API-013
+# Expect: beacon::graffiti::tests::opted_out_graffiti_is_left_as_it_came
+diff --git a/crates/net/rpc/src/beacon/graffiti.rs b/crates/net/rpc/src/beacon/graffiti.rs
+index f00ba7d56..d9032904f 100644
+--- a/crates/net/rpc/src/beacon/graffiti.rs
++++ b/crates/net/rpc/src/beacon/graffiti.rs
+@@ -147,7 +147,7 @@ pub(crate) fn with_client_versions(
+     own: &OwnVersion,
+ ) -> Bytes32 {
+     if !own.in_graffiti {
+-        return graffiti;
++        return Bytes32::ZERO;
+     }
+     let padding = graffiti
+         .0

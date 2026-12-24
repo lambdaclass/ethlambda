@@ -292,7 +292,7 @@ async fn get_version_v2(
     engine: Option<Extension<Option<EngineClient>>>,
     cache: Option<Extension<ExecutionVersionCache>>,
 ) -> Response {
-    let own = own.map(|Extension(own)| own.0).unwrap_or_else(|| {
+    let own = own.map(|Extension(own)| own.version).unwrap_or_else(|| {
         std::sync::Arc::new(ethlambda_engine::types::ClientVersionV1 {
             code: "LA".to_owned(),
             name: "ethlambda".to_owned(),
@@ -1281,7 +1281,10 @@ mod tests {
             engine: Option<EngineClient>,
             cache: Option<ExecutionVersionCache>,
         ) -> serde_json::Value {
-            let own = crate::beacon::graffiti::OwnVersion(Arc::new(version("LA", "ethlambda")));
+            let own = crate::beacon::graffiti::OwnVersion {
+                version: Arc::new(version("LA", "ethlambda")),
+                in_graffiti: true,
+            };
             let mut app = routes("ethlambda/test", "test-peer".to_string())
                 .with_state(beacon_fixture(ANCHOR_SLOT).store)
                 .layer(Extension(engine))

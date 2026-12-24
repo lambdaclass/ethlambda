@@ -70,9 +70,7 @@ use ethlambda_blockchain::{
         gloas_fee_recipient, payload_attributes_v4, prepare_gloas_proposal,
     },
 };
-use ethlambda_engine::{
-    CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
-};
+use ethlambda_engine::{CustodyColumns, EngineClient, building::BuiltGloasPayload};
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
@@ -444,7 +442,7 @@ async fn post_produce_block(
     Extension(fee_recipients): Extension<FeeRecipients>,
     Extension(custody): Extension<NodeCustodyColumns>,
     Extension(cache): Extension<PayloadCache>,
-    Extension(OwnVersion(own_version)): Extension<OwnVersion>,
+    Extension(own_version): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
     ahead: Option<Extension<PreparedPayloads>>,
     admission: Option<Extension<RpcAdmission>>,
@@ -790,7 +788,7 @@ async fn produce(
     fee_recipients: &FeeRecipients,
     custody: &NodeCustodyColumns,
     ahead: Option<&PreparedPayloads>,
-    own_version: &ClientVersionV1,
+    own_version: &OwnVersion,
     slot: Slot,
     randao_reveal: BlsSignature,
     randao: RandaoVerification,
@@ -2292,12 +2290,15 @@ mod tests {
             .layer(Extension(SharedBuilderMarket::default()))
             .layer(Extension(FeeRecipients::default()))
             .layer(Extension(NodeCustodyColumns::default()))
-            .layer(Extension(OwnVersion(Arc::new(ClientVersionV1 {
-                code: "LA".to_string(),
-                name: "ethlambda".to_string(),
-                version: "ethlambda/test".to_string(),
-                commit: "0x3c4d7e8f".to_string(),
-            }))))
+            .layer(Extension(OwnVersion {
+                version: Arc::new(ethlambda_engine::types::ClientVersionV1 {
+                    code: "LA".to_string(),
+                    name: "ethlambda".to_string(),
+                    version: "ethlambda/test".to_string(),
+                    commit: "0x3c4d7e8f".to_string(),
+                }),
+                in_graffiti: true,
+            }))
     }
 
     fn produce_request(slot: Slot, query: &str, body: &str) -> Request<Body> {

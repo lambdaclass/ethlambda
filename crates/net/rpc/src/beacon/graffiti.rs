@@ -8,11 +8,13 @@
 //! the layout is the one Lighthouse, Teku, Prysm, Lodestar and Grandine share,
 //! so tools that measure client diversity from graffiti read these blocks too.
 //!
-//! # There is no opt-out
+//! # Opting out
 //!
-//! The suffix is appended to every block this node produces, whatever the
-//! validator client asked for, including Lighthouse's `graffiti_policy` query
-//! parameter, which is not read. Consensus never reads graffiti, so the only
+//! The suffix is appended unless the operator runs the node with
+//! `--disable-graffiti-client-versions`, which leaves every block's graffiti
+//! as the validator client sent it, empty included. The choice is the node's
+//! alone: Lighthouse's `graffiti_policy` query parameter, which its validator
+//! client sends, is not read. Consensus never reads graffiti, so the only
 //! thing the suffix changes is what the chain says about who built the block.
 //!
 //! # Tiers
@@ -61,7 +63,12 @@ const EL_VERSION_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// This node's own version, as block production reads it off the router.
 #[derive(Debug, Clone)]
-pub(crate) struct OwnVersion(pub(crate) Arc<ClientVersionV1>);
+pub(crate) struct OwnVersion {
+    pub(crate) version: Arc<ClientVersionV1>,
+    /// Whether block production appends the two clients' versions to graffiti:
+    /// off with `--disable-graffiti-client-versions`.
+    pub(crate) in_graffiti: bool,
+}
 
 /// A client's two-letter code and the first four hex digits of its commit: the
 /// two things graffiti has room for.
@@ -127,17 +134,21 @@ fn candidates(el: Option<&ClientTag>, cl: &ClientTag) -> Vec<String> {
     }
 }
 
-/// `graffiti` with the longest version suffix that fits appended.
+/// `graffiti` with the longest version suffix that fits appended, or as it
+/// came when the operator opted out ([`OwnVersion::in_graffiti`]).
 ///
 /// The proposer's text is everything before the trailing zero bytes, and is
 /// never shortened: when not even the shortest suffix fits, the graffiti is
 /// returned as it came. `el` is the execution client's version, `None` when it
-/// could not be had; `cl` is this node's own.
+/// could not be had; `own` is this node's.
 pub(crate) fn with_client_versions(
     graffiti: Bytes32,
     el: Option<&ClientVersionV1>,
-    cl: &ClientVersionV1,
+    own: &OwnVersion,
 ) -> Bytes32 {
+    if !own.in_graffiti {
+        return graffiti;
+    }
     let padding = graffiti
         .0
         .iter()
@@ -148,7 +159,7 @@ pub(crate) fn with_client_versions(
     let separator = usize::from(text_len > 0);
 
     let el = el.and_then(ClientTag::parse);
-    let cl = ClientTag::own(cl);
+    let cl = ClientTag::own(&own.version);
     let Some(suffix) = candidates(el.as_ref(), &cl)
         .into_iter()
         .find(|suffix| text_len + separator + suffix.len() <= GRAFFITI_BYTES)
@@ -179,15 +190,19 @@ pub(crate) fn display(graffiti: &Bytes32) -> String {
 }
 
 /// The execution client's version, or `None` when it cannot be had in time.
+/// Not asked for when the graffiti would not carry it.
 ///
 /// Anything but exactly one entry is `None` too. `identification.md` has a
 /// multiplexer answer one entry per execution client behind it, and a graffiti
 /// has room to name one, which would then be a guess.
 pub(crate) async fn execution_client_version(
     engine: &EngineClient,
-    ours: &ClientVersionV1,
+    own: &OwnVersion,
 ) -> Option<ClientVersionV1> {
-    match tokio::time::timeout(EL_VERSION_TIMEOUT, engine.client_version(ours)).await {
+    if !own.in_graffiti {
+        return None;
+    }
+    match tokio::time::timeout(EL_VERSION_TIMEOUT, engine.client_version(&own.version)).await {
         Ok(Ok(mut versions)) if versions.len() == 1 => versions.pop(),
         Ok(Ok(versions)) => {
             debug!(
@@ -226,8 +241,15 @@ mod tests {
         version("RH", "0x1a2b5c6d")
     }
 
-    fn ours() -> ClientVersionV1 {
-        version("LA", "0x3c4d7e8f")
+    fn own(version: ClientVersionV1) -> OwnVersion {
+        OwnVersion {
+            version: Arc::new(version),
+            in_graffiti: true,
+        }
+    }
+
+    fn ours() -> OwnVersion {
+        own(version("LA", "0x3c4d7e8f"))
     }
 
     fn graffiti(text: &str) -> Bytes32 {
@@ -243,6 +265,22 @@ mod tests {
     #[test]
     fn empty_graffiti_gets_the_whole_suffix_without_a_space() {
         assert_eq!(appended("", Some(&reth())), "RH1a2bLA3c4d");
+    }
+
+    /// Opted out, the graffiti is the validator client's to the byte, whatever
+    /// its length.
+    #[test]
+    fn opted_out_graffiti_is_left_as_it_came() {
+        let opted_out = OwnVersion {
+            in_graffiti: false,
+            ..ours()
+        };
+        for text in ["", "hello", &"a".repeat(32)] {
+            let sent = graffiti(text);
+            for el in [Some(&reth()), None] {
+                assert_eq!(with_client_versions(sent, el, &opted_out), sent, "{text:?}");
+            }
+        }
     }
 
     /// Every tier boundary of the table in the module doc, on both sides.
@@ -321,7 +359,7 @@ mod tests {
 
     #[test]
     fn a_build_without_git_metadata_still_names_this_client() {
-        let unversioned = version("LA", "0xVERGEN_I");
+        let unversioned = own(version("LA", "0xVERGEN_I"));
         let result = display(&with_client_versions(
             graffiti(""),
             Some(&reth()),

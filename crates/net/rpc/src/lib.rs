@@ -480,8 +480,11 @@ pub struct BeaconApiHandles {
     pub events: EventBus,
     /// This build as the Engine API identifies it. Block production appends
     /// its code and commit, with the execution client's, to every block's
-    /// graffiti.
+    /// graffiti, unless `graffiti_client_versions` is off.
     pub client_version: ethlambda_engine::types::ClientVersionV1,
+    /// Whether block production appends the two clients' versions to graffiti.
+    /// `--disable-graffiti-client-versions` turns it off.
+    pub graffiti_client_versions: bool,
     /// What `/eth/v1/node/identity` reports beyond the peer id.
     pub identity: BeaconIdentity,
     /// The builder `--builder` names, for the builder flow's endpoints.
@@ -554,7 +557,10 @@ pub async fn start_beacon_rpc_server(
             handles.allow_private_builder_urls,
         )))
         .layer(Extension(execution_version))
-        .layer(Extension(beacon::graffiti::OwnVersion(own_version)));
+        .layer(Extension(beacon::graffiti::OwnVersion {
+            version: own_version,
+            in_graffiti: handles.graffiti_client_versions,
+        }));
     // Layered only when `--builder` is set, so every handler reads it as an
     // `Option<Extension<_>>` and a node without one keeps the local path.
     let api_router = match builder {
