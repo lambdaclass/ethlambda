@@ -2569,3 +2569,42 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "GOSSIP-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "An invalid data column costs every peer that sent it, and columns are scored for nothing else"
+summary = """
+Every `data_column_sidecar_{subnet_id}` topic has gossipsub score parameters
+under every held fork digest, custodied or not, so a `Reject` is charged to the
+peers that sent the message whether it comes at once or seconds late, and an
+`Ignore` to none. The parameters score invalid messages alone: a mesh peer
+earns nothing for columns and owes no deliveries of them. One block whose every
+column is invalid leaves the peer that relayed them all above the graylist, and
+a second one does not.
+"""
+covers = [
+    "crates/net/p2p/src/beacon/scoring.rs",
+]
+min_executed = 6
+planted_patches = [
+    "gossip-006-column-deliveries-rewarded.patch",
+    "gossip-006-column-topics-unscored.patch",
+    "gossip-006-invalid-columns-too-cheap.patch",
+    "gossip-006-one-bad-block-graylists.patch",
+    "gossip-006-only-some-subnets-scored.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::scoring::tests::a_column_rejected_late_costs_its_sender",
+    "beacon::scoring::tests::a_column_topic_scores_invalid_messages_only",
+    "beacon::scoring::tests::each_digest_role_is_scored_as_its_traffic_allows",
+    "beacon::scoring::tests::every_parameter_set_is_valid",
+    "beacon::scoring::tests::one_bad_block_of_columns_is_short_of_the_graylist_and_two_are_not",
+    "beacon::scoring::tests::only_the_beacon_swarm_scores_peers",
+]

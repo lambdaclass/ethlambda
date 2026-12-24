@@ -1,0 +1,16 @@
+# Planted bug: one block of invalid columns puts the peer that relayed it below the graylist
+# Invariant: GOSSIP-006
+# Expect: beacon::scoring::tests::one_bad_block_of_columns_is_short_of_the_graylist_and_two_are_not
+diff --git a/crates/net/p2p/src/beacon/scoring.rs b/crates/net/p2p/src/beacon/scoring.rs
+index b27bbdd31..b807b897d 100644
+--- a/crates/net/p2p/src/beacon/scoring.rs
++++ b/crates/net/p2p/src/beacon/scoring.rs
+@@ -412,7 +412,7 @@ impl ScoreSettings {
+             mesh_message_deliveries_activation: Duration::ZERO,
+             mesh_failure_penalty_weight: 0.0,
+             mesh_failure_penalty_decay: 0.0,
+-            invalid_message_deliveries_weight: -self.max_positive_score / DATA_COLUMN_WEIGHT,
++            invalid_message_deliveries_weight: -2.0 * self.max_positive_score / DATA_COLUMN_WEIGHT,
+             invalid_message_deliveries_decay: self.decay(self.epoch * 50),
+         };
+         (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
