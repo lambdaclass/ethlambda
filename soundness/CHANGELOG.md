@@ -162,6 +162,244 @@ One hundred and thirty-eight tests, across the state transition, the store, the
 chain actor, the Beacon API and the binary, and one hundred and twenty-two
 patches.
 
+### Evidence
+
+#### All 40 invariants, at `dd9908b6`
+
+All results are for the clean commit `dd9908b6a83aef49b44d65b735cc570174095299`,
+whose tree is `f1e6bfaa7efc2994e9496da97a769fb1bdb0b412`: any commit with
+that tree holds the same files. Its `target/` held no earlier build. The
+planted run's `target-planted/` was warm, from earlier planted runs against the
+same `Cargo.lock`.
+
+`./soundness/verify.sh --full` exited 0 in `13068` s, with no gate skipped:
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the 30 crates of git dependencies, the three clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 31 of 31 listed tests passed (6 drift guard, 25 unit) |
+| Lockfile parity | pass: `soundness/` shares 13 crates with the root, `fuzz/` 641, all identical; path packages only the 16 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 40 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 9 and 17 enforced invariants |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.1 |
+| Invariant tests | 589 passed, by exact name, in 68 groups: 79 of S0 in 23, 152 of S1 in 11, 358 of S2 in 34 |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 461 of 461 killed, 57 of S0, 112 of S1, 292 of S2, every test of each invariant run for each patch (baseline: the same 589 tests passed in the disposable worktree first) |
+
+The run covers all 461 patches on top of `6c886e72`: those of `DA-004`,
+`EVENT-001`, `STORE-003` and `SYNC-002`, and of `API-008`, `API-009`,
+`PEER-007`, `GOSSIP-001`, `STORE-001`, `CFG-001`, `NET-005` and `FC-001`, among
+them. The entries of those twelve, below, were written before a full run had
+them.
+
+Kills by invariant (Tests: the invariant's registered tests, all of them run
+for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `NET-001` | S0 | 2 | 1 | 1 |
+| `NET-002` | S0 | 14 | 8 | 8 |
+| `NET-003` | S0 | 9 | 8 | 8 |
+| `CPU-001` | S0 | 5 | 4 | 4 |
+| `STATE-001` | S0 | 15 | 8 | 8 |
+| `SYNC-001` | S0 | 10 | 8 | 8 |
+| `DA-001` | S0 | 6 | 6 | 6 |
+| `DA-002` | S0 | 8 | 6 | 6 |
+| `API-001` | S0 | 1 | 1 | 1 |
+| `API-002` | S0 | 1 | 1 | 1 |
+| `API-003` | S0 | 2 | 1 | 1 |
+| `API-004` | S0 | 1 | 1 | 1 |
+| `API-005` | S0 | 4 | 3 | 3 |
+| `LC-003` | S0 | 1 | 1 | 1 |
+| `PEER-001` | S1 | 6 | 6 | 6 |
+| `PEER-002` | S1 | 14 | 10 | 10 |
+| `PEER-003` | S1 | 28 | 23 | 23 |
+| `PEER-004` | S1 | 17 | 12 | 12 |
+| `PEER-005` | S1 | 9 | 8 | 8 |
+| `PEER-006` | S1 | 9 | 5 | 5 |
+| `PEER-007` | S1 | 15 | 9 | 9 |
+| `DA-003` | S1 | 25 | 17 | 17 |
+| `DA-004` | S1 | 29 | 22 | 22 |
+| `LC-001` | S2 | 1 | 1 | 1 |
+| `LC-002` | S2 | 1 | 1 | 1 |
+| `REW-001` | S2 | 1 | 2 | 2 |
+| `API-006` | S2 | 11 | 11 | 11 |
+| `API-007` | S2 | 38 | 40 | 40 |
+| `NET-004` | S2 | 22 | 41 | 41 |
+| `API-008` | S2 | 8 | 7 | 7 |
+| `API-009` | S2 | 5 | 3 | 3 |
+| `GOSSIP-001` | S2 | 17 | 6 | 6 |
+| `STORE-001` | S2 | 5 | 3 | 3 |
+| `CFG-001` | S2 | 5 | 4 | 4 |
+| `NET-005` | S2 | 17 | 11 | 11 |
+| `FC-001` | S2 | 24 | 12 | 12 |
+| `SYNC-002` | S2 | 54 | 21 | 21 |
+| `STORE-003` | S2 | 4 | 3 | 3 |
+| `EVENT-001` | S2 | 7 | 4 | 4 |
+| `CONS-001` | S2 | 138 | 122 | 122 |
+
+The `CONS-001` rows of the kill matrix (Ran: tests of the invariant run with
+the patch applied; Failed: how many of them failed):
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `cons-001-advanced-state-with-no-state-root-taken.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block` |
+| `cons-001-anchor-clock-written-after-the-anchor.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::the_anchor_reaches_the_store_in_one_batch` |
+| `cons-001-anchor-without-its-header-row.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::one_batch::a_beacon_anchor_is_written_in_one_batch_or_not_at_all` |
+| `cons-001-balance-churn-counted-once.patch` | CONS-001 | KILLED | 138 | 3 | `beacon::weak_subjectivity::tests::electra_and_fulu_states_take_the_balance_churn_rule` |
+| `cons-001-blinded-descent-index-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::blinded_blocks::tests::a_finalized_chain_that_does_not_read_back_is_an_internal_error` |
+| `cons-001-block-identity-not-checked.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::damaged_rows::a_block_stored_under_anothers_root_does_not_verify` |
+| `cons-001-canonical-index-block-row-panics.patch` | CONS-001 | KILLED | 138 | 3 | `tests::a_resume_whose_walks_meet_a_damaged_block_row_writes_nothing` |
+| `cons-001-checkpoint-epoch-wraps.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::one_batch::a_checkpoint_epoch_with_no_first_slot_is_an_error` |
+| `cons-001-checkpoint-root-not-held-to-its-state.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::weak_subjectivity::tests::a_state_that_is_not_the_checkpoints_is_an_error` |
+| `cons-001-checkpoint-sync-declared-length-not-read.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::anchor_envelope_tests::a_body_past_the_limit_is_not_read_to_its_end` |
+| `cons-001-checkpoint-sync-endless-body-read-whole.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::anchor_envelope_tests::an_oversized_response_fails_over_to_the_next_peer` |
+| `cons-001-checkpoint-sync-freshness-not-read-again.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::anchor_envelope_tests::an_anchor_whose_period_ends_during_its_download_is_refused` |
+| `cons-001-checkpoint-sync-future-anchor-taken.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::a_beacon_anchor_from_the_future_is_refused` |
+| `cons-001-checkpoint-sync-impossible-balances-taken.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::anchor_envelope_tests::a_peer_serving_impossible_balances_is_skipped` |
+| `cons-001-checkpoint-sync-other-root-taken.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::a_trusted_checkpoint_must_be_the_anchor_itself` |
+| `cons-001-checkpoint-sync-pinned-state-asked-for-as-finalized.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::anchor_envelope_tests::a_trusted_checkpoint_is_asked_for_by_its_slot` |
+| `cons-001-checkpoint-sync-provider-state-root-taken.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::tests::a_trusted_checkpoint_commits_to_the_whole_state` |
+| `cons-001-checkpoint-sync-skipped-boundary-taken.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::a_skipped_boundary_slot_is_refused_under_a_trusted_checkpoint` |
+| `cons-001-checkpoint-sync-stale-anchor-taken.patch` | CONS-001 | KILLED | 138 | 3 | `checkpoint_sync::tests::a_beacon_anchor_past_its_weak_subjectivity_period_is_stale` |
+| `cons-001-cli-root-without-its-prefix-taken.patch` | CONS-001 | KILLED | 138 | 1 | `cli::tests::a_malformed_weak_subjectivity_checkpoint_is_a_usage_error` |
+| `cons-001-cli-signed-epoch-taken.patch` | CONS-001 | KILLED | 138 | 1 | `cli::tests::a_malformed_weak_subjectivity_checkpoint_is_a_usage_error` |
+| `cons-001-custody-count-unbounded.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::damaged_rows::a_custody_count_outside_the_networks_groups_is_corrupt` |
+| `cons-001-custody-record-unbounded.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_the_node_could_not_run_on_writes_nothing` |
+| `cons-001-damage-taken-for-a-state-never-stored.patch` | CONS-001 | KILLED | 138 | 3 | `store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice` |
+| `cons-001-damaged-header-row-passed-over.patch` | CONS-001 | KILLED | 138 | 3 | `store::tests::damaged_rows::a_header_that_is_not_its_blocks_is_corrupt` |
+| `cons-001-effective-balance-cap-ignores-the-credential.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::an_effective_balance_past_its_forks_cap_is_an_error` |
+| `cons-001-effective-balance-cap-of-a-later-fork.patch` | CONS-001 | KILLED | 138 | 3 | `beacon::fork_choice::tests::an_effective_balance_past_its_forks_cap_is_an_error` |
+| `cons-001-failed-head-followed-up.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_head_computation_over_a_damaged_row_fails_without_a_panic` |
+| `cons-001-finality-moves-over-an-unreadable-block.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::damaged_rows::finality_over_a_damaged_row_moves_whole_or_not_at_all` |
+| `cons-001-finality-moves-to-an-absent-block.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::one_batch::finality_never_moves_to_a_block_that_is_not_here` |
+| `cons-001-fork-choice-clock-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_metadata_row_that_does_not_read_fails_the_head_and_the_import` |
+| `cons-001-fork-choice-cold-block-panics.patch` | CONS-001 | KILLED | 138 | 4 | `beacon::fork_choice::tests::a_cold_row_that_does_not_read_back_fails_the_head_without_a_panic` |
+| `cons-001-fork-choice-fallback-head-off-the-checkpoint.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::with_no_viable_leaf_the_justified_root_must_be_on_the_checkpoint_chain` |
+| `cons-001-fork-choice-head-off-the-checkpoint.patch` | CONS-001 | KILLED | 138 | 3 | `beacon::fork_choice::tests::a_resumed_store_never_reorgs_off_the_checkpoint` |
+| `cons-001-fork-choice-import-into-the-gap.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_checkpoint_before_an_empty_first_slot_refuses_the_gap` |
+| `cons-001-fork-choice-import-off-the-checkpoint.patch` | CONS-001 | KILLED | 138 | 3 | `beacon::fork_choice::tests::a_checkpoint_ahead_of_the_head_holds_import_to_its_block` |
+| `cons-001-fork-choice-import-writes-before-its-checkpoints-read.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_metadata_row_that_does_not_read_fails_the_head_and_the_import` |
+| `cons-001-fork-choice-impossible-balance-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::an_impossible_effective_balance_fails_the_head_without_a_panic` |
+| `cons-001-fresh-anchor-keeps-a-stale-diff.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::one_batch::a_fresh_anchor_replaces_the_one_before_it` |
+| `cons-001-gloas-activation-churn-counted-whole.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::weak_subjectivity::tests::a_gloas_state_takes_the_weighted_churn_rule` |
+| `cons-001-gloas-anchor-timeliness-in-a-second-batch.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_gloas_anchor_and_import_reach_the_store_in_one_batch_each` |
+| `cons-001-gloas-import-timeliness-in-a-second-batch.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::one_batch::a_gloas_import_stores_its_timeliness_with_its_block` |
+| `cons-001-gossip-ancestor-row-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored` |
+| `cons-001-gossip-ancestry-index-panics.patch` | CONS-001 | KILLED | 138 | 3 | `beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored` |
+| `cons-001-gossip-block-over-an-unreadable-chain-held.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::gossip::block::tests::a_block_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent` |
+| `cons-001-gossip-column-over-an-unreadable-chain-held.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::gossip::column::tests::a_sidecar_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent` |
+| `cons-001-gossip-finalized-row-panics.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored` |
+| `cons-001-gossip-unreadable-chain-held-for-its-parent.patch` | CONS-001 | KILLED | 138 | 3 | `beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored` |
+| `cons-001-gossip-vote-block-row-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::gossip::tests::a_vote_for_a_block_that_does_not_read_back_is_ignored` |
+| `cons-001-gossip-vote-finalized-row-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::gossip::tests::a_block_over_a_finalized_chain_that_does_not_read_back_is_ignored` |
+| `cons-001-head-block-index-panics.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_head_computation_over_a_damaged_row_fails_without_a_panic` |
+| `cons-001-head-repair-ancestor-panics.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::damaged_rows::a_head_repair_over_a_damaged_block_row_is_an_error` |
+| `cons-001-head-repair-recorded-head-panics.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_whose_walks_meet_a_damaged_block_row_writes_nothing` |
+| `cons-001-header-row-not-hashed.patch` | CONS-001 | KILLED | 138 | 3 | `store::tests::damaged_rows::a_header_that_is_not_its_blocks_is_corrupt` |
+| `cons-001-held-aggregates-block-index-panics.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_head_computation_over_a_damaged_row_fails_without_a_panic` |
+| `cons-001-import-checkpoint-moves-at-its-own-epoch.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::an_import_moves_its_checkpoints_as_its_steps_would_one_by_one` |
+| `cons-001-import-checkpoints-in-a-second-batch.patch` | CONS-001 | KILLED | 138 | 6 | `store::tests::one_batch::an_imported_block_is_written_in_one_batch_with_its_checkpoints` |
+| `cons-001-import-head-row-not-read-first.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::a_metadata_row_that_does_not_read_fails_the_head_and_the_import` |
+| `cons-001-import-refused-once-its-block-is-stored.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::a_refused_import_leaves_no_block_behind` |
+| `cons-001-import-without-its-header-row.patch` | CONS-001 | KILLED | 138 | 5 | `store::tests::one_batch::an_imported_block_is_written_in_one_batch_with_its_checkpoints` |
+| `cons-001-lean-block-in-the-live-window-panics.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_over_a_lean_row_writes_nothing` |
+| `cons-001-lean-block-row-decodes.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::damaged_rows::a_lean_row_in_a_beacon_directory_is_corrupt` |
+| `cons-001-lean-state-row-decodes.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_over_a_lean_row_writes_nothing` |
+| `cons-001-live-chain-failed-read-skipped.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::a_live_chain_row_that_does_not_read_fails_the_scan` |
+| `cons-001-live-chain-loop-taken.patch` | CONS-001 | KILLED | 138 | 4 | `store::tests::damaged_rows::a_live_chain_row_that_is_not_above_its_parent_fails_the_index` |
+| `cons-001-missing-header-row-read-as-no-block.patch` | CONS-001 | KILLED | 138 | 3 | `store::tests::damaged_rows::a_block_stored_under_anothers_root_does_not_verify` |
+| `cons-001-open-anchor-slot-panics.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_that_cannot_open_its_directory_writes_nothing` |
+| `cons-001-open-config-panics.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::damaged_rows::a_damaged_metadata_row_fails_the_open` |
+| `cons-001-open-first-read-panics.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_that_cannot_open_its_directory_writes_nothing` |
+| `cons-001-open-lost-config-read-as-new.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_that_cannot_open_its_directory_writes_nothing` |
+| `cons-001-optimistic-marker-in-a-second-batch.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::one_batch::an_optimistic_import_is_marked_in_the_batch_that_stores_it` |
+| `cons-001-optimistic-marker-in-memory-alone.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::an_optimistic_import_reaches_the_store_in_one_batch` |
+| `cons-001-optimistic-marker-over-a-verdict.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::one_batch::an_optimistic_import_is_marked_in_the_batch_that_stores_it` |
+| `cons-001-payload-status-panics.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::a_payload_question_about_a_damaged_block_is_an_error` |
+| `cons-001-period-ends-an-epoch-early.patch` | CONS-001 | KILLED | 138 | 4 | `beacon::weak_subjectivity::tests::the_period_ends_at_the_state_epoch_plus_the_period` |
+| `cons-001-phase0-period-takes-the-smaller-term.patch` | CONS-001 | KILLED | 138 | 5 | `beacon::weak_subjectivity::tests::the_phase0_churn_branch_takes_the_larger_of_churn_and_top_ups` |
+| `cons-001-pinned-resume-takes-an-advanced-anchor-state.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_whose_state_is_past_its_blocks_slot_writes_nothing` |
+| `cons-001-post-state-root-not-computed.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block` |
+| `cons-001-published-block-finalized-row-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::blinded_blocks::tests::a_finalized_chain_that_does_not_read_back_is_an_internal_error` |
+| `cons-001-published-block-over-an-unreadable-chain-held.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::gossip::block::tests::a_block_over_a_chain_that_does_not_read_back_is_not_held_for_its_parent` |
+| `cons-001-published-block-parent-row-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::blinded_blocks::tests::a_parent_that_does_not_read_back_is_an_internal_error` |
+| `cons-001-resume-ancestry-not-judged.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::tests::a_resumed_directory_must_lead_to_an_indexed_checkpoint` |
+| `cons-001-resume-anchor-recorded-past-its-state-taken.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain` |
+| `cons-001-resume-any-state-may-be-past-its-block.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_resume_whose_state_is_past_its_blocks_slot_writes_nothing` |
+| `cons-001-resume-block-index-read-only-when-pinned.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_resume_the_node_could_not_run_on_writes_nothing` |
+| `cons-001-resume-chain-not-walked-to-a-recorded-anchor.patch` | CONS-001 | KILLED | 138 | 5 | `checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain` |
+| `cons-001-resume-checkpoint-epoch-not-checked.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_whose_checkpoint_epoch_has_no_first_slot_writes_nothing` |
+| `cons-001-resume-checkpoints-off-a-finalized-pins-chain-taken.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused` |
+| `cons-001-resume-checkpoints-off-the-finalized-chain-taken.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused` |
+| `cons-001-resume-committed-in-two-batches.patch` | CONS-001 | KILLED | 138 | 5 | `store::tests::beacon_api_index::a_resume_is_committed_in_one_batch_or_not_at_all` |
+| `cons-001-resume-config-written-before-the-verdict.patch` | CONS-001 | KILLED | 138 | 19 | `tests::a_refused_held_resume_writes_neither_its_head_repair_nor_its_config` |
+| `cons-001-resume-custody-rows-not-read-back.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_resume_the_node_could_not_run_on_writes_nothing` |
+| `cons-001-resume-finalized-past-another-block-taken.patch` | CONS-001 | KILLED | 138 | 5 | `checkpoint_sync::tests::a_resumed_directory_confirms_the_checkpoint_on_its_finalized_chain` |
+| `cons-001-resume-head-linked-by-the-index-alone-taken.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_held_resume_refuses_a_head_its_index_alone_puts_on_the_finalized_chain` |
+| `cons-001-resume-head-off-the-checkpoint-taken.patch` | CONS-001 | KILLED | 138 | 13 | `checkpoint_sync::tests::a_resumed_directory_holds_an_unfinalized_checkpoint_it_does_not_contradict` |
+| `cons-001-resume-headers-not-written.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_pinned_resume_writes_the_headers_an_older_build_did_not` |
+| `cons-001-resume-impossible-balances-taken.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_resume_whose_state_is_not_its_blocks_writes_nothing` |
+| `cons-001-resume-index-taken-over-its-blocks.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::tests::an_index_that_disagrees_with_its_blocks_is_unconfirmed` |
+| `cons-001-resume-justified-state-not-read-back.patch` | CONS-001 | KILLED | 138 | 3 | `tests::a_resume_the_node_could_not_run_on_writes_nothing` |
+| `cons-001-resume-metadata-not-read-back.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_whose_clock_or_checkpoints_do_not_read_writes_nothing` |
+| `cons-001-resume-misplaced-block-taken.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_over_a_misplaced_block_writes_nothing` |
+| `cons-001-resume-recorded-anchor-taken-on-its-word.patch` | CONS-001 | KILLED | 138 | 1 | `checkpoint_sync::tests::a_recorded_anchor_must_be_on_the_finalized_chain` |
+| `cons-001-resume-repair-keeps-settled-ancestry.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice` |
+| `cons-001-resume-skipped-boundary-anchor-taken.patch` | CONS-001 | KILLED | 138 | 5 | `checkpoint_sync::tests::a_directory_synced_from_a_skipped_boundary_is_refused_under_a_checkpoint` |
+| `cons-001-resume-state-of-another-block-taken.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_whose_state_is_not_its_blocks_writes_nothing` |
+| `cons-001-resume-unrealized-checkpoints-not-judged.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::a_resumed_directory_holds_an_unfinalized_checkpoint_it_does_not_contradict` |
+| `cons-001-resume-unrealized-finalized-not-held-to-finality.patch` | CONS-001 | KILLED | 138 | 2 | `checkpoint_sync::tests::fork_choice_checkpoints_off_the_finalized_chain_are_refused` |
+| `cons-001-resumed-head-block-not-hashed.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_resume_over_a_misplaced_block_writes_nothing` |
+| `cons-001-stale-pinned-directory-synced-over.patch` | CONS-001 | KILLED | 138 | 1 | `tests::a_stale_directory_under_a_checkpoint_resumes_beside_a_provider` |
+| `cons-001-startup-custody-panics.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::tests::startup_custody_over_a_damaged_row_is_an_error` |
+| `cons-001-state-before-its-blocks-slot-taken.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_state_is_verified_against_the_root_of_its_block` |
+| `cons-001-state-past-its-blocks-slot-taken.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_whose_state_is_past_its_blocks_slot_writes_nothing` |
+| `cons-001-state-writer-base-panics.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::damaged_rows::a_state_whose_base_does_not_read_is_stored_whole` |
+| `cons-001-stateless-blocks-beside-the-head-kept.patch` | CONS-001 | KILLED | 138 | 2 | `tests::a_resume_recovers_from_a_child_whose_state_was_never_stored` |
+| `cons-001-stateless-justified-block-dropped.patch` | CONS-001 | KILLED | 138 | 1 | `store::tests::damaged_rows::blocks_the_state_writer_never_got_to_leave_fork_choice` |
+| `cons-001-store-clock-panics.patch` | CONS-001 | KILLED | 138 | 2 | `store::tests::damaged_rows::a_damaged_fork_choice_row_is_an_error_to_its_reader` |
+| `cons-001-store-unrealized-checkpoint-panics.patch` | CONS-001 | KILLED | 138 | 4 | `tests::a_resume_whose_clock_or_checkpoints_do_not_read_writes_nothing` |
+| `cons-001-total-balance-saturates.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::fork_choice::tests::a_total_balance_past_u64_is_an_error` |
+| `cons-001-total-balance-wraps.patch` | CONS-001 | KILLED | 138 | 1 | `beacon::weak_subjectivity::tests::a_period_that_cannot_be_computed_is_an_error` |
+| `cons-001-truncated-state-diff-panics.patch` | CONS-001 | KILLED | 138 | 7 | `beacon_state_delta::tests::a_frame_shorter_than_its_header_does_not_unframe` |
+| `cons-001-unstored-envelope-accepted-in-silence.patch` | CONS-001 | KILLED | 138 | 2 | `beacon::fork_choice::tests::an_envelope_whose_block_does_not_read_back_is_not_accepted` |
+| `cons-001-unstored-envelope-taken-for-verified.patch` | CONS-001 | KILLED | 138 | 1 | `beacon_envelope::tests::an_envelope_that_cannot_be_stored_leaves_nothing_behind` |
+
+`CONS-001`'s 138 tests are in five test binaries:
+42 in `ethlambda-state-transition`'s library, 27 in `ethlambda-storage`'s, 2 in
+`ethlambda-blockchain`'s, 2 in `ethlambda-rpc`'s and 65 in the `ethlambda` binary.
+
+The changed crates' own tests, the specification's vectors and the format and
+lint checks, run apart from `verify.sh` at `dd9908b6`, each exit 0:
+
+- `cargo test --locked --profile release-fast` on `ethlambda-storage`,
+  `ethlambda-state-transition`, `ethlambda-blockchain`, `ethlambda-p2p`,
+  `ethlambda-rpc`, `ethlambda-validator` and `ethlambda`, unit and integration
+  tests: 5,668 passed, 0 failed, 88 ignored. By unit test binary (passed, ignored):
+  storage 442 and 2, state transition 960 and 19, blockchain 549 and 54,
+  p2p 1,031 and 2, rpc 1,063 and 4, validator 1,164 and 2, the binary 439 and 5.
+- The other crates of the workspace: 609 passed, 0 failed, 23 ignored.
+- `cargo test --locked --profile release-fast -p ethlambda-state-transition
+  --features preset-minimal --lib`: 960 passed, 0 failed, 19 ignored.
+- The `beacon_spec_tests` runner over the consensus-specs v1.7.1 vectors:
+  54,238 cases passed, 0 failed and 2,046 ignored in the minimal preset,
+  7,928, 0 and 752 in mainnet's. With them, as
+  `make test-beacon` runs them: 18 light client collection cases, and the unit
+  tests of `ethlambda-blockchain` (603 passed, 0 ignored) and
+  `ethlambda-state-transition` (975 and 4) with those that import the
+  vectors' own blocks.
+- `cargo test --locked --manifest-path fuzz/Cargo.toml --profile release-fast
+  --test corpus_replay`: 10 passed, 0 failed. `fuzz/` builds with no
+  warning.
+- `cargo fmt --all -- --check`, `make check-cargo-lock`,
+  `cargo check --locked -p ethlambda`, `./soundness/verify.sh --structural`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings` and
+  `cargo clippy --locked --profile release-fast -p ethlambda-state-transition
+  --features beacon-spec-tests --all-targets -- -D warnings`.
+
 ## S1, S2 — four invariants enforced together
 
 `DA-004` (S1), `EVENT-001`, `STORE-003` and `SYNC-002` (S2) are described one by
