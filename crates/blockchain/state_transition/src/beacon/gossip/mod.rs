@@ -416,6 +416,9 @@ pub enum RejectReason {
     /// attestations or attester slashings carry more in total than it may
     /// (EIP-8558).
     TooManySignatures,
+    /// An attestation or attester slashing in a PQ block does not carry one
+    /// signature for each attester it names (EIP-8558).
+    WrongSignatureCount,
     /// A block subject to EIP-8560 (its slot's epoch at or after
     /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar) whose body carries an attester slashing.
     AttesterSlashingsDisabled,
@@ -481,6 +484,7 @@ impl RejectReason {
             Self::SubcommitteeIndex => "subcommittee_index",
             Self::PrePqSlot => "pre_pq_slot",
             Self::TooManySignatures => "too_many_signatures",
+            Self::WrongSignatureCount => "wrong_signature_count",
             Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }

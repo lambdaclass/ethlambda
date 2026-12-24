@@ -492,7 +492,7 @@ const _: () = assert!(XMSS_LEAF_INDEX_SIZE * 8 == 32 && XMSS_KEY_LEAVES == 1 << 
 const _: () = assert!(VRF_PROOF_SIZE == 1320);
 
 // ---------------------------------------------------------------------------
-// PQ (EIP-8148, EIP-8390, EIP-8530, EIP-8531, EIP-8558)
+// PQ (EIP-8148, EIP-8390, EIP-8530, EIP-8558)
 // ---------------------------------------------------------------------------
 
 /// Reward share for a timely source vote at PQ, out of [`WEIGHT_DENOMINATOR`]:
@@ -533,13 +533,6 @@ pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
 /// legacy validator deposit is for.
 pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 
-/// The first byte identifying an execution layer request as a voluntary exit
-/// request (Izar, EIP-8531).
-pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x07;
-/// The first byte identifying an execution layer request as a set-sweep-
-/// threshold request (Izar, EIP-8148).
-pub const SWEEP_THRESHOLD_REQUEST_TYPE: u8 = 0x08;
-
 /// The [`Validator`](super::containers::pq::Validator) record's `version`
 /// (Izar): every record the specification builds has version 0.
 pub const VALIDATOR_RECORD_VERSION: u8 = 0;
@@ -569,14 +562,6 @@ mod tests {
         assert_eq!(
             TIMELY_SOURCE_WEIGHT_IZAR + TIMELY_HEAD_WEIGHT_IZAR,
             TIMELY_SOURCE_WEIGHT + TIMELY_HEAD_WEIGHT + SYNC_REWARD_WEIGHT
-        );
-    }
-
-    #[test]
-    fn pq_request_types_follow_heze_s() {
-        assert_eq!(
-            [VOLUNTARY_EXIT_REQUEST_TYPE, SWEEP_THRESHOLD_REQUEST_TYPE],
-            [BUILDER_PQ_REGISTRATION_REQUEST_TYPE + 1, 0x08]
         );
     }
 

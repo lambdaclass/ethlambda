@@ -53,8 +53,8 @@ fn beacon_snapshot_interval() -> u64 {
 /// [`ForkName::Pq`] is the specification's Izar, which follows heze:
 /// post-quantum signatures (leanXMSS keys and VRF RANDAO reveals, EIP-8530)
 /// with no aggregation (EIP-8558's attesting sets of a core and an orbit),
-/// no sync committee (EIP-8390) and execution-layer voluntary exits
-/// (EIP-8531). Only the variant keeps the name
+/// no sync committee (EIP-8390) and no voluntary exits (a validator exits with
+/// a withdrawal request). Only the variant keeps the name
 /// of the separate fork it was until consensus-specs #6044 merged that fork
 /// into Izar: outside this process it is `izar` ([`ForkName::as_str`]), and
 /// storage knows it by its [`ForkName::selector`].
@@ -75,8 +75,7 @@ pub enum ForkName {
     Heze,
     /// Izar (`izar` on the wire): heze with leanXMSS signatures and VRF RANDAO reveals in place of
     /// BLS (EIP-8530), unaggregated attestations from a core and an orbit
-    /// (EIP-8558), no sync committee (EIP-8390) and execution-layer voluntary
-    /// exits (EIP-8531).
+    /// (EIP-8558), no sync committee (EIP-8390) and no voluntary exits.
     Pq,
     /// The Lean consensus protocol, which this repository implements alongside
     /// the Beacon Chain. Not a Beacon Chain fork, and not in [`ForkName::ALL`].

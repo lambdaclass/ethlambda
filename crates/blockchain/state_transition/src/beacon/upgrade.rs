@@ -3339,9 +3339,8 @@ mod tests {
     }
 
     /// The first PQ block on a full heze parent verifies the parent's requests
-    /// against heze's container, the one its bid committed to; heze's
-    /// registration requests are not processed, and an exit or sweep threshold
-    /// request, which heze had no field for, is refused.
+    /// against its bid like any other parent's, and heze's registration requests
+    /// are not processed.
     #[test]
     fn the_first_pq_block_takes_a_full_heze_parents_requests() {
         let config = pq_config();
@@ -3386,7 +3385,7 @@ mod tests {
             .map(|()| state)
         };
 
-        let applied = process(pq::ExecutionRequests::from(requests.clone())).unwrap();
+        let applied = process(requests).unwrap();
         let BeaconState::Pq(inner) = &applied else {
             panic!("a PQ state")
         };
@@ -3398,34 +3397,10 @@ mod tests {
             before.validators.clone()
         });
 
-        let mut with_exit = pq::ExecutionRequests::from(requests.clone());
-        with_exit
-            .voluntary_exits
-            .push(pq::VoluntaryExitRequest {
-                pubkey: XmssPubkey([1; 40]),
-            })
-            .unwrap();
-        assert!(matches!(
-            process(with_exit),
-            Err(Error::SpecAssert(
-                "process_parent_execution_payload: len(requests.voluntary_exits) == 0"
-            ))
-        ));
-        let mut with_threshold = pq::ExecutionRequests::from(requests);
-        with_threshold
-            .sweep_thresholds
-            .push(pq::SetSweepThresholdRequest::default())
-            .unwrap();
-        assert!(matches!(
-            process(with_threshold),
-            Err(Error::SpecAssert(
-                "process_parent_execution_payload: len(requests.sweep_thresholds) == 0"
-            ))
-        ));
         assert!(matches!(
             process(pq::ExecutionRequests::default()),
             Err(Error::SpecAssert(
-                "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root"
+                "process_parent_execution_payload: hash_tree_root(requests) == parent_bid.execution_requests_root"
             ))
         ));
     }

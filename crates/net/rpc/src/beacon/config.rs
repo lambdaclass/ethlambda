@@ -268,8 +268,6 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
                 MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
                 MAX_ATTESTER_SLASHINGS_IZAR,
-                MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
-                MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
             )
         };
     }
@@ -312,8 +310,6 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_EXIT_REQUEST_TYPE,
         VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
         BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
-        VOLUNTARY_EXIT_REQUEST_TYPE,
-        SWEEP_THRESHOLD_REQUEST_TYPE,
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,

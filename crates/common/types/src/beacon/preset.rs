@@ -622,7 +622,7 @@ pub mod mainnet {
             + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 
     // ================================================================
-    // Izar (EIP-8148, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
+    // Izar (EIP-8148, EIP-8530, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
@@ -666,16 +666,6 @@ pub mod mainnet {
     /// one validator each, two signatures apiece, to fill
     /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`].
     pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 64;
-
-    // --- Execution ---
-
-    /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
-    /// with this `LIMIT`).
-    pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
-
-    /// Bounds `ExecutionRequests.sweep_thresholds` (`SweepThresholdRequests`,
-    /// with this `LIMIT`; Izar, EIP-8148).
-    pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64 = 16;
 
     /// The most a validator's effective balance, and its sweep threshold, may
     /// reach from Izar on (EIP-8561): 8,192 ETH.
@@ -1232,7 +1222,7 @@ pub mod minimal {
             + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 
     // ================================================================
-    // Izar (EIP-8148, EIP-8530, EIP-8531, EIP-8558, EIP-8561)
+    // Izar (EIP-8148, EIP-8530, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
@@ -1276,16 +1266,6 @@ pub mod minimal {
     /// one validator each, two signatures apiece, to fill
     /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`]. `[customized]`.
     pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 32;
-
-    // --- Execution ---
-
-    /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
-    /// with this `LIMIT`).
-    pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
-
-    /// Bounds `ExecutionRequests.sweep_thresholds` (`SweepThresholdRequests`,
-    /// with this `LIMIT`; Izar, EIP-8148).
-    pub const MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64 = 16;
 
     /// The most a validator's effective balance, and its sweep threshold, may
     /// reach from Izar on (EIP-8561): 8,192 ETH.
@@ -1584,8 +1564,6 @@ shared! {
     ATTESTING_SET_EPOCHS: usize,
     ATTESTING_SET_LIMIT: usize,
     MAX_ATTESTATIONS_IZAR: usize,
-    MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64,
-    MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD: u64,
     MAX_EFFECTIVE_BALANCE_IZAR: u64,
 }
 
@@ -2268,8 +2246,7 @@ mod tests {
         in_both!(u64:
             MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
             MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
-            MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
-            MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD, MAX_EFFECTIVE_BALANCE_IZAR,
+            MAX_EFFECTIVE_BALANCE_IZAR,
         );
     }
 
@@ -2309,20 +2286,12 @@ mod tests {
             ),
             (64, 32)
         );
-        assert_eq!(mainnet::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, 16);
         assert_eq!(
             (
                 mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
                 minimal::MAX_EFFECTIVE_BALANCE_IZAR
             ),
             (8_192_000_000_000, 8_192_000_000_000)
-        );
-        assert_eq!(
-            (
-                mainnet::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD,
-                minimal::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD
-            ),
-            (16, 16)
         );
         // 2**13 ETH, four times electra's.
         assert_eq!(

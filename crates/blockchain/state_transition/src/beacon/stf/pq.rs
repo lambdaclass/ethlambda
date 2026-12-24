@@ -14,15 +14,13 @@
 //!   its attester slashings') are bounded before any operation runs
 //!   ([`has_valid_signature_counts`]), and its orbit attesters after the
 //!   attestations; voluntary exits, BLS-to-execution changes and payload
-//!   attestations left the body. Exits come from the execution layer
-//!   (EIP-8531) and payload timeliness votes reach fork choice from the wire
+//!   attestations left the body. A validator exits with a withdrawal request,
+//!   and payload timeliness votes reach fork choice from the wire
 //!   only.
 //! - **The parent payload's requests** name XMSS keys: a request naming a
 //!   BLS key is ignored (deposits, withdrawals, consolidations) or creates an
-//!   exited record (builder deposits); voluntary exit requests (EIP-8531) and
-//!   sweep threshold requests (EIP-8148) are new, and heze's registration
-//!   requests are no longer processed, even from a full parent before the
-//!   upgrade, whose bid commits to heze's container.
+//!   exited record (builder deposits); heze's registration requests are
+//!   no longer processed, even from a full parent before the upgrade.
 //!
 //! An attester slashing is checked cheapest first: the data, the shape of
 //! both indexed attestations and a slashable validator in their intersection
@@ -50,14 +48,12 @@ use crate::beacon::helpers::gloas::{
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::mutators::{increase_balance, slash_validator};
 use crate::beacon::helpers::pq::{
-    self as pq_helpers, compute_deposit_pubkey, compute_pre_fork_execution_requests_root,
-    get_indexed_attestation, get_orbit_attestation_signature_count, has_valid_signature_counts,
+    self as pq_helpers, compute_deposit_pubkey, get_indexed_attestation,
+    get_orbit_attestation_signature_count, has_valid_signature_counts,
     indexed_attestation_shape_is_valid, indexed_attestation_signatures_are_valid, is_legacy_pubkey,
     is_valid_vrf_proof, pq_state, pq_state_mut, verify_xmss_signed_root,
 };
-use crate::beacon::helpers::predicates::{
-    is_active_validator, is_slashable_attestation_data, is_slashable_validator,
-};
+use crate::beacon::helpers::predicates::{is_slashable_attestation_data, is_slashable_validator};
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     HashTreeRoot as _, ParticipationFlags, Slot, ValidatorIndex, XmssPubkey, XmssSignature,
@@ -203,34 +199,16 @@ pub fn process_parent_execution_payload(
         return Ok(());
     }
 
-    // [Modified in Izar] Izar's epoch, which is PQ's in this build.
-    let izar_fork_epoch = config.izar_fork_epoch.0;
-    let requests_root = if compute_epoch_at_slot(parent_bid.slot) < izar_fork_epoch {
-        // Parent was FULL before the upgrade: its bid commits to heze's type.
-        verify(
-            requests.voluntary_exits.is_empty(),
-            "process_parent_execution_payload: len(requests.voluntary_exits) == 0",
-        )?;
-        verify(
-            requests.sweep_thresholds.is_empty(),
-            "process_parent_execution_payload: len(requests.sweep_thresholds) == 0",
-        )?;
-        compute_pre_fork_execution_requests_root(requests)?
-    } else {
-        requests.hash_tree_root()
-    };
-
     // Parent was FULL: verify the bid commitment and apply the payload.
     verify(
-        requests_root == parent_bid.execution_requests_root,
-        "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root",
+        requests.hash_tree_root() == parent_bid.execution_requests_root,
+        "process_parent_execution_payload: hash_tree_root(requests) == parent_bid.execution_requests_root",
     )?;
     apply_parent_execution_payload(state, requests, config, active_balances, pubkey_indices)
 }
 
 /// `apply_parent_execution_payload` (modified in PQ): the builder payment
-/// settled first, then gloas's five request lists under PQ's rules, the
-/// voluntary exit requests and the sweep threshold requests. Heze's
+/// settled first, then gloas's five request lists under PQ's rules. Heze's
 /// registration requests are not processed.
 ///
 /// Called by [`process_parent_execution_payload`] during block processing,
@@ -265,84 +243,8 @@ pub fn apply_parent_execution_payload(
     }
     // [Modified in PQ:EIP8530] Heze's registration requests are no longer
     // processed.
-    // [New in PQ:EIP8531]
-    for request in requests.voluntary_exits.iter() {
-        process_voluntary_exit_request(state, request, config, active_balances)?;
-    }
-    // [New in Izar:EIP8148]
-    for request in requests.sweep_thresholds.iter() {
-        process_set_sweep_threshold_request(state, request)?;
-    }
 
     mark_parent_payload_available(state, &parent_bid, parent_slot)
-}
-
-/// `get_execution_requests_list` (modified in Izar): heze's seven request
-/// types, then the voluntary exits and the sweep-threshold requests, each
-/// non-empty list as its type byte followed by its SSZ encoding.
-pub fn get_execution_requests_list(requests: &pq::ExecutionRequests) -> Vec<Vec<u8>> {
-    use libssz::SszEncode as _;
-
-    let typed: [(u8, bool, Vec<u8>); 9] = [
-        (
-            constants::DEPOSIT_REQUEST_TYPE,
-            requests.deposits.is_empty(),
-            requests.deposits.to_ssz(),
-        ),
-        (
-            constants::WITHDRAWAL_REQUEST_TYPE,
-            requests.withdrawals.is_empty(),
-            requests.withdrawals.to_ssz(),
-        ),
-        (
-            constants::CONSOLIDATION_REQUEST_TYPE,
-            requests.consolidations.is_empty(),
-            requests.consolidations.to_ssz(),
-        ),
-        (
-            constants::BUILDER_DEPOSIT_REQUEST_TYPE,
-            requests.builder_deposits.is_empty(),
-            requests.builder_deposits.to_ssz(),
-        ),
-        (
-            constants::BUILDER_EXIT_REQUEST_TYPE,
-            requests.builder_exits.is_empty(),
-            requests.builder_exits.to_ssz(),
-        ),
-        (
-            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
-            requests.validator_pq_registrations.is_empty(),
-            requests.validator_pq_registrations.to_ssz(),
-        ),
-        (
-            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
-            requests.builder_pq_registrations.is_empty(),
-            requests.builder_pq_registrations.to_ssz(),
-        ),
-        // [New in PQ:EIP8531]
-        (
-            constants::VOLUNTARY_EXIT_REQUEST_TYPE,
-            requests.voluntary_exits.is_empty(),
-            requests.voluntary_exits.to_ssz(),
-        ),
-        // [New in Izar:EIP8148]
-        (
-            constants::SWEEP_THRESHOLD_REQUEST_TYPE,
-            requests.sweep_thresholds.is_empty(),
-            requests.sweep_thresholds.to_ssz(),
-        ),
-    ];
-
-    typed
-        .into_iter()
-        .filter(|(_, is_empty, _)| !is_empty)
-        .map(|(request_type, _, encoded)| {
-            let mut element = Vec::with_capacity(1 + encoded.len());
-            element.push(request_type);
-            element.extend_from_slice(&encoded);
-            element
-        })
-        .collect()
 }
 
 /// `verify_execution_payload_envelope_signature` (modified in PQ): the
@@ -527,15 +429,6 @@ fn builder_index_of(state: &BeaconState, pubkey: &XmssPubkey) -> Result<Option<u
         .map(|index| index as u64))
 }
 
-/// The index of the validator holding `pubkey`, the first one if several do.
-fn validator_index_of(state: &BeaconState, pubkey: &XmssPubkey) -> Option<ValidatorIndex> {
-    let form = pubkey.to_request_key();
-    state
-        .iter_validators()
-        .position(|validator| validator.pubkey == form)
-        .map(|index| index as ValidatorIndex)
-}
-
 /// `process_builder_exit_request` (modified in Izar): a request naming a BLS
 /// key is ignored (consensus-specs #6020); otherwise its key is read as
 /// `XMSSPubkey(pubkey[8:])`, and the builder holding it exits if it is
@@ -577,91 +470,6 @@ pub fn process_builder_exit_request(
         builder_index,
         config,
     )
-}
-
-/// `process_voluntary_exit_request` (new in PQ, EIP-8531): starts the exit of
-/// the validator holding the request's key, if it is active, not exiting,
-/// past `SHARD_COMMITTEE_PERIOD` and owes no pending withdrawal. The system
-/// contract checked the request is signed by the key before emitting it.
-pub fn process_voluntary_exit_request(
-    state: &mut BeaconState,
-    request: &pq::VoluntaryExitRequest,
-    config: &Config,
-    active_balances: &ActiveBalanceCache,
-) -> Result<()> {
-    let Some(index) = validator_index_of(state, &request.pubkey) else {
-        return Ok(());
-    };
-    let current_epoch = get_current_epoch(state);
-    let validator = state.validator(index)?;
-    if !is_active_validator(validator, current_epoch) {
-        return Ok(());
-    }
-    if validator.exit_epoch != constants::FAR_FUTURE_EPOCH {
-        return Ok(());
-    }
-    let eligible_epoch = validator
-        .activation_epoch
-        .checked_add(config.shard_committee_period)
-        .ok_or(Error::ArithmeticOverflow(
-            "process_voluntary_exit_request: activation_epoch + SHARD_COMMITTEE_PERIOD",
-        ))?;
-    if current_epoch < eligible_epoch {
-        return Ok(());
-    }
-    if crate::beacon::helpers::electra::get_pending_balance_to_withdraw(state, index)? != 0 {
-        return Ok(());
-    }
-    crate::beacon::helpers::electra::initiate_validator_exit(
-        state,
-        index,
-        config,
-        Some(active_balances),
-    )
-}
-
-/// `process_set_sweep_threshold_request` (new in Izar, EIP-8148): sets the
-/// sweep threshold of the validator holding the request's key, when the
-/// request comes from its execution address, it is not exiting, and the new
-/// threshold differs from its current one, is a whole number of increments
-/// in `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR]`, and is not
-/// below its balance. The system contract checks only the fee.
-pub fn process_set_sweep_threshold_request(
-    state: &mut BeaconState,
-    request: &pq::SetSweepThresholdRequest,
-) -> Result<()> {
-    let Some(index) = validator_index_of(state, &request.validator_pubkey) else {
-        return Ok(());
-    };
-    let validator = state.pq_validator(index)?;
-    if validator.execution_address() != request.source_address {
-        return Ok(());
-    }
-    if validator.record().exit_epoch != constants::FAR_FUTURE_EPOCH {
-        return Ok(());
-    }
-    if validator.max_effective_balance() == request.threshold {
-        return Ok(());
-    }
-    if request.threshold < state.balance(index)? {
-        return Ok(());
-    }
-    if !request
-        .threshold
-        .is_multiple_of(preset::EFFECTIVE_BALANCE_INCREMENT)
-    {
-        return Ok(());
-    }
-    if request.threshold < preset::MIN_ACTIVATION_BALANCE {
-        return Ok(());
-    }
-    if request.threshold > preset::MAX_EFFECTIVE_BALANCE_IZAR {
-        return Ok(());
-    }
-    state
-        .pq_validator_mut(index)?
-        .set_max_effective_balance(request.threshold);
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1825,77 +1633,6 @@ mod tests {
         let mut config = Config::minimal();
         config.shard_committee_period = 0;
         (state, config)
-    }
-
-    fn sweep_request(index: ValidatorIndex, threshold: Gwei) -> pq::SetSweepThresholdRequest {
-        pq::SetSweepThresholdRequest {
-            source_address: izar_address(index),
-            validator_pubkey: xmss_pubkey_for(index as usize),
-            threshold,
-        }
-    }
-
-    #[test]
-    fn a_sweep_threshold_request_from_the_validators_address_sets_it() {
-        let (mut state, _) = izar_request_state(4);
-        assert_eq!(
-            state.pq_validator(1).unwrap().max_effective_balance(),
-            32 * ETH
-        );
-        process_set_sweep_threshold_request(&mut state, &sweep_request(1, 2048 * ETH)).unwrap();
-        assert_eq!(
-            state.pq_validator(1).unwrap().max_effective_balance(),
-            2048 * ETH
-        );
-        let maximum = preset::MAX_EFFECTIVE_BALANCE_IZAR;
-        process_set_sweep_threshold_request(&mut state, &sweep_request(1, maximum)).unwrap();
-        assert_eq!(
-            state.pq_validator(1).unwrap().max_effective_balance(),
-            maximum
-        );
-        // Back down, to the balance itself.
-        process_set_sweep_threshold_request(&mut state, &sweep_request(1, 32 * ETH)).unwrap();
-        assert_eq!(
-            state.pq_validator(1).unwrap().max_effective_balance(),
-            32 * ETH
-        );
-    }
-
-    #[test]
-    fn a_sweep_threshold_request_the_specification_refuses_changes_nothing() {
-        type Setup = fn(&mut BeaconState, &mut pq::SetSweepThresholdRequest);
-        let cases: [(&str, Setup); 7] = [
-            ("another address", |_, request| {
-                request.source_address = izar_address(2)
-            }),
-            ("an unknown key", |_, request| {
-                request.validator_pubkey = xmss_pubkey_for(99)
-            }),
-            ("an exiting validator", |state, _| {
-                state.pq_validator_mut(1).unwrap().record_mut().exit_epoch = 9;
-            }),
-            ("below the balance", |state, _| {
-                *state.balance_mut(1).unwrap() = 100 * ETH;
-            }),
-            ("not a whole increment", |_, request| {
-                request.threshold = 64 * ETH + 1
-            }),
-            ("below the activation balance", |state, request| {
-                *state.balance_mut(1).unwrap() = 16 * ETH;
-                request.threshold = 31 * ETH;
-            }),
-            ("above the Izar maximum", |_, request| {
-                request.threshold = preset::MAX_EFFECTIVE_BALANCE_IZAR + ETH
-            }),
-        ];
-        for (case, setup) in cases {
-            let (mut state, _) = izar_request_state(4);
-            let mut request = sweep_request(1, 64 * ETH);
-            setup(&mut state, &mut request);
-            let before = state.clone();
-            process_set_sweep_threshold_request(&mut state, &request).unwrap();
-            assert_eq!(state, before, "{case}");
-        }
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub const SUBSCRIBED_TOPIC_KINDS: [&str; 7] = [
 
 /// Every global topic kind that exists at PQ, in the order they are
 /// subscribed. PQ removes the aggregate topic (nobody aggregates, EIP-8558),
-/// the voluntary exit topic (exits are execution requests, EIP-8531), the BLS
+/// the voluntary exit topic (a validator exits with a withdrawal request), the BLS
 /// change topic (there are no BLS credentials, EIP-8530) and the sync
 /// committee topics (EIP-8390), and keeps the rest with PQ's containers.
 pub const PQ_TOPIC_KINDS: [&str; 7] = [

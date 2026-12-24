@@ -524,7 +524,8 @@ fn rank_votes<'a>(
         let flags = flags_of.entry(data_root).or_insert_with(|| {
             let includable = (target_epoch == current_epoch || target_epoch == previous_epoch)
                 && target_epoch == compute_epoch_at_slot(data.slot)
-                && data.slot + preset::MIN_ATTESTATION_INCLUSION_DELAY <= state.slot();
+                && data.slot + preset::MIN_ATTESTATION_INCLUSION_DELAY <= state.slot()
+                && data.index < 2;
             if !includable {
                 return None;
             }

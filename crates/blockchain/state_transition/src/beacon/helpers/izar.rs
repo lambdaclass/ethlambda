@@ -1,8 +1,8 @@
 //! Izar's validator record rules (consensus-specs `specs/izar/beacon-chain.md`).
 //!
 //! Izar replaces a validator's withdrawal credentials with an execution
-//! address and a maximum effective balance of its own, which the validator
-//! sets through a sweep threshold request (EIP-8148), and raises the
+//! address and a maximum effective balance of its own, which a
+//! deposit names (EIP-8148), and raises the
 //! effective balance ceiling to `MAX_EFFECTIVE_BALANCE_IZAR` (EIP-8561). The
 //! sweep pays out what is above a validator's maximum effective balance, and
 //! nothing to a validator without an execution address.

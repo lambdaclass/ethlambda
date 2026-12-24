@@ -1628,8 +1628,7 @@ pub(crate) mod tests {
 
     /// A PQ chain through the actor: a block signed with leanXMSS, a child on
     /// its payload that is held until the envelope arrives, and the envelope,
-    /// PQ's container, whose sweep threshold request takes effect in the child's
-    /// state. The stored envelope and states are PQ's, and the head is the
+    /// PQ's container, whose deposit request takes effect in the child's state. The stored envelope and states are PQ's, and the head is the
     /// child.
     #[tokio::test]
     async fn a_pq_chain_imports_through_the_actor() {
@@ -1642,21 +1641,14 @@ pub(crate) mod tests {
         let config = chain::config(2 * spe, spe);
         let signers = Signers::new(4 * spe as usize, 64, 2 * spe);
         let anchor = chain::genesis(&signers, &config, &[]);
-        let target = 3;
-        let threshold = 64_000_000_000;
         let mut requests = pq::ExecutionRequests::default();
-        {
-            let validator = anchor.post.pq_validator(target).expect("validator 3");
-            assert_ne!(validator.max_effective_balance(), threshold);
-            requests
-                .sweep_thresholds
-                .push(pq::SetSweepThresholdRequest {
-                    source_address: validator.execution_address(),
-                    validator_pubkey: validator.pubkey(),
-                    threshold,
-                })
-                .unwrap();
-        }
+        requests
+            .deposits
+            .push(electra::DepositRequest {
+                amount: 64_000_000_000,
+                ..Default::default()
+            })
+            .unwrap();
         let (first, envelope) = chain::build_revealed(
             &anchor.post,
             1,
@@ -1711,9 +1703,13 @@ pub(crate) mod tests {
             .unwrap()
             .expect("the child's post-state");
         assert_eq!(post.fork_name(), ForkName::Pq);
+        let BeaconState::Pq(inner) = &*post else {
+            panic!("a PQ state")
+        };
+        assert_eq!(inner.pending_deposits.len(), 1);
         assert_eq!(
-            post.pq_validator(target).unwrap().max_effective_balance(),
-            threshold
+            inner.pending_deposits.iter().next().unwrap().amount,
+            64_000_000_000
         );
         let head = fork_choice::get_head_node(&server.store, &config).expect("head");
         assert_eq!(head.root, child.root);
@@ -2543,8 +2539,12 @@ pub(crate) mod tests {
                 "{columns:?}: the execution client"
             );
 
-            server.redrive_envelopes_awaiting_columns();
-            assert_eq!(fetches(), asks + 1, "{columns:?}: the redrive");
+            // What `redrive_held_columns` then asks peers for.
+            assert_eq!(
+                server.redrive_envelopes_awaiting_columns(),
+                vec![(root(PARENT), vec![3])],
+                "{columns:?}: the redrive"
+            );
         }
     }
 

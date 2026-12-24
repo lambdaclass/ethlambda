@@ -211,10 +211,12 @@ fn fulu_before_kzg(store: &Store, sidecar: &DataColumnSidecar) -> Result<Outcome
     // [IGNORE] The sidecar's slot is outside the parent state's proposer
     // lookahead window (MAY queue). Only once the proofs hold: a sidecar whose
     // proofs fail is a REJECT whatever its slot.
-    Ok(match lookahead_covers(&parent_state, header.slot, &store.config()) {
-        Ok(()) => Outcome::Accept,
-        Err(outcome) => outcome,
-    })
+    Ok(
+        match lookahead_covers(&parent_state, header.slot, &store.config()) {
+            Ok(()) => Outcome::Accept,
+            Err(outcome) => outcome,
+        },
+    )
 }
 
 /// What the chain may do with a sidecar [`chain_checks`] judged.

@@ -899,12 +899,8 @@ fn run(
                 case.ssz("builder_pq_registration_request");
             heze_stf::process_builder_pq_registration_request(state, &request)
         }
-        // New in PQ: the execution layer's voluntary exits (EIP-8531), and the
-        // RANDAO reveal as a VRF proof (EIP-8530), read off a whole block body.
-        "voluntary_exit_request" => {
-            let request: pq::VoluntaryExitRequest = case.ssz("voluntary_exit_request");
-            pq_stf::process_voluntary_exit_request(state, &request, config, &active_balances)
-        }
+        // New in PQ: the RANDAO reveal as a VRF proof (EIP-8530), read off a
+        // whole block body.
         "randao" => {
             let body: pq::BeaconBlockBody = case.ssz("body");
             pq_stf::process_randao(state, &body.randao_reveal, RandaoVerification::Verify)
@@ -992,7 +988,6 @@ fn every_shipped_handler_is_dispatched() -> Result<(), Failed> {
         "validator_pq_registration_request",
         "voluntary_exit",
         "voluntary_exit_churn",
-        "voluntary_exit_request",
         "withdrawal_request",
         "withdrawals",
     ];

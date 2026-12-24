@@ -190,19 +190,6 @@ pub fn vrf_root_of_signature_field(signature: &[u8; 96]) -> VrfRoot {
     VrfRoot(root)
 }
 
-/// `compute_pre_fork_execution_requests_root`: the root of `requests` as
-/// heze's `ExecutionRequests`, which a full parent from before the upgrade
-/// committed to. Refused when `requests` carries a list heze has no field for.
-pub fn compute_pre_fork_execution_requests_root(requests: &pq::ExecutionRequests) -> Result<Root> {
-    requests
-        .to_heze()
-        .map(|heze| heze.hash_tree_root())
-        .ok_or(Error::SpecAssert(
-            "compute_pre_fork_execution_requests_root: a pre-fork parent's requests carry no \
-             voluntary exit or sweep threshold request",
-        ))
-}
-
 // ---------------------------------------------------------------------------
 // Predicates
 // ---------------------------------------------------------------------------
@@ -757,6 +744,22 @@ pub fn has_valid_signature_counts(body: &pq::BeaconBlockBody) -> bool {
     get_attestation_signature_count(body) <= preset::max_attestation_signatures_per_block()
         && get_attester_slashing_signature_count(body)
             <= preset::max_attester_slashing_signatures_per_block()
+}
+
+/// Whether each attestation of `body` has one signature for each set
+/// aggregation bit, and each attester slashing's halves one for each attesting
+/// index. [`has_valid_signature_counts`] counts attesters, not signatures, so
+/// the `beacon_block` topic asks both (consensus-specs #6076).
+pub fn has_one_signature_per_attester(body: &pq::BeaconBlockBody) -> bool {
+    let one_each =
+        |half: &pq::IndexedAttestation| half.signature.len() == half.attesting_indices.len();
+    body.attestations
+        .iter()
+        .all(|attestation| attestation.signature.len() == attestation.aggregation_bits.count_ones())
+        && body
+            .attester_slashings
+            .iter()
+            .all(|slashing| one_each(&slashing.attestation_1) && one_each(&slashing.attestation_2))
 }
 
 /// The validators `attestation` names, from its bits and committees.

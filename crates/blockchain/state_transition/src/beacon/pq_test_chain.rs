@@ -536,7 +536,7 @@ pub fn build_revealed(
     payload.block_hash = compute_execution_block_hash(
         &payload,
         draft.latest_block_header().parent_root,
-        &stf::pq::get_execution_requests_list(requests),
+        &stf::heze::get_execution_requests_list(requests),
     );
     let (block, pre, post) = on(Some(payload.block_hash));
     let proposer = block.proposer_index;

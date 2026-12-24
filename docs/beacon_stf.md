@@ -900,7 +900,7 @@ request types `0x05`/`0x06` in the list.
 ## PQ (Izar)
 
 **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at
-`v1.7.2`; #6044 merged PQ Orbit
+`v1.7.3`; #6044 merged PQ Orbit
 into it, #6056 dropped EIP-8205;
 orb-devnet-1) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
 Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
@@ -1032,8 +1032,8 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   state finalized none of the registrations the upgrade keeps cannot cross it
   (no attesting candidate). The specification raises there; as an FCR balance
   source it confirms nothing ([spec_deviations.md](./spec_deviations.md)).
-- The body has no voluntary exits and no payload attestations: exits are
-  execution requests, and PTC votes reach fork choice only through
+- The body has no voluntary exits and no payload attestations: a validator
+  exits with a withdrawal request, and PTC votes reach fork choice only through
   `on_pq_payload_attestation_message`.
 - Registry records keep a key in its 48-byte form (8 zero bytes, then the
   key). They are built from an `XmssPubkey` only, and encoding one with
@@ -1056,18 +1056,19 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   the subnet counts' `CONFIG_ROWS` keep their `*_pq` storage keys, so no
   `DB_VERSION` bump.
 - Beside EIP-8558 the fork carries EIP-8148 sweep thresholds, EIP-8390 no
-  sync committees, EIP-8530 keys and consolidations applied at the upgrade,
-  EIP-8531, and EIP-8561 `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH. (EIP-8205's
+  sync committees, EIP-8530 keys and consolidations applied at the upgrade, and
+  EIP-8561 `MAX_EFFECTIVE_BALANCE_IZAR` 8,192 ETH. (EIP-8205's
   preregistrations left it in consensus-specs #6056.) Those rules sit inside electra's
   functions behind `fork == ForkName::Pq` (withdrawals and the sweep through
   `helpers/izar.rs`, withdrawal and consolidation requests, effective
-  balances), plus the voluntary exit (`0x07`) and set-sweep-threshold
-  (`0x08`) requests in `stf/pq.rs`.
+  balances). `v1.7.3` removed the voluntary exit (`0x07`) and
+  set-sweep-threshold (`0x08`) requests (#6069), so PQ's `ExecutionRequests`
+  is heze's and a pre-fork parent's bid is checked like any other.
 - The PQ registry element (`pq::Validator`) keeps the shared record in
   memory with `withdrawal_credentials` set to `pq::NO_WITHDRAWAL_CREDENTIALS`
   (`0xff` x 32), beside `version`, `execution_address` and
   `max_effective_balance` (the specification's `sweep_threshold` until
-  #6023, which a sweep threshold request still sets; the JSON field follows
+  #6023; a deposit or the upgrade sets it; the JSON field follows
   the new name); on the wire it is Izar's eleven-field progressive
   `ValidatorRecord`. The credential helpers (`has_*_withdrawal_credential`,
   `withdrawal_address`) `debug_assert` they never see the sentinel; at PQ
@@ -1489,7 +1490,11 @@ preference re-check.
 
 `v1.7.3` starts EIP-8560 at the config key `ATTESTER_SLASHINGS_DISABLED_EPOCH`,
 in fulu or later, instead of at `GLOAS_FORK_EPOCH` (#6072). A network that leaves
-the key out never disables attester slashings.
+the key out never disables attester slashings. For PQ it removes two execution
+requests (#6069), makes `beacon_block` gossip reject a block whose attestations or
+attester slashings do not carry one signature for each attester (#6076,
+`has_one_signature_per_attester`), and spells out the attestation data a proposer
+may include (#6077, `rank_votes`).
 
 `v1.7.1` adds EIP-8560 to gloas (#6043; see
 [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled)),

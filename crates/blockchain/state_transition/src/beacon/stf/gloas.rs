@@ -1159,7 +1159,7 @@ pub fn envelope_execution_requests_list(envelope: &SignedExecutionPayloadEnvelop
             super::heze::get_execution_requests_list(&envelope.message.execution_requests)
         }
         SignedExecutionPayloadEnvelope::Pq(envelope) => {
-            super::pq::get_execution_requests_list(&envelope.message.execution_requests)
+            super::heze::get_execution_requests_list(&envelope.message.execution_requests)
         }
     }
 }

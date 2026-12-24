@@ -311,11 +311,6 @@ async fn the_spec_reports_every_pq_key() {
             "MAX_ATTESTER_SLASHINGS_IZAR",
             preset::max_attester_slashings_izar().to_string(),
         ),
-        ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16".to_string()),
-        (
-            "MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD",
-            "16".to_string(),
-        ),
         ("MAX_EFFECTIVE_BALANCE_IZAR", "8192000000000".to_string()),
         ("TIMELY_SOURCE_WEIGHT_IZAR", "15".to_string()),
         ("TIMELY_HEAD_WEIGHT_IZAR", "15".to_string()),
@@ -324,8 +319,13 @@ async fn the_spec_reports_every_pq_key() {
         assert_eq!(data[key], value, "{key}");
     }
     assert_eq!(data["DOMAIN_ORBIT"], "0x12000000");
-    assert_eq!(data["VOLUNTARY_EXIT_REQUEST_TYPE"], "0x07");
-    assert_eq!(data["SWEEP_THRESHOLD_REQUEST_TYPE"], "0x08");
+    // Removed from Izar in consensus-specs v1.7.3.
+    for removed in [
+        "VOLUNTARY_EXIT_REQUEST_TYPE",
+        "SWEEP_THRESHOLD_REQUEST_TYPE",
+    ] {
+        assert!(data.get(removed).is_none(), "{removed}");
+    }
     assert_eq!(
         config.fork_version(ForkName::Pq),
         config.izar_fork_version.0

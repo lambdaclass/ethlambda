@@ -69,11 +69,10 @@ use ethlambda_types::beacon::{
     },
 };
 
-/// A payload's execution requests as block production carries them: PQ's
-/// container, the widest of the forks'. A gloas or heze payload's requests
-/// convert into it losslessly ([`From`]), and come back out with
-/// [`gloas_requests`] and [`heze_requests`], which fail only for a value
-/// carrying a request its fork has no list for.
+/// A payload's execution requests as block production carries them: heze's
+/// container, which PQ keeps. A gloas payload's requests convert into it
+/// losslessly ([`From`]), and come back out with [`gloas_requests`], which
+/// fails only for a value carrying a request gloas has no list for.
 pub type ProposalRequests = pq::ExecutionRequests;
 
 /// `items` as the bounded list a container field holds. Past the list's
@@ -88,15 +87,8 @@ where
 
 /// `requests` as gloas's container, for a gloas block or envelope.
 fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
-    heze_requests(requests)?.to_gloas().ok_or(Error::SpecAssert(
+    requests.to_gloas().ok_or(Error::SpecAssert(
         "a gloas payload carries no post-quantum registration request",
-    ))
-}
-
-/// `requests` as heze's container, for a heze block or envelope.
-fn heze_requests(requests: &ProposalRequests) -> Result<heze::ExecutionRequests> {
-    requests.to_heze().ok_or(Error::SpecAssert(
-        "a heze payload carries no voluntary exit or sweep threshold request",
     ))
 }
 
@@ -118,7 +110,7 @@ pub fn apply_parent_execution_payload(
         ),
         ForkName::Heze => stf::heze::apply_parent_execution_payload(
             state,
-            &heze_requests(requests)?,
+            requests,
             config,
             active_balances,
             pubkey_indices,
@@ -208,9 +200,8 @@ pub fn gloas_payload_inputs(
 
 /// `get_execution_requests` (gloas `validator.md`, and heze's): the execution
 /// client's EIP-7685 request list into `fork`'s `ExecutionRequests`, as
-/// [`ProposalRequests`]. Gloas has five kinds, heze adds the two post-quantum
-/// registration kinds and PQ the voluntary exits and the sweep thresholds; a
-/// payload's list must not carry a kind its fork does not have.
+/// [`ProposalRequests`]. Gloas has five kinds, and heze adds the two post-quantum
+/// registration kinds, which PQ keeps; a payload's list must not carry a kind its fork does not have.
 ///
 /// The types must be strictly ascending and no element empty, which is
 /// checked rather than trusted, since a list this node accepted would go into
@@ -259,15 +250,6 @@ pub fn parse_gloas_execution_requests(
             }
             constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if has_registrations => {
                 requests.builder_pq_registrations =
-                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
-            }
-            constants::VOLUNTARY_EXIT_REQUEST_TYPE if fork == ForkName::Pq => {
-                requests.voluntary_exits =
-                    libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
-            }
-            // [New in Izar:EIP8148]
-            constants::SWEEP_THRESHOLD_REQUEST_TYPE if fork == ForkName::Pq => {
-                requests.sweep_thresholds =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
             _ => return Err(Error::SpecAssert("a known execution request type")),
@@ -628,7 +610,7 @@ fn assemble_block(
                     parts.payload_attestations,
                     "len(payload_attestations) <= MAX_PAYLOAD_ATTESTATIONS",
                 )?,
-                parent_execution_requests: heze_requests(&parts.parent_execution_requests)?,
+                parent_execution_requests: parts.parent_execution_requests,
             };
             let mut block = heze::BeaconBlock {
                 slot,
@@ -777,7 +759,7 @@ pub fn assemble_gloas_block(
     // The bid commits to the requests as the block's fork's container: the
     // two forks' containers have different roots even when empty.
     let execution_requests_root = match state.fork_name() {
-        ForkName::Heze => heze_requests(&inputs.execution_requests)?.hash_tree_root(),
+        ForkName::Heze => inputs.execution_requests.hash_tree_root(),
         _ => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
     };
     let bid = ExecutionPayloadBid {
@@ -826,7 +808,7 @@ pub fn assemble_gloas_block(
         ProposedBlock::Heze(_) => {
             containers::ExecutionPayloadEnvelope::Heze(heze::ExecutionPayloadEnvelope {
                 payload: inputs.execution_payload,
-                execution_requests: heze_requests(&inputs.execution_requests)?,
+                execution_requests: inputs.execution_requests,
                 builder_index: constants::BUILDER_INDEX_SELF_BUILD,
                 beacon_block_root,
                 parent_beacon_block_root,
@@ -1743,7 +1725,7 @@ mod gloas_block_production_tests {
                 .unwrap(),
             ..Default::default()
         };
-        let list = stf::pq::get_execution_requests_list(&requests);
+        let list = stf::heze::get_execution_requests_list(&requests);
         assert_eq!(list.len(), 3);
         assert_eq!(
             parse_gloas_execution_requests(ForkName::Heze, &list).unwrap(),
@@ -1752,42 +1734,25 @@ mod gloas_block_production_tests {
         assert!(parse_gloas_execution_requests(ForkName::Gloas, &list).is_err());
     }
 
-    /// PQ's list ends in the voluntary exits and the sweep thresholds, which no
-    /// heze payload's list may carry.
+    /// PQ keeps heze's list. The two kinds Izar had before consensus-specs
+    /// v1.7.3 (0x07 and 0x08) are unknown again.
     #[test]
-    fn a_pq_request_list_round_trips_and_heze_refuses_its_kinds() {
-        let mut requests = ProposalRequests::default();
-        requests
-            .builder_pq_registrations
-            .push(heze::BuilderPqRegistrationRequest::default())
-            .unwrap();
-        let heze_list = stf::pq::get_execution_requests_list(&requests);
+    fn a_pq_request_list_is_hezes() {
+        let requests = ProposalRequests {
+            builder_pq_registrations: vec![heze::BuilderPqRegistrationRequest::default()]
+                .try_into()
+                .unwrap(),
+            ..Default::default()
+        };
+        let list = stf::heze::get_execution_requests_list(&requests);
         for fork in [ForkName::Heze, ForkName::Pq] {
             assert_eq!(
-                parse_gloas_execution_requests(fork, &heze_list).unwrap(),
+                parse_gloas_execution_requests(fork, &list).unwrap(),
                 requests
             );
-        }
-        requests
-            .voluntary_exits
-            .push(pq::VoluntaryExitRequest::default())
-            .unwrap();
-        requests
-            .sweep_thresholds
-            .push(pq::SetSweepThresholdRequest::default())
-            .unwrap();
-        let list = stf::pq::get_execution_requests_list(&requests);
-        let types: Vec<u8> = list.iter().map(|element| element[0]).collect();
-        assert_eq!(types, [0x06, 0x07, 0x08]);
-        assert_eq!(
-            parse_gloas_execution_requests(ForkName::Pq, &list).unwrap(),
-            requests
-        );
-        for element in &list[1..] {
-            assert!(
-                parse_gloas_execution_requests(ForkName::Heze, std::slice::from_ref(element))
-                    .is_err()
-            );
+            for removed in [0x07, 0x08] {
+                assert!(parse_gloas_execution_requests(fork, &[vec![removed; 41]]).is_err());
+            }
         }
     }
 }

@@ -16,8 +16,8 @@ use super::containers::{capella, electra, pq, shared};
 ///
 /// PQ's two slashings are their own variants: their signatures are leanXMSS,
 /// one per attester in an attester slashing (EIP-8530, EIP-8558), which no
-/// earlier container holds. Voluntary exits are execution requests at PQ
-/// (EIP-8531) and BLS changes do not exist, so neither has a PQ variant.
+/// earlier container holds. PQ has no voluntary exits
+/// (a validator exits with a withdrawal request) and BLS changes do not exist, so neither has a PQ variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeaconOperation {
     ProposerSlashing(shared::ProposerSlashing),

@@ -232,6 +232,74 @@ fn a_block_with_too_many_signatures_is_rejected() {
     assert_ne!(with_signatures(limit), too_many);
 }
 
+/// Each attestation carries one signature for each set aggregation bit, and
+/// each half of an attester slashing one for each index (consensus-specs
+/// #6076): one short or one extra is rejected, whatever the parent.
+#[test]
+fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
+    let scene = scene();
+    let slot = scene.state().slot() + 1;
+    let next = chain::build_block(
+        scene.state(),
+        slot,
+        &scene.signers,
+        &Contents::default(),
+        &scene.config,
+    );
+    let judge = |attestation: usize, halves: [usize; 2]| {
+        let signatures = |count: usize| -> pq::XmssSignatures {
+            vec![XmssSignature::default(); count].try_into().unwrap()
+        };
+        let mut aggregation_bits = gloas::AggregationBits::with_length(3).unwrap();
+        for bit in [0, 2] {
+            aggregation_bits.set(bit, true).unwrap();
+        }
+        let half = |count| pq::IndexedAttestation {
+            attesting_indices: vec![1, 2].try_into().unwrap(),
+            data: scene.data(),
+            signature: signatures(count),
+        };
+        let mut block = pq_block(&next);
+        block.message.parent_root = Root::repeat_byte(0xee);
+        block.message.body.attestations = vec![pq::Attestation {
+            aggregation_bits,
+            data: scene.data(),
+            signature: signatures(attestation),
+            committee_bits: Default::default(),
+        }]
+        .try_into()
+        .unwrap();
+        block.message.body.attester_slashings = vec![pq::AttesterSlashing {
+            attestation_1: half(halves[0]),
+            attestation_2: half(halves[1]),
+        }]
+        .try_into()
+        .unwrap();
+        block::validate(
+            &seen_blocks(),
+            &scene.store,
+            &SignedBeaconBlock::Pq(Box::new(block)),
+            scene.at(slot),
+        )
+    };
+    let wrong = Outcome::Reject(RejectReason::WrongSignatureCount);
+    assert_ne!(judge(2, [2, 2]), wrong);
+    for (attestation, halves) in [
+        (1, [2, 2]),
+        (3, [2, 2]),
+        (2, [1, 2]),
+        (2, [3, 2]),
+        (2, [2, 1]),
+        (2, [2, 3]),
+    ] {
+        assert_eq!(
+            judge(attestation, halves),
+            wrong,
+            "{attestation} {halves:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The upgrade boundary
 // ---------------------------------------------------------------------------
@@ -1071,10 +1139,7 @@ fn an_envelope_is_judged_on_its_proposers_xmss_signature() {
     let signers = Signers::new(validators(), 16, preset::slots_per_epoch());
     let anchor = chain::genesis(&signers, &config, &[]);
     let mut requests = pq::ExecutionRequests::default();
-    requests
-        .voluntary_exits
-        .push(pq::VoluntaryExitRequest::default())
-        .unwrap();
+    requests.builder_exits.push(Default::default()).unwrap();
     let (link, envelope) = chain::build_revealed(
         &anchor.post,
         1,

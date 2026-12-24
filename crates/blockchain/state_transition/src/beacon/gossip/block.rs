@@ -77,14 +77,22 @@ fn eip_8560_rule(store: &Store, block: &SignedBeaconBlock) -> Result<(), RejectR
 }
 
 /// [REJECT] [New in Izar] (EIP-8558) A PQ block's attestations, and its
-/// attester slashings, carry no more signatures than a block may. No list
+/// attester slashings, carry no more signatures than a block may, and one for
+/// each attester they name (consensus-specs #6076). No list
 /// type bounds the total, so the rule counts them after decoding, as block
 /// processing does. Every other operation and request count is a limit of its
 /// list's own type, which decoding enforces (consensus-specs #5642).
 fn signature_counts_rule(block: &SignedBeaconBlock) -> Result<(), RejectReason> {
     match block {
-        SignedBeaconBlock::Pq(block) if !pq::has_valid_signature_counts(&block.message.body) => {
-            Err(RejectReason::TooManySignatures)
+        SignedBeaconBlock::Pq(block) => {
+            let body = &block.message.body;
+            if !pq::has_valid_signature_counts(body) {
+                Err(RejectReason::TooManySignatures)
+            } else if !pq::has_one_signature_per_attester(body) {
+                Err(RejectReason::WrongSignatureCount)
+            } else {
+                Ok(())
+            }
         }
         _ => Ok(()),
     }

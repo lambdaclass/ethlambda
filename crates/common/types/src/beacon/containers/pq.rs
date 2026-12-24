@@ -14,8 +14,8 @@
 //!   per attester ([`XmssSignatures`]), and the state holds the attesting sets
 //!   (a core and an orbit) of three epochs ([`AttestingSets`]).
 //! - **EIP-8390**: no sync committee, in the body or the state.
-//! - **EIP-8531**: voluntary exits come from the execution layer, not the
-//!   block body.
+//! - Voluntary exits leave the block body: a validator exits with a withdrawal
+//!   request.
 //!
 //! # Gaps
 //!
@@ -68,14 +68,11 @@ use super::deneb::VersionedHashes;
 use super::electra::CommitteeBits;
 use super::fulu::ProposerLookahead;
 use super::gloas::{
-    self, AggregationBits, AttestingIndices, BuilderDepositRequests, BuilderExitRequests,
-    BuilderIndex, BuilderPendingPayments, BuilderPendingWithdrawals, ConsolidationRequests,
-    DepositRequests, EpochParticipation, ExecutionPayload, ExecutionPayloadAvailability,
+    self, AggregationBits, AttestingIndices, BuilderIndex, BuilderPendingPayments,
+    BuilderPendingWithdrawals, EpochParticipation, ExecutionPayload, ExecutionPayloadAvailability,
     ExecutionPayloadBid, InactivityScores, PayloadAttestationData, PendingConsolidations,
-    PendingDeposits, PendingPartialWithdrawals, ProposerPreferences, WithdrawalRequests,
-    Withdrawals,
+    PendingDeposits, PendingPartialWithdrawals, ProposerPreferences, Withdrawals,
 };
-use super::heze::{BuilderPqRegistrationRequests, ValidatorPqRegistrationRequests};
 use super::shared::{
     self, AttestationData, BeaconBlockHeader, BlockRoots, Checkpoint, Fork, HistoricalRoots,
     HistoricalSummaries, JustificationBits, ProgressiveBalances, RandaoMixes, Slashings,
@@ -115,19 +112,6 @@ pub type AttesterSlashings =
 /// The proposer slashings a block carries: gloas's bound, PQ's element.
 pub type ProposerSlashings =
     PresetProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
-
-/// The voluntary exit requests of one execution payload.
-pub type VoluntaryExitRequests = PresetProgressiveList<
-    VoluntaryExitRequest,
-    Const<{ preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize }>,
->;
-
-/// The set-sweep-threshold requests of one execution payload
-/// (`SweepThresholdRequests`, Izar).
-pub type SweepThresholdRequests = PresetProgressiveList<
-    SetSweepThresholdRequest,
-    Const<{ preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize }>,
->;
 
 /// The validator indices of a core or an orbit (`AttestingSetIndices`,
 /// `LIMIT = ATTESTING_SET_LIMIT`).
@@ -218,8 +202,7 @@ impl Validator {
         self.max_effective_balance
     }
 
-    /// Set the validator's maximum effective balance
-    /// (`process_set_sweep_threshold_request`).
+    /// Set the validator's maximum effective balance.
     pub fn set_max_effective_balance(&mut self, max_effective_balance: Gwei) {
         self.max_effective_balance = max_effective_balance;
     }
@@ -546,144 +529,19 @@ impl serde::Serialize for Builders {
 }
 
 // ---------------------------------------------------------------------------
-// Execution-layer requests (EIP-8531, EIP-8148)
+// Execution-layer requests
 // ---------------------------------------------------------------------------
 
-/// A request to exit the validator of `pubkey`. The system contract verifies
-/// the exit is signed by the key before emitting it, so the request carries
-/// no signature.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-pub struct VoluntaryExitRequest {
-    pub pubkey: XmssPubkey,
-}
-
-/// A request from a validator's execution address to set its sweep threshold
-/// (Izar, EIP-8148): the balance above which the withdrawal sweep pays the
-/// validator out, and the cap on its effective balance. The system contract
-/// checks only the fee, so every rule is the consensus layer's
-/// (`process_set_sweep_threshold_request`).
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-pub struct SetSweepThresholdRequest {
-    pub source_address: ExecutionAddress,
-    pub validator_pubkey: XmssPubkey,
-    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
-    pub threshold: Gwei,
-}
-
-/// Heze's execution requests plus the voluntary exits and the sweep-threshold
-/// requests (Izar).
+/// Heze's container, unchanged. The request containers the specification
+/// re-declares with `Bytes48`/`Bytes96` are byte-for-byte heze's, so the same
+/// requests have the same root on both sides of the upgrade (consensus-specs
+/// #6069).
 ///
 /// Heze's PQ registration lists are kept but no longer processed: they let
 /// the first block after the upgrade carry the requests of a full parent from
 /// before it, and are empty for every later parent, since the execution layer
 /// no longer produces them.
-#[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    SszEncode,
-    SszDecode,
-    HashTreeRoot,
-)]
-#[ssz(progressive_container)]
-pub struct ExecutionRequests {
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub deposits: DepositRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub withdrawals: WithdrawalRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub consolidations: ConsolidationRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub builder_deposits: BuilderDepositRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub builder_exits: BuilderExitRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub validator_pq_registrations: ValidatorPqRegistrationRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub builder_pq_registrations: BuilderPqRegistrationRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub voluntary_exits: VoluntaryExitRequests,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub sweep_thresholds: SweepThresholdRequests,
-}
-
-impl ExecutionRequests {
-    /// These requests as heze's container, or `None` when they carry a
-    /// voluntary exit or sweep-threshold request, which heze has no field for.
-    ///
-    /// For the first block after the upgrade on a full parent from before it:
-    /// its bid committed to heze's container, so
-    /// `compute_pre_fork_execution_requests_root` is this value's root. The
-    /// request containers the specification re-declares with `Bytes48`/`Bytes96`
-    /// are byte-for-byte heze's, so the lists carry over as they are.
-    pub fn to_heze(&self) -> Option<super::heze::ExecutionRequests> {
-        if !self.voluntary_exits.is_empty() || !self.sweep_thresholds.is_empty() {
-            return None;
-        }
-        Some(super::heze::ExecutionRequests {
-            deposits: self.deposits.clone(),
-            withdrawals: self.withdrawals.clone(),
-            consolidations: self.consolidations.clone(),
-            builder_deposits: self.builder_deposits.clone(),
-            builder_exits: self.builder_exits.clone(),
-            validator_pq_registrations: self.validator_pq_registrations.clone(),
-            builder_pq_registrations: self.builder_pq_registrations.clone(),
-        })
-    }
-}
-
-/// A heze payload's requests in PQ's container, with no voluntary exit or
-/// sweep-threshold request: what a proposer building on a full parent from
-/// before the upgrade puts in `parent_execution_requests`.
-impl From<super::heze::ExecutionRequests> for ExecutionRequests {
-    fn from(requests: super::heze::ExecutionRequests) -> Self {
-        Self {
-            deposits: requests.deposits,
-            withdrawals: requests.withdrawals,
-            consolidations: requests.consolidations,
-            builder_deposits: requests.builder_deposits,
-            builder_exits: requests.builder_exits,
-            validator_pq_registrations: requests.validator_pq_registrations,
-            builder_pq_registrations: requests.builder_pq_registrations,
-            voluntary_exits: Default::default(),
-            sweep_thresholds: Default::default(),
-        }
-    }
-}
-
-/// A gloas payload's requests in PQ's container, the lists gloas has no field
-/// for left empty.
-impl From<super::gloas::ExecutionRequests> for ExecutionRequests {
-    fn from(requests: super::gloas::ExecutionRequests) -> Self {
-        super::heze::ExecutionRequests::from(requests).into()
-    }
-}
+pub use super::heze::ExecutionRequests;
 
 // ---------------------------------------------------------------------------
 // The payload envelope and the bid
@@ -960,7 +818,7 @@ pub struct AttestingSet {
 // ---------------------------------------------------------------------------
 
 /// Heze's block body with a VRF proof for its RANDAO reveal and without the
-/// voluntary exits (EIP-8531), the sync aggregate (EIP-8390), the
+/// voluntary exits, the sync aggregate (EIP-8390), the
 /// BLS-to-execution changes and the payload attestations (EIP-8530).
 ///
 /// Thirteen positions, of which 1 (`eth1_data`), 6 (`deposits`), 7
@@ -1494,38 +1352,6 @@ pub(crate) mod tests {
         let _ = tampered.to_ssz();
     }
 
-    #[test]
-    fn the_request_containers_have_the_specifications_sizes_and_roots() {
-        let exit = VoluntaryExitRequest {
-            pubkey: xmss_pubkey(4),
-        };
-        assert_eq!(exit.to_ssz(), xmss_pubkey(4).0);
-        assert_eq!(
-            exit.hash_tree_root().0,
-            merkleize(vec![byte_vector_root(&xmss_pubkey(4).0)])
-        );
-        for length in [39, 41] {
-            assert!(VoluntaryExitRequest::from_ssz_bytes(&vec![0u8; length]).is_err());
-        }
-
-        let threshold = SetSweepThresholdRequest {
-            source_address: ExecutionAddress::from_slice(&[5; 20]),
-            validator_pubkey: xmss_pubkey(6),
-            threshold: 99,
-        };
-        assert_eq!(threshold.to_ssz().len(), 20 + 40 + 8);
-        let mut address = [0u8; 32];
-        address[..20].fill(5);
-        assert_eq!(
-            threshold.hash_tree_root().0,
-            merkleize(vec![
-                address,
-                byte_vector_root(&xmss_pubkey(6).0),
-                uint64_chunk(99),
-            ])
-        );
-    }
-
     /// `VRFProof` is a `Vector[Bytes40, 33]`: 1320 bytes on the wire, but 33
     /// element roots under its own, not one 1320-byte vector's chunks.
     #[test]
@@ -1677,65 +1503,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn the_execution_requests_add_two_lists_to_hezes() {
-        let empty = ExecutionRequests::default();
-        assert_ne!(
-            empty.hash_tree_root(),
-            heze::ExecutionRequests::default().hash_tree_root()
-        );
-        // Nine offsets, each list empty.
-        assert_eq!(empty.to_ssz().len(), 9 * 4);
-
-        let mut heze_requests = heze::ExecutionRequests::default();
-        heze_requests
-            .builder_pq_registrations
-            .push(heze::BuilderPqRegistrationRequest::default())
-            .unwrap();
-        let requests = ExecutionRequests::from(heze_requests.clone());
-        assert_eq!(requests.to_heze(), Some(heze_requests));
-
-        for add in [
-            |requests: &mut ExecutionRequests| {
-                requests
-                    .voluntary_exits
-                    .push(VoluntaryExitRequest::default())
-            },
-            |requests: &mut ExecutionRequests| {
-                requests
-                    .sweep_thresholds
-                    .push(SetSweepThresholdRequest::default())
-            },
-        ] {
-            let mut with_new = requests.clone();
-            add(&mut with_new).unwrap();
-            assert_eq!(with_new.to_heze(), None);
-            assert_eq!(
-                ExecutionRequests::from_ssz_bytes(&with_new.to_ssz()).unwrap(),
-                with_new
-            );
-        }
-    }
-
-    #[test]
-    fn a_request_list_past_its_limit_does_not_decode() {
-        // The lists refuse to grow past their limit, so the bytes of one that
-        // did are its elements' (all of one size) end to end.
-        let request = SetSweepThresholdRequest::default();
-        let bytes = |count| request.to_ssz().repeat(count);
-        let limit = preset::MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_PAYLOAD as usize;
-        assert!(SweepThresholdRequests::try_from(vec![request.clone(); limit + 1]).is_err());
-        assert!(SweepThresholdRequests::from_ssz_bytes(&bytes(limit)).is_ok());
-        assert!(SweepThresholdRequests::from_ssz_bytes(&bytes(limit + 1)).is_err());
-
-        let request = VoluntaryExitRequest::default();
-        let bytes = |count| request.to_ssz().repeat(count);
-        let limit = preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as usize;
-        assert!(VoluntaryExitRequests::try_from(vec![request.clone(); limit + 1]).is_err());
-        assert!(VoluntaryExitRequests::from_ssz_bytes(&bytes(limit)).is_ok());
-        assert!(VoluntaryExitRequests::from_ssz_bytes(&bytes(limit + 1)).is_err());
-    }
-
     /// The body: seven fields over thirteen positions. Its empty encoding is
     /// the VRF proof, the graffiti, the bid's offset and four list offsets.
     #[test]
@@ -1782,10 +1549,8 @@ pub(crate) mod tests {
             .message
             .body
             .parent_execution_requests
-            .voluntary_exits
-            .push(VoluntaryExitRequest {
-                pubkey: xmss_pubkey(3),
-            })
+            .builder_exits
+            .push(Default::default())
             .unwrap();
         block.signature = XmssSignature([0x42; XMSS_SIGNATURE_SIZE]);
         let decoded = SignedBeaconBlock::from_ssz_bytes(&block.to_ssz()).unwrap();

@@ -163,10 +163,6 @@ fn check_pq(handler: &str, case: &Case) -> Option<Result<(), String>> {
         "SignedExecutionPayloadEnvelope" => check::<pq::SignedExecutionPayloadEnvelope>(case),
         "SignedExecutionPayloadBid" => check::<pq::SignedExecutionPayloadBid>(case),
         "SignedProposerPreferences" => check::<pq::SignedProposerPreferences>(case),
-        "VoluntaryExitRequest" => check::<pq::VoluntaryExitRequest>(case),
-        "VoluntaryExitRequests" => check::<pq::VoluntaryExitRequests>(case),
-        "SetSweepThresholdRequest" => check::<pq::SetSweepThresholdRequest>(case),
-        "SweepThresholdRequests" => check::<pq::SweepThresholdRequests>(case),
         "Builder" => check::<pq::BuilderRecord>(case),
         _ => return None,
     })
