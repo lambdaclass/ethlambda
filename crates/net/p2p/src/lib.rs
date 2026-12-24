@@ -74,6 +74,7 @@ use ethlambda_storage::{Chain, Store};
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
 use ethlambda_types::beacon::preset::{MAX_VALIDATORS_PER_COMMITTEE, slots_per_epoch};
 use ethlambda_types::beacon::primitives::ForkDigest;
+use ethlambda_types::block::SignedBlock;
 use ethlambda_types::enr::EnrForkId;
 use ethlambda_types::primitives::H256;
 use ethlambda_types::time::unix_now_ms;
@@ -2503,6 +2504,18 @@ pub(crate) trait P2PProtocol: Send + Sync {
         received: usize,
         checked: Result<(), String>,
     ) -> Result<(), ActorError>;
+    /// A lean `BlocksByRange` answer was checked off the actor; see
+    /// [`req_resp::finish_lean_blocks_by_range_response`].
+    #[allow(dead_code)] // sent by the check's blocking task
+    fn lean_range_checked(
+        &self,
+        peer: PeerId,
+        session: Option<u64>,
+        blocks: Vec<SignedBlock>,
+        start_slot: u64,
+        end_slot: u64,
+        checked: Result<H256, String>,
+    ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn resume_range_after_envelopes(
         &self,
@@ -2604,6 +2617,26 @@ impl P2PServer {
             msg.received,
             msg.checked,
             ctx,
+        )
+        .await;
+    }
+
+    /// A lean range answer's check, run off the actor, is back: as
+    /// [`Self::handle_beacon_range_chain_checked`].
+    #[send_handler]
+    async fn handle_lean_range_checked(
+        &mut self,
+        msg: p2p_protocol::LeanRangeChecked,
+        _ctx: &Context<Self>,
+    ) {
+        req_resp::finish_lean_blocks_by_range_response(
+            self,
+            msg.peer,
+            msg.session,
+            msg.blocks,
+            msg.start_slot,
+            msg.end_slot,
+            msg.checked,
         )
         .await;
     }

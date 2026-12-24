@@ -986,7 +986,9 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   chain defined by its head, each of which builds on the one before it.
 - **ethlambda, as a client:** a range answer over its request's count, out of
   order, carrying a repeated or unrequested item, or naming one block at two
-  slots is refused whole, as the specification allows it none of these. One
+  slots is refused whole, as the specification allows it none of these. Block
+  answers are held to the same on both chains, and to each block building on the
+  one before it (`check_block_range_answer`, `check_range_chain`). One
   that leaves out some of a block's requested columns is taken, and so is one
   whose neighbouring envelopes do not build on one another, which is only
   logged (`req_resp/envelope_client.rs`, `unlinked_neighbours`).
