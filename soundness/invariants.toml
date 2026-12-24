@@ -2569,3 +2569,35 @@ names = [
     "tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated",
     "tests::a_validated_head_is_announced_before_forkchoice_updated_answers",
 ]
+
+[[invariant]]
+id = "PEER-009"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A peer that answers with an invalid column is not asked for columns for a while"
+summary = """
+A peer whose by-root or by-range answer carried a column the chain checks
+refused is chosen for no column request until a cooldown ends, whether as a
+custodian, as a peer of unknown custody or beyond its custody, and across a
+reconnect. A column ignored, parked or never judged is held against nobody.
+"""
+covers = [
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 3
+planted_patches = [
+    "peer-009-by-range-refusal-forgotten.patch",
+    "peer-009-by-root-refusal-forgotten.patch",
+    "peer-009-ignored-columns-punished.patch",
+    "peer-009-unknown-custody-still-asked.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect",
+    "req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again",
+    "req_resp::handlers::tests::only_a_refused_column_is_held_against_its_sender",
+]

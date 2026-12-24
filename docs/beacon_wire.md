@@ -1613,6 +1613,15 @@ peer may hold more than it custodies. At mainnet's `CUSTODY_REQUIREMENT` a peer
 holds 8 of 128 columns, so this is the difference between a request that can be
 answered and one that usually cannot.
 
+A peer whose answer, by root or by range, carried a column the chain checks
+refused is not asked for any column for 30 minutes (`BAD_COLUMN_COOLDOWN`), as a
+custodian or otherwise (`may_ask_for_columns`): every forged column costs this
+node its proof checks. Only a refusal counts (`ColumnVerdict::is_rejected`), not
+a column ignored, parked or never judged, whose reasons are this node's.
+Reconnecting does not clear it. A column parked for its block and refused only
+when it is checked again is held against nobody, since its sender is not kept.
+The peer stays connected and is still asked for blocks.
+
 Several custodians usually hold a column, and which of them is asked is settled
 (`CustodyLedger::turn`, in `beacon/coverage.rs`) in this order: one not asked for this column yet, one the column is not cooling
 down for, one this lookup has heard no miss from, the one given the fewest of
@@ -1624,7 +1633,7 @@ A custodian that answers a by-root request with nothing at all, for a block olde
 than the previous slot that its `Status` claims to serve, is remembered for it.
 Three different blocks within 120 s put that column behind that peer's other
 custodians for 60 s; with no other custodian it is still asked. Anything else,
-including a short answer, a refused sidecar or a range answer, is not held
+including a short answer or a range answer, is no strike
 against it, and neither is an answer that ended in an error chunk, which
 decodes to `Response::Error` and is neither an empty answer nor a sign of life.
 Delivering the
