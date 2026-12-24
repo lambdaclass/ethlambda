@@ -3,6 +3,20 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — era downloads resumed
+
+`ERA-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards".
+
+- A stalled or dropped era download is tried again, up to 10 times, from where
+  it stopped. A part that is not the rest of the file is refused.
+
+4 tests, four patches.
+
+### Evidence
+
+EVIDENCE
+
 ## S2 — payload attestations verified once
 
 `FC-002` joins S2. Its row is in the `S2 invariants` table under "Foundation,
@@ -1721,6 +1735,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `STORE-003` | Shared | Import asked whether it already held a block's post-state by looking up the block's row first, by root alone. For a new block no row exists, and finding that out read a data block from disk on every import. | The state tables are asked by slot and root, and a block with no state is answered without looking up its row. The answer is the same wherever a state can be, a state on disk counts only at its block's own slot, and a failed read is an error. |
 | `EVENT-001` | Beacon | A head's events waited for the `forkchoiceUpdated` answer even when its payload was already `VALID`. Sent before the answer on that payload's verdict alone, they can report the head or the finalized block optimistic for good, or not optimistic when nothing vouched for it, and a gloas head whose payload was then refused stayed announced as full. | A head is announced early only when its payload is `VALID` on record and nothing else the store tracks, the finalized block's record included, is waiting for a verdict. Any other waits for the answer. A gloas head that gains or loses its payload gets another `head_v2`. |
 | `FC-002` | Beacon | The chain actor verified the signature of every payload attestation again, a BLS verification per vote on the thread that imports blocks, though gossip and the Beacon API had each verified it. Dropping that check leaves the actor counting whatever a sender hands it. | Each sender hands over a vote only after its signature verified: gossip on `Accept` alone, the API after its own checks. The actor counts it with no second verification, and refuses one for another slot or from outside the committee. |
+| `ERA-001` | Beacon | An era download that stalled or was cut short failed the whole replay. Resuming one can join parts of two files, or leave a gap or an overlap where the host sends another part than the one asked for. | A resumed request names the file its first bytes came from. A whole file sent instead replaces them, and a part is appended only when it runs from where the download stopped to the file's end. Attempts are bounded, and a file the host does not have is not asked for again. |
 
 ### Evidence
 

@@ -2631,3 +2631,38 @@ names = [
     "beacon::ptc::tests::a_bad_vote_is_reported_by_position_and_the_rest_still_go_out",
     "beacon::ptc::tests::a_forged_vote_in_a_batch_is_refused_alone",
 ]
+
+[[invariant]]
+id = "ERA-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A resumed era download is one file, whole and in order"
+summary = """
+A download cut short is resumed where it stopped, up to a fixed number of
+attempts, and what ends up on disk is the bytes of a single file. Each resumed
+request names the file its first bytes came from, a whole file sent instead
+replaces them, and a part is appended only when it runs from exactly where the
+download stopped to the file's end. A file the host does not have is not asked
+for again.
+"""
+covers = [
+    "bin/ethlambda/src/era/download.rs",
+]
+min_executed = 4
+planted_patches = [
+    "era-001-changed-file-not-noticed.patch",
+    "era-001-missing-file-retried.patch",
+    "era-001-other-part-appended.patch",
+    "era-001-whole-file-appended.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "era::download::tests::a_file_that_changed_meanwhile_starts_over",
+    "era::download::tests::a_missing_file_is_not_retried",
+    "era::download::tests::a_part_other_than_the_rest_is_refused",
+    "era::download::tests::an_interrupted_download_resumes_where_it_stopped",
+]
