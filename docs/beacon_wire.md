@@ -233,7 +233,23 @@ than only during a range sync, which is why that traffic needs a pool of its
 own rather than sharing the block and column one. Each pool's occupancy,
 refusals and blocking-pool queue delay are metrics, with the queries that tell
 whether validation competes with block import: see "Validation contention" in
-[`metrics.md`](metrics.md). Accept propagates the
+[`metrics.md`](metrics.md).
+
+Four kinds arrive in bursts and cost a pairing or a KZG proof each: subnet
+attestations, aggregates, `sync_committee_{subnet_id}` messages and data
+columns. They are queued rather than given a task each
+(`crate::beacon::batched`), votes, sync messages and columns in a queue of
+their own. One drainer per queue, holding one permit of the kind's pool, takes
+everything waiting (up to 1,024 messages) and verifies it together: one pairing
+batch per stage of the rules (`gossip::signatures::settle`), so nothing derives
+a committee for a vote whose signature has not verified, or KZG batches of up to
+`KZG_BATCH_COLUMNS` columns. Nothing waits for a batch to fill. When a batch
+fails, its messages are checked one by one, so each gets the verdict it would
+get alone. A vote whose block has no cached post-state leaves the batch for the
+one-message path, which decides whether to park it. A queue past 4,096 messages
+answers `Ignore(Overloaded)`, as an exhausted pool does.
+
+Accept propagates the
 message; a message whose dependency is not ready yet is IGNOREd. See
 [Aggregate attestations](#aggregate-attestations) for the two topics with
 their own section.

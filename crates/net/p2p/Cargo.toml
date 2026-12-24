@@ -25,7 +25,8 @@ spawned-concurrency.workspace = true
 
 futures = "0.3"
 tokio-stream = "0.1"
-# Merkleizes a range answer's blocks in parallel for its chain check.
+# Merkleizes a range answer's blocks in parallel for its chain check, and
+# spreads a gossip batch across cores (`beacon::batched`).
 rayon.workspace = true
 
 # Only the transports, muxers and behaviours the swarm is built from: `full`
@@ -91,5 +92,6 @@ hex.workspace = true
 # showing block roots are not computed on the p2p actor count them.
 ethlambda-types = { workspace = true, features = ["root-counter"] }
 # `test-utils` for `helpers::test_state`: a test that needs a stored post-state
-# builds one with it.
+# builds one with it, and the batched gossip checks run against states that
+# verify real signatures.
 ethlambda-state-transition = { workspace = true, features = ["test-utils"] }

@@ -58,7 +58,9 @@ use std::sync::Arc;
 
 use lru::LruCache;
 
-use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
+use rayon::prelude::*;
+
+use super::signatures::{Collect, Signatures, Unverified, VerifyNow, settle};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
     verify_attestation_payload_status, vote_descends_from_finalized,
@@ -367,6 +369,78 @@ pub fn stateful_checks(
 ) -> Result<Vec<ValidatorIndex>, Outcome> {
     let verified = aggregator_checks_with(store, aggregate, &mut VerifyNow)?;
     committee_checks_with(store, &verified, aggregate, &mut VerifyNow)
+}
+
+/// [`stateful_checks`] of many aggregates, one answer each and in order, with
+/// their signatures verified in two batches: the aggregators' first, and then
+/// the aggregates' own, for those whose aggregator authenticated itself. No
+/// committee is derived for the others, as alone.
+///
+/// An aggregate that fails a rule with a signature still collected is checked
+/// again alone, since which of the two fails first is its verdict (see
+/// [`super::signatures`]).
+pub fn stateful_checks_batch(
+    store: &Store,
+    aggregates: &[&SignedAggregateAndProof],
+) -> Vec<Result<Vec<ValidatorIndex>, Outcome>> {
+    let internal = Outcome::Ignore(IgnoreReason::Internal);
+    let mut answers: Vec<Result<Vec<ValidatorIndex>, Outcome>> =
+        vec![Err(internal); aggregates.len()];
+    let mut alone = Vec::new();
+
+    let aggregators: Vec<_> = aggregates
+        .par_iter()
+        .map(|aggregate| aggregator_checks_unverified(store, aggregate).ok())
+        .collect();
+    let (indices, aggregators) = split_collected(0..aggregates.len(), aggregators, &mut alone);
+    let mut authenticated = Vec::with_capacity(indices.len());
+    for (index, verified) in indices.into_iter().zip(settle(aggregators)) {
+        match verified {
+            Ok(verified) => authenticated.push((index, verified)),
+            Err(outcome) => answers[index] = Err(outcome),
+        }
+    }
+
+    let committees: Vec<_> = authenticated
+        .par_iter()
+        .map(|(index, verified)| {
+            committee_checks_unverified(store, verified, aggregates[*index]).ok()
+        })
+        .collect();
+    let indices = authenticated.iter().map(|(index, _)| *index);
+    let (indices, committees) = split_collected(indices, committees, &mut alone);
+    for (index, answer) in indices.into_iter().zip(settle(committees)) {
+        answers[index] = answer;
+    }
+
+    let checked_alone: Vec<_> = alone
+        .into_par_iter()
+        .map(|index| (index, stateful_checks(store, aggregates[index])))
+        .collect();
+    for (index, answer) in checked_alone {
+        answers[index] = answer;
+    }
+    answers
+}
+
+/// The collected answers with the aggregate each is for; an aggregate with
+/// none goes to `alone`.
+fn split_collected<T>(
+    indices: impl Iterator<Item = usize>,
+    collected: Vec<Option<Unverified<T>>>,
+    alone: &mut Vec<usize>,
+) -> (Vec<usize>, Vec<Unverified<T>>) {
+    let mut held = (Vec::new(), Vec::new());
+    for (index, unverified) in indices.zip(collected) {
+        match unverified {
+            Some(unverified) => {
+                held.0.push(index);
+                held.1.push(unverified);
+            }
+            None => alone.push(index),
+        }
+    }
+    held
 }
 
 /// Proof that an aggregate's aggregator authenticated itself (its selection
