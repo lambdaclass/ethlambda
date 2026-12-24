@@ -2149,7 +2149,7 @@ pub struct P2PServer {
     /// ask (`queue_missing_columns` also drops a stale one to replace it).
     pub(crate) pending_column_requests: HashMap<H256, PendingColumnRequest>,
     pub(crate) outbound_requests: HashMap<ReqRespRequestId, PendingRequestKind>,
-    /// Beacon only, and idle unless [`P2P::start_backfill`] was called.
+    /// Beacon only, and idle until [`P2P::start_backfill`] is called.
     pub(crate) backfill: beacon::backfill::Backfill,
     pub(crate) range_sync_state: Option<RangeSyncState>,
 

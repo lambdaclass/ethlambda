@@ -109,7 +109,7 @@ A fetch that fails (network error, decoding error, verification failure) is retr
 
 Nothing is written for an anchor until it has been fetched and verified. `beacon` then writes the whole anchor in one atomic batch, so a write that fails (a full disk, say) leaves every row the directory had as it was and adds none. It is reported as `AnchorWrite` rather than as a mismatched pair. An anchor whose times do not fit the millisecond clock the store keeps is refused before that write, as `AnchorClockOverflow`. A data directory with no chain in it therefore still has none after a failed `beacon` checkpoint sync. That covers the anchor's own batch, not everything startup may write. A directory that already holds a chain is first opened to resume from, which on either chain can move its head back to a block whose state was saved, and on `beacon` can store the network's current config over the old one, before the node finds it too far behind and fetches a replacement anchor (see [Restarts and Existing State](#restarts-and-existing-state)). Those writes stay if the checkpoint sync then fails.
 
-With `--backfill`, `beacon` then fetches the blocks from before the anchor in the background; see [Block backfill](./beacon_wire.md#block-backfill).
+`beacon` then fetches the blocks from before the anchor in the background; see [Block backfill](./beacon_wire.md#block-backfill).
 
 After successful initialization, the node starts normally: `node` connects to the P2P network and begins participating from the checkpoint slot; `beacon` joins the resolved network's gossip and follows the chain from the anchor, importing blocks (a gloas anchor starts EMPTY, see [the envelope](#gloas-anchor-the-payload-envelope-beacon-only)).
 

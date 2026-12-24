@@ -552,7 +552,6 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     // The one place the two chains diverge. Everything above is shared setup;
     // everything below is shared startup and, in `wait_for_shutdown`, shared
     // teardown.
-    let mut backfill = false;
     let setup = match network {
         // The full lean consensus node: a chain actor with validator duties, a
         // RocksDB store, checkpoint sync and the `/lean/v0` API.
@@ -740,7 +739,6 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 );
             }
             beacon::set_block_history(&mut store, mainnet.history);
-            backfill = mainnet.backfill;
             let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
             let params =
@@ -1092,7 +1090,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         });
     }
 
-    if backfill {
+    if serves_beacon_api {
         p2p.start_backfill();
     }
 

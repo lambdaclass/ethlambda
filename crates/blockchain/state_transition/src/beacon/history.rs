@@ -8,7 +8,8 @@
 //! registry only ever grows. The builder registry does not: a slot in it is
 //! given to a new builder once the old one has left with its balance, and an
 //! old payload's key is then gone from every recent state
-//! ([`payload_signer`]).
+//! ([`payload_signer`]). The specification has such an envelope stored and
+//! served as it came: what makes the payload the chain's is its block hash.
 
 use crate::beacon::bls::{self, IndexedPubkey, SignatureSet, verify_signature_sets};
 use crate::beacon::config::Config;
@@ -83,21 +84,29 @@ pub fn payload_signer(state: &BeaconState, block: &gloas::BeaconBlock) -> Option
 /// Whether `envelope` is the payload `block` committed to, signed by `signer`
 /// ([`payload_signer`]).
 ///
-/// The gossip rules that hold it to the block's bid, its block hash computed
-/// from its contents, and its signature. The rules left out read the block's
-/// post-state (the parent hash, the timestamp, the withdrawals) or the parent
-/// payload's gas limit. The block hash commits to all of those, and the child
-/// block built on that hash, which the caller has checked
-/// ([`builds_on_payload`]), so the chain has already accepted them.
+/// The specification's `verify_backfilled_execution_payload_envelope`, with
+/// the child's side of it checked by the caller ([`builds_on_payload`]): the
+/// envelope matches the block and its bid, and its block hash is the one its
+/// contents give. What gossip checks besides (the timestamp, the withdrawals,
+/// the parent payload's gas limit) the block hash commits to, and the chain
+/// has built on that hash.
+///
+/// Then `verify_backfilled_execution_payload_envelope_signature`. With no
+/// `signer` there is no key to check against, and the specification accepts
+/// the envelope on the rules above.
 pub fn envelope_holds(
     config: &Config,
     state: &BeaconState,
     block: &gloas::BeaconBlock,
-    signer: &BlsPubkey,
+    signer: Option<&BlsPubkey>,
     envelope: &gloas::SignedExecutionPayloadEnvelope,
 ) -> bool {
     let message = &envelope.message;
-    if bid_rules(block, message).is_err() {
+    let bid = &block.body.signed_execution_payload_bid.message;
+    if bid_rules(block, message).is_err()
+        || message.beacon_block_root != block.hash_tree_root()
+        || message.payload.parent_hash != bid.parent_block_hash
+    {
         return false;
     }
     let computed = compute_execution_block_hash(
@@ -108,6 +117,9 @@ pub fn envelope_holds(
     if message.payload.block_hash != computed {
         return false;
     }
+    let Some(signer) = signer else {
+        return true;
+    };
     let epoch = compute_epoch_at_slot(block.slot);
     let domain = get_domain_from_schedule(config, state, DOMAIN_BEACON_BUILDER, epoch);
     let signing_root = compute_signing_root(message.hash_tree_root(), domain);

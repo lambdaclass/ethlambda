@@ -960,18 +960,14 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
 
-## Block history is backfilled only on request
+## Data columns are not backfilled
 
-- **Spec:** a node started from a checkpoint MUST backfill the blocks, and from
-  gloas the envelopes, of the last `compute_min_epochs_for_block_requests()`
-  epochs, and serve them (`p2p-interface.md`).
-- **ethlambda:** only with `--backfill`, for the amount of data
-  ([beacon_wire.md](./beacon_wire.md#block-backfill)); without it the node
-  serves what it has gathered since its checkpoint, and `Status` says so. An
-  envelope whose builder's index has since been given to another builder is
-  left out of the backfill: no state the node holds has the key its signature
-  is checked with, and one that was not checked is never stored. Data columns
-  are not backfilled at all.
+- **Spec:** a node started from a checkpoint MUST backfill the data columns of
+  its custody groups over the last `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`
+  epochs (fulu `p2p-interface.md`).
+- **ethlambda:** serves the ones it has gathered since its checkpoint, and
+  `Status` says so. Blocks and envelopes are
+  [backfilled](./beacon_wire.md#block-backfill).
 
 ## Range answers with something left out are taken
 

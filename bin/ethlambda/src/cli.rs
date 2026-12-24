@@ -443,18 +443,6 @@ pub(crate) struct MainnetOptions {
     #[arg(long, value_enum, default_value_t = History::Prune)]
     pub(crate) history: History,
 
-    /// Fetch the finalized blocks and execution payload envelopes from before
-    /// the checkpoint the node started from, down to the start of the window
-    /// `--history` describes, in the background once the node is synced.
-    ///
-    /// The specification asks every node for that window, but it is a lot of
-    /// data (on the order of 80 GB on mainnet before gloas), so this is off by
-    /// default. Data columns are not fetched, so peers are told of the older
-    /// blocks only once the columns of their own window are whole. A restart
-    /// with the flag goes on from the oldest block stored.
-    #[arg(long)]
-    pub(crate) backfill: bool,
-
     /// Execution address a locally built payload pays when no validator
     /// client has named a fee recipient for the proposer (through
     /// `prepare_beacon_proposer` or a builder registration), and, on gloas,
@@ -1362,14 +1350,6 @@ mod tests {
         let mut args = beacon_args();
         args.extend(["--history", "archive"]);
         assert_eq!(parse_beacon(args).mainnet.history, History::Archive);
-    }
-
-    #[test]
-    fn block_backfill_is_opt_in() {
-        assert!(!parse_beacon(beacon_args()).mainnet.backfill);
-        let mut args = beacon_args();
-        args.push("--backfill");
-        assert!(parse_beacon(args).mainnet.backfill);
     }
 
     /// EIP-8560 is a Beacon Chain rule, so the flag is beacon-only.

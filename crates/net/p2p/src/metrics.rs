@@ -53,7 +53,7 @@ static LEAN_BEACON_BACKFILL_OLDEST_SLOT: LazyLock<IntGauge> = LazyLock::new(|| {
 static LEAN_BEACON_BACKFILLED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!(
         "lean_beacon_backfilled_total",
-        "Objects the block backfill has stored, or left out as unverifiable",
+        "Objects the block backfill has stored",
         &["kind"]
     )
     .unwrap()

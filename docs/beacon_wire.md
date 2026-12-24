@@ -1839,13 +1839,13 @@ syncing" rather than as a conflicting chain.
 
 A node started from a checkpoint holds nothing older, while the specification
 asks every node for `compute_min_epochs_for_block_requests()` epochs of blocks,
-and of envelopes from gloas on. `--backfill` fetches them
+and of envelopes from gloas on. `ethlambda beacon` always fetches them
 (`crates/net/p2p/src/beacon/backfill.rs`), downwards from the oldest block held
 to `Config::block_history_cutoff`, the same slot
 [pruning](./data_storage.md#block-history-pruning) works up to.
 
-It is off by default for its size: at the 78 KB per slot our mainnet nodes
-store, the 33,024 epochs before gloas are on the order of 80 GB.
+At the 78 KB per slot our mainnet nodes store, the 33,024 epochs before gloas
+are on the order of 80 GB, and the 14,299 from it on some 36 GB.
 
 One step at a time, with one request in flight:
 
@@ -1860,11 +1860,11 @@ One step at a time, with one request in flight:
    verified in one batch, with the keys of the head's state (the validator
    registry only grows) and the domain of each block's own fork.
 3. From gloas on, the envelopes, by range, of the blocks whose child builds on
-   their payload, which the child's bid says. Each is held to its block's bid
-   and to its own block hash, and its signature is verified. What the checks
-   leave out against gossip's are the rules that need the block's post-state,
-   all of them on fields the block hash commits to. A batch is not stored
-   until it has every envelope it needs.
+   their payload, which the child's bid says. Each is held to its block and
+   its bid and to its own block hash, and its signature is verified when its
+   key is known (below). What the checks leave out against gossip's are rules
+   that need the block's post-state, all of them on fields the block hash
+   commits to. A batch is not stored until it has every envelope it needs.
 4. Blocks and envelopes in one write
    ([`Store::insert_block_history`](./data_storage.md#block-history-backfill)).
    Nothing reaches the chain actor, fork choice or the execution client.
@@ -1876,12 +1876,16 @@ for five minutes after an answer that was no use. No peer is penalized. A
 Sepolia node with 40 peers, thirteen of which it had reason to ask, made 6.5
 slots a second; at that rate mainnet's pre-gloas window takes about two days.
 
-**Envelopes that cannot be checked are left out.** Gloas gives a departed
-builder's index to a new one, so the key an old envelope was signed with can be
-gone from every recent state. Such an envelope (its builder's `deposit_epoch` is
-not before the block) is not asked for, counted in
-`lean_beacon_backfilled_total{kind="envelope_unverifiable"}` and logged.
-Its block is stored as usual.
+**Some signatures cannot be checked.** Gloas gives a departed builder's index
+to a new one, so the key an old envelope was signed with can be gone from every
+recent state (its builder's `deposit_epoch` is then not before the block). As
+the specification has it, such an envelope is held to everything else, then
+stored and served as it came, and counted in
+`lean_beacon_backfilled_total{kind="envelope_signer_unknown"}`. A signature
+whose key is known is always verified.
+
+**An envelope nobody has holds the backfill where it is**, rather than leaving
+a gap: it goes on asking, and says so in the log once a minute.
 
 **Columns are not backfilled.** The column window
 (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, 4,096 epochs) fills only as the

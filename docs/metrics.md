@@ -261,14 +261,13 @@ samples nothing and publishes no series here.
 
 ### Block Backfill
 
-Beacon only, and set only with `--backfill` (see
-[beacon_wire.md](./beacon_wire.md#block-backfill)). The backfill is complete
+Beacon only (see [beacon_wire.md](./beacon_wire.md#block-backfill)). The backfill is complete
 when the oldest slot stops falling and the log says so.
 
 | Name | Type | Usage | Sample collection event | Labels |
 |------|------|-------|-------------------------|--------|
 | `lean_beacon_backfill_oldest_slot` | Gauge | Slot of the oldest block the backfill has reached | At startup and on every batch stored | |
-| `lean_beacon_backfilled_total` | Counter | Objects stored, or left out because the builder's key is gone from the state | On every batch stored | kind=block,envelope,envelope_unverifiable |
+| `lean_beacon_backfilled_total` | Counter | Objects stored; `envelope_signer_unknown` counts the envelopes, among those in `envelope`, whose signature could not be checked because the builder's key is gone from the state | On every batch stored | kind=block,envelope,envelope_signer_unknown |
 
 ### Block Import Timing
 

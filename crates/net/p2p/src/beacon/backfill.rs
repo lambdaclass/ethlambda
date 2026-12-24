@@ -1,4 +1,4 @@
-//! Block backfill (`ethlambda beacon --backfill`): fetching the finalized
+//! Block backfill, which every beacon node runs: fetching the finalized
 //! blocks and execution payload envelopes from below the checkpoint this node
 //! started from, down to the start of the window peers may ask for.
 //!
@@ -74,8 +74,12 @@ const PEER_COOLDOWN: Duration = Duration::from_secs(300);
 /// synced: a few empty slots.
 const MAX_HEAD_LAG_SLOTS: u64 = 4;
 
-/// How often progress is logged.
+/// How often progress is logged, or the lack of it.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Requests in a row without an envelope wanted before that is logged. Fewer
+/// are ordinary: a peer may be busy, or hold less than its `Status` said.
+const FRUITLESS_LOGGED_FROM: u32 = 10;
 
 /// Blocks that passed [`check_blocks`], in slot order, waiting for envelopes.
 #[derive(Debug, Clone)]
@@ -84,18 +88,18 @@ pub(crate) struct Batch {
     above: H256,
     blocks: Vec<(H256, SignedBeaconBlock)>,
     /// The blocks whose envelope is still missing, in slot order, each as its
-    /// place in `blocks` with the key its payload is signed with.
-    wanted: Vec<(usize, BlsPubkey)>,
+    /// place in `blocks` with the key its payload is signed with, if a recent
+    /// state still has it ([`history::payload_signer`]).
+    wanted: Vec<(usize, Option<BlsPubkey>)>,
     envelopes: Vec<SignedExecutionPayloadEnvelope>,
-    /// Payloads on the chain whose builder's key is gone, so that no envelope
-    /// for them can be checked, and none is asked for or kept.
-    unverifiable: u64,
+    /// How many of `envelopes` had no key to check their signature with.
+    signer_unknown: u64,
 }
 
 impl Batch {
     /// The slots between the first missing envelope and the last.
     fn wanted_span(&self) -> Option<(u64, u64)> {
-        let slot = |(at, _): &(usize, BlsPubkey)| self.blocks[*at].1.slot();
+        let slot = |(at, _): &(usize, Option<BlsPubkey>)| self.blocks[*at].1.slot();
         Some((slot(self.wanted.first()?), slot(self.wanted.last()?)))
     }
 }
@@ -130,7 +134,7 @@ pub(crate) enum StepDone {
     Stored {
         blocks: u64,
         envelopes: u64,
-        unverifiable: u64,
+        signer_unknown: u64,
         oldest: Option<OldestBlock>,
     },
 }
@@ -164,6 +168,9 @@ pub(crate) struct Backfill {
     resting: HashMap<PeerId, Instant>,
     /// When progress was last logged, and the oldest slot then.
     logged: Option<(Instant, u64)>,
+    /// Requests for the batch in hand that ended without an envelope it wants,
+    /// and when that was last logged.
+    fruitless: (u32, Option<Instant>),
 }
 
 /// Run `work` on the blocking pool and send what it returns back to the actor.
@@ -338,7 +345,10 @@ async fn ask(
 pub(crate) fn on_failure(server: &mut P2PServer, peer: PeerId, ctx: &Context<P2PServer>) {
     rest(server, peer);
     server.backfill.stage = match std::mem::take(&mut server.backfill.stage) {
-        Stage::AskedEnvelopes(batch) => Stage::Holding(batch),
+        Stage::AskedEnvelopes(batch) => {
+            note_fruitless(server, &batch);
+            Stage::Holding(batch)
+        }
         Stage::AskedBlocks { .. } => Stage::Idle,
         stage @ (Stage::Idle | Stage::Holding(_) | Stage::Working) => {
             server.backfill.stage = stage;
@@ -346,6 +356,28 @@ pub(crate) fn on_failure(server: &mut P2PServer, peer: PeerId, ctx: &Context<P2P
         }
     };
     tick_after(ctx, BATCH_PAUSE);
+}
+
+/// Count a request that brought no envelope `batch` wants, and say so once a
+/// minute: the backfill goes no further until some peer has it.
+fn note_fruitless(server: &mut P2PServer, batch: &Batch) {
+    let (requests, logged_at) = &mut server.backfill.fruitless;
+    *requests += 1;
+    let now = Instant::now();
+    if *requests < FRUITLESS_LOGGED_FROM
+        || logged_at.is_some_and(|at| now.duration_since(at) < PROGRESS_INTERVAL)
+    {
+        return;
+    }
+    *logged_at = Some(now);
+    if let Some((_, slot)) = batch.wanted_span() {
+        warn!(
+            slot,
+            missing = batch.wanted.len(),
+            requests = *requests,
+            "No peer asked has the envelopes the block backfill needs to go on"
+        );
+    }
 }
 
 fn rest(server: &mut P2PServer, peer: PeerId) {
@@ -447,9 +479,12 @@ pub(crate) fn on_step_done(server: &mut P2PServer, done: StepDone, ctx: &Context
             batch,
             useful,
         } => {
-            if !useful {
+            if useful {
+                server.backfill.fruitless = Default::default();
+            } else {
                 debug!(%peer, missing = batch.wanted.len(), "No use in an answer about envelope history");
                 rest(server, peer);
+                note_fruitless(server, &batch);
             }
             let wait = if batch.wanted.is_empty() {
                 Duration::ZERO
@@ -462,18 +497,12 @@ pub(crate) fn on_step_done(server: &mut P2PServer, done: StepDone, ctx: &Context
         StepDone::Stored {
             blocks,
             envelopes,
-            unverifiable,
+            signer_unknown,
             oldest,
         } => {
             metrics::inc_backfilled("block", blocks);
             metrics::inc_backfilled("envelope", envelopes);
-            metrics::inc_backfilled("envelope_unverifiable", unverifiable);
-            if unverifiable > 0 {
-                warn!(
-                    count = unverifiable,
-                    "Left out envelopes whose builder's key is no longer in the state"
-                );
-            }
+            metrics::inc_backfilled("envelope_signer_unknown", signer_unknown);
             // `None` starts over from what the store holds.
             server.backfill.oldest = oldest;
             server.backfill.empty_from = None;
@@ -532,7 +561,7 @@ fn store_batch(server: &mut P2PServer, ctx: &Context<P2PServer>, batch: Batch) {
         StepDone::Stored {
             blocks: count(batch.blocks.len()),
             envelopes: count(batch.envelopes.len()),
-            unverifiable: if stored { batch.unverifiable } else { 0 },
+            signer_unknown: if stored { batch.signer_unknown } else { 0 },
             oldest,
         }
     });
@@ -607,7 +636,6 @@ fn check_blocks(
         .map_err(|err| err.to_string())?
         .ok_or("the oldest block is no longer held")?;
     let mut wanted = Vec::new();
-    let mut unverifiable = 0;
     for (at, (_, block)) in linked.iter().enumerate() {
         let SignedBeaconBlock::Gloas(block) = block else {
             continue;
@@ -616,17 +644,14 @@ fn check_blocks(
         if !history::builds_on_payload(child, &block.message) {
             continue;
         }
-        match history::payload_signer(&state, &block.message) {
-            Some(signer) => wanted.push((at, signer)),
-            None => unverifiable += 1,
-        }
+        wanted.push((at, history::payload_signer(&state, &block.message)));
     }
     Ok(Checked::Batch(Batch {
         above: oldest.root,
         blocks: linked,
         wanted,
         envelopes: Vec::new(),
-        unverifiable,
+        signer_unknown: 0,
     }))
 }
 
@@ -661,9 +686,10 @@ fn check_envelopes(
         let SignedBeaconBlock::Gloas(block) = &batch.blocks[*at].1 else {
             continue;
         };
-        if !history::envelope_holds(&config, &state, &block.message, signer, &envelope) {
+        if !history::envelope_holds(&config, &state, &block.message, signer.as_ref(), &envelope) {
             return false;
         }
+        batch.signer_unknown += u64::from(signer.is_none());
         batch.wanted.remove(place);
         batch.envelopes.push(envelope);
         taken = true;
@@ -899,5 +925,29 @@ mod tests {
             assert!(check_envelopes(&store, &mut batch, vec![good.clone()]));
             assert!(batch.wanted.is_empty());
         }
+    }
+
+    /// With the builder's key gone from the state, the signature cannot be
+    /// checked and the envelope is kept as it came. Everything else about it
+    /// still is.
+    #[test]
+    fn an_envelope_whose_signer_is_unknown_is_held_to_its_block() {
+        let (store, blocks, envelopes, oldest) = anchored();
+        let mut unsigned = envelopes
+            .iter()
+            .find(|envelope| envelope.message.payload.slot_number == 7)
+            .unwrap()
+            .clone();
+        unsigned.signature = envelopes[0].signature;
+        let mut altered = unsigned.clone();
+        altered.message.payload.gas_used = 1;
+        let mut batch = batch(check_blocks(&store, at(&blocks, 7..8), 7, 7, oldest));
+        assert!(batch.wanted[0].1.is_some());
+        batch.wanted[0].1 = None;
+        assert!(!check_envelopes(&store, &mut batch, vec![altered]));
+        assert_eq!(batch.wanted.len(), 1);
+        assert!(check_envelopes(&store, &mut batch, vec![unsigned]));
+        assert!(batch.wanted.is_empty());
+        assert_eq!(batch.signer_unknown, 1);
     }
 }
