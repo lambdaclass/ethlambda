@@ -3684,3 +3684,36 @@ names = [
     "tests::a_gloas_genesis_becomes_an_anchor",
     "tests::a_gloas_genesis_block_carries_the_states_latest_bid",
 ]
+
+[[invariant]]
+id = "SYNC-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Range sync fetches no further ahead of import than the chain actor can hold"
+summary = """
+The next beacon range batch is held back while three batches handed to the chain
+actor are not imported, so the payloads fetched beside them fit in the four
+batches of envelopes it holds. A later batch that imported answers for those
+below it, and batches that never import are forgotten after a stall window.
+"""
+covers = [
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 3
+planted_patches = [
+    "sync-006-a-poll-per-look.patch",
+    "sync-006-batches-fetched-without-limit.patch",
+    "sync-006-only-the-oldest-batch-looked-at.patch",
+    "sync-006-stalled-batches-never-forgotten.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_batch_held_for_import_has_one_poll_scheduled_at_a_time",
+    "req_resp::handlers::tests::a_range_batch_waits_while_too_many_before_it_are_not_imported",
+    "req_resp::handlers::tests::batches_that_never_import_are_forgotten_after_a_stall_window",
+]
