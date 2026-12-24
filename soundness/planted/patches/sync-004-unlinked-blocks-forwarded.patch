@@ -1,0 +1,15 @@
+# Planted bug: blocks above a gap are taken whatever they build on
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::blocks_that_do_not_link_below_the_gap_are_refused
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1741,7 +1741,7 @@ fn proves_its_empty_answers(server: &P2PServer, peer: &PeerId, first: BatchBlock
+         return true;
+     };
+     let gap_start = state.current_range.start;
+-    let proven = builds_below(server, first.root, gap_start);
++    let proven = builds_below(server, first.root, gap_start) || first.slot > through;
+     debug!(
+         %peer,
+         gap_start,
