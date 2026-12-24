@@ -2243,8 +2243,12 @@ pub(crate) mod tests {
                 "{columns:?}: the execution client"
             );
 
-            server.redrive_envelopes_awaiting_columns();
-            assert_eq!(fetches(), asks + 1, "{columns:?}: the redrive");
+            // What `redrive_held_columns` then asks peers for.
+            assert_eq!(
+                server.redrive_envelopes_awaiting_columns(),
+                vec![(root(PARENT), vec![3])],
+                "{columns:?}: the redrive"
+            );
         }
     }
 
