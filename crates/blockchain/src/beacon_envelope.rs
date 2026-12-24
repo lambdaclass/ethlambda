@@ -2914,7 +2914,7 @@ pub(crate) mod tests {
         not(feature = "beacon-spec-tests"),
         ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
     )]
-    async fn a_gossip_payload_attestation_message_is_applied_to_its_blocks_votes() {
+    async fn a_payload_attestation_message_is_applied_without_a_second_signature_check() {
         let case = Case::new(
             "on_payload_attestation_message",
             "on_payload_attestation_message_valid",
@@ -2925,8 +2925,12 @@ pub(crate) mod tests {
         server
             .on_block(case.block(block), ImportTimings::default())
             .await;
-        let message = gloas::PayloadAttestationMessage::from_ssz_bytes(&case.bytes(message_name))
-            .expect("message decodes");
+        let mut message =
+            gloas::PayloadAttestationMessage::from_ssz_bytes(&case.bytes(message_name))
+                .expect("message decodes");
+        // Whoever sends the actor a vote verified it already. A signature that
+        // cannot verify shows the actor does not pay for a second check.
+        message.signature = Default::default();
         let before = server.store.time_ms().unwrap();
         assert!(
             server
