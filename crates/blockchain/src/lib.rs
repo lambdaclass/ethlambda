@@ -4926,7 +4926,7 @@ impl BlockChainServer {
         }
     }
 
-    /// Applies a gossip payload attestation message to fork choice, with the
+    /// Applies a verified payload attestation message to fork choice, with the
     /// clock first advanced to the instant it arrived: the specification's
     /// `on_payload_attestation_message` rejects a vote outside its own slot,
     /// and only the arrival says which slot that is.
@@ -4936,9 +4936,11 @@ impl BlockChainServer {
     /// within its own slot and the specification makes queueing it optional,
     /// so it is not held.
     ///
-    /// The message passed gossip validation in `ethlambda-p2p`, which
-    /// verified its signature and the sender's committee seat, so only the
-    /// store-state checks run here.
+    /// The sender verified the signature: `ethlambda-p2p` for a vote off
+    /// gossip, the Beacon API for one submitted to this node
+    /// (`P2PToBlockChain::new_payload_attestation_message` requires it). So
+    /// only the store-state checks run here, not a second BLS verification on
+    /// the chain actor.
     fn apply_payload_attestation_message(
         &mut self,
         message: &gloas::PayloadAttestationMessage,
@@ -4949,17 +4951,16 @@ impl BlockChainServer {
         let slot = message.data.slot;
         let validator = message.validator_index;
         let block_root = message.data.beacon_block_root;
-        let _ =
-            fork_choice::on_payload_attestation_message(&mut self.store, message, false, &config)
-                .inspect_err(|err| {
-                    debug!(
-                        slot,
-                        validator,
-                        block_root = %ShortRoot(&block_root.0),
-                        %err,
-                        "Dropping a payload attestation message"
-                    )
-                });
+        let _ = fork_choice::apply_verified_payload_attestation(&mut self.store, message, &config)
+            .inspect_err(|err| {
+                debug!(
+                    slot,
+                    validator,
+                    block_root = %ShortRoot(&block_root.0),
+                    %err,
+                    "Dropping a payload attestation message"
+                )
+            });
     }
 
     /// Milliseconds until this actor's next tick, dispatched by chain: lean's
