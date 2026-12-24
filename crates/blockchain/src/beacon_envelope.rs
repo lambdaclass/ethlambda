@@ -4164,12 +4164,12 @@ pub(crate) mod tests {
         assert!(server.store.has_verified_payload(&first.root));
         assert!(server.store.has_state(&child.root).unwrap());
 
-        // At arrival, on a chain whose slot 4 starts two whole seconds from
-        // now: a block of slot 14 is further ahead than clock disparity
-        // allows and is rejected; one of slot 4, a quarter of a second before
-        // its start, is held. Neither reaches a check.
+        // At arrival, on a chain whose slot 4 starts at least five seconds
+        // from now, room for a loaded machine to build it: a block of slot 14
+        // is further ahead than clock disparity allows and is rejected; one of
+        // slot 4, 450 ms before its start, is held. Neither reaches a check.
         let now_ms = ethlambda_types::time::unix_now_ms();
-        let start_s = now_ms / 1000 + 2;
+        let start_s = now_ms / 1000 + 6;
         let slot_s = config.slot_duration_ms / 1000;
         let early_anchor =
             chain::genesis(&signers, &config, &[]).at_genesis_time(start_s - 4 * slot_s);
@@ -4190,7 +4190,7 @@ pub(crate) mod tests {
         );
         let wait_ms = (start_s * 1000)
             .saturating_sub(ethlambda_types::time::unix_now_ms())
-            .saturating_sub(250);
+            .saturating_sub(450);
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         assert_eq!(early.judge_arrival(&held, None), crate::Arrival::Deferred);
 

@@ -1560,8 +1560,10 @@ pub(crate) mod tests {
         assert_eq!(from_json, block);
     }
 
+    /// The message is heze's, field for field, so only the signature tells the
+    /// two signed envelopes apart.
     #[test]
-    fn an_envelope_round_trips_and_differs_from_hezes() {
+    fn an_envelope_round_trips_and_shares_hezes_message_root() {
         let envelope = SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope {
                 payload: super::super::json_tests::gloas_payload(),
@@ -1583,7 +1585,7 @@ pub(crate) mod tests {
             beacon_block_root: Root::repeat_byte(4),
             parent_beacon_block_root: Root::repeat_byte(5),
         };
-        assert_ne!(
+        assert_eq!(
             envelope.message.hash_tree_root(),
             heze_message.hash_tree_root()
         );
