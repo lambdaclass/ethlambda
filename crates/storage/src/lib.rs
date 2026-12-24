@@ -41,8 +41,8 @@ pub use target_balance_cache::{TargetBalanceCache, TargetBalances};
 // is unaffected by which module owns it.
 pub use state_writer::CacheKey;
 pub use store::{
-    BeaconAnchor, CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks,
-    ForkCheckpoints, GetForkchoiceStoreError, HeadVoteWindow, LiveChainAncestor,
+    BeaconAnchor, CanonicalEnvelopes, Chain, ColumnsBackfilled, CustodyRecord, DB_VERSION,
+    EnvelopesOfBlocks, ForkCheckpoints, GetForkchoiceStoreError, HeadVoteWindow, LiveChainAncestor,
     MAX_CHECKPOINT_ADVANCES, MAX_COLD_STATE_READS, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP,
     OldestBlock, PendingProposersIncomplete, RationedState, Store, StoredBlock, StoredBlocks,
     StoredDataColumn, StoredDataColumns, StoredEnvelope,

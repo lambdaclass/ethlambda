@@ -16,12 +16,15 @@ use crate::beacon::config::Config;
 use crate::beacon::constants::{
     BUILDER_INDEX_SELF_BUILD, DOMAIN_BEACON_BUILDER, DOMAIN_BEACON_PROPOSER,
 };
-use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
+use crate::beacon::containers::{BeaconState, DataColumnSidecar, SignedBeaconBlock, gloas};
 use crate::beacon::execution_block_hash::compute_execution_block_hash;
+use crate::beacon::fork_choice::{self, ColumnCells};
+use crate::beacon::gossip::column::KZG_BATCH_COLUMNS;
 use crate::beacon::gossip::envelope::bid_rules;
 use crate::beacon::helpers::accessors::get_domain_from_schedule;
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
-use crate::beacon::primitives::{BlsPubkey, HashTreeRoot as _, Root};
+use crate::beacon::lean_boundary::lean_block_unreachable;
+use crate::beacon::primitives::{BlsPubkey, HashTreeRoot as _, KzgCommitment, Root};
 
 /// Whether every one of `blocks`, each beside its own root, is signed by the
 /// proposer it names. `state` is any state later than all of them.
@@ -124,6 +127,81 @@ pub fn envelope_holds(
     let domain = get_domain_from_schedule(config, state, DOMAIN_BEACON_BUILDER, epoch);
     let signing_root = compute_signing_root(message.hash_tree_root(), domain);
     bls::verify(signer, signing_root, &envelope.signature)
+}
+
+/// The blob commitments `block` makes, in its body or, from gloas on, its bid.
+/// Empty before fulu, whose blocks have no columns.
+pub fn blob_commitments(block: &SignedBeaconBlock) -> &[KzgCommitment] {
+    match block {
+        SignedBeaconBlock::Phase0(_)
+        | SignedBeaconBlock::Altair(_)
+        | SignedBeaconBlock::Bellatrix(_)
+        | SignedBeaconBlock::Capella(_)
+        | SignedBeaconBlock::Deneb(_)
+        | SignedBeaconBlock::Electra(_) => &[],
+        SignedBeaconBlock::Fulu(block) => &block.message.body.blob_kzg_commitments,
+        SignedBeaconBlock::Gloas(block) => {
+            let bid = &block.message.body.signed_execution_payload_bid.message;
+            &bid.blob_kzg_commitments
+        }
+        SignedBeaconBlock::Lean(_) => lean_block_unreachable("history::blob_commitments"),
+    }
+}
+
+/// Whether every one of `sidecars` is a column of `block`, whose root is
+/// `root` and whose signature was verified.
+///
+/// The specification's three checks for a column asked for by range, with the
+/// block at hand in place of its parent's state: a fulu sidecar carries the
+/// block's own signed header, its commitments with a proof that they are the
+/// block's, and cells that match them; a gloas one names the block, whose bid
+/// has the commitments. The proofs go in batches, one block's at a time.
+pub fn columns_hold(
+    config: &Config,
+    block: &SignedBeaconBlock,
+    root: Root,
+    sidecars: &[DataColumnSidecar],
+) -> bool {
+    let commitments = blob_commitments(block);
+    let belongs = |sidecar: &DataColumnSidecar| match sidecar {
+        DataColumnSidecar::Fulu(sidecar) => {
+            matches!(block, SignedBeaconBlock::Fulu(_))
+                && sidecar.signed_block_header.signature == block.signature()
+                && sidecar.signed_block_header.message.hash_tree_root() == root
+                && sidecar.kzg_commitments[..] == *commitments
+                && fork_choice::verify_data_column_sidecar(sidecar, config)
+                && fork_choice::verify_data_column_sidecar_inclusion_proof(sidecar)
+        }
+        DataColumnSidecar::Gloas(sidecar) => {
+            matches!(block, SignedBeaconBlock::Gloas(_))
+                && sidecar.beacon_block_root == root
+                && sidecar.slot == block.slot()
+                && fork_choice::gloas_verify_data_column_sidecar(sidecar, commitments)
+        }
+    };
+    if !sidecars.iter().all(belongs) {
+        return false;
+    }
+    sidecars.chunks(KZG_BATCH_COLUMNS).all(|sidecars| {
+        let columns: Vec<ColumnCells<'_>> = sidecars
+            .iter()
+            .map(|sidecar| match sidecar {
+                DataColumnSidecar::Fulu(sidecar) => ColumnCells {
+                    index: sidecar.index,
+                    column: &sidecar.column,
+                    commitments,
+                    proofs: &sidecar.kzg_proofs,
+                },
+                DataColumnSidecar::Gloas(sidecar) => ColumnCells {
+                    index: sidecar.index,
+                    column: &sidecar.column,
+                    commitments,
+                    proofs: &sidecar.kzg_proofs,
+                },
+            })
+            .collect();
+        matches!(fork_choice::verify_column_cells_batch(&columns), Ok(true))
+    })
 }
 
 #[cfg(test)]

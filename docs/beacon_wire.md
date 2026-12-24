@@ -1887,12 +1887,45 @@ whose key is known is always verified.
 **An envelope nobody has holds the backfill where it is**, rather than leaving
 a gap: it goes on asking, and says so in the log once a minute.
 
-**Columns are not backfilled.** The column window
-(`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, 4,096 epochs) fills only as the
-chain advances, about 18 days, and until it is whole `Status` names the column
-floor. Peers are therefore not told of the older blocks before then, although a
-by-range request for them is answered as soon as they are stored;
-`data_column_sidecars_by_range` goes on refusing below its own floor.
+### Column backfill
+
+The columns this node custodies come right behind the blocks
+(`crates/net/p2p/src/beacon/column_backfill.rs`), down to the start of the
+column retention window (`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, 4,096
+epochs, never before fulu). While a held block above that start lacks a column,
+columns go first, and blocks otherwise, so the slot `Status` names comes down
+with every batch. Once the column window is whole it names the oldest block.
+
+The two share the pacing, the peers' rests and the one request in flight. A
+batch is as many slots as 256 sidecars cover: 32 at 8 columns, 4 on a supernode.
+
+1. Off the actor, `plan` reads which custodied columns the batch's blocks lack.
+   Blocks with no blobs have none, and from gloas on neither do those whose
+   child did not build on their payload. A column already held is never fetched
+   or built again.
+2. The peer that custodies the most of them, of those whose `Status` says they
+   serve the slots, is asked by range. What it leaves out is asked of others.
+3. Off the actor, `history::columns_hold` checks each sidecar against its block,
+   which is held and whose signature was verified, so no old state is needed. A
+   fulu sidecar must carry the block's own signed header, its commitments and
+   their inclusion proof; a gloas one names the block, whose bid has the
+   commitments. The cell proofs are verified in both.
+4. When no column of the batch is missing, the `columns_backfilled` row
+   ([Metadata](./data_storage.md)) records how far down the columns reach. A
+   stop before that loses nothing but the record: what was stored is found by
+   the next `plan`.
+
+**Fetched or rebuilt.** Any 64 columns of a block determine all 128. A node that
+custodies 64 or more fetches only until it holds 64 and builds the rest, which
+halves a supernode's download. A node that custodies fewer fetches them all; if
+ten requests in a row bring nothing, it takes whatever columns there are of the
+stuck block until it has 64, builds what it lacked and keeps only that. When
+that brings nothing either, the columns pause for five minutes, say so in the
+log, and the blocks go on.
+
+A custody set that grew at a restart is backfilled the same way, from the slot
+it grew at: only the new groups' columns are missing. The start waits for a
+finalized block above that slot, or above the checkpoint.
 
 ## The ENR
 
@@ -1955,7 +1988,7 @@ yet:
 | Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
 | Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
 | Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, and the ENR's `cgc` with it as soon as the run's outcome is applied (`publish_enr_custody`, in a record re-signed and saved in the data directory; each slot's check tries a failed edit again), up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |
-| History | `ethlambda_storage::CustodyRecord`, metadata keys `custodied_group_count` and `custody_since_slot` | Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing. A start that holds more than the previous one records the slot after the highest block the directory holds (the head's or a side branch's, whose blocks carry only the old set's columns), and `Status` v2 reports the later of that and the anchor as `earliest_available_slot`, since nothing backfills the new groups' older columns. A directory with no record is taken as holding its set from the anchor |
+| History | `ethlambda_storage::CustodyRecord`, metadata keys `custodied_group_count` and `custody_since_slot` | Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing. A start that holds more than the previous one records the slot after the highest block the directory holds (the head's or a side branch's, whose blocks carry only the old set's columns), and `Status` v2 reports the later of that and the anchor as `earliest_available_slot`, until the [backfill](#column-backfill) has fetched the new groups' older columns. A directory with no record is taken as holding its set from the anchor |
 
 Known gaps:
 
@@ -1966,10 +1999,6 @@ Known gaps:
   at startup, so a requirement past the startup sampling size takes a restart.
   Advertising and custodying therefore never disagree: the runtime raise stays
   inside the held set.
-- **No backfill.** After a start that grew the set, `earliest_available_slot`
-  stays at that start's slot (until the retention window has moved past it)
-  rather than moving back as a backfill would let it. A later start that grows
-  the set again never moves the recorded slot back either.
 
 ## Metrics
 

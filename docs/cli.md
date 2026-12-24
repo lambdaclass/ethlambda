@@ -151,12 +151,13 @@ lookup finds a custodian at all.
 
 Changing it changes which columns this node custodies, since the custody set is
 a function of the node id *and* the count. Sidecars already on disk belong to
-the old set: nothing is corrupted, and nothing backfills the difference, so a
-start with more groups than the data directory held records the slot after the
+the old set: nothing is corrupted, and the
+[backfill](./beacon_wire.md#column-backfill) fetches the difference. Until it
+has, a start with more groups than the data directory held records the slot after the
 highest block it holds (the head's or a side branch's), never earlier than the
 slot already recorded, and reports it in `Status` as `earliest_available_slot`
 while that slot is inside the column retention window (peers do not ask it for
-older columns of the new groups). Columns of groups a smaller count drops stay
+older columns of the new groups), coming down as the backfill does. Columns of groups a smaller count drops stay
 on disk, and are served by root and by range, until retention prunes them.
 The record is written only once the start is past its last
 fallible step, just before the chain actor spawns, so a start that fails

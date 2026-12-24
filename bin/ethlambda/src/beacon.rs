@@ -208,8 +208,8 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
             groups = held,
             since_slot,
             "The custody set grew since the last start. The new groups' columns are held from \
-             this slot on, and Status reports it as earliest_available_slot (nothing backfills \
-             the older ones)"
+             this slot on, and Status reports it as earliest_available_slot (until \
+             the older ones are backfilled)"
         );
     }
 
