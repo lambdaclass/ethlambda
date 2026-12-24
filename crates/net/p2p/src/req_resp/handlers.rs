@@ -8311,20 +8311,18 @@ pub(crate) mod tests {
         server.range_sync_state = Some(RangeSyncState::new(1..5000, peer, 5000));
 
         let read = (BLOCKS_RESPONSE_BYTE_BUDGET / PROOF) as u64;
-        let heavy = (1..=read)
-            .map(|slot| {
-                let mut block = signed_block(slot, H256::ZERO);
-                block.proof.proof = vec![0_u8; PROOF].try_into().expect("at the limit");
-                block
-            })
-            .collect();
-        handle_lean_blocks_by_range_response(&mut server, heavy, peer, 1, 1024).await;
+        let slots: Vec<u64> = (1..=read).collect();
+        let mut heavy = lean_chain_at(&slots);
+        for block in &mut heavy {
+            block.proof.proof = vec![0_u8; PROOF].try_into().expect("at the limit");
+        }
+        take_lean_range_answer(&mut server, heavy, peer, 1, 1024).await;
         let state = server.range_sync_state.as_ref().expect("still running");
         assert_eq!(state.current_range, read + 1..5000);
 
         let light = vec![signed_block(read + 1, H256::ZERO)];
         let end = read + 1024;
-        handle_lean_blocks_by_range_response(&mut server, light, peer, read + 1, end).await;
+        take_lean_range_answer(&mut server, light, peer, read + 1, end).await;
         let state = server.range_sync_state.as_ref().expect("still running");
         assert_eq!(state.current_range, end + 1..5000);
     }
