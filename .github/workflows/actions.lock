@@ -7,6 +7,7 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/cache@v5.1.0'
         - 'actions/checkout@v6.1.0'
+        - 'actions/setup-node@v7.2.0'
         - 'dorny/paths-filter@v4.0.3'
         - 'dtolnay/rust-toolchain@master'
         - 'swatinem/rust-cache@v2.9.3'
@@ -116,6 +117,11 @@ dependencies:
         commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'
         owner_id: 44036562
         repo_id: 192626254
+    'actions/setup-node@v7.2.0':
+        ref: 'v7.2.0'
+        commit: 'sha1-8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce'
+        owner_id: 44036562
+        repo_id: 189476904
     'actions/upload-artifact@v4.6.2':
         ref: 'v4.6.2'
         commit: 'sha1-ea165f8d65b6e75b540449e92b4886f43607fa02'
