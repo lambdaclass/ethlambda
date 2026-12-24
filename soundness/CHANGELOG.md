@@ -6,7 +6,7 @@ were run, with the counts they printed, are recorded here.
 ## S2 — refused branches, gossip bounds, restart repair and corrupt rows
 
 `FC-003`, `FC-004`, `FC-005`, `GOSSIP-002`, `DA-005`, `STORE-004` and `STORE-005`
-join S2, which now has 23 enforced invariants of 46. Their rows are in the
+join S2, which now has 35 enforced invariants of 62. Their rows are in the
 `S2 invariants` table under "Foundation, S0 network and Beacon API bounds, S2
 light client and rewards".
 
@@ -85,13 +85,12 @@ At `9db0e05d` (tree `e8c4624e`):
 - `GOSSIP-002`: any validator can still have the head advanced once for each epoch
   between it and the clock, one advancement per epoch and at most four at once,
   until a block lands.
-- `STORE-005`: a frame's slot is not compared with its row's, the lean block
-  reassembly still panics on a row that does not decode, and the state writer
-  still ends on a missing snapshot row, which only a deleted one leaves.
+- `STORE-005`: a frame's slot is not compared with its row's, and the lean block
+  reassembly still panics on a row that does not decode.
 - The RocksDB backend opens a directory holding a column family of a newer build.
   Its test needs the `rocksdb` feature, which this runner does not build with, so
   it is run by `make test-node` and not registered here.
-- `./soundness/verify.sh --full` has not been recorded with all 46 in the
+- `./soundness/verify.sh --full` has not been recorded with all 62 in the
   registry; the last full run is the one at `1b39b5cf` below.
 
 ## S2 — envelopes, lagging heads, block answers and nodes without an engine
@@ -218,8 +217,8 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 ## S0, S1, S2 — bounds on peers, API clients and checkpoint servers
 
 `NET-008`, `DA-008` and `API-011` join S0, `PEER-008` joins S1, and
-`GOSSIP-005`, `API-010` and `SYNC-003` join S2: 46 enforced invariants, 17 in
-S0, 10 in S1 and 19 in S2. Their rows are in the `S0 invariants`, `S1
+`GOSSIP-005`, `API-010` and `SYNC-003` join S2: 62 enforced invariants, 17 in
+S0, 10 in S1 and 35 in S2. Their rows are in the `S0 invariants`, `S1
 invariants` and `S2 invariants` tables below.
 
 - Three planted patches are refreshed for the lines around them, their
@@ -229,9 +228,9 @@ invariants` and `S2 invariants` tables below.
 
 ### Evidence
 
-- `./soundness/verify.sh --structural` passes: every one of the 370 planted
-  patches is registered once and still applies, the roadmap matches the 46
-  invariants, and the changelog's tables match the 17, 10 and 19 of S0, S1 and
+- `./soundness/verify.sh --structural` passes: every one of the 443 planted
+  patches is registered once and still applies, the roadmap matches the 62
+  invariants, and the changelog's tables match the 17, 10 and 35 of S0, S1 and
   S2.
 - `./soundness/verify.sh --invariants` passes: 487 registered tests by exact
   name, 36 of them these seven invariants'.
@@ -242,7 +241,7 @@ invariants` and `S2 invariants` tables below.
 - The fuzz corpus replay passes, 10 of 10. Every other test of `ethlambda-p2p`,
   `ethlambda-rpc`, `ethlambda-blockchain`, `ethlambda-engine`,
   `ethlambda-types` and `ethlambda` passes too.
-- `./soundness/verify.sh --full` has not been recorded with all 46 in the
+- `./soundness/verify.sh --full` has not been recorded with all 62 in the
   registry; the last full run is the one at `1b39b5cf` below.
 
 ### Remaining limitations
@@ -557,35 +556,38 @@ Fifty-four tests, twenty-one patches.
   sync reads, is not covered here: it exports every state through
   `BeaconState::to_canonical`, which clears the root on the same condition.
 
-## S2 — attester slashings disabled from gloas
+## S2 — attester slashings disabled
 
 `FC-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
 S0 network and Beacon API bounds, S2 light client and rewards".
 
 - `Store::eip_8560_applies(epoch)` is the one place that says whether EIP-8560
-  applies: enforcement is on, and the epoch is at or past `GLOAS_FORK_EPOCH`.
-  Blocks ask it with their own slot's epoch.
+  applies: enforcement is on, and the epoch is at or past the network's
+  `ATTESTER_SLASHINGS_DISABLED_EPOCH`, in fulu or later. Blocks ask it with their
+  own slot's epoch, a blinded one before the builder sees it.
 - `gossip::operations::attester_slashings_disabled` is the one reading of the
   clock for a slashing outside a block, shared by the p2p actor, the topic's
   checks and the Beacon API. It allows `MAXIMUM_GOSSIP_CLOCK_DISPARITY`, as
   the specification's `is_future_epoch` does. The p2p actor and the Beacon API
   read it when a slashing arrives and again when its checks finish.
-- The pinned specification is v1.7.1, whose fork choice and gossip vectors
+- The pinned specification is v1.7.3, whose fork choice and gossip vectors
   include EIP-8560's own, and the spec test harnesses run with enforcement on.
 
-24 tests, twelve patches.
+27 tests, fifteen patches.
 
 ### Evidence
 
-- The 24 tests registered for `FC-001` pass by exact name:
-  `ethlambda-state-transition` 14, `ethlambda-blockchain` 2, `ethlambda-p2p` 3
-  and `ethlambda-rpc` 5.
-- `soundness/planted/run.sh`, given the twelve `FC-001` patches, killed 12 of 12,
-  each with its expected test:
+- The 27 tests registered for `FC-001` pass by exact name:
+  `ethlambda-state-transition` 16, `ethlambda-blockchain` 2, `ethlambda-p2p` 3
+  and `ethlambda-rpc` 6.
+- Each of its 15 planted patches, applied by hand, fails its expected test:
 
 | Patch | Expected failure |
 |---|---|
+| `fc-001-applies-from-the-gloas-fork.patch` | `beacon::gossip::block::tests::eip_8560_rejects_a_fulu_block_from_its_epoch` |
+| `fc-001-blinded-block-skips-the-rule.patch` | `beacon::blinded_blocks::gossip_rule_tests::eip_8560_refuses_a_blinded_block_carrying_an_attester_slashing` |
 | `fc-001-block-gossip-accepts-attester-slashing.patch` | `beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing` |
+| `fc-001-fulu-block-gossip-accepts-attester-slashing.patch` | `beacon::gossip::block::tests::eip_8560_rejects_a_fulu_block_from_its_epoch` |
 | `fc-001-gossip-clock-disparity-dropped.patch` | `beacon::gossip::operations::tests::eip_8560_starts_a_clock_disparity_before_the_fork` |
 | `fc-001-import-accepts-attester-slashing.patch` | `beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off` |
 | `fc-001-late-gossip-verdict-accepted.patch` | `beacon::verdict::tests::eip_8560_ignores_an_attester_slashing_accepted_after_it_applies` |
@@ -1965,7 +1967,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `STORE-001` | Shared | The finalized-state prune range-deleted from slot 0, so the genesis state went with the first finalized snapshot interval and the Beacon API's `genesis` state id answered 404 for the rest of the directory's life | The prune starts at slot 1 at the earliest. A genesis-anchored directory reads its genesis state and block back from a reopened store after finality has moved past several intervals, on lean through `prune_old_data` (the block proof prune running across slot 0 too) and on beacon through the `genesis` state and block ids. A directory anchored at a checkpoint answers the `genesis` block and state ids with a 404, never with its anchor |
 | `CFG-001` | Shared | A key a `config.yaml` omits reads as mainnet's value, and `Config::lean()` is built over mainnet's. Once mainnet schedules gloas, a default left to that rule forks a network that never named gloas at mainnet's epoch, and gives one whose gloas is later than mainnet's, or unscheduled, a gas limit entry before its own gloas epoch, which `GasLimitSchedule::check` refuses at startup. The validator client's reading of a beacon node's spec starts from the same defaults. | An absent `GLOAS_FORK_EPOCH` is `FAR_FUTURE_EPOCH` and an absent `GAS_LIMIT_SCHEDULE` is empty, checked with a file naming neither, with gloas unscheduled by name and with gloas at epoch 600000, the last two passing the schedule's check. `Config::lean()` has gloas at `FAR_FUTURE_EPOCH` and an empty schedule. Mainnet's config decoded from SSZ has an empty schedule, which its encoding leaves out. A spec response without the gloas keys leaves gloas unscheduled in the validator client, and one with `GLOAS_FORK_EPOCH` but no `GLOAS_FORK_VERSION` is an error naming the missing key. `/eth/v1/config/spec` reports mainnet's entry with quoted values, and an empty schedule as `[]`. |
 | `NET-005` | Shared | Requests went to libp2p as they were asked for, with no count of what a peer already had open. The specification allows two concurrent requests per protocol ID, and a responder may penalise a third: Lighthouse refuses it with `RateLimited` and lowers the requester's score until it disconnects and bans it. One data column lookup per held block, all to the same custodian, passes that limit in ordinary operation. | At most two requests open per peer and beacon protocol, versions counted together, on every path that asks; lean's protocols are uncapped. The rest wait oldest first, at most 256 per peer and protocol and no longer than the protocol's response timeout, and each ends exactly once under the id its caller was given. A place frees once per request, and only for a request of the present stay. |
-| `FC-001` | Beacon | EIP-8560 disables attester slashings from an epoch each network sets (`ATTESTER_SLASHINGS_DISABLED_EPOCH`), and one reaches a node by seven paths: block import and its speculative transition, block gossip, the publish route, block production, the slashing topic, the Beacon API's pool route and the chain actor's own queue. A path that misses the rule imports, relays or proposes a block its peers refuse. A clock read without the gossip disparity, or before genesis, starts the rule at another moment than the network does. | From that epoch, in fulu or later, a block carrying an attester slashing is refused by import, speculation, gossip and the publish route, judged by its own slot's epoch, and produced blocks carry none. A standalone slashing is ignored from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before it, never before genesis, without reaching the pool, a peer or fork choice. Earlier blocks, and a network whose config does not set the key, are unaffected, and `--disable-eip-8560` turns all of it off. |
+| `FC-001` | Beacon | EIP-8560 disables attester slashings from an epoch each network sets (`ATTESTER_SLASHINGS_DISABLED_EPOCH`), and one reaches a node by eight paths: block import and its speculative transition, block gossip, the publish route, the blinded one, block production, the slashing topic, the Beacon API's pool route and the chain actor's own queue. A path that misses the rule imports, relays or proposes a block its peers refuse. A clock read without the gossip disparity, or before genesis, starts the rule at another moment than the network does. | From that epoch, in fulu or later, a block carrying an attester slashing is refused by import, speculation, gossip and both publish routes, judged by its own slot's epoch, and produced blocks carry none. A standalone slashing is ignored from `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before it, never before genesis, without reaching the pool, a peer or fork choice. Earlier blocks, and a network whose config does not set the key, are unaffected, and `--disable-eip-8560` turns all of it off. |
 | `SYNC-002` | Shared | `verify_beacon_anchor_pairing` trusted any non-zero `state_root` in the state's `latest_block_header` and filled a zero one in with the state's own root, whatever the slots, so a same-slot state with changed fields passed beside the genuine block when its header cached that block's root, and a state past its block with an unfilled header passed beside a block committing to it. `get_forkchoice_store` took a zero historical root, and a header ahead of its state, when the block committed to that header. Both refused the genuine pair of a fork's empty first slot, whose state is on the new fork and block on the old one, and `get_forkchoice_store` panicked on a lean pair. It wrote the anchor in seven commits or more, panicking when one failed, and saturated a clock past the millisecond range. `GET /lean/v0/states/finalized` zeroed the header's root whatever the state's slot, so a state past its block was served with its historical root gone, and panicked on a finalized state that was missing, unreadable or not lean's. The lean rebuild from diffs followed cyclic links for ever, rebuilt a state from a diff that names another base or slot than its block's header, and panicked on a slot that did not advance or outgrew the history's limit; another block's snapshot was served as the finalized block's state, or taken for the base of its diffs, a damaged block header was taken for the block's, and a snapshot with no root in its header was handed on without it, over which the state writer panicked on the next child, as it did on the first child of a state past its block. A state was rebuilt from a diff under a header with a zero `state_root`. `anchor_pair_is_consistent` paired a lean state past its block with a block committing to that state | Both beacon checks recompute the root at the block's own slot from the state with the field zeroed, use the historical root past it, and refuse a zero historical root (checked with a block committing to zero in both, and to the state's own root in the pairing check) and a header ahead of its state. A same-slot state caching its real root is accepted, and the store keeps the recomputed one. A phase0 block at the last slot of epoch 0 pairs with the altair state at the first of epoch 1 when the schedule activates altair there, and with none of three other schedules; a fulu block under a gloas state gets no gloas records; two forks at one slot, and a lean state or block, are refused. Times past `u64::MAX` milliseconds are refused with nothing written, up to the last that fits. The anchor goes in as one commit, holding row for row what the separate writers put down, and with the backend refusing the batch, the write to any one of its seven tables, the delete of a stale diff or the commit, the error is returned and the rows there before are there unchanged, with none added. The lean export clears the root only when `state.slot == state.latest_block_header.slot` and serves a state advanced by `process_slots` byte for byte as stored, its historical root distinct from its own; a missing finalized state is a `404`, and a checkpoint or state row that does not decode, a state that is not lean's, a header ahead of its state, a zero root past the block, a diff that skips its block's parent, one at another slot than its block's, a block at an impossible slot, a header whose `body_root` changed (the finalized block's or its parent's), a cycle of one or two and the sound snapshot of the block one slot later, or of a sibling at the same slot, are each a `500`, the last two on a second request too. A diff over an older block's state advanced to its base's slot is refused, and a snapshot whose header differs from the stored one in any one field is refused at and past the block's slot, as every snapshot is before it. A zero `state_root` is taken at that slot alone and in the state the block commits to, and a child is written and read back over such a snapshot. The child at slot 6 of a block at slot 3, over that block's state advanced to slot 4 and read from cold, is written as a snapshot with no diff, its own child at slot 7 as a diff, and both read back whole. A diff under a header with a zero `state_root` is refused, the target's own or its parent's, while the same header with no state row is a block with no state. What is refused is not cached. A lean state one slot before its block, or one or four past it, is not paired with a block that commits to it |
 | `STORE-003` | Shared | Import asked whether it already held a block's post-state by looking up the block's row first, by root alone. For a new block no row exists, and finding that out read a data block from disk on every import. | The state tables are asked by slot and root, and a block with no state is answered without looking up its row. The answer is the same wherever a state can be, a state on disk counts only at its block's own slot, and a failed read is an error. |
 | `EVENT-001` | Beacon | A head's events waited for the `forkchoiceUpdated` answer even when its payload was already `VALID`. Sent before the answer on that payload's verdict alone, they can report the head or the finalized block optimistic for good, or not optimistic when nothing vouched for it, and a gloas head whose payload was then refused stayed announced as full. | A head is announced early only when its payload is `VALID` on record and nothing else the store tracks, the finalized block's record included, is waiting for a verdict. Any other waits for the answer. A gloas head that gains or loses its payload gets another `head_v2`. |
