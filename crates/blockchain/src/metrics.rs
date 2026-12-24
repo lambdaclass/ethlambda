@@ -37,10 +37,9 @@ pub const BLOCK_PROPOSAL_ATTESTATION_BUILD_PHASES: &[&str] =
     &["select_payloads", "compact", "stf_simulate"];
 
 /// Phases of sealing a built block (`block_builder::seal_block`), observed on
-/// the same histogram: `sign_proposer` (XMSS signature over the block root),
-/// `wrap_proposer` (singleton single-message aggregate over that signature),
-/// `merge_type2` (merge of every single-message aggregate into the block's
-/// multi-message aggregate).
+/// the same histogram: `sign_proposer` (XMSS signature over the block root)
+/// and `merge_type2` (merge of every single-message aggregate plus the raw
+/// proposer signature into the block's multi-message aggregate).
 /// Per-block section labels for `lean_block_import_phase_seconds`, in the
 /// order a block crosses them. Every one of these is produced by
 /// `import_timing::ImportTimings::rows`, which a test in that module asserts.
@@ -83,7 +82,7 @@ pub const BLOCK_IMPORT_TOTAL_PHASE: &str = "total";
 /// handler call, `cascade` the block drain inside it.
 pub const BLOCK_ARRIVAL_PHASES: &[&str] = &["arrival", "cascade", "prune", "get_head", "fcu"];
 
-pub const BLOCK_PROPOSAL_SEAL_PHASES: &[&str] = &["sign_proposer", "wrap_proposer", "merge_type2"];
+pub const BLOCK_PROPOSAL_SEAL_PHASES: &[&str] = &["sign_proposer", "merge_type2"];
 
 /// Where a gossip message landed relative to the interval it was due in.
 ///
@@ -642,8 +641,7 @@ static LEAN_BLOCK_PROPOSAL_ATTESTATION_BUILD_PHASE_SECONDS: std::sync::LazyLock<
             "Phase-level time in block proposal: select_payloads (greedy per-AttestationData \
              proof pick), compact (recursive merge of proofs per AttestationData), \
              stf_simulate (candidate block state transition), sign_proposer (XMSS block-root \
-             signature), wrap_proposer (singleton single-message aggregate over it), \
-             merge_type2 (multi-message aggregate merge).",
+             signature), merge_type2 (multi-message aggregate merge).",
             &["phase"],
             vec![
                 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0
