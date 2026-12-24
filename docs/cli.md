@@ -736,7 +736,10 @@ for this epoch and the next, fetches this epoch's proposer duties (from fulu
 the next epoch's too, through the v2 endpoint, since the state's proposer
 lookahead fixes them an epoch ahead), subscribes
 to the committee subnets the attester duties need, and registers each
-validator's fee recipient with the beacon node. The subscription also tells the
+validator's fee recipient with the beacon node. A subscription round, sent at
+the epoch's start or again in the middle of it, leaves out the duties whose
+slot has passed: a Nimbus node refuses the request at the first one two slots
+old, and drops the rest. The subscription also tells the
 node which committees this client will aggregate for, which it has to know in
 advance so it can collect the votes.
 
