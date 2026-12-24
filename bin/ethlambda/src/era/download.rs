@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use eyre::{WrapErr as _, ensure};
 use reqwest::StatusCode;
-use reqwest::header::{ETAG, HeaderValue, IF_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, ETAG, HeaderValue, IF_RANGE, RANGE};
 use tracing::{info, warn};
 
 use crate::checkpoint_sync::build_client;
@@ -151,6 +151,17 @@ pub(super) async fn fetch(network: &str, file_name: &str, dir: &Path) -> eyre::R
     Ok(destination)
 }
 
+/// The size of the whole file, if `range` (a `Content-Range`) runs from byte
+/// `start` to the file's end.
+fn size_if_rest(range: &HeaderValue, start: u64) -> Option<u64> {
+    let range = range.to_str().ok()?.strip_prefix("bytes ")?;
+    let (bytes, size) = range.split_once('/')?;
+    let (first, last) = bytes.split_once('-')?;
+    let size: u64 = size.parse().ok()?;
+    (first.parse() == Ok(start) && last.parse::<u64>().ok()?.checked_add(1) == Some(size))
+        .then_some(size)
+}
+
 /// A download that keeps what it has across attempts.
 struct Download {
     url: String,
@@ -179,13 +190,23 @@ impl Download {
             .await
             .and_then(|response| response.error_for_status())
             .wrap_err_with(|| format!("downloading {url}"))?;
-        if response.status() != StatusCode::PARTIAL_CONTENT {
+        let total = if response.status() == StatusCode::PARTIAL_CONTENT {
+            // Any other part of the file would be appended in the wrong place.
+            let range = response.headers().get(CONTENT_RANGE);
+            let size = range.and_then(|range| size_if_rest(range, self.written));
+            ensure!(
+                size.is_some(),
+                "{url} answered {range:?} to a request for everything from byte {}",
+                self.written
+            );
+            size
+        } else {
             self.file.set_len(0)?;
             self.file.rewind()?;
             self.written = 0;
             self.etag = response.headers().get(ETAG).cloned();
-        }
-        let total = response.content_length().map(|rest| self.written + rest);
+            response.content_length()
+        };
         info!(%url, resumed_at = self.written, total_bytes = total, "Downloading era file");
 
         let mut next_report = self.written + PROGRESS_EVERY;
@@ -285,7 +306,7 @@ mod tests {
         let (result, bytes, requests) = download_from(&[
             "HTTP/1.1 200 OK\r\netag: \"a\"\r\ncontent-length: 10\r\n\r\n0123",
             "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 206 Partial Content\r\ncontent-length: 6\r\n\r\n456789",
+            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 4-9/10\r\ncontent-length: 6\r\n\r\n456789",
         ])
         .await;
         result.unwrap();
@@ -308,11 +329,38 @@ mod tests {
         assert_eq!(bytes, b"xyz");
     }
 
+    /// Bytes from anywhere but where the file stops, or short of its end, are
+    /// refused before any is written.
+    #[tokio::test]
+    async fn a_part_other_than_the_rest_is_refused() {
+        const CUT: &str = "HTTP/1.1 200 OK\r\netag: \"a\"\r\ncontent-length: 10\r\n\r\n0123";
+        for responses in [
+            &[
+                CUT,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 3-8/10\r\ncontent-length: 6\r\n\r\n345678",
+            ],
+            &[
+                CUT,
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 4-7/10\r\ncontent-length: 4\r\n\r\n4567",
+            ],
+            &[
+                CUT,
+                "HTTP/1.1 206 Partial Content\r\ncontent-length: 6\r\n\r\n456789",
+            ],
+        ] {
+            let (result, bytes, _) = download_from(responses).await;
+            assert!(result.is_err());
+            assert_eq!(bytes, b"0123");
+        }
+    }
+
     #[tokio::test]
     async fn a_missing_file_is_not_retried() {
-        let (result, _, requests) =
+        let (result, _, _) =
             download_from(&["HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"]).await;
-        assert!(result.is_err());
-        assert_eq!(requests.len(), 1);
+        // A second attempt would find the server gone and fail with that instead.
+        let err = result.unwrap_err();
+        let status = err.downcast_ref::<reqwest::Error>().unwrap().status();
+        assert_eq!(status, Some(StatusCode::NOT_FOUND));
     }
 }
