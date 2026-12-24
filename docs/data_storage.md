@@ -1369,6 +1369,33 @@ twelve-second ones. A staler DB, or one whose anchor checkpoint state is
 missing, falls through to checkpoint sync, which writes a fresh anchor on top
 of the existing data.
 
+### Crash tests
+
+`crates/storage/tests/crash.rs` holds this page's crash windows to what a crash
+really leaves. Every batch commits whole, so a crash leaves a prefix of the
+commits. Both tests drive one beacon chain (forks, empty slots, moving
+checkpoints, snapshots and diffs, parked columns, pruning) through `Store`,
+open what is left as a node does on start, and check the head, justified and
+finalized blocks and states, the canonical index, `LiveChain`, the rows kept
+beside a block, and the pruning floors against the rows there:
+
+- `every_commit_prefix_reopens` records every commit, the state writer's among
+  them, in the order they happened, cuts the sequence after each one, and
+  requires the rest of the chain to lead to the same head from there. It runs
+  twice, the second time with a slow state writer, so that blocks and the head
+  do outrun their states.
+- `killed_processes_reopen` (feature `rocksdb`, Unix) kills a process that is
+  writing the chain to a real directory, 36 times. `SIGKILL` tests process
+  death only: writes the kernel already has survive it, so it says nothing
+  about power loss.
+
+The windows allowed for are the ones documented here: a head whose state is
+missing (repaired), up to three live blocks without a state, a block without its
+`BeaconUnrealizedJustifications` row, and `LiveChain` rows below finality until
+the next prune. Justified or finalized without a state (`AnchorStateLost`) does
+not come up: the test's checkpoints name blocks further back than the writer's
+queue reaches. A new crash window goes in this page and in the test's `check`.
+
 One file in `--data-dir` is not RocksDB's: `node.key`, the node's secp256k1
 libp2p and discv5 identity. When `--node-key` is absent, `run_node` reads it on
 every start and generates it on the first (hex, mode `0600`). It never goes

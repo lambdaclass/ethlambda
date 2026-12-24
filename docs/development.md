@@ -222,6 +222,11 @@ What gets past the check, and therefore has to be caught in review:
    fail](./beacon_stf.md#proving-the-runners-can-fail)).
 4. **Slow crypto tests**, the leanVM proving and aggregation tests in
    `ethlambda-crypto`, are `#[ignore]`d; run them with `-- --ignored`.
+5. **Crash tests**, `crates/storage/tests/crash.rs`: a beacon directory cut at
+   every commit, and one whose writer is killed (feature `rocksdb`, Unix), must
+   reopen and continue (see [Crash tests](./data_storage.md#crash-tests)). A
+   failed kill run prints the `CRASH_TEST_SEED` that repeats its delays, though
+   not the exact commit each kill lands on.
 
 Signature checks are never switched off, in the node or in a test: no cargo
 feature, flag or thread-local may skip them, since feature unification or one
