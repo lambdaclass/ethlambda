@@ -2195,6 +2195,11 @@ impl SignedBeaconBlock {
         dispatch_block_including_lean!(self, |block| block.to_ssz())
     }
 
+    /// The length of [`Self::to_ssz`]'s output, without encoding it.
+    pub fn encoded_len(&self) -> usize {
+        dispatch_block_including_lean!(self, |block| block.encoded_len())
+    }
+
     /// The merkle root of the unsigned `message`, which is what the proposer's
     /// `signature` is actually over.
     ///

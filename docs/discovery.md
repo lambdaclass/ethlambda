@@ -225,6 +225,17 @@ record this node serves moves with it: the same call republishes its `eth2`
 entry (see [The ENR](#the-enr)), so a peer running these rules keeps admitting
 the node after a boundary.
 
+A record is also held to where its network's peers can be
+(`is_dialable_address`), since anyone can sign one naming an address this node
+can reach and they cannot. On a built-in network (`mainnet`, `sepolia`, `hoodi`,
+`plataberget`) only publicly routable addresses are dialed: loopback, private,
+link-local (where cloud metadata services sit), shared (CGNAT) and reserved
+ranges are not, mapped into IPv6 or not. A network loaded from a directory and a
+lean one may be a devnet, whose peers live at just those addresses, so there only
+an address that names no single host (unspecified, multicast, broadcast) is left
+out. A record with one good address is dialed at that one, and one with none is
+rejected (`UndialableAddress`). Bootnodes bypass this as they do the rest.
+
 A differing `next_fork_version` or `next_fork_epoch` is *not* grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
 upcoming fork but compatible now.

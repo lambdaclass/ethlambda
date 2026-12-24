@@ -555,6 +555,8 @@ the chain actor writes, so no request waits on the actor.
   attestation this node relays has passed the `beacon_attestation_{subnet_id}`
   checks first, and the ones accepted on a joined subnet are pooled. Joined
   subnets are left once their slot has passed, and never appear in `attnets`.
+  A duty on a subnet the node backbones pools its votes the same way, without
+  joining or leaving the topic, which is the node's for good.
   Every entry's validator, aggregator or not, is also recorded as attached to
   this node, as `prepare_beacon_proposer`'s are: the p2p layer sizes its
   custody by the attached validators' effective balance once an epoch, and

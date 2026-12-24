@@ -365,7 +365,9 @@ fn triage_beacon_gossip(
                 DecompressError::TooLarge { .. } | DecompressError::CompressedTooLarge { .. } => {
                     RejectReason::Oversized
                 }
-                DecompressError::Snap(_) => RejectReason::Decompress,
+                DecompressError::Snap(_) | DecompressError::ImpossibleLength { .. } => {
+                    RejectReason::Decompress
+                }
             };
             return Dispatch::Report(Outcome::Reject(reason));
         }
@@ -1451,24 +1453,27 @@ pub(crate) fn beacon_wall_slot(wire: &BeaconWire) -> u64 {
 /// phase0's `validator.md` ("Attestation subnet subscription": an aggregator
 /// joins its committee's subnet for the slot), and remember until when.
 ///
-/// A backbone subnet is already joined for good and is left alone. A subnet
-/// named twice keeps the later slot.
+/// A backbone subnet is remembered like any other, since the votes pooled for
+/// aggregators are those of the subnets remembered here
+/// (`Validated::forward` in `beacon::verdict`), but its topic is already
+/// joined for good and is left alone. A subnet named twice keeps the later
+/// slot.
 pub fn join_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64)>) {
     let Some(wire) = server.wire.beacon() else {
         return;
     };
     let mut joined = Vec::new();
     for (subnet_id, slot) in subnets {
-        if subnet_id >= ATTESTATION_SUBNET_COUNT
-            || wire.topics.attestation_topics.contains_key(&subnet_id)
-        {
+        if subnet_id >= ATTESTATION_SUBNET_COUNT {
             continue;
         }
         let until = server
             .aggregator_subnets
             .entry(subnet_id)
             .or_insert_with(|| {
-                joined.push(subnet_id);
+                if !wire.is_backbone_subnet(subnet_id) {
+                    joined.push(subnet_id);
+                }
                 slot
             });
         *until = (*until).max(slot);
@@ -1561,7 +1566,8 @@ pub fn prune_attestation_pool(server: &P2PServer) {
     server.store.attestation_pool().prune_before(now);
 }
 
-/// Leave every aggregator subnet whose last slot has passed.
+/// Forget every aggregator subnet whose last slot has passed, and leave its
+/// topic unless this node backbones it.
 pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
     let Some(wire) = server.wire.beacon() else {
         return;
@@ -1575,6 +1581,9 @@ pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
         .collect();
     for subnet_id in &expired {
         server.aggregator_subnets.remove(subnet_id);
+        if wire.is_backbone_subnet(*subnet_id) {
+            continue;
+        }
         for held in wire.held_topics() {
             let topic = beacon_topics::attestation_topic_name(held.fork_digest, *subnet_id);
             server.swarm_handle.unsubscribe(IdentTopic::new(topic));

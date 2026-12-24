@@ -289,6 +289,17 @@ const GOSSIP_VALIDATION_PERMITS: usize = 128;
 /// as for gossip.
 const COLUMN_CHECK_PERMITS: usize = 16;
 
+/// How many gossiped data column sidecars may be in their chain checks, or
+/// waiting for one of the [`COLUMN_CHECK_PERMITS`] to start them, at once.
+///
+/// Those permits are shared with the columns and envelopes this node asked
+/// for, and whatever waits for one keeps its sidecars in memory, so what
+/// strangers can put in that queue has a limit of its own: four blocks' worth
+/// of columns, as many as [`beacon::deferred_columns`] holds. Past it a
+/// gossiped sidecar is dropped, and fetched by root if its block needs it.
+pub(crate) const GOSSIP_COLUMN_CHECKS: usize =
+    4 * ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS;
+
 /// How many beacon by-root answers may be hashed on blocking threads at once
 /// (`check_beacon_by_root_answer`). Each answer is up to
 /// `MAX_REQUEST_BLOCKS_DENEB` blocks to merkleize, payloads included, and one
@@ -1935,6 +1946,7 @@ impl P2P {
             )),
             sync_validation_permits: Arc::new(tokio::sync::Semaphore::new(SYNC_VALIDATION_PERMITS)),
             column_check_permits: Arc::new(tokio::sync::Semaphore::new(COLUMN_CHECK_PERMITS)),
+            gossip_column_checks: Arc::new(tokio::sync::Semaphore::new(GOSSIP_COLUMN_CHECKS)),
             by_root_check_permits: Arc::new(tokio::sync::Semaphore::new(BY_ROOT_CHECK_PERMITS)),
             attestation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ATTESTATION_VALIDATION_PERMITS,
@@ -2220,6 +2232,9 @@ pub struct P2PServer {
     pub(crate) gossip_validation_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for data column chain checks in flight on blocking threads.
     pub(crate) column_check_permits: Arc<tokio::sync::Semaphore>,
+    /// Places for gossiped sidecars in the queue for
+    /// [`Self::column_check_permits`]; see [`GOSSIP_COLUMN_CHECKS`].
+    pub(crate) gossip_column_checks: Arc<tokio::sync::Semaphore>,
     /// Permits for beacon by-root answers being hashed on blocking threads;
     /// see [`BY_ROOT_CHECK_PERMITS`].
     pub(crate) by_root_check_permits: Arc<tokio::sync::Semaphore>,
@@ -2264,8 +2279,9 @@ pub struct P2PServer {
 
     /// The attestation subnets joined for a validator client's aggregators,
     /// each with the last slot it is needed for. Short-lived by design: never
-    /// advertised in `attnets`, and left once the slot has passed. The
-    /// backbone subnets are separate and never left.
+    /// advertised in `attnets`, and left once the slot has passed. Votes on the
+    /// subnets here are pooled for those aggregators, so a backbone subnet is
+    /// here too while a duty needs it, but its topic is never left.
     pub(crate) aggregator_subnets: HashMap<u64, u64>,
 
     /// Subnet attestations and aggregates whose verdict waits for the block
@@ -4965,6 +4981,7 @@ pub(crate) mod test_support {
                 fork_id: EnrForkId::local(),
                 next_fork_digest: None,
                 custody_group_count: None,
+                public_addresses_only: false,
             },
             0,
             None,
@@ -5066,6 +5083,9 @@ pub(crate) mod test_support {
             )),
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
+            )),
+            gossip_column_checks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::GOSSIP_COLUMN_CHECKS,
             )),
             by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BY_ROOT_CHECK_PERMITS,

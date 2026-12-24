@@ -62,6 +62,7 @@ use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots, Status};
 use crate::lean::protocols::MAX_REQUEST_BLOCKS;
 use crate::peer_heads::{self, Report};
 use crate::peer_lifecycle::Stay;
+use crate::req_resp::encoding::BLOCKS_RESPONSE_BYTE_BUDGET;
 use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::swarm_adapter::{OutboundEnd, OutboundOutcome};
 use crate::{
@@ -72,6 +73,7 @@ use crate::{
 };
 use ethlambda_types::time::unix_now_ms;
 use libp2p::request_response::ResponseChannel;
+use libssz::SszEncode as _;
 
 /// Handle an inbound request's event. `protocol` names which
 /// [`ReqResp`](super::ReqResp) field `event` came from.
@@ -1512,6 +1514,27 @@ async fn take_by_root_answer(
         .inspect_err(|err| error!(%err, "Failed to forward fetched block to blockchain"));
 }
 
+/// The last slot a block range answer speaks for: `end_slot`, the last one
+/// asked for, unless the reader cut the answer at its byte budget. The slots
+/// past the last block read are then unread rather than empty, so the batch
+/// ends at that block and the next one asks from the slot after it. Taking a
+/// cut answer for the whole range would have range sync move past blocks the
+/// peer did send.
+///
+/// `blocks` are the slot and SSZ size of each block in the range. The reader
+/// stops as soon as it has read `BLOCKS_RESPONSE_BYTE_BUDGET`, so an answer
+/// that weighs less was read to its end. One that ended exactly there is taken
+/// for cut too, which costs one more request.
+fn last_slot_answered(end_slot: u64, blocks: impl Iterator<Item = (u64, usize)>) -> u64 {
+    let (last, read) = blocks.fold((None, 0_usize), |(last, read), (slot, size)| {
+        (last.max(Some(slot)), read.saturating_add(size))
+    });
+    match last {
+        Some(last) if read >= BLOCKS_RESPONSE_BYTE_BUDGET => last,
+        _ => end_slot,
+    }
+}
+
 /// Take delivery of a lean range answer: check it off the actor
 /// ([`check_lean_range_answer`] computes every block's root), and have it back
 /// as `LeanRangeChecked` ([`finish_lean_blocks_by_range_response`]).
@@ -1601,6 +1624,12 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
             return;
         }
     };
+    let end_slot = last_slot_answered(
+        end_slot,
+        blocks
+            .iter()
+            .map(|block| (block.message.slot, block.encoded_len())),
+    );
 
     let Some(ref blockchain) = server.blockchain else {
         server.end_range_session();
@@ -5335,6 +5364,12 @@ async fn take_checked_beacon_range_answer(
         fail_range_request(server, &peer, end_slot);
         return false;
     }
+    let end_slot = last_slot_answered(
+        end_slot,
+        blocks
+            .iter()
+            .map(|block| (block.slot(), block.encoded_len())),
+    );
 
     let Some(ref blockchain) = server.blockchain else {
         // No actor to forward into. A range session makes no progress either
@@ -5587,6 +5622,7 @@ pub(crate) mod tests {
                 fork_id: EnrForkId::local(),
                 next_fork_digest: None,
                 custody_group_count: None,
+                public_addresses_only: false,
             },
             0,
             None,
@@ -5675,6 +5711,9 @@ pub(crate) mod tests {
             )),
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
+            )),
+            gossip_column_checks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::GOSSIP_COLUMN_CHECKS,
             )),
             by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BY_ROOT_CHECK_PERMITS,
@@ -8218,6 +8257,76 @@ pub(crate) mod tests {
         fail_recorded_range_request(&mut server, &peer, 14, Some(session));
         assert!(server.range_sync_state.is_none());
         assert_eq!(server.peer_heads.failure_streak(&peer), 1);
+    }
+
+    /// The reader stops a block answer at its byte budget, so the slots after
+    /// its last block are unread, not empty: the batch ends at that block and
+    /// the next one starts right after it. An answer under the budget covers
+    /// every slot it was asked for, empty ones included.
+    #[tokio::test]
+    async fn a_beacon_batch_cut_at_the_byte_budget_ends_at_its_last_block() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+        server.range_sync_state = Some(RangeSyncState::new(10..2000, peer, 2000));
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
+
+        let mut heavy = beacon_chain_at(&[10, 11, 13]);
+        let transaction = vec![0_u8; BLOCKS_RESPONSE_BYTE_BUDGET / heavy.len()];
+        for block in &mut heavy {
+            let SignedBeaconBlock::Fulu(block) = block else {
+                panic!("a chain of fulu blocks");
+            };
+            block.message.body.execution_payload.transactions =
+                vec![transaction.clone().try_into().expect("within the limit")]
+                    .try_into()
+                    .expect("one transaction");
+        }
+        take_checked_beacon_range_answer(&mut server, peer, session, heavy, 10, 137, 3, Ok(()))
+            .await;
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 13]);
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 14..2000);
+
+        take_checked_beacon_range_answer(
+            &mut server,
+            peer,
+            session,
+            beacon_chain_at(&[14, 15]),
+            14,
+            141,
+            2,
+            Ok(()),
+        )
+        .await;
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 142..2000);
+    }
+
+    /// The same on lean, whose proofs weigh up to 512 KiB a block.
+    #[tokio::test]
+    async fn a_lean_batch_cut_at_the_byte_budget_ends_at_its_last_block() {
+        const PROOF: usize = 512 * 1024;
+        let peer = PeerId::random();
+        let (mut server, _seen) = range_answer_server(peer).await;
+        server.range_sync_state = Some(RangeSyncState::new(1..5000, peer, 5000));
+
+        let read = (BLOCKS_RESPONSE_BYTE_BUDGET / PROOF) as u64;
+        let heavy = (1..=read)
+            .map(|slot| {
+                let mut block = signed_block(slot, H256::ZERO);
+                block.proof.proof = vec![0_u8; PROOF].try_into().expect("at the limit");
+                block
+            })
+            .collect();
+        handle_lean_blocks_by_range_response(&mut server, heavy, peer, 1, 1024).await;
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, read + 1..5000);
+
+        let light = vec![signed_block(read + 1, H256::ZERO)];
+        let end = read + 1024;
+        handle_lean_blocks_by_range_response(&mut server, light, peer, read + 1, end).await;
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, end + 1..5000);
     }
 
     #[tokio::test]

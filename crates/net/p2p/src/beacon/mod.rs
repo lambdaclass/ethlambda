@@ -211,6 +211,13 @@ impl BeaconWire {
             .any(|topics| topics.fork_digest == digest)
     }
 
+    /// Whether this node backbones attestation subnet `subnet_id`: its topic is
+    /// joined with the rest of each digest's and left only with them, whoever
+    /// else needs the subnet meanwhile.
+    pub fn is_backbone_subnet(&self, subnet_id: u64) -> bool {
+        self.attestation_subnets.contains(&subnet_id)
+    }
+
     /// The slot the wall clock is in, from this chain's genesis and slot
     /// duration. Zero before genesis.
     pub fn wall_slot(&self) -> Slot {

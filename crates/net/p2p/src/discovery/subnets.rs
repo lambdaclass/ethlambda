@@ -493,7 +493,7 @@ mod tests {
     }
 
     fn filter() -> LeanFilter {
-        LeanFilter::new(EnrForkId::local(), COMMITTEE_COUNT)
+        LeanFilter::new(EnrForkId::local(), COMMITTEE_COUNT, false)
     }
 
     #[test]

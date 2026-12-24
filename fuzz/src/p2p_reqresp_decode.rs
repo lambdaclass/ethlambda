@@ -138,6 +138,7 @@ fn blocks_response(stream: &[u8]) -> bool {
             label,
             &config,
             GENESIS_VALIDATORS_ROOT,
+            usize::MAX,
         ))
     };
     // An answer that ends on an error chunk is an error response to the
@@ -171,6 +172,7 @@ fn data_column_sidecars_response(stream: &[u8]) -> bool {
             label,
             &config,
             GENESIS_VALIDATORS_ROOT,
+            usize::MAX,
         ))
     };
     let Ok(answer) = read(stream) else {
@@ -289,6 +291,7 @@ mod tests {
             label,
             &config,
             GENESIS_VALIDATORS_ROOT,
+            usize::MAX,
         ))
         .expect("the writer's own stream reads back")
         .items;

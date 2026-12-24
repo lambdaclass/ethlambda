@@ -873,9 +873,10 @@ for a syncing execution client; `already_seen` in
 first.
 
 `lean_data_columns_rejected_total` counts the chain checks, which run in the
-p2p layer on every sidecar gossip did not accept: every fetched sidecar, a
-gossiped one reported `Queue` or `Ignore(Overloaded)`, and a parked one sent
-back once its parent imported. A gossiped sidecar is judged first by the
+p2p layer on every sidecar gossip did not settle: every fetched sidecar, a
+gossiped one reported `Queue`, and a parked one sent back once its parent
+imported. Its `overloaded` also counts a queued gossip sidecar dropped before
+them, with every place gossip has in their queue taken. A gossiped sidecar is judged first by the
 gossip rules and counted in
 `lean_beacon_gossip_validation_total{kind="data_column_sidecar"}`; the reasons
 here are that counter's reason labels, except `already_seen`, which here

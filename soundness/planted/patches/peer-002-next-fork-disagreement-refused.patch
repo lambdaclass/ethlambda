@@ -2,11 +2,11 @@
 # Invariant: PEER-002
 # Expect: discovery::admission::tests::a_disagreement_about_the_next_fork_waits_for_the_earlier_boundary
 diff --git a/crates/net/p2p/src/discovery/admission.rs b/crates/net/p2p/src/discovery/admission.rs
-index 7301403d..a3fdb81b 100644
+index d70aa80..e5b2123 100644
 --- a/crates/net/p2p/src/discovery/admission.rs
 +++ b/crates/net/p2p/src/discovery/admission.rs
-@@ -343,6 +343,9 @@ impl LeanFilter {
-             self.attestation_committee_count,
+@@ -357,6 +357,9 @@ impl LeanFilter {
+             self.public_addresses_only,
          )?;
          peer.fork_recheck = fork_recheck_of(record, &policy);
 +        if peer.fork_recheck.is_some() {

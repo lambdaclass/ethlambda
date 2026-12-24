@@ -309,6 +309,16 @@ struct ChainSetup {
     chain: ChainActor,
 }
 
+/// Whether every peer of this network is on the public internet, which is what
+/// discovery then holds a node record to.
+///
+/// The built-in networks are the public ones. A network loaded from a directory
+/// may be a devnet, as a lean one (`None`) is, and their nodes name loopback and
+/// private addresses.
+fn is_public_network(source: Option<&network::NetworkSource>) -> bool {
+    matches!(source, Some(network::NetworkSource::BuiltIn(_)))
+}
+
 /// Boot the node, on whichever chain [`Options::network`] names.
 ///
 /// One startup path, in the order it has to happen: validate the port, register
@@ -445,6 +455,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             (Some(source), bootnodes)
         }
     };
+    let public_addresses_only = is_public_network(network_source.as_ref());
 
     // Shared, runtime-mutable aggregator flag, seeded from the CLI flag only
     // `node` takes: mainnet has no aggregation duty. Threaded into both the
@@ -855,6 +866,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         fork_id: setup.discovery.fork_id,
         next_fork_digest: setup.discovery.next_fork_digest,
         custody_group_count: setup.discovery.custody_group_count,
+        public_addresses_only,
     });
 
     let built = build_swarm(SwarmConfig {
@@ -3575,6 +3587,29 @@ validators:
             .beacon_head()
             .expect("an anchored directory has a head");
         assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
+    }
+
+    /// Discovery holds the records of a built-in network to public addresses. A
+    /// network loaded from a directory may be a devnet and a lean one is, whose
+    /// nodes would be left with no peers by that rule.
+    #[test]
+    fn only_a_built_in_network_is_public() {
+        let built_in = network::NetworkSource::built_in_mainnet().unwrap();
+        assert!(is_public_network(Some(&built_in)));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+            dir.path().join("config.yaml"),
+        )
+        .unwrap();
+        let state = beacon::mainnet_genesis_state().unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
+        let loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+        let loaded = network::NetworkSource::Loaded(Box::new(loaded));
+        assert!(!is_public_network(Some(&loaded)));
+        assert!(!is_public_network(None));
     }
 
     /// A changed fork epoch leaves genesis time and the validators root

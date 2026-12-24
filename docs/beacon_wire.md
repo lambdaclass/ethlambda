@@ -305,6 +305,15 @@ than its bound is REJECTed (`oversized`) before it is decompressed
 answer is held to the same column bound, on the length its chunk declares and
 before its frame is read; a chunk over it ends the stream.
 
+On every topic a payload whose header declares more than its compressed bytes
+can hold is refused before its output is allocated, the message id's own
+decompression included (`gossipsub/encoding.rs`). Raw snappy's densest element
+gives 64 bytes for 3, so the bound is 22 times the compressed size plus 64, which
+no valid block passes. The id is computed on the swarm task for each of an RPC's
+up to 1000 messages, so without it a few bytes a message had 10 MiB each
+allocated and zeroed there. The id does not change: a payload snappy cannot
+decompress takes the invalid-snappy domain either way.
+
 Three deliberate departures from the gloas gossip rules, each for want of state
 this node does not keep. Where the specification rejects a message whose block
 failed validation, this node (having no bad-block cache) cannot tell that from
@@ -1198,6 +1207,24 @@ bounded by the fork its context bytes name, and one whose context is no digest
 the protocol has items at is refused before its length is read. Each of these
 ends the stream.
 
+An answer as a whole is held to its request. The codec that wrote a block or
+column request reads its answer too, and refuses one chunk more than the request
+asked for (`Request::items_asked`), where the protocol's ceiling alone would let
+a peer asked for one block send 128. It also reads at most a budget of SSZ:
+`BLOCKS_RESPONSE_BYTE_BUDGET` (128 MiB) of blocks, on both chains, and
+`COLUMNS_RESPONSE_BYTE_BUDGET` (512 MiB) of sidecars, the item that crosses it
+kept. An answer over its budget is cut, not refused, since a valid range can
+weigh more: a beacon block may be 10 MiB. Range sync takes a block answer's
+missing slots for empty ones, so it ends a cut batch at its last block and starts
+the next one there (`last_slot_answered`). Columns a cut answer leaves out are
+fetched by root.
+
+A peer may have 8 streams open at once on each beacon fetch protocol of a
+connection, both directions together: the 2 the specification lets each side
+have, and as much again for ones that ended and are not reaped yet. One past that
+is dropped unread. Lean's block protocols, whose specification has no such rule,
+keep 32.
+
 A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
@@ -1286,9 +1313,9 @@ ask whether a block has a row: on RocksDB an existence check loads the value it
 finds. A block without an envelope is passed over when its turn comes, for one
 point read that misses. The P2P actor reads no envelope, one envelope is held
 per stream, and a peer that stops reading stops the reads. The reads run on
-the connection's task, as every response's encoding and compression do: each
-waits on the peer taking the chunk before it, so the work is paced by this
-node's uplink rather than by how much peers ask for. A row that fails to
+the blocking pool, as a block answer's do, under one of 8 permits every peer
+shares (`MAX_STORED_ENVELOPE_READERS`), given back before the chunk is written.
+A row that fails to
 read or to decode, the head's included, ends the answer where it is rather than
 failing the stream, so the peer keeps what it was sent: every row is decoded
 before it goes out, since a requester that cannot decode one chunk drops the
@@ -1433,8 +1460,8 @@ NUMBER_OF_COLUMNS`) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
 built to an older, wider ceiling.
 
-*Checking* what arrives over req/resp, what gossip left unjudged (`Queue` or
-`Ignore(Overloaded)`), and the sidecars the chain actor parked, handed back once
+*Checking* what arrives over req/resp, what gossip queued (`Queue`), and the
+sidecars the chain actor parked, handed back once
 the block they are checked against has a post-state
 (`BlockChainToP2P::check_data_column_sidecars`), is
 `beacon/column_checks.rs`. The sidecars of one call are grouped by block (a
@@ -1444,6 +1471,15 @@ never repeats one, a faulty one's repeats are dropped unjudged and counted as
 `already_seen`, and that bounds what one block can send to the KZG proofs at
 `NUMBER_OF_COLUMNS` sidecars. Each group is then checked in two stages, on
 `column_check_permits` permits.
+
+Work with no free permit waits for one, with no deadline, so what gossip may put
+in that queue is bounded apart: `GOSSIP_COLUMN_CHECKS` (512) sidecars, past which
+a gossiped one is dropped, while an answer to this node's own request or a
+recheck still waits its turn. A gossiped column that found no free validation
+permit (`Ignore(Overloaded)`) is dropped where it arrived, as a block is, and so
+is a queued gloas one when 512 verdicts are already held. A dropped column is
+asked for by root when its block needs it. The validation pool has as many
+permits as a block has columns, so one block's whole matrix fits in it.
 
 First, every rule before the KZG proofs, sidecar by sidecar on one thread, in
 the order `chain_checks` has always run them (`ChainPrechecks`). The rules that
