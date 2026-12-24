@@ -13,6 +13,7 @@ on:
     paths:
       - "tooling/kurtosis-assertoor/**"
       - ".github/workflows/kurtosis_assertoor.yml"
+      - ".github/actions/install-kurtosis/**"
   workflow_dispatch:
     inputs:
       image:
@@ -110,13 +111,9 @@ jobs:
         uses: $/.github/actions/free-disk
 
       - name: Install kurtosis
-        run: |
-          echo "deb [trusted=yes] https://sdk.kurtosis.com/kurtosis-cli-release-artifacts/ /" \
-            | sudo tee /etc/apt/sources.list.d/kurtosis.list
-          sudo apt-get update
-          sudo apt-get install -y "kurtosis-cli=$KURTOSIS_VERSION"
-          kurtosis analytics disable
-          kurtosis version
+        uses: $/.github/actions/install-kurtosis
+        with:
+          version: ${{ env.KURTOSIS_VERSION }}
 
       # Run the package from a clone checked against the pinned commit, so the
       # run uses exactly that commit.
@@ -204,13 +201,9 @@ jobs:
         uses: $/.github/actions/free-disk
 
       - name: Install kurtosis
-        run: |
-          echo "deb [trusted=yes] https://sdk.kurtosis.com/kurtosis-cli-release-artifacts/ /" \
-            | sudo tee /etc/apt/sources.list.d/kurtosis.list
-          sudo apt-get update
-          sudo apt-get install -y "kurtosis-cli=$KURTOSIS_VERSION"
-          kurtosis analytics disable
-          kurtosis version
+        uses: $/.github/actions/install-kurtosis
+        with:
+          version: ${{ env.KURTOSIS_VERSION }}
 
       # The base battery's pin: it has ethlambda's builder flags
       # (ethpandaops/ethereum-package#1515) and the builder's enode bootnodes
