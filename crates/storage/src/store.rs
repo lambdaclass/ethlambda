@@ -13132,9 +13132,13 @@ mod tests {
 
     #[test]
     fn a_state_over_a_corrupt_parent_delta_is_written_whole() {
-        let looped = crate::beacon_state_delta::frame(beacon_chain_root(2), 2, 8, b"delta");
-        let key = |tip: &H256| encode_slot_root_key(2, tip);
-        assert_written_whole_over(Table::StateDiffs, key, looped);
+        let looped = beacon_chain_root(2);
+        let unknown = H256::from([0xee; 32]);
+        for base in [looped, unknown] {
+            let row = crate::beacon_state_delta::frame(base, 2, 8, b"delta");
+            let key = |tip: &H256| encode_slot_root_key(2, tip);
+            assert_written_whole_over(Table::StateDiffs, key, row);
+        }
     }
 
     #[test]

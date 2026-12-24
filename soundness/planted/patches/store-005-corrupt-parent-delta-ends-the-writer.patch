@@ -4,13 +4,12 @@
 diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
 --- a/crates/storage/src/state_writer.rs
 +++ b/crates/storage/src/state_writer.rs
-@@ -1355,7 +1355,8 @@
+@@ -1355,7 +1355,7 @@
              Some((last_root, snapshot_root)) if last_root == parent_root => snapshot_root,
              _ => {
                  let view = self.backend.begin_read().expect("read view");
--                nearest_snapshot_root(view.as_ref(), &parent_root)?
-+                nearest_snapshot_root(view.as_ref(), &parent_root)
-+                    .expect("read")
-                     .expect("parent state must exist to diff against")
-             }
-         };
+-                let reached = nearest_snapshot_root(view.as_ref(), &parent_root)?;
++                let reached = nearest_snapshot_root(view.as_ref(), &parent_root).expect("read");
+                 reached.ok_or_else(|| {
+                     let reason = "its deltas name a block with no row".to_owned();
+                     corrupt_state(&parent_root, reason)

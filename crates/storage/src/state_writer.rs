@@ -1355,8 +1355,11 @@ impl StateWriter {
             Some((last_root, snapshot_root)) if last_root == parent_root => snapshot_root,
             _ => {
                 let view = self.backend.begin_read().expect("read view");
-                nearest_snapshot_root(view.as_ref(), &parent_root)?
-                    .expect("parent state must exist to diff against")
+                let reached = nearest_snapshot_root(view.as_ref(), &parent_root)?;
+                reached.ok_or_else(|| {
+                    let reason = "its deltas name a block with no row".to_owned();
+                    corrupt_state(&parent_root, reason)
+                })?
             }
         };
         if self
