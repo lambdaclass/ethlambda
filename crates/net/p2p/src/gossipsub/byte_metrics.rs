@@ -20,11 +20,6 @@ use super::messages::{
 use crate::Gossipsub;
 use crate::beacon::topics::metric_kind;
 
-/// Topics joined over the life of the process, past which gossipsub counts no
-/// new one. It forgets none, and its default of 300 is short of the two digests
-/// a node on every subnet holds around a fork.
-const MAX_TOPICS: usize = 1024;
-
 /// What other clients put before gossipsub's own metric names, and no `lean_`,
 /// so that one query reads them all.
 const PREFIX: &str = "gossipsub_";
@@ -55,7 +50,11 @@ pub(crate) struct GossipBytes {
 pub(crate) fn instrument(gossipsub: Gossipsub) -> (Gossipsub, GossipBytes) {
     let mut registry = Registry::default();
     let config = MetricsConfig {
-        max_topics: MAX_TOPICS,
+        // Topics gossipsub counts over the life of the process. It forgets none,
+        // so any limit is reached after enough fork digests, and every topic
+        // joined from then on goes uncounted. No limit is needed: the only
+        // topics left to count are the ones this node joins.
+        max_topics: usize::MAX,
         // A topic this node never joined is one a peer named.
         max_never_subscribed_topics: 0,
         ..Default::default()
