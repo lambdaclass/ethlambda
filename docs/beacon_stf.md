@@ -812,7 +812,7 @@ debug assertion bounds it).
 `containers/heze.rs` has its containers at consensus-specs `v1.7.3`
 (hegota-devnet-1), with #5987's
 post-quantum material sizes (80 bytes for a validator, 40 for a builder,
-the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
+the first 40 unique; 160-bit keys, since leanVM 0.24), its `sweep_threshold` and
 `target_index`, and #5990's `slot` (EIP-8015, EIP-8365, EIP-8483): the
 state and block body without the eth1
 bridge's fields, which keep their positions as inactive `active_fields` bits,
@@ -919,7 +919,7 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   password `<0xpubkey>.txt`); a definitions entry naming a 40-byte key is a
   PQ key, never loaded into the BLS store. Both trees load from
   eth2-val-tools' key files (`pq::key_files`: `<fp>-<chain>-validator.json`
-  with the ranges and `leanvm: 0.24`, `.bin`, `.xmss`, `.vrf`), found in
+  with the ranges and `leanvm: 0.25`, `.bin`, `.xmss`, `.vrf`), found in
   `--pq-key-files-dir`, the validators directory, its parent or above the
   keystore. Checks, cheapest first (`pq::keys`' module doc): the public key's
   parameter half against the seed and range (`lean_xmss::is_key_of`), each
@@ -927,8 +927,8 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   key's root, and its first and last node rebuilt from the seed
   (`LeanXmssError::CacheNotOfSeed`); leanVM itself ties no root to a seed.
   Without a cache a key is built over its range on the blocking pool (the
-  full range takes hours). leanVM 0.23 key files and 32-byte keys are
-  refused by name.
+  full range takes hours). Key files of another leanVM, earlier or later, and
+  32-byte keys are refused by name.
 - Each leanXMSS key's next unused leaf is a row of the slashing-protection
   database's `leanxmss_leaves` table (its key, the 40 bytes, is in
   `leanxmss_keys`; `pq::leaf_counter` holds the rules), kept in memory beside
@@ -1094,7 +1094,7 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   survives); deposits renamed; legacy validators' partial withdrawals
   dropped; legacy validators exited, withdrawable no sooner than the full
   delay; effective balances updated; builder payments settled against the
-  heze state's quorum. The cases of orb-devnet-1's table are `upgrade.rs`'s
+  heze state's quorum. The upgrade's cases, one by one, are `upgrade.rs`'s
   `izar_case` tests; the request rules (address, duplicate key,
   overwrite) are heze's own tests.
 

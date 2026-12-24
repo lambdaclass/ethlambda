@@ -128,7 +128,7 @@ impl KeyFiles {
             };
             return Err(refuse(format!(
                 "these are keys of leanVM {release}, not those of leanVM {LEANVM_RELEASE} this \
-                 client signs with: make the keys again with a current pq-keys"
+                 client signs with: make the keys again with a pq-keys of leanVM {LEANVM_RELEASE}"
             )));
         }
         let leaves = parse_range(&parsed.xmss_leaves).map_err(refuse)?;
@@ -175,10 +175,11 @@ impl KeyFiles {
                 Some(KEYS_EXT) if !file.with_extension(PARAMS_EXT).exists() => {
                     return Err(Error::PqKeys {
                         path: file.display().to_string(),
-                        reason: "a key file without its parameters file, which pq-keys has \
-                                 written since leanVM 0.24: these are keys of an earlier \
-                                 leanVM, make them again with a current pq-keys"
-                            .to_owned(),
+                        reason: format!(
+                            "a key file without its parameters file, which pq-keys has written \
+                             since leanVM 0.24: these are keys of an earlier leanVM, make them \
+                             again with a pq-keys of leanVM {LEANVM_RELEASE}"
+                        ),
                     });
                 }
                 _ => {}
@@ -393,17 +394,24 @@ mod tests {
     }
 
     #[test]
-    fn keys_of_an_earlier_leanvm_are_refused() {
+    fn keys_of_another_leanvm_are_refused() {
         let path: AccountPath = "m/5326/3600/1/0/0".parse().unwrap();
-        for params in [
-            r#"{"xmss_leaves":"0:15"}"#.as_bytes(),
-            br#"{"leanvm":"0.23","xmss_leaves":"0:15"}"#,
+        for (params, release) in [
+            (r#"{"xmss_leaves":"0:15"}"#.as_bytes(), "0.23"),
+            (br#"{"leanvm":"0.23","xmss_leaves":"0:15"}"#, "0.23"),
+            (br#"{"leanvm":"0.24","xmss_leaves":"0:15"}"#, "0.24"),
+            (br#"{"leanvm":"0.26","xmss_leaves":"0:15"}"#, "0.26"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             write(dir.path(), "aa-1-validator.json", params);
             write(dir.path(), "aa-1-validator.bin", &[1; KEY_RECORD_SIZE]);
             match KeyFiles::find(dir.path(), &path, &XmssPubkey([1; 40])) {
-                Err(Error::PqKeys { reason, .. }) => assert!(reason.contains("0.23"), "{reason}"),
+                Err(Error::PqKeys { reason, .. }) => assert!(
+                    reason.starts_with(&format!(
+                        "these are keys of leanVM {release}, not those of leanVM 0.25"
+                    )),
+                    "{reason}"
+                ),
                 other => panic!("{other:?}"),
             }
         }

@@ -67,7 +67,7 @@ use ethlambda_types::beacon::primitives::{
 use tracing::{info, warn};
 
 use super::erc8517::{self, AccountPath, Role};
-use super::key_files::KeyFiles;
+use super::key_files::{KeyFiles, LEANVM_RELEASE};
 use super::keystore::Erc8519Keystore;
 use super::leaf_counter;
 use super::remote_caches::{self, CacheFile};
@@ -607,9 +607,10 @@ pub fn refuse_earlier_keys(definitions: &ValidatorDefinitions) -> Result<()> {
         if width == LEANVM_0_23_PUBKEY_BYTES {
             return Err(Error::PqKeys {
                 path: definition.voting_public_key.clone(),
-                reason: "a 32-byte key, one of leanVM 0.23; this client signs with the 40-byte \
-                         keys of leanVM 0.24: make the keys again with a current pq-keys"
-                    .to_string(),
+                reason: format!(
+                    "a 32-byte key, one of leanVM 0.23; this client signs with the 40-byte keys \
+                     of leanVM {LEANVM_RELEASE}: make the keys again with a pq-keys of that release"
+                ),
             });
         }
     }
