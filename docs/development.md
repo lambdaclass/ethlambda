@@ -460,7 +460,7 @@ is the cost of one crate holding both chains' rules.
 ### Heap profiling stays out of the node's graph
 
 The node only dumps jemalloc's raw heap profile (`tikv-jemalloc-ctl`, served on
-`/debug/jemalloc/heap`); `tooling/heap-profile`, a workspace of its own like
+`/debug/jemalloc/heap` with `--enable-heap-profiling`); `tooling/heap-profile`, a workspace of its own like
 `tooling/event-monitor`, converts dumps to pprof or a flamegraph offline. The
 converter cannot live in the node: `jemalloc_pprof`'s `pprof_util` enables
 prost's `no-recursion-limit`, and Cargo unifies features, so it would lift the

@@ -118,10 +118,10 @@ one the node does not check:
   build a payload.
 - **On a lean node, who aggregates.** `POST /lean/v0/admin/aggregator` switches
   the aggregator role on or off.
-- **On the metrics server, heap profiles.** `/debug/jemalloc/heap` writes a
-  jemalloc heap dump on request, one at a time: a request while one is being
-  written is a `503`. A default Linux build has profiling on from startup;
-  other platforms answer `501`.
+- **On the metrics server, heap profiles, when asked for.** With
+  `--enable-heap-profiling`, `/debug/jemalloc/heap` writes a jemalloc heap dump
+  on request, one at a time: a request while one is being written or sent is a
+  `503`. Without the flag the route is not there (`404`).
 
 ## API Server (`:5052`)
 
@@ -1915,18 +1915,24 @@ both full at once can use every core:
 | Validator duties (proposer v1 and v2, attester, sync committee, `liveness`, `aggregate_attestation`, `sync_committee_contribution`) | half the cores, rounded up, 1 to 6 |
 | Block production (`produceBlockV3`/`V4`) and the execution payload envelope `GET` (`proposal_jobs`) | 2 |
 | Block, blinded block and execution payload envelope publishes | 2 |
-| Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids | `min(4, cores)` |
+| Execution payload envelope publishes in progress, the wait for the block included | 8 |
+| Builder registrations (`register_validator`), taken before the body is read | 2 |
+| Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids, proposer preferences | `min(4, cores)` |
 | `/eth/v1/events` subscribers, held for the stream's life | 64 |
 | Blob reconstructions (`/eth/v1/beacon/blobs`) | 1 |
 | Registry-sized response bodies in memory (`validators`, `validator_balances`, `validator_identities` with no ids or more than 4096; `rewards/attestations` with no ids or more than 4096; `light_client/updates` past 4 MiB; `beacon/blobs` with any blob to serve; `debug/beacon/heads` and both `debug/fork_choice` routes), held until the body is sent | 2 |
-| Medium response bodies in memory, many records but usually a few megabytes (a block past 512 KiB; `light_client/updates` past 512 KiB; `rewards/attestations` naming 1025 to 4096 ids; `committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `GET pool/attestations`; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars`; `validators`, `validator_balances`, `validator_identities` naming 1025 to 4096 ids), held until the body is sent | half the cores, rounded up, 1 to 6 |
+| Medium response bodies in memory, many records but usually a few megabytes (a block past 512 KiB; `light_client/updates` past 512 KiB; `rewards/attestations` naming 1025 to 4096 ids; `committees` unless both `slot` and `index` pin one committee; `pending_deposits`, `pending_partial_withdrawals`, `pending_consolidations`; `builder_pending_payments`, `builder_pending_withdrawals`, `builders`; `GET execution_payload_envelopes/{block_id}`; `GET pool/attestations` and the pool's slashings, exits and BLS changes; `GET headers` listing more than 16 blocks; `debug/beacon/data_column_sidecars`; `validators`, `validator_balances`, `validator_identities` naming 1025 to 4096 ids), held until the body is sent | half the cores, rounded up, 1 to 6 |
 
 Block, blinded block and envelope publishing (decoding, the parent's state,
 every check and the envelope's wait for its block) runs on the blocking pool
 under its own publish gate, never the job gate, so registry scans, attestation
 batches and block reads saturating the job gate can neither delay a proposal
 nor answer it `503`; the publish gate has the same queue and deadline, so a
-flood of publishes is still refused. Validator duty and pool submissions
+flood of publishes is still refused. An envelope waiting for its block gives its
+publish permit back meanwhile, for up to 4 s, still holding the envelope, its
+blobs and an event subscription, so its whole publish also takes one of 8 places
+of its own. A builder registration takes its permit before its body is read, and
+the body then has 10 s to arrive. Validator duty and pool submissions
 (attestation batches, aggregates, payload attestations, operations and
 execution payload bids) run their checks, signatures included, under a
 submission gate of their own, so heavy reads saturating the job gate cannot
@@ -2333,11 +2339,11 @@ is sent once.
 |--------|------|----------|-------------|
 | `GET` | `/metrics` | text | Prometheus-format metrics |
 | `GET` | `/health` | JSON | Liveness check (same payload as the API health endpoint) |
-| `GET` | `/debug/jemalloc/heap` | bytes | Raw jemalloc heap dump (`heap_v2`) |
+| `GET` | `/debug/jemalloc/heap` | bytes | Raw jemalloc heap dump (`heap_v2`); only with `--enable-heap-profiling`, `404` otherwise |
 
 The metrics endpoint reads from the global Prometheus registry and needs no store access. See [Metrics](./metrics.md) for the full list of exposed series.
 
-The heap-profiling endpoint is backed by jemalloc's built-in profiler and is **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux it returns `500` if profiling was not enabled at startup, and `503` at once while another dump is being written. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects.
+The heap-profiling endpoint is mounted only when the node is started with `--enable-heap-profiling`: the port takes no authentication, and a dump names the process's memory map. It is backed by jemalloc's built-in profiler and is **only functional on Linux**; other platforms return `501 Not Implemented`. On Linux it returns `500` if profiling was not enabled at startup (or if the dump failed, whose cause is logged and not answered), and `503` at once while another dump is being written or sent. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects, and then until its client has read it.
 
 The dump is jemalloc's own format: sampled stacks of raw return addresses followed by the process's memory map. It is served as `application/octet-stream`, not text, since the map's file paths need not be UTF-8. It names no build, so the response carries the running binary's GNU build ID, in hex, as an `X-Ethlambda-Build-Id` header when the binary has one. The node does not symbolize or convert the dump. `tooling/heap-profile` turns it into a pprof profile or a flamegraph offline, given the same `ethlambda` binary (`jeprof` reads it too):
 

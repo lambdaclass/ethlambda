@@ -63,7 +63,11 @@
 //! `publish_jobs` permit, never a `jobs` one, so registry scans, attestation
 //! batches and block reads saturating `jobs` can neither delay nor `503` a
 //! proposal. The gate is still bounded, with the same queue, so a flood of
-//! publishes is refused like any other overload.
+//! publishes is refused like any other overload. An envelope publish gives
+//! that permit back while it waits for its block, for seconds, holding the
+//! envelope, its blobs and an event subscription; so how many may be in
+//! progress at once has a gate of its own around the whole of each
+//! (`envelope_publishes`).
 //!
 //! Validator duty and pool submissions are admitted apart from reads too: the
 //! checks of a submitted attestation batch, aggregate, payload attestation,
@@ -97,6 +101,8 @@ use std::{
 };
 
 use axum::body::Bytes;
+use axum::extract::{FromRequest as _, Request};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, body::Body};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -229,7 +235,11 @@ impl Gate {
     /// Run `work` on the blocking pool under `permit`, which moves into the
     /// task and is released when `work` returns, even if the caller stops
     /// waiting for it first.
-    async fn run_admitted<T, F>(&self, permit: OwnedSemaphorePermit, work: F) -> Result<T, ApiError>
+    pub(crate) async fn run_admitted<T, F>(
+        &self,
+        permit: OwnedSemaphorePermit,
+        work: F,
+    ) -> Result<T, ApiError>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -309,6 +319,10 @@ pub(crate) struct AdmissionLimits {
     /// Concurrent block, blinded block and execution payload envelope
     /// publishes, from the body's decode to the last check.
     pub(crate) publish_jobs: usize,
+    /// Execution payload envelope publishes in progress, from before the
+    /// body's decode to the answer, the wait for the envelope's block
+    /// included.
+    pub(crate) envelope_publishes: usize,
     /// Concurrent block productions (`produceBlockV3` and `V4`, each half of
     /// one) and execution payload envelope reads for a proposal.
     pub(crate) proposal_jobs: usize,
@@ -353,6 +367,7 @@ impl Default for AdmissionLimits {
             jobs: half_the_cores(parallelism),
             duty_jobs: half_the_cores(parallelism),
             publish_jobs: 2,
+            envelope_publishes: 8,
             proposal_jobs: 2,
             submission_jobs: parallelism.clamp(1, 4),
             attester_slashing_jobs: 2,
@@ -403,8 +418,25 @@ pub(crate) fn needs_medium_gate(ids: usize) -> bool {
     ids > MAX_IDS_WITHOUT_MEMORY_GATE && ids <= MAX_IDS_FOR_MEDIUM_GATE
 }
 
+/// How long the body of a request that already holds a permit may take to
+/// arrive. A caller that sends its headers and then stalls would otherwise keep
+/// the permit for as long as it kept the connection open.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Read the body of a request admitted before it was read, within the route's
+/// body limit and [`BODY_READ_TIMEOUT`]. For a handler that takes its permit
+/// first, so that what waits for one is a request and not a body in memory.
+pub(crate) async fn read_admitted_body(request: Request) -> Result<Bytes, Response> {
+    tokio::time::timeout(BODY_READ_TIMEOUT, Bytes::from_request(request, &()))
+        .await
+        .map_err(|_| {
+            ApiError::BadRequest("the request body did not arrive in time").into_response()
+        })?
+        .map_err(IntoResponse::into_response)
+}
+
 /// How many requests may queue behind a busy gate.
-const MAX_WAITING: usize = 32;
+pub(crate) const MAX_WAITING: usize = 32;
 /// How many requests may queue behind the two read gates, `jobs` and
 /// `duty_jobs`. Most `jobs` reads (headers, roots, blocks, balances) take
 /// milliseconds, so a burst of them drains well inside `MAX_WAIT`, and the
@@ -414,7 +446,7 @@ const MAX_WAITING: usize = 32;
 /// an epoch's committees) still waits at most `MAX_WAIT` before its `503`.
 const MAX_READ_WAITING: usize = 128;
 /// How long a queued request waits before it is a `503`.
-const MAX_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(10);
 /// How long a queued state export waits: one export can take seconds to
 /// produce on a large state.
 const MAX_EXPORT_WAIT: Duration = Duration::from_secs(30);
@@ -428,6 +460,7 @@ pub(crate) struct RpcAdmission {
     pub(crate) jobs: Gate,
     pub(crate) duty_jobs: Gate,
     pub(crate) publish_jobs: Gate,
+    pub(crate) envelope_publishes: Gate,
     pub(crate) proposal_jobs: Gate,
     pub(crate) submission_jobs: Gate,
     pub(crate) attester_slashing_jobs: Gate,
@@ -460,6 +493,12 @@ impl RpcAdmission {
             jobs: Gate::new("jobs", limits.jobs, MAX_READ_WAITING, MAX_WAIT),
             duty_jobs: Gate::new("duty_jobs", limits.duty_jobs, MAX_READ_WAITING, MAX_WAIT),
             publish_jobs: Gate::new("publish_jobs", limits.publish_jobs, MAX_WAITING, MAX_WAIT),
+            envelope_publishes: Gate::new(
+                "envelope_publishes",
+                limits.envelope_publishes,
+                MAX_WAITING,
+                MAX_WAIT,
+            ),
             proposal_jobs: Gate::new("proposal_jobs", limits.proposal_jobs, MAX_WAITING, MAX_WAIT),
             submission_jobs: Gate::new(
                 "submission_jobs",

@@ -10,10 +10,15 @@
 //! dependency graph, and the one `jemalloc_pprof` brings changes prost's
 //! decoding limits for every crate in it (`make prost-limit-check`).
 //!
+//! Served only when the operator asks for it (`RpcConfig::heap_profiling`): the
+//! metrics port takes no authentication, and a dump names the process's memory
+//! map and costs a walk of every sampled allocation.
+//!
 //! One dump runs at a time. A request while one is being written is answered
 //! `503` at once rather than queued, and a dump keeps its slot until it ends,
 //! not until its client goes away, so dropped requests cannot pile dumps up on
-//! the blocking pool.
+//! the blocking pool. The slot then stays with the dump's bytes until they
+//! have been sent, so clients that read slowly cannot pile those up either.
 //!
 //! The dump names no build, so the response carries the running binary's GNU
 //! build ID as `X-Ethlambda-Build-Id` when it has one, and
@@ -35,6 +40,9 @@ use axum::{
 };
 #[cfg(any(target_os = "linux", test))]
 use tokio::sync::Semaphore;
+
+#[cfg(any(target_os = "linux", test))]
+use crate::beacon::admission::permit_body;
 
 /// The response header carrying the running binary's GNU build ID, in hex.
 #[cfg(any(target_os = "linux", test))]
@@ -124,9 +132,11 @@ struct Dump {
 }
 
 /// Runs `dump` on the blocking pool, unless another dump holds `gate`: then
-/// the answer is `503` at once. The permit moves into the blocking job and is
-/// released when the dump ends, so a client that goes away mid-dump frees
-/// nothing for a second one to start beside it.
+/// the answer is `503` at once. The permit moves into the blocking job, so a
+/// client that goes away mid-dump frees nothing for a second one to start
+/// beside it, and on into the body ([`permit_body`]), which releases it once it
+/// has been sent. A failure is logged and answered without its cause, which
+/// can name paths on this host.
 #[cfg(any(target_os = "linux", test))]
 async fn serve_one_dump<F>(gate: &Arc<Semaphore>, dump: F) -> Response
 where
@@ -139,17 +149,21 @@ where
         )
             .into_response();
     };
-    let job = move || {
-        let _permit = permit;
-        dump()
+    let failed = || {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to dump heap profile",
+        )
+            .into_response()
     };
+    let job = move || dump().map(|dump| dump.map(|dump| (dump, permit)));
     match tokio::task::spawn_blocking(job).await {
-        Ok(Ok(Some(dump))) => {
+        Ok(Ok(Some((dump, permit)))) => {
             // Raw bytes, not text: the memory map's paths need not be UTF-8.
             let mut response = (
                 StatusCode::OK,
-                [("content-type", "application/octet-stream")],
-                dump.body,
+                [("content-type", crate::SSZ_CONTENT_TYPE)],
+                permit_body(dump.body, permit),
             )
                 .into_response();
             if let Some(value) = dump.build_id.and_then(|id| HeaderValue::from_str(id).ok()) {
@@ -163,16 +177,14 @@ where
             "Heap profiling not enabled",
         )
             .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to dump heap profile: {err}"),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Heap profile task failed: {err}"),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            tracing::error!(%err, "Dumping the heap profile failed");
+            failed()
+        }
+        Err(err) => {
+            tracing::error!(%err, "The heap profile task failed");
+            failed()
+        }
     }
 }
 
@@ -331,8 +343,14 @@ mod tests {
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(first.headers()["content-type"], "application/octet-stream");
         assert_eq!(first.headers()[BUILD_ID_HEADER], "272caaa9");
+
+        // The dump has ended, but its bytes are still this client's to read.
+        let unread = serve_one_dump(&gate, quick_dump).await;
+        assert_eq!(unread.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = first.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"heap_v2/524288\n");
+        // The slot goes with the last of its bytes.
+        drop(body);
 
         let next = serve_one_dump(&gate, quick_dump).await;
         assert_eq!(next.status(), StatusCode::OK);
@@ -369,8 +387,10 @@ mod tests {
     #[tokio::test]
     async fn a_dump_that_fails_frees_the_gate() {
         let gate = Arc::new(Semaphore::new(1));
-        let failed = serve_one_dump(&gate, || Err(io::Error::other("no space"))).await;
+        let failed = serve_one_dump(&gate, || Err(io::Error::other("/tmp/secret"))).await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = failed.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"Failed to dump heap profile", "names no cause");
         let off = serve_one_dump(&gate, || Ok(None)).await;
         assert_eq!(off.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let panics = || -> io::Result<Option<Dump>> { panic!("the dump job panics") };

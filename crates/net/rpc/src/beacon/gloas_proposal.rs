@@ -2034,6 +2034,13 @@ async fn post_envelope_emitting(
                 .into_response();
         }
     };
+    // Held until the answer: the decoded envelope, its blobs and an event
+    // subscription wait here for the block with no publish permit, so this is
+    // what bounds how many do.
+    let _in_progress = match admission.envelope_publishes.enter().await {
+        Ok(permit) => permit,
+        Err(err) => return err.into_response(),
+    };
     // Admitted before the decode: a body with blobs runs to megabytes.
     let decoded = admission
         .publish_jobs
@@ -4469,6 +4476,67 @@ mod tests {
         importer.await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(network.envelopes.lock().unwrap().len(), 1);
+    }
+
+    /// An envelope waiting for its block holds its place until it is answered,
+    /// so with every place taken one more is a `503`, before its body is
+    /// decoded, while the publish gate the wait gave back is still free.
+    #[tokio::test]
+    async fn envelopes_waiting_for_their_blocks_are_bounded() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+
+        let state = state_to_build_on();
+        let produced = produced_without_blobs(&state);
+        let post = post_state(&state, &produced.block);
+        let signed = signed_envelope(&post, &produced);
+        let (store, _anchor) = beacon_store_with_config(state, config());
+        let p2p: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+        let admission = RpcAdmission {
+            envelope_publishes: Gate::new("envelopes", 1, 0, Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let events = EventBus::default();
+        let submit = |body: Vec<u8>, wait: Duration| {
+            let (headers, body) = envelope_request(Some("false"), body);
+            let (store, p2p) = (store.clone(), p2p.clone());
+            let (admission, events) = (admission.clone(), events.clone());
+            async move {
+                post_envelope_emitting(
+                    &store,
+                    &p2p,
+                    &PayloadCache::default(),
+                    Some(&events),
+                    &admission,
+                    &headers,
+                    Bytes::from(body),
+                    wait,
+                    EnvelopeValidation::Gossip,
+                )
+                .await
+                .status()
+            }
+        };
+
+        // Its block never comes.
+        let waiting = tokio::spawn(submit(signed.to_ssz(), Duration::from_secs(60)));
+        let placed = async {
+            while admission.envelope_publishes.available() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), placed)
+            .await
+            .expect("the waiting envelope holds a place");
+        let refused = submit(b"not an envelope".to_vec(), Duration::ZERO).await;
+        assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!waiting.is_finished());
+
+        // One that gives up gives its place back, and the next is read.
+        waiting.abort();
+        let _ = waiting.await;
+        let read = submit(b"not an envelope".to_vec(), Duration::ZERO).await;
+        assert_eq!(read, StatusCode::BAD_REQUEST);
+        assert_eq!(admission.envelope_publishes.available(), 1);
     }
 
     #[tokio::test]

@@ -2,17 +2,19 @@
 # Invariant: API-007
 # Expect: beacon::proposer_preferences::tests::a_body_that_is_not_utf8_is_refused_before_any_entry_is_judged
 diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
-index d6353b44..96d6fad3 100644
+index c4989c5..0a124f0 100644
 --- a/crates/net/rpc/src/beacon/proposer_preferences.rs
 +++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
-@@ -374,9 +374,7 @@ async fn post_proposer_preferences(
-     body: Bytes,
+@@ -407,10 +407,8 @@ async fn post_proposer_preferences(
  ) -> Response {
-     let preferences =
--        match decode_strict_list::<SignedProposerPreferences, SignedProposerPreferencesJson>(
--            &headers, &body,
--        ) {
-+        match crate::beacon::decode_list::<SignedProposerPreferences>(&headers, &body) {
-             Ok(preferences) => preferences,
-             Err(err) => return err.into_response(),
-         };
+     let events = events.map(|Extension(events)| events);
+     let work = move || {
+-        let preferences = decode_strict_list::<
+-            SignedProposerPreferences,
+-            SignedProposerPreferencesJson,
+-        >(&headers, &body)?;
++        let preferences =
++            crate::beacon::decode_list::<SignedProposerPreferences>(&headers, &body)?;
+         drop(body);
+         if preferences.len() > max_entries() {
+             return Err(ApiError::BadRequest("too many signed proposer preferences"));

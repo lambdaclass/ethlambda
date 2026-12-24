@@ -2002,8 +2002,9 @@ the disk-growth gauge for
 `Table::DataColumns` (`lean_table_bytes{table="data_columns"}`) are documented
 in full in [metrics.md](./metrics.md) rather than repeated here.
 
-`ethlambda beacon` serves these on `--metrics-port`, alongside `/health` and
-the `/debug/jemalloc/heap` heap-profiling route, from the same HTTP call site in
+`ethlambda beacon` serves these on `--metrics-port`, alongside `/health` and,
+with `--enable-heap-profiling`, the `/debug/jemalloc/heap` route, from the same
+HTTP call site in
 `run_node` that serves `ethlambda node`. Its `--api-port` serves the Beacon API
 (`start_beacon_rpc_server`) off the node's own DB-backed, anchored `Store`, and a
 `/lean/v0` path there is a `404`; see [Wiring](./rpc.md#wiring).

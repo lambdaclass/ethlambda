@@ -106,6 +106,13 @@ pub(crate) struct CommonOptions {
     pub(crate) api_port: u16,
     #[arg(long, default_value = "5054")]
     pub(crate) metrics_port: u16,
+    /// Serve jemalloc heap dumps at `/debug/jemalloc/heap` on the metrics port.
+    ///
+    /// Off by default: the port takes no authentication, and a dump names the
+    /// process's memory map and costs a walk of every sampled allocation.
+    /// Only for a port that untrusted hosts cannot reach.
+    #[arg(long)]
+    pub(crate) enable_heap_profiling: bool,
     /// Directory for RocksDB storage
     #[arg(long, default_value = "./data")]
     pub(crate) data_dir: PathBuf,
@@ -1533,6 +1540,19 @@ mod tests {
     /// `--allow-private-builder-urls` is off unless given, needs no
     /// `--builder` (the builders it concerns come from requests), and is a
     /// beacon flag: `node` refuses it.
+    #[test]
+    fn heap_dumps_are_served_only_when_asked_for() {
+        assert!(!parse_beacon(beacon_args()).common.enable_heap_profiling);
+        assert!(!parse_node(base_args()).common.enable_heap_profiling);
+
+        let mut args = beacon_args();
+        args.push("--enable-heap-profiling");
+        assert!(parse_beacon(args).common.enable_heap_profiling);
+        let mut args = base_args();
+        args.push("--enable-heap-profiling");
+        assert!(parse_node(args).common.enable_heap_profiling);
+    }
+
     #[test]
     fn private_builder_urls_are_refused_unless_allowed() {
         assert!(

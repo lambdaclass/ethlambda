@@ -50,6 +50,10 @@ pub struct RpcConfig {
     /// `build.rs`), so the binary supplies it here rather than the `net/rpc`
     /// crate building it itself.
     pub version: &'static str,
+    /// Serve heap dumps at `/debug/jemalloc/heap` on the metrics port. The port
+    /// takes no authentication, and a dump is the process's memory map and its
+    /// sampled allocations, so the operator has to ask for it.
+    pub heap_profiling: bool,
 }
 
 /// Start the RPC server in Hive test-driver mode.
@@ -115,9 +119,10 @@ pub async fn start_http_servers(
     api_router: Option<Router>,
     shutdown: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let metrics_app = Router::new()
-        .merge(metrics::start_prometheus_metrics_api())
-        .merge(build_debug_router());
+    let mut metrics_app = metrics::start_prometheus_metrics_api();
+    if config.heap_profiling {
+        metrics_app = metrics_app.merge(build_debug_router());
+    }
 
     let Some(api_router) = api_router else {
         return serve(

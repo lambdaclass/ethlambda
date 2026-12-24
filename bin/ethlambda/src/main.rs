@@ -397,7 +397,14 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         api_port: common.api_port,
         metrics_port: common.metrics_port,
         version: version::client_version(),
+        heap_profiling: common.enable_heap_profiling,
     };
+    if common.enable_heap_profiling {
+        warn!(
+            address = %SocketAddr::new(common.http_address, common.metrics_port),
+            "Serving jemalloc heap dumps at /debug/jemalloc/heap, unauthenticated"
+        );
+    }
 
     println!("\n{}", banner::for_locale());
 
