@@ -12,6 +12,7 @@ on:
     paths:
       - "tooling/kurtosis-assertoor/minimal_params.yaml"
       - ".github/workflows/kurtosis_minimal.yml"
+      - ".github/actions/install-kurtosis/**"
   workflow_dispatch:
     inputs:
       image:
