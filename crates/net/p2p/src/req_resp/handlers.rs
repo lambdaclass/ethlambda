@@ -67,9 +67,10 @@ use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::swarm_adapter::{OutboundEnd, OutboundOutcome};
 use crate::{
     BACKOFF_MULTIPLIER, BatchBlock, ColumnAsk, CustodyWait, INITIAL_BACKOFF_MS, MAX_FETCH_RETRIES,
-    MAX_SYNC_RANGE, P2PServer, PendingColumnRequest, PendingRequest, PendingRequestKind,
-    RANGE_BATCH_CUSTODY_WAIT, RangeSyncState, ReqRespProtocol, ReqRespRequestId,
-    UNKNOWN_CUSTODY_RANGE_PEERS, metrics, p2p_protocol,
+    MAX_RANGE_BATCHES_AWAITING_IMPORT, MAX_SYNC_RANGE, P2PServer, PendingColumnRequest,
+    PendingRequest, PendingRequestKind, RANGE_BATCH_CUSTODY_WAIT, RANGE_BATCH_IMPORT_POLL,
+    RangeSyncState, ReqRespProtocol, ReqRespRequestId, UNKNOWN_CUSTODY_RANGE_PEERS, metrics,
+    p2p_protocol,
 };
 use ethlambda_types::time::unix_now_ms;
 use libp2p::request_response::ResponseChannel;
@@ -335,7 +336,7 @@ async fn handle_outbound_response(
                 handle_metadata_response(server, peer, metadata);
                 // A peer's custody usually becomes known here, so
                 // a range batch held back for it may go now.
-                resume_range_batch_held_for_custody(server, ctx).await;
+                resume_held_range_batch(server, ctx).await;
             }
             ResponsePayload::DataColumnSidecars(sidecars) => {
                 trace!(
@@ -2707,9 +2708,12 @@ async fn request_next_range_batch(server: &mut P2PServer) -> bool {
 /// sync holds its batches back the same way, and for the same reason: blocks
 /// and columns go out together, and a column request sent before custody is
 /// known asks peers that do not keep the columns. Holding returns `true`, since
-/// nothing failed. The batch is re-checked when a peer's metadata arrives (see
-/// [`resume_range_batch_held_for_custody`]), on every call that would have sent
-/// it anyway, and at the deadline.
+/// nothing failed. A batch is also held while the chain actor is behind on the
+/// ones before it (see [`range_import_is_behind`]).
+///
+/// A held batch is re-checked when a peer's metadata arrives (see
+/// [`resume_held_range_batch`]), on every call that would have sent
+/// it anyway, and at the deadline or the next import poll.
 pub(super) async fn request_next_beacon_range_batch(
     server: &mut P2PServer,
     ctx: &Context<P2PServer>,
@@ -2721,6 +2725,26 @@ pub(super) async fn request_next_beacon_range_batch(
     else {
         return true;
     };
+
+    // Before custody, whose deadline is for a batch that could go otherwise.
+    let held_for_import = range_import_is_behind(server);
+    if let Some(state) = &mut server.range_sync_state {
+        if held_for_import {
+            if state.wait_for_import(Instant::now()) {
+                trace!(
+                    start_slot = batch.start,
+                    "Holding a range batch until earlier ones import"
+                );
+                send_after(
+                    RANGE_BATCH_IMPORT_POLL,
+                    ctx.clone(),
+                    p2p_protocol::RetryBeaconRangeBatch,
+                );
+            }
+            return true;
+        }
+        state.end_import_wait();
+    }
 
     let uncovered = if range_batch_needs_columns(server, &batch) {
         custody_columns_without_known_custodian(server)
@@ -2809,10 +2833,36 @@ pub(super) async fn request_next_beacon_range_batch(
     true
 }
 
-/// Re-check a range batch held back for custody, and send it if it may go now.
+/// Whether the chain actor still has [`MAX_RANGE_BATCHES_AWAITING_IMPORT`]
+/// batches to import, so that the next one has to wait.
+///
+/// Asked of each batch's last block, not of how far the head trails: the head
+/// says nothing about blocks on a branch it has not switched to, and slots
+/// overstate a span of missed ones. A batch that never imports does not hold
+/// range sync for good: `P2PServer::expire_range_watermark` forgets it once the
+/// head has not moved for a stall window, and a head past everything handed over
+/// leaves nothing to wait for.
+fn range_import_is_behind(server: &mut P2PServer) -> bool {
+    if server.head_slot() >= server.range_fetched_through {
+        server.batches_awaiting_import.clear();
+    }
+    // Newest first: each builds on the one before, so the newest imported one
+    // answers for all below it, whose states may be pruned already.
+    if let Some(imported) = server
+        .batches_awaiting_import
+        .iter()
+        .rposition(|root| peer_heads::holds_block(&server.store, root))
+    {
+        server.batches_awaiting_import.drain(..=imported);
+    }
+    server.batches_awaiting_import.len() >= MAX_RANGE_BATCHES_AWAITING_IMPORT
+}
+
+/// Re-check a range batch held back for custody or import, and send it if it
+/// may go now.
 /// Nothing happens unless a batch is held.
 ///
-/// Called at the batch's deadline and after every peer metadata answer, which
+/// Called at the batch's deadline or import poll, and after every peer metadata answer, which
 /// is where a peer's custody usually becomes known. The other place it is
 /// learned, a peer's ENR `cgc`, is read on connection, and the `Status`
 /// exchange that follows a connection re-checks the batch through
@@ -2821,14 +2871,11 @@ pub(super) async fn request_next_beacon_range_batch(
 /// Only a *held* batch: a range session also sits idle after a failed batch,
 /// until the next `Status` answer restarts it, and restarting it from here
 /// would change that behavior on every metadata answer.
-pub(crate) async fn resume_range_batch_held_for_custody(
-    server: &mut P2PServer,
-    ctx: &Context<P2PServer>,
-) {
+pub(crate) async fn resume_held_range_batch(server: &mut P2PServer, ctx: &Context<P2PServer>) {
     let held = server
         .range_sync_state
         .as_ref()
-        .is_some_and(RangeSyncState::is_waiting_for_custody);
+        .is_some_and(RangeSyncState::is_held_back);
     if held {
         request_next_beacon_range_batch(server, ctx).await;
     }
@@ -5570,6 +5617,9 @@ async fn take_checked_beacon_range_answer(
     let last = last.filter(|last| last.slot == highest);
     server.head_watch.note_delivery(peer, end_slot, first, last);
     server.range_tail = last;
+    if let Some(last) = last {
+        server.batches_awaiting_import.push_back(last.root);
+    }
     fail_contradicted_empty_answers(server, first.slot);
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
@@ -5776,6 +5826,7 @@ pub(crate) mod tests {
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through: 0,
+            batches_awaiting_import: Default::default(),
             range_tail: None,
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
@@ -11154,6 +11205,108 @@ pub(crate) mod tests {
         assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 400]);
         assert_eq!(server.range_fetched_through, 400);
         assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+    }
+
+    /// A server whose session has just been handed as many batches as may
+    /// wait for import, with none of them imported.
+    async fn server_behind_on_import(peer: PeerId) -> P2PServer {
+        let (mut server, _seen) = range_answer_server(peer).await;
+        let (first, batch) = (1, MAX_REQUEST_BLOCKS_DENEB);
+        let batches = MAX_RANGE_BATCHES_AWAITING_IMPORT as u64;
+        server.range_sync_state = Some(RangeSyncState::new(first..5_001, peer, 5_000));
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
+        let ends: Vec<u64> = (1..=batches).map(|n| n * batch).collect();
+        for (block, end) in beacon_chain_at(&ends).into_iter().zip(ends) {
+            let blocks = vec![block];
+            let checked = range_chain_check(&blocks);
+            let start = end - batch + 1;
+            take_checked_beacon_range_answer(
+                &mut server,
+                peer,
+                session,
+                blocks,
+                start,
+                end,
+                1,
+                checked,
+            )
+            .await;
+        }
+        let state = server.range_sync_state.as_mut().expect("still running");
+        state.envelopes_pending = false;
+        assert_eq!(server.batches_awaiting_import.len() as u64, batches);
+        server
+    }
+
+    fn block_range_requests(server: &P2PServer) -> usize {
+        server
+            .outbound_requests
+            .values()
+            .filter(|kind| matches!(kind, PendingRequestKind::Range { .. }))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_range_batch_waits_while_too_many_before_it_are_not_imported() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let mut server = server_behind_on_import(PeerId::random()).await;
+
+        assert!(request_next_beacon_range_batch(&mut server, &ctx).await);
+        assert_eq!(block_range_requests(&server), 0, "held");
+        assert!(
+            server
+                .range_sync_state
+                .as_ref()
+                .expect("held")
+                .is_held_back()
+        );
+
+        // The second batch imports, which answers for the first as well. The
+        // head stands in for its last block.
+        server.batches_awaiting_import[1] = server.store.head().expect("a head");
+        resume_held_range_batch(&mut server, &ctx).await;
+        assert_eq!(block_range_requests(&server), 1, "sent");
+        assert_eq!(server.batches_awaiting_import.len(), 1);
+        assert!(
+            !server
+                .range_sync_state
+                .as_ref()
+                .expect("running")
+                .is_held_back()
+        );
+    }
+
+    /// Batches that never import must not hold range sync back for good.
+    #[tokio::test]
+    async fn batches_that_never_import_are_forgotten_after_a_stall_window() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let peer = PeerId::random();
+        let mut server = server_behind_on_import(peer).await;
+        assert!(request_next_beacon_range_batch(&mut server, &ctx).await);
+        assert_eq!(block_range_requests(&server), 0, "held");
+
+        let window = peer_heads::thresholds(&server.store).stall_window;
+        for wall_slot in 10_000..=10_002 + window {
+            server.expire_range_watermark(wall_slot);
+        }
+        assert!(server.batches_awaiting_import.is_empty());
+
+        server.range_sync_state = Some(RangeSyncState::new(1..5_001, peer, 5_000));
+        assert!(request_next_beacon_range_batch(&mut server, &ctx).await);
+        assert_eq!(block_range_requests(&server), 1, "asked for again");
+    }
+
+    #[test]
+    fn a_batch_held_for_import_has_one_poll_scheduled_at_a_time() {
+        let mut state = RangeSyncState::new(1..100, PeerId::random(), 99);
+        let now = Instant::now();
+        assert!(state.wait_for_import(now));
+        assert!(!state.wait_for_import(now), "one is due already");
+        assert!(state.wait_for_import(now + RANGE_BATCH_IMPORT_POLL));
+        state.end_import_wait();
+        assert!(!state.is_held_back());
     }
 
     #[tokio::test]
