@@ -558,13 +558,15 @@ pub fn observe_beacon_gossip_verdict(
 /// `column_check` is [`P2PServer::column_check_permits`](crate::P2PServer),
 /// shared by the fetched-column and fetched-envelope checks; `recheck` is
 /// [`P2PServer::recheck_permits`](crate::P2PServer), for parked votes checked
-/// again; the rest are the five gossip pools.
+/// again; the rest are the seven gossip pools.
 pub(crate) const VALIDATION_POOLS: &[&str] = &[
     "gossip",
+    "column",
     "attestation",
     "attester_slashing",
     "builder",
     "sync",
+    "sync_message",
     "column_check",
     "recheck",
 ];
@@ -734,21 +736,48 @@ impl BlockingTask {
     }
 
     pub(crate) fn start(self) -> BlockingRun {
-        let started_at = std::time::Instant::now();
-        LEAN_BEACON_VALIDATION_QUEUE_SECONDS
-            .with_label_values(&[self.kind])
-            .observe(started_at.duration_since(self.spawned_at).as_secs_f64());
-        BlockingRun {
-            kind: self.kind,
-            started_at,
-        }
+        observe_validation_queue(self.kind, self.spawned_at.elapsed());
+        BlockingRun::start(self.kind)
     }
+}
+
+/// Observe how long one validation waited to start.
+pub(crate) fn observe_validation_queue(kind: &str, waited: std::time::Duration) {
+    LEAN_BEACON_VALIDATION_QUEUE_SECONDS
+        .with_label_values(&[kind])
+        .observe(waited.as_secs_f64());
+}
+
+static LEAN_BEACON_GOSSIP_BATCH_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        "lean_beacon_gossip_batch_size",
+        "Gossip messages whose stateful checks ran together, for the kinds checked in batches",
+        &["kind"],
+        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+    )
+    .unwrap()
+});
+
+/// Observe how many messages of `kind` one batch checked together.
+pub(crate) fn observe_gossip_batch_size(kind: &str, size: usize) {
+    LEAN_BEACON_GOSSIP_BATCH_SIZE
+        .with_label_values(&[kind])
+        .observe(size as f64);
 }
 
 /// Observes a blocking validation closure's run time on drop.
 pub(crate) struct BlockingRun {
     kind: &'static str,
     started_at: std::time::Instant,
+}
+
+impl BlockingRun {
+    pub(crate) fn start(kind: &'static str) -> Self {
+        Self {
+            kind,
+            started_at: std::time::Instant::now(),
+        }
+    }
 }
 
 impl Drop for BlockingRun {

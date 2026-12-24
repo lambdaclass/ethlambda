@@ -5642,6 +5642,13 @@ pub(crate) mod tests {
                     crate::seen_attestations_capacity(backbone_attestation_subnets),
                 ),
             seen_operations: Default::default(),
+            column_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::COLUMN_VALIDATION_PERMITS,
+            )),
+            sync_message_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SYNC_MESSAGE_VALIDATION_PERMITS,
+            )),
+            batched_checks: Default::default(),
             gossip_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::GOSSIP_VALIDATION_PERMITS,
             )),
