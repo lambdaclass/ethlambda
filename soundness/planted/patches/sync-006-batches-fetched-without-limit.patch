@@ -1,0 +1,16 @@
+# Planted bug: range sync fetches on however far import is behind, so the chain actor drops payloads and asks for each by root
+# Invariant: SYNC-006
+# Expect: req_resp::handlers::tests::a_range_batch_waits_while_too_many_before_it_are_not_imported
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 5829e80b7..3103d817e 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2855,7 +2855,7 @@ fn range_import_is_behind(server: &mut P2PServer) -> bool {
+     {
+         server.batches_awaiting_import.drain(..=imported);
+     }
+-    server.batches_awaiting_import.len() >= MAX_RANGE_BATCHES_AWAITING_IMPORT
++    server.batches_awaiting_import.len() > 64 * MAX_RANGE_BATCHES_AWAITING_IMPORT
+ }
+ 
+ /// Re-check a range batch held back for custody or import, and send it if it
