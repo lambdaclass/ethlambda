@@ -1862,6 +1862,17 @@ at the same head doubles the wait before the next. A peer that fails a range req
 synced towards again for a refresh interval, since its own `Status` requests
 are not rate limited and the highest head gets the next batch.
 
+A beacon session also waits for import. The chain actor holds at most
+`MAX_ENVELOPES_AWAITING_IMPORT` (512, four batches) gloas envelopes for blocks
+it has not imported, and one dropped past that is asked for again by root when
+its block's child comes up, a round trip per block. So the next batch is held
+back while `MAX_RANGE_BATCHES_AWAITING_IMPORT` (3) batches handed over are not
+imported (`range_import_is_behind`), and looked at again every
+`RANGE_BATCH_IMPORT_POLL` (500 ms). Each batch is judged by its last block, not
+by the head's distance, which says nothing about a branch the head has not
+switched to and overstates a span of missed slots. Batches that never import are
+forgotten when the watermark drops back to the head.
+
 Each peer is also re-asked for its `Status` every half epoch, so the head it
 reported at the handshake does not go stale for the sync gate (see
 `crates/net/p2p/src/peer_heads.rs`). An answer to that refresh starts a range

@@ -123,7 +123,7 @@ use crate::{
         fetch_envelope_from_peer,
         handlers::{
             ColumnBatch, ColumnReport, columns_custodied_by, queue_column_lookup,
-            queue_unasked_columns, resume_range_batch_held_for_custody, send_column_batch,
+            queue_unasked_columns, resume_held_range_batch, send_column_batch,
         },
     },
     swarm_adapter::{DialDenial, SwarmHandle},
@@ -233,6 +233,20 @@ const UNKNOWN_CUSTODY_RANGE_PEERS: usize = 2;
 /// uncovered columns get the unknown-custody fallback and the by-root path, as
 /// they did before the wait existed.
 const RANGE_BATCH_CUSTODY_WAIT: Duration = Duration::from_secs(30);
+
+/// How many beacon range batches may be with the chain actor, not imported,
+/// before the next one is held back.
+///
+/// Import is slower than the wire, and the actor holds only four batches of
+/// envelopes for blocks it has not imported (`MAX_ENVELOPES_AWAITING_IMPORT`,
+/// in the blockchain crate). Past that it drops them, and each dropped one is
+/// asked for again by root when its block's child comes up, a round trip per
+/// block. One batch fewer than it holds, so gossip has room beside them.
+const MAX_RANGE_BATCHES_AWAITING_IMPORT: usize = 3;
+
+/// How often a batch held back for import is looked at again. Short beside the
+/// time a batch takes to import, so the actor never runs out of blocks.
+const RANGE_BATCH_IMPORT_POLL: Duration = Duration::from_millis(500);
 
 /// How many of one peer's addresses a dial attempt starts at once.
 ///
@@ -982,6 +996,9 @@ pub(crate) struct RangeSyncState {
     /// When the next batch was first held back for custody, while it still is.
     /// Beacon-only; see [`RANGE_BATCH_CUSTODY_WAIT`].
     pub(crate) custody_wait_since: Option<Instant>,
+    /// When the next batch, held back for import, is next looked at. Beacon
+    /// only; see [`MAX_RANGE_BATCHES_AWAITING_IMPORT`].
+    import_poll_at: Option<Instant>,
 }
 
 /// A peer's empty range answers that nothing has settled yet; see
@@ -1017,7 +1034,28 @@ impl RangeSyncState {
             in_flight: false,
             envelopes_pending: false,
             custody_wait_since: None,
+            import_poll_at: None,
         }
+    }
+
+    /// Hold the next batch back for import. Returns whether the caller has to
+    /// schedule the next look: not while one is still due, so the other calls
+    /// that find the batch held do not each start a timer.
+    pub(crate) fn wait_for_import(&mut self, now: Instant) -> bool {
+        if self.import_poll_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.import_poll_at = Some(now + RANGE_BATCH_IMPORT_POLL);
+        true
+    }
+
+    pub(crate) fn end_import_wait(&mut self) {
+        self.import_poll_at = None;
+    }
+
+    /// Whether the next batch is currently held back, for custody or import.
+    pub(crate) fn is_held_back(&self) -> bool {
+        self.is_waiting_for_custody() || self.import_poll_at.is_some()
     }
 
     /// Hold the next batch back for custody, starting its wait on the first
@@ -2013,6 +2051,7 @@ impl P2P {
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through,
+            batches_awaiting_import: VecDeque::new(),
             range_tail: None,
             beacon_status: None,
             head_watch: HeadWatch::default(),
@@ -2270,6 +2309,10 @@ pub struct P2PServer {
     /// `range_sync_target`. Dropped back to the head when the blocks above
     /// the head never import; see [`Self::expire_range_watermark`].
     pub(crate) range_fetched_through: u64,
+    /// The last block of each beacon range batch handed to the chain actor and
+    /// not seen imported yet, oldest first; see
+    /// [`MAX_RANGE_BATCHES_AWAITING_IMPORT`].
+    pub(crate) batches_awaiting_import: VecDeque<H256>,
     /// The last block a range answer handed to the chain actor, by its own
     /// root. A batch from above a gap links to it before it is imported; see
     /// `req_resp::handlers::builds_below`.
@@ -3005,8 +3048,9 @@ impl P2PServer {
         self.refresh_due_peer_statuses().await;
     }
 
-    /// The deadline of a range batch held back for custody. Scheduled once,
-    /// when the batch starts waiting; see [`RANGE_BATCH_CUSTODY_WAIT`]. One
+    /// The deadline of a range batch held back for custody, or the next look at
+    /// one held back for import. The first is scheduled once, when the batch
+    /// starts waiting; see [`RANGE_BATCH_CUSTODY_WAIT`]. One
     /// that outlives its session only re-checks: a later session's batch
     /// waits from its own start (`RangeSyncState::wait_for_custody`).
     #[send_handler]
@@ -3015,7 +3059,7 @@ impl P2PServer {
         _msg: p2p_protocol::RetryBeaconRangeBatch,
         ctx: &Context<Self>,
     ) {
-        resume_range_batch_held_for_custody(self, ctx).await;
+        resume_held_range_batch(self, ctx).await;
     }
 
     /// Actor lifecycle hook: stop discovery, then save the served ENR one last
@@ -3461,6 +3505,7 @@ impl P2PServer {
                 "The head moved back below the range watermark; lowering it"
             );
             self.range_fetched_through = head_slot;
+            self.batches_awaiting_import.clear();
             self.end_range_session();
             self.head_watch.forget_deliveries();
         }
@@ -3491,6 +3536,7 @@ impl P2PServer {
             "Blocks handed over above the head never imported; fetching them again"
         );
         self.range_fetched_through = head_slot;
+        self.batches_awaiting_import.clear();
         // A session still running is fetching past blocks that never
         // imported, and its batch in flight would raise the watermark again:
         // both go, and an answer to that batch now matches no request (nor
@@ -5149,6 +5195,7 @@ pub(crate) mod test_support {
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through: 0,
+            batches_awaiting_import: Default::default(),
             range_tail: None,
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
