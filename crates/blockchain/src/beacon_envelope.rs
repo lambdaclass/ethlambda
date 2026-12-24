@@ -1642,13 +1642,15 @@ pub(crate) mod tests {
         let signers = Signers::new(4 * spe as usize, 64, 2 * spe);
         let anchor = chain::genesis(&signers, &config, &[]);
         let mut requests = pq::ExecutionRequests::default();
-        requests
-            .deposits
-            .push(electra::DepositRequest {
+        requests.deposits.push(
+            ethlambda_types::beacon::containers::electra::DepositRequest {
+                pubkey: Default::default(),
+                withdrawal_credentials: Default::default(),
                 amount: 64_000_000_000,
-                ..Default::default()
-            })
-            .unwrap();
+                signature: Default::default(),
+                index: 0,
+            },
+        );
         let (first, envelope) = chain::build_revealed(
             &anchor.post,
             1,
@@ -4125,7 +4127,7 @@ pub(crate) mod tests {
         let mut forged = honest.clone();
         forged.signature.0[300] ^= 1;
         let forged = HeldEnvelope::new(SignedExecutionPayloadEnvelope::Pq(forged), 3, 0);
-        server.hold_envelope_awaiting_columns(first.root, &first.block, forged, vec![]);
+        server.hold_envelope_awaiting_columns(first.root, &first.block, forged, vec![], vec![]);
         let mut unknown = honest;
         unknown.message.beacon_block_root = H256::repeat_byte(0x77);
         let unknown = HeldEnvelope::new(SignedExecutionPayloadEnvelope::Pq(unknown), 3, 0);
@@ -4133,6 +4135,7 @@ pub(crate) mod tests {
             H256::repeat_byte(0x77),
             &first.block,
             unknown,
+            vec![],
             vec![],
         );
         assert!(server.envelopes.awaiting_columns.is_empty());

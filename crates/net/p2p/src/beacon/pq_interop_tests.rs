@@ -144,6 +144,7 @@ impl P2PToBlockChain for ChainStandIn {
         &self,
         _envelope: Box<SignedExecutionPayloadEnvelope>,
         _arrival: BlockArrival,
+        _columns: ethlambda_network_api::EnvelopeColumns,
     ) -> Result<(), ActorError> {
         Ok(())
     }

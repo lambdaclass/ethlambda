@@ -523,16 +523,14 @@ fn prepare_gloas_proposal_on(
             .get_execution_payload_envelope(&head_root)
             .map_err(|_| ProposalError::Internal("store read failed"))?
             .ok_or(ProposalError::ParentEnvelopeMissing)?;
-        // The store keeps each envelope as its block's fork's container. An
-        // earlier parent's requests widen losslessly into PQ's, and a heze or
-        // gloas body takes its own fork's back out of them.
+        // The store keeps each envelope as its block's fork's container. A
+        // gloas parent's requests widen losslessly into heze's container, which
+        // PQ keeps, and a gloas body takes its own fork's back out of them.
         match envelope {
             SignedExecutionPayloadEnvelope::Gloas(envelope) => {
                 envelope.message.execution_requests.into()
             }
-            SignedExecutionPayloadEnvelope::Heze(envelope) => {
-                envelope.message.execution_requests.into()
-            }
+            SignedExecutionPayloadEnvelope::Heze(envelope) => envelope.message.execution_requests,
             SignedExecutionPayloadEnvelope::Pq(envelope) => envelope.message.execution_requests,
         }
     } else {

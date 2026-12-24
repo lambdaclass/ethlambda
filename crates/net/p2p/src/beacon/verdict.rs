@@ -2760,6 +2760,7 @@ mod tests {
                 &mut server,
                 envelope(2, 3),
                 sidecars,
+                None,
             )
             .await;
 

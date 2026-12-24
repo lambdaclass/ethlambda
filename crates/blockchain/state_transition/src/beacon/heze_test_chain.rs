@@ -555,7 +555,7 @@ mod tests {
             let inputs = gloas_payload_inputs(
                 &state,
                 build_on_full,
-                &parent_requests.clone().into(),
+                &parent_requests.clone(),
                 &config,
                 &pubkey_indices,
             )
@@ -578,10 +578,10 @@ mod tests {
                     attestations: Vec::new(),
                     operations: Default::default(),
                     payload_attestations: Vec::new(),
-                    parent_execution_requests: parent_requests.into(),
+                    parent_execution_requests: parent_requests,
                     execution_payload: payload.clone(),
                     blob_kzg_commitments: Vec::new(),
-                    execution_requests: expected_envelope.execution_requests.clone().into(),
+                    execution_requests: expected_envelope.execution_requests.clone(),
                     sync_aggregate: empty_sync_aggregate(),
                 },
                 &config,
