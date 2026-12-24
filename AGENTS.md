@@ -42,7 +42,7 @@ Tests need `--profile release-fast`: unoptimised signature verification and aggr
 - **Conversions:** `From`/`Into`, not `from_x`/`to_x`.
 - **Ownership:** take large values (`SignedBlock`) by value, so callers clone where the cost shows.
 - **Errors:** `.inspect()`/`.inspect_err()` for side effects; `if let Err`/`match` only to change control flow; `.map_err(...)?` to convert.
-- **Metrics:** `ethlambda_metrics` re-exports, not `prometheus`; register in a `std::sync::LazyLock`; time with `TimingGuard`. Prefixes `lean_` (node), `ethlambda_validator_` (validator).
+- **Metrics:** `ethlambda_metrics` re-exports, not `prometheus`; register in a `std::sync::LazyLock`; time with `TimingGuard`. No `lean_` prefix on new metrics (it is historical; existing ones keep it); the validator client's use `ethlambda_validator_`.
 - **Logging:** `tracing` shorthand (`%slot`, `proposer`); fields temporal → identity → identifiers → context → metadata; roots via `ethlambda_types::ShortRoot`.
 
 ## Where things live

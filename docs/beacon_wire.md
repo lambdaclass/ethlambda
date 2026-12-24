@@ -1911,7 +1911,7 @@ Known gaps:
 | Metric | Meaning |
 | --- | --- |
 | `lean_beacon_gossip_messages_total{topic,result}` | Gossip received, by topic and by `decoded` / `decode_failed` / `decompress_failed` / `unsupported_fork` |
-| `lean_gossip_sent_bytes_total{topic}`, `lean_gossip_received_bytes_total{topic}`, `lean_gossip_received_unfiltered_bytes_total{topic}` | Gossip traffic in bytes, by topic kind; see [metrics.md](./metrics.md#gossip-traffic) |
+| `gossipsub_topic_msg_sent_bytes_total{topic}`, `gossipsub_topic_msg_recv_bytes_total{topic}`, `gossipsub_topic_msg_recv_bytes_unfiltered_total{topic}` | Gossip traffic in bytes, by topic kind; see [metrics.md](./metrics.md#gossip-traffic) |
 | `lean_beacon_gossip_validation_total{kind,outcome,reason}` | Gossip verdicts, now including `beacon_aggregate_and_proof` and `beacon_attestation`; see [metrics.md](./metrics.md#beacon-gossip-validation) |
 | `lean_beacon_gossip_verdict_expired_total{kind}` | Verdicts that came too late to propagate anything; should stay at zero |
 | `lean_beacon_gossip_parked_votes_total{kind,result}` | Votes whose verdict waited for their block's post-state: `parked`, `full`, `rechecked`, `expired` |

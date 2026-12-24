@@ -25,21 +25,22 @@ use crate::beacon::topics::metric_kind;
 /// a node on every subnet holds around a fork.
 const MAX_TOPICS: usize = 1024;
 
-/// Gossipsub's name for each counter, ours, and our help text.
-const COUNTERS: [(&str, &str, &str); 3] = [
+/// What other clients put before gossipsub's own metric names, and no `lean_`,
+/// so that one query reads them all.
+const PREFIX: &str = "gossipsub_";
+
+/// The counters served: name and help text.
+const COUNTERS: [(&str, &str); 3] = [
     (
-        "topic_msg_sent_bytes_total{",
-        "lean_gossip_sent_bytes_total",
+        "gossipsub_topic_msg_sent_bytes_total",
         "Bytes of gossip messages sent, once per peer, by topic kind",
     ),
     (
-        "topic_msg_recv_bytes_total{",
-        "lean_gossip_received_bytes_total",
+        "gossipsub_topic_msg_recv_bytes_total",
         "Bytes of gossip messages received, first copies only, by topic kind",
     ),
     (
-        "topic_msg_recv_bytes_unfiltered_total{",
-        "lean_gossip_received_unfiltered_bytes_total",
+        "gossipsub_topic_msg_recv_bytes_unfiltered_total",
         "Bytes of gossip messages received, duplicates included, by topic kind",
     ),
 ];
@@ -68,7 +69,7 @@ pub(crate) fn instrument(gossipsub: Gossipsub) -> (Gossipsub, GossipBytes) {
 }
 
 fn counters() -> [IntCounterVec; 3] {
-    COUNTERS.map(|(_, name, help)| {
+    COUNTERS.map(|(name, help)| {
         IntCounterVec::new(Opts::new(name, help), &["topic"]).expect("valid metric")
     })
 }
@@ -98,19 +99,23 @@ impl Collector for GossipBytes {
         }
         let counters = counters();
         for line in text.lines() {
-            for ((prefix, ..), counter) in COUNTERS.iter().zip(&counters) {
-                let Some(series) = line.strip_prefix(prefix) else {
-                    continue;
-                };
-                // The one label value that is a path is the topic.
-                let label = series
-                    .split('"')
-                    .find(|part| part.starts_with('/'))
-                    .and_then(topic_label);
-                let bytes = series.rsplit(' ').next().and_then(|n| n.parse().ok());
-                if let (Some(label), Some(bytes)) = (label, bytes) {
-                    counter.with_label_values(&[label]).inc_by(bytes);
-                }
+            let Some((name, series)) = line.split_once('{') else {
+                continue;
+            };
+            let Some(index) = COUNTERS
+                .iter()
+                .position(|(ours, _)| ours.strip_prefix(PREFIX) == Some(name))
+            else {
+                continue;
+            };
+            // The one label value that is a path is the topic.
+            let label = series
+                .split('"')
+                .find(|part| part.starts_with('/'))
+                .and_then(topic_label);
+            let bytes = series.rsplit(' ').next().and_then(|n| n.parse().ok());
+            if let (Some(label), Some(bytes)) = (label, bytes) {
+                counters[index].with_label_values(&[label]).inc_by(bytes);
             }
         }
         counters.iter().flat_map(Collector::collect).collect()
@@ -213,14 +218,17 @@ mod tests {
             .await
             .expect("both messages arrive");
 
-        let sent = totals(&sent, "lean_gossip_sent_bytes_total");
+        let sent = totals(&sent, "gossipsub_topic_msg_sent_bytes_total");
         let payload = |topic: &IdentTopic| topic.hash().as_str().len() * REPEATS;
         let payloads = subnets.iter().map(payload).sum::<usize>() as u64;
         assert!((payloads..payloads + 200).contains(&sent["beacon_attestation"]));
         assert_eq!(sent.len(), 1);
-        assert_eq!(totals(&received, "lean_gossip_received_bytes_total"), sent);
         assert_eq!(
-            totals(&received, "lean_gossip_received_unfiltered_bytes_total"),
+            totals(&received, "gossipsub_topic_msg_recv_bytes_total"),
+            sent
+        );
+        assert_eq!(
+            totals(&received, "gossipsub_topic_msg_recv_bytes_unfiltered_total"),
             sent
         );
     }
