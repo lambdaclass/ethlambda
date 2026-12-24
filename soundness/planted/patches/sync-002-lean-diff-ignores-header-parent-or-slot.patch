@@ -1,0 +1,21 @@
+# Planted bug: the lean diff walk takes a diff's slot and base_root without holding them to its block's header, so a diff that skips its parent rebuilds a state with a history the chain never had
+# Invariant: SYNC-002
+# Expect: tests::test_get_latest_finalized_state_over_a_diff_that_skips_its_parent_is_a_500
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index 07a6d34..fdd560e 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -918,13 +918,6 @@ pub(crate) fn reconstruct_state(
+         else {
+             return Ok(None);
+         };
+-        if diff.slot != slot || diff.base_root != header.parent_root {
+-            let reason = format!(
+-                "the state diff of the block at slot {slot} over {} is at slot {} over {}",
+-                header.parent_root, diff.slot, diff.base_root
+-            );
+-            return Err(corrupt(reason));
+-        }
+         // Asked only of a block that has a diff. The header of one still waiting
+         // for its parent is a peer's word, and that block has no state, whatever
+         // root it names: `None`, not a damaged row.

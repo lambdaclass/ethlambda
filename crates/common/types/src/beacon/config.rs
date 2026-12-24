@@ -1365,8 +1365,12 @@ impl Config {
 
     /// Genesis as a millisecond timestamp, the zero point every tick
     /// computation measures from.
+    ///
+    /// Saturates: a genesis time past `u64::MAX` milliseconds must not wrap
+    /// into a small one. No beacon store is built over such a value, since
+    /// `get_forkchoice_store` refuses the anchor that carries it.
     pub fn genesis_time_ms(&self) -> u64 {
-        self.genesis_time * 1_000
+        self.genesis_time.saturating_mul(1_000)
     }
 
     /// Interval duration in milliseconds.
@@ -1716,6 +1720,23 @@ mod tests {
             Config::from_ssz_bytes(&bytes).expect("valid config"),
             config
         );
+    }
+
+    /// A genesis time whose milliseconds do not fit reads as the latest time
+    /// there is, never as one wrapped back near zero.
+    #[test]
+    fn genesis_time_ms_saturates_past_the_millisecond_range() {
+        let genesis_time_ms = |genesis_time| {
+            let config = Config {
+                genesis_time,
+                ..Config::mainnet()
+            };
+            config.genesis_time_ms()
+        };
+        let largest = u64::MAX / 1_000;
+        assert_eq!(genesis_time_ms(largest), largest * 1_000);
+        assert_eq!(genesis_time_ms(largest + 1), u64::MAX);
+        assert_eq!(genesis_time_ms(u64::MAX), u64::MAX);
     }
 
     #[test]

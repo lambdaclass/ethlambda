@@ -23,7 +23,7 @@ use ethlambda_state_transition::metrics::BEACON_STF_PHASES;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock};
 use ethlambda_types::beacon::preset;
-use ethlambda_types::primitives::H256;
+use ethlambda_types::beacon::primitives::Root;
 use eyre::{WrapErr as _, ensure, eyre};
 use tracing::info;
 
@@ -53,7 +53,7 @@ fn slots_per_era() -> u64 {
     preset::slots_per_historical_root() as u64
 }
 
-fn hex(root: H256) -> String {
+fn hex(root: Root) -> String {
     format!("0x{}", hex::encode(root.0))
 }
 
@@ -149,7 +149,7 @@ impl<'a> Replay<'a> {
         // The replay calls the state transition outside any import, so its
         // observations land in the `other` context.
         let stf_timer = PhaseTimer::start_filtered(STF_PHASE_HISTOGRAM, ("context", "other"));
-        let mut block_roots: Vec<(u64, H256)> = Vec::new();
+        let mut block_roots: Vec<(u64, Root)> = Vec::new();
         let mut stopped_early = false;
         for slot in first_slot..end_slot {
             let Some(bytes) = file.block_bytes(slot)? else {
@@ -267,7 +267,7 @@ impl<'a> Replay<'a> {
         &mut self,
         era: u64,
         mut state: BeaconState,
-        block_roots: &[(u64, H256)],
+        block_roots: &[(u64, Root)],
         file: &mut EraFile,
         report: &mut EraReport,
     ) -> eyre::Result<()> {
@@ -353,8 +353,8 @@ fn compare(
     name: &'static str,
     era: u64,
     slot: u64,
-    expected: H256,
-    actual: H256,
+    expected: Root,
+    actual: Root,
     report: &mut EraReport,
 ) -> eyre::Result<()> {
     if expected == actual {

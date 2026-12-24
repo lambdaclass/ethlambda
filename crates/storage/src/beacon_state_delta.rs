@@ -29,7 +29,7 @@
 //! since the snapshot, so it grows across the interval. The frame names its
 //! own base, so the reader does not care which of the two a given frame uses.
 
-use ethlambda_types::primitives::H256;
+use ethlambda_types::primitives::{H256, HASH_SIZE};
 
 /// Headroom over the target's length for VCDIFF's own framing, for the case
 /// where a delta is nearly as large as the target it produces (an epoch
@@ -90,6 +90,10 @@ pub(crate) fn try_decode(delta: &[u8], base: &[u8], target_len: usize) -> Result
     })
 }
 
+/// Byte length of a delta frame header:
+/// `base_root (HASH_SIZE) || slot (8, big-endian) || target_len (8, big-endian)`.
+const FRAME_HEADER_LEN: usize = HASH_SIZE + 8 + 8;
+
 /// A `StateDiffs` value on the beacon arm:
 /// `base_root (32) || slot (8, big-endian) || target_len (8, big-endian) || delta`.
 ///
@@ -99,7 +103,7 @@ pub(crate) fn try_decode(delta: &[u8], base: &[u8], target_len: usize) -> Result
 /// field uses. `target_len` rides along so `decode` can size its output
 /// exactly.
 pub(crate) fn frame(base_root: H256, slot: u64, target_len: u64, delta: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(32 + 8 + 8 + delta.len());
+    let mut bytes = Vec::with_capacity(FRAME_HEADER_LEN + delta.len());
     bytes.extend_from_slice(base_root.as_slice());
     bytes.extend_from_slice(&slot.to_be_bytes());
     bytes.extend_from_slice(&target_len.to_be_bytes());
@@ -109,18 +113,18 @@ pub(crate) fn frame(base_root: H256, slot: u64, target_len: u64, delta: &[u8]) -
 
 /// The inverse of [`frame`].
 pub(crate) fn unframe(bytes: &[u8]) -> (H256, u64, u64, &[u8]) {
-    let base_root = H256::from_slice(&bytes[0..32]);
+    let base_root = H256::from_slice(&bytes[0..HASH_SIZE]);
     let slot = u64::from_be_bytes(
-        bytes[32..40]
+        bytes[HASH_SIZE..HASH_SIZE + 8]
             .try_into()
             .expect("frame carries an 8-byte slot"),
     );
     let target_len = u64::from_be_bytes(
-        bytes[40..48]
+        bytes[HASH_SIZE + 8..FRAME_HEADER_LEN]
             .try_into()
             .expect("frame carries an 8-byte target_len"),
     );
-    (base_root, slot, target_len, &bytes[48..])
+    (base_root, slot, target_len, &bytes[FRAME_HEADER_LEN..])
 }
 
 #[cfg(test)]

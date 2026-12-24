@@ -43,6 +43,11 @@ pub enum Error {
     /// A bounded SSZ collection was given more elements than its type permits.
     #[error("SSZ type error: {0:?}")]
     SszType(libssz_types::TypeError),
+
+    /// The storage backend refused a read or a write. Boxed because this crate
+    /// sits below the storage one and cannot name its error type.
+    #[error(transparent)]
+    Storage(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<libssz::DecodeError> for Error {

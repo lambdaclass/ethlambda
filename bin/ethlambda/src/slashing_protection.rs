@@ -61,6 +61,10 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
             let mut protection =
                 SlashingProtection::open_offline(&validators_dir, Some(staged.root()))?;
             let validators = protection.absorb(Some(&staged), &[])?.named;
+            // Closed here rather than dropped, so a record that could not be
+            // left a single file says so: the import itself is on disk
+            // either way.
+            protection.close()?;
             info!(
                 validators,
                 file = %file.display(),
@@ -140,7 +144,7 @@ fn write_export(path: &std::path::Path, interchange: &str) -> std::io::Result<()
 mod tests {
     use std::path::Path;
 
-    use ethlambda_validator::slashing_protection::file::FILE_NAME;
+    use ethlambda_validator::slashing_protection::database::FILE_NAME;
 
     use super::*;
 
@@ -192,8 +196,7 @@ mod tests {
 
         let other = tempfile::tempdir().expect("temp dir");
         import(other.path(), &exported).expect("imports its own export");
-        let record = |dir: &Path| std::fs::read(dir.join(FILE_NAME)).expect("reads the record");
-        assert_eq!(record(other.path()), record(dir.path()));
+        assert_eq!(export(other.path()), exported);
     }
 
     /// A `signing_root` of `null` is not one left out: the import is refused,

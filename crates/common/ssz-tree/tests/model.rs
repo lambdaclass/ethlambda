@@ -1348,7 +1348,7 @@ proptest! {
 #[ssz(transparent)]
 struct CompositeHash([u8; 32]);
 
-/// The same newtype with `is_basic_type` forwarded, as `H256` now does.
+/// The same newtype reporting itself basic, as `H256` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode)]
 #[ssz(transparent)]
 struct BasicHash([u8; 32]);
@@ -1359,7 +1359,7 @@ impl HashTreeRoot for BasicHash {
     }
 
     fn is_basic_type() -> bool {
-        <[u8; 32] as HashTreeRoot>::is_basic_type()
+        true
     }
 }
 

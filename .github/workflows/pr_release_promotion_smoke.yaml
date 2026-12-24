@@ -7,16 +7,13 @@ name: Release promotion smoke test
 #   1. check release.yaml and release_promote.yaml still build and promote the
 #      way the steps below reproduce them
 #      (.github/scripts/check_release_promotion_wiring.sh);
-#   2. build a throwaway minimal image the way release.yaml builds a
+#   2. build a throwaway image the way release.yaml builds a
 #      vX.Y.Z-rc.N candidate's (GIT_BRANCH=rc.smoke instead of rc.N);
 #   3. re-stamp it with the repository's Dockerfile.promote, the file
 #      release_promote.yaml builds;
 #   4. assert `ethlambda --version` flips from the baked `-rc.smoke-` channel to
 #      `-stable-` and nothing else changes: same version string otherwise, same
 #      image layers, so the same binary.
-#
-# It also asserts the minimal image is the build without ethrex: its
-# `beacon --help` lists no `--ethrex.*` flag.
 #
 # Nothing is pushed: both images live only in the runner's Docker daemon, and
 # the registry layer cache is read, never written.
@@ -58,7 +55,7 @@ jobs:
   promote-smoke:
     name: Promote smoke test
     runs-on: ubuntu-latest
-    # One release build of the minimal image; dependencies come from the
+    # One release build of the image; dependencies come from the
     # registry cache unless the change moved them.
     timeout-minutes: 60
     env:
@@ -78,7 +75,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3.12.0
 
-      # release.yaml's candidate build of the minimal variant (no FEATURES), on
+      # release.yaml's candidate build of the regular image, on
       # amd64. GIT_BRANCH is the channel vergen bakes in; GIT_COMMIT and VERSION
       # only label the image.
       - name: Build a throwaway RC image (simulates a vX.Y.Z-rc.N build)
@@ -96,9 +93,9 @@ jobs:
           push: false
           tags: ${{ env.CANDIDATE_IMAGE }}
           platforms: linux/amd64
-          # The layer cache release.yaml writes for the amd64 minimal variant.
+          # The layer cache release.yaml writes for the amd64 regular image.
           # The package is public, so reading needs no login.
-          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-amd64-minimal
+          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-amd64-default
 
       # The repository's Dockerfile.promote, the one release_promote.yaml
       # builds, with the candidate's local tag as SOURCE_IMAGE in place of its
@@ -162,21 +159,3 @@ jobs:
             exit 1
           fi
           echo "OK: channel flips rc.smoke -> stable on the same binary."
-
-      # The help text is captured first: `grep -q` stops reading at the first
-      # match, and under pipefail the writer's SIGPIPE would fail the pipe.
-      - name: Assert the minimal image takes no --ethrex.* flags
-        run: |
-          set -euo pipefail
-          help=$(docker run --rm "$PROMOTED_IMAGE" beacon --help)
-          # Positive control, so a help text that came back empty or cut short
-          # cannot pass for one without ethrex's flags.
-          if ! grep -q -- '--execution-endpoint' <<< "$help"; then
-            echo "::error::'beacon --help' does not list --execution-endpoint; cannot judge the ethrex flags"
-            exit 1
-          fi
-          if grep -q -- '--ethrex\.' <<< "$help"; then
-            echo "::error::the minimal image takes --ethrex.* flags: it was built with include-ethrex"
-            exit 1
-          fi
-          echo "OK: the minimal image is the build without ethrex."

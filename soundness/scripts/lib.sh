@@ -40,29 +40,34 @@ soundness_count_words() {
 }
 
 # Run one test group of the plan in the checkout at $1, by exact name, with
-# its output in the log file $2. Remaining arguments: crate, target (`lib` or
-# `test:<name>`), then the test names. Returns cargo's exit status, 124 when
-# SOUNDNESS_TEST_TIMEOUT (seconds) ran out, where `timeout` exists.
-# SOUNDNESS_CARGO_ARGS, a word list, replaces the `--profile` it builds with.
+# its output in the log file $2. Remaining arguments: crate, target (`lib`,
+# `bin:<name>` or `test:<name>`), then the test names. Returns cargo's exit
+# status, 124 when SOUNDNESS_TEST_TIMEOUT (seconds) ran out, where `timeout`
+# exists. SOUNDNESS_CARGO_ARGS, a word list, replaces the `--profile` it builds
+# with.
 #
 # Stdin is /dev/null: callers run this inside `while read` loops over the plan,
 # and nothing under cargo may eat the plan's remaining lines.
 soundness_run_group() {
     local checkout="$1" log="$2" krate="$3" target="$4"
     shift 4
-    local target_args limit=""
+    local target_args=() limit=()
     case "$target" in
-        lib) target_args="--lib" ;;
-        test:*) target_args="--test ${target#test:}" ;;
+        lib) target_args=(--lib) ;;
+        bin:?*) target_args=(--bin "${target#bin:}") ;;
+        test:?*) target_args=(--test "${target#test:}") ;;
         *)
             echo "unknown test target '$target'" > "$log"
             return 2
             ;;
     esac
     if [ -n "${SOUNDNESS_TEST_TIMEOUT:-}" ] && command -v timeout > /dev/null 2>&1; then
-        limit="timeout $SOUNDNESS_TEST_TIMEOUT"
+        limit=(timeout "$SOUNDNESS_TEST_TIMEOUT")
     fi
-    # shellcheck disable=SC2086  # target_args, limit and the cargo arguments are word lists on purpose
-    (cd "$checkout" && $limit cargo test --locked \
-        ${SOUNDNESS_CARGO_ARGS:---profile $SOUNDNESS_PROFILE} -p "$krate" $target_args -- --exact "$@") > "$log" 2>&1 < /dev/null
+    # `${limit[@]+...}`: under `set -u`, bash 3.2 takes expanding an empty array
+    # for an unset variable.
+    # shellcheck disable=SC2086  # SOUNDNESS_CARGO_ARGS is a word list on purpose
+    (cd "$checkout" && ${limit[@]+"${limit[@]}"} cargo test --locked \
+        ${SOUNDNESS_CARGO_ARGS:---profile $SOUNDNESS_PROFILE} -p "$krate" "${target_args[@]}" -- --exact "$@") \
+        > "$log" 2>&1 < /dev/null
 }

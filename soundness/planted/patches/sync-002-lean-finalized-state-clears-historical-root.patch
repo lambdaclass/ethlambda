@@ -1,0 +1,18 @@
+# Planted bug: the lean finalized state is served with its header root cleared whatever its slot, so a state past its block loses its historical root
+# Invariant: SYNC-002
+# Expect: tests::test_get_latest_finalized_state_past_its_block_keeps_the_header_root
+diff --git a/crates/net/rpc/src/base.rs b/crates/net/rpc/src/base.rs
+index 6ead795c..95ac85d0 100644
+--- a/crates/net/rpc/src/base.rs
++++ b/crates/net/rpc/src/base.rs
+@@ -60,7 +60,9 @@ pub(crate) async fn get_latest_finalized_state(
+     let header_slot = state.latest_block_header.slot;
+     match state.slot.cmp(&header_slot) {
+         Ordering::Equal => state.latest_block_header.state_root = H256::ZERO,
+-        Ordering::Greater if state.latest_block_header.state_root != H256::ZERO => {}
++        Ordering::Greater if state.latest_block_header.state_root != H256::ZERO => {
++            state.latest_block_header.state_root = H256::ZERO
++        }
+         Ordering::Greater => {
+             error!(
+                 slot = state.slot,

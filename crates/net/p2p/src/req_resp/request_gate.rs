@@ -38,10 +38,10 @@ pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 2;
 /// The most requests waiting for a place with one peer on one protocol, so
 /// that no producer can grow a lane without limit while its peer stalls.
 ///
-/// Column lookups by root are the one producer that queues in practice, one
-/// request per held block root per custodian, and a request waits no longer
-/// than its response timeout: a lane that reaches this is one whose peer is
-/// not keeping up, and the request is better asked of another.
+/// Column lookups by root are the one producer that queues in practice, though
+/// what one step asks of one custodian is one request, and a request waits no
+/// longer than its response timeout: a lane that reaches this is one whose peer
+/// is not keeping up, and the request is better asked of another.
 pub(crate) const MAX_WAITING_PER_LANE: usize = 256;
 
 /// A protocol as the cap counts it: its versions together.
