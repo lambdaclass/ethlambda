@@ -293,13 +293,15 @@ reaches it whenever the chain carries payloads. The first two rows then answer
 the earliest block strictly above finality instead: every unfinalized block of
 the refused branch goes and the head moves to a branch the verdict said nothing
 about, while finalized history stays and the log says that the verdict reached
-it. Gloas resolves its payloads by the same rule
+it. An all-zeroes answer about a gloas payload is resolved the same way
 (`beacon_payloads::resolve_invalid_payload`), with the same finality test
-(`fork_choice::is_at_or_below_finality`).
+(`fork_choice::is_at_or_below_finality`). That walk ends at the finalized
+payload, so a hash naming one below it is not on the chain, and condemns the
+payload asked about alone.
 
 Under that sits a floor: `invalidate_subtree` refuses a condemned root at or
-below the finalized checkpoint, which is only ever the head of a chain whose
-head is finalized. Obeying it would delete every `LiveChain` row from finality
+below the finalized checkpoint. The walk only hands it one when the block the
+verdict is about is itself finalized. Obeying it would delete every `LiveChain` row from finality
 upward, after which `get_head` fails its "block_root in store.blocks" check on
 every call and the node can only report that it cannot compute a head until its
 database is rebuilt. Either way an execution client condemning finalized history

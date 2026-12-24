@@ -3,6 +3,97 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — refused branches, gossip bounds, restart repair and corrupt rows
+
+`FC-003`, `FC-004`, `FC-005`, `GOSSIP-002`, `DA-005`, `STORE-004` and `STORE-005`
+join S2, which now has 23 enforced invariants of 46. Their rows are in the
+`S2 invariants` table under "Foundation, S0 network and Beacon API bounds, S2
+light client and rewards".
+
+- An `INVALID` verdict that reaches finalized history takes the unfinalized part
+  of its branch, and all of it.
+- A block parked for its parent, or evicted by a verdict, is served to nobody,
+  and an evicted one is not imported again, built on or judged against.
+- No optimistic block is reported as fast confirmed.
+- A column's parent, or a preference's dependent block, costs a bounded advance
+  and no pass over the live index, whoever signed for it.
+- A forged slot costs a gloas block's columns one by-root request.
+- A restart takes every branch without states out of fork choice.
+- A corrupt state delta, or block row named by an envelope request, is an error.
+
+45 tests, 34 patches.
+
+### Evidence
+
+At `9db0e05d` (tree `e8c4624e`):
+
+- `./soundness/planted/run.sh`, given the 34 patches and the 65 earlier ones that
+  touch a file this change does, killed 99 of 99, each with its expected
+  test, after a baseline of 496 registered tests passed.
+- `make test-consensus` and `make test-node` pass: 6,177 tests, 0 failed, 110
+  ignored.
+- The drift guard finds every one of the 373 planted patches registered once
+  and applying, and the roadmap and changelog tables match the 46 invariants.
+- `gossip-001-invalidation-leaves-stale-ancestry-cache.patch` and
+  `state-001-column-proposer-advanced-outside-the-single-flight.patch` were
+  refreshed for the lines around them, planting the same bugs.
+
+| Patch | Expected failure |
+|---|---|
+| `fc-005-gloas-zero-hash-answers-the-finalized-payload.patch` | `beacon_payloads::tests::a_zero_latest_valid_hash_condemns_every_payload_above_the_finalized_block` |
+| `fc-005-hash-below-finality-answers-the-finalized-block.patch` | `beacon::fork_choice::tests::a_latest_valid_hash_below_finality_condemns_only_what_is_above_it` |
+| `fc-005-zero-hash-answers-the-finalized-block.patch` | `beacon::fork_choice::tests::a_zero_latest_valid_hash_evicts_the_branch_above_the_finalized_block` |
+| `fc-003-blocks-held-on-an-evicted-parent-kept.patch` | `tests::a_verdict_that_evicts_blocks_drops_what_was_held_on_them` |
+| `fc-003-child-of-an-evicted-block-imported.patch` | `tests::an_evicted_block_is_not_imported_again_and_takes_no_child` |
+| `fc-003-column-of-an-evicted-block-judged.patch` | `beacon_envelope::tests::an_evicted_gloas_blocks_envelope_is_dropped` |
+| `fc-003-evicted-blocks-envelope-judged.patch` | `beacon_envelope::tests::an_evicted_gloas_blocks_envelope_is_dropped` |
+| `fc-003-finalized-block-read-as-evicted.patch` | `store::tests::beacon_api_index::a_block_is_evicted_only_with_its_state_kept_and_above_finality` |
+| `fc-003-parked-block-served-by-root.patch` | `store::tests::beacon_api_index::a_by_root_answer_leaves_out_parked_and_refused_blocks` |
+| `fc-003-parked-lean-block-served-over-http.patch` | `tests::blocks::a_block_never_imported_is_not_served` |
+| `fc-003-refused-block-still-admitted.patch` | `store::tests::beacon_api_index::a_by_root_answer_leaves_out_parked_and_refused_blocks` |
+| `fc-003-refused-payload-hides-its-gloas-block.patch` | `store::tests::beacon_api_index::a_gloas_block_whose_own_payload_was_refused_is_still_admitted` |
+| `fc-004-epoch-start-confirms-an-optimistic-block.patch` | `beacon::fast_confirmation::tests::an_epoch_start_does_not_confirm_an_optimistic_justified_block` |
+| `fc-004-restored-root-dropped-while-optimistic.patch` | `beacon::fast_confirmation::tests::a_restored_root_is_reported_only_once_its_block_is_validated` |
+| `fc-004-restored-root-reported-while-optimistic.patch` | `beacon::fast_confirmation::tests::a_restored_root_is_reported_only_once_its_block_is_validated` |
+| `gossip-002-column-parent-advanced-without-bound.patch` | `beacon::gossip::column::tests::only_the_head_is_advanced_past_the_epoch_bound` |
+| `gossip-002-dependent-root-scans-the-live-chain.patch` | `beacon::gossip::proposer_preferences::tests::a_dependent_root_is_judged_without_reading_the_live_blocks_before_its_slot` |
+| `gossip-002-dependent-state-advanced-without-bound.patch` | `beacon::gossip::proposer_preferences::tests::a_dependent_state_is_advanced_no_more_epochs_than_the_bound` |
+| `gossip-002-head-held-to-the-column-bound.patch` | `beacon::gossip::column::tests::only_the_head_is_advanced_past_the_epoch_bound` |
+| `gossip-002-parent-advanced-before-its-ancestry.patch` | `beacon::gossip::column::tests::a_parent_off_the_finalized_chain_is_never_advanced` |
+| `gossip-002-parent-below-finality-state-read.patch` | `beacon::gossip::column::tests::a_parent_below_finality_is_refused_before_its_state_is_read` |
+| `da-005-held-blocks-slot-not-asked.patch` | `beacon_columns::tests::a_held_blocks_own_slot_takes_its_root_back_from_a_forged_one` |
+| `da-005-turned-away-columns-forgotten.patch` | `beacon_columns::tests::columns_that_lost_to_a_forged_slot_are_asked_for_when_the_block_imports` |
+| `da-005-wrong-slot-rows-left-on-disk.patch` | `beacon_columns::tests::a_held_blocks_own_slot_takes_its_root_back_from_a_forged_one` |
+| `store-004-block-leading-to-a-state-removed.patch` | `store::tests::repair_head_keeps_a_stateless_block_that_leads_to_a_state` |
+| `store-004-healthy-head-skips-the-repair.patch` | `store::tests::repair_head_drops_stateless_branches_beside_a_healthy_head` |
+| `store-004-summary-rows-kept.patch` | `store::tests::repair_head_unindexes_the_blocks_it_hops_over` |
+| `store-005-corrupt-parent-block-ends-the-writer.patch` | `store::tests::a_state_over_a_corrupt_parent_block_row_is_written_whole` |
+| `store-005-corrupt-parent-delta-ends-the-writer.patch` | `store::tests::a_state_over_a_corrupt_parent_delta_is_written_whole` |
+| `store-005-delta-cycle-followed.patch` | `store::tests::a_state_delta_not_based_on_an_earlier_block_is_an_error` |
+| `store-005-delta-run-unbounded.patch` | `store::tests::a_run_of_state_deltas_longer_than_an_interval_is_an_error` |
+| `store-005-envelope-plan-panics-on-a-corrupt-block-row.patch` | `req_resp::envelopes::tests::by_root_naming_a_corrupt_block_row_is_refused_not_a_panic` |
+| `store-005-short-frame-panics.patch` | `store::tests::a_truncated_state_delta_is_an_error` |
+| `store-005-target-length-allocated-as-read.patch` | `beacon_state_delta::tests::a_target_length_no_state_has_is_refused_before_it_is_allocated` |
+
+### Remaining limitations
+
+- `FC-005`: when the justified block is on the refused branch, no head can be
+  computed on another one until justification moves. The refused head stays the
+  recorded one and reads as optimistic. That was so before this change too.
+- `FC-003`: a gloas block evicted for the payload it builds on keeps its own
+  envelope row, which an envelope request by root is still answered with.
+- `GOSSIP-002`: any validator can still have the head advanced once for each epoch
+  between it and the clock, one advancement per epoch and at most four at once,
+  until a block lands.
+- `STORE-005`: a frame's slot is not compared with its row's, the lean block
+  reassembly still panics on a row that does not decode, and the state writer
+  still ends on a missing snapshot row, which only a deleted one leaves.
+- The RocksDB backend opens a directory holding a column family of a newer build.
+  Its test needs the `rocksdb` feature, which this runner does not build with, so
+  it is run by `make test-node` and not registered here.
+- `./soundness/verify.sh --full` has not been recorded with all 46 in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
 ## S2 — gossip byte counters
 
 `NET-006` joins S2. Its row is in the `S2 invariants` table under "Foundation,
