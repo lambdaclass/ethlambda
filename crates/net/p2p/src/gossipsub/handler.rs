@@ -7,7 +7,9 @@
 
 use std::time::Instant;
 
-use ethlambda_network_api::{AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource};
+use ethlambda_network_api::{
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, EnvelopeColumns,
+};
 use ethlambda_state_transition::beacon::das;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome, RejectReason};
 use ethlambda_telemetry::pq_events::{Stamp, attestation, cl, publication::Publication};
@@ -1769,6 +1771,14 @@ pub async fn publish_execution_payload_envelope(
         );
     }
 
+    // The columns below go to the chain actor whichever checks they still owe,
+    // so it need not ask peers or the execution client for them. An envelope
+    // published without its blobs leaves them to be found as usual.
+    let columns = if sidecars.is_empty() {
+        EnvelopeColumns::NotHeld
+    } else {
+        EnvelopeColumns::HandedOver
+    };
     if let Some(blockchain) = server.blockchain.clone() {
         // This node's own envelope names no gossip attempt.
         let arrival = BlockArrival {
@@ -1776,7 +1786,7 @@ pub async fn publish_execution_payload_envelope(
             ..BlockArrival::now()
         };
         let _ = blockchain
-            .new_execution_payload_envelope(Box::new(envelope), arrival)
+            .new_execution_payload_envelope(Box::new(envelope), arrival, columns)
             .inspect_err(|err| error!(%err, "Failed to hand the published envelope to the chain"));
     }
     check_and_forward(

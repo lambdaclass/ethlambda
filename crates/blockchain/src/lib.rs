@@ -5404,12 +5404,9 @@ impl Handler<NewExecutionPayloadEnvelope> for BlockChainServer {
         };
         let arrival_ms = unix_now_ms();
         let picked_up = Instant::now();
-        self.receive_envelope_measured(
-            *msg.envelope,
-            msg.arrival.wire_ms(picked_up, arrival_ms),
-            msg.arrival.cl,
-        )
-        .await;
+        let event_ms = msg.arrival.wire_ms(picked_up, arrival_ms);
+        self.receive_envelope_with(*msg.envelope, event_ms, msg.columns, msg.arrival.cl)
+            .await;
         self.settle_envelopes().await;
         // A verified envelope can turn the head FULL, which changes the
         // execution block the next proposal extends.
