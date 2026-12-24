@@ -1,0 +1,16 @@
+# Planted bug: an envelope is read up to the cap of a whole state
+# Invariant: SYNC-003
+# Expect: checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+index b01e94a..538b084 100644
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -838,7 +838,7 @@ async fn fetch_envelope(
+     if response.status() == reqwest::StatusCode::NOT_FOUND {
+         return Err(EnvelopeFetchError::Unknown);
+     }
+-    let bytes = read_body(response.error_for_status()?, MAX_PAYLOAD_SIZE).await?;
++    let bytes = read_body(response.error_for_status()?, MAX_STATE_SIZE).await?;
+     let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
+         .map_err(EnvelopeFetchError::Decode)?;
+     if envelope.message.beacon_block_root != anchor_root {

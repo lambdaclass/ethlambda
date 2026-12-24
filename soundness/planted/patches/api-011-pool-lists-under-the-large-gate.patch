@@ -1,0 +1,16 @@
+# Planted bug: the operation pool's lists take a permit meant for whole-registry bodies, past the medium gate
+# Invariant: API-011
+# Expect: beacon::gloas_states::tests::the_long_lists_and_the_envelope_go_through_the_medium_gate
+diff --git a/crates/net/rpc/src/beacon/operations.rs b/crates/net/rpc/src/beacon/operations.rs
+index 10fed8d..f5f91e6 100644
+--- a/crates/net/rpc/src/beacon/operations.rs
++++ b/crates/net/rpc/src/beacon/operations.rs
+@@ -139,7 +139,7 @@ async fn pool_response<T: Serialize>(
+             version: version.map(ForkName::as_str),
+         })
+     };
+-    let response = match RpcAdmission::of(admission).run_medium_body(encode).await {
++    let response = match RpcAdmission::of(admission).run_large_body(encode).await {
+         Ok(body) => body_response(body, crate::JSON_CONTENT_TYPE),
+         Err(err) => return err.into_response(),
+     };

@@ -1,0 +1,16 @@
+# Planted bug: a body with no declared length is buffered to many times its cap before it is refused
+# Invariant: SYNC-003
+# Expect: checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+index b01e94a..415c58a 100644
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -336,7 +336,7 @@ async fn read_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8
+     // growing by doubling would copy a state several times over instead.
+     let mut body = Vec::with_capacity(declared);
+     while let Some(chunk) = response.chunk().await? {
+-        if chunk.len() > max - body.len() {
++        if chunk.len() > (max * 128).saturating_sub(body.len()) {
+             return Err(BodyError::TooLarge { max });
+         }
+         body.extend_from_slice(&chunk);

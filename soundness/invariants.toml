@@ -3260,3 +3260,334 @@ names = [
     "beacon::gloas_proposal::tests::producing_without_an_execution_client_is_a_503",
     "beacon::sync_committee::tests::a_contribution_without_an_execution_client_is_a_503",
 ]
+
+# ---------------------------------------------------------------------------
+# Resource bounds on what peers, API clients and checkpoint servers can make this
+# node hold or do, and the duties those paths serve.
+# ---------------------------------------------------------------------------
+
+[[invariant]]
+id = "NET-008"
+milestone = "S0"
+chain = "shared"
+status = "enforced"
+title = "What a peer declares or answers costs memory only for what it was asked"
+summary = """
+A raw snappy preamble declaring more than its data can decompress to is refused
+before the output is allocated, on the message id's path too, which runs on the
+swarm task for every message of an RPC; the bound is the format's own, so no
+valid block is refused. An answer may carry at most as many items as its request
+asked for, on every protocol that answers in chunks, and is read only up to a
+byte budget. A block range answer cut at the budget covers the slots up to its
+last block alone, on both chains, so range sync asks for the rest rather than
+taking it as empty. A peer has a bounded number of streams open on one fetch
+protocol: twice what the beacon specification lets both sides have, and 32 on
+lean, whose specification has no such rule. This node's stored envelopes are
+read on the blocking pool, a few at a time across every peer.
+"""
+covers = [
+    "crates/net/p2p/src/gossipsub/encoding.rs",
+    "crates/net/p2p/src/beacon/encoding.rs",
+    "crates/net/p2p/src/lean/encoding.rs",
+    "crates/net/p2p/src/req_resp/behaviour.rs",
+    "crates/net/p2p/src/req_resp/codec.rs",
+    "crates/net/p2p/src/req_resp/encoding.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+    "crates/net/p2p/src/req_resp/messages.rs",
+]
+min_executed = 10
+planted_patches = [
+    "net-008-declared-length-not-bounded.patch",
+    "net-008-densest-block-refused.patch",
+    "net-008-asked-count-not-recorded.patch",
+    "net-008-block-budget-not-applied.patch",
+    "net-008-cut-batch-covers-its-whole-range.patch",
+    "net-008-fetch-streams-four-times-over.patch",
+    "net-008-envelope-reads-unbounded.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "gossipsub::encoding::tests::a_length_the_data_cannot_hold_is_refused_before_allocating",
+    "gossipsub::encoding::tests::the_densest_snappy_block_is_within_the_bound",
+    "req_resp::codec::tests::an_answer_of_more_items_than_its_request_asked_for_is_refused",
+    "req_resp::codec::tests::a_block_answer_is_read_up_to_its_byte_budget",
+    "req_resp::codec::tests::a_column_answer_is_read_up_to_its_byte_budget",
+    "req_resp::handlers::tests::a_beacon_batch_cut_at_the_byte_budget_ends_at_its_last_block",
+    "req_resp::handlers::tests::a_lean_batch_cut_at_the_byte_budget_ends_at_its_last_block",
+    "req_resp::behaviour::tests::a_peer_gets_no_more_inbound_fetch_streams_than_the_budget",
+    "beacon::encoding::tests::stored_envelopes_are_read_on_the_blocking_pool_a_few_at_a_time",
+    "beacon::encoding::tests::a_panicking_envelope_read_ends_its_answer_and_frees_its_permit",
+]
+
+[[invariant]]
+id = "DA-008"
+milestone = "S0"
+chain = "beacon"
+status = "enforced"
+title = "Gossiped columns the node has no room for are dropped, not queued"
+summary = """
+A gossiped column that found no free validation permit is reported and dropped
+where it arrived, as a block is, and so is a queued gloas column when the held
+verdicts are full: neither goes on to the chain checks, whose queue has no
+deadline. What gossip may have waiting there is bounded apart from the columns
+this node asked for and the parked ones handed back for a recheck, which are
+never refused for it. A dropped column is asked for by root when its block needs
+it. The validation pool has as many permits as a block has columns.
+"""
+covers = [
+    "crates/net/p2p/src/beacon/column_checks.rs",
+    "crates/net/p2p/src/beacon/deferred_columns.rs",
+    "crates/net/p2p/src/beacon/verdict.rs",
+    "crates/net/p2p/src/lib.rs",
+]
+min_executed = 4
+planted_patches = [
+    "da-008-gossip-queue-unbounded.patch",
+    "da-008-overloaded-column-checked.patch",
+    "da-008-full-holding-falls-through.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::column_checks::tests::gossiped_sidecars_past_their_places_are_dropped_and_no_others_are",
+    "beacon::verdict::tests::an_overloaded_column_is_not_sent_on_to_the_chain_checks",
+    "beacon::verdict::tests::a_column_the_validation_pool_has_no_permit_for_is_dropped_on_arrival",
+    "beacon::deferred_columns::tests::a_sidecar_the_full_holding_has_no_room_for_is_dropped",
+]
+
+[[invariant]]
+id = "API-011"
+milestone = "S0"
+chain = "shared"
+status = "enforced"
+title = "Every heavy Beacon API route and the heap dump are admitted before their work"
+summary = """
+An execution payload envelope publish holds one of a few places from before its
+decode to its answer, the wait for its block included, so the envelopes, blobs
+and event subscriptions waiting are bounded. A builder registration takes its
+permit before its body is read, and is a 503 with the body unread once the queue
+is full. Proposer preferences are decoded and checked under a submission permit.
+The gloas payment queues, the builder registry, the operation pool's lists and a
+block's envelope are encoded and held under the medium-response gate until sent.
+A peer id longer than any there can be is refused before its quadratic decode,
+and never echoed. A heap dump is served only when the operator asks for it, one
+at a time until its bytes are sent, and a failure names no cause.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/admission.rs",
+    "crates/net/rpc/src/beacon/builders.rs",
+    "crates/net/rpc/src/beacon/envelopes.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
+    "crates/net/rpc/src/beacon/gloas_states.rs",
+    "crates/net/rpc/src/beacon/node.rs",
+    "crates/net/rpc/src/beacon/operations.rs",
+    "crates/net/rpc/src/beacon/proposer_preferences.rs",
+    "crates/net/rpc/src/beacon/registrations.rs",
+    "crates/net/rpc/src/heap_profiling.rs",
+    "crates/net/rpc/src/lib.rs",
+]
+min_executed = 10
+planted_patches = [
+    "api-011-envelope-waits-unbounded.patch",
+    "api-011-registration-body-read-before-its-permit.patch",
+    "api-011-preferences-under-the-read-gate.patch",
+    "api-011-pool-lists-under-the-large-gate.patch",
+    "api-011-peer-id-decoded-whatever-its-length.patch",
+    "api-011-heap-dump-slot-freed-before-its-bytes-are-sent.patch",
+    "api-011-heap-dump-failure-names-its-cause.patch",
+    "api-011-heap-dumps-served-by-default.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::gloas_proposal::tests::envelopes_waiting_for_their_blocks_are_bounded",
+    "beacon::registrations::tests::a_request_past_the_queue_is_refused_with_its_body_unread",
+    "beacon::registrations::tests::a_walk_beyond_the_bound_waits_for_a_permit",
+    "beacon::proposer_preferences::tests::preferences_are_admitted_through_the_submission_gate",
+    "beacon::gloas_states::tests::the_long_lists_and_the_envelope_go_through_the_medium_gate",
+    "beacon::node::tests::an_oversized_peer_id_is_refused_undecoded_and_not_echoed",
+    "heap_profiling::tests::a_second_dump_is_refused_while_one_runs",
+    "heap_profiling::tests::a_dump_that_fails_frees_the_gate",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "test:http_servers"
+names = [
+    "with_no_api_router_metrics_alone_are_served_on_the_metrics_port",
+    "heap_dumps_are_served_once_asked_for",
+]
+
+[[invariant]]
+id = "PEER-008"
+milestone = "S1"
+chain = "shared"
+status = "enforced"
+title = "A discovered record is dialed only where its network's peers can be"
+summary = """
+On a built-in network, whose peers are all on the public internet, a discovered
+node record is dialed only at a publicly routable address: one naming loopback, a
+private, link-local (cloud metadata) or shared range, or any of those mapped into
+IPv6, is refused, or dialed at its public address alone when it has one. A network
+loaded from a directory and a lean one may be a devnet, whose peers live at just
+those addresses, so there only an address that names no single host (unspecified,
+multicast, broadcast) is refused. Bootnodes are the operator's word and are dialed
+whatever they name.
+"""
+covers = [
+    "crates/net/p2p/src/discovery/admission.rs",
+    "crates/net/p2p/src/discovery/mod.rs",
+    "crates/common/types/src/ip.rs",
+    "bin/ethlambda/src/main.rs",
+]
+min_executed = 5
+planted_patches = [
+    "peer-008-private-address-dialed-on-a-public-network.patch",
+    "peer-008-unspecified-address-dialed.patch",
+    "peer-008-mapped-address-read-as-ipv6.patch",
+    "peer-008-filter-not-told-its-network.patch",
+    "peer-008-built-in-network-read-as-a-devnet.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "discovery::admission::tests::a_record_is_dialed_only_where_its_networks_peers_can_be",
+    "discovery::admission::tests::a_public_networks_filter_dials_only_the_public_address_of_a_record",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-types"
+target = "lib"
+names = [
+    "ip::tests::public_addresses_are_routable",
+    "ip::tests::private_and_reserved_addresses_are_not",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "tests::only_a_built_in_network_is_public",
+]
+
+[[invariant]]
+id = "GOSSIP-005"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Votes on a backbone subnet are pooled for its aggregators"
+summary = """
+A validator client's aggregator duty on a subnet this node backbones is recorded
+like one on any other subnet, so the votes accepted there are pooled while it
+lasts and `aggregate_attestation` has them. The backbone's topic is not the
+duty's: joining for one subscribes to nothing, its end unsubscribes from nothing,
+and at a fork boundary the topic moves once, with its digest's own.
+"""
+covers = [
+    "crates/net/p2p/src/beacon/mod.rs",
+    "crates/net/p2p/src/beacon/transition.rs",
+    "crates/net/p2p/src/beacon/verdict.rs",
+    "crates/net/p2p/src/gossipsub/handler.rs",
+]
+min_executed = 2
+planted_patches = [
+    "gossip-005-backbone-duty-not-recorded.patch",
+    "gossip-005-expired-duty-leaves-the-backbone.patch",
+    "gossip-005-boundary-joins-the-backbone-twice.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::verdict::tests::votes_on_a_backbone_subnet_are_pooled_for_its_aggregators",
+    "beacon::transition::tests::a_backbone_subnet_with_an_aggregator_moves_once",
+]
+
+[[invariant]]
+id = "API-010"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "No payload is built on a head the execution client has not validated"
+summary = """
+`produceBlockV3` answers 503 on a head whose execution payload is not `VALID`
+yet, before a payload or a builder's bid is asked for, as `produceBlockV4` does,
+and no build is started ahead of the slot on one. A build id in a
+`forkchoiceUpdated` answer counts only beside `VALID`, in either version of the
+call, so production and the build ahead never collect a payload an execution
+client named on a head it had not validated.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/proposal.rs",
+    "crates/net/engine/src/client.rs",
+    "crates/net/engine/src/types.rs",
+    "crates/blockchain/src/payload_attributes.rs",
+]
+min_executed = 3
+planted_patches = [
+    "api-010-fulu-block-on-an-optimistic-head.patch",
+    "api-010-build-id-taken-beside-any-status.patch",
+    "api-010-build-ahead-on-an-optimistic-head.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::validator_client_tests::no_fulu_block_is_produced_on_an_optimistic_head",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-engine"
+target = "test:wire_smoke"
+names = [
+    "a_build_id_counts_only_on_a_valid_head",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "payload_attributes::tests::no_build_starts_ahead_on_an_optimistic_head",
+]
+
+[[invariant]]
+id = "SYNC-003"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A checkpoint peer's response is read up to a cap"
+summary = """
+Every body checkpoint sync downloads is read chunk by chunk up to a cap of its
+kind, a gibibyte for a state and `MAX_PAYLOAD_SIZE` for a block or an envelope, on
+both chains: a longer declared length is refused before the body is read, and a
+longer stream at the chunk that crosses the cap, without buffering on. A request
+has a total timeout beside the one that resets on every read, so a peer that
+trickles bytes loses its turn to the next URL.
+"""
+covers = [
+    "bin/ethlambda/src/checkpoint_sync.rs",
+]
+min_executed = 2
+planted_patches = [
+    "sync-003-stream-cut-far-past-its-cap.patch",
+    "sync-003-envelope-read-under-the-state-cap.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
+    "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
+]

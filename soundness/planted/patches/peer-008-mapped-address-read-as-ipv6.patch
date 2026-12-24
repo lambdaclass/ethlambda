@@ -1,0 +1,15 @@
+# Planted bug: an IPv4 multicast address mapped into IPv6 is read as an IPv6 one
+# Invariant: PEER-008
+# Expect: discovery::admission::tests::a_record_is_dialed_only_where_its_networks_peers_can_be
+diff --git a/crates/net/p2p/src/discovery/admission.rs b/crates/net/p2p/src/discovery/admission.rs
+index d70aa80..109ed61 100644
+--- a/crates/net/p2p/src/discovery/admission.rs
++++ b/crates/net/p2p/src/discovery/admission.rs
+@@ -472,7 +472,6 @@ fn is_dialable_address(ip: IpAddr, public_only: bool) -> bool {
+     if public_only {
+         return is_globally_routable(ip);
+     }
+-    let ip = ip.to_canonical();
+     !(ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST))
+ }
+ 

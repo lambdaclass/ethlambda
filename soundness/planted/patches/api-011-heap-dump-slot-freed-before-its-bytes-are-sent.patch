@@ -1,0 +1,19 @@
+# Planted bug: the dump's slot frees once it is written, so slow readers pile dumps up in memory
+# Invariant: API-011
+# Expect: heap_profiling::tests::a_second_dump_is_refused_while_one_runs
+diff --git a/crates/net/rpc/src/heap_profiling.rs b/crates/net/rpc/src/heap_profiling.rs
+index d214ad2..dfaf4c7 100644
+--- a/crates/net/rpc/src/heap_profiling.rs
++++ b/crates/net/rpc/src/heap_profiling.rs
+@@ -163,7 +163,10 @@ where
+             let mut response = (
+                 StatusCode::OK,
+                 [("content-type", crate::SSZ_CONTENT_TYPE)],
+-                permit_body(dump.body, permit),
++                {
++                    drop(permit);
++                    axum::body::Body::from(dump.body)
++                },
+             )
+                 .into_response();
+             if let Some(value) = dump.build_id.and_then(|id| HeaderValue::from_str(id).ok()) {

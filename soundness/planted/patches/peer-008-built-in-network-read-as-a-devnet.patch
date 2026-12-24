@@ -1,0 +1,16 @@
+# Planted bug: a built-in network's records are held to a devnet's rule
+# Invariant: PEER-008
+# Expect: tests::only_a_built_in_network_is_public
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+index f4f6683..3341230 100644
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -314,7 +314,7 @@ struct ChainSetup {
+ /// may be a devnet, as a lean one (`None`) is, and their nodes name loopback and
+ /// private addresses.
+ fn is_public_network(source: Option<&network::NetworkSource>) -> bool {
+-    matches!(source, Some(network::NetworkSource::BuiltIn(_)))
++    matches!(source, Some(network::NetworkSource::Loaded(_)))
+ }
+ 
+ /// Boot the node, on whichever chain [`Options::network`] names.

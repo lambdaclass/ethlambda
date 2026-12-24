@@ -1,0 +1,17 @@
+# Planted bug: the end of a duty on a backbone subnet unsubscribes the node from it
+# Invariant: GOSSIP-005
+# Expect: beacon::verdict::tests::votes_on_a_backbone_subnet_are_pooled_for_its_aggregators
+diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
+index dbcada3..d709767 100644
+--- a/crates/net/p2p/src/gossipsub/handler.rs
++++ b/crates/net/p2p/src/gossipsub/handler.rs
+@@ -1581,9 +1581,6 @@ pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
+         .collect();
+     for subnet_id in &expired {
+         server.aggregator_subnets.remove(subnet_id);
+-        if wire.is_backbone_subnet(*subnet_id) {
+-            continue;
+-        }
+         for held in wire.held_topics() {
+             let topic = beacon_topics::attestation_topic_name(held.fork_digest, *subnet_id);
+             server.swarm_handle.unsubscribe(IdentTopic::new(topic));

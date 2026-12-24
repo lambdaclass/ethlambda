@@ -1,0 +1,15 @@
+# Planted bug: a fork boundary joins and leaves a backbone subnet once more for its aggregator
+# Invariant: GOSSIP-005
+# Expect: beacon::transition::tests::a_backbone_subnet_with_an_aggregator_moves_once
+diff --git a/crates/net/p2p/src/beacon/transition.rs b/crates/net/p2p/src/beacon/transition.rs
+index ea9ab43..616caba 100644
+--- a/crates/net/p2p/src/beacon/transition.rs
++++ b/crates/net/p2p/src/beacon/transition.rs
+@@ -193,7 +193,6 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
+         .aggregator_subnets
+         .keys()
+         .copied()
+-        .filter(|&subnet_id| !wire.is_backbone_subnet(subnet_id))
+         .collect();
+ 
+     // Before any join: gossipsub tracks a mesh peer on a topic only if the

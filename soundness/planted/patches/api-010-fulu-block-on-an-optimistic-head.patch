@@ -1,0 +1,21 @@
+# Planted bug: produceBlockV3 builds a block on a head whose payload is not validated
+# Invariant: API-010
+# Expect: beacon::validator_client_tests::no_fulu_block_is_produced_on_an_optimistic_head
+diff --git a/crates/net/rpc/src/beacon/proposal.rs b/crates/net/rpc/src/beacon/proposal.rs
+index 9e217ce..6be99f3 100644
+--- a/crates/net/rpc/src/beacon/proposal.rs
++++ b/crates/net/rpc/src/beacon/proposal.rs
+@@ -956,13 +956,6 @@ async fn produce(
+         .proposal_jobs
+         .run_blocking(move || {
+             let (head_root, head_state) = head(&advance_store)?;
+-            // An optimistic node must not propose (`optimistic-sync.md`), and
+-            // a block on a builder's bid is still a block on that head.
+-            if block_is_optimistic(&advance_store, head_root) {
+-                return Err(ApiError::ServiceUnavailable(
+-                    "the head's execution payload has not been validated yet",
+-                ));
+-            }
+             if slot <= head_state.slot() {
+                 return Err(ApiError::BadRequest("slot is not after the head block"));
+             }

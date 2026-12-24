@@ -215,6 +215,58 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 - `./soundness/verify.sh --full` has not been recorded with `FC-002` in the
   registry.
 
+## S0, S1, S2 — bounds on peers, API clients and checkpoint servers
+
+`NET-008`, `DA-008` and `API-011` join S0, `PEER-008` joins S1, and
+`GOSSIP-005`, `API-010` and `SYNC-003` join S2: 46 enforced invariants, 17 in
+S0, 10 in S1 and 19 in S2. Their rows are in the `S0 invariants`, `S1
+invariants` and `S2 invariants` tables below.
+
+- Three planted patches are refreshed for the lines around them, their
+  mutation unchanged: `api-007-proposer-preferences-body-skips-utf8-check`,
+  `da-003-error-chunk-read-as-an-empty-answer` and
+  `peer-002-next-fork-disagreement-refused`.
+
+### Evidence
+
+- `./soundness/verify.sh --structural` passes: every one of the 370 planted
+  patches is registered once and still applies, the roadmap matches the 46
+  invariants, and the changelog's tables match the 17, 10 and 19 of S0, S1 and
+  S2.
+- `./soundness/verify.sh --invariants` passes: 487 registered tests by exact
+  name, 36 of them these seven invariants'.
+- `./soundness/planted/run.sh`, given their 31 patches, the three refreshed ones
+  and the 31 earlier ones in the files whose handlers, writers or gates changed
+  around them: 65 of 65 killed, each with its expected test, after a baseline of
+  the 487 registered tests passed.
+- The fuzz corpus replay passes, 10 of 10. Every other test of `ethlambda-p2p`,
+  `ethlambda-rpc`, `ethlambda-blockchain`, `ethlambda-engine`,
+  `ethlambda-types` and `ethlambda` passes too.
+- `./soundness/verify.sh --full` has not been recorded with all 46 in the
+  registry; the last full run is the one at `1b39b5cf` below.
+
+### Remaining limitations
+
+- `NET-008`: the budgets count SSZ bytes, and an answer is held decoded, which
+  can be several times larger: an empty transaction is a 4-byte offset in SSZ
+  and a 24-byte `Vec` decoded. A block answer that ends exactly at the budget is
+  taken for cut, which costs one more request. A column answer cut at its budget
+  leaves the rest to the by-root path, block by block, which a node custodying
+  every column would notice on a range near the maximum blob count.
+- `DA-008`: a flood that fills the 512 held verdicts or the 512 places costs
+  honest columns arriving in that moment their gossip path, and they are fetched
+  by root instead. Column and gloas topics still carry no score parameters
+  (`beacon::scoring`), so gossipsub does not charge the peers that send the
+  flood.
+- `PEER-008` judges what discovery offers to dial. Bootnodes, inbound
+  connections and the discv5 packets the pinned ethrex discovery sends are not
+  covered. A network loaded from a directory is held to a devnet's rule even
+  when it is a public one.
+- `API-011`: only registrations take their permit before the body is read; the
+  other routes named buffer it first, up to their body limit.
+- `SYNC-003`: the total timeout is set on the client and not exercised by a
+  test, which would have to run for its half hour.
+
 ## S1, S2 — four invariants enforced together
 
 `DA-004` (S1), `EVENT-001`, `STORE-003` and `SYNC-002` (S2) are described one by
@@ -1570,6 +1622,7 @@ The changed crates' own tests and lints at `0d0af9cc`, each exit 0:
 | `PEER-007` | Beacon | Every start of `ethlambda beacon` served `MetaData` `seq_number` 0, below the number Prysm peers held from before the restart, and Prysm disconnects a node after five such pings (one Prysm node did so about 650 times in 3 hours on a devnet). The first fix recorded the number, but read an unreadable or corrupt record as nothing recorded, served 0 and wrote it over the record, so every later start began low too. | The number is recorded in the `Metadata` row `p2p_metadata_seq_number`. A start serves 0 with no row and one past the row otherwise, staying at `u64::MAX` with a warning rather than wrapping, and `P2P::spawn` resumes and records it before discovery or the swarm starts. A digest switch, a `syncnets` change and a validator custody raise record their bump before it is served; a failed runtime write is logged and the number served anyway. `Store::raise_p2p_metadata_seq_number` never lowers the row and never writes over one that does not decode. A row that cannot be read or does not decode, or a failed startup write, is `SpawnError::MetadataSeqNumber`: the node does not start, and the row is left as it was. |
 | `DA-003` | Beacon | Custodians with the same load were ordered by peer id, so one of them was asked for every block, and a peer could grind an id to be it. A custodian that kept answering with nothing was asked first again for the next block. The dial loop counted every peer whose custody group count covered a column, so ten claiming all 128 ended the search with nobody to ask. | The custodian asked longest ago goes first, reconnecting or not, ties broken by a hash keyed per process and block; within a lookup one not asked yet goes before one that missed a column, and one whose `Status` starts after the block goes behind the others. A `Status` is taken at its word about where its columns start, past its head and the current slot too, as this node's own lies after its custody grew across a restart: an empty answer for an earlier block is not held against it, and it is asked for one after the others. The same goes for a peer whose custody is not known, asked for a column no known custodian covers: one whose `Status` starts after the block, or after the first slot of a range, is asked only when no other such peer can be. Three distinct blocks answered empty within 120 s put that column of that peer behind the others for 60 s, the only custodian still being asked. Both the empty answers and the cooldown outlive the connection, at most 4,096 of each. An answer counts only from a known custodian, over a held connection, for the current lookup, for a block older than the previous slot that its `Status` claims to serve, and not when it ended in an error chunk, which now makes a column or envelope answer an error as it does a block answer. A custodian counts towards the target of 10 with a `Status` on this fork, the column's topic joined or the column delivered during this stay, by root or by range and whichever of its transports the answer came over, and neither a cooldown on it nor a disconnect under way, nor a start past the next slot: a peer whose `Status` names the last slot there is serves nothing to come, and would otherwise fill a target for good. A `metadata/3` answer replaces the record's count and a record never replaces it. |
 | `DA-004` | Beacon | Each block's columns were asked for in requests of their own, so with several blocks held one custodian got a request per block every slot, past the two it takes at once. Asking for them together would have let one block's column answer for another's, since the checks report by column index alone. | One request a custodian for every block of a step, each block named once, 128 blocks and 128 sidecars at most, a larger ask on its own. Requests of one step for one block are merged before it is planned, and a column named twice is asked for once. The answer is judged whole, so a sidecar of a block or column not asked for, a repeat or one too many fails every block named, and is then split by block, each share checked and settled on its own: a block the checks refuse leaves the others as they were, and one left out is an empty answer of its own, a strike like any other. A failure, a timeout or an error response fails every block named whose lookup still waits on it. Blocks settled together are asked again together after the same backoff, and one whose lookup ended or was replaced is passed over. A request that never went out leaves its columns, its ask beyond custody and its peer's turn as they were, ends a lookup with nothing else on the wire, and touches no lookup that came after. |
+| `PEER-008` | Shared | Admission took a discovered record's address as it was, so anyone could sign one naming this host's loopback, its private network or a cloud metadata service and have the node dial it, and loopback is exempt from the per-prefix limits. A record naming `0.0.0.0` was dialed too, which Linux connects to the host itself. | On a built-in network only publicly routable addresses are dialed, by the classifier the builder URL check uses (now `ethlambda_types::ip`), which judges an IPv4 address mapped into IPv6 as itself. A network loaded from a directory and lean refuse only unspecified, multicast and broadcast addresses, since a devnet's peers live on loopback and private ones. A record with one good address is dialed at that one. |
 
 ### Evidence
 
@@ -1892,6 +1945,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-004` | Beacon | A cache that removes one entry per insertion grows past its budget when one insertion needs several removed, and a weight added unchecked can wrap below the budget | Entries are removed until the new one fits, weights are added with overflow checked and are at least one, and a value too heavy to keep is refused before anything is removed; followers of a shared flight are bounded per key and in total |
 | `API-005` | Beacon | `POST /eth/v1/validator/duties/ptc/{epoch}` advanced a head outside the epoch's window to the requested epoch itself: for a head one epoch behind the clock asked for the clock's next epoch, two epoch transitions where one gives a state whose window covers it, under a key (`(epoch, head_root)`) that neither the epoch precompute nor the attestation data reads. It ran on an unbounded `spawn_blocking` task outside `RpcAdmission` and encoded its answer on the async worker; `GET /eth/v1/beacon/pool/payload_attestations` aggregated the pool the same way. | The head is advanced to `max(epoch - MIN_SEED_LOOKAHEAD, gloas_fork_epoch)`, the first epoch whose window covers `epoch`. Checked for the next epoch from a gloas head an epoch behind the clock, and for the fork epoch and the one after from a fulu head: the answer equals the assignments of a state advanced to the requested epoch, and no checkpoint state past the boundary is cached. The request body is parsed and the duties computed and encoded under `duty_jobs` (a `503` when it is full, a malformed body's too, answered when `jobs` is), and the pool listing is copied, aggregated and encoded under `jobs` and held under `medium_responses` until its last chunk is dropped (a `503` when `jobs` is full, and while a chunk of the listing before it is still held under the one medium permit; answered once that chunk is dropped). |
 | `LC-003` | Beacon | The latest light client updates are asked for by every light client following the head, and re-encoding one per request is CPU and allocation the chain already paid for | The bytes are encoded once, when the update is published, and every response shares that allocation: no storage read, no hashing, no serialization |
+| `NET-008` | Shared | The message id's decompression allocated and zeroed whatever length a snappy preamble declared, up to 10 MiB for a few bytes, for each of an RPC's 1000 messages, on the swarm task. Block and column answers were read to their protocol's ceiling with no byte limit, so a peer asked for one block could send 128 of 10 MiB (1,024 on lean). A peer could keep 32 streams open on each of six beacon fetch protocols and both its connections, and envelope rows were read and decoded on the connection's task. | A length over 22 times the data plus 64 bytes is refused before the allocation; the format's densest block is 64/3, so no valid one is, and no message id changes. The codec refuses an answer of more items than the request it wrote asked for, and stops reading at 128 MiB of blocks or 512 MiB of sidecars. A block batch cut there ends at its last block, on both chains, and the next one starts after it. 8 streams per beacon fetch protocol and connection; lean's stay at 32. Envelopes are read on the blocking pool under 8 permits every peer shares. |
+| `DA-005` | Beacon | A gossiped column that found no free validation permit, and a queued gloas one the held verdicts had no room for, went on to the chain checks: one task each, holding its sidecar, waiting without a deadline for one of the 16 permits that by-root answers, range answers and rechecks wait for too. A gloas sidecar's block root is whatever its sender wrote, so any number of them queue. | Both are reported and dropped where they arrive. Gossip has 512 places in the queue for a check permit, given back when a sidecar's checks end; past them one is dropped unjudged, while answers to this node's requests and rechecks still wait their turn. A dropped column is asked for by root when its block needs it. |
+| `API-011` | Shared | An envelope publish gave its permit back while it waited up to 4 s for its block, still holding the envelope, its blobs and an event subscription, so nothing bounded how many waited. Registrations were buffered and decoded on the async worker and then waited without limit for a raw semaphore, and proposer preferences were checked with no gate at all. The gloas payment queues, the builder registry, the pool's operation lists and a block's envelope were encoded through a JSON tree, on the async worker or with no memory permit. `GET /eth/v1/node/peers/{peer_id}` decoded base58 of any length, in time quadratic in it, and echoed it. The heap dump route was always mounted on the unauthenticated metrics port, freed its slot before its bytes were sent and answered with the error's text. | 8 places for envelope publishes in progress, each held to the answer. A registration takes one of 2 permits before its body is read, the body then having 10 s to arrive, and past a queue of 32 it is a `503` with the body unread. Preferences are decoded and checked under a submission permit. Those lists and envelopes are encoded on the blocking pool from their types and held under the medium gate until sent. A peer id over 96 characters is refused undecoded, any other decoded into a fixed buffer, and none echoed. `--enable-heap-profiling` mounts the dump route, whose slot is held until the bytes are sent and whose failures are logged, not answered. |
 
 ### S2 invariants
 
@@ -1929,6 +1985,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `GOSSIP-004` | Beacon | `cheap_checks_gloas` left a sidecar's shape to the stateful checks, so an empty or oversized one took a blocking-pool permit, a block read and, for an unknown block, a place in the queue. | The rules that need no bid now run inline |
 | `NET-007` | Shared | No by-root handler refused an answer of more blocks than the one asked for, and both range handlers dropped the blocks outside the range and took the rest, so a peer could pad an answer with as many as the wire allows. Lean hashed its by-root and range answers on the P2P actor, and never checked that a range was one chain. | Answers are now refused whole, and lean's are checked on the blocking pool as beacon's are |
 | `API-012` | Beacon | The sync contribution route asked only whether the block was optimistic, which none is on a node without an execution client, and `produceBlockV4` built on a pooled bid there. | Both answer `503` without an execution client, whatever bids the node holds; a malformed request is still a `400` |
+| `GOSSIP-005` | Beacon | `join_aggregator_subnets` skipped a duty on a subnet the node already backbones, but votes are pooled only for the subnets recorded there, so an aggregator whose committee fell on one of the 2 backbone subnets of 64 found no votes of others to aggregate. | Every duty's subnet is recorded; only the topic's join, leave and move at a fork boundary skip a backbone subnet, which its digest's own topics carry. |
+| `API-010` | Beacon | `produceBlockV3` built on whatever head it found, where `produceBlockV4` refuses an optimistic one, and the build started ahead of the slot did the same. All three calls that start a build took the `payloadId` of a `forkchoiceUpdated` answer without reading its status. | Both endpoints answer `503` on a head whose payload is not `VALID`, before anything is built or bid for, and no build starts ahead on one. The engine client hands back a build id only beside `VALID`, for V3 and V4. |
+| `SYNC-003` | Shared | Checkpoint sync collected each response whole, whatever its length, with no bound but the read timeout, which every byte resets: a peer could send without end, or a byte now and then, and take startup's memory or its time. | Bodies are read chunk by chunk, up to 1 GiB for a state and `MAX_PAYLOAD_SIZE` for a block or an envelope, on both chains; a longer `Content-Length` is refused first. A request may take 30 minutes in all. Either failure moves on to the next URL. |
 
 ### Evidence
 

@@ -1,0 +1,16 @@
+# Planted bug: the bound is below the snappy format's own densest block, so a valid message is refused
+# Invariant: NET-008
+# Expect: gossipsub::encoding::tests::the_densest_snappy_block_is_within_the_bound
+diff --git a/crates/net/p2p/src/gossipsub/encoding.rs b/crates/net/p2p/src/gossipsub/encoding.rs
+index 3369581..1ecc808 100644
+--- a/crates/net/p2p/src/gossipsub/encoding.rs
++++ b/crates/net/p2p/src/gossipsub/encoding.rs
+@@ -122,7 +122,7 @@ fn check_length_preamble(data: &[u8]) -> Result<(), DecompressError> {
+ /// and a literal less than it takes.) 22 is that ratio rounded up, so no valid
+ /// block is over this bound, whichever encoder wrote it.
+ const fn max_decompressed_len(compressed: usize) -> usize {
+-    compressed.saturating_mul(22).saturating_add(64)
++    compressed.saturating_mul(21).saturating_add(64)
+ }
+ 
+ /// Decompress `data` if the length snappy declares is at most `max` or

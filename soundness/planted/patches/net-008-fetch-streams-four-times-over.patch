@@ -1,0 +1,16 @@
+# Planted bug: a peer may keep 32 streams open on each beacon fetch protocol again
+# Invariant: NET-008
+# Expect: req_resp::behaviour::tests::a_peer_gets_no_more_inbound_fetch_streams_than_the_budget
+diff --git a/crates/net/p2p/src/req_resp/behaviour.rs b/crates/net/p2p/src/req_resp/behaviour.rs
+index 784cbe3..c7bbb1f 100644
+--- a/crates/net/p2p/src/req_resp/behaviour.rs
++++ b/crates/net/p2p/src/req_resp/behaviour.rs
+@@ -318,7 +318,7 @@ const HANDSHAKE_MAX_CONCURRENT_STREAMS: usize = 8;
+ /// node may be reading from its store and holding a chunk of, on every one of
+ /// the six protocols and each of a peer's two connections, so what the
+ /// specification does not ask for is not offered.
+-const BEACON_FETCH_MAX_CONCURRENT_STREAMS: usize = 8;
++const BEACON_FETCH_MAX_CONCURRENT_STREAMS: usize = 32;
+ 
+ const _: () = assert!(BEACON_FETCH_MAX_CONCURRENT_STREAMS >= 4 * MAX_CONCURRENT_REQUESTS);
+ 
