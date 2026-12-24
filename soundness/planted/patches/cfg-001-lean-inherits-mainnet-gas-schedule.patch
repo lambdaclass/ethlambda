@@ -10,6 +10,6 @@ index 621966f30..fe0a3d64b 100644
              // Mainnet's entry is at its gloas epoch, which this config never
              // reaches.
 -            gas_limit_schedule: GasLimitSchedule::default(),
+             attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch::default(),
              ..Config::mainnet()
          }
-     }

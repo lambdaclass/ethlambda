@@ -159,7 +159,7 @@ zk_alloc = { git = "https://github.com/leanEthereum/leanVM.git", rev = "48a90420
 # signatures) and a depth-32 SHAKE256 VRF tree (40-byte roots and values,
 # 1320-byte proofs), the sizes consensus-specs `eda0e51e` gives its PQ
 # containers. Pinned to leanVM's `bindings-v0.26.0` tag, the release
-# consensus-specs v1.7.2 runs (lean-xmss `3b90ffe`: a public key is
+# consensus-specs v1.7.3 runs (lean-xmss `3b90ffe`: a public key is
 # `P || root`, a signature's leaf index is big-endian, the context is
 # `leanXMSS:160-v1`, and a pruned key has the leaves `0..2^b`). Two crates of
 # that revision and the Keccak crate under them, nothing of its prover: the

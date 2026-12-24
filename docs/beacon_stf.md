@@ -809,7 +809,7 @@ debug assertion bounds it).
 ## Heze
 
 **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-`containers/heze.rs` has its containers at consensus-specs `v1.7.2`
+`containers/heze.rs` has its containers at consensus-specs `v1.7.3`
 (hegota-devnet-1), with #5987's
 post-quantum material sizes (80 bytes for a validator, 40 for a builder,
 the first 40 unique; 160-bit keys, since leanVM 0.24), its `sweep_threshold` and
@@ -888,7 +888,7 @@ request types `0x05`/`0x06` in the list.
   from before the fork is verified against gloas's `ExecutionRequests`
   (`process_parent_execution_payload`). Nothing removes a registration: an
   exit or a consolidation keeps it, and its key stays taken (#6050).
-- The rules are consensus-specs `v1.7.2`'s: a
+- The rules are consensus-specs `v1.7.3`'s: a
   validator with `0x01` credentials may register (#5975), and may replace
   the rest of its material under its own key (#5956). A request whose
   `pq_data` starts with 32 zero bytes is a consolidation into the validator
@@ -1105,7 +1105,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.2 vector is
+variable and `safe_execution_block_hash`. Every v1.7.3 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1408,7 +1408,7 @@ that is not ignored passes on both presets:
 | `make test-beacon-mainnet` | 12,668 | 0 | 789 | 1,710 | 13 | 1,395 | 20 |
 | `make test-beacon-minimal` | 72,802 | 0 | 2,476 | 10,570 | 209 | 7,975 | 222 |
 
-These are the full target counts at `v1.7.2`, pinned by
+These are the full target counts at `v1.7.3`, pinned by
 `CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 11,034 spec
 cases, 1,037 state-transition `--lib` tests and 597 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
@@ -1448,7 +1448,7 @@ not ignored runs. The ignored cases are deliberate exclusions:
   electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.2, and PQ's
+  are not curve points: every `fast_confirmation` case at v1.7.3, and PQ's
   unsigned `sanity`, `operations/attestation` and `transition` cases.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
@@ -1487,8 +1487,12 @@ the fee recipient and gas-limit compatibility. Selection already filters the
 fee recipient when preferences are held, but that does not complete the
 preference re-check.
 
+`v1.7.3` starts EIP-8560 at the config key `ATTESTER_SLASHINGS_DISABLED_EPOCH`,
+in fulu or later, instead of at `GLOAS_FORK_EPOCH` (#6072). A network that leaves
+the key out never disables attester slashings.
+
 `v1.7.1` adds EIP-8560 to gloas (#6043; see
-[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-in-gloas-and-heze)),
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled)),
 whose fork choice and gossip vectors run with the rule enforced, as the node
 runs it, and lets a merge block build on an execution chain's genesis block
 (#5952), which no vector covers.
@@ -1508,7 +1512,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.2` fixtures match the implemented fork.
+the pinned `v1.7.3` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.

@@ -2786,8 +2786,8 @@ mod tests {
     }
 
     /// While EIP-8560 applies at the clock, a message on the
-    /// `attester_slashing` topic is ignored before its bytes are read, through
-    /// gloas and heze; before gloas, from Izar on, or with enforcement off,
+    /// `attester_slashing` topic is ignored before its bytes are read, from its
+    /// epoch (here gloas's) through heze; before it, from Izar on, or with enforcement off,
     /// the bytes decide. The other operation topics are unchanged.
     #[tokio::test]
     async fn eip_8560_ignores_the_attester_slashing_topic_in_gloas_and_heze_only() {
@@ -2795,7 +2795,8 @@ mod tests {
             .with_fork_epoch(ForkName::Fulu, 0)
             .with_fork_epoch(ForkName::Gloas, 2)
             .with_fork_epoch(ForkName::Heze, 3)
-            .with_fork_epoch(ForkName::Pq, 4);
+            .with_fork_epoch(ForkName::Pq, 4)
+            .with_attester_slashings_disabled_epoch(2);
         let mut server = unconnected_beacon_server(config.clone(), 0).await;
         let store_config = server.store.config();
         let start = |epoch: u64| {
@@ -3096,7 +3097,7 @@ mod tests {
     fn every_digest_config() -> Config {
         let mut config = Config::mainnet();
         config.gloas_fork_epoch = 420_000;
-        config
+        config.with_attester_slashings_disabled_epoch(420_000)
     }
 
     /// The first digest the schedule has for `fork`.
@@ -3143,7 +3144,7 @@ mod tests {
     async fn every_topic_admits_its_bound_and_refuses_one_byte_more() {
         let config = every_digest_config();
         let mut server = unconnected_beacon_server(config.clone(), 0).await;
-        // The wall clock is past this schedule's gloas epoch, where EIP-8560
+        // The wall clock is past this schedule's last epochs, where EIP-8560
         // ignores the `attester_slashing` topic before its bytes are read
         // (`eip_8560_ignores_the_attester_slashing_topic_before_reading_it`);
         // off, so that topic's bound is checked too.
@@ -3549,7 +3550,7 @@ mod tests {
         ));
     }
 
-    /// Before `GLOAS_FORK_EPOCH`, or with enforcement off, the
+    /// Before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or with enforcement off, the
     /// `attester_slashing` topic's own rules answer, as ever: garbage fails
     /// to decompress.
     #[tokio::test]
@@ -3565,8 +3566,8 @@ mod tests {
             )
         };
 
-        // Gloas unscheduled: the wall clock is before it, however late.
-        let unscheduled = Config::mainnet().with_fork_epoch(ForkName::Gloas, u64::MAX);
+        // Never disabled: the wall clock is before it, however late.
+        let unscheduled = Config::mainnet().with_attester_slashings_disabled_epoch(u64::MAX);
         let before = unconnected_beacon_server(unscheduled, 0).await;
         assert!(!gossip::operations::attester_slashings_disabled(
             &before.store,

@@ -50,7 +50,8 @@
 //! `on_attester_slashing` on it, as it does for one accepted from gossip.
 //! Nothing here touches fork choice itself.
 //!
-//! While EIP-8560 applies (the wall clock is in gloas or heze, and the node
+//! While EIP-8560 applies (the wall clock is at or past
+//! `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar, and the node
 //! runs without `--disable-eip-8560`), a POSTed attester slashing is a `400`,
 //! `ignore: attester_slashings_disabled`, before any other check: it is
 //! neither pooled, published, reported on the event stream nor handed to fork
@@ -1079,11 +1080,12 @@ mod tests {
     }
 
     /// A gloas head under a schedule that puts the wall clock past
-    /// `GLOAS_FORK_EPOCH`, where EIP-8560 applies to an attester slashing
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`, where EIP-8560 applies to an attester slashing
     /// submitted on its own.
     fn eip_8560_fixture() -> Fixture {
-        let config =
-            ethlambda_types::beacon::config::Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let config = ethlambda_types::beacon::config::Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0);
         fixture_under(ForkName::Gloas, config)
     }
 
@@ -1142,7 +1144,8 @@ mod tests {
         use crate::beacon::admission::AdmissionLimits;
         const GLOAS_EPOCH: u64 = 420_000;
         let config = ethlambda_types::beacon::config::Config::mainnet()
-            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH);
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+            .with_attester_slashings_disabled_epoch(GLOAS_EPOCH);
         let mut state = with_signing_validators_at(ForkName::Fulu, 64);
         *state.slot_mut() = compute_start_slot_at_epoch(GLOAS_EPOCH - 1);
         // The fork starts between three and four seconds from now.

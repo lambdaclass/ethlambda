@@ -23,7 +23,7 @@
 //!
 //! # Which specification text
 //!
-//! The containers and the rules are consensus-specs `v1.7.2`'s, the pinned
+//! The containers and the rules are consensus-specs `v1.7.3`'s, the pinned
 //! fixture release: #5987's 80- and 40-byte PQ material, sweep threshold and
 //! consolidation registrations, #5990's slot of the latest write, #5975
 //! (registration for a validator with `0x01` credentials), #5956 (replacement

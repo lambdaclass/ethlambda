@@ -29,9 +29,9 @@ use ethlambda_types::{
     },
     beacon::{
         config::{
-            AttestationSubnetCountIzar, Config, CoreSize, GasLimitSchedule, HezeForkEpoch,
-            HezeForkVersion, IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize,
-            PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
+            AttestationSubnetCountIzar, AttesterSlashingsDisabledEpoch, Config, CoreSize,
+            GasLimitSchedule, HezeForkEpoch, HezeForkVersion, IzarForkEpoch, IzarForkVersion,
+            MinTransactionGas, OrbitSize, PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
             UnregisteredValidatorWithdrawabilityDelay,
         },
         constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
@@ -331,6 +331,19 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.subnets_per_node_izar = from.subnets_per_node_izar,
+    },
+    ConfigRow {
+        name: "ATTESTER_SLASHINGS_DISABLED_EPOCH",
+        key: b"config_attester_slashings_disabled_epoch",
+        encode: |config| config.attester_slashings_disabled_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.attester_slashings_disabled_epoch =
+                AttesterSlashingsDisabledEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| {
+            into.attester_slashings_disabled_epoch = from.attester_slashings_disabled_epoch;
+        },
     },
 ];
 
@@ -3881,8 +3894,9 @@ impl Store {
     }
 
     /// Whether EIP-8560 applies at `epoch`: enforcement is on and `epoch` is
-    /// at or after `GLOAS_FORK_EPOCH` and before `IZAR_FORK_EPOCH`, so in
-    /// gloas or heze.
+    /// at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before
+    /// `IZAR_FORK_EPOCH`, in a fork from fulu on, the first whose rules read
+    /// that key.
     ///
     /// Izar (`ForkName::Pq`) enables attester slashings again: its `on_block`,
     /// its block gossip and its `attester_slashing` topic all drop the rule,
@@ -3895,7 +3909,8 @@ impl Store {
     /// subject to it, whenever it is processed.
     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
         self.enforce_eip_8560
-            && epoch >= self.config.gloas_fork_epoch
+            && epoch >= self.config.attester_slashings_disabled_epoch.0
+            && self.config.fork_at_epoch(epoch) >= ForkName::Fulu
             && epoch < self.config.izar_fork_epoch.0
     }
 
@@ -14077,6 +14092,7 @@ mod tests {
                 "ORBIT_SIZE",
                 "ATTESTATION_SUBNET_COUNT_IZAR",
                 "SUBNETS_PER_NODE_IZAR",
+                "ATTESTER_SLASHINGS_DISABLED_EPOCH",
             ]
         );
         assert_eq!(filled, scheduled);

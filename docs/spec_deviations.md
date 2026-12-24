@@ -630,25 +630,27 @@ processing here even where the specification never reaches the failing check.
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
 
-## EIP-8560: attester slashings disabled in gloas and heze
+## EIP-8560: attester slashings disabled
 
-EIP-8560 (temporarily disable attester slashings) is part of gloas since
-consensus-specs `v1.7.1` (#6043), and Izar takes it back out. ethlambda follows
-both and enforces them by default; the flag, and the points below that say so,
-are its own.
+EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
+fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.3`, #6043
+and #6072), and Izar takes it back out. ethlambda follows both and enforces them
+by default; the flag, and the points below that say so, are its own.
 
-- **When it applies:** from `GLOAS_FORK_EPOCH` up to, but not including,
-  `IZAR_FORK_EPOCH`, so through gloas and heze. A network that schedules no
+- **When it applies:** from `ATTESTER_SLASHINGS_DISABLED_EPOCH`, a `Config`
+  key, up to, but not including, `IZAR_FORK_EPOCH`. A `config.yaml` without the
+  key never disables attester slashings, the one key whose absence does not mean
+  mainnet's value. No fork before fulu has the rule, whatever the key says. A network that schedules no
   Izar has no end to it. The bounds live in one place,
   `Store::eip_8560_applies(epoch)`.
   - A block is subject when its own slot's epoch is in the window, whenever it
     is processed: a fulu block carrying a slashing still imports after the
-    fork, and a heze one is still refused once the clock is past Izar.
+    epoch, and a heze one is still refused once the clock is past Izar.
   - A standalone attester slashing is subject while the wall clock is in the
     window. Gossip and the Beacon API pool read it with
     `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added, as the specification's
-    `is_future_epoch` does at both forks, so the window opens and closes 500 ms
-    before each fork's first slot (`operations::attester_slashings_disabled`).
+    `is_future_epoch` does at both ends, so the window opens and closes 500 ms
+    before each epoch's first slot (`operations::attester_slashings_disabled`).
     It is read when a slashing arrives and again when its checks finish.
 - **What it changes:**
   - `on_block` fails for a subject block whose body carries an attester
@@ -694,12 +696,12 @@ are its own.
   `Config`, and a block imported while enforcement was off stays imported after
   a restart with it on.
 - **Spec tests:** the harnesses run with enforcement on, as the node does; the
-  `v1.7.2` vectors cover gloas's, heze's and Izar's halves.
+  `v1.7.3` vectors cover fulu's, gloas's, heze's and Izar's sides of it.
 - **Unknown parent:** the `beacon_block` rule runs right after the seen check,
   as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
   unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid
   whatever its parent turns out to be, as with those rules.
-- **Pool:** attester slashings pooled before gloas are not purged; block
+- **Pool:** attester slashings pooled before the epoch are not purged; block
   production just stops packing them, and `GET pool/attester_slashings` still
   lists them. The pool drops a slashing only once no validator it names is
   slashable any more, and with no block able to include it that means once

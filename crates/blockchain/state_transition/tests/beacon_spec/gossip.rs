@@ -235,8 +235,8 @@ impl GossipMessage {
     /// The Unix time in milliseconds the message arrives at.
     ///
     /// A message whose specification rule takes no time (the envelope, the
-    /// proposer slashing and, before gloas's EIP-8560 rule, the attester
-    /// slashing, as of v1.7.2) names none, yet every rule here
+    /// proposer slashing and, before fulu's EIP-8560 rule, the attester
+    /// slashing, as of v1.7.3) names none, yet every rule here
     /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
     /// the store at. Nothing that rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {

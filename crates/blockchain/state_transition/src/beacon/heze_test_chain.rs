@@ -67,6 +67,7 @@ pub fn config() -> Config {
         .fold(Config::mainnet(), |config, fork| {
             config.with_fork_epoch(fork, 0)
         })
+        .with_attester_slashings_disabled_epoch(0)
 }
 
 /// The address [`REGISTRANT`]'s withdrawal credentials pay.

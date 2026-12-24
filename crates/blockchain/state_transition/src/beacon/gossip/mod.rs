@@ -416,8 +416,8 @@ pub enum RejectReason {
     /// attestations or attester slashings carry more in total than it may
     /// (EIP-8558).
     TooManySignatures,
-    /// A block subject to EIP-8560 (a gloas or heze one) whose body carries
-    /// an attester slashing.
+    /// A block subject to EIP-8560 (its slot's epoch at or after
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar) whose body carries an attester slashing.
     AttesterSlashingsDisabled,
 }
 

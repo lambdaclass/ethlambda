@@ -139,7 +139,7 @@ Enforced:
   refuses a gloas epoch without its version (`CFG-001`).
 - Hold outbound beacon requests to two open per peer and protocol, with the
   ones waiting bounded in number and in time (`NET-005`).
-- Enforce EIP-8560 on every path an attester slashing takes from the gloas fork
+- Enforce EIP-8560 on every path an attester slashing takes once they are disabled
   on: refuse a block carrying one, produce none that does, and ignore one on
   its own from a gossip clock disparity before the fork, unless the operator
   opts out (`FC-001`).
@@ -242,7 +242,7 @@ rule each chain's own path enforces).
 | `STORE-001` | S2 | Shared | enforced | A genesis-anchored directory keeps its genesis block and state |
 | `CFG-001` | S2 | Shared | enforced | Absent GLOAS schedule keys never inherit mainnet's schedule, Config::lean() stays unscheduled, and validator spec decoding fails closed on partial GLOAS |
 | `NET-005` | S2 | Shared | enforced | Outbound beacon req/resp requests are capped at two concurrent per peer and protocol |
-| `FC-001` | S2 | Beacon | enforced | EIP-8560: from the gloas fork, attester slashings are refused in blocks and ignored outside them |
+| `FC-001` | S2 | Beacon | enforced | EIP-8560: once disabled, attester slashings are refused in blocks and ignored outside them |
 | `SYNC-002` | S2 | Shared | enforced | Anchor pairing and finalized state export preserve canonical header roots |
 | `STORE-003` | S2 | Shared | enforced | Import finds a known block without a disk read for a new one |
 | `EVENT-001` | S2 | Beacon | enforced | A head is announced early only when no verdict can change what it says |

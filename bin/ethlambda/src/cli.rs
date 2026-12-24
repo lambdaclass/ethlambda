@@ -415,8 +415,8 @@ pub(crate) struct MainnetOptions {
     /// Turn off EIP-8560 enforcement (temporarily disable attester
     /// slashings), which is on by default.
     ///
-    /// With enforcement on, from `GLOAS_FORK_EPOCH` until `IZAR_FORK_EPOCH`
-    /// this node refuses a block carrying an attester slashing (on import, as
+    /// With enforcement on, from the network's
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` until `IZAR_FORK_EPOCH` this node refuses a block carrying an attester slashing (on import, as
     /// gossip's `REJECT`, and on `POST /eth/v2/beacon/blocks`), ignores
     /// attester slashings on their own (gossip and the Beacon API pool) and
     /// packs none into the blocks it produces. With this flag the node behaves as if it did not implement

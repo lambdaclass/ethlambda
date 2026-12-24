@@ -864,7 +864,7 @@ the chain actor writes, so no request waits on the actor.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
-  post-state as it is (consensus-specs v1.7.1; no `process_*` and no
+  post-state as it is (consensus-specs v1.7.3; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
   before its BLS checks), pools the operation and gossips it on the topic. The
   rules apply under an electra, fulu or gloas head. An attester slashing's JSON
@@ -875,19 +875,19 @@ the chain actor writes, so no request waits on the actor.
   the valid entries are still pooled and published.
 - **EIP-8560** (temporarily disable attester slashings; on unless the node runs
   with `--disable-eip-8560`, see
-  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-in-gloas-and-heze))
-  changes three routes from `GLOAS_FORK_EPOCH` until `IZAR_FORK_EPOCH`, so
-  through gloas and heze; at PQ they take, pack and publish attester slashings
-  as before gloas:
+  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled))
+  changes three routes from `ATTESTER_SLASHINGS_DISABLED_EPOCH` until
+  `IZAR_FORK_EPOCH`; at PQ they take, pack and publish attester slashings
+  as before that:
   - `POST pool/attester_slashings`, while the wall clock is in that window (read
     as gossip reads it, 500 ms ahead), answers `400` with `attester slashing
     refused: ignore: attester_slashings_disabled` before anything else: an
     attester slashing already pooled is refused too, rather than answered `200`,
     and nothing is pooled, gossiped, emitted or given to fork choice. `GET`
-    still lists what the pool held before gloas.
+    still lists what the pool held before that.
   - Block production (`produceBlockV3` and `V4`) packs no attester slashing
-    into a gloas or heze block, whatever the pool holds.
-  - `POST beacon/blocks` refuses a gloas or heze block that carries an attester
+    into a block of that window, whatever the pool holds.
+  - `POST beacon/blocks` refuses a block of that window that carries an attester
     slashing at every `broadcast_validation` level, with `400` (`the block
     fails gossip validation: reject: attester_slashings_disabled`), and
     broadcasts nothing.
@@ -1550,7 +1550,7 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
 `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
-consensus-specs `v1.7.2`.
+consensus-specs `v1.7.3`.
 
 Izar's keys (consensus-specs `specs/izar`, at master's `5a6e0025`): the `Config` fields
 `IZAR_FORK_VERSION`, `IZAR_FORK_EPOCH`, `CORE_SIZE`, `ORBIT_SIZE`,

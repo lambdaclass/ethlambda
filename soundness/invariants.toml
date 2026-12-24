@@ -2205,25 +2205,25 @@ id = "FC-001"
 milestone = "S2"
 chain = "beacon"
 status = "enforced"
-title = "EIP-8560: from the gloas fork, attester slashings are refused in blocks and ignored outside them"
+title = "EIP-8560: once disabled, attester slashings are refused in blocks and ignored outside them"
 summary = """
 While enforcement is on, which it is unless the node runs with
-`--disable-eip-8560`, and the epoch is in `[GLOAS_FORK_EPOCH,
-IZAR_FORK_EPOCH)`, no attester slashing is processed. This build models no
+`--disable-eip-8560`, and the epoch is in
+`[ATTESTER_SLASHINGS_DISABLED_EPOCH, IZAR_FORK_EPOCH)` and fulu or later, no attester slashing is processed. This build models no
 izar, so the range is open and its end belongs in `Store::eip_8560_applies`. A
 block is judged by its own slot's epoch, whenever it arrives: one carrying an
 attester slashing fails `on_block` before its state transition, gets no
-speculative transition, is a REJECT on `beacon_block` gossip once the topic's
-IGNORE rules on the block and the clock have passed, and is refused by the
+speculative transition, is a REJECT on `beacon_block` gossip unless its
+slot and proposer were already seen, and is refused by the
 publish route; one this node produces carries none, and the pool keeps what it
 held. A standalone attester slashing is judged by the wall clock with
 `MAXIMUM_GOSSIP_CLOCK_DISPARITY` allowed, as the specification's
-`is_future_epoch` reads it, so from 500 ms before the fork and never before
+`is_future_epoch` reads it, so from 500 ms before that epoch and never before
 genesis: gossip ignores it, on the p2p actor without decompressing it, and the
 Beacon API refuses it, neither pooling nor relaying it. Both ask again when its
-checks finish, so one that arrived before the fork is ignored or refused too
+checks finish, so one that arrived before it is ignored or refused too
 if they end after. One validated before that and delivered once the store's
-clock is in gloas is dropped by the chain actor. A pre-gloas block carrying one still imports after the fork, and with
+clock has reached it is dropped by the chain actor. A block from before that epoch carrying one still imports after it, and with
 enforcement off every one of these paths behaves as before EIP-8560.
 """
 covers = [
@@ -2238,9 +2238,11 @@ covers = [
     "crates/net/rpc/src/beacon/proposal.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 24
+min_executed = 26
 planted_patches = [
+    "fc-001-applies-from-the-gloas-fork.patch",
     "fc-001-block-gossip-accepts-attester-slashing.patch",
+    "fc-001-fulu-block-gossip-accepts-attester-slashing.patch",
     "fc-001-gossip-clock-disparity-dropped.patch",
     "fc-001-import-accepts-attester-slashing.patch",
     "fc-001-late-gossip-verdict-accepted.patch",
@@ -2258,14 +2260,16 @@ planted_patches = [
 crate = "ethlambda-state-transition"
 target = "lib"
 names = [
+    "beacon::fork_choice::tests::eip_8560::a_fulu_block_carrying_an_attester_slashing_fails_from_the_epoch",
     "beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off",
     "beacon::fork_choice::tests::eip_8560::a_gloas_block_without_attester_slashings_imports",
     "beacon::fork_choice::tests::eip_8560::a_pre_gloas_block_carrying_an_attester_slashing_imports_after_the_fork",
     "beacon::gossip::block::tests::eip_8560_disabled_passes_a_gloas_block_carrying_an_attester_slashing",
-    "beacon::gossip::block::tests::eip_8560_does_not_apply_before_the_gloas_fork_epoch",
+    "beacon::gossip::block::tests::eip_8560_does_not_apply_before_its_epoch",
     "beacon::gossip::block::tests::eip_8560_follows_the_seen_check_alone",
     "beacon::gossip::block::tests::eip_8560_passes_a_gloas_block_without_attester_slashings",
     "beacon::gossip::block::tests::eip_8560_refuses_to_publish_a_gloas_block_carrying_an_attester_slashing",
+    "beacon::gossip::block::tests::eip_8560_rejects_a_fulu_block_from_its_epoch",
     "beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing",
     "beacon::gossip::operations::tests::eip_8560_disabled_leaves_an_attester_slashing_to_its_rules",
     "beacon::gossip::operations::tests::eip_8560_does_not_apply_before_genesis",

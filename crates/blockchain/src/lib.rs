@@ -3074,11 +3074,11 @@ impl BlockChainServer {
     /// has the same fields, and its `is_valid_indexed_attestation` makes the
     /// same checks.
     ///
-    /// While EIP-8560 applies at the store's current epoch (gloas and heze), a
-    /// BLS slashing is dropped without running `on_attester_slashing`. Gossip
+    /// While EIP-8560 applies at the store's current epoch (never from
+    /// Izar on), a BLS slashing is dropped without running `on_attester_slashing`. Gossip
     /// and the Beacon API already refuse such a slashing before it gets here;
     /// this covers one validated just before the store's clock crossed
-    /// `GLOAS_FORK_EPOCH` and delivered just after. A leanXMSS slashing exists
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and delivered just after. A leanXMSS slashing exists
     /// only from Izar on, where they are enabled again, so it is never held to
     /// the store's clock: gossip accepts one up to the clock disparity
     /// allowance before `IZAR_FORK_EPOCH`, when that clock can still read heze.
@@ -8509,7 +8509,9 @@ mod tests {
     /// error), which is what shows the guard is what stopped it.
     #[tokio::test]
     async fn a_block_carrying_an_attester_slashing_fails_import_while_eip_8560_applies() {
-        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0);
         let import = |enforce: bool| {
             let mut server =
                 beacon_server(beacon_store_with_config(GENESIS_TIME, 0, config.clone()));
@@ -9526,8 +9528,8 @@ mod tests {
 
     /// While EIP-8560 applies at the store's current epoch, a slashing from
     /// the wire leaves fork choice alone, even one gossip or the Beacon API
-    /// let through just before the clock crossed `GLOAS_FORK_EPOCH`. Before
-    /// the fork, or with enforcement off, it is applied as ever. At Izar a
+    /// let through just before the clock crossed
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`. Before it, or with enforcement off, it is applied as ever. At Izar a
     /// leanXMSS one is applied with enforcement on:
     /// `a_pq_wire_attester_slashing_counts_from_the_upgrades_first_slot`.
     #[test]
@@ -9535,12 +9537,13 @@ mod tests {
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Fulu, 0)
             // The fixture anchors at epoch 1, so its clock starts one epoch
-            // before the fork.
-            .with_fork_epoch(ForkName::Gloas, 2);
+            // before both.
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_attester_slashings_disabled_epoch(2);
         let (store, anchor_state, _a, _b) = forked_store_with_votes(&config);
         assert!(
             !store.eip_8560_applies(fork_choice::get_current_store_epoch(&store, &config)),
-            "the premise: the store's clock starts before GLOAS_FORK_EPOCH"
+            "the premise: the store's clock starts before the epoch"
         );
         let slashing = double_vote(&anchor_state, &[1, 2, 5], &[1, 2, 6]);
         let slashing = WireAttesterSlashing::Electra(Box::new(slashing));

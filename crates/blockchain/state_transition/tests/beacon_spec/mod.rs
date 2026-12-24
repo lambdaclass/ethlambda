@@ -451,7 +451,7 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// Empty today. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.2` the release
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.3` the release
 /// ships no directory under either preset tree that `ForkName::parse` does not
 /// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release

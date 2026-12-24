@@ -40,6 +40,13 @@ pub fn cheap_checks(
     }
     let config = store.config();
     let slot = block.slot();
+    // [IGNORE] The block is the first with a valid signature for its slot and
+    // proposer.
+    if seen.contains(slot, block.proposer_index()) {
+        return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
+    }
+    // [REJECT] [New in Fulu:EIP8560] The block contains no attester slashings.
+    eip_8560_rule(store, block).map_err(Outcome::Reject)?;
     // [IGNORE] The block is not from a future slot.
     if is_future_slot(&config, slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
@@ -49,20 +56,12 @@ pub fn cheap_checks(
     if slot <= finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    // [IGNORE] The block is the first with a valid signature for its slot and
-    // proposer.
-    if seen.contains(slot, block.proposer_index()) {
-        return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
-    }
-    // No pre-gloas block on its own fork's topic is subject to EIP-8560, but
-    // the rule is the block's slot's, not its container's, so it is asked
-    // here too.
-    eip_8560_rule(store, block).map_err(Outcome::Reject)
+    Ok(())
 }
 
-/// [REJECT] (EIP-8560) A block subject to EIP-8560, one whose slot is in a
-/// gloas or heze epoch on a node enforcing it ([`Store::eip_8560_applies`]),
-/// carries no attester slashing. Izar removes the rule from the topic, so a
+/// [REJECT] (EIP-8560) A block subject to EIP-8560, one whose slot's epoch
+/// is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar on a node
+/// enforcing it ([`Store::eip_8560_applies`]), carries no attester slashing. Izar removes the rule from the topic, so a
 /// PQ block may carry them.
 ///
 /// Only the body is read, so every caller runs it before anything reads a
@@ -1057,8 +1056,8 @@ mod tests {
     }
 
     /// [`gloas_child_of_unverified_parent`] on the EMPTY branch, carrying
-    /// `count` attester slashings: a slot-33 block, gloas from epoch 0, so
-    /// subject to EIP-8560.
+    /// `count` attester slashings: a slot-33 block, attester slashings
+    /// disabled from epoch 0, so subject to EIP-8560.
     fn gloas_block_with_slashings(count: usize) -> (Store, SignedBeaconBlock) {
         gloas_child_of_unverified_parent_with(false, |block| {
             block.body.attester_slashings = attester_slashings(count);
@@ -1148,22 +1147,83 @@ mod tests {
         );
     }
 
-    /// A block before `GLOAS_FORK_EPOCH` is never subject to EIP-8560: the
-    /// same gloas body at slot 33 passes when the schedule puts gloas later.
+    /// A block before `ATTESTER_SLASHINGS_DISABLED_EPOCH` is never subject to
+    /// EIP-8560, gloas or not, and a network that never sets the key has no
+    /// block that is.
     #[test]
-    fn eip_8560_does_not_apply_before_the_gloas_fork_epoch() {
+    fn eip_8560_does_not_apply_before_its_epoch() {
         use crate::beacon::ForkName;
+        use crate::beacon::constants::FAR_FUTURE_EPOCH;
 
         let (_, block) = gloas_block_with_slashings(1);
-        let late_gloas = Config::mainnet()
-            .with_fork_epoch(ForkName::Fulu, 0)
-            .with_fork_epoch(ForkName::Gloas, compute_epoch_at_slot(block.slot()) + 1);
-        let store = store_with_config(0, late_gloas);
-        let now = slot_start_ms(&store, block.slot());
-        assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+        let epoch = compute_epoch_at_slot(block.slot());
+        let gloas = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        for disabled_from in [epoch + 1, FAR_FUTURE_EPOCH] {
+            let config = gloas
+                .clone()
+                .with_attester_slashings_disabled_epoch(disabled_from);
+            let store = store_with_config(0, config);
+            let now = slot_start_ms(&store, block.slot());
+            assert_eq!(cheap_checks(&seen_blocks(), &store, &block, now), Ok(()));
+        }
     }
 
-    /// Heze runs gloas's rules, EIP-8560's among them; Izar removes it. The
+    /// The epoch may come before gloas, as mainnet's does: a fulu block
+    /// carrying an attester slashing is rejected from it on, right after the
+    /// seen check, and passes before it. No fork before fulu has the rule.
+    #[test]
+    fn eip_8560_rejects_a_fulu_block_from_its_epoch() {
+        use crate::beacon::ForkName;
+        use crate::beacon::containers::electra;
+
+        let indexed = || electra::IndexedAttestation {
+            attesting_indices: Default::default(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        let mut body = electra::BeaconBlockBody::empty();
+        body.attester_slashings = vec![slashing].try_into().unwrap();
+        let slot = preset::slots_per_epoch() + 1;
+        let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 1,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body,
+            },
+            signature: Default::default(),
+        });
+        let check = |fork: ForkName, disabled_from| {
+            let config = Config::mainnet()
+                .with_fork_epoch(ForkName::Electra, 0)
+                .with_fork_epoch(fork, 0)
+                .with_attester_slashings_disabled_epoch(disabled_from);
+            let store = store_with_config(0, config);
+            let early = slot_start_ms(&store, slot) - (DISPARITY + 100);
+            let now = slot_start_ms(&store, slot);
+            let mut seen = seen_blocks();
+            let at = |seen: &SeenBlocks, now| cheap_checks(seen, &store, &block, now);
+            let fresh = (at(&seen, now), at(&seen, early));
+            seen.record(slot, 1, Root::repeat_byte(9));
+            assert_eq!(
+                at(&seen, now),
+                Err(Outcome::Ignore(IgnoreReason::AlreadySeen))
+            );
+            fresh
+        };
+        let rejected = Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled));
+        let future = Err(Outcome::Ignore(IgnoreReason::FutureSlot));
+        assert_eq!(check(ForkName::Fulu, 1), (rejected, rejected));
+        assert_eq!(check(ForkName::Fulu, 2), (Ok(()), future));
+        assert_eq!(check(ForkName::Electra, 0), (Ok(()), future));
+    }
+
+    /// EIP-8560's rule runs through heze; Izar removes it. The
     /// same slot-33 heze body is rejected in a heze epoch and passes once the
     /// schedule puts the slot at or past `IZAR_FORK_EPOCH`, while a schedule
     /// with Izar one epoch later still rejects it.
