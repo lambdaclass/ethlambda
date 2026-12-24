@@ -687,7 +687,9 @@ the chain actor writes, so no request waits on the actor.
   Every block endpoint here applies the same bound, since advancing to a
   far-future slot would run every epoch transition up to it. A validator client
   asks once its slot has started, and a block further ahead would be ignored on
-  gossip anyway.
+  gossip anyway. A head whose execution payload is not `VALID` yet is a `503`,
+  before a payload or a bid is asked for, as `produceBlockV4` answers it: an
+  optimistic node must not propose.
 
   **The builder path** (`beacon/builder_flow/`: bid checks, circuit breaker,
   boost-factor choice; registrations are forwarded by `beacon/registrations.rs`
@@ -2312,7 +2314,9 @@ How `payload_attributes` behaves:
   the same safe and finalized hashes as the head's own `forkchoiceUpdated`
   (the finalized block as safe too when the head moved since the build's head
   was read), and one the execution client has not answered by the proposal
-  slot's start, or by the time its inputs change, is abandoned.
+  slot's start, or by the time its inputs change, is abandoned. No build starts
+  on a head whose payload is not `VALID` yet, and a `payloadId` counts only in an
+  answer that calls the head `VALID`, here and in block production.
 
 Event payloads are built only while at least one client is connected, whatever
 topics that client asked for; with none, the stream costs nothing. A proposal

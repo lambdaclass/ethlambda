@@ -214,7 +214,8 @@ impl EngineClient {
     /// head for the slot the attributes describe.
     ///
     /// Returns the head's status and the build process's id; the id is `None`
-    /// when the execution client declined to build.
+    /// when the execution client declined to build, or called the head anything
+    /// but `VALID` ([`ForkchoiceUpdatedResponse::started_build`]).
     pub async fn forkchoice_updated_with_attributes(
         &self,
         state: &ForkchoiceStateV1,
@@ -224,7 +225,7 @@ impl EngineClient {
         let response = self
             .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV3", params)
             .await?;
-        Ok((response.payload_status, response.payload_id))
+        Ok(response.started_build())
     }
 
     /// `engine_getPayloadV5`: the payload a build process has assembled so
@@ -248,7 +249,8 @@ impl EngineClient {
     /// attributes name, with the consensus client's custody set.
     ///
     /// Returns the head's status and the build process's id; the id is `None`
-    /// when the execution client declined to build.
+    /// when the execution client declined to build, or called the head anything
+    /// but `VALID` ([`ForkchoiceUpdatedResponse::started_build`]).
     pub async fn forkchoice_updated_v4_with_attributes(
         &self,
         state: &ForkchoiceStateV1,
@@ -259,7 +261,7 @@ impl EngineClient {
         let response = self
             .call::<ForkchoiceUpdatedResponse>("engine_forkchoiceUpdatedV4", params)
             .await?;
-        Ok((response.payload_status, response.payload_id))
+        Ok(response.started_build())
     }
 
     /// `engine_getPayloadV6`: [`Self::get_payload`] for Amsterdam, answering

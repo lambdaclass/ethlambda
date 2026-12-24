@@ -956,6 +956,13 @@ async fn produce(
         .proposal_jobs
         .run_blocking(move || {
             let (head_root, head_state) = head(&advance_store)?;
+            // An optimistic node must not propose (`optimistic-sync.md`), and
+            // a block on a builder's bid is still a block on that head.
+            if block_is_optimistic(&advance_store, head_root) {
+                return Err(ApiError::ServiceUnavailable(
+                    "the head's execution payload has not been validated yet",
+                ));
+            }
             if slot <= head_state.slot() {
                 return Err(ApiError::BadRequest("slot is not after the head block"));
             }

@@ -725,6 +725,27 @@ async fn block_production_without_an_execution_client_is_retryable() {
     assert!(err.is_retryable());
 }
 
+/// On a head its execution client has not validated the node refuses to build
+/// a block, though that client answers a build request, and builds one again
+/// once the head is validated.
+#[tokio::test]
+async fn no_fulu_block_is_produced_on_an_optimistic_head() {
+    let mut node_store = None;
+    let p = produce_with_pool(0, |store, _state| node_store = Some(store.clone())).await;
+    let mut store = node_store.expect("the node's store");
+    let (head_slot, head_root) = store.beacon_head().expect("a head");
+
+    store.insert_beacon_optimistic_root(head_root, head_slot);
+    let err = p.client.produce_block(&p.request).await.unwrap_err();
+    assert!(matches!(err, Error::BeaconNodeSyncing), "got {err:?}");
+
+    store.remove_beacon_optimistic_root(head_root);
+    p.client
+        .produce_block(&p.request)
+        .await
+        .expect("a block on a validated head");
+}
+
 /// A blob whose every field element is below the BLS modulus: the first byte
 /// of each 32-byte element is zero, the rest are `seed`-derived.
 fn valid_blob(seed: u8) -> Vec<u8> {
