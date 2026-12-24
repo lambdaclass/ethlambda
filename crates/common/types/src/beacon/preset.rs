@@ -579,33 +579,59 @@ pub mod mainnet {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
-    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    // --- Type-specific SSZ bounds of gloas messages ---
     //
-    // A progressive list has no limit, so from gloas these three wire
-    // messages bound their uncompressed size here instead of through their
-    // type. Each equals the largest encoding of the bounded electra (or, for
-    // the bid, fulu-sized) type it replaces.
+    // The largest encoding of three wire messages whose lists are progressive,
+    // read before a payload is decompressed. The specification listed them as
+    // preset values while those lists had no limit (through v1.7.0-beta.5);
+    // since v1.7.1 they follow from the types, as every other message's does.
+
+    use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
+
+    /// Fixed 32-byte non-CL-root fields (`ExecutionBlockHash`, `Bytes32`).
+    const BYTES32_SIZE: usize = 32;
+
+    /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
+    /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
+    /// each).
+    const ATTESTATION_DATA_SIZE: usize = 4 * 8 + 3 * HASH_SIZE;
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (8 + 4 + BLS_SIGNATURE_SIZE)
+        + (4 + ATTESTATION_DATA_SIZE
+            + BLS_SIGNATURE_SIZE
+            + MAX_COMMITTEES_PER_SLOT.div_ceil(8)
+            + (MAX_VALIDATORS_PER_SLOT / 8 + 1));
 
     /// The most bytes a gloas `AttesterSlashing` may encode to.
-    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 2_097_616;
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize =
+        8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+    ///
+    /// `ExecutionPayloadBid` carries two CL roots (`parent_block_root`,
+    /// `execution_requests_root`), two EL block hashes (`parent_block_hash`,
+    /// `block_hash`), and `prev_randao` (`Bytes32`).
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (2 * HASH_SIZE
+            + 3 * BYTES32_SIZE
+            + ADDRESS_SIZE
+            + 5 * 8
+            + 4
+            + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 
     // ================================================================
-    // PQ (EIP-8205, EIP-8530, EIP-8531, EIP-8558)
+    // Izar (EIP-8148, EIP-8530, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
 
     /// Members of a slot's payload timeliness committee from PQ on, where
     /// every member's vote carries its own leanXMSS signature. Bounds the PQ
-    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_PQ>`)
+    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_IZAR>`)
     /// and each row of the PQ `BeaconState.ptc_window`.
-    pub const PTC_SIZE_PQ: usize = 32;
+    pub const PTC_SIZE_IZAR: usize = 32;
 
     /// Epochs whose attesting sets the state holds: the previous, current and
     /// next. The length of `BeaconState.attesting_sets`
@@ -621,7 +647,7 @@ pub mod mainnet {
 
     /// Bounds the PQ `BeaconBlockBody.attestations` (`Attestations`, with this
     /// `LIMIT`).
-    pub const MAX_ATTESTATIONS_PQ: usize = 16;
+    pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 
     /// The most attestation signatures a block carries, in its attestations
     /// and its attester slashings together (`has_valid_signature_counts`).
@@ -639,30 +665,11 @@ pub mod mainnet {
     /// (`AttesterSlashings`, with this `LIMIT`): enough attester slashings of
     /// one validator each, two signatures apiece, to fill
     /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`].
-    pub const MAX_ATTESTER_SLASHINGS_PQ: usize = 64;
+    pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 64;
 
-    // --- Execution ---
-
-    /// Bounds `ExecutionRequests.validator_preregistrations`
-    /// (`ValidatorPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 64;
-
-    /// Bounds `ExecutionRequests.builder_preregistrations`
-    /// (`BuilderPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 4;
-
-    /// The most validator, and separately builder, preregistrations the state
-    /// holds: a request past it is ignored. Not a type bound, since the
-    /// state's preregistration lists have `LIMIT = None`.
-    pub const PREREGISTRATIONS_LIMIT: u64 = 524_288;
-
-    /// Epochs a preregistration lives before `process_preregistration_expiry`
-    /// removes it.
-    pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8_192;
-
-    /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
-    /// with this `LIMIT`).
-    pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
+    /// The most a validator's effective balance, and its sweep threshold, may
+    /// reach from Izar on (EIP-8561): 8,192 ETH.
+    pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
 }
 
 /// The minimal preset: the same shape as [`mainnet`], scaled down so spec test
@@ -1175,30 +1182,56 @@ pub mod minimal {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
-    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    // --- Type-specific SSZ bounds of gloas messages ---
+
+    use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
+
+    /// Fixed 32-byte non-CL-root fields (`ExecutionBlockHash`, `Bytes32`).
+    const BYTES32_SIZE: usize = 32;
+
+    /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
+    /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
+    /// each).
+    const ATTESTATION_DATA_SIZE: usize = 4 * 8 + 3 * HASH_SIZE;
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     /// Smaller than mainnet's because `MAX_COMMITTEES_PER_SLOT` is.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 1_462;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (8 + 4 + BLS_SIGNATURE_SIZE)
+        + (4 + ATTESTATION_DATA_SIZE
+            + BLS_SIGNATURE_SIZE
+            + MAX_COMMITTEES_PER_SLOT.div_ceil(8)
+            + (MAX_VALIDATORS_PER_SLOT / 8 + 1));
 
     /// The most bytes a gloas `AttesterSlashing` may encode to. Smaller than
     /// mainnet's because `MAX_VALIDATORS_PER_SLOT` is.
-    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 131_536;
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize =
+        8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+    ///
+    /// `ExecutionPayloadBid` carries two CL roots (`parent_block_root`,
+    /// `execution_requests_root`), two EL block hashes (`parent_block_hash`,
+    /// `block_hash`), and `prev_randao` (`Bytes32`).
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (2 * HASH_SIZE
+            + 3 * BYTES32_SIZE
+            + ADDRESS_SIZE
+            + 5 * 8
+            + 4
+            + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 
     // ================================================================
-    // PQ (EIP-8205, EIP-8530, EIP-8531, EIP-8558)
+    // Izar (EIP-8148, EIP-8530, EIP-8558, EIP-8561)
     // ================================================================
 
     // --- Misc ---
 
     /// Members of a slot's payload timeliness committee from PQ on, where
     /// every member's vote carries its own leanXMSS signature. Bounds the PQ
-    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_PQ>`)
+    /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_IZAR>`)
     /// and each row of the PQ `BeaconState.ptc_window`. `[customized]`.
-    pub const PTC_SIZE_PQ: usize = 8;
+    pub const PTC_SIZE_IZAR: usize = 8;
 
     /// Epochs whose attesting sets the state holds: the previous, current and
     /// next. The length of `BeaconState.attesting_sets`
@@ -1214,7 +1247,7 @@ pub mod minimal {
 
     /// Bounds the PQ `BeaconBlockBody.attestations` (`Attestations`, with this
     /// `LIMIT`).
-    pub const MAX_ATTESTATIONS_PQ: usize = 16;
+    pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 
     /// The most attestation signatures a block carries, in its attestations
     /// and its attester slashings together (`has_valid_signature_counts`). `[customized]`.
@@ -1232,30 +1265,11 @@ pub mod minimal {
     /// (`AttesterSlashings`, with this `LIMIT`): enough attester slashings of
     /// one validator each, two signatures apiece, to fill
     /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`]. `[customized]`.
-    pub const MAX_ATTESTER_SLASHINGS_PQ: usize = 32;
+    pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 32;
 
-    // --- Execution ---
-
-    /// Bounds `ExecutionRequests.validator_preregistrations`
-    /// (`ValidatorPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 64;
-
-    /// Bounds `ExecutionRequests.builder_preregistrations`
-    /// (`BuilderPreregistrationRequests`, with this `LIMIT`).
-    pub const MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 4;
-
-    /// The most validator, and separately builder, preregistrations the state
-    /// holds: a request past it is ignored. Not a type bound, since the
-    /// state's preregistration lists have `LIMIT = None`. `[customized]`.
-    pub const PREREGISTRATIONS_LIMIT: u64 = 64;
-
-    /// Epochs a preregistration lives before `process_preregistration_expiry`
-    /// removes it. `[customized]`.
-    pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 8;
-
-    /// Bounds `ExecutionRequests.voluntary_exits` (`VoluntaryExitRequests`,
-    /// with this `LIMIT`).
-    pub const MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
+    /// The most a validator's effective balance, and its sweep threshold, may
+    /// reach from Izar on (EIP-8561): 8,192 ETH.
+    pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
 }
 
 // ================================================================
@@ -1549,10 +1563,8 @@ shared! {
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     ATTESTING_SET_EPOCHS: usize,
     ATTESTING_SET_LIMIT: usize,
-    MAX_ATTESTATIONS_PQ: usize,
-    MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
-    MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD: u64,
-    MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD: u64,
+    MAX_ATTESTATIONS_IZAR: usize,
+    MAX_EFFECTIVE_BALANCE_IZAR: u64,
 }
 
 // ================================================================
@@ -1616,13 +1628,11 @@ per_preset! {
     builder_pending_payments_length => BUILDER_PENDING_PAYMENTS_LENGTH: usize,
     max_signed_aggregate_and_proof_size => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize,
     max_attester_slashing_size => MAX_ATTESTER_SLASHING_SIZE: usize,
-    ptc_size_pq => PTC_SIZE_PQ: usize,
+    ptc_size_izar => PTC_SIZE_IZAR: usize,
     max_attestation_signatures_per_block => MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
     max_attester_slashing_signatures_per_block => MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64,
     max_orbit_attestation_signatures_per_block => MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
-    max_attester_slashings_pq => MAX_ATTESTER_SLASHINGS_PQ: usize,
-    preregistrations_limit => PREREGISTRATIONS_LIMIT: u64,
-    preregistration_expiry_epochs => PREREGISTRATION_EXPIRY_EPOCHS: u64,
+    max_attester_slashings_izar => MAX_ATTESTER_SLASHINGS_IZAR: usize,
 }
 
 // ================================================================
@@ -1668,8 +1678,8 @@ length_markers! {
     PtcSize => ptc_size,
     PtcWindowLength => ptc_window_length,
     BuilderPendingPaymentsLength => builder_pending_payments_length,
-    PtcSizePq => ptc_size_pq,
-    MaxAttesterSlashingsPq => max_attester_slashings_pq,
+    PtcSizeIzar => ptc_size_izar,
+    MaxAttesterSlashingsIzar => max_attester_slashings_izar,
 }
 
 /// Preset values that a later fork retunes without changing any container's
@@ -2034,6 +2044,13 @@ mod tests {
 
         assert_eq!(mainnet::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16_384);
         assert_eq!(minimal::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16);
+
+        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, 16_829);
+        assert_eq!(mainnet::MAX_ATTESTER_SLASHING_SIZE, 2_097_616);
+        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, 196_932);
+        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, 1_462);
+        assert_eq!(minimal::MAX_ATTESTER_SLASHING_SIZE, 131_536);
+        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, 196_932);
     }
 
     /// Every derived constant computed from more than one preset value, checked
@@ -2223,26 +2240,24 @@ mod tests {
             MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
         );
         in_both!(usize:
-            PTC_SIZE_PQ, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_PQ,
-            MAX_ATTESTER_SLASHINGS_PQ,
+            PTC_SIZE_IZAR, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_IZAR,
+            MAX_ATTESTER_SLASHINGS_IZAR,
         );
         in_both!(u64:
             MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
             MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
-            MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-            MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, PREREGISTRATIONS_LIMIT,
-            PREREGISTRATION_EXPIRY_EPOCHS, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
+            MAX_EFFECTIVE_BALANCE_IZAR,
         );
     }
 
-    /// The PQ preset files' values, `presets/{mainnet,minimal}/pq.yaml` at
-    /// consensus-specs `eda0e51e`, key for key.
+    /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
+    /// consensus-specs master (`5a6e0025`), key for key.
     #[test]
-    fn pq_values_match_the_specifications_preset_files() {
-        assert_eq!((mainnet::PTC_SIZE_PQ, minimal::PTC_SIZE_PQ), (32, 8));
+    fn izar_values_match_the_specifications_preset_files() {
+        assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (32, 8));
         assert_eq!(mainnet::ATTESTING_SET_EPOCHS, 3);
         assert_eq!(mainnet::ATTESTING_SET_LIMIT, 16_384);
-        assert_eq!(mainnet::MAX_ATTESTATIONS_PQ, 16);
+        assert_eq!(mainnet::MAX_ATTESTATIONS_IZAR, 16);
         assert_eq!(
             (
                 mainnet::MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
@@ -2266,35 +2281,27 @@ mod tests {
         );
         assert_eq!(
             (
-                mainnet::MAX_ATTESTER_SLASHINGS_PQ,
-                minimal::MAX_ATTESTER_SLASHINGS_PQ
+                mainnet::MAX_ATTESTER_SLASHINGS_IZAR,
+                minimal::MAX_ATTESTER_SLASHINGS_IZAR
             ),
             (64, 32)
         );
         assert_eq!(
-            mainnet::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-            64
-        );
-        assert_eq!(mainnet::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, 4);
-        assert_eq!(
             (
-                mainnet::PREREGISTRATIONS_LIMIT,
-                minimal::PREREGISTRATIONS_LIMIT
+                mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
+                minimal::MAX_EFFECTIVE_BALANCE_IZAR
             ),
-            (524_288, 64)
+            (8_192_000_000_000, 8_192_000_000_000)
         );
+        // 2**13 ETH, four times electra's.
         assert_eq!(
-            (
-                mainnet::PREREGISTRATION_EXPIRY_EPOCHS,
-                minimal::PREREGISTRATION_EXPIRY_EPOCHS
-            ),
-            (8_192, 8)
+            mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
+            4 * mainnet::MAX_EFFECTIVE_BALANCE_ELECTRA
         );
-        assert_eq!(mainnet::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, 16);
     }
 
-    /// The constraints the PQ specification states between its values: a PTC
-    /// redrawn at the upgrade keeps the first `PTC_SIZE_PQ` members of
+    /// The constraints the Izar specification states between its values: a PTC
+    /// redrawn at the upgrade keeps the first `PTC_SIZE_IZAR` members of
     /// gloas's (both presets); and, for mainnet with the shipped configs'
     /// `CORE_SIZE` and `ORBIT_SIZE`, the attester slashing share leaves room
     /// for two slots of attestations, and the orbit's share is the same
@@ -2304,8 +2311,8 @@ mod tests {
     #[test]
     fn pq_values_keep_the_specifications_constraints() {
         const {
-            assert!(mainnet::PTC_SIZE_PQ <= mainnet::PTC_SIZE);
-            assert!(minimal::PTC_SIZE_PQ <= minimal::PTC_SIZE);
+            assert!(mainnet::PTC_SIZE_IZAR <= mainnet::PTC_SIZE);
+            assert!(minimal::PTC_SIZE_IZAR <= minimal::PTC_SIZE);
         }
 
         let (core, orbit) = (7_168u64, 1_024u64);
@@ -2318,9 +2325,9 @@ mod tests {
             all / ((core + orbit) / slots),
             mainnet::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK / (orbit / slots)
         );
-        assert_eq!(2 * mainnet::MAX_ATTESTER_SLASHINGS_PQ as u64, slashing);
+        assert_eq!(2 * mainnet::MAX_ATTESTER_SLASHINGS_IZAR as u64, slashing);
         assert_eq!(
-            2 * minimal::MAX_ATTESTER_SLASHINGS_PQ as u64,
+            2 * minimal::MAX_ATTESTER_SLASHINGS_IZAR as u64,
             minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
         );
     }

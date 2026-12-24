@@ -379,7 +379,7 @@ In practice the distribution is bimodal and dominated by production rather than 
 | `lean_table_bytes` | Gauge | Estimated byte size of a storage table (key + value bytes) | After each processed block (one update per table); retains its previous value on empty slots | table=`<table_name>` |
 | `lean_state_write_queue_depth` | Gauge | States handed to the background writer but not yet committed | On every hand-off and on every commit | |
 | `lean_state_write_seconds` | Histogram | Time the background writer spends encoding, diffing and committing one state | Per state written | |
-| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `get_state_without_caching` (the Beacon API's reads of states it serves), `has_state` and `cached_state` call | method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
+| `lean_state_cache_lookups_total` | Counter | State cache lookups, by the `Store` method that made them, the kind of state asked for, and whether the cache held it | On every `get_state` (and the writer's own parent read), `get_state_without_caching` (the Beacon API's reads of states it serves), `has_state` (`has_state_at` included) and `cached_state` call | method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss |
 | `lean_state_rebuilds_total` | Counter | Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root | On every `get_state` or `get_state_without_caching` miss (and the writer's own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero | role=led,joined |
 | `lean_beacon_proto_array_rebuilds_total` | Counter | Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale | On a head computation that found the cache stale or not following its inputs | reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow |
 | `lean_beacon_proto_array_rebuild_seconds` | Histogram | Time to rebuild the cached beacon fork-choice weights from every latest message | Per rebuild | |
@@ -513,6 +513,13 @@ reject side. The builder market topics add, on the ignore side,
 `block_hash_equals_parent`, `prev_randao`, `unknown_builder`,
 `not_payload_builder`, `inactive_builder` and `dependent_root_too_late`; a bid
 over its size cap is `malformed`.
+
+EIP-8560 adds `attester_slashings_disabled` on both sides: `outcome="ignore"`
+on `kind="attester_slashing"` for every slashing gossiped from
+`ATTESTER_SLASHINGS_DISABLED_EPOCH` until `IZAR_FORK_EPOCH`, and `outcome="reject"` on
+`kind="beacon_block"` for a block of those epochs that carries one (see
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled)).
+Neither is counted with `--disable-eip-8560`.
 The sync committee topics add `sync_committee_unavailable` (the head
 state's committees cannot answer for the message's period) on the ignore side
 and `subcommittee_index` (contribution only) on the reject side; they reuse
@@ -534,8 +541,8 @@ place (no head or finalized checkpoint state cached, or a proposer newer than
 that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
 does not produce it.
 
-Four permit pools bound the blocking-thread half of validation:
-`gossip_validation_permits` for blocks, columns and envelopes,
+Seven permit pools bound the blocking-thread half of validation:
+`gossip_validation_permits` for blocks and envelopes,
 `attestation_validation_permits` for aggregates, subnet attestations, payload
 votes and the operation topics other than attester slashings,
 `attester_slashing_validation_permits` (two permits) for attester slashings,
@@ -546,8 +553,11 @@ pool would let that burst answer `Ignore(Overloaded)` for a block or a column
 instead. An attester slashing can name two full sets of signers, each of whose
 keys is validated the first time it is seen, so a burst of them gets a small
 pool of its own rather than the attestation pool's permits.
-`sync_validation_permits` (sync committee messages and contributions) is a
-fifth, and `column_check_permits` bounds the checks on fetched columns and
+`sync_validation_permits` is for sync committee contributions. Data columns
+(`column_validation_permits`) and sync committee messages
+(`sync_message_validation_permits`) are checked in batches (see
+[Checks in batches](beacon_wire.md#checks-in-batches)), so their pools bound how
+many wait or run, not how many threads they take. `column_check_permits` bounds the checks on fetched columns and
 envelopes, which await a permit instead of failing. A permit exhausted on a
 gossip pool shows up as `outcome="ignore",reason="overloaded"` on
 `lean_beacon_gossip_validation_total` and, per pool, on
@@ -561,10 +571,11 @@ ethlambda-specific, not part of the leanMetrics spec.
 
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
-| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck | |
-| `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,attester_slashing,builder,sync | |
-| `lean_beacon_validation_queue_seconds` | Histogram | Time from `spawn_blocking` being called to the closure starting (tokio blocking-pool queueing) | When the closure starts | kind | 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4 |
-| `lean_beacon_validation_run_seconds` | Histogram | Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under `beacon_attestation_recheck` or `beacon_aggregate_and_proof_recheck` | When the closure ends (panic included) | kind | same as above |
+| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running, or for `column` and `sync_message` messages waiting or being checked | A permit is acquired / released | pool=gossip,column,attestation,attester_slashing,builder,sync,sync_message,column_check,recheck | |
+| `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,column,attestation,attester_slashing,builder,sync,sync_message | |
+| `lean_beacon_validation_queue_seconds` | Histogram | Time from `spawn_blocking` being called to the closure starting (tokio blocking-pool queueing); for a data column or a sync committee message, the time it waited for its batch to start, one observation each | When the closure or batch starts | kind | 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4 |
+| `lean_beacon_validation_run_seconds` | Histogram | Run time of the closure itself. A batch of data columns or of sync committee messages is one observation. A batch of up to 64 parked votes checked again is one closure, timed under `beacon_attestation_recheck` or `beacon_aggregate_and_proof_recheck` | When the closure ends (panic included) | kind | same as above |
+| `lean_beacon_gossip_batch_size` | Histogram | Messages whose stateful checks ran together, for the two kinds checked in batches | When a batch starts | kind=data_column_sidecar,sync_committee | 1, 2, 4, 8, 16, 32, 64 |
 | `lean_beacon_column_check_permit_wait_seconds` | Histogram | Time a block's fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a `column_check` permit | When the permit is granted | kind=column_check,envelope_check | same as above |
 | `lean_beacon_epoch_precompute_running` | Gauge | 1 while an epoch precompute worker runs its advance | Worker start / end | | |
 
@@ -731,7 +742,7 @@ leanMetrics spec.
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
 | `lean_beacon_epoch_precompute_lookups_total` | Counter | Epoch-crossing block transitions, by whether a precomputed boundary state was cached | On each state transition of a block whose parent is before the block's epoch start and whose block is at or after it. Usually once per import; twice when the import runs the transition again (a speculation computed during the `engine_newPayload` round trip and then discarded for an `INVALIDATED` verdict, or re-checked in a debug build), and once for a block held after its speculation ran | result=hit,miss | |
-| `lean_beacon_epoch_precompute_seconds` | Histogram | Worker time to advance, flush and hash one state | When a precompute worker finishes | | 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8 |
+| `lean_beacon_epoch_precompute_seconds` | Histogram | Worker time to advance, flush and hash one state, or to wait for the advancement of the same state it joined (a Beacon API request's or a gossip check's, through the store's checkpoint single flight) and then hash it | When a precompute worker finishes | | 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8 |
 | `lean_beacon_committee_key_sums_warm_seconds` | Histogram | Worker time to sum one epoch's committee keys, off the import path: the sums alone, not the committees they are built from | When a warm-up that built sums finishes; a warm-up that finds them resident records nothing | | 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 16 |
 | `lean_beacon_epoch_precompute_started_total` | Counter | Workers started, by trigger | When a worker is spawned | trigger=head,timer | |
 
@@ -819,7 +830,7 @@ spec.
 |------|------|-------|-------------------------|--------|---------|
 | `lean_data_columns_stored_total` | Counter | Data column sidecars verified and written to `Table::DataColumns` | On the chain actor storing sidecars the p2p layer verified, by the number written in one batch | | |
 | `lean_data_columns_rejected_total` | Counter | Sidecars the p2p layer's chain checks dropped, by reason | On each drop in `beacon::column_checks`, except an already stored sidecar | reason=already_seen,malformed,future_slot,finalized,not_after_parent,unknown_proposer,bad_signature,wrong_proposer,finalized_not_ancestor,parent_not_ready,inclusion_proof,kzg,internal | |
-| `lean_data_column_kzg_verify_seconds` | Histogram | Time spent in one KZG cell-proof batch verification: one sidecar's cells in gossip validation, one sub-batch of at most 16 of one block's sidecars in the chain checks, which for every sub-batch after a block's first is how long it holds its `column_check_permits` permit (see [Data column sidecars](beacon_wire.md#data-column-sidecars)), plus one observation per sidecar if that batch fails and each is re-verified alone | On each KZG batch verification, in gossip validation or the chain checks | | 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0 |
+| `lean_data_column_kzg_verify_seconds` | Histogram | Time spent in one KZG cell-proof batch verification: up to 16 waiting sidecars' cells in gossip validation, one sub-batch of at most 16 of one block's sidecars in the chain checks, which for every sub-batch after a block's first is how long it holds its `column_check_permits` permit (see [Data column sidecars](beacon_wire.md#data-column-sidecars)), plus one observation per sidecar if that batch fails and each is re-verified alone | On each KZG batch verification, in gossip validation or the chain checks | | 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0 |
 | `lean_data_column_fetch_failures_total` | Counter | `DataColumnsByRoot` lookups this node gave up on, by reason | On lookup abandonment | reason=no_peers,max_retries,peers_exhausted,no_custodian | |
 | `lean_blocks_held_for_columns` | Gauge | Blocks held out of fork choice pending their custody columns | On every hold, release, and finality eviction of the held-block set | | |
 | `lean_beacon_blocks_refused_before_waiting_total` | Counter | Blocks the chain actor refused instead of parking them for their parent or holding them for their columns, by the precheck rule they broke | On each refusal in `precheck_before_waiting`, whatever path delivered the block. A block waiting for its parent is checked against the head's state for its signature only, and one whose proposer that state does not hold is parked, not counted | reason=not_after_parent,wrong_proposer,unknown_proposer,bad_signature, wait=parent,columns (`wait=parent` only ever has `reason=bad_signature`) | |

@@ -563,6 +563,31 @@ mod tests {
         assert!(!server.wire.beacon().unwrap().holds_digest(before));
     }
 
+    /// A digest switch records its new `MetaData` sequence number in the data
+    /// directory, so a restart starts above it; joining the next digest ahead
+    /// of its boundary moves neither the number nor the record.
+    #[tokio::test]
+    async fn a_digest_switch_records_its_sequence_number() {
+        let mut server = unconnected_beacon_server(config(), 0).await;
+        let seq = |server: &P2PServer| server.wire.beacon().unwrap().metadata_seq_number;
+        let recorded = |server: &P2PServer| {
+            server
+                .store
+                .p2p_metadata_seq_number()
+                .expect("the record reads")
+        };
+        apply(&mut server, BPO - 2);
+        let before = seq(&server);
+        let recorded_before = recorded(&server);
+
+        apply(&mut server, BPO - 1);
+        assert_eq!(recorded(&server), recorded_before);
+
+        apply(&mut server, BPO);
+        assert_eq!(seq(&server), before + 1);
+        assert_eq!(recorded(&server), Some(before + 1));
+    }
+
     #[tokio::test]
     async fn the_gloas_crossing_switches_the_fork_the_node_publishes_in() {
         let config = config();

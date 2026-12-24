@@ -24,7 +24,7 @@
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::containers::{
-    altair, bellatrix, capella, deneb, electra, fulu, gloas, heze, phase0, shared,
+    altair, bellatrix, capella, deneb, electra, fulu, gloas, heze, phase0, pq, shared,
 };
 use ethlambda_state_transition::beacon::light_client;
 use ethlambda_state_transition::beacon::primitives::{HashTreeRoot, Root};
@@ -113,6 +113,11 @@ macro_rules! check_light_client {
 }
 
 #[derive(serde::Deserialize)]
+struct Meta {
+    valid: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct RootFile {
     root: String,
 }
@@ -129,6 +134,40 @@ fn parse_root(hex_root: &str) -> Root {
     Root::from_slice(&bytes)
 }
 
+/// The containers PQ (Izar) gives a shape of its own: every signed one (EIP-8530),
+/// the registry records, the attesting sets (EIP-8558) and the execution-layer
+/// exit and sweep-threshold requests. `None` is a container PQ keeps from an
+/// earlier fork, which the arms in [`trials`] map.
+fn check_pq(handler: &str, case: &Case) -> Option<Result<(), String>> {
+    Some(match handler {
+        "Validator" => check::<pq::Validator>(case),
+        "Attestation" => check::<pq::Attestation>(case),
+        "Attestations" => check::<pq::Attestations>(case),
+        "IndexedAttestation" => check::<pq::IndexedAttestation>(case),
+        "AttesterSlashing" => check::<pq::AttesterSlashing>(case),
+        "AttesterSlashings" => check::<pq::AttesterSlashings>(case),
+        "SignedBeaconBlockHeader" => check::<pq::SignedBeaconBlockHeader>(case),
+        "ProposerSlashing" => check::<pq::ProposerSlashing>(case),
+        "ProposerSlashings" => check::<pq::ProposerSlashings>(case),
+        "SingleAttestation" => check::<pq::SingleAttestation>(case),
+        "PayloadAttestationMessage" => check::<pq::PayloadAttestationMessage>(case),
+        "AttestingSet" => check::<pq::AttestingSet>(case),
+        "AttestingSetIndices" => check::<pq::AttestingSetIndices>(case),
+        "BeaconState" => check::<pq::BeaconState>(case),
+        "BeaconBlock" => check::<pq::BeaconBlock>(case),
+        "BeaconBlockBody" => check::<pq::BeaconBlockBody>(case),
+        "SignedBeaconBlock" => check::<pq::SignedBeaconBlock>(case),
+        "ExecutionRequests" => check::<pq::ExecutionRequests>(case),
+        "NewPayloadRequest" => check::<pq::NewPayloadRequest>(case),
+        "ExecutionPayloadEnvelope" => check::<pq::ExecutionPayloadEnvelope>(case),
+        "SignedExecutionPayloadEnvelope" => check::<pq::SignedExecutionPayloadEnvelope>(case),
+        "SignedExecutionPayloadBid" => check::<pq::SignedExecutionPayloadBid>(case),
+        "SignedProposerPreferences" => check::<pq::SignedProposerPreferences>(case),
+        "Builder" => check::<pq::BuilderRecord>(case),
+        _ => return None,
+    })
+}
+
 pub fn trials() -> Vec<Trial> {
     let cases = collect_all_handlers(preset(), "ssz_static");
     let mut trials = vec![super::discovery_trial("ssz_static", cases.len())];
@@ -136,6 +175,11 @@ pub fn trials() -> Vec<Trial> {
     for (handler, case) in cases {
         trials.push(super::case_trial("ssz_static", case, move |case| {
             let fork = case.fork;
+            if fork == ForkName::Pq
+                && let Some(outcome) = check_pq(&handler, case)
+            {
+                return outcome;
+            }
 
             // The fork-invariant containers are checked against every fork's cases,
             // since a container that does not change shape should decode identically

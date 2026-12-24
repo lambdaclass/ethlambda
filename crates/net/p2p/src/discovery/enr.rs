@@ -14,6 +14,12 @@
 //! on the same port number, so advertising it is what lets a peer whose
 //! advertised `quic` does not answer still reach us.
 //!
+//! That is the record of a node on IPv4. One on IPv6 carries `ip6` and
+//! `quic6` in place of `ip` and `quic`, and the same `udp` and `tcp`: EIP-778
+//! has those two stand for an IPv6 address when there is no `udp6` or `tcp6`,
+//! while the phase0 spec gives `quic` to IPv4 alone. [`EnrEndpoints`] is how a
+//! record is read back into addresses and ports.
+//!
 //! Lean defines no fork schedule and its fork digest is a compile-time constant
 //! rather than a genesis-derived value, so every field of [`EnrForkId`] is
 //! fixed. The `eth2` check therefore separates lean from non-lean, but not one
@@ -29,7 +35,10 @@
 //! `SSZ(Bitvector[SYNC_COMMITTEE_SUBNET_COUNT])` of the sync committee subnets
 //! the node is joined to (altair's `p2p-interface.md`, "Sync committee
 //! bitfield"): all zero when built, then kept equal to `MetaData.syncnets`
-//! through [`super::LocalEnrWriter::publish_syncnets`].
+//! through [`super::LocalEnrWriter::publish_syncnets`]. And it carries `cgc`,
+//! the custody group count (fulu's `p2p-interface.md`, "Custody group count"),
+//! which follows `MetaData`'s through
+//! [`super::LocalEnrWriter::publish_custody_group_count`].
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -49,6 +58,9 @@ use crate::beacon::messages::SyncnetsBits;
 use crate::dial_addrs;
 
 pub(crate) const QUIC_ENR_KEY: &[u8] = b"quic";
+pub(crate) const QUIC6_ENR_KEY: &[u8] = b"quic6";
+pub(crate) const TCP6_ENR_KEY: &[u8] = b"tcp6";
+pub(crate) const UDP6_ENR_KEY: &[u8] = b"udp6";
 pub(crate) const ETH2_ENR_KEY: &[u8] = b"eth2";
 pub(crate) const ATTNETS_ENR_KEY: &[u8] = b"attnets";
 pub(crate) const CGC_ENR_KEY: &[u8] = b"cgc";
@@ -154,7 +166,7 @@ pub(crate) struct LocalEnrParams {
     /// UDP port the discv5 socket is bound to.
     pub(crate) discovery_port: u16,
     /// Port the libp2p transports are bound to, published as both the `quic`
-    /// (UDP) and `tcp` entries.
+    /// (UDP) and `tcp` entries, `quic` becoming `quic6` when `ip` is IPv6.
     ///
     /// One field rather than two because there is only ever one number: TCP and
     /// UDP are separate namespaces, so `build_swarm` binds both listeners from
@@ -182,10 +194,10 @@ pub(crate) struct LocalEnrParams {
     /// (`--custody-group-count`, or the recorded validator custody count when
     /// higher). This node's actual custody only ever meets or exceeds it
     /// (`sampling_size` never samples fewer groups than that), so advertising
-    /// it never overstates what this node stores and serves. Fixed for the
-    /// process: nothing writes it into the served record after startup
-    /// (`LocalEnrWriter` could, as it does `eth2`), so a runtime raise reaches
-    /// `MetaData` only. `None` on lean, which has no data-availability domain.
+    /// it never overstates what this node stores and serves. The startup value
+    /// only: when validator custody raises the count `MetaData` advertises,
+    /// `LocalEnrWriter::publish_custody_group_count` moves the served record's
+    /// entry to it. `None` on lean, which has no data-availability domain.
     ///
     pub(crate) custody_group_count: Option<u64>,
     /// Whether to publish altair's `syncnets` entry, all zero at startup.
@@ -217,6 +229,15 @@ impl LocalEnrParams {
 
     /// The full entry set this node advertises.
     ///
+    /// The discv5 and TCP ports go under `udp` and `tcp` at either address.
+    /// EIP-778 has those two stand for an `ip6` too when the record has no
+    /// `udp6` or `tcp6`, so the record carries no `udp6` or `tcp6` repeating
+    /// the same numbers. Keeping `udp` and `tcp` is also what keeps an IPv6
+    /// record readable by ethrex's `Node::from_enr`, which reads those two
+    /// alone and drops a record with neither from its discv5 table. The QUIC
+    /// port is the exception: the phase0 spec has `quic` name IPv4's alone, so
+    /// an IPv6 record carries it as `quic6`.
+    ///
     /// The consensus entries go through `set_extra`/`set_extra_int`,
     /// which pick the RLP codec once. Encoding them by hand is the trap that
     /// helper exists for: a bare `Vec<u8>` hits the generic `Vec<T>` impl and
@@ -224,28 +245,35 @@ impl LocalEnrParams {
     /// is well-formed but unreadable by every other client, and nothing local
     /// ever complains.
     fn local_pairs(&self) -> NodeRecordPairs {
+        let p2p_port = dialable_port(self.p2p_port);
         let mut pairs = NodeRecordPairs {
             udp_port: Some(self.discovery_port),
-            tcp_port: dialable_port(self.p2p_port),
+            tcp_port: p2p_port,
             ..Default::default()
         };
-        match self.ip.to_canonical() {
-            IpAddr::V4(ip) => pairs.ip = Some(ip),
-            IpAddr::V6(ip) => pairs.ip6 = Some(ip),
-        }
 
         // Each setter answers whether the entry was stored, which is `false`
         // only for a key the record already has a typed field for. Every one
         // below is outside that dictionary, and the tests assert each one lands
         // in the built record, so the answers are not checked here.
+        let quic_key = match self.ip.to_canonical() {
+            IpAddr::V4(ip) => {
+                pairs.ip = Some(ip);
+                QUIC_ENR_KEY
+            }
+            IpAddr::V6(ip) => {
+                pairs.ip6 = Some(ip);
+                QUIC6_ENR_KEY
+            }
+        };
         let attnets = encode_attnets(&self.subscription_subnets, self.attestation_committee_count);
         pairs.set_extra(ATTNETS_ENR_KEY, attnets);
         pairs.set_extra(ETH2_ENR_KEY, self.fork_id.to_ssz());
         if let Some(digest) = self.next_fork_digest {
             pairs.set_extra(NFD_ENR_KEY, digest.to_vec());
         }
-        if let Some(quic_port) = dialable_port(self.p2p_port) {
-            pairs.set_extra_int(QUIC_ENR_KEY, quic_port.into());
+        if let Some(port) = p2p_port {
+            pairs.set_extra_int(quic_key, port.into());
         }
         if let Some(count) = self.custody_group_count {
             pairs.set_extra_int(CGC_ENR_KEY, count);
@@ -272,8 +300,7 @@ impl LocalEnrParams {
 /// on the other.
 ///
 /// Deliberately the only place that rule is spelled: the ENR writer
-/// ([`LocalEnrParams::local_pairs`]), both port readers here, and the bootnode
-/// parser's `udp` filter all go through it.
+/// ([`LocalEnrParams::local_pairs`]) and every port reader here go through it.
 pub(crate) fn dialable_port(port: u16) -> Option<u16> {
     Some(port).filter(|port| *port != 0)
 }
@@ -374,8 +401,7 @@ pub(crate) fn carried_over(previous: &NodeRecord, signer: &SecretKey) -> Carried
 /// The address a record advertises, preferring IPv4 when it carries both.
 ///
 /// `None` for a record with neither `ip` nor `ip6`, which names no host to
-/// reach. Shared with the bootnode parser so both readers agree on which family
-/// wins.
+/// reach. [`EnrEndpoints`] keeps the two apart, for a reader that can use both.
 pub(crate) fn read_ip(pairs: &NodeRecordPairs) -> Option<IpAddr> {
     pairs
         .ip
@@ -420,7 +446,8 @@ pub(crate) fn record_is_keyed_by(record: &NodeRecord, key: &[u8; 33]) -> bool {
         .is_some_and(|entry| entry.as_bytes() == key)
 }
 
-/// The advertised libp2p QUIC port, if it is one we could dial.
+/// The advertised libp2p QUIC port of the record's `ip`, if it is one we could
+/// dial.
 ///
 /// `None` covers an absent entry, an encoding `extra_int` cannot read (including
 /// the non-minimal forms some clients emit), and a literal `0`. The first two
@@ -435,7 +462,8 @@ pub(crate) fn read_quic_port(record: &NodeRecord) -> Option<u16> {
         .and_then(dialable_port)
 }
 
-/// The advertised libp2p TCP port, if it is one we could dial.
+/// The advertised libp2p TCP port of the record's `ip`, if it is one we could
+/// dial.
 ///
 /// `tcp` is a first-class entry rather than an `extra`, so an absent one is
 /// already `None`; [`dialable_port`] is what folds a literal `0` into the same
@@ -444,53 +472,129 @@ pub(crate) fn read_tcp_port(pairs: &NodeRecordPairs) -> Option<u16> {
     pairs.tcp_port.and_then(dialable_port)
 }
 
+/// An address a record names and the ports its node listens on there. A port
+/// is `None` when it is missing or `0` ([`dialable_port`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnrEndpoint {
+    pub(crate) ip: IpAddr,
+    pub(crate) tcp_port: Option<u16>,
+    /// The discv5 port, as opposed to `quic_port`'s libp2p one.
+    pub(crate) udp_port: Option<u16>,
+    pub(crate) quic_port: Option<u16>,
+}
+
+impl EnrEndpoint {
+    /// Whether a libp2p dial has a port to try here, over QUIC or TCP.
+    pub(crate) fn is_dialable(&self) -> bool {
+        self.quic_port.is_some() || self.tcp_port.is_some()
+    }
+}
+
+/// The IPv4 and the IPv6 endpoint of a record, each absent when its address is.
+///
+/// `tcp` and `udp` are the ports of both addresses until `tcp6` or `udp6` says
+/// otherwise for the IPv6 one (EIP-778). Nothing gives `quic` that rule: the
+/// phase0 `p2p-interface.md` defines `quic` as the QUIC port of IPv4 and
+/// `quic6` as that of IPv6, so an IPv6 address without `quic6` has no QUIC
+/// port. Dialing it on `quic` would spend the dial's handshake timeout on a
+/// port its node never named.
+///
+/// A `tcp6` or `udp6` the record carries is its answer for IPv6 whatever it
+/// holds: a `0`, a number past a port's range or a value that is no integer
+/// leaves the IPv6 address without that port rather than falling back to the
+/// `tcp` or `udp` the record did not name for it. Only an absent entry falls
+/// back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EnrEndpoints {
+    ipv4: Option<EnrEndpoint>,
+    ipv6: Option<EnrEndpoint>,
+}
+
+impl EnrEndpoints {
+    pub(crate) fn of(record: &NodeRecord) -> Self {
+        let pairs = record.pairs();
+        let ipv4 = pairs.ip.map(|ip| EnrEndpoint {
+            ip: ip.into(),
+            tcp_port: read_tcp_port(pairs),
+            udp_port: pairs.udp_port.and_then(dialable_port),
+            quic_port: read_quic_port(record),
+        });
+        let ipv6 = pairs.ip6.map(|ip| {
+            // Whether the record has an entry under `key`, read by the key
+            // alone: `extra` takes a value that is not a byte string for an
+            // absent one.
+            let has_entry = |key: &[u8]| {
+                let mut keys = pairs.extra_fields.iter().map(|(entry, _)| entry);
+                keys.any(|entry| entry.as_ref() == key)
+            };
+            let own_or_shared = |key: &[u8], shared: Option<u16>| match has_entry(key) {
+                true => pairs.extra_int::<u16>(key),
+                false => shared,
+            };
+            EnrEndpoint {
+                ip: ip.into(),
+                tcp_port: own_or_shared(TCP6_ENR_KEY, pairs.tcp_port).and_then(dialable_port),
+                udp_port: own_or_shared(UDP6_ENR_KEY, pairs.udp_port).and_then(dialable_port),
+                quic_port: pairs
+                    .extra_int::<u16>(QUIC6_ENR_KEY)
+                    .and_then(dialable_port),
+            }
+        });
+        Self { ipv4, ipv6 }
+    }
+
+    /// The endpoints the record names, IPv4 first.
+    pub(crate) fn iter(self) -> impl Iterator<Item = EnrEndpoint> {
+        self.ipv4.into_iter().chain(self.ipv6)
+    }
+}
+
 /// `record` as the Beacon API's `/eth/v1/node/identity` reports it: the
 /// record, and the addresses a peer reading it would reach this node on.
 ///
 /// The libp2p addresses are the ones a peer's dial would try, read the way
 /// [`admission`](super::admission) reads a peer's record, so the endpoint
-/// lists exactly what our ENR offers. An unspecified IP, the `0.0.0.0` a
-/// record carries until `--discovery.advertise-ip` or IP voting supplies one,
-/// names no host to reach, so both lists stay empty then.
+/// lists exactly what our ENR offers. An unspecified IP, the `0.0.0.0` or `::`
+/// a record carries until `--discovery.advertise-ip` or IP voting supplies
+/// one, names no host to reach, so it adds to neither list.
 pub(crate) fn advertised_record(record: &NodeRecord) -> AdvertisedRecord {
     let enr = record
         .enr_url()
         .inspect_err(|err| warn!(%err, "Could not encode the local ENR"))
         .unwrap_or_default();
-    let pairs = record.pairs();
-    let ip = read_ip(pairs).filter(|ip| !ip.is_unspecified());
-    let public_key = read_public_key(pairs);
-    let (Some(ip), Some(public_key)) = (ip, public_key) else {
-        return AdvertisedRecord {
-            enr,
-            ..Default::default()
-        };
+    let mut advertised = AdvertisedRecord {
+        enr,
+        ..Default::default()
+    };
+    let Some(public_key) = read_public_key(record.pairs()) else {
+        return advertised;
     };
     let peer_id = PeerId::from_public_key(&libp2p::identity::PublicKey::from(public_key));
 
-    let p2p_addresses = dial_addrs(ip, read_quic_port(record), read_tcp_port(pairs), peer_id);
-    let discovery_addresses = pairs.udp_port.and_then(dialable_port).map(|port| {
-        Multiaddr::empty()
-            .with(ip.into())
-            .with(Protocol::Udp(port))
-            .with(Protocol::P2p(peer_id))
-    });
-    AdvertisedRecord {
-        enr,
-        p2p_addresses: p2p_addresses.iter().map(ToString::to_string).collect(),
-        discovery_addresses: discovery_addresses
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+    let endpoints = EnrEndpoints::of(record);
+    for endpoint in endpoints.iter().filter(|e| !e.ip.is_unspecified()) {
+        let p2p = dial_addrs(endpoint.ip, endpoint.quic_port, endpoint.tcp_port, peer_id);
+        let p2p = p2p.iter().map(ToString::to_string);
+        advertised.p2p_addresses.extend(p2p);
+        let discovery = endpoint.udp_port.map(|port| {
+            Multiaddr::empty()
+                .with(endpoint.ip.into())
+                .with(Protocol::Udp(port))
+                .with(Protocol::P2p(peer_id))
+                .to_string()
+        });
+        advertised.discovery_addresses.extend(discovery);
     }
+    advertised
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ethrex_rlp::decode::RLPDecode as _;
+    use ethrex_rlp::encode::RLPEncode as _;
     use libssz::SszDecode;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn build() -> NodeRecord {
         let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
@@ -1006,13 +1110,258 @@ mod tests {
         let advertised = advertised_record(&record);
 
         assert_eq!(
-            advertised.p2p_addresses[0],
-            format!("/ip6/2001:db8::7/udp/9001/quic-v1/p2p/{peer_id}")
+            advertised.p2p_addresses,
+            vec![
+                format!("/ip6/2001:db8::7/udp/9001/quic-v1/p2p/{peer_id}"),
+                format!("/ip6/2001:db8::7/tcp/9001/p2p/{peer_id}"),
+            ]
         );
         assert_eq!(
             advertised.discovery_addresses,
             vec![format!("/ip6/2001:db8::7/udp/9000/p2p/{peer_id}")]
         );
+    }
+
+    /// An IPv6 record names its address under `ip6`, its discv5 and TCP ports
+    /// under the shared `udp` and `tcp`, and its QUIC port under `quic6`, on
+    /// the wire as in memory. It carries none of `ip`, `quic`, `udp6` or
+    /// `tcp6`.
+    #[test]
+    fn an_ipv6_record_shares_udp_and_tcp_and_names_quic6() {
+        let ip: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut params = params_of(signer, Ipv4Addr::LOCALHOST);
+        params.ip = ip.into();
+
+        let built = build_local_enr(&params).expect("ENR builds");
+        let record = NodeRecord::decode(&built.encode_to_vec()).expect("decodes");
+        assert!(record.verify_signature());
+        let pairs = record.pairs();
+        assert_eq!((pairs.ip, pairs.ip6), (None, Some(ip)));
+        assert_eq!((pairs.udp_port, pairs.tcp_port), (Some(9010), Some(9001)));
+        assert_eq!(pairs.extra_int::<u16>(QUIC6_ENR_KEY), Some(9001));
+        for key in [QUIC_ENR_KEY, UDP6_ENR_KEY, TCP6_ENR_KEY] {
+            assert_eq!(pairs.extra(key), None);
+        }
+
+        // As on IPv4, a port that names no listener is left out.
+        params.p2p_port = 0;
+        let portless = build_local_enr(&params).expect("ENR builds");
+        let pairs = portless.pairs();
+        assert_eq!((pairs.udp_port, pairs.tcp_port), (Some(9010), None));
+        for key in [QUIC_ENR_KEY, QUIC6_ENR_KEY, UDP6_ENR_KEY, TCP6_ENR_KEY] {
+            assert_eq!(pairs.extra(key), None);
+        }
+    }
+
+    /// The discovery server's contact table holds a record only as the `Node`
+    /// `Node::from_enr` makes of it, so an IPv6 record has to give one at its
+    /// own address and ports, or no node on this stack would ever learn of it
+    /// over discv5.
+    #[test]
+    fn an_ipv6_record_reads_back_as_a_discovery_node() {
+        let ip: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut params = params_of(signer, Ipv4Addr::LOCALHOST);
+        params.ip = ip.into();
+
+        let built = build_local_enr(&params).expect("ENR builds");
+        let record = NodeRecord::decode(&built.encode_to_vec()).expect("decodes");
+        assert!(record.verify_signature());
+        let node = Node::from_enr(&record).expect("a node");
+        assert_eq!(node.ip, IpAddr::from(ip));
+        assert_eq!((node.udp_port, node.tcp_port), (9010, 9001));
+        assert_eq!(node.public_key, params.local_node().public_key);
+    }
+
+    /// An IPv4 record names nothing for an IPv6 address.
+    #[test]
+    fn an_ipv4_record_has_no_ipv6_port_keys() {
+        let record = build();
+        assert_eq!(record.pairs().ip6, None);
+        for key in [UDP6_ENR_KEY, TCP6_ENR_KEY, QUIC6_ENR_KEY] {
+            assert_eq!(record.pairs().extra(key), None);
+        }
+    }
+
+    /// A signed record with the address and port entries given: `tcp`, `udp`
+    /// and `quic`, then their IPv6 counterparts, each left out when `None`.
+    fn record_naming(
+        ip: Option<Ipv4Addr>,
+        ip6: Option<Ipv6Addr>,
+        [tcp, udp, quic]: [Option<u16>; 3],
+        [tcp6, udp6, quic6]: [Option<u16>; 3],
+    ) -> NodeRecord {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let mut pairs = NodeRecordPairs {
+            ip,
+            ip6,
+            tcp_port: tcp,
+            udp_port: udp,
+            ..Default::default()
+        };
+        let extras = [
+            (QUIC_ENR_KEY, quic),
+            (TCP6_ENR_KEY, tcp6),
+            (UDP6_ENR_KEY, udp6),
+            (QUIC6_ENR_KEY, quic6),
+        ];
+        for (key, port) in extras {
+            if let Some(port) = port {
+                assert!(pairs.set_extra_int(key, port.into()));
+            }
+        }
+        NodeRecord::from_pairs(1, &signer, pairs).expect("signs")
+    }
+
+    const V4: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+    const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
+
+    /// What [`EnrEndpoints`] reads: each address with its `tcp`, `udp` and
+    /// `quic` ports.
+    fn endpoints_of(record: &NodeRecord) -> Vec<(IpAddr, [Option<u16>; 3])> {
+        EnrEndpoints::of(record)
+            .iter()
+            .map(|at| (at.ip, [at.tcp_port, at.udp_port, at.quic_port]))
+            .collect()
+    }
+
+    #[test]
+    fn each_address_is_read_with_its_own_ports() {
+        let v4_ports = [Some(1), Some(2), Some(3)];
+        let v6_ports = [Some(4), Some(5), Some(6)];
+        let record = record_naming(Some(V4), Some(V6), v4_ports, v6_ports);
+        assert_eq!(
+            endpoints_of(&record),
+            vec![(V4.into(), v4_ports), (V6.into(), v6_ports)]
+        );
+
+        // An address the record lacks has no endpoint, whatever its ports.
+        let v4_only = record_naming(Some(V4), None, v4_ports, v6_ports);
+        assert_eq!(endpoints_of(&v4_only), vec![(V4.into(), v4_ports)]);
+        let v6_only = record_naming(None, Some(V6), v4_ports, v6_ports);
+        assert_eq!(endpoints_of(&v6_only), vec![(V6.into(), v6_ports)]);
+        assert!(endpoints_of(&record_naming(None, None, v4_ports, v6_ports)).is_empty());
+    }
+
+    #[test]
+    fn an_ipv6_address_shares_tcp_and_udp_with_ipv4_but_never_quic() {
+        let ports = [Some(1), Some(2), Some(3)];
+        let shared = (V6.into(), [Some(1), Some(2), None]);
+
+        let dual = record_naming(Some(V4), Some(V6), ports, [None; 3]);
+        assert_eq!(endpoints_of(&dual), vec![(V4.into(), ports), shared]);
+        let v6_only = record_naming(None, Some(V6), ports, [None; 3]);
+        assert_eq!(endpoints_of(&v6_only), vec![shared]);
+
+        // And the IPv4 address takes nothing from the IPv6 entries.
+        let v6_ports = record_naming(Some(V4), Some(V6), [None; 3], ports);
+        assert_eq!(
+            endpoints_of(&v6_ports),
+            vec![(V4.into(), [None; 3]), (V6.into(), ports)]
+        );
+    }
+
+    /// A `0` names no listener in any of the six entries, and one in `tcp6` or
+    /// `udp6` is what the record says of IPv6, not a missing entry that `tcp`
+    /// or `udp` fills in.
+    #[test]
+    fn a_zero_port_is_absent_at_either_address() {
+        let record = record_naming(
+            Some(V4),
+            Some(V6),
+            [Some(0), Some(0), Some(0)],
+            [Some(0), Some(0), Some(0)],
+        );
+        assert_eq!(
+            endpoints_of(&record),
+            vec![(V4.into(), [None; 3]), (V6.into(), [None; 3])]
+        );
+
+        let closed_on_v6 = record_naming(
+            Some(V4),
+            Some(V6),
+            [Some(1), Some(2), None],
+            [Some(0), Some(0), None],
+        );
+        assert_eq!(
+            endpoints_of(&closed_on_v6),
+            vec![
+                (V4.into(), [Some(1), Some(2), None]),
+                (V6.into(), [None; 3])
+            ]
+        );
+    }
+
+    /// What no reader takes for a port: 70000, past a port's range; 5 with a
+    /// leading zero byte, which an RLP integer may not have; and a list.
+    const UNREADABLE_PORTS: [&[u8]; 3] = [
+        &[0x83, 0x01, 0x11, 0x70],
+        &[0x82, 0x00, 0x05],
+        &[0xc2, 0x01, 0x02],
+    ];
+
+    /// A `tcp6` or `udp6` the record carries is its answer for IPv6 even when
+    /// no port can be read from it: the address is left without that port, and
+    /// the `tcp` or `udp` beside it is not taken in its place.
+    #[test]
+    fn an_unreadable_ipv6_port_entry_is_not_filled_in_from_the_shared_one() {
+        for raw in UNREADABLE_PORTS {
+            for (key, position) in [(TCP6_ENR_KEY, 0), (UDP6_ENR_KEY, 1)] {
+                let mut pairs = NodeRecordPairs {
+                    ip6: Some(V6),
+                    tcp_port: Some(1),
+                    udp_port: Some(2),
+                    ..Default::default()
+                };
+                pairs
+                    .extra_fields
+                    .push((key.to_vec().into(), raw.to_vec().into()));
+                let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+                let record = NodeRecord::from_pairs(1, &signer, pairs).expect("signs");
+                assert_eq!(record.pairs().extra_int::<u16>(key), None, "unreadable");
+
+                let mut ports = [Some(1), Some(2), None];
+                ports[position] = None;
+                let what = format!("{} = {raw:02x?}", String::from_utf8_lossy(key));
+                assert_eq!(endpoints_of(&record), vec![(V6.into(), ports)], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_with_two_addresses_advertises_both() {
+        let v4_ports = [Some(1), Some(2), Some(3)];
+        let v6_ports = [Some(4), Some(5), Some(6)];
+        let record = record_naming(Some(V4), Some(V6), v4_ports, v6_ports);
+        let key = read_public_key(record.pairs()).expect("signed with a key");
+        let peer_id = PeerId::from_public_key(&key.into());
+
+        let advertised = advertised_record(&record);
+        assert_eq!(
+            advertised.p2p_addresses,
+            vec![
+                format!("/ip4/{V4}/udp/3/quic-v1/p2p/{peer_id}"),
+                format!("/ip4/{V4}/tcp/1/p2p/{peer_id}"),
+                format!("/ip6/{V6}/udp/6/quic-v1/p2p/{peer_id}"),
+                format!("/ip6/{V6}/tcp/4/p2p/{peer_id}"),
+            ]
+        );
+        assert_eq!(
+            advertised.discovery_addresses,
+            vec![
+                format!("/ip4/{V4}/udp/2/p2p/{peer_id}"),
+                format!("/ip6/{V6}/udp/5/p2p/{peer_id}"),
+            ]
+        );
+
+        // An unspecified address names no host, and does not hide the other.
+        let unresolved = Some(Ipv4Addr::UNSPECIFIED);
+        let v6_resolved = record_naming(unresolved, Some(V6), v4_ports, v6_ports);
+        let advertised = advertised_record(&v6_resolved);
+        assert_eq!(advertised.p2p_addresses.len(), 2);
+        assert_eq!(advertised.discovery_addresses.len(), 1);
+        assert!(advertised.p2p_addresses[0].starts_with("/ip6/"));
     }
 
     #[test]

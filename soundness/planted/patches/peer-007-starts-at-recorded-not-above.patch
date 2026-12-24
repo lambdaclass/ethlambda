@@ -1,0 +1,16 @@
+# Planted bug: a start serves the recorded MetaData sequence number itself rather than one past it
+# Invariant: PEER-007
+# Expect: beacon::handler::tests::the_metadata_seq_number_starts_above_the_recorded_one
+diff --git a/crates/net/p2p/src/beacon/mod.rs b/crates/net/p2p/src/beacon/mod.rs
+index 6cff6d7..fc79db6 100644
+--- a/crates/net/p2p/src/beacon/mod.rs
++++ b/crates/net/p2p/src/beacon/mod.rs
+@@ -248,7 +248,7 @@ impl BeaconWire {
+ /// A record at `u64::MAX` starts there rather than wrapping to 0, which peers
+ /// would take as a number below the one they hold.
+ pub(crate) fn starting_metadata_seq_number(recorded: Option<u64>) -> u64 {
+-    recorded.map_or(0, |recorded| recorded.saturating_add(1))
++    recorded.map_or(0, |recorded| recorded)
+ }
+ 
+ /// Warn that the `MetaData` sequence number is at `u64::MAX` and can move no

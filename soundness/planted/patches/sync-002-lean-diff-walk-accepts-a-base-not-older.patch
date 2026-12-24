@@ -1,0 +1,25 @@
+# Planted bug: the lean diff walk follows base_root links without asking that each goes down in slot, so a block built on one no older than itself is walked past and its state reported as pruned, not damaged
+# Invariant: SYNC-002
+# Expect: state_writer::tests::a_lean_walk_ends_at_a_block_that_is_not_older
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index fb9605e..4b3e23b 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -871,17 +871,11 @@ pub(crate) fn reconstruct_state(
+     let mut hops: Vec<HistoryHop> = Vec::new();
+     let mut cursor = *root;
+     let mut first_slot = None;
+-    let mut child_slot = None;
+     let snapshot = loop {
+         let Some(header) = read_lean_header(view.as_ref(), root, &cursor)? else {
+             return Ok(None);
+         };
+         let slot = header.slot;
+-        if let Some(child_slot) = child_slot.filter(|child_slot| slot >= *child_slot) {
+-            let reason = format!("a state diff at slot {child_slot} is based on slot {slot}");
+-            return Err(corrupt(reason));
+-        }
+-        child_slot = Some(slot);
+         let target_slot = *first_slot.get_or_insert(slot);
+         let span = target_slot.checked_sub(slot);
+         if span.is_none_or(|span| span > HISTORICAL_ROOTS_LIMIT as u64) {

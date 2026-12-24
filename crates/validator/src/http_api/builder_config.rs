@@ -13,7 +13,9 @@
 //! - `POST` replaces the key's configuration in full, never merging it with
 //!   the one before, once every field and entry has passed validation. `{}`
 //!   sets nothing and so removes the key's configuration, as `DELETE` does;
-//!   `{"builders": []}` is a configuration naming no builders. Under
+//!   `{"builders": []}` is a configuration naming no builders. A property
+//!   set to `null`, at the top or in a builder entry, is a 400 that changes
+//!   nothing: none is nullable, so one is given a value or left out. Under
 //!   `--self-build-only` it is still stored, for when the client runs
 //!   without the flag, and a warning says it has no effect until then.
 //! - `DELETE` removes the key's configuration, so it follows the client's.
@@ -25,7 +27,6 @@
 //! settings (see [`super::proposer`]).
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use tracing::{info, warn};
@@ -33,6 +34,7 @@ use tracing::{info, warn};
 use crate::beacon_node::dto::encode_hex;
 use crate::builder_config::{BuilderConfigBody, StoredBuilderConfig};
 use crate::http_api::KeymanagerContext;
+use crate::http_api::keystores::{Utf8Json, Utf8JsonRejection};
 use crate::http_api::proposer::{ApiError, Data, parse_path_key, persist_and_apply, require_held};
 use crate::proposer_settings::SettingChange;
 
@@ -54,32 +56,58 @@ pub async fn get_builder_config(
 /// array as readily as from an object (its fields in order), so `[]` would
 /// otherwise pass as `{}` and clear the key's configuration. The schema names
 /// an object, and a `builders` list of objects.
+///
+/// No property of either object is nullable: one is given a value or left
+/// out. serde reads `null` into an optional field as it reads an omitted one,
+/// so `{"builders": null}` would otherwise pass as `{}` and remove the key's
+/// configuration. A `null` anywhere in the body's objects is a 400.
 fn parse_body(value: serde_json::Value) -> Result<BuilderConfigBody, ApiError> {
     let Some(object) = value.as_object() else {
         return Err(ApiError::BadRequest(
             "the body must be a BuilderConfig object".to_string(),
         ));
     };
-    if let Some(builders) = object.get("builders").filter(|value| !value.is_null()) {
-        let entries_are_objects = builders
+    refuse_null_properties(object, "")?;
+    if let Some(builders) = object.get("builders") {
+        let Some(entries) = builders
             .as_array()
-            .is_some_and(|entries| entries.iter().all(serde_json::Value::is_object));
-        if !entries_are_objects {
+            .filter(|entries| entries.iter().all(serde_json::Value::is_object))
+        else {
             return Err(ApiError::BadRequest(
                 "builders must be a list of BuilderEntry objects".to_string(),
             ));
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(entry) = entry.as_object() {
+                refuse_null_properties(entry, &format!("builders[{index}]."))?;
+            }
         }
     }
     serde_json::from_value(value).map_err(|err| ApiError::BadRequest(err.to_string()))
 }
 
+/// A 400 naming the first property of `object` that is `null`, after
+/// `prefix` (where the object sits in the body). The value itself is not
+/// echoed, there being none.
+fn refuse_null_properties(
+    object: &serde_json::Map<String, serde_json::Value>,
+    prefix: &str,
+) -> Result<(), ApiError> {
+    match object.iter().find(|(_, value)| value.is_null()) {
+        Some((name, _)) => Err(ApiError::BadRequest(format!(
+            "{prefix}{name} must not be null; leave it out instead"
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub async fn set_builder_config(
     State(context): State<KeymanagerContext>,
     Path(pubkey): Path<String>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
+    body: Result<Utf8Json<serde_json::Value>, Utf8JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let pubkey = parse_path_key(&pubkey)?;
-    let Json(value) = body?;
+    let Utf8Json(value) = body?;
     let body = parse_body(value)?;
     // Every field and entry is checked here, before the file or memory is
     // touched, so a list with one bad entry stores nothing.

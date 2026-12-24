@@ -45,6 +45,13 @@ pub struct OperationPool {
     voluntary_exits: BTreeMap<ValidatorIndex, SignedVoluntaryExit>,
     /// Keyed by the validator whose credentials change.
     bls_to_execution_changes: BTreeMap<ValidatorIndex, SignedBLSToExecutionChange>,
+    /// Every validator an attester slashing offered to the pool slashes,
+    /// held or not, and kept through [`Self::prune`]: gossip's
+    /// `prior_seen_attester_slashed_indices`, for what reached this node.
+    /// Gossip offers every attester slashing it accepts, and the Beacon API
+    /// every one it publishes, so this is what both have seen. One entry per
+    /// validator at most, so the registry bounds it.
+    attester_slashed: HashSet<ValidatorIndex>,
     /// PQ's, signed with leanXMSS. Kept apart from the BLS ones, which no PQ
     /// block can carry, as no earlier block can carry these.
     pq_proposer_slashings: BTreeMap<ValidatorIndex, pq::ProposerSlashing>,
@@ -83,6 +90,35 @@ fn pq_attester_slashing_bytes(slashing: &pq::AttesterSlashing) -> usize {
         .saturating_add(signatures.saturating_mul(std::mem::size_of::<XmssSignature>()))
 }
 
+/// The validators an attester slashing slashes: the indices both of its
+/// attestations name.
+fn slashed_indices(slashing: &AttesterSlashing) -> Vec<ValidatorIndex> {
+    common_indices(
+        slashing.attestation_1.attesting_indices.iter(),
+        slashing.attestation_2.attesting_indices.iter(),
+    )
+}
+
+/// [`slashed_indices`] of a PQ attester slashing.
+fn pq_slashed_indices(slashing: &pq::AttesterSlashing) -> Vec<ValidatorIndex> {
+    common_indices(
+        slashing.attestation_1.attesting_indices.iter(),
+        slashing.attestation_2.attesting_indices.iter(),
+    )
+}
+
+/// The indices of `second` that `first` names too.
+fn common_indices<'a>(
+    first: impl Iterator<Item = &'a ValidatorIndex>,
+    second: impl Iterator<Item = &'a ValidatorIndex>,
+) -> Vec<ValidatorIndex> {
+    let first: HashSet<ValidatorIndex> = first.copied().collect();
+    second
+        .copied()
+        .filter(|index| first.contains(index))
+        .collect()
+}
+
 /// The specification's `is_slashable_validator`.
 fn is_slashable(validator: &Validator, epoch: Epoch) -> bool {
     !validator.slashed
@@ -100,6 +136,7 @@ impl OperationPool {
             bls_to_execution_changes: BTreeMap::new(),
             pq_proposer_slashings: BTreeMap::new(),
             pq_attester_slashings: BTreeMap::new(),
+            attester_slashed: HashSet::new(),
             attester_slashing_bytes: 0,
             attester_slashing_budget: budget,
         }
@@ -136,6 +173,50 @@ impl OperationPool {
         }
     }
 
+    /// Whether gossip's first-valid rule would ignore `operation` for what
+    /// the pool has seen: a different proposer slashing of the same proposer,
+    /// or a different exit or BLS change for the same validator, held; or,
+    /// for an attester slashing, every validator it slashes (the indices both
+    /// its attestations name; one that slashes none is covered too, as gossip
+    /// ignores it as well) already slashed by one offered to the pool, held
+    /// or since pruned. Each validator is a set lookup, never a pass over the
+    /// held slashings. The identical operation, held, is not a conflict: see
+    /// [`Self::contains`].
+    pub fn conflicts_with(&self, operation: &BeaconOperation) -> bool {
+        match operation {
+            BeaconOperation::ProposerSlashing(op) => self
+                .proposer_slashings
+                .get(&op.signed_header_1.message.proposer_index)
+                .is_some_and(|held| held != op),
+            BeaconOperation::AttesterSlashing(op) => {
+                !self.attester_slashings.contains_key(&op.hash_tree_root())
+                    && slashed_indices(op)
+                        .iter()
+                        .all(|index| self.attester_slashed.contains(index))
+            }
+            BeaconOperation::VoluntaryExit(op) => self
+                .voluntary_exits
+                .get(&op.message.validator_index)
+                .is_some_and(|held| held != op),
+            BeaconOperation::BlsToExecutionChange(op) => self
+                .bls_to_execution_changes
+                .get(&op.message.validator_index)
+                .is_some_and(|held| held != op),
+            BeaconOperation::PqProposerSlashing(op) => self
+                .pq_proposer_slashings
+                .get(&op.signed_header_1.message.proposer_index)
+                .is_some_and(|held| held != &**op),
+            BeaconOperation::PqAttesterSlashing(op) => {
+                !self
+                    .pq_attester_slashings
+                    .contains_key(&op.hash_tree_root())
+                    && pq_slashed_indices(op)
+                        .iter()
+                        .all(|index| self.attester_slashed.contains(index))
+            }
+        }
+    }
+
     /// Keeps the first slashing per proposer. Returns whether this one was new.
     /// Callers insert only validated operations.
     pub fn insert_proposer_slashing(&mut self, slashing: ProposerSlashing) -> bool {
@@ -147,8 +228,11 @@ impl OperationPool {
     /// was new. Callers insert only validated operations.
     ///
     /// Also `false`, holding nothing, when the slashing would take the held
-    /// ones past their byte budget.
+    /// ones past their byte budget. The validators it slashes are recorded as
+    /// seen either way ([`Self::conflicts_with`]): it was valid, so peers have
+    /// seen it.
     pub fn insert_attester_slashing(&mut self, slashing: AttesterSlashing) -> bool {
+        self.attester_slashed.extend(slashed_indices(&slashing));
         let key = slashing.hash_tree_root();
         if self.attester_slashings.contains_key(&key) {
             return false;
@@ -185,8 +269,11 @@ impl OperationPool {
     /// one was new. Callers insert only validated operations.
     ///
     /// Also `false`, holding nothing, when the slashing would take the held
-    /// attester slashings, of either kind, past their byte budget.
+    /// attester slashings, of either kind, past their byte budget. The
+    /// validators it slashes are recorded as seen either way, as in
+    /// [`Self::insert_attester_slashing`].
     pub fn insert_pq_attester_slashing(&mut self, slashing: pq::AttesterSlashing) -> bool {
+        self.attester_slashed.extend(pq_slashed_indices(&slashing));
         let key = slashing.hash_tree_root();
         if self.pq_attester_slashings.contains_key(&key) {
             return false;
@@ -544,6 +631,107 @@ mod tests {
             1,
             "the checks change nothing"
         );
+    }
+
+    /// A different operation under a key the pool holds conflicts; the
+    /// identical one and one under another key do not.
+    #[test]
+    fn a_different_operation_under_a_held_key_conflicts() {
+        let mut pool = OperationPool::default();
+        pool.insert_voluntary_exit(exit(1, 3));
+        pool.insert_proposer_slashing(proposer_slashing(5, 10));
+        pool.insert_bls_to_execution_change(bls_change(7, 1));
+        let cases = [
+            (BeaconOperation::VoluntaryExit(exit(1, 3)), false),
+            (BeaconOperation::VoluntaryExit(exit(1, 4)), true),
+            (BeaconOperation::VoluntaryExit(exit(2, 4)), false),
+            (
+                BeaconOperation::ProposerSlashing(proposer_slashing(5, 10)),
+                false,
+            ),
+            (
+                BeaconOperation::ProposerSlashing(proposer_slashing(5, 11)),
+                true,
+            ),
+            (
+                BeaconOperation::ProposerSlashing(proposer_slashing(6, 10)),
+                false,
+            ),
+            (
+                BeaconOperation::BlsToExecutionChange(bls_change(7, 1)),
+                false,
+            ),
+            (
+                BeaconOperation::BlsToExecutionChange(bls_change(7, 2)),
+                true,
+            ),
+            (
+                BeaconOperation::BlsToExecutionChange(bls_change(8, 1)),
+                false,
+            ),
+        ];
+        for (operation, conflicts) in cases {
+            assert_eq!(pool.conflicts_with(&operation), conflicts, "{operation:?}");
+        }
+    }
+
+    /// An attester slashing conflicts once the other held ones slash every
+    /// validator it slashes, alone or together; one that slashes nobody is
+    /// covered as well.
+    #[test]
+    fn an_attester_slashing_conflicts_once_held_ones_cover_every_index_it_slashes() {
+        let slashing = BeaconOperation::AttesterSlashing;
+        let mut pool = OperationPool::default();
+        // Slashes 2 and 3.
+        let held = attester_slashing(&[1, 2, 3], &[2, 3, 4], 5);
+        assert!(pool.insert_attester_slashing(held.clone()));
+        assert!(!pool.conflicts_with(&slashing(held)), "the identical one");
+        assert!(pool.conflicts_with(&slashing(attester_slashing(&[2], &[2], 6))));
+        assert!(pool.conflicts_with(&slashing(attester_slashing(&[2, 3, 9], &[2, 3], 7))));
+        let two_and_five = slashing(attester_slashing(&[2, 5], &[2, 5], 8));
+        assert!(!pool.conflicts_with(&two_and_five), "5 is not slashed yet");
+        assert!(pool.insert_attester_slashing(attester_slashing(&[5], &[5], 9)));
+        assert!(pool.conflicts_with(&two_and_five), "two held ones cover it");
+        assert!(pool.conflicts_with(&slashing(attester_slashing(&[1], &[4], 10))));
+    }
+
+    /// The validators an attester slashing slashes stay seen once it is
+    /// pruned (included, say): a slashing of them alone, the identical one
+    /// too, conflicts afterwards, and so does one slashing a pruned and a
+    /// held slashing's validators between them. One refused for the byte
+    /// budget was still seen.
+    #[test]
+    fn an_attester_slashings_validators_stay_seen_after_it_is_pruned() {
+        let slashing = BeaconOperation::AttesterSlashing;
+        let mut slashed = active_validator();
+        slashed.slashed = true;
+        // Validators 0 and 2 are slashed by now; 1 and 3 are not.
+        let state = state_with(vec![
+            slashed.clone(),
+            active_validator(),
+            slashed,
+            active_validator(),
+        ]);
+        let mut pool = OperationPool::default();
+        let pruned = attester_slashing(&[0, 2], &[0, 2], 1);
+        assert!(pool.insert_attester_slashing(pruned.clone()));
+        assert!(pool.insert_attester_slashing(attester_slashing(&[1], &[1], 2)));
+        pool.prune(&state);
+        assert_eq!(pool.attester_slashings().len(), 1, "only 1's is left");
+        assert!(!pool.contains(&slashing(pruned.clone())));
+
+        assert!(pool.conflicts_with(&slashing(pruned)), "the identical one");
+        assert!(pool.conflicts_with(&slashing(attester_slashing(&[0], &[0], 3))));
+        assert!(
+            pool.conflicts_with(&slashing(attester_slashing(&[0, 1], &[0, 1], 4))),
+            "a pruned and a held slashing's validators between them"
+        );
+        assert!(!pool.conflicts_with(&slashing(attester_slashing(&[1, 3], &[1, 3], 5))));
+
+        let mut full = OperationPool::with_attester_slashing_budget(0);
+        assert!(!full.insert_attester_slashing(attester_slashing(&[3], &[3], 6)));
+        assert!(full.attester_slashings().is_empty());
+        assert!(full.conflicts_with(&slashing(attester_slashing(&[3], &[3], 7))));
     }
 
     #[test]

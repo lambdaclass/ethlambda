@@ -1,0 +1,18 @@
+# Planted bug: a column by-root answer may carry one (block_root, index) twice
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_that_repeats_a_column_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..2cf21abd 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4537,9 +4537,7 @@ fn check_column_root_answer(
+         if !requested.contains(&index) {
+             return Err(format!("column {index} was not asked for"));
+         }
+-        if !seen.insert(index) {
+-            return Err(format!("column {index} sent twice"));
+-        }
++        seen.insert(index);
+         if sidecar.block_root() != block_root {
+             return Err(format!("column {index} is another block's"));
+         }

@@ -1,0 +1,15 @@
+# Planted bug: A proposer preparation's fee recipient is read through ExecutionAddress's own Deserialize, which also takes it without its 0x, so a fee recipient written as bare hex digits is prepared
+# Invariant: API-007
+# Expect: beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..7236265f 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -716,7 +716,6 @@ pub(crate) use ethlambda_blockchain::FeeRecipients;
+ struct ProposerPreparation {
+     #[serde(deserialize_with = "strict_quoted::deserialize")]
+     validator_index: ValidatorIndex,
+-    #[serde(deserialize_with = "strict_hex::address")]
+     fee_recipient: ExecutionAddress,
+ }
+ 

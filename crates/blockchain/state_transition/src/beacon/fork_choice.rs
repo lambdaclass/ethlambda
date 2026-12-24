@@ -133,7 +133,9 @@
 //! [`Attestation::verified_attesting_indices`] and
 //! [`AttesterSlashing::verified_attesting_indices`] are where that dispatch
 //! happens, once, so [`on_attestation`] and [`on_attester_slashing`]
-//! themselves never match on a fork at all.
+//! themselves never match on a fork at all. Which state a slashing's
+//! signatures are checked against is the one other question its shape
+//! answers, in [`slashing_judging_state`].
 //!
 //! # Bellatrix's merge check, and data availability from deneb on
 //!
@@ -167,7 +169,8 @@ use std::sync::Arc;
 use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_storage::fork_choice_snapshot::NodeExecutionHashes;
 use ethlambda_storage::{
-    CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances, WeightRules,
+    BeaconAnchor, CacheKey, ForkCheckpoints, ProtoArrayError, StorageBackend, TargetBalances,
+    WeightRules,
 };
 use ethlambda_types::ShortRoot;
 use tracing::{debug, error, warn};
@@ -198,6 +201,7 @@ use crate::beacon::helpers::target_balances::{
 };
 use crate::beacon::kzg;
 use crate::beacon::lean_boundary::{lean_block_unreachable, lean_fork_unreachable};
+use crate::beacon::light_client::fork_at_slot;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     Epoch, ExecutionBlockHash, Gwei, HashTreeRoot as _, KzgCommitment, KzgProof, Root, Slot,
@@ -1286,6 +1290,45 @@ fn precomputed_epoch_state(
 // get_forkchoice_store
 // ---------------------------------------------------------------------------
 
+/// Refuses an anchor pair whose forks cannot belong together: what
+/// [`get_forkchoice_store`] asks of them, and what checkpoint sync asks of the
+/// pair a provider served.
+///
+/// The specification's `BeaconState` and `BeaconBlock` are already one fork's
+/// own types, so a mismatch between them cannot even be expressed there; here
+/// both are enums, so the invariant is enforced by hand, the same way
+/// `stf::state_transition` does for every later block. A lean state or block
+/// is no beacon anchor at all.
+///
+/// The two forks differ in one legitimate case. `process_slots` upgrades a
+/// state at a fork's first slot whether or not a block is proposed there, so
+/// when the slots from the activation epoch's start on are empty, the state has
+/// moved on to a fork its latest block is older than. That pair is accepted
+/// only when `config` puts each of the two at its own slot's fork, so a pair no
+/// upgrade explains is still refused.
+pub fn verify_anchor_forks(
+    state: &BeaconState,
+    block: &SignedBeaconBlock,
+    config: &Config,
+) -> Result<()> {
+    let state_fork = state.fork_name();
+    let block_fork = block.fork_name();
+    verify(
+        state_fork != ForkName::Lean && block_fork != ForkName::Lean,
+        "anchor is a beacon fork",
+    )?;
+    if state_fork == block_fork {
+        return Ok(());
+    }
+    verify(
+        block.slot() < state.slot()
+            && block_fork < state_fork
+            && fork_at_slot(block.slot(), config) == block_fork
+            && fork_at_slot(state.slot(), config) == state_fork,
+        "anchor_block's fork matches anchor_state's, or anchor_state was upgraded past it",
+    )
+}
+
 /// Builds the initial store from a trusted anchor state and block.
 ///
 /// "Trusted" means fork choice will never roll back past this point: a full
@@ -1299,25 +1342,24 @@ fn precomputed_epoch_state(
 /// from there is the caller's question, not this function's: the live follower
 /// refuses a gloas anchor at startup, since its node wiring cannot deliver
 /// payload envelopes yet.
+///
+/// Everything is checked before `backend` is touched, and written to it in one
+/// batch ([`Store::init_beacon_anchor`]): a refused anchor or a failed write
+/// leaves it as it was, the latter as [`Error::Storage`].
 pub fn get_forkchoice_store(
     backend: Arc<dyn StorageBackend>,
     mut anchor_state: BeaconState,
     anchor_block: SignedBeaconBlock,
     config: &Config,
 ) -> Result<Store> {
-    // The specification's `BeaconState` and `BeaconBlock` are already one
-    // fork's own types, so a mismatch between them cannot even be expressed
-    // there; here both are enums, so this module has to enforce the invariant
-    // by hand, the same way `stf::state_transition` does for every later
-    // block.
-    verify(
-        anchor_block.fork_name() == anchor_state.fork_name(),
-        "anchor_block's fork matches anchor_state's",
-    )?;
+    verify_anchor_forks(&anchor_state, &anchor_block, config)?;
 
     let anchor_root = anchor_block.message_hash_tree_root();
-    let anchor_state_fork = anchor_state.fork_name();
-    let anchor_rules = ForkRules::of(anchor_state_fork);
+    // The block's fork, which an upgraded state can be past: what the rules
+    // record for the anchor is about the block.
+    let anchor_rules = ForkRules::of(anchor_block.fork_name());
+    // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_IZAR` for a PQ anchor.
+    let anchor_ptc_size = gloas_helpers::ptc_size_at(anchor_block.fork_name());
     let anchor_slot = anchor_block.slot();
 
     // The specification asserts `anchor_block.state_root ==
@@ -1329,8 +1371,9 @@ pub fn get_forkchoice_store(
     //
     // So the header is validated instead: the block's root must be the root
     // of the state's `latest_block_header` (with that header's `state_root`
-    // filled in). The header root still pins the pair, since it names
-    // exactly one block.
+    // filled in). That names exactly one block, and inside the block's own
+    // slot it covers the whole state too. Past it, only the header is checked:
+    // the advanced state's other fields rest on whoever served the anchor.
     //
     // While the state is inside its block's own slot the header's `state_root`
     // is this state's own root, which the specification leaves zero;
@@ -1341,31 +1384,57 @@ pub fn get_forkchoice_store(
     // anchor arriving with it populated is not a shape the specification
     // produces, and the value would land unchecked in `state_roots` a slot
     // later.
+    //
+    // Past that slot `process_slot` has filled the field in with the block's
+    // real post-state root, which is used unchanged. A zero there, or a header
+    // ahead of its state, is a state the state transition never produces: both
+    // are refused even when the block commits to exactly that header.
     let mut header = anchor_state.latest_block_header().clone();
-    if anchor_state.slot() == header.slot {
-        anchor_state.latest_block_header_mut().state_root = Root::ZERO;
-        let anchor_state_root = anchor_state.hash_tree_root();
-        anchor_state.latest_block_header_mut().state_root = anchor_state_root;
-        header.state_root = anchor_state_root;
+    match anchor_state.slot().cmp(&header.slot) {
+        std::cmp::Ordering::Less => {
+            verify(
+                false,
+                "anchor_state.slot >= anchor_state.latest_block_header.slot",
+            )?;
+        }
+        std::cmp::Ordering::Equal => {
+            anchor_state.latest_block_header_mut().state_root = Root::ZERO;
+            let anchor_state_root = anchor_state.hash_tree_root();
+            anchor_state.latest_block_header_mut().state_root = anchor_state_root;
+            header.state_root = anchor_state_root;
+        }
+        std::cmp::Ordering::Greater => {
+            verify(
+                header.state_root != Root::ZERO,
+                "anchor_state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+            )?;
+        }
     }
     verify(
         header.hash_tree_root() == anchor_root,
         "hash_tree_root(anchor_state.latest_block_header) == hash_tree_root(anchor_block.message)",
     )?;
 
-    let anchor_epoch = get_current_epoch(&anchor_state);
-    let justified_checkpoint = Checkpoint {
-        epoch: anchor_epoch,
+    // The anchor is the store's first head and its justified and finalized
+    // checkpoint at once, unrealized ones included. The specification gives
+    // finality the same starting value as justification: a trusted anchor is
+    // finalized by fiat, not by having actually gone through the FFG rules.
+    let checkpoint = Checkpoint {
+        epoch: get_current_epoch(&anchor_state),
         root: anchor_root,
     };
-    // The specification gives finality the same starting value as
-    // justification: a trusted anchor is finalized by fiat, not by having
-    // actually gone through the FFG rules.
-    let finalized_checkpoint = justified_checkpoint;
 
     // `SECONDS_PER_SLOT * anchor_state.slot` is arithmetic over values that
     // ultimately come from an externally supplied anchor, so this fails
-    // loudly on overflow rather than silently wrapping the store's clock.
+    // loudly on overflow rather than silently wrapping the store's clock. The
+    // same goes for the milliseconds the store keeps both times in: genesis,
+    // which every tick is measured from, and the clock itself.
+    anchor_state
+        .genesis_time()
+        .checked_mul(1_000)
+        .ok_or(Error::ArithmeticOverflow(
+            "anchor_state.genesis_time in milliseconds",
+        ))?;
     let time = config
         .seconds_per_slot
         .checked_mul(anchor_state.slot())
@@ -1373,36 +1442,10 @@ pub fn get_forkchoice_store(
         .ok_or(Error::ArithmeticOverflow(
             "anchor_state.genesis_time + SECONDS_PER_SLOT * anchor_state.slot",
         ))?;
+    let time_ms = time
+        .checked_mul(1_000)
+        .ok_or(Error::ArithmeticOverflow("store.time in milliseconds"))?;
 
-    // The anchor is the store's first head and its justified and finalized
-    // checkpoint at once, so `init_beacon` seeds all three rows, the same way
-    // `init_store` does on a lean directory. That is what lets
-    // `update_checkpoints` below read a head to move *from*.
-    // `anchor_state.slot()`, not the checkpoint's: the stored checkpoint is
-    // epoch-denominated, so an anchor taken mid-epoch would record its epoch's
-    // start slot and advertise a floor below anything this directory holds.
-    let mut store = Store::init_beacon(
-        backend,
-        anchor_state.genesis_time(),
-        config.clone(),
-        anchor_root,
-        Store::beacon_checkpoint_as_stored(justified_checkpoint),
-        anchor_state.slot(),
-    );
-    // The store's row is milliseconds; `time` above is the specification's
-    // seconds, computed with its own overflow check just as the specification
-    // writes it.
-    store
-        .set_time_ms(seconds_to_milliseconds(time))
-        .expect("set time");
-
-    store.set_beacon_unrealized_checkpoints(Some(justified_checkpoint), Some(finalized_checkpoint));
-
-    // The specification stores the anchor state under both `block_states` and
-    // `checkpoint_states` (`copy(anchor_state)` in each), which used to be
-    // this file's only outright whole-`BeaconState` clone. `checkpoint_state`
-    // now derives that second copy on demand instead of caching it, so the
-    // anchor is written once.
     let anchor_el_hash = anchor_block.execution_block_hash_if_execution_block();
     // What the Beacon API's fork-choice debug snapshot reports for the
     // anchor, read before the block and state move into the store.
@@ -1411,14 +1454,25 @@ pub fn get_forkchoice_store(
         anchor_state.current_justified_checkpoint(),
         anchor_state.finalized_checkpoint(),
     );
-    store
-        .insert_signed_block(anchor_root, anchor_block)
-        .expect("insert");
-    // The anchor heads the canonical chain, but the head-diff that maintains
-    // `BlockRoots` never writes the block it starts from.
-    store
-        .index_beacon_anchor(anchor_root)
-        .expect("index anchor");
+
+    // The specification stores the anchor state under both `block_states` and
+    // `checkpoint_states` (`copy(anchor_state)` in each). `checkpoint_state`
+    // derives that second copy on demand instead of caching it, so the anchor
+    // is written once.
+    let anchor = BeaconAnchor {
+        root: anchor_root,
+        block: anchor_block,
+        state: anchor_state,
+        checkpoint,
+        time_ms,
+        gloas_timeliness: match anchor_rules {
+            ForkRules::Gloas => Some([true, true]),
+            ForkRules::PreGloas => None,
+        },
+    };
+    let mut store = Store::init_beacon_anchor(backend, config.clone(), anchor)
+        .map_err(|err| Error::Storage(Box::new(err)))?;
+
     // Only the hash, not a verdict: the specification's `is_execution_block`
     // reads the block body, and the anchor is the one block that never goes
     // through `on_block`, which is what fills this cache. Without it the first
@@ -1428,16 +1482,13 @@ pub fn get_forkchoice_store(
     if let Some(hash) = anchor_el_hash {
         store.insert_beacon_el_block_hash(anchor_root, anchor_slot, hash);
     }
-    store
-        .insert_state(anchor_root, anchor_state)
-        .expect("insert");
-    store.set_unrealized_justification(anchor_root, anchor_slot, justified_checkpoint);
 
-    // [New in Gloas:EIP7732] `block_timeliness={anchor_root: [True, True]}`,
-    // both vote vectors seeded with `[None] * PTC_SIZE`, and `payloads={}`
-    // (nothing to insert: the anchor's own payload is not verified until an
-    // envelope arrives for it). Earlier forks record none of these for the
-    // anchor, and nothing reads them there.
+    // [New in Gloas:EIP7732] `block_timeliness={anchor_root: [True, True]}`
+    // (persisted, so written with the anchor above), both vote vectors seeded
+    // with `[None] * PTC_SIZE`, and `payloads={}` (nothing to insert: the
+    // anchor's own payload is not verified until an envelope arrives for it).
+    // Earlier forks record none of these for the anchor, and nothing reads
+    // them there.
     //
     // The anchor's payload link is recorded here as well. Its parent is not in
     // this store, so a gloas anchor has no parent status to compare bids for;
@@ -1452,11 +1503,8 @@ pub fn get_forkchoice_store(
     );
     match anchor_rules {
         ForkRules::Gloas => {
-            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ anchor.
-            let ptc_size = gloas_helpers::ptc_size_at(anchor_state_fork);
-            store.set_gloas_block_timeliness(anchor_root, [true, true]);
-            store.set_payload_timeliness_vote(anchor_root, vec![None; ptc_size]);
-            store.set_payload_data_availability_vote(anchor_root, vec![None; ptc_size]);
+            store.set_payload_timeliness_vote(anchor_root, vec![None; anchor_ptc_size]);
+            store.set_payload_data_availability_vote(anchor_root, vec![None; anchor_ptc_size]);
         }
         ForkRules::PreGloas => {}
     }
@@ -1526,7 +1574,9 @@ pub fn get_ancestor(index: &HashMap<Root, (Slot, Root)>, root: Root, slot: Slot)
 /// The specification has no use for that root, so [`get_ancestor`] drops it.
 /// A caller asking *why* the walk failed does: `LiveChain` loses rows both to
 /// finality pruning and to `invalidate_subtree`, and the missing block's own
-/// slot is what tells the two apart (see `gossip::finalized_ancestry`).
+/// slot is what tells the two apart. `gossip::finalized_ancestry` asks that
+/// of `Store::live_chain_ancestor`, the same walk by point reads, which a
+/// gossip rule takes so that one message never costs a scan of every row.
 pub fn get_ancestor_or_missing(
     index: &HashMap<Root, (Slot, Root)>,
     root: Root,
@@ -1621,7 +1671,7 @@ pub fn get_proposer_score(store: &Store, config: &Config) -> Result<Gwei> {
 
 /// `get_checkpoint_state`'s checkpoint (modified in PQ): once the store runs
 /// PQ's rules, a checkpoint from before the upgrade is read at
-/// `PQ_FORK_EPOCH` instead, its block state advanced across the upgrade, so
+/// `IZAR_FORK_EPOCH` instead, its block state advanced across the upgrade, so
 /// every weight read from it is a PQ state's (its core's). Any other
 /// checkpoint is itself.
 ///
@@ -1640,11 +1690,11 @@ pub fn pq_checkpoint(store: &Store, checkpoint: Checkpoint, config: &Config) -> 
 
 /// `get_head_state` (new in PQ): the head block's post-state, or, while the
 /// head is still from before the upgrade, that state advanced to
-/// `PQ_FORK_EPOCH` (crossing the upgrade), which is the first one to hold
+/// `IZAR_FORK_EPOCH` (crossing the upgrade), which is the first one to hold
 /// the registry's XMSS keys. What PQ's gossip rules read keys from.
 ///
 /// The advanced state is [`checkpoint_state`]'s, cached under
-/// `(PQ_FORK_EPOCH, head)`, so it is computed once per pre-upgrade head. As in
+/// `(IZAR_FORK_EPOCH, head)`, so it is computed once per pre-upgrade head. As in
 /// [`pq_checkpoint`], it is only used once the store's clock has reached the
 /// fork; until then PQ messages are early, and the head's own state is
 /// returned.
@@ -1846,6 +1896,17 @@ pub(crate) fn build_justified_balances(
     )
 }
 
+/// The validators whose latest messages the reference weights count: the
+/// active ones, or from PQ (EIP-8558) the core of the state's epoch
+/// (`get_fork_choice_indices`), as [`build_justified_balances`] counts them.
+fn fork_choice_indices(state: &BeaconState, epoch: Epoch) -> Result<Vec<ValidatorIndex>> {
+    if state.fork_name() == ForkName::Pq {
+        let set = pq_helpers::get_attesting_set(state, epoch)?;
+        return Ok(set.core.iter().copied().collect());
+    }
+    Ok(get_active_validator_indices(state, epoch))
+}
+
 /// The effective balance of every non-equivocating, active, unslashed
 /// validator in `state` whose latest vote descends through `root`: the
 /// attestation half of [`get_weight`], without the proposer boost.
@@ -1888,7 +1949,7 @@ pub fn get_attestation_score(
         .0;
 
     let mut attestation_score: Gwei = 0;
-    for validator_index in get_active_validator_indices(state, current_epoch) {
+    for validator_index in fork_choice_indices(state, current_epoch)? {
         let validator = state.validator(validator_index)?;
         if validator.slashed || store.is_equivocating(validator_index) {
             continue;
@@ -3874,7 +3935,7 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
     }
 
     // The vote vector is the block's own committee size: `PTC_SIZE`, or
-    // `PTC_SIZE_PQ` for a PQ block.
+    // `PTC_SIZE_IZAR` for a PQ block.
     let threshold = vote.len() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
@@ -4449,7 +4510,7 @@ fn gloas_get_attestation_score(
 ) -> Result<Gwei> {
     let current_epoch = get_current_epoch(state);
     let mut attestation_score: Gwei = 0;
-    for validator_index in get_active_validator_indices(state, current_epoch) {
+    for validator_index in fork_choice_indices(state, current_epoch)? {
         let validator = state.validator(validator_index)?;
         if validator.slashed || store.is_equivocating(validator_index) {
             continue;
@@ -4671,6 +4732,16 @@ pub fn get_payload_due_ms(config: &Config) -> u64 {
     get_slot_component_duration_ms(config.payload_due_bps, config)
 }
 
+/// When `slot`'s envelope is due, in milliseconds past genesis: the slot's
+/// start plus [`get_payload_due_ms`]. An envelope seen before it is on time
+/// for the committee's `payload_present`. The chain actor records arrivals
+/// against it and `GET payload_attestation_data` judges them by it, so the two
+/// share this one deadline.
+pub fn payload_due_ms_since_genesis(slot: Slot, config: &Config) -> u64 {
+    slot.saturating_mul(config.slot_duration_ms)
+        .saturating_add(get_payload_due_ms(config))
+}
+
 // ---------------------------------------------------------------------------
 // Merge transition helpers (bellatrix)
 // ---------------------------------------------------------------------------
@@ -4734,6 +4805,14 @@ pub fn validate_merge_block(
     let pow_block = get_pow_block(store, parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(block.body.execution_payload.parent_hash) is not None",
     ))?;
+    // The execution chain's genesis block has no parent to look up: a network
+    // whose proof-of-work history is that one block ends it there.
+    if pow_block.parent_hash.is_zero() {
+        return verify(
+            pow_block.total_difficulty >= config.terminal_total_difficulty,
+            "pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY",
+        );
+    }
     let pow_parent = get_pow_block(store, pow_block.parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(pow_block.parent_hash) is not None",
     ))?;
@@ -5516,7 +5595,7 @@ fn validate_on_attestation_indexed(
     if get_current_store_epoch(store, config) >= pq_fork_epoch {
         verify(
             target.epoch >= pq_fork_epoch,
-            "target.epoch >= PQ_FORK_EPOCH",
+            "target.epoch >= IZAR_FORK_EPOCH",
         )?;
     }
 
@@ -5833,6 +5912,29 @@ impl SpeculativeTransition {
     }
 }
 
+/// [New in Fulu:EIP8560] [Removed in Izar:EIP8560] The check [`on_block`]
+/// makes first, once the block is known not to be imported already: a block
+/// subject to EIP-8560, one whose slot's epoch is at or after
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar on a node enforcing it ([`Store::eip_8560_applies`]), carries no attester slashing.
+///
+/// The specification asserts this after the block's finalized ancestry, here
+/// it comes first: it reads only the block, and both orders refuse it.
+///
+/// The state transition is unchanged (EIP-8560 is a soft fork), so the block
+/// is refused here, ahead of it, and its slashings never reach
+/// [`on_attester_slashing`]: the chain actor runs that only for a block
+/// `on_block` imported. A block from before the epoch, or from Izar on, is never
+/// subject to it, whenever it is imported. One function for both callers, so
+/// [`speculate_transition`] refuses exactly the blocks `on_block` would refuse
+/// here.
+fn check_eip_8560(store: &Store, signed_block: &SignedBeaconBlock) -> Result<()> {
+    let applies = store.eip_8560_applies(compute_epoch_at_slot(signed_block.slot()));
+    verify(
+        !(applies && signed_block.has_attester_slashings()),
+        "EIP-8560: len(block.body.attester_slashings) == 0",
+    )
+}
+
 /// [New in Gloas:EIP7732] The check [`on_block`] makes right after finding the
 /// parent's post-state: a gloas block that builds on its parent's full payload
 /// needs that payload verified by `on_execution_payload_envelope`. Returns the
@@ -5933,7 +6035,8 @@ fn check_timely_and_on_the_finalized_chain(
 /// on its own lookup and reports it there.
 ///
 /// Also `None` for a block `on_block` would refuse before its own transition:
-/// one that already has a post-state, a gloas block whose parent's full
+/// one that already has a post-state, one EIP-8560 refuses (see
+/// [`check_eip_8560`]), a gloas block whose parent's full
 /// payload is not verified (see [`check_parent_payload`]), one from the
 /// future, one at or before the finalized epoch's first slot, or one whose
 /// parent does not descend from the finalized checkpoint (see
@@ -5975,9 +6078,13 @@ pub fn speculate_transition_observed(
 ) -> Option<SpeculativeTransition> {
     let block_root = signed_block.message_hash_tree_root();
     let parent_root = signed_block.parent_root();
-    if !matches!(store.has_state(&block_root), Ok(false)) {
+    if !matches!(
+        store.has_state_at(signed_block.slot(), &block_root),
+        Ok(false)
+    ) {
         return None;
     }
+    check_eip_8560(store, signed_block).ok()?;
     let parent_state = store.get_state(&parent_root).ok().flatten()?;
     let rules = ForkRules::of(signed_block.fork_name());
     check_parent_payload(store, signed_block, parent_root, rules).ok()?;
@@ -6109,13 +6216,13 @@ pub fn on_block_speculative_observed(
     // not re-run `set_block_timeliness`/`update_proposer_boost_root` below
     // on a block already fully imported. The chain actor's own import cascade
     // already deduplicates a known root before ever reaching here
-    // (`Store::has_state`, which also skips re-running `state_transition`;
+    // (`Store::has_state_at`, which also skips re-running `state_transition`;
     // see its own call site's documentation for the cost of not having that
     // check), so in practice this rarely fires from that path; it is the
     // specification's own guard, for every caller, mapped onto what
     // `store.blocks` membership means here.
     //
-    // `Store::has_state`, not `Store::has_block`: the specification's
+    // `Store::has_state_at`, not `Store::has_block`: the specification's
     // `store.blocks` only gains a root at the very end of `on_block`, once a
     // post-state has been computed for it, so membership there is really "has
     // been imported". This store's own `blocks` table does not line up with
@@ -6127,9 +6234,17 @@ pub fn on_block_speculative_observed(
     // starved every later delivery naming it as an ancestor: none of them
     // could see a post-state either, so each walked back to this root, found
     // it "already known", and gave up without importing anything, forever.
-    if store.has_state(&block_root).expect("get") {
+    if store
+        .has_state_at(signed_block.slot(), &block_root)
+        .expect("get")
+    {
         return Ok(());
     }
+
+    // [New in Fulu:EIP8560] A block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on
+    // carries no attester slashing, on a node enforcing it; an Izar one may. Ahead of every read below and of the
+    // state transition, which EIP-8560 leaves unchanged.
+    check_eip_8560(store, &signed_block)?;
 
     // Parent block must be known. `get_state` hands back a shared `Arc`, which
     // both checks the parent is known and gives the value to clone the copy
@@ -6452,7 +6567,7 @@ pub fn on_block_speculative_observed(
     // block, for each of the two questions it votes on.
     match rules {
         ForkRules::Gloas => {
-            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_PQ` for a PQ block.
+            // [Modified in PQ:EIP8530] `[None] * PTC_SIZE_IZAR` for a PQ block.
             let ptc_size = gloas_helpers::ptc_size_at(block_fork);
             store.set_payload_timeliness_vote(block_root, vec![None; ptc_size]);
             store.set_payload_data_availability_vote(block_root, vec![None; ptc_size]);
@@ -6519,17 +6634,15 @@ pub fn on_block_speculative_observed(
 /// with `is_from_block` set and a default signature. Each message is judged
 /// against the state of the block its attestation names (the specification's
 /// `store.block_states[data.beacon_block_root]`), read once per payload
-/// attestation rather than once per attester. A genesis-slot state has no
-/// payload attestation to read.
+/// attestation rather than once per attester. A block's post-state is never
+/// at slot 0, so the check the specification once made for that slot is gone
+/// (consensus-specs #5860).
 pub fn notify_ptc_messages(
     store: &mut Store,
     state: &BeaconState,
     payload_attestations: &[gloas::PayloadAttestation],
     config: &Config,
 ) -> Result<()> {
-    if state.slot() == 0 {
-        return Ok(());
-    }
     for payload_attestation in payload_attestations {
         let indexed =
             gloas_helpers::get_indexed_payload_attestation(state, payload_attestation, config)?;
@@ -7057,16 +7170,59 @@ pub fn apply_verified_aggregate(
     Ok(())
 }
 
+/// The state [`on_attester_slashing`] checks a slashing's signatures against,
+/// from the store's justified checkpoint.
+///
+/// Through heze it is the checkpoint block's own post-state
+/// (`store.block_states[store.justified_checkpoint.root]`).
+///
+/// Izar reads the checkpoint's state instead (`get_checkpoint_state`, modified
+/// in EIP-8558): the block state of a justified checkpoint from before the
+/// upgrade holds BLS keys, which no leanXMSS signature verifies under, so
+/// until an Izar checkpoint is justified every slashing would be refused.
+/// [`checkpoint_state`] answers such a checkpoint with its state advanced
+/// across the upgrade.
+///
+/// Chosen by the slashing's shape rather than by the clock: a heze block that
+/// arrives after the upgrade carries BLS evidence, which only the state from
+/// before it can check.
+fn slashing_judging_state(
+    store: &Store,
+    attester_slashing: &AttesterSlashing,
+    config: &Config,
+) -> Result<Arc<BeaconState>> {
+    let justified = store.beacon_justified_checkpoint();
+    match attester_slashing {
+        AttesterSlashing::Phase0(_) | AttesterSlashing::Electra(_) | AttesterSlashing::Gloas(_) => {
+            store
+                .get_state(&justified.root)
+                .expect("get")
+                .ok_or(Error::SpecAssert(
+                    "store.justified_checkpoint.root in store.block_states",
+                ))
+        }
+        // [Modified in Izar:EIP8558]
+        AttesterSlashing::Pq(_) => checkpoint_state(store, &justified, config),
+    }
+}
+
 /// Records every validator common to both halves of `attester_slashing` as
 /// equivocating, once both halves are confirmed to actually be slashable and
 /// individually valid.
+///
+/// The state the signatures are checked against depends on the slashing's own
+/// fork, see [`slashing_judging_state`].
 ///
 /// *Note*: the specification calls for maintaining the equivocation set from
 /// at least the latest finalized checkpoint onward while syncing, which this
 /// function does not enforce on its own; a caller replaying history is
 /// responsible for calling this for every attester slashing it encounters
 /// rather than only recent ones.
-pub fn on_attester_slashing(store: &mut Store, attester_slashing: &AttesterSlashing) -> Result<()> {
+pub fn on_attester_slashing(
+    store: &mut Store,
+    attester_slashing: &AttesterSlashing,
+    config: &Config,
+) -> Result<()> {
     let (data_1, data_2) = attester_slashing.data();
 
     verify(
@@ -7074,16 +7230,7 @@ pub fn on_attester_slashing(store: &mut Store, attester_slashing: &AttesterSlash
         "is_slashable_attestation_data(attestation_1.data, attestation_2.data)",
     )?;
 
-    // `get_state` already hands back an owned value, so there is no borrow of
-    // `store` left to release before `insert_equivocating_index` needs it
-    // mutably below.
-    let justified_root = store.beacon_justified_checkpoint().root;
-    let state = store
-        .get_state(&justified_root)
-        .expect("get")
-        .ok_or(Error::SpecAssert(
-            "store.justified_checkpoint.root in store.block_states",
-        ))?;
+    let state = slashing_judging_state(store, attester_slashing, config)?;
     let (indices_1, indices_2) = attester_slashing.verified_attesting_indices(&state)?;
 
     let indices_1: HashSet<ValidatorIndex> = indices_1.into_iter().collect();
@@ -7106,7 +7253,7 @@ mod tests {
     use crate::beacon::helpers::accessors;
     use crate::beacon::helpers::misc::compute_signing_root;
     use crate::beacon::helpers::test_state;
-    use crate::beacon::primitives::BlsSignature;
+    use crate::beacon::primitives::{BlsSignature, Uint256};
 
     /// A store backed by a fresh in-memory backend, with every checkpoint at
     /// its default (genesis) value and no anchor block or state written.
@@ -7379,6 +7526,40 @@ mod tests {
         state.validator_mut(8).expect("registered").exit_epoch = epoch;
         state.apply_pending_mutations();
         state
+    }
+
+    /// The proof-of-work genesis block has no parent to look up, so it is a
+    /// terminal block on its own difficulty alone (consensus-specs #5952).
+    #[test]
+    fn a_merge_block_may_build_on_the_pow_genesis_block() {
+        let mut store = empty_store();
+        let mut config = Config::mainnet();
+        let ttd = 100;
+        config.terminal_total_difficulty = Uint256::from_u128(ttd);
+        let mut accepts = |hash: u8, parent_hash: Root, total_difficulty: u128| {
+            insert_pow_block(
+                &mut store,
+                PowBlock {
+                    block_hash: Root::repeat_byte(hash),
+                    parent_hash,
+                    total_difficulty: Uint256::from_u128(total_difficulty),
+                },
+            );
+            let mut body = bellatrix::BeaconBlockBody::empty();
+            body.execution_payload.parent_hash = Root::repeat_byte(hash);
+            let block = bellatrix::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body,
+            };
+            validate_merge_block(&store, &block, &config).is_ok()
+        };
+        assert!(accepts(1, Root::ZERO, ttd));
+        assert!(!accepts(2, Root::ZERO, ttd - 1));
+        // Any other block still needs its parent.
+        assert!(!accepts(3, Root::repeat_byte(9), ttd));
     }
 
     /// `compute_weights` is the specification's `get_weight` for every root at
@@ -8620,6 +8801,106 @@ mod tests {
         assert!(store.is_ok(), "{:?}", store.err());
     }
 
+    /// Points `block` at `state_root`, the way a forged pair's block commits to
+    /// whatever state comes with it.
+    fn commit_block_to(block: &mut SignedBeaconBlock, state_root: Root) {
+        let SignedBeaconBlock::Phase0(inner) = block else {
+            unreachable!("`anchor_pair` builds a phase0 signed block");
+        };
+        inner.message.state_root = state_root;
+    }
+
+    /// The assertion [`get_forkchoice_store`] refuses this pair on. The store
+    /// is not `Debug`, so `expect_err` cannot be called on the result itself.
+    fn anchor_refusal(state: BeaconState, block: SignedBeaconBlock) -> &'static str {
+        let backend = Arc::new(InMemoryBackend::new());
+        match get_forkchoice_store(backend, state, block, &Config::active()).err() {
+            Some(Error::SpecAssert(assertion)) => assertion,
+            other => panic!("expected a refused assertion, got {other:?}"),
+        }
+    }
+
+    /// A header can never lead its state. The block commits to the very header
+    /// the state carries, so the slots alone are what refuses the pair.
+    #[test]
+    fn get_forkchoice_store_rejects_a_header_ahead_of_its_state() {
+        let (mut state, block) = anchor_pair();
+        state.latest_block_header_mut().state_root = block.state_root();
+        *state.slot_mut() -= 1;
+        assert_eq!(
+            state.latest_block_header().hash_tree_root(),
+            block.message_hash_tree_root()
+        );
+
+        assert_eq!(
+            anchor_refusal(state, block),
+            "anchor_state.slot >= anchor_state.latest_block_header.slot"
+        );
+    }
+
+    /// `process_slot` fills the header's `state_root` in as the slot moves on,
+    /// so a state past its block whose header still holds zero is refused, even
+    /// when the block commits to a zero root and so matches that header.
+    #[test]
+    fn get_forkchoice_store_rejects_an_advanced_state_with_an_unfilled_header_root() {
+        let (mut state, mut block) = anchor_pair();
+        *state.slot_mut() += 1;
+        commit_block_to(&mut block, Root::ZERO);
+        assert_eq!(
+            state.latest_block_header().hash_tree_root(),
+            block.message_hash_tree_root()
+        );
+
+        assert_eq!(
+            anchor_refusal(state, block),
+            "anchor_state.latest_block_header.state_root != Root::ZERO when state advanced past its block"
+        );
+    }
+
+    /// Inside the block's slot the header's `state_root` is recomputed, never
+    /// read: the block's authentic root cached there cannot vouch for a state
+    /// whose other fields were changed.
+    #[test]
+    fn get_forkchoice_store_rejects_an_altered_same_slot_state_caching_the_authentic_root() {
+        let (mut state, block) = anchor_pair();
+        state.finalized_checkpoint_mut().root = Root::repeat_byte(0xBB);
+        state.latest_block_header_mut().state_root = block.state_root();
+        assert_eq!(
+            state.latest_block_header().hash_tree_root(),
+            block.message_hash_tree_root()
+        );
+
+        assert_eq!(
+            anchor_refusal(state, block),
+            "hash_tree_root(anchor_state.latest_block_header) == hash_tree_root(anchor_block.message)"
+        );
+    }
+
+    /// A same-slot state whose header already caches its genuine root gives the
+    /// same root once that field is cleared, so the pair anchors a store, and
+    /// the stored state caches the recomputed root.
+    #[test]
+    fn get_forkchoice_store_accepts_a_same_slot_state_caching_its_real_root() {
+        let (mut state, block) = anchor_pair();
+        let state_root = state.hash_tree_root();
+        let anchor_root = block.message_hash_tree_root();
+        state.latest_block_header_mut().state_root = state_root;
+
+        let store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state,
+            block,
+            &Config::active(),
+        )
+        .expect("the pair matches");
+
+        let stored = store
+            .get_state(&anchor_root)
+            .expect("the state reads")
+            .expect("the anchor state is stored");
+        assert_eq!(stored.latest_block_header().state_root, state_root);
+    }
+
     /// Relaxing the state-root check must not accept any block at all: the
     /// header still names exactly one.
     #[test]
@@ -8635,6 +8916,370 @@ mod tests {
         );
 
         assert!(store.is_err());
+    }
+
+    /// A lean state or block is refused by name, before anything dispatches on
+    /// its fork: the rules this module picks by fork have none for lean, and
+    /// panic on it.
+    #[test]
+    fn get_forkchoice_store_refuses_a_lean_anchor() {
+        use ethlambda_types::block::{Block, BlockBody, MultiMessageAggregate, SignedBlock};
+        use ethlambda_types::state::State;
+
+        let lean_state = || BeaconState::Lean(State::from_genesis(0, Vec::new()));
+        let lean_block = || {
+            SignedBeaconBlock::Lean(SignedBlock {
+                message: Block {
+                    slot: 0,
+                    proposer_index: 0,
+                    parent_root: Root::ZERO,
+                    state_root: Root::ZERO,
+                    body: BlockBody::default(),
+                },
+                proof: MultiMessageAggregate::default(),
+            })
+        };
+        let (state, block) = anchor_pair();
+
+        for (state, block) in [
+            (lean_state(), lean_block()),
+            (lean_state(), block),
+            (state, lean_block()),
+        ] {
+            assert_eq!(anchor_refusal(state, block), "anchor is a beacon fork");
+        }
+    }
+
+    /// A phase0 block at the last slot of epoch 0 and the state it leaves,
+    /// moved on by the state transition into epoch 1's empty first slot, where
+    /// `config` activates altair.
+    fn cross_fork_anchor_pair(config: &Config) -> (BeaconState, SignedBeaconBlock) {
+        let mut state = test_state::with_validators(4);
+        *state.slot_mut() = preset::slots_per_epoch() - 1;
+        let (mut state, block) = anchor_pair_from(state);
+        stf::process_slots(&mut state, preset::slots_per_epoch(), config)
+            .expect("the state advances into the next epoch");
+        (state, block)
+    }
+
+    /// A fork's first slot can be empty, and the finalized state at that slot
+    /// is then on the new fork while its latest block is on the old one. The
+    /// block is what the store records rules for, so an anchor block from
+    /// before gloas gets none of gloas's vectors, whatever its state's fork.
+    #[test]
+    fn get_forkchoice_store_accepts_a_state_upgraded_past_its_anchor_block() {
+        let config = Config::active().with_fork_epoch(ForkName::Altair, 1);
+        let (state, block) = cross_fork_anchor_pair(&config);
+        assert_eq!(block.fork_name(), ForkName::Phase0);
+        assert_eq!(state.fork_name(), ForkName::Altair);
+        let anchor_root = block.message_hash_tree_root();
+
+        let store = get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state.clone(),
+            block,
+            &config,
+        )
+        .expect("the upgrade explains the two forks");
+        let stored = store.get_state(&anchor_root).expect("the state reads");
+        assert_eq!(stored.as_deref(), Some(&state));
+
+        // The same boundary at gloas, whose rules do record something.
+        let config = Config::active()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 1);
+        // The upgrade picks a payload committee for each slot out of that
+        // slot's committees, so no slot of an epoch may be without a member.
+        let validators = 2 * preset::slots_per_epoch() as usize;
+        let mut state = test_state::with_validators_at(ForkName::Fulu, validators);
+        *state.slot_mut() = preset::slots_per_epoch() - 1;
+        let el_hash = ExecutionBlockHash::repeat_byte(0xaa);
+        let (mut state, block) = fulu_anchor_pair_from(state, el_hash);
+        let anchor_root = block.message_hash_tree_root();
+        stf::process_slots(&mut state, preset::slots_per_epoch(), &config)
+            .expect("the state advances into the next epoch");
+        assert_eq!(state.fork_name(), ForkName::Gloas);
+
+        let store = get_forkchoice_store(Arc::new(InMemoryBackend::new()), state, block, &config)
+            .expect("the upgrade explains the two forks");
+        assert_eq!(store.block_timeliness(&anchor_root), None);
+        assert_eq!(store.payload_timeliness_vote(&anchor_root), None);
+        assert_eq!(store.payload_data_availability_vote(&anchor_root), None);
+        assert_eq!(
+            store.payload_link(&anchor_root),
+            Some(BlockPayloadLink::PreGloas)
+        );
+    }
+
+    /// Two forks no upgrade explains are refused, though the header names the
+    /// block either way: a pair at one slot, and one whose slots `config` puts
+    /// on other forks than the pair's own.
+    #[test]
+    fn get_forkchoice_store_refuses_forks_the_schedule_does_not_explain() {
+        const MISMATCH: &str =
+            "anchor_block's fork matches anchor_state's, or anchor_state was upgraded past it";
+        let config = Config::active().with_fork_epoch(ForkName::Altair, 1);
+        let refusal = |state, block, config: &Config| {
+            let backend = Arc::new(InMemoryBackend::new());
+            match get_forkchoice_store(backend, state, block, config).err() {
+                Some(Error::SpecAssert(assertion)) => assertion,
+                other => panic!("expected a refused assertion, got {other:?}"),
+            }
+        };
+
+        let (state, mut block) = anchor_pair();
+        let state = crate::beacon::upgrade::upgrade_state(&state, ForkName::Altair, &config)
+            .expect("a phase0 state upgrades");
+        commit_block_to(&mut block, state.hash_tree_root());
+        assert_eq!(state.slot(), block.slot());
+        assert_eq!(refusal(state, block, &config), MISMATCH);
+
+        // Altair already active at the block, not yet active at the state, and
+        // superseded by a later fork at the state.
+        for other in [
+            config.clone().with_fork_epoch(ForkName::Altair, 0),
+            config.clone().with_fork_epoch(ForkName::Altair, 2),
+            config.clone().with_fork_epoch(ForkName::Bellatrix, 1),
+        ] {
+            let (state, block) = cross_fork_anchor_pair(&config);
+            assert_eq!(refusal(state, block, &other), MISMATCH);
+        }
+    }
+
+    /// Every row of `backend`, table by table.
+    fn all_rows(
+        backend: &dyn StorageBackend,
+    ) -> Vec<(ethlambda_storage::Table, ethlambda_storage::StorageEntry)> {
+        let view = backend.begin_read().expect("read view");
+        ethlambda_storage::ALL_TABLES
+            .into_iter()
+            .flat_map(|table| {
+                let rows = view.prefix_iterator(table, &[]).expect("iterator");
+                rows.map(move |row| (table, row.expect("row")))
+            })
+            .collect()
+    }
+
+    /// Genesis and the clock are kept in milliseconds, and an anchor whose
+    /// seconds do not fit is refused before anything is written, rather than
+    /// saturated or wrapped into a clock no slot matches.
+    #[test]
+    fn get_forkchoice_store_refuses_a_time_past_the_millisecond_range() {
+        let largest = u64::MAX / 1_000;
+        let config = Config::active();
+        let anchored_at = |genesis_time| {
+            let mut state = test_state::with_validators(4);
+            *state.genesis_time_mut() = genesis_time;
+            let (state, block) = anchor_pair_from(state);
+            let slot_seconds = config.seconds_per_slot * state.slot();
+            let backend = Arc::new(InMemoryBackend::new());
+            let store = get_forkchoice_store(backend.clone(), state, block, &config);
+            (store, backend, slot_seconds)
+        };
+
+        let (_, _, slot_seconds) = anchored_at(0);
+        assert_ne!(slot_seconds, 0, "the anchor's clock is past its genesis");
+
+        // The last genesis whose clock still fits.
+        let (store, _, _) = anchored_at(largest - slot_seconds);
+        let store = store.expect("the clock fits");
+        assert_eq!(store.time_ms().expect("time"), largest * 1_000);
+
+        for (genesis_time, overflowing) in [
+            (largest - slot_seconds + 1, "store.time in milliseconds"),
+            (largest, "store.time in milliseconds"),
+            (largest + 1, "anchor_state.genesis_time in milliseconds"),
+            (u64::MAX, "anchor_state.genesis_time in milliseconds"),
+        ] {
+            let (store, backend, _) = anchored_at(genesis_time);
+            match store.err() {
+                Some(Error::ArithmeticOverflow(what)) => assert_eq!(what, overflowing),
+                other => panic!("genesis_time {genesis_time}: {other:?}"),
+            }
+            assert_eq!(all_rows(backend.as_ref()), [], "{genesis_time}");
+        }
+    }
+
+    /// Where a [`FailingWrites`] backend refuses a write.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FailedWrite {
+        Begin,
+        Put(ethlambda_storage::Table),
+        Delete(ethlambda_storage::Table),
+        Commit,
+    }
+
+    /// A backend that refuses one step of every write, as a full disk would,
+    /// and counts the batches it commits.
+    struct FailingWrites {
+        inner: InMemoryBackend,
+        refused: Option<FailedWrite>,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FailingWrites {
+        fn new(refused: Option<FailedWrite>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: InMemoryBackend::new(),
+                refused,
+                commits: Default::default(),
+            })
+        }
+    }
+
+    struct FailingBatch {
+        inner: Box<dyn ethlambda_storage::StorageWriteBatch>,
+        refused: Option<FailedWrite>,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StorageBackend for FailingWrites {
+        fn begin_read(
+            &self,
+        ) -> std::result::Result<Box<dyn ethlambda_storage::StorageReadView + '_>, StorageError>
+        {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(
+            &self,
+        ) -> std::result::Result<
+            Box<dyn ethlambda_storage::StorageWriteBatch + 'static>,
+            StorageError,
+        > {
+            if self.refused == Some(FailedWrite::Begin) {
+                return Err("the disk is full".into());
+            }
+            Ok(Box::new(FailingBatch {
+                inner: self.inner.begin_write()?,
+                refused: self.refused,
+                commits: self.commits.clone(),
+            }))
+        }
+    }
+
+    impl ethlambda_storage::StorageWriteBatch for FailingBatch {
+        fn put_batch(
+            &mut self,
+            table: ethlambda_storage::Table,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> std::result::Result<(), StorageError> {
+            if self.refused == Some(FailedWrite::Put(table)) {
+                return Err("the disk is full".into());
+            }
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete_batch(
+            &mut self,
+            table: ethlambda_storage::Table,
+            keys: Vec<Vec<u8>>,
+        ) -> std::result::Result<(), StorageError> {
+            if self.refused == Some(FailedWrite::Delete(table)) {
+                return Err("the disk is full".into());
+            }
+            self.inner.delete_batch(table, keys)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: ethlambda_storage::Table,
+            from: &[u8],
+            to: &[u8],
+        ) -> std::result::Result<(), StorageError> {
+            self.inner.delete_range(table, from, to)
+        }
+
+        fn commit(self: Box<Self>) -> std::result::Result<(), StorageError> {
+            if self.refused == Some(FailedWrite::Commit) {
+                return Err("the disk is full".into());
+            }
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.commit()
+        }
+    }
+
+    /// Whichever write of the anchor the backend refuses, its delete included,
+    /// the caller gets the error and the backend keeps exactly the rows it had:
+    /// metadata without the block and state it names would be resumed as a
+    /// chain. When nothing is refused the anchor goes in whole, in one commit,
+    /// the diff an earlier chain left under its state's key goes out with it,
+    /// and the directory then resumes.
+    #[test]
+    fn get_forkchoice_store_writes_the_whole_anchor_or_nothing() {
+        use ethlambda_storage::Table;
+        let config = Config::active().with_fork_epoch(ForkName::Gloas, 0);
+        let (state, block) = gloas_anchor_pair();
+        let root = block.message_hash_tree_root();
+
+        // A directory being re-anchored: it holds the anchor's state as a diff,
+        // and another block's diff beside it.
+        let diff_row = |root: Root, value: Vec<u8>| {
+            let key = [&block.slot().to_be_bytes()[..], &root.0].concat();
+            let row = (key.into_boxed_slice(), value.into_boxed_slice());
+            (Table::StateDiffs, row)
+        };
+        let stale = diff_row(root, vec![0xff; 3]);
+        let unrelated = diff_row(Root::repeat_byte(0xcc), vec![0xee; 5]);
+        let re_anchored = |refused| {
+            let backend = FailingWrites::new(refused);
+            let mut batch = backend.inner.begin_write().expect("write batch");
+            for (table, (key, value)) in [&stale, &unrelated] {
+                let row = (key.to_vec(), value.to_vec());
+                batch.put_batch(*table, vec![row]).expect("put row");
+            }
+            batch.commit().expect("commit");
+            backend
+        };
+
+        let refusals = [
+            FailedWrite::Begin,
+            FailedWrite::Put(Table::Metadata),
+            FailedWrite::Put(Table::BlockHeaders),
+            FailedWrite::Put(Table::LiveChain),
+            FailedWrite::Put(Table::BlockRoots),
+            FailedWrite::Delete(Table::StateDiffs),
+            FailedWrite::Put(Table::States),
+            FailedWrite::Put(Table::BeaconUnrealizedJustifications),
+            FailedWrite::Put(Table::BlockTimeliness),
+            FailedWrite::Commit,
+        ];
+        for refused in refusals {
+            let backend = re_anchored(Some(refused));
+            let before = all_rows(backend.as_ref());
+            assert_eq!(before.len(), 2);
+            assert!(before.contains(&stale) && before.contains(&unrelated));
+
+            let store =
+                get_forkchoice_store(backend.clone(), state.clone(), block.clone(), &config);
+            match store.err() {
+                Some(Error::Storage(source)) => assert!(
+                    source.to_string().contains("the disk is full"),
+                    "{refused:?}: {source}"
+                ),
+                other => panic!("{refused:?}: {other:?}"),
+            }
+            assert_eq!(all_rows(backend.as_ref()), before, "{refused:?}");
+        }
+
+        let backend = re_anchored(None);
+        let store = get_forkchoice_store(backend.clone(), state, block, &config)
+            .expect("nothing is refused");
+        let time_ms = store.time_ms().expect("time");
+        // Joins the state writer: whatever it was handed is down too.
+        drop(store);
+        let commits = backend.commits.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(commits, 1);
+        let rows = all_rows(backend.as_ref());
+        assert!(!rows.contains(&stale) && rows.contains(&unrelated));
+
+        let resumed = Store::from_db_state(backend)
+            .expect("reopen")
+            .expect("populated directory");
+        assert_eq!(resumed.time_ms().expect("time"), time_ms);
+        assert_eq!(resumed.beacon_head().map(|(_, root)| root), Some(root));
+        resumed.verify_anchor_states().expect("the state is there");
     }
 
     /// A store anchored one slot before a genuinely valid child block, with the
@@ -9472,7 +10117,14 @@ mod tests {
     /// `get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone`
     /// builds its gloas one.
     fn fulu_anchor_pair(el_hash: ExecutionBlockHash) -> (BeaconState, SignedBeaconBlock) {
-        let mut state = test_state::with_validators_at(ForkName::Fulu, 1);
+        fulu_anchor_pair_from(test_state::with_validators_at(ForkName::Fulu, 1), el_hash)
+    }
+
+    /// [`fulu_anchor_pair`] over a caller-built fulu `state`.
+    fn fulu_anchor_pair_from(
+        mut state: BeaconState,
+        el_hash: ExecutionBlockHash,
+    ) -> (BeaconState, SignedBeaconBlock) {
         let mut signed = fulu_block(state.slot(), Root::ZERO);
         let SignedBeaconBlock::Fulu(inner) = &mut signed else {
             unreachable!("`fulu_block` builds a fulu signed block");
@@ -9826,7 +10478,7 @@ mod tests {
 
         // A block's vote vectors are its committee's size, whichever fork's:
         // the threshold is a share of that, unfilled seats included.
-        for ptc_size in [preset::ptc_size(), preset::ptc_size_pq()] {
+        for ptc_size in [preset::ptc_size(), preset::ptc_size_izar()] {
             let votes = |matching: usize| {
                 let mut votes = vec![None; ptc_size];
                 votes[..matching].fill(Some(true));
@@ -11337,9 +11989,9 @@ mod tests {
         assert_eq!(store.payload_timeliness_vote(&root).unwrap()[2], Some(true));
     }
 
-    #[test]
-    fn get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone() {
-        // An exact anchor pair, built as `anchor_pair_with` builds a phase0 one.
+    /// An exact gloas anchor pair, built as [`anchor_pair_with`] builds a phase0
+    /// one.
+    fn gloas_anchor_pair() -> (BeaconState, SignedBeaconBlock) {
         let mut state = test_state::with_validators_at(ForkName::Gloas, 1);
         let mut signed = gloas_block(
             state.slot(),
@@ -11358,6 +12010,12 @@ mod tests {
             body_root: inner.message.body.hash_tree_root(),
         };
         inner.message.state_root = state.hash_tree_root();
+        (state, signed)
+    }
+
+    #[test]
+    fn get_forkchoice_store_seeds_a_gloas_anchor_and_leaves_an_earlier_one_alone() {
+        let (state, signed) = gloas_anchor_pair();
         let anchor_root = signed.message_hash_tree_root();
 
         let store = get_forkchoice_store(
@@ -13186,5 +13844,504 @@ mod tests {
             proofs: &proofs[2..],
         };
         assert!(verify_column_cells_batch(&[short, long]).is_err());
+    }
+
+    /// A merge block on the execution chain's genesis block, which has no
+    /// parent to look up: valid once that block alone reaches the terminal
+    /// total difficulty (consensus-specs #5952). Any other block still needs
+    /// its parent.
+    #[test]
+    fn a_merge_block_on_the_execution_genesis_needs_only_its_total_difficulty() {
+        let mut config = Config::mainnet();
+        config.terminal_total_difficulty = 100u64.into();
+        let [genesis, orphan] = [1, 2].map(Root::repeat_byte);
+        let mut body = bellatrix::BeaconBlockBody::empty();
+        body.execution_payload.parent_hash = genesis;
+        let mut block = bellatrix::BeaconBlock {
+            slot: 1,
+            proposer_index: 0,
+            parent_root: Root::ZERO,
+            state_root: Root::ZERO,
+            body,
+        };
+        let pow_block = |block_hash, parent_hash, total_difficulty: u64| PowBlock {
+            block_hash,
+            parent_hash,
+            total_difficulty: total_difficulty.into(),
+        };
+
+        for (total_difficulty, accepted) in [(99, false), (100, true), (101, true)] {
+            let mut store = empty_store();
+            insert_pow_block(&mut store, pow_block(genesis, Root::ZERO, total_difficulty));
+            assert_eq!(
+                validate_merge_block(&store, &block, &config).is_ok(),
+                accepted,
+                "total difficulty {total_difficulty}"
+            );
+        }
+
+        let mut store = empty_store();
+        insert_pow_block(&mut store, pow_block(orphan, Root::repeat_byte(3), 100));
+        block.body.execution_payload.parent_hash = orphan;
+        assert!(validate_merge_block(&store, &block, &config).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // EIP-8560: temporarily disable attester slashings
+    // -----------------------------------------------------------------------
+
+    mod eip_8560 {
+        use super::*;
+        use crate::beacon::block_production::{
+            BlockInputs, Operations, advance_to_slot, assemble_block, empty_sync_aggregate,
+            payload_inputs,
+        };
+        use crate::beacon::gloas_block_production::{
+            GloasBlockInputs, ProposalRequests, assemble_gloas_block, gloas_payload_inputs,
+            test_support as gloas_support,
+        };
+        use crate::beacon::helpers::accessors::{PubkeyIndexCache, get_beacon_proposer_index};
+        use crate::beacon::helpers::fulu::initialize_proposer_lookahead;
+        use crate::beacon::primitives::Bytes32;
+        use crate::beacon::stf::block::BlockProcessingOptions;
+
+        const EIP_8560_ASSERTION: &str = "EIP-8560: len(block.body.attester_slashings) == 0";
+
+        /// A double vote by `validator`, signed under `state`'s domain for its
+        /// current epoch: an attester slashing a block built on `state` may
+        /// carry.
+        fn double_vote(
+            state: &BeaconState,
+            validator: ValidatorIndex,
+        ) -> electra::AttesterSlashing {
+            let epoch = get_current_epoch(state);
+            let indexed = |head: u8| {
+                let data = AttestationData {
+                    slot: state.slot() - 1,
+                    index: 0,
+                    beacon_block_root: Root::repeat_byte(head),
+                    source: state.current_justified_checkpoint(),
+                    target: Checkpoint {
+                        epoch,
+                        root: Root::ZERO,
+                    },
+                };
+                let domain =
+                    accessors::get_domain(state, constants::DOMAIN_BEACON_ATTESTER, Some(epoch));
+                electra::IndexedAttestation {
+                    attesting_indices: vec![validator].try_into().expect("one index"),
+                    data,
+                    signature: test_state::sign_for(
+                        validator as usize,
+                        compute_signing_root(data.hash_tree_root(), domain),
+                    ),
+                }
+            };
+            electra::AttesterSlashing {
+                attestation_1: indexed(1),
+                attestation_2: indexed(2),
+            }
+        }
+
+        /// The proposer's signature over a block with root `block_root`, under
+        /// `state`'s domain.
+        fn proposer_signature(
+            state: &BeaconState,
+            proposer: ValidatorIndex,
+            block_root: Root,
+        ) -> BlsSignature {
+            let domain = accessors::get_domain(state, constants::DOMAIN_BEACON_PROPOSER, None);
+            test_state::sign_for(proposer as usize, compute_signing_root(block_root, domain))
+        }
+
+        /// The state root an anchor block at `state`'s own slot carries: the
+        /// state's root with its header's `state_root` left zero, as
+        /// `process_slot` will fill it in. Clears that field first, so the
+        /// header matches the block once `get_forkchoice_store` fills it.
+        fn seal_anchor(state: &mut BeaconState) -> Root {
+            assert_eq!(
+                state.slot(),
+                state.latest_block_header().slot,
+                "anchor at its block's slot"
+            );
+            state.latest_block_header_mut().state_root = Root::ZERO;
+            state.hash_tree_root()
+        }
+
+        /// A store anchored at `anchor_state` and `anchor_block`, whose header
+        /// the state's `latest_block_header` must already describe, with its
+        /// clock at the start of `clock_slot`.
+        fn anchored_store(
+            anchor_state: BeaconState,
+            anchor_block: SignedBeaconBlock,
+            config: &Config,
+            clock_slot: Slot,
+        ) -> Store {
+            let mut store = get_forkchoice_store(
+                Arc::new(InMemoryBackend::new()),
+                anchor_state,
+                anchor_block,
+                config,
+            )
+            .expect("the anchor pair matches");
+            let config = store.config();
+            let time_ms = config.genesis_time_ms() + clock_slot * config.slot_duration_ms;
+            store.set_time_ms(time_ms).expect("set time");
+            store
+        }
+
+        /// A gloas store anchored at slot 32 (the gloas block production
+        /// fixture's parent state, gloas from epoch 0) with its clock at slot
+        /// 33, and a validly signed gloas child at slot 33 on the anchor's
+        /// empty branch, carrying a double vote by each of `slashed`.
+        fn gloas_child(slashed: &[ValidatorIndex]) -> (Config, Store, SignedBeaconBlock) {
+            let config = gloas_support::config();
+            let mut anchor_state = gloas_support::parent_state();
+            let BeaconState::Gloas(inner) = &anchor_state else {
+                unreachable!("the fixture's parent state is gloas");
+            };
+            let parent_bid = inner.latest_execution_payload_bid.clone();
+            let anchor_body = gloas::BeaconBlockBody {
+                signed_execution_payload_bid: gloas::SignedExecutionPayloadBid {
+                    message: parent_bid,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            anchor_state.latest_block_header_mut().body_root = anchor_body.hash_tree_root();
+            let state_root = seal_anchor(&mut anchor_state);
+            let header = anchor_state.latest_block_header().clone();
+            let anchor_block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+                message: gloas::BeaconBlock {
+                    slot: header.slot,
+                    proposer_index: header.proposer_index,
+                    parent_root: header.parent_root,
+                    state_root,
+                    body: anchor_body,
+                },
+                signature: Default::default(),
+            });
+
+            let state =
+                advance_to_slot(&anchor_state, anchor_state.slot() + 1, &config).expect("advanced");
+            let requests = ProposalRequests::default();
+            let inputs = gloas_payload_inputs(
+                &state,
+                false,
+                &requests,
+                &config,
+                &PubkeyIndexCache::default(),
+            )
+            .expect("payload inputs");
+            let attester_slashings = slashed
+                .iter()
+                .map(|&validator| double_vote(&state, validator))
+                .collect();
+            let produced = assemble_gloas_block(
+                &state,
+                GloasBlockInputs {
+                    randao_reveal: gloas_support::randao_reveal(&state),
+                    graffiti: Bytes32::ZERO,
+                    attestations: Vec::new(),
+                    operations: Operations {
+                        attester_slashings,
+                        ..Default::default()
+                    },
+                    payload_attestations: Vec::new(),
+                    parent_execution_requests: requests,
+                    execution_payload: gloas_support::payload_for(&inputs),
+                    blob_kzg_commitments: Vec::new(),
+                    execution_requests: ProposalRequests::default(),
+                    sync_aggregate: empty_sync_aggregate(),
+                },
+                &config,
+                &PubkeyIndexCache::default(),
+                BlockProcessingOptions::default(),
+            )
+            .expect("a valid gloas block");
+            let (message, _envelope) = produced.into_gloas().expect("built on a gloas state");
+            let signature = gloas_support::sign_block(&state, &message);
+            let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock { message, signature });
+            let store = anchored_store(anchor_state, anchor_block, &config, block.slot());
+            (config, store, block)
+        }
+
+        /// A fulu store anchored one epoch in, gloas scheduled from epoch 2 and
+        /// attester slashings disabled from `disabled_from`, with its clock at
+        /// gloas's first slot, and a validly signed fulu child in epoch 1
+        /// carrying a double vote by validator 3.
+        fn fulu_child(disabled_from: Epoch) -> (Config, Store, SignedBeaconBlock) {
+            let config = Config::mainnet()
+                .with_fork_epoch(ForkName::Fulu, 0)
+                .with_fork_epoch(ForkName::Gloas, 2)
+                .with_attester_slashings_disabled_epoch(disabled_from);
+            let mut anchor_state = test_state::with_signing_validators_at(ForkName::Fulu, 64);
+            let lookahead = initialize_proposer_lookahead(&anchor_state).expect("lookahead");
+            let sync_committee =
+                crate::beacon::helpers::altair::get_next_sync_committee(&anchor_state)
+                    .expect("sync committee");
+            let BeaconState::Fulu(inner) = &mut anchor_state else {
+                unreachable!("built as fulu");
+            };
+            inner.proposer_lookahead = lookahead.try_into().expect("lookahead length");
+            inner.current_sync_committee = sync_committee.clone();
+            inner.next_sync_committee = sync_committee;
+            let anchor_body = electra::BeaconBlockBody::empty();
+            let slot = anchor_state.slot();
+            let header = anchor_state.latest_block_header_mut();
+            header.slot = slot;
+            header.state_root = Root::ZERO;
+            header.body_root = anchor_body.hash_tree_root();
+            let state_root = seal_anchor(&mut anchor_state);
+            let header = anchor_state.latest_block_header().clone();
+            let anchor_block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+                message: electra::BeaconBlock {
+                    slot: header.slot,
+                    proposer_index: header.proposer_index,
+                    parent_root: header.parent_root,
+                    state_root,
+                    body: anchor_body,
+                },
+                signature: Default::default(),
+            });
+
+            let state = advance_to_slot(&anchor_state, slot + 1, &config).expect("advanced");
+            let payload = payload_inputs(&state, &config).expect("payload inputs");
+            let message = assemble_block(
+                &state,
+                BlockInputs {
+                    randao_reveal: {
+                        let proposer = get_beacon_proposer_index(&state).expect("proposer");
+                        let epoch = get_current_epoch(&state);
+                        let domain =
+                            accessors::get_domain(&state, constants::DOMAIN_RANDAO, Some(epoch));
+                        test_state::sign_for(
+                            proposer as usize,
+                            compute_signing_root(epoch.hash_tree_root(), domain),
+                        )
+                    },
+                    graffiti: Bytes32::ZERO,
+                    attestations: Vec::new(),
+                    operations: Operations {
+                        attester_slashings: vec![double_vote(&state, 3)],
+                        ..Default::default()
+                    },
+                    execution_payload: deneb::ExecutionPayload {
+                        parent_hash: payload.parent_hash,
+                        prev_randao: payload.prev_randao,
+                        timestamp: payload.timestamp,
+                        withdrawals: payload.withdrawals.try_into().expect("withdrawals"),
+                        ..electra::BeaconBlockBody::empty().execution_payload
+                    },
+                    blob_kzg_commitments: Vec::new(),
+                    execution_requests: Default::default(),
+                    sync_aggregate: empty_sync_aggregate(),
+                },
+                &config,
+                &PubkeyIndexCache::default(),
+                BlockProcessingOptions::default(),
+            )
+            .expect("a valid fulu block");
+            let signature =
+                proposer_signature(&state, message.proposer_index, message.hash_tree_root());
+            let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock { message, signature });
+            let gloas_start = compute_start_slot_at_epoch(config.gloas_fork_epoch);
+            let store = anchored_store(anchor_state, anchor_block, &config, gloas_start);
+            (config, store, block)
+        }
+
+        fn import(store: &mut Store, block: SignedBeaconBlock, config: &Config) -> Result<()> {
+            on_block(
+                store,
+                block,
+                config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::NotRequired,
+                &CommitteeCache::default(),
+            )
+        }
+
+        fn speculates(store: &Store, block: &SignedBeaconBlock, config: &Config) -> bool {
+            speculate_transition(store, block, config, &CommitteeCache::default()).is_some()
+        }
+
+        /// The premise: the block's slot is past the epoch, so
+        /// EIP-8560 applies to it while enforcement is on.
+        fn assert_subject(store: &Store, block: &SignedBeaconBlock) {
+            assert!(store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
+        }
+
+        /// A gloas block without attester slashings imports as ever with
+        /// enforcement on.
+        #[test]
+        fn a_gloas_block_without_attester_slashings_imports() {
+            let (config, mut store, block) = gloas_child(&[]);
+            assert!(store.enforce_eip_8560(), "on by default");
+            assert_subject(&store, &block);
+            let root = block.message_hash_tree_root();
+            assert!(speculates(&store, &block, &config));
+            import(&mut store, block, &config).expect("imports");
+            assert!(store.has_state(&root).expect("get"));
+        }
+
+        /// A gloas block carrying an attester slashing fails `on_block` on
+        /// EIP-8560's assertion, before any state is read or transitioned,
+        /// leaves nothing behind, and is not speculated on either. Once
+        /// enforcement is off, the very block that failed imports: nothing
+        /// about the refusal was remembered.
+        #[test]
+        fn a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off() {
+            let (config, mut store, block) = gloas_child(&[3]);
+            assert_subject(&store, &block);
+            assert!(block.has_attester_slashings());
+            let root = block.message_hash_tree_root();
+
+            assert!(!speculates(&store, &block, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, block.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+            assert!(!store.has_state(&root).expect("get"));
+            assert!(!store.block_index().contains_key(&root));
+            assert!(store.equivocating_indices().is_empty());
+
+            store.set_enforce_eip_8560(false);
+            assert!(!store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
+            assert!(speculates(&store, &block, &config));
+            import(&mut store, block, &config).expect("imports with enforcement off");
+            assert!(store.has_state(&root).expect("get"));
+        }
+
+        /// A fulu block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on is subject
+        /// to EIP-8560, before gloas as after it: one carrying an attester
+        /// slashing fails, and imports once enforcement is off.
+        #[test]
+        fn a_fulu_block_carrying_an_attester_slashing_fails_from_the_epoch() {
+            let (config, mut store, block) = fulu_child(1);
+            assert_subject(&store, &block);
+            assert!(!speculates(&store, &block, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, block.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+            store.set_enforce_eip_8560(false);
+            import(&mut store, block, &config).expect("imports with enforcement off");
+        }
+
+        /// A block from before `ATTESTER_SLASHINGS_DISABLED_EPOCH` is never subject to
+        /// EIP-8560, whenever it is imported: a fulu block carrying an
+        /// attester slashing imports while the store's clock is already in
+        /// gloas, where an attester slashing on its own would be ignored.
+        #[test]
+        fn a_pre_gloas_block_carrying_an_attester_slashing_imports_after_the_fork() {
+            let (config, mut store, block) = fulu_child(2);
+            assert!(block.has_attester_slashings());
+            assert!(
+                store.eip_8560_applies(get_current_store_epoch(&store, &config)),
+                "the premise: the store's clock is past GLOAS_FORK_EPOCH"
+            );
+            assert!(!store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
+            let root = block.message_hash_tree_root();
+            assert!(speculates(&store, &block, &config));
+            import(&mut store, block, &config).expect("a pre-gloas block imports");
+            assert!(store.has_state(&root).expect("get"));
+        }
+
+        /// Heze keeps gloas's rule: a valid heze block imports, and the same
+        /// block carrying an attester slashing fails on EIP-8560's assertion.
+        /// With enforcement off it gets past the rule, to fail later on a
+        /// signature that no longer covers the block.
+        #[test]
+        fn a_heze_block_carrying_an_attester_slashing_fails() {
+            use crate::beacon::heze_test_chain as chain;
+
+            let config = chain::config();
+            let anchor = chain::anchor();
+            let link = chain::build_on(&anchor.state, chain::Parent::Empty, Default::default());
+            let mut store = anchored_store(anchor.state, anchor.block, &config, link.block.slot());
+            let mut slashed = link.block.clone();
+            let SignedBeaconBlock::Heze(inner) = &mut slashed else {
+                unreachable!("built as heze");
+            };
+            let vote = || gloas::IndexedAttestation {
+                attesting_indices: Default::default(),
+                data: Default::default(),
+                signature: Default::default(),
+            };
+            let slashing = gloas::AttesterSlashing {
+                attestation_1: vote(),
+                attestation_2: vote(),
+            };
+            inner.message.body.attester_slashings =
+                vec![slashing].try_into().expect("one slashing");
+            assert_subject(&store, &slashed);
+
+            assert!(!speculates(&store, &slashed, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, slashed.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+            import(&mut store, link.block, &config).expect("without a slashing it imports");
+            assert!(store.has_state(&link.root).expect("get"));
+
+            store.set_enforce_eip_8560(false);
+            let error = import(&mut store, slashed, &config).expect_err("its signature is stale");
+            assert!(!format!("{error:?}").contains("EIP-8560"), "{error:?}");
+        }
+
+        /// Izar enables attester slashings again: with enforcement on, the
+        /// first Izar block of a chain that upgrades from heze carries a
+        /// valid one, imports, and slashes the validator it names. The epoch
+        /// before it is still heze's, where the rule applies.
+        #[test]
+        fn an_izar_block_carrying_an_attester_slashing_imports() {
+            use crate::beacon::heze_test_chain;
+            use crate::beacon::pq_test_chain::{self as chain, Contents, Signers};
+
+            let spe = preset::slots_per_epoch();
+            let signers = Signers::new(heze_test_chain::VALIDATORS, 16, 6 * spe);
+            let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
+            let izar_epoch = config.fork_epoch(ForkName::Pq);
+            let first_slot = compute_start_slot_at_epoch(izar_epoch);
+            let mut store = chain::store(&anchor, &config);
+            assert!(store.enforce_eip_8560(), "on by default");
+            assert!(store.eip_8560_applies(izar_epoch - 1), "heze");
+            assert!(!store.eip_8560_applies(izar_epoch), "Izar");
+
+            let first = chain::build_block(
+                &anchor.post,
+                first_slot,
+                &signers,
+                &Contents::default(),
+                &config,
+            );
+            chain::import(&mut store, &first, &config);
+            let data = chain::attestation_data(&first.post, first_slot, first.root);
+            let offender = 3;
+            let slashing =
+                chain::double_vote(&first.post, data, &signers, &[offender], &[offender]);
+            let contents = Contents {
+                attester_slashings: vec![slashing],
+                ..Default::default()
+            };
+            let second =
+                chain::build_block(&first.post, first_slot + 1, &signers, &contents, &config);
+            assert!(second.block.has_attester_slashings());
+            chain::tick_to(&mut store, first_slot + 1, &config);
+            assert!(speculates(&store, &second.block, &config));
+            chain::import(&mut store, &second, &config);
+            let post = store
+                .get_state(&second.root)
+                .expect("get")
+                .expect("imported");
+            assert!(post.validator(offender).expect("in the registry").slashed);
+            assert!(
+                !first
+                    .post
+                    .validator(offender)
+                    .expect("in the registry")
+                    .slashed
+            );
+        }
     }
 }

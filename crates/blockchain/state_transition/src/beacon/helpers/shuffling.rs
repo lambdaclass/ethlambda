@@ -16,9 +16,12 @@
 use crate::beacon::error::{Error, Result};
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Bytes32, Gwei, ValidatorIndex};
+use crate::beacon::primitives::{Bytes32, Gwei, HASH_SIZE, ValidatorIndex};
 
 use super::math::bytes_to_uint64;
+
+/// Number of bits in one hash digest: one swap-or-not source window.
+const HASH_BITS: usize = HASH_SIZE * 8;
 
 // spec-ref: phase0/beacon-chain.md#compute_shuffled_index
 /// Where `index` ends up after shuffling a set of `index_count` items under
@@ -33,7 +36,7 @@ pub fn compute_shuffled_index(index: u64, index_count: u64, seed: Bytes32) -> Re
         let round_byte = round as u8;
 
         // The pivot for this round, derived from the seed and the round number.
-        let mut pivot_input = Vec::with_capacity(33);
+        let mut pivot_input = Vec::with_capacity(HASH_SIZE + 1);
         pivot_input.extend_from_slice(&seed.0);
         pivot_input.push(round_byte);
         let pivot = bytes_to_uint64(&hash(&pivot_input).0[0..8]) % index_count;
@@ -44,15 +47,15 @@ pub fn compute_shuffled_index(index: u64, index_count: u64, seed: Bytes32) -> Re
         let flip = (pivot + index_count - index) % index_count;
         let position = index.max(flip);
 
-        // One bit out of a hash covering a 256-position window, so a whole
-        // window's decisions come from a single hash.
-        let mut source_input = Vec::with_capacity(37);
+        // One bit out of a hash covering a `HASH_BITS`-position window, so a
+        // whole window's decisions come from a single hash.
+        let mut source_input = Vec::with_capacity(HASH_SIZE + 1 + 4);
         source_input.extend_from_slice(&seed.0);
         source_input.push(round_byte);
-        source_input.extend_from_slice(&((position / 256) as u32).to_le_bytes());
+        source_input.extend_from_slice(&((position / HASH_BITS as u64) as u32).to_le_bytes());
         let source = hash(&source_input);
 
-        let byte = source.0[((position % 256) / 8) as usize];
+        let byte = source.0[((position % HASH_BITS as u64) / 8) as usize];
         let bit = (byte >> (position % 8)) % 2;
         if bit == 1 {
             index = flip;
@@ -106,31 +109,32 @@ pub fn shuffle_list(mut list: Vec<ValidatorIndex>, seed: Bytes32) -> Vec<Validat
     }
 
     // `seed || round || window`, the layout both of the specification's hash
-    // inputs share: the pivot hashes the first 33 bytes, a source window all
-    // 37. Written once per round and patched per window, rather than rebuilt.
-    let mut input = [0u8; 37];
-    input[..32].copy_from_slice(&seed.0);
-    let source = |input: &mut [u8; 37], position: usize| {
+    // inputs share: the pivot hashes the first `HASH_SIZE + 1` bytes, a source
+    // window all `HASH_SIZE + 5`. Written once per round and patched per
+    // window, rather than rebuilt.
+    let mut input = [0u8; HASH_SIZE + 5];
+    input[..HASH_SIZE].copy_from_slice(&seed.0);
+    let source = |input: &mut [u8; HASH_SIZE + 5], position: usize| {
         // `position` is below `VALIDATOR_REGISTRY_LIMIT`, so its window number
         // fits the specification's `uint32`.
-        input[33..].copy_from_slice(&((position / 256) as u32).to_le_bytes());
+        input[HASH_SIZE + 1..].copy_from_slice(&((position / HASH_BITS) as u32).to_le_bytes());
         hash(&input[..]).0
     };
 
     for round in (0..preset::shuffle_round_count()).rev() {
-        input[32] = round as u8;
-        let pivot = (bytes_to_uint64(&hash(&input[..33]).0[0..8]) % n as u64) as usize;
+        input[HASH_SIZE] = round as u8;
+        let pivot = (bytes_to_uint64(&hash(&input[..HASH_SIZE + 1]).0[0..8]) % n as u64) as usize;
 
         // Pairs `(i, pivot - i)`, `i` below the midpoint of `0..=pivot`.
         let mut window = source(&mut input, pivot);
-        let mut byte = window[(pivot % 256) / 8];
+        let mut byte = window[(pivot % HASH_BITS) / 8];
         for i in 0..pivot.div_ceil(2) {
             let j = pivot - i;
-            if j % 256 == 255 {
+            if j % HASH_BITS == HASH_BITS - 1 {
                 window = source(&mut input, j);
             }
             if j % 8 == 7 {
-                byte = window[(j % 256) / 8];
+                byte = window[(j % HASH_BITS) / 8];
             }
             if (byte >> (j % 8)) & 1 == 1 {
                 list.swap(i, j);
@@ -141,14 +145,14 @@ pub fn shuffle_list(mut list: Vec<ValidatorIndex>, seed: Bytes32) -> Vec<Validat
         // of `pivot + 1..n`, so `j` walks down from `n - 1`.
         let last = n - 1;
         let mut window = source(&mut input, last);
-        let mut byte = window[(last % 256) / 8];
+        let mut byte = window[(last % HASH_BITS) / 8];
         for (step, i) in (pivot + 1..(pivot + n).div_ceil(2)).enumerate() {
             let j = last - step;
-            if j % 256 == 255 {
+            if j % HASH_BITS == HASH_BITS - 1 {
                 window = source(&mut input, j);
             }
             if j % 8 == 7 {
-                byte = window[(j % 256) / 8];
+                byte = window[(j % HASH_BITS) / 8];
             }
             if (byte >> (j % 8)) & 1 == 1 {
                 list.swap(i, j);
@@ -235,10 +239,10 @@ pub fn compute_proposer_index(
         let shuffled = compute_shuffled_index(attempt % total, total, seed)?;
         let candidate = indices[shuffled as usize];
 
-        let mut random_input = Vec::with_capacity(40);
+        let mut random_input = Vec::with_capacity(HASH_SIZE + 8);
         random_input.extend_from_slice(&seed.0);
-        random_input.extend_from_slice(&(attempt / 32).to_le_bytes());
-        let random_byte = hash(&random_input).0[(attempt % 32) as usize] as u64;
+        random_input.extend_from_slice(&(attempt / HASH_SIZE as u64).to_le_bytes());
+        let random_byte = hash(&random_input).0[(attempt % HASH_SIZE as u64) as usize] as u64;
 
         let effective_balance = effective_balance_of(candidate)?;
         if effective_balance * MAX_RANDOM_BYTE >= max_effective_balance * random_byte {

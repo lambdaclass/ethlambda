@@ -1,0 +1,18 @@
+# Planted bug: slot u64::MAX is taken for a gloas slot on a chain that schedules no gloas, and its columns are withheld
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 1b813306..c632df66 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -8306,9 +8306,7 @@ impl Store {
+         head_root: Option<H256>,
+         head_is_full: bool,
+     ) -> Result<Vec<(u64, H256)>, Error> {
+-        let Some(first_gloas_slot) = self.first_gloas_slot() else {
+-            return Ok(window);
+-        };
++        let first_gloas_slot = self.first_gloas_slot().unwrap_or(u64::MAX);
+         if window
+             .last()
+             .is_none_or(|&(slot, _)| slot < first_gloas_slot)

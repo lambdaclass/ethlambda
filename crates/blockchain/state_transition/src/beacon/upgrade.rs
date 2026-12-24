@@ -31,12 +31,13 @@ use crate::beacon::helpers::attestation::get_attesting_indices;
 use crate::beacon::helpers::misc::{
     compute_activation_exit_epoch, compute_epoch_at_slot, compute_start_slot_at_epoch,
 };
+use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
 use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::lean_fork_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, HashTreeRoot as _,
-    Root, Uint256, ValidatorIndex, VrfRoot, XmssPubkey,
+    BlsPubkey, BlsSignature, Bytes32, ExecutionAddress, ExecutionBlockHash, Gwei,
+    HashTreeRoot as _, Root, Uint256, ValidatorIndex, VrfRoot, XmssPubkey,
 };
 
 /// Replays `pending_attestations` into `post`'s `previous_epoch_participation`.
@@ -1364,70 +1365,10 @@ pub fn upgrade_to_heze(pre: &BeaconState, config: &Config) -> Result<BeaconState
 }
 
 // ---------------------------------------------------------------------------
-// PQ (`specs/pq/fork.md`)
+// Izar's registry (`specs/izar/fork.md`, as consensus-specs #6050 has it): the
+// helpers of `upgrade_to_pq`. The heze state (`pre`) is only ever read; every
+// step writes the new state (`post`).
 // ---------------------------------------------------------------------------
-
-/// `remove_unfinalized_pq_registrations` (PQ `fork.md`): the validator and
-/// builder registrations last written at or before the finalized slot. A
-/// registration last written after it is dropped, even if an earlier version
-/// of it was finalized, so branches that agree on finality give each
-/// validator or builder the same key.
-fn finalized_pq_registrations(
-    pre: &heze::BeaconState,
-) -> (
-    Vec<heze::ValidatorPqRegistration>,
-    Vec<heze::BuilderPqRegistration>,
-) {
-    let finalized_slot = compute_start_slot_at_epoch(pre.finalized_checkpoint.epoch);
-    let validators = pre
-        .validator_pq_registrations
-        .iter()
-        .filter(|registration| registration.slot <= finalized_slot)
-        .cloned()
-        .collect();
-    let builders = pre
-        .builder_pq_registrations
-        .iter()
-        .filter(|registration| registration.slot <= finalized_slot)
-        .cloned()
-        .collect();
-    (validators, builders)
-}
-
-/// `get_validator_pq_registrations` (PQ `fork.md`): the registrations except
-/// those whose XMSS key is the one derived from some validator's BLS key,
-/// which anyone can compute.
-fn validator_pq_registrations_of(
-    pre: &heze::BeaconState,
-    registrations: Vec<heze::ValidatorPqRegistration>,
-) -> Vec<heze::ValidatorPqRegistration> {
-    let legacy: HashSet<XmssPubkey> = pre
-        .validators
-        .iter()
-        .map(|validator| pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey))
-        .collect();
-    registrations
-        .into_iter()
-        .filter(|registration| !legacy.contains(&registration_xmss_pubkey(&registration.pq_data)))
-        .collect()
-}
-
-/// `get_builder_pq_registrations` (PQ `fork.md`): the builder counterpart of
-/// [`validator_pq_registrations_of`].
-fn builder_pq_registrations_of(
-    pre: &heze::BeaconState,
-    registrations: Vec<heze::BuilderPqRegistration>,
-) -> Vec<heze::BuilderPqRegistration> {
-    let legacy: HashSet<XmssPubkey> = pre
-        .builders
-        .iter()
-        .map(|builder| pq_helpers::compute_legacy_xmss_pubkey(&builder.pubkey))
-        .collect();
-    registrations
-        .into_iter()
-        .filter(|registration| !legacy.contains(&XmssPubkey(registration.pq_data)))
-        .collect()
-}
 
 /// The XMSS key a validator registration's material names: its first 40
 /// bytes (`XMSSPubkey(pq_data[:40])`).
@@ -1445,81 +1386,334 @@ fn registration_vrf_root(pq_data: &heze::PqData) -> VrfRoot {
     VrfRoot(root)
 }
 
-/// `compute_validators` (PQ `fork.md`): every validator with its registered
-/// XMSS key and VRF root, or, unregistered, with keys derived from its BLS
-/// key and exited at the upgrade epoch (withdrawable within
-/// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, unless slashed, so
-/// `process_slashings` still applies its penalty).
-fn compute_pq_validators(
+/// The validator at `index` of the heze registry.
+fn heze_validator(
     pre: &heze::BeaconState,
-    registrations: &[heze::ValidatorPqRegistration],
-    config: &Config,
-) -> Result<Vec<pq::Validator>> {
-    let epoch = compute_epoch_at_slot(pre.slot);
-    // A dictionary in the specification: the last registration of an index
-    // wins.
-    let mut registered: HashMap<ValidatorIndex, &heze::PqData> = HashMap::new();
-    for registration in registrations {
-        registered.insert(registration.validator_index, &registration.pq_data);
-    }
-    let delay = config.unregistered_validator_withdrawability_delay.0;
+    index: ValidatorIndex,
+) -> Result<&crate::beacon::containers::shared::Validator> {
     pre.validators
+        .get(index as usize)
+        .ok_or(Error::UnknownValidator(index))
+}
+
+/// `get_upgrade_sweep_threshold` (Izar `fork.md`): the sweep threshold the
+/// registration names, or the validator's heze maximum effective balance when
+/// that is out of `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR]` (zero
+/// included), raised to the validator's effective balance when below it, so
+/// that a registration cannot withdraw counted stake without churn.
+fn get_upgrade_sweep_threshold(
+    pre: &heze::BeaconState,
+    registration: &heze::ValidatorPqRegistration,
+) -> Result<Gwei> {
+    let validator = heze_validator(pre, registration.validator_index)?;
+    let requested = u64::from(registration.sweep_threshold) * preset::EFFECTIVE_BALANCE_INCREMENT;
+    let sweep_threshold = if (preset::MIN_ACTIVATION_BALANCE..=preset::MAX_EFFECTIVE_BALANCE_IZAR)
+        .contains(&requested)
+    {
+        requested
+    } else {
+        crate::beacon::helpers::electra::get_max_effective_balance(validator)
+    };
+    Ok(sweep_threshold.max(validator.effective_balance))
+}
+
+/// `upgrade_validators_to_izar` (Izar `fork.md`): every validator in Izar's
+/// record, with its execution address (zero without execution credentials,
+/// which leaves its balance locked) and keys derived from its BLS key, then,
+/// for each registration a validator made for itself whose latest write is
+/// finalized, the registered XMSS key, VRF root and sweep threshold instead.
+///
+/// An exiting validator's registration applies like any other, so an exit
+/// alone never changes the key a validator is given. The exits of validators
+/// left with derived keys are [`initiate_legacy_validator_exits`]'.
+fn upgrade_validators_to_izar(pre: &heze::BeaconState) -> Result<Vec<pq::Validator>> {
+    use crate::beacon::helpers::electra::{
+        get_max_effective_balance, has_execution_withdrawal_credential,
+    };
+    let mut validators: Vec<pq::ValidatorRecord> = pre
+        .validators
         .iter()
-        .enumerate()
-        .map(|(index, validator)| {
-            let (pubkey, vrf_root, exit_epoch, withdrawable_epoch) =
-                match registered.get(&(index as ValidatorIndex)) {
-                    Some(pq_data) => (
-                        registration_xmss_pubkey(pq_data),
-                        registration_vrf_root(pq_data),
-                        validator.exit_epoch,
-                        validator.withdrawable_epoch,
-                    ),
-                    None => {
-                        let withdrawable_epoch = if validator.slashed {
-                            validator.withdrawable_epoch
-                        } else {
-                            validator.withdrawable_epoch.min(epoch.checked_add(delay).ok_or(
-                                Error::ArithmeticOverflow(
-                                    "compute_validators: epoch + UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
-                                ),
-                            )?)
-                        };
-                        (
-                            pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey),
-                            pq_helpers::compute_legacy_vrf_root(&validator.pubkey),
-                            validator.exit_epoch.min(epoch),
-                            withdrawable_epoch,
-                        )
-                    }
-                };
-            Ok(pq::Validator::from(pq::ValidatorRecord {
-                pubkey,
-                vrf_root,
-                withdrawal_credentials: validator.withdrawal_credentials,
+        .map(|validator| {
+            let execution_address = if has_execution_withdrawal_credential(validator) {
+                ExecutionAddress::from_slice(&validator.withdrawal_credentials.0[12..])
+            } else {
+                ExecutionAddress::default()
+            };
+            pq::ValidatorRecord {
+                version: constants::VALIDATOR_RECORD_VERSION,
+                pubkey: pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey),
+                vrf_root: pq_helpers::compute_legacy_vrf_root(&validator.pubkey),
+                execution_address,
+                max_effective_balance: get_max_effective_balance(validator),
                 effective_balance: validator.effective_balance,
                 slashed: validator.slashed,
                 activation_eligibility_epoch: validator.activation_eligibility_epoch,
                 activation_epoch: validator.activation_epoch,
-                exit_epoch,
-                withdrawable_epoch,
-            }))
+                exit_epoch: validator.exit_epoch,
+                withdrawable_epoch: validator.withdrawable_epoch,
+            }
         })
+        .collect();
+
+    let finalized_slot = compute_start_slot_at_epoch(pre.finalized_checkpoint.epoch);
+    for registration in pre.validator_pq_registrations.iter() {
+        if registration.slot > finalized_slot {
+            continue;
+        }
+        if registration.validator_index != registration.target_index {
+            continue;
+        }
+        let validator = validators
+            .get_mut(registration.validator_index as usize)
+            .ok_or(Error::UnknownValidator(registration.validator_index))?;
+        validator.pubkey = registration_xmss_pubkey(&registration.pq_data);
+        validator.vrf_root = registration_vrf_root(&registration.pq_data);
+        validator.max_effective_balance = get_upgrade_sweep_threshold(pre, registration)?;
+    }
+    Ok(validators.into_iter().map(pq::Validator::from).collect())
+}
+
+/// `is_legacy_validator` (Izar `fork.md`): whether the upgrade gave the
+/// validator the XMSS key derived from its BLS key, for want of an eligible
+/// registration for itself. A registered key is never a derived one: the
+/// registration contract checks a proof of possession, and a derived key is a
+/// hash nobody holds a secret for.
+fn is_legacy_validator(
+    pre: &heze::BeaconState,
+    post: &BeaconState,
+    validator_index: ValidatorIndex,
+) -> Result<bool> {
+    let bls_pubkey = &heze_validator(pre, validator_index)?.pubkey;
+    Ok(post.pq_validator(validator_index)?.pubkey()
+        == pq_helpers::compute_legacy_xmss_pubkey(bls_pubkey))
+}
+
+/// `is_valid_consolidation` (Izar `fork.md`): whether the upgrade moves
+/// `source_index`'s balance into `target_index`. The source must have reached
+/// its activation epoch (balance never active cannot skip the activation
+/// delay) and not be slashed (its balance stays subject to the penalties); the
+/// target must hold a registration for itself and not be exiting (stake
+/// cannot become withdrawable through it).
+fn is_valid_consolidation(
+    pre: &heze::BeaconState,
+    post: &BeaconState,
+    source_index: ValidatorIndex,
+    target_index: ValidatorIndex,
+) -> Result<bool> {
+    let source = post.validator(source_index)?;
+    let target = post.validator(target_index)?;
+    if source.activation_epoch > get_current_epoch(post) {
+        return Ok(false);
+    }
+    if source.slashed {
+        return Ok(false);
+    }
+    if target.exit_epoch != constants::FAR_FUTURE_EPOCH {
+        return Ok(false);
+    }
+    Ok(!is_legacy_validator(pre, post, target_index)?)
+}
+
+/// `apply_consolidation` (Izar `fork.md`): moves as much of the source's
+/// balance as fits below the target's sweep threshold, except the
+/// `locked_balance` its pending partial withdrawals had claimed before the
+/// upgrade. What does not move stays with the source. The effective balances
+/// follow in `process_effective_balance_updates`.
+fn apply_consolidation(
+    post: &mut BeaconState,
+    source_index: ValidatorIndex,
+    target_index: ValidatorIndex,
+    locked_balance: Gwei,
+) -> Result<()> {
+    let max_effective_balance = post.pq_validator(target_index)?.max_effective_balance();
+    let target_capacity = max_effective_balance.saturating_sub(post.balance(target_index)?);
+    let unlocked_balance = post.balance(source_index)?.saturating_sub(locked_balance);
+    let amount = target_capacity.min(unlocked_balance);
+    decrease_balance(post, source_index, amount)?;
+    // Cannot overflow: a non-zero `amount` keeps the target's balance within
+    // its maximum effective balance.
+    increase_balance(post, target_index, amount)
+}
+
+/// `heze.get_pending_balance_to_withdraw(pre, index)` for every validator with
+/// a pending partial withdrawal: one pass over the queue, rather than one per
+/// consolidation.
+fn pending_balances_to_withdraw(pre: &heze::BeaconState) -> Result<HashMap<ValidatorIndex, Gwei>> {
+    let mut balances: HashMap<ValidatorIndex, Gwei> = HashMap::new();
+    for withdrawal in pre.pending_partial_withdrawals.iter() {
+        let balance = balances.entry(withdrawal.validator_index).or_default();
+        *balance = balance
+            .checked_add(withdrawal.amount)
+            .ok_or(Error::ArithmeticOverflow(
+                "get_pending_balance_to_withdraw: sum of withdrawal.amount",
+            ))?;
+    }
+    Ok(balances)
+}
+
+/// `process_consolidations` (Izar `fork.md`): applies the pending
+/// consolidations in queue order, then the ones registered with a finalized
+/// write by a source that is not exiting, in the registration list's order,
+/// each if valid ([`is_valid_consolidation`]) when its turn comes. None
+/// consumes churn, and none stays queued, applied or not.
+fn process_consolidations(pre: &heze::BeaconState, post: &mut BeaconState) -> Result<()> {
+    let mut consolidations: Vec<(ValidatorIndex, ValidatorIndex)> = pre
+        .pending_consolidations
+        .iter()
+        .map(|pending| (pending.source_index, pending.target_index))
+        .collect();
+
+    let finalized_slot = compute_start_slot_at_epoch(pre.finalized_checkpoint.epoch);
+    for registration in pre.validator_pq_registrations.iter() {
+        if registration.slot > finalized_slot {
+            continue;
+        }
+        if registration.validator_index == registration.target_index {
+            continue;
+        }
+        let source = heze_validator(pre, registration.validator_index)?;
+        if source.exit_epoch != constants::FAR_FUTURE_EPOCH {
+            continue;
+        }
+        consolidations.push((registration.validator_index, registration.target_index));
+    }
+
+    let locked_balances = pending_balances_to_withdraw(pre)?;
+    for (source_index, target_index) in consolidations {
+        if is_valid_consolidation(pre, post, source_index, target_index)? {
+            let locked_balance = locked_balances.get(&source_index).copied().unwrap_or(0);
+            apply_consolidation(post, source_index, target_index, locked_balance)?;
+        }
+    }
+    Ok(())
+}
+
+/// `initiate_legacy_validator_exits` (Izar `fork.md`): every validator left
+/// with derived keys exits at the upgrade epoch at the latest, and is
+/// withdrawable no earlier than `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`
+/// epochs after it. That delays one already exiting whose withdrawable epoch
+/// is sooner; a later one is kept. A slashed validator keeps both epochs, so
+/// that `process_slashings` applies its penalty on schedule, and so does one
+/// already withdrawable before the upgrade epoch.
+fn initiate_legacy_validator_exits(
+    pre: &heze::BeaconState,
+    post: &mut BeaconState,
+    config: &Config,
+) -> Result<()> {
+    let current_epoch = get_current_epoch(post);
+    let withdrawable_epoch = current_epoch
+        .checked_add(config.unregistered_validator_withdrawability_delay.0)
+        .ok_or(Error::ArithmeticOverflow(
+            "initiate_legacy_validator_exits: current_epoch + UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
+        ))?;
+    for (index, pre_validator) in pre.validators.iter().enumerate() {
+        let index = index as ValidatorIndex;
+        if !is_legacy_validator(pre, post, index)? {
+            continue;
+        }
+        if pre_validator.slashed {
+            continue;
+        }
+        if pre_validator.withdrawable_epoch < current_epoch {
+            continue;
+        }
+
+        let post_validator = post.validator_mut(index)?;
+        if pre_validator.exit_epoch == constants::FAR_FUTURE_EPOCH {
+            post_validator.exit_epoch = current_epoch;
+            post_validator.withdrawable_epoch = withdrawable_epoch;
+        } else {
+            if pre_validator.exit_epoch > current_epoch {
+                post_validator.exit_epoch = current_epoch;
+            }
+            if pre_validator.withdrawable_epoch < withdrawable_epoch {
+                post_validator.withdrawable_epoch = withdrawable_epoch;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `process_legacy_deposits` (Izar `fork.md`): the pending deposits, those for
+/// existing validators renamed to their XMSS keys, those naming an XMSS key
+/// (not valid before the upgrade) removed. A deposit for a validator that
+/// does not exist yet keeps its BLS key; the validator it creates is exited
+/// at once.
+fn process_legacy_deposits(pre: &heze::BeaconState, post: &mut BeaconState) -> Result<()> {
+    // `validator_bls_pubkeys.index(...)`: the first validator holding a key.
+    let mut first_index: HashMap<BlsPubkey, ValidatorIndex> = HashMap::new();
+    for (index, validator) in pre.validators.iter().enumerate() {
+        first_index
+            .entry(validator.pubkey)
+            .or_insert(index as ValidatorIndex);
+    }
+    let mut deposits: Vec<electra::PendingDeposit> = Vec::new();
+    for deposit in pre.pending_deposits.iter() {
+        let pubkey = if let Some(&index) = first_index.get(&deposit.pubkey) {
+            post.pq_validator(index)?.pubkey().to_request_key()
+        } else if pq_helpers::is_legacy_pubkey(&deposit.pubkey) {
+            deposit.pubkey
+        } else {
+            continue;
+        };
+        deposits.push(electra::PendingDeposit {
+            pubkey,
+            ..deposit.clone()
+        });
+    }
+    pq_helpers::pq_state_mut(post, "process_legacy_deposits")?.pending_deposits = deposits.into();
+    Ok(())
+}
+
+/// `process_legacy_partial_withdrawals` (Izar `fork.md`): the pending partial
+/// withdrawals of registered validators; those of validators left with derived
+/// keys, all exiting, are discarded.
+fn process_legacy_partial_withdrawals(
+    pre: &heze::BeaconState,
+    post: &mut BeaconState,
+) -> Result<()> {
+    let mut withdrawals: Vec<electra::PendingPartialWithdrawal> = Vec::new();
+    for withdrawal in pre.pending_partial_withdrawals.iter() {
+        if !is_legacy_validator(pre, post, withdrawal.validator_index)? {
+            withdrawals.push(withdrawal.clone());
+        }
+    }
+    pq_helpers::pq_state_mut(post, "process_legacy_partial_withdrawals")?
+        .pending_partial_withdrawals = withdrawals.into();
+    Ok(())
+}
+
+/// `get_eligible_builder_pq_registrations` (Izar `fork.md`): the
+/// registrations whose BLS key belongs to a builder that has not initiated an
+/// exit. Unlike a validator's, a builder's latest registration counts even
+/// when it is not finalized, and one made before the builder's current registry
+/// entry existed is inherited by it.
+fn get_eligible_builder_pq_registrations(
+    pre: &heze::BeaconState,
+) -> Vec<&heze::BuilderPqRegistration> {
+    let not_exiting: HashSet<BlsPubkey> = pre
+        .builders
+        .iter()
+        .filter(|builder| builder.withdrawable_epoch == constants::FAR_FUTURE_EPOCH)
+        .map(|builder| builder.pubkey)
+        .collect();
+    pre.builder_pq_registrations
+        .iter()
+        .filter(|registration| not_exiting.contains(&registration.builder_pubkey))
         .collect()
 }
 
-/// `compute_builders` (PQ `fork.md`): every builder with its registered XMSS
-/// key, or, unregistered, the key derived from its BLS key and withdrawable
-/// at once.
-fn compute_pq_builders(
-    pre: &heze::BeaconState,
-    registrations: &[heze::BuilderPqRegistration],
-) -> pq::Builders {
+/// `upgrade_builders_to_izar` (Izar `fork.md`): every builder with its
+/// registered XMSS key, or, without an eligible registration, the key derived
+/// from its BLS key and withdrawable at once.
+fn upgrade_builders_to_izar(pre: &heze::BeaconState) -> pq::Builders {
     let epoch = compute_epoch_at_slot(pre.slot);
-    let mut registered: HashMap<BlsPubkey, &heze::BuilderPqData> = HashMap::new();
-    for registration in registrations {
-        registered.insert(registration.builder_pubkey, &registration.pq_data);
-    }
+    // A dictionary in the specification: the last registration of a key wins.
+    let registered: HashMap<BlsPubkey, &heze::BuilderPqData> =
+        get_eligible_builder_pq_registrations(pre)
+            .into_iter()
+            .map(|registration| (registration.builder_pubkey, &registration.pq_data))
+            .collect();
     let mut builders = pq::Builders::default();
     for builder in pre.builders.iter() {
         let (pubkey, withdrawable_epoch) = match registered.get(&builder.pubkey) {
@@ -1541,44 +1735,10 @@ fn compute_pq_builders(
     builders
 }
 
-/// `compute_pending_deposits` (PQ `fork.md`): the pending deposits, those for
-/// existing validators renamed to their XMSS keys, those naming an XMSS key
-/// (not valid before the upgrade) removed. A deposit for a validator that
-/// does not exist yet keeps its BLS key; the validator it creates is exited
-/// at once.
-fn compute_pq_pending_deposits(
-    pre: &heze::BeaconState,
-    validators: &[pq::Validator],
-) -> gloas::PendingDeposits {
-    // `validator_pubkeys.index(...)`: the first validator holding a key.
-    let mut first_index: HashMap<BlsPubkey, usize> = HashMap::new();
-    for (index, validator) in pre.validators.iter().enumerate() {
-        first_index.entry(validator.pubkey).or_insert(index);
-    }
-    let deposits: Vec<electra::PendingDeposit> = pre
-        .pending_deposits
-        .iter()
-        .filter_map(|deposit| {
-            let pubkey = if let Some(&index) = first_index.get(&deposit.pubkey) {
-                validators[index].pubkey().to_request_key()
-            } else if pq_helpers::is_legacy_pubkey(&deposit.pubkey) {
-                deposit.pubkey
-            } else {
-                return None;
-            };
-            Some(electra::PendingDeposit {
-                pubkey,
-                ..deposit.clone()
-            })
-        })
-        .collect();
-    deposits.into()
-}
-
-/// `compute_builder_pending_withdrawals` (PQ `fork.md`): the pending builder
+/// `compute_builder_pending_withdrawals` (Izar `fork.md`): the pending builder
 /// withdrawals, with the pending payments of unregistered builders that
 /// reached the quorum appended.
-fn compute_pq_builder_pending_withdrawals(
+fn compute_builder_pending_withdrawals(
     pre: &heze::BeaconState,
     registered: &HashSet<BlsPubkey>,
     quorum: u64,
@@ -1597,9 +1757,9 @@ fn compute_pq_builder_pending_withdrawals(
     Ok(withdrawals.into())
 }
 
-/// `compute_builder_pending_payments` (PQ `fork.md`): the pending payments,
+/// `compute_builder_pending_payments` (Izar `fork.md`): the pending payments,
 /// with those of unregistered builders cleared.
-fn compute_pq_builder_pending_payments(
+fn compute_builder_pending_payments(
     pre: &heze::BeaconState,
     registered: &HashSet<BlsPubkey>,
 ) -> Result<gloas::BuilderPendingPayments> {
@@ -1621,6 +1781,28 @@ fn compute_pq_builder_pending_payments(
     Ok(payments.try_into()?)
 }
 
+/// `process_builder_payments` (Izar `fork.md`): settles the pending builder
+/// payments against the registrations and the payment quorum of the heze
+/// state, `pre_state`, which wraps `pre`: the consolidations do not move the
+/// quorum.
+fn process_builder_payments(
+    pre_state: &BeaconState,
+    pre: &heze::BeaconState,
+    post: &mut BeaconState,
+) -> Result<()> {
+    let registered: HashSet<BlsPubkey> = get_eligible_builder_pq_registrations(pre)
+        .into_iter()
+        .map(|registration| registration.builder_pubkey)
+        .collect();
+    let quorum = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(pre_state)?;
+    let payments = compute_builder_pending_payments(pre, &registered)?;
+    let withdrawals = compute_builder_pending_withdrawals(pre, &registered, quorum)?;
+    let post = pq_helpers::pq_state_mut(post, "process_builder_payments")?;
+    post.builder_pending_payments = payments;
+    post.builder_pending_withdrawals = withdrawals;
+    Ok(())
+}
+
 /// The builder a pending payment pays from.
 fn builder_of_payment<'a>(
     pre: &'a heze::BeaconState,
@@ -1633,20 +1815,36 @@ fn builder_of_payment<'a>(
     })
 }
 
-/// Upgrades a heze state to PQ (`specs/pq/fork.md`'s `upgrade_to_pq`).
+// ---------------------------------------------------------------------------
+// Izar (`specs/izar/fork.md`), `ForkName::Pq` in this process
+// ---------------------------------------------------------------------------
+
+/// Upgrades a heze state to Izar (`specs/izar/fork.md`'s `upgrade_to_izar`).
 ///
-/// Unfinalized registrations are dropped first. Each validator and builder
-/// then takes its registered keys in place of its BLS key; each without a
-/// registration gets keys derived from its BLS key and is exited. The sync
-/// committees and the registrations leave the state, the preregistrations
-/// and attesting sets join it. The attesting sets of the upgrade epoch and the
-/// next are computed from the upgraded registry, then the proposer lookahead
-/// and the payload timeliness committees of those two epochs are redrawn from
-/// them; the previous epoch's committees keep their first `PTC_SIZE_PQ`
+/// Each validator moves to the new record, with its registered keys and sweep
+/// threshold or keys derived from its BLS key, and each builder likewise. The
+/// sync committees and the registrations leave the state. Then, on the new
+/// state and in the specification's order: the pending and registered
+/// consolidations are applied without churn ([`process_consolidations`]), the
+/// pending deposits and partial withdrawals are carried over
+/// ([`process_legacy_deposits`], [`process_legacy_partial_withdrawals`]), the
+/// validators left with derived keys exit
+/// ([`initiate_legacy_validator_exits`]), effective balances take in what the
+/// consolidations moved, and the builder payments are settled
+/// ([`process_builder_payments`]).
+///
+/// It then adds the attesting sets: those of the upgrade epoch and the next
+/// are computed from the upgraded registry, then the proposer lookahead and
+/// the payload timeliness committees of those two epochs are redrawn from
+/// them; the previous epoch's committees keep their first `PTC_SIZE_IZAR`
 /// members.
+///
+/// The state's fork is `Fork { previous_version: heze's, current_version:
+/// IZAR_FORK_VERSION, epoch }`: [`Config::fork_version`] answers
+/// `IZAR_FORK_VERSION` for [`ForkName::Pq`].
 pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> {
-    let quorum = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(pre)?;
-    let pre = match pre {
+    let pre_state = pre;
+    let pre = match pre_state {
         BeaconState::Heze(pre) => pre,
         other => {
             return Err(Error::UnsupportedForFork {
@@ -1657,28 +1855,23 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
     };
     let epoch = compute_epoch_at_slot(pre.slot);
 
-    // [New in PQ:EIP8558]
-    let (validator_registrations, builder_registrations) = finalized_pq_registrations(pre);
-    let validator_registrations = validator_pq_registrations_of(pre, validator_registrations);
-    let builder_registrations = builder_pq_registrations_of(pre, builder_registrations);
-    let registered_builders: HashSet<BlsPubkey> = builder_registrations
-        .iter()
-        .map(|registration| registration.builder_pubkey)
-        .collect();
+    // [Modified in Izar:EIP8148:EIP8530]
+    let validators = upgrade_validators_to_izar(pre)?;
+    // [Modified in Izar:EIP8530]
+    let builders = upgrade_builders_to_izar(pre);
 
-    // [Modified in PQ:EIP8530]
-    let validators = compute_pq_validators(pre, &validator_registrations, config)?;
-    let pending_deposits = compute_pq_pending_deposits(pre, &validators);
-
-    // Each committee of the window keeps its first `PTC_SIZE_PQ` members; the
-    // upgrade epoch's and the next's are redrawn below.
+    // [Modified in Izar] Each committee of the window keeps its first
+    // `PTC_SIZE_IZAR` members; the upgrade epoch's and the next's are redrawn
+    // below.
     let ptc_window: Vec<pq::PayloadTimelinessCommittee> = pre
         .ptc_window
         .iter()
         .map(|committee| {
             let kept = committee
-                .get(..preset::ptc_size_pq())
-                .ok_or(Error::SpecAssert("upgrade_to_pq: PTC_SIZE_PQ <= PTC_SIZE"))?;
+                .get(..preset::ptc_size_izar())
+                .ok_or(Error::SpecAssert(
+                    "upgrade_to_izar: PTC_SIZE_IZAR <= PTC_SIZE",
+                ))?;
             Ok(kept.to_vec().try_into()?)
         })
         .collect::<Result<_>>()?;
@@ -1687,9 +1880,9 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         genesis_time: pre.genesis_time,
         genesis_validators_root: pre.genesis_validators_root,
         slot: pre.slot,
+        // [Modified in Izar] `IZAR_FORK_VERSION`, after heze's.
         fork: Fork {
             previous_version: pre.fork.current_version,
-            // [Modified in PQ:EIP8530]
             current_version: config.fork_version(ForkName::Pq),
             epoch,
         },
@@ -1697,7 +1890,7 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         block_roots: pre.block_roots.clone(),
         state_roots: pre.state_roots.clone(),
         historical_roots: pre.historical_roots.clone(),
-        // [Modified in PQ:EIP8530]
+        // [Modified in Izar:EIP8530]
         validators: validators.into(),
         balances: pre.balances.clone(),
         randao_mixes: pre.randao_mixes.clone(),
@@ -1709,7 +1902,7 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         current_justified_checkpoint: pre.current_justified_checkpoint,
         finalized_checkpoint: pre.finalized_checkpoint,
         inactivity_scores: pre.inactivity_scores.clone(),
-        // [Modified in PQ:EIP8390] Removed `current_sync_committee` and
+        // [Modified in Izar:EIP8390] Removed `current_sync_committee` and
         // `next_sync_committee`.
         latest_block_hash: pre.latest_block_hash,
         next_withdrawal_index: pre.next_withdrawal_index,
@@ -1720,34 +1913,26 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         earliest_exit_epoch: pre.earliest_exit_epoch,
         consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
         earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
-        // [Modified in PQ:EIP8530]
-        pending_deposits,
-        pending_partial_withdrawals: pre.pending_partial_withdrawals.clone(),
-        pending_consolidations: pre.pending_consolidations.clone(),
+        // [Modified in Izar:EIP8530] The deposits and partial withdrawals are
+        // carried over below; no pending consolidation survives.
+        pending_deposits: Default::default(),
+        pending_partial_withdrawals: Default::default(),
+        pending_consolidations: Default::default(),
         // [Modified in PQ:EIP8558] Filled below, from the upgraded state.
         proposer_lookahead: pre.proposer_lookahead.clone(),
-        // [Modified in PQ:EIP8530]
-        builders: compute_pq_builders(pre, &builder_registrations),
+        // [Modified in Izar:EIP8530]
+        builders,
         next_withdrawal_builder_index: pre.next_withdrawal_builder_index,
         execution_payload_availability: pre.execution_payload_availability.clone(),
-        // [Modified in PQ:EIP8530]
-        builder_pending_payments: compute_pq_builder_pending_payments(pre, &registered_builders)?,
-        // [Modified in PQ:EIP8530]
-        builder_pending_withdrawals: compute_pq_builder_pending_withdrawals(
-            pre,
-            &registered_builders,
-            quorum,
-        )?,
+        // [Modified in Izar:EIP8530] Both settled below, from these.
+        builder_pending_payments: pre.builder_pending_payments.clone(),
+        builder_pending_withdrawals: pre.builder_pending_withdrawals.clone(),
         latest_execution_payload_bid: pre.latest_execution_payload_bid.clone(),
         payload_expected_withdrawals: pre.payload_expected_withdrawals.clone(),
-        // [Modified in PQ:EIP8530]
+        // [Modified in Izar]
         ptc_window: ptc_window.try_into()?,
-        // [Modified in PQ:EIP8530] Removed `validator_pq_registrations` and
+        // [Modified in Izar:EIP8530] Removed `validator_pq_registrations` and
         // `builder_pq_registrations`.
-        // [New in PQ:EIP8205]
-        validator_preregistrations: Default::default(),
-        // [New in PQ:EIP8205]
-        builder_preregistrations: Default::default(),
         // [New in PQ:EIP8558]
         attesting_sets: vec![pq::AttestingSet::default(); preset::ATTESTING_SET_EPOCHS]
             .try_into()
@@ -1756,6 +1941,17 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         core_entry_balance: 0,
     };
     let mut post = BeaconState::Pq(post);
+
+    // [New in Izar:EIP8530:EIP8561]
+    process_consolidations(pre, &mut post)?;
+    process_legacy_deposits(pre, &mut post)?;
+    process_legacy_partial_withdrawals(pre, &mut post)?;
+    initiate_legacy_validator_exits(pre, &mut post, config)?;
+    crate::beacon::stf::epoch::electra::process_effective_balance_updates(&mut post)?;
+    process_builder_payments(pre_state, pre, &mut post)?;
+    // The draws below read the registry many times over; fold the writes
+    // above into its tree first.
+    post.apply_pending_mutations();
 
     // [New in PQ:EIP8558]
     pq_helpers::initialize_attesting_sets(&mut post, config)?;
@@ -1813,7 +2009,7 @@ fn redraw_pq_ptc_window(state: &mut BeaconState, epoch: u64) -> Result<()> {
         .map_err(|_| Error::SpecAssert("upgrade_to_pq: len(ptc_window) == PTC_WINDOW_LENGTH"))
 }
 
-/// The fields a PQ state starting at genesis (`PQ_FORK_EPOCH == 0`) derives
+/// The fields a PQ state starting at genesis (`IZAR_FORK_EPOCH == 0`) derives
 /// from its registry: the attesting sets of the genesis epoch and the next
 /// (`initialize_attesting_sets`, which the specification runs at genesis as
 /// after the upgrade), the proposer lookahead, and the payload timeliness
@@ -1828,7 +2024,7 @@ pub fn initialize_pq_genesis(state: &mut BeaconState, config: &Config) -> Result
             .expect("built at exactly ATTESTING_SET_EPOCHS");
         inner.core_entry_balance = 0;
         inner.ptc_window = vec![
-            vec![0 as ValidatorIndex; preset::ptc_size_pq()].try_into()?;
+            vec![0 as ValidatorIndex; preset::ptc_size_izar()].try_into()?;
             preset::ptc_window_length()
         ]
         .try_into()?;
@@ -2208,7 +2404,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // PQ (`specs/pq/fork.md`)
+    // PQ (`specs/izar/fork.md`)
     // -----------------------------------------------------------------------
 
     use crate::beacon::helpers::test_state::with_signing_validators_at;
@@ -2217,12 +2413,21 @@ mod tests {
     /// epoch when it does.
     const FORK_EPOCH: u64 = 1;
 
+    /// orb-devnet-1's versions: heze's, the PQ fork's (`IZAR_FORK_VERSION`),
+    /// and the older `PQ_FORK_VERSION`, which no fork signs under.
+    const HEZE_VERSION: [u8; 4] = [0x90, 0x00, 0x00, 0x38];
+    const IZAR_VERSION: [u8; 4] = [0xa0, 0x00, 0x00, 0x38];
+    const PQ_VERSION: [u8; 4] = [0xef, 0x00, 0x00, 0x38];
+
     fn pq_config() -> Config {
         let spe = preset::slots_per_epoch();
         let mut config = Config::active()
             .with_fork_epoch(ForkName::Gloas, 0)
             .with_fork_epoch(ForkName::Heze, 0)
-            .with_fork_epoch(ForkName::Pq, FORK_EPOCH);
+            .with_fork_epoch(ForkName::Pq, FORK_EPOCH)
+            .with_fork_version(ForkName::Heze, HEZE_VERSION)
+            .with_fork_version(ForkName::Pq, IZAR_VERSION);
+        config.pq_fork_version = crate::beacon::config::PqForkVersion(PQ_VERSION);
         config.core_size = crate::beacon::config::CoreSize(2 * spe);
         config.orbit_size = crate::beacon::config::OrbitSize(spe);
         config
@@ -2240,6 +2445,8 @@ mod tests {
         heze::ValidatorPqRegistration {
             validator_index: index as u64,
             pq_data: pq_data(index),
+            target_index: index as u64,
+            sweep_threshold: 0,
             slot,
         }
     }
@@ -2254,12 +2461,12 @@ mod tests {
         let BeaconState::Heze(mut inner) = state else {
             unreachable!("built as heze")
         };
+        inner.fork.current_version = HEZE_VERSION;
         inner.finalized_checkpoint.epoch = finalized_epoch;
         let finalized_slot = finalized_epoch * spe;
-        // Validators 1 (unregistered), 2 (a registration written after
-        // finality) and 3 (one naming a key derived from validator 4's BLS
-        // key, which anyone can compute) keep no registered key; validator 5
-        // is slashed and unregistered.
+        // Validators 1 and 3 (unregistered) and 2 (a registration written
+        // after finality) get no registered key; validator 5 is slashed and
+        // unregistered.
         inner.validator_pq_registrations = (0..count)
             .filter(|index| ![1, 3, 5].contains(index))
             .map(|index| {
@@ -2272,22 +2479,23 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into();
-        let mut derived = registration(3, 0);
-        derived.pq_data[..heze::PQ_PUBKEY_LENGTH].copy_from_slice(
-            &pq_helpers::compute_legacy_xmss_pubkey(&inner.validators.get(4).unwrap().pubkey).0,
-        );
-        inner.validator_pq_registrations.push(derived);
         inner.validators.get_mut(5).unwrap().slashed = true;
+        inner.validators.get_mut(5).unwrap().exit_epoch = 500;
         inner.validators.get_mut(5).unwrap().withdrawable_epoch = 1_000;
 
-        // Builders: registered, unregistered, registered after finality.
-        for byte in 0..3u8 {
+        // Builders: registered, unregistered, registered after finality, and
+        // registered but exiting.
+        for byte in 0..4u8 {
             inner.builders.push(gloas::Builder {
                 pubkey: BlsPubkey([0x80 + byte; 48]),
                 version: constants::PAYLOAD_BUILDER_VERSION,
                 balance: 7,
                 deposit_epoch: 0,
-                withdrawable_epoch: constants::FAR_FUTURE_EPOCH,
+                withdrawable_epoch: if byte == 3 {
+                    1_000
+                } else {
+                    constants::FAR_FUTURE_EPOCH
+                },
                 ..Default::default()
             });
         }
@@ -2301,6 +2509,11 @@ mod tests {
                 builder_pubkey: BlsPubkey([0x82; 48]),
                 pq_data: [0xe2; heze::PQ_PUBKEY_LENGTH],
                 slot: finalized_slot + 1,
+            },
+            heze::BuilderPqRegistration {
+                builder_pubkey: BlsPubkey([0x83; 48]),
+                pq_data: [0xe3; heze::PQ_PUBKEY_LENGTH],
+                slot: 0,
             },
         ]
         .into();
@@ -2344,8 +2557,10 @@ mod tests {
     }
 
     /// The upgrade gives each validator and builder its registered keys, and
-    /// keys derived from its BLS key, exited, to each whose registration is
-    /// missing, written after finality, or of a key anyone can derive; it
+    /// keys derived from its BLS key, exited, to each validator whose
+    /// registration is missing or written after finality and each builder
+    /// whose registration is missing or that is exiting (a builder's needs no
+    /// finality); it
     /// keeps or drops pending deposits by the key they name, settles the
     /// payments of builders that lost theirs, and derives the first attesting
     /// sets, the proposer lookahead and the payload timeliness committees
@@ -2360,11 +2575,12 @@ mod tests {
         let BeaconState::Pq(inner) = &post else {
             panic!("a PQ state")
         };
-        assert_eq!(
-            inner.fork.current_version,
-            config.fork_version(ForkName::Pq)
-        );
+        // One fork, `{heze, IZAR_FORK_VERSION}`: `PQ_FORK_VERSION` is on no
+        // state.
         assert_eq!(inner.fork.previous_version, pre_fork.current_version);
+        assert_eq!(inner.fork.previous_version, HEZE_VERSION);
+        assert_eq!(inner.fork.current_version, IZAR_VERSION);
+        assert_ne!(inner.fork.current_version, config.pq_fork_version.0);
         assert_eq!(inner.fork.epoch, FORK_EPOCH);
 
         let delay = config.unregistered_validator_withdrawability_delay.0;
@@ -2385,12 +2601,13 @@ mod tests {
                     validator.vrf_root(),
                     pq_helpers::compute_legacy_vrf_root(&before.pubkey)
                 );
-                assert_eq!(validator.record().exit_epoch, FORK_EPOCH, "{index}");
-                let withdrawable = if index == 5 {
-                    1_000
+                // The slashed one keeps both epochs.
+                let (exit, withdrawable) = if index == 5 {
+                    (500, 1_000)
                 } else {
-                    FORK_EPOCH + delay
+                    (FORK_EPOCH, FORK_EPOCH + delay)
                 };
+                assert_eq!(validator.record().exit_epoch, exit, "{index}");
                 assert_eq!(
                     validator.record().withdrawable_epoch,
                     withdrawable,
@@ -2403,7 +2620,9 @@ mod tests {
         let builders = inner.builders.records();
         assert_eq!(builders[0].pubkey.0, [0xe0; 40]);
         assert_eq!(builders[0].withdrawable_epoch, constants::FAR_FUTURE_EPOCH);
-        for (index, byte) in [(1usize, 0x81u8), (2, 0x82)] {
+        assert_eq!(builders[2].pubkey.0, [0xe2; 40], "unfinalized");
+        assert_eq!(builders[2].withdrawable_epoch, constants::FAR_FUTURE_EPOCH);
+        for (index, byte) in [(1usize, 0x81u8), (3, 0x83)] {
             assert_eq!(
                 builders[index].pubkey,
                 pq_helpers::compute_legacy_xmss_pubkey(&BlsPubkey([byte; 48]))
@@ -2430,8 +2649,6 @@ mod tests {
                 BlsPubkey([0xb7; 48])
             ]
         );
-        assert!(inner.validator_preregistrations.is_empty());
-        assert!(inner.builder_preregistrations.is_empty());
 
         // Epoch 0's attesting set is empty; the upgrade epoch's and the next's
         // share a core of the largest non-exiting candidates, their orbits
@@ -2459,9 +2676,9 @@ mod tests {
         }
         assert_eq!(current.orbit_candidate_count, 4 * spe - 4 - 2 * spe);
 
-        // The previous epoch's committees keep their first `PTC_SIZE_PQ`
+        // The previous epoch's committees keep their first `PTC_SIZE_IZAR`
         // members; the next ones are drawn from the upgraded attesting sets.
-        let size = preset::ptc_size_pq();
+        let size = preset::ptc_size_izar();
         assert_eq!(inner.ptc_window.len(), preset::ptc_window_length());
         for (index, committee) in inner.ptc_window.iter().enumerate() {
             assert_eq!(committee.len(), size);
@@ -2473,6 +2690,631 @@ mod tests {
         }
         for proposer in inner.proposer_lookahead.iter() {
             assert!(!exited.contains(proposer));
+        }
+    }
+
+    // -- Izar's part of the upgrade, case by case (orb-devnet-1's table) -----
+
+    const ETH: u64 = preset::EFFECTIVE_BALANCE_INCREMENT;
+
+    /// [`heze_before_the_upgrade`]'s state, every validator from 8 on with
+    /// compounding credentials whose address is its index repeated, so the
+    /// cases below have registered, active, 32 ETH validators to work with.
+    fn izar_case() -> heze::BeaconState {
+        let mut pre = heze_before_the_upgrade(FORK_EPOCH);
+        for index in 8..pre.validators.len() {
+            pre.validators
+                .get_mut(index)
+                .unwrap()
+                .withdrawal_credentials =
+                credentials(constants::COMPOUNDING_WITHDRAWAL_PREFIX, index);
+        }
+        pre
+    }
+
+    fn credentials(prefix: u8, index: usize) -> Bytes32 {
+        let mut credentials = Bytes32::ZERO;
+        credentials.0[0] = prefix;
+        credentials.0[12..].fill(index as u8);
+        credentials
+    }
+
+    /// Replaces validator `registration.validator_index`'s registration, as a
+    /// later write does, moving it to the end of the list.
+    fn register(pre: &mut heze::BeaconState, registration: heze::ValidatorPqRegistration) {
+        let kept: Vec<heze::ValidatorPqRegistration> = pre
+            .validator_pq_registrations
+            .iter()
+            .filter(|kept| kept.validator_index != registration.validator_index)
+            .cloned()
+            .collect();
+        pre.validator_pq_registrations = kept.into();
+        pre.validator_pq_registrations.push(registration);
+    }
+
+    fn with_threshold(index: usize, sweep_threshold: u16) -> heze::ValidatorPqRegistration {
+        heze::ValidatorPqRegistration {
+            sweep_threshold,
+            ..registration(index, 0)
+        }
+    }
+
+    /// A registered consolidation of `source` into `target`, as heze records
+    /// one: zeroed data, no threshold, written at slot 0.
+    fn consolidation(source: usize, target: usize) -> heze::ValidatorPqRegistration {
+        heze::ValidatorPqRegistration {
+            validator_index: source as u64,
+            pq_data: [0; heze::PQ_PUBKEY_LENGTH + constants::VRF_ROOT_SIZE],
+            target_index: target as u64,
+            sweep_threshold: 0,
+            slot: 0,
+        }
+    }
+
+    fn pending_consolidations(pre: &mut heze::BeaconState, queue: &[(u64, u64)]) {
+        pre.pending_consolidations = queue
+            .iter()
+            .map(
+                |&(source_index, target_index)| electra::PendingConsolidation {
+                    source_index,
+                    target_index,
+                },
+            )
+            .collect::<Vec<_>>()
+            .into();
+    }
+
+    fn partial_withdrawal(index: usize, amount: u64) -> electra::PendingPartialWithdrawal {
+        electra::PendingPartialWithdrawal {
+            validator_index: index as u64,
+            amount,
+            withdrawable_epoch: FORK_EPOCH + 1,
+        }
+    }
+
+    /// Whether validator `index` holds its registered keys after the upgrade.
+    fn assert_registered(post: &pq::BeaconState, index: usize) {
+        let validator = post.validators.get(index).unwrap();
+        assert_eq!(validator.pubkey().0, pq_data(index)[..40], "{index}");
+        assert_eq!(validator.vrf_root().0, pq_data(index)[40..], "{index}");
+    }
+
+    fn unregister(pre: &mut heze::BeaconState, index: usize) {
+        let kept: Vec<heze::ValidatorPqRegistration> = pre
+            .validator_pq_registrations
+            .iter()
+            .filter(|kept| kept.validator_index != index as u64)
+            .cloned()
+            .collect();
+        pre.validator_pq_registrations = kept.into();
+    }
+
+    fn set_balance(pre: &mut heze::BeaconState, index: usize, balance: u64) {
+        *pre.balances.get_mut(index).unwrap() = balance;
+        let validator = pre.validators.get_mut(index).unwrap();
+        validator.effective_balance = balance.min(
+            crate::beacon::helpers::electra::get_max_effective_balance(validator),
+        );
+    }
+
+    fn upgraded(pre: &heze::BeaconState) -> pq::BeaconState {
+        match upgrade_to_pq(&BeaconState::Heze(pre.clone()), &pq_config()).unwrap() {
+            BeaconState::Pq(post) => post,
+            _ => panic!("a PQ state"),
+        }
+    }
+
+    /// Whether validator `index` left the upgrade unregistered: keys derived
+    /// from its BLS key, and exited at the upgrade epoch.
+    fn assert_exited_unregistered(pre: &heze::BeaconState, post: &pq::BeaconState, index: usize) {
+        let validator = post.validators.get(index).unwrap();
+        let bls = pre.validators.get(index).unwrap().pubkey;
+        assert_eq!(
+            validator.pubkey(),
+            pq_helpers::compute_legacy_xmss_pubkey(&bls),
+            "{index}"
+        );
+        assert_eq!(validator.record().exit_epoch, FORK_EPOCH, "{index}");
+    }
+
+    /// A registration's sweep threshold, in ETH, becomes the validator's
+    /// maximum effective balance; zero or one outside
+    /// `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR]` takes the one
+    /// its credentials gave it in heze, and none is below its effective
+    /// balance. The execution address comes from the credentials, zero for
+    /// BLS ones, which keep no withdrawal credentials of any kind.
+    #[test]
+    fn a_registered_sweep_threshold_becomes_the_maximum_effective_balance() {
+        let mut pre = izar_case();
+        register(&mut pre, with_threshold(8, 100));
+        register(&mut pre, with_threshold(9, 0));
+        pre.validators.get_mut(10).unwrap().withdrawal_credentials =
+            credentials(constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX, 10);
+        register(&mut pre, with_threshold(10, 0));
+        register(&mut pre, with_threshold(11, 9_000));
+        register(&mut pre, with_threshold(12, 16));
+        register(&mut pre, with_threshold(13, 8_192));
+        register(&mut pre, with_threshold(14, 32));
+        set_balance(&mut pre, 15, 64 * ETH);
+        register(&mut pre, with_threshold(15, 40));
+        let post = upgraded(&pre);
+
+        let threshold = |index: usize| post.validators.get(index).unwrap().max_effective_balance();
+        assert_eq!(threshold(8), 100 * ETH);
+        assert_eq!(threshold(9), preset::MAX_EFFECTIVE_BALANCE_ELECTRA);
+        assert_eq!(threshold(10), preset::MIN_ACTIVATION_BALANCE);
+        assert_eq!(threshold(11), preset::MAX_EFFECTIVE_BALANCE_ELECTRA);
+        assert_eq!(threshold(12), preset::MAX_EFFECTIVE_BALANCE_ELECTRA);
+        assert_eq!(threshold(13), preset::MAX_EFFECTIVE_BALANCE_IZAR);
+        assert_eq!(threshold(14), preset::MIN_ACTIVATION_BALANCE);
+        assert_eq!(threshold(15), 64 * ETH, "raised to the effective balance");
+        // Validator 0 registered with BLS credentials.
+        assert_eq!(threshold(0), preset::MIN_ACTIVATION_BALANCE);
+
+        for index in [0, 8, 10] {
+            let validator = post.validators.get(index).unwrap();
+            assert_eq!(validator.version(), constants::VALIDATOR_RECORD_VERSION);
+            assert_eq!(
+                validator.record().withdrawal_credentials,
+                pq::NO_WITHDRAWAL_CREDENTIALS
+            );
+            let expected = if index == 0 {
+                ExecutionAddress::ZERO
+            } else {
+                ExecutionAddress::repeat_byte(index as u8)
+            };
+            assert_eq!(validator.execution_address(), expected, "{index}");
+        }
+        for index in 8..=15 {
+            assert_eq!(
+                post.validators.get(index).unwrap().pubkey().0,
+                pq_data(index)[..40]
+            );
+        }
+    }
+
+    /// A registered consolidation into a validator registered for itself
+    /// moves as much of the source's balance as fits below the target's sweep
+    /// threshold, fixed before any consolidation, with no churn: all of it
+    /// into a compounding target, part of it into one that registered a
+    /// lower threshold, and none into a `0x01` target already at its 32 ETH.
+    /// The target's effective balance counts what it received at once; the
+    /// source's falls to what it has left, and the source, holding no
+    /// registration for itself, exits as an unregistered validator does.
+    #[test]
+    fn a_consolidation_moves_balance_up_to_the_targets_threshold_without_churn() {
+        let mut pre = izar_case();
+        // Into a target with `0x01` credentials, whose threshold is 32 ETH.
+        pre.validators.get_mut(17).unwrap().withdrawal_credentials =
+            credentials(constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX, 17);
+        register(&mut pre, consolidation(16, 17));
+        // Into a compounding one.
+        register(&mut pre, consolidation(18, 19));
+        // Into one that registered a 40 ETH threshold.
+        register(&mut pre, with_threshold(21, 40));
+        register(&mut pre, consolidation(20, 21));
+        let post = upgraded(&pre);
+
+        let balance = |index: usize| *post.balances.get(index).unwrap();
+        let record = |index: usize| post.validators.get(index).unwrap().record().clone();
+        let threshold = |index: usize| post.validators.get(index).unwrap().max_effective_balance();
+        let delay = pq_config().unregistered_validator_withdrawability_delay.0;
+        for (source, target, moved, target_threshold) in [
+            (16, 17, 0, preset::MIN_ACTIVATION_BALANCE),
+            (18, 19, 32 * ETH, preset::MAX_EFFECTIVE_BALANCE_ELECTRA),
+            (20, 21, 8 * ETH, 40 * ETH),
+        ] {
+            assert_eq!(balance(target), 32 * ETH + moved, "{target}");
+            assert_eq!(balance(source), 32 * ETH - moved, "{source}");
+            assert_eq!(record(target).effective_balance, 32 * ETH + moved);
+            assert_eq!(threshold(target), target_threshold, "{target}");
+            assert_eq!(
+                post.validators.get(target).unwrap().pubkey().0,
+                pq_data(target)[..40]
+            );
+            assert_eq!(record(target).exit_epoch, constants::FAR_FUTURE_EPOCH);
+
+            assert_exited_unregistered(&pre, &post, source);
+            assert_eq!(record(source).effective_balance, 32 * ETH - moved);
+            assert_eq!(record(source).withdrawable_epoch, FORK_EPOCH + delay);
+        }
+
+        // No churn consumed.
+        assert_eq!(
+            post.consolidation_balance_to_consume,
+            pre.consolidation_balance_to_consume
+        );
+        assert_eq!(
+            post.earliest_consolidation_epoch,
+            pre.earliest_consolidation_epoch
+        );
+        assert_eq!(post.exit_balance_to_consume, pre.exit_balance_to_consume);
+        assert_eq!(post.earliest_exit_epoch, pre.earliest_exit_epoch);
+    }
+
+    /// Registered consolidations into one target apply in the registration
+    /// list's order, whatever slots they were written at, each moving what
+    /// still fits below the target's threshold: one source moves all, the next
+    /// part of its balance, the last nothing. A source that has not activated,
+    /// is slashed, or whose latest write is not finalized is skipped, though
+    /// it would come first; one that activates at the upgrade epoch is not.
+    #[test]
+    fn registered_consolidations_fill_a_target_in_registration_order() {
+        let mut pre = izar_case();
+        let finalized_slot = compute_start_slot_at_epoch(FORK_EPOCH);
+        set_balance(&mut pre, 20, 8_000 * ETH);
+        register(&mut pre, with_threshold(20, 8_192));
+        set_balance(&mut pre, 21, 100 * ETH);
+        set_balance(&mut pre, 22, 100 * ETH);
+        set_balance(&mut pre, 23, 93 * ETH);
+        let at = |slot: u64, source: usize| heze::ValidatorPqRegistration {
+            slot,
+            ..consolidation(source, 20)
+        };
+        pre.validators.get_mut(24).unwrap().activation_epoch = FORK_EPOCH + 1;
+        register(&mut pre, at(0, 24));
+        pre.validators.get_mut(25).unwrap().slashed = true;
+        register(&mut pre, at(0, 25));
+        register(&mut pre, at(finalized_slot + 1, 26));
+        pre.validators.get_mut(21).unwrap().activation_epoch = FORK_EPOCH;
+        register(&mut pre, at(finalized_slot, 21));
+        register(&mut pre, at(1, 23));
+        register(&mut pre, at(0, 22));
+        let post = upgraded(&pre);
+
+        let balance = |index: usize| *post.balances.get(index).unwrap();
+        // 8,000 + 100 (21) + 92 of 23's 93 = 8,192 ETH, the threshold.
+        assert_eq!(balance(20), 8_192 * ETH);
+        assert_eq!(
+            [21, 22, 23, 24, 25, 26].map(balance),
+            [0, 100 * ETH, ETH, 32 * ETH, 32 * ETH, 32 * ETH]
+        );
+        let target = post.validators.get(20).unwrap();
+        assert_eq!(
+            target.record().effective_balance,
+            preset::MAX_EFFECTIVE_BALANCE_IZAR
+        );
+        assert_eq!(
+            target.max_effective_balance(),
+            preset::MAX_EFFECTIVE_BALANCE_IZAR
+        );
+        for source in [21, 22, 23, 24, 26] {
+            assert_exited_unregistered(&pre, &post, source);
+        }
+        // The slashed source keeps its epochs.
+        let slashed = post.validators.get(25).unwrap();
+        assert_eq!(slashed.record().exit_epoch, constants::FAR_FUTURE_EPOCH);
+    }
+
+    /// Only a consolidation into a validator registered for itself and not
+    /// exiting applies: of `A -> B -> C`, `B -> C` does, and `A` exits with its
+    /// balance; one into an unregistered validator, or into one that started
+    /// exiting after the consolidation was recorded, does not, although the
+    /// latter keeps its registration. Nor does one from a source that started
+    /// exiting.
+    #[test]
+    fn a_registered_consolidation_needs_a_registered_target_and_neither_exiting() {
+        let mut pre = izar_case();
+        register(&mut pre, consolidation(26, 25));
+        register(&mut pre, consolidation(25, 24));
+        // Into validator 1, which never registered.
+        register(&mut pre, consolidation(27, 1));
+        // Into validator 28, which then starts exiting.
+        register(&mut pre, consolidation(29, 28));
+        // From validator 30, which then starts exiting.
+        register(&mut pre, consolidation(30, 23));
+        let mut state = BeaconState::Heze(pre);
+        for exiting in [28, 30] {
+            crate::beacon::helpers::electra::initiate_validator_exit(
+                &mut state,
+                exiting,
+                &pq_config(),
+                None,
+            )
+            .unwrap();
+        }
+        let BeaconState::Heze(pre) = state else {
+            unreachable!("still heze")
+        };
+        let post = upgraded(&pre);
+
+        let balance = |index: usize| *post.balances.get(index).unwrap();
+        assert_eq!(balance(24), 64 * ETH);
+        assert_eq!(balance(25), 0);
+        for kept in [23, 26, 27, 28, 29, 30] {
+            assert_eq!(balance(kept), 32 * ETH, "{kept}");
+        }
+        for exited in [25, 26, 27, 29, 30] {
+            assert_exited_unregistered(&pre, &post, exited);
+        }
+        for registered in [23, 24, 28] {
+            assert_registered(&post, registered);
+        }
+    }
+
+    /// An exit alone does not change the key the upgrade gives a validator: an
+    /// exiting one with a finalized registration takes its registered keys and
+    /// threshold, and keeps its exit and withdrawable epochs. One whose latest
+    /// write is not finalized is a legacy validator, exiting or not.
+    #[test]
+    fn an_exiting_validator_keeps_its_finalized_registration() {
+        let mut pre = izar_case();
+        register(&mut pre, with_threshold(8, 100));
+        register(
+            &mut pre,
+            registration(9, compute_start_slot_at_epoch(FORK_EPOCH) + 1),
+        );
+        for index in [8, 9] {
+            let validator = pre.validators.get_mut(index).unwrap();
+            validator.exit_epoch = FORK_EPOCH + 3;
+            validator.withdrawable_epoch = FORK_EPOCH + 7;
+        }
+        let post = upgraded(&pre);
+
+        assert_registered(&post, 8);
+        let validator = post.validators.get(8).unwrap();
+        assert_eq!(validator.max_effective_balance(), 100 * ETH);
+        assert_eq!(validator.record().exit_epoch, FORK_EPOCH + 3);
+        assert_eq!(validator.record().withdrawable_epoch, FORK_EPOCH + 7);
+        assert_exited_unregistered(&pre, &post, 9);
+    }
+
+    /// Pending consolidations apply at the upgrade when their target is
+    /// registered for itself and not exiting and their source is not slashed,
+    /// though their source is exiting. The queue is cleared whatever became of
+    /// each: applied, moving nothing or a part, or refused. A source with a
+    /// registration for itself keeps its keys and its own exit.
+    #[test]
+    fn pending_consolidations_apply_at_the_upgrade_and_none_stays_queued() {
+        let mut pre = izar_case();
+        for source in [8, 10, 11, 14, 16, 18] {
+            let validator = pre.validators.get_mut(source).unwrap();
+            validator.exit_epoch = FORK_EPOCH + 1;
+            validator.withdrawable_epoch = FORK_EPOCH + 5;
+        }
+        pre.validators.get_mut(11).unwrap().slashed = true;
+        // Validator 15's `0x01` credentials make its threshold 32 ETH.
+        pre.validators.get_mut(15).unwrap().withdrawal_credentials =
+            credentials(constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX, 15);
+        register(&mut pre, with_threshold(17, 40));
+        pre.validators.get_mut(19).unwrap().exit_epoch = FORK_EPOCH + 1;
+        pending_consolidations(
+            &mut pre,
+            &[(8, 9), (10, 1), (11, 9), (14, 15), (16, 17), (18, 19)],
+        );
+        let post = upgraded(&pre);
+
+        let balance = |index: usize| *post.balances.get(index).unwrap() / ETH;
+        assert_eq!([8, 9].map(balance), [0, 64], "applied");
+        assert_eq!([10, 1].map(balance), [32, 32], "a legacy target");
+        assert_eq!(balance(11), 32, "a slashed source");
+        assert_eq!([14, 15].map(balance), [32, 32], "a full target");
+        assert_eq!([16, 17].map(balance), [24, 40], "in part");
+        assert_eq!([18, 19].map(balance), [32, 32], "an exiting target");
+        assert!(post.pending_consolidations.is_empty());
+        let effective = |index: usize| {
+            let validator = post.validators.get(index).unwrap();
+            validator.record().effective_balance / ETH
+        };
+        assert_eq!([8, 9, 16, 17].map(effective), [0, 64, 24, 40]);
+
+        for source in [8, 10, 11, 14, 16, 18] {
+            assert_registered(&post, source);
+            let record = post.validators.get(source).unwrap().record();
+            assert_eq!(record.exit_epoch, FORK_EPOCH + 1, "{source}");
+            assert_eq!(record.withdrawable_epoch, FORK_EPOCH + 5, "{source}");
+        }
+    }
+
+    /// Pending consolidations take a target's capacity before registered ones,
+    /// and among themselves in queue order.
+    #[test]
+    fn pending_consolidations_fill_a_target_before_registered_ones() {
+        let mut pre = izar_case();
+        register(&mut pre, with_threshold(20, 80));
+        register(&mut pre, consolidation(21, 20));
+        pending_consolidations(&mut pre, &[(23, 20), (22, 20)]);
+        let post = upgraded(&pre);
+
+        let balance = |index: usize| *post.balances.get(index).unwrap() / ETH;
+        assert_eq!([20, 21, 22, 23].map(balance), [80, 32, 16, 0]);
+    }
+
+    /// A consolidation leaves the source what its pending partial withdrawals
+    /// had claimed, each of them summed, and moves nothing once they claim it
+    /// all. The upgrade then discards the pending partial withdrawals of
+    /// legacy validators and keeps registered ones', in order.
+    #[test]
+    fn pending_partial_withdrawals_are_excluded_from_consolidations() {
+        let mut pre = izar_case();
+        register(&mut pre, consolidation(8, 9));
+        register(&mut pre, consolidation(10, 9));
+        // A registered source, through a pending consolidation.
+        pending_consolidations(&mut pre, &[(11, 9)]);
+        let kept = [
+            partial_withdrawal(12, ETH),
+            partial_withdrawal(11, 5 * ETH),
+            partial_withdrawal(12, 3 * ETH),
+        ];
+        pre.pending_partial_withdrawals = vec![
+            partial_withdrawal(8, 2 * ETH),
+            kept[0].clone(),
+            partial_withdrawal(8, 4 * ETH),
+            kept[1].clone(),
+            partial_withdrawal(10, 40 * ETH),
+            partial_withdrawal(1, ETH),
+            kept[2].clone(),
+        ]
+        .into();
+        let post = upgraded(&pre);
+
+        let balance = |index: usize| *post.balances.get(index).unwrap() / ETH;
+        assert_eq!([8, 10, 11].map(balance), [6, 32, 5]);
+        assert_eq!(balance(9), 32 + 26 + 27);
+        let withdrawals: Vec<electra::PendingPartialWithdrawal> =
+            post.pending_partial_withdrawals.iter().cloned().collect();
+        assert_eq!(withdrawals, kept);
+    }
+
+    /// When a legacy validator exits and becomes withdrawable, for each state
+    /// it can be in before the upgrade.
+    #[test]
+    fn legacy_validators_exit_at_the_upgrade_after_the_full_delay() {
+        const FAR: u64 = constants::FAR_FUTURE_EPOCH;
+        let delayed = FORK_EPOCH + pq_config().unregistered_validator_withdrawability_delay.0;
+        // (exit, withdrawable, slashed) before, (exit, withdrawable) after.
+        let cases = [
+            ((FAR, FAR, false), (FORK_EPOCH, delayed), "not exiting"),
+            (
+                (FORK_EPOCH + 3, FORK_EPOCH + 7, false),
+                (FORK_EPOCH, delayed),
+                "a later exit is brought forward, a sooner withdrawal delayed",
+            ),
+            (
+                (FORK_EPOCH + 3, delayed + 1, false),
+                (FORK_EPOCH, delayed + 1),
+                "a later withdrawal is kept",
+            ),
+            (
+                (FORK_EPOCH - 1, FORK_EPOCH + 1, false),
+                (FORK_EPOCH - 1, delayed),
+                "already exited, not yet withdrawable",
+            ),
+            (
+                (0, FORK_EPOCH, false),
+                (0, delayed),
+                "withdrawable at the upgrade epoch",
+            ),
+            (
+                (0, FORK_EPOCH - 1, false),
+                (0, FORK_EPOCH - 1),
+                "already withdrawable",
+            ),
+            (
+                (FORK_EPOCH + 3, FORK_EPOCH + 7, true),
+                (FORK_EPOCH + 3, FORK_EPOCH + 7),
+                "slashed",
+            ),
+        ];
+        let mut pre = izar_case();
+        for (offset, ((exit, withdrawable, slashed), _, _)) in cases.iter().enumerate() {
+            unregister(&mut pre, 8 + offset);
+            let validator = pre.validators.get_mut(8 + offset).unwrap();
+            validator.exit_epoch = *exit;
+            validator.withdrawable_epoch = *withdrawable;
+            validator.slashed = *slashed;
+        }
+        let post = upgraded(&pre);
+        for (offset, (_, expected, case)) in cases.iter().enumerate() {
+            let record = post.validators.get(8 + offset).unwrap().record();
+            assert_eq!(
+                (record.exit_epoch, record.withdrawable_epoch),
+                *expected,
+                "{case}"
+            );
+        }
+        // The exits consume no churn.
+        assert_eq!(post.exit_balance_to_consume, pre.exit_balance_to_consume);
+        assert_eq!(post.earliest_exit_epoch, pre.earliest_exit_epoch);
+    }
+
+    /// Effective balances follow the moved balances through the hysteresis
+    /// band: a target that gained less than it leaves its effective balance
+    /// alone, one that gained more is raised, up to its threshold.
+    #[test]
+    fn effective_balances_follow_consolidations_through_the_hysteresis_band() {
+        let mut pre = izar_case();
+        for (source, target, unlocked) in [(8, 9, ETH), (10, 11, 2 * ETH)] {
+            register(&mut pre, consolidation(source, target));
+            // Everything but `unlocked` is claimed by a partial withdrawal.
+            pre.pending_partial_withdrawals
+                .push(partial_withdrawal(source, 32 * ETH - unlocked));
+        }
+        let post = upgraded(&pre);
+        let of = |index: usize| {
+            (
+                *post.balances.get(index).unwrap() / ETH,
+                post.validators
+                    .get(index)
+                    .unwrap()
+                    .record()
+                    .effective_balance
+                    / ETH,
+            )
+        };
+        assert_eq!(of(9), (33, 32), "inside the band");
+        assert_eq!(of(11), (34, 34), "past it");
+    }
+
+    /// A builder entry inherits the registration made under its BLS key before
+    /// it existed, and an unregistered builder's payment is paid out from the
+    /// quorum of the state before the upgrade up, although the consolidations
+    /// and the exits move the total active balance.
+    #[test]
+    fn builders_inherit_registrations_and_payments_use_the_quorum_before_the_upgrade() {
+        let mut pre = izar_case();
+        pre.builders.get_mut(2).unwrap().deposit_epoch = FORK_EPOCH - 1;
+        pre.builder_pq_registrations.get_mut(1).unwrap().slot = 0;
+        // Consolidating balance no effective balance counted raises the total.
+        register(&mut pre, consolidation(8, 9));
+        *pre.balances.get_mut(8).unwrap() = 1_000 * ETH;
+        let quorum = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(
+            &BeaconState::Heze(pre.clone()),
+        )
+        .unwrap();
+        pre.builder_pending_payments[1].weight = quorum;
+        pre.builder_pending_payments[2].weight = quorum - 1;
+        // An exiting builder counts as unregistered.
+        pre.builder_pending_payments[3] = gloas::BuilderPendingPayment {
+            weight: quorum,
+            withdrawal: gloas::BuilderPendingWithdrawal {
+                amount: 5,
+                builder_index: 3,
+                ..Default::default()
+            },
+            proposer_index: 0,
+        };
+        let post = upgraded(&pre);
+
+        assert_eq!(post.builders.records()[2].pubkey.0, [0xe2; 40]);
+        let paid: Vec<(u64, u64)> = post
+            .builder_pending_withdrawals
+            .iter()
+            .map(|withdrawal| (withdrawal.builder_index, withdrawal.amount))
+            .collect();
+        assert_eq!(paid, [(1, 3), (3, 5)]);
+        assert_eq!(post.builder_pending_payments[3], Default::default());
+        let after = crate::beacon::helpers::gloas::get_builder_payment_quorum_threshold(
+            &BeaconState::Pq(post),
+        )
+        .unwrap();
+        assert_ne!(after, quorum, "the upgrade must move the quorum");
+    }
+
+    /// An index out of the registry, in a registration or a queue, fails the
+    /// upgrade rather than panicking or being skipped.
+    #[test]
+    fn an_unknown_validator_index_fails_the_upgrade() {
+        let unknown = 10_000;
+        let cases: [fn(&mut heze::BeaconState, usize); 5] = [
+            |pre, unknown| register(pre, registration(unknown, 0)),
+            |pre, unknown| register(pre, consolidation(unknown, 9)),
+            |pre, unknown| register(pre, consolidation(8, unknown)),
+            |pre, unknown| pending_consolidations(pre, &[(8, unknown as u64)]),
+            |pre, unknown| {
+                pre.pending_partial_withdrawals = vec![partial_withdrawal(unknown, ETH)].into()
+            },
+        ];
+        for (case, corrupt) in cases.iter().enumerate() {
+            let mut pre = izar_case();
+            corrupt(&mut pre, unknown);
+            assert!(
+                matches!(
+                    upgrade_to_pq(&BeaconState::Heze(pre), &pq_config()),
+                    Err(Error::UnknownValidator(index)) if index == unknown as u64
+                ),
+                "case {case}"
+            );
         }
     }
 
@@ -2497,9 +3339,8 @@ mod tests {
     }
 
     /// The first PQ block on a full heze parent verifies the parent's requests
-    /// against heze's container, the one its bid committed to; heze's
-    /// registration requests are not processed, and a preregistration or exit
-    /// request, which heze had no field for, is refused.
+    /// against its bid like any other parent's, and heze's registration requests
+    /// are not processed.
     #[test]
     fn the_first_pq_block_takes_a_full_heze_parents_requests() {
         let config = pq_config();
@@ -2510,7 +3351,9 @@ mod tests {
                 source_address: ExecutionAddress::repeat_byte(1),
                 validator_pubkey: BlsPubkey([0x99; 48]),
                 pq_data: pq_data(9),
-            });
+                sweep_threshold: 0,
+            })
+            .unwrap();
         let mut pre = heze_before_the_upgrade(FORK_EPOCH);
         let block_hash = ExecutionBlockHash::repeat_byte(0x5f);
         pre.latest_execution_payload_bid = gloas::ExecutionPayloadBid {
@@ -2542,7 +3385,7 @@ mod tests {
             .map(|()| state)
         };
 
-        let applied = process(pq::ExecutionRequests::from(requests.clone())).unwrap();
+        let applied = process(requests).unwrap();
         let BeaconState::Pq(inner) = &applied else {
             panic!("a PQ state")
         };
@@ -2554,20 +3397,10 @@ mod tests {
             before.validators.clone()
         });
 
-        let mut with_exit = pq::ExecutionRequests::from(requests);
-        with_exit.voluntary_exits.push(pq::VoluntaryExitRequest {
-            pubkey: XmssPubkey([1; 40]),
-        });
-        assert!(matches!(
-            process(with_exit),
-            Err(Error::SpecAssert(
-                "process_parent_execution_payload: len(requests.voluntary_exits) == 0"
-            ))
-        ));
         assert!(matches!(
             process(pq::ExecutionRequests::default()),
             Err(Error::SpecAssert(
-                "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root"
+                "process_parent_execution_payload: hash_tree_root(requests) == parent_bid.execution_requests_root"
             ))
         ));
     }

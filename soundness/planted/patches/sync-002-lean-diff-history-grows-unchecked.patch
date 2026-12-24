@@ -1,0 +1,41 @@
+# Planted bug: a lean diff's slot is taken as it is stored, so one that does not advance underflows and one far ahead asks for an allocation of its size
+# Invariant: SYNC-002
+# Expect: state_diff::tests::reconstruct_bounds_the_history_before_allocating_it
+diff --git a/crates/storage/src/state_diff.rs b/crates/storage/src/state_diff.rs
+index a5059db..64273bd 100644
+--- a/crates/storage/src/state_diff.rs
++++ b/crates/storage/src/state_diff.rs
+@@ -224,33 +224,12 @@ pub(crate) fn reconstruct(
+     };
+     let chain = || hops.iter().chain([&target_hop]);
+
+-    let mut prev_slot = snapshot.slot;
+-    for hop in chain() {
+-        let slot = hop.slot;
+-        if slot <= prev_slot {
+-            return Err(format!(
+-                "a state diff at slot {slot} is based on slot {prev_slot}"
+-            ));
+-        }
+-        prev_slot = slot;
+-    }
+-
+     // Replay the appended history: each diff added its base (parent) block root,
+     // then one zero per slot skipped before it. Both are recovered from base_root
+     // and the slots, so no hbh is stored in the diff. That is one entry per slot
+     // past the snapshot's, so the target's slot gives the length it ends at.
+     let mut hbh: Vec<H256> = snapshot.historical_block_hashes.into_inner();
+     let snapshot_len = hbh.len();
+-    usize::try_from(target.slot - snapshot.slot)
+-        .ok()
+-        .and_then(|gap| snapshot_len.checked_add(gap))
+-        .filter(|len| *len <= HISTORICAL_ROOTS_LIMIT)
+-        .ok_or_else(|| {
+-            format!(
+-                "state diffs from slot {} to {} take the history past its limit",
+-                snapshot.slot, target.slot
+-            )
+-        })?;
+     for hop in chain() {
+         hbh.push(hop.base_root);
+         let gap = (hop.slot - snapshot.slot) as usize;

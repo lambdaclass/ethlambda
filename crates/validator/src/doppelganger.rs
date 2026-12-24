@@ -737,6 +737,7 @@ mod tests {
             pubkey: pubkey(byte),
             status: status.to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         }
     }
 
@@ -926,6 +927,7 @@ mod tests {
                 pubkey: pubkey(byte),
                 status: "active_ongoing".to_string(),
                 slashed: false,
+                withdrawal_prefix: None,
             })
             .collect();
         node
@@ -952,6 +954,7 @@ mod tests {
             pubkey: xmss,
             status: "active_ongoing".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         });
         let store = store_holding(&[1]);
         let doppelganger = Doppelganger::new();

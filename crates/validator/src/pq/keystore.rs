@@ -126,7 +126,7 @@ impl Erc8519Keystore {
             LEANVM_0_23_PUBKEY_BYTES => {
                 return Err(refuse(
                     "its pubkey is 32 bytes, a key of leanVM 0.23; this client signs with the \
-                     40-byte keys of leanVM 0.24: make the keys again with a current pq-keys"
+                     40-byte keys of leanVM 0.26: make the keys again with a current pq-keys"
                         .to_string(),
                 ));
             }
@@ -382,7 +382,7 @@ mod tests {
     const IV: &str = "264daa3f303d7259501c93d997d84fe6";
     const SECRET: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
     const PUBKEY: &str =
-        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
+        "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58";
     const PATH: &str = "m/5326/3600/1/0/0";
 
     fn bytes(text: &str) -> Vec<u8> {

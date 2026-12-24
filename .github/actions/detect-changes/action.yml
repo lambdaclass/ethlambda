@@ -36,9 +36,10 @@ runs:
         # Nothing on this list is read by a build or a test: no crate
         # `include_str!`s a Markdown file, and `docs/`, `theme/` and
         # `book.toml` are the mdBook site, which `pr-main_mdbook.yml` builds.
-        # That is an invariant the code has to keep (CLAUDE.md, "Docs-only
-        # changes skip CI"): a crate that starts reading one of these paths,
-        # e.g. `#![doc = include_str!("../README.md")]`, must take it off.
+        # That is an invariant the code has to keep (docs/development.md,
+        # "Docs-only changes skip CI"): a crate that starts reading one of
+        # these paths, e.g. `#![doc = include_str!("../README.md")]`, must take
+        # it off.
         # `make inert-paths-check`, in Lint, catches the `include_str!` and
         # `include_bytes!` cases; keep its pattern in step with this list.
         filters: |
@@ -49,7 +50,7 @@ runs:
             - 'theme/**'
             - 'book.toml'
             - '**/*.md'
-            - 'LICENSE'
+            - 'LICENSE-*'
             - '**/.gitignore'
             - '.claude/**'
 

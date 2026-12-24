@@ -124,9 +124,9 @@ from a normal build.
 | `--supernode` | off | Custody every custody group (`NUMBER_OF_CUSTODY_GROUPS`, 128): subscribe to all 128 `data_column_sidecar` subnets, advertise `cgc=128`, store and serve every column, and rebuild a block's missing columns from half of them (see [beacon_wire.md](./beacon_wire.md#data-column-sidecars)). The same as `--custody-group-count 128`, and refused together with it. A node at 128 groups reconstructs whichever way it got there |
 | `--execution-endpoint` | none | Base URL of the execution client's Engine API endpoint, e.g. `http://127.0.0.1:8551`. Must be given together with `--execution-jwt-secret` |
 | `--execution-jwt-secret` | none | File holding the 32-byte hex JWT secret shared with the execution client |
-| `--ethrex.*` | see [Embedded ethrex](./ethrex.md#flags) | Only in a build with the `include-ethrex` feature: configure the ethrex that build runs in-process when `--execution-endpoint` is not given (data directory, network, sync mode, devp2p ports and bootnodes, the optional execution JSON-RPC and metrics servers), and are refused together with it |
 | `--safe-slots-to-import-optimistically` | the specification's own value | How far behind the wall clock a block must be before it may be imported optimistically on age alone |
 | `--always-prepare-payload` | off | Publish the `payload_attributes` event for every slot, not only for proposers a validator client registered through `prepare_beacon_proposer`. For an external block builder reading this node's event stream (ethereum-package's buildoor). With `--execution-endpoint` it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer's signed preferences on gloas, else `--fallback-fee-recipient`, else the zero address. Lighthouse's flag of the same name |
+| `--disable-eip-8560` | off (EIP-8560 enforced) | Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from the network's `ATTESTER_SLASHINGS_DISABLED_EPOCH` until `IZAR_FORK_EPOCH` (Izar allows attester slashings again): a block carrying an attester slashing fails import, is REJECTed on `beacon_block` gossip and refused by `POST /eth/v2/beacon/blocks`; produced blocks carry none; `attester_slashing` gossip is IGNOREd and not relayed; and `POST /eth/v2/beacon/pool/attester_slashings` answers `400`. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled) |
 | `--fallback-fee-recipient` | none | Execution address (20 bytes of hex, `0x` optional) a locally built payload pays when no validator client named a fee recipient for the proposer through `prepare_beacon_proposer` or a builder registration (and, on gloas, no signed proposer preferences name one). Without it such a payload pays the zero address and its fees are lost. The zero address itself is accepted but reported at error at startup, since a proposal that falls back to it logs only at debug. It does not register the proposer: `payload_attributes` events still need `prepare_beacon_proposer` or `--always-prepare-payload`. Lighthouse's beacon-node `--suggested-fee-recipient` |
 | `--builder` | none | Base URL of a builder API endpoint, normally MEV-Boost (e.g. `http://127.0.0.1:18550`). Without it every block is built locally |
 | `--builder-header-timeout` | `1000` | Milliseconds block production waits for the builder's bid; also sent to the builder as `X-Timeout-Ms`. Requires `--builder` |
@@ -181,17 +181,13 @@ already holds: `MetaData`'s `custody_group_count` rises (under a new sequence
 number) as far as the startup count's sampling size, which at the default is
 the 8 groups one attached validator requires. A requirement past that is
 recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR's `cgc` keeps its startup value until a restart: the fork digest's
-`eth2` entry is republished at each boundary, but nothing writes `cgc` into the
-served record yet.
+it. The ENR's `cgc` follows `MetaData`'s count as soon as it rises, in a
+record re-signed once per raise and saved in the data directory.
 
-With neither execution flag, what happens depends on the build. A build with
-the `include-ethrex` feature starts its embedded ethrex and validates payloads
-through it (see [Embedded ethrex](./ethrex.md)). Any other build contacts no
-execution client and imports blocks without validating their payloads, which is
-what it did before those flags existed. It then answers `attestation_data`,
-`aggregate_attestation` and block production with `503`, so a validator
-client cannot use it. Supplying one without the other is refused at startup: an
+With neither execution flag, the follower contacts no execution client and
+imports blocks without validating their payloads, which it logs as a warning at
+startup. It then answers `attestation_data`, `aggregate_attestation` and block
+production with `503`, so a validator client cannot use it. Supplying one without the other is refused at startup: an
 Engine API endpoint always requires authentication. See
 [the execution layer pairing](./beacon_engine.md) for what each verdict does and
 for the limitations that go with the retry ladder.
@@ -210,21 +206,24 @@ come from the resolved network:
 
 | `--network` | genesis values | config | bootnodes |
 |---|---|---|---|
-| `mainnet` (default), `sepolia`, `hoodi`, `plataberget` | two constants in `network::built_in`; no genesis state is carried (a built-in network never anchors at genesis, and the states run from 5 MB to 150 MB) | `bin/ethlambda/assets/<name>/config.yaml`, byte for byte from `eth-clients/<name>` (Platåberget: `ethpandaops/glamsterdam-devnets`' `network-configs/devnet-8`) | `bin/ethlambda/assets/<name>/bootstrap_nodes.yaml`, from the same repo |
+| `mainnet` (default), `sepolia`, `hoodi`, `plataberget` | two constants in `network::built_in`; no genesis state is carried (a built-in network never anchors at genesis, and the states run from 5 MB to 150 MB) | `bin/ethlambda/assets/<name>/config.yaml`, byte for byte from `eth-clients/<name>` (mainnet: eth-clients/mainnet#20, which schedules gloas; Platåberget: `ethpandaops/glamsterdam-devnets`' `network-configs/devnet-8`) | `bin/ethlambda/assets/<name>/bootstrap_nodes.yaml`, from the same repo |
 | a directory | read off the directory's own `genesis.ssz` | the directory's `config.yaml` | the directory's `bootstrap_nodes.yaml`/`.txt` |
 
 The genesis constants are checked twice at runtime: checkpoint sync verifies the
 downloaded anchor state against both, and a resumed data directory is checked
 the same way, so a wrong constant fails at startup rather than following the
-wrong chain.
+wrong chain. How they are pinned offline too, and the rest of what resolving a
+network involves, is under [Built-in networks](#built-in-networks) below.
 
 `beacon` therefore takes no genesis config, validator registry, or bootnode file
 of its own the way `node` does: those are read off the resolved network instead
 of being separate operator input, and `beacon`'s `--bootnodes` only adds entries
 to the network's list (see [Bootnodes on `beacon`](#bootnodes-on-beacon)). A
 `config.yaml` (a directory's, or a built-in network's embedded one) is read
-permissively: absent keys fall back to mainnet's values,
-numbers are accepted quoted or bare, and unrecognised keys (on a current
+permissively: absent keys fall back to mainnet's values, except
+`GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to unscheduled
+and empty (a file that names no gloas has not scheduled it, whatever mainnet
+has), numbers are accepted quoted or bare, and unrecognised keys (on a current
 config, EIP-7805's inclusion-list values, which no fork this build models
 carries) are dropped with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
@@ -233,8 +232,9 @@ the preset its beacon node's `/eth/v1/config/spec` reports. With its optional
 `--network`, resolving the network selects that network's `PRESET_BASE`
 first, and only a node reporting the same preset can be the one the client
 adopts it from (see [the chain check](#several-beacon-nodes-the-chain-check)).
-Sepolia's config schedules gloas, which this build follows, so
-it parses and runs like any other fork. A scheduled fork the build claims but
+Every built-in network's config schedules gloas (mainnet's at epoch 505600,
+January 26, 2027, 14:40:23 UTC), which this build follows, so it parses and
+runs like any other fork. A scheduled fork the build claims but
 does not follow gets a separate, explicit warning at startup, since the chain
 follower would stop tracking the chain there regardless of what parsed
 cleanly; none exists today. The keys this
@@ -270,6 +270,105 @@ either way, the same way `node`'s does.
 site serves both chains, but it picks the router by the store's chain, so a
 `beacon` run serves the Beacon API under `/eth/v1` and `/eth/v2` and answers a
 `/lean/v0/...` path with a 404. See [`rpc.md`](./rpc.md).
+
+### Built-in networks
+
+`--network` is resolved into a `NetworkSource` (`bin/ethlambda/src/network/`)
+before anything else reads the chain. Every built-in network is a
+`network::built_in::EmbeddedChain`: its publisher's `config.yaml` and
+`bootstrap_nodes.yaml`, copied byte for byte into `bin/ethlambda/assets/<name>/`
+(the chain's `eth-clients` repository; Platåberget's from
+`ethpandaops/glamsterdam-devnets`' `network-configs/devnet-8`), plus its
+`genesis_time` and `genesis_validators_root` as two constants. The files go
+through the same `ConfigFile::parse` and bootnode reader a loaded directory's
+do, so refreshing a chain is a file copy that diffs against upstream. No
+genesis state is embedded: a built-in network never anchors at genesis, so the
+state would only ever be read for those two values.
+
+The constants are pinned offline as well as at runtime:
+
+- Mainnet's are checked against eth-clients' own `genesis.ssz`, carried as a
+  test fixture only (`bin/ethlambda/tests/fixtures/networks/mainnet/genesis.ssz`).
+  `beacon::tests::the_fixture_state_is_eth_clients_file` pins that file's
+  SHA-256, so the fixture cannot be replaced by another chain's state without
+  a test failing.
+- Sepolia's, Hoodi's and Platåberget's states are not carried even as
+  fixtures. `the_genesis_roots_reproduce_published_digests` (in
+  `network/built_in.rs`) pins their roots against fork digests other clients
+  computed: the `eth2` entries of bootnode ENRs in each network's own
+  `bootstrap_nodes.yaml`, or an earlier revision of it. A digest mixes the fork
+  version with the root, so a wrong root or a wrong fork version fails there.
+- `beacon::tests::the_built_in_network_derives_what_it_always_did` pins the
+  parsed mainnet `config.yaml` to `Config::mainnet()`, and its genesis values
+  to the fixture's, so the embedded file and the Rust constant cannot drift
+  apart.
+
+`CONFIG_NAME` is the one value a built-in network takes from `--network`
+rather than from its file: `BuiltInNetwork::resolve` sets it to the network's
+`--network` name. Platåberget's file says `CONFIG_NAME: 'testnet'`, a
+placeholder ethpandaops devnets carry for Prysm, so without this a node told
+`--network plataberget` would log and report `testnet`; the `eth-clients`
+files already carry their own names. Platåberget (the Glamsterdam testnet) is
+also past its `GLOAS_FORK_EPOCH`, so its checkpoint anchor is a gloas state,
+which starts with no payload known (see
+[the gloas anchor](checkpoint_sync.md#gloas-anchor-the-payload-envelope-beacon-only)).
+
+The two checks every `config.yaml` goes through as soon as it parses (above),
+built-in or loaded, are `select_preset` and `check_constants`, in
+`bin/ethlambda/src/network/mod.rs`:
+
+- `select_preset` makes `PRESET_BASE` the process's preset (`Preset::select`).
+  Besides a missing or unknown value, it refuses a preset other than the one
+  already in force, selected earlier or frozen by a read of a preset value;
+  that is a startup-ordering bug, not a configuration error, since nothing on
+  the startup path may read a preset value before this call.
+- `check_constants` reports every mismatched key in one error, so an operator
+  fixes them in one pass. `Config` carries these keys so that
+  `/eth/v1/config/spec` can report them, but the networking and custody code reads
+  the constants, some of which size a type (the `attnets` bitfield). A new
+  compile-time constant standing in for a `config.yaml` key needs a line in
+  `check_constants`, or the endpoint can report a value the node does not run
+  on.
+
+Every built-in network declares `PRESET_BASE: mainnet`, so every one runs the
+mainnet preset. A minimal-preset network (an ethereum-package devnet with
+`preset: minimal`) is always a loaded directory, and runs on the same binary
+and image.
+
+`ForkName::is_followed` is the one place that says which forks the node
+follows. The two guards built on it are inert while every fork `ForkName`
+models is followed, as today, gloas included: they stand for the next fork the
+node cannot follow. `network::warn_if_unfollowed_fork_scheduled`, run by
+`BuiltInNetwork::resolve` and by a loaded `NetworkDir` alike, is the startup
+warning about a scheduled fork the build claims but does not follow (above),
+and `refuse_unfollowable_fork` in `main.rs` refuses an anchor at such a fork
+with `UnsupportedFork` (see
+[Verification Checks](checkpoint_sync.md#verification-checks)). A fork the
+build does not model at all never reaches either: its keys are
+dropped by the ignored-keys warning instead.
+
+Three `Config` keys, `GAS_LIMIT_SCHEDULE` (EIP-8261), `MIN_TRANSACTION_GAS` and
+`ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560), are stored in `Metadata` rows of their own (`CONFIG_ROWS` in
+`crates/storage/src/store.rs`), the pattern for every `Config` key added since
+`DB_VERSION` 7: no version bump, and a beacon directory that predates the key
+resumes, taking the config file's value (`Store::fill_missing_config_keys`)
+instead of failing (see
+[Metadata](data_storage.md#metadata)). `ConfigFile::parse` refuses a
+`GAS_LIMIT_SCHEDULE` the specification forbids (an entry before
+`GLOAS_FORK_EPOCH`, or two at one epoch), one naming a gas limit of zero,
+which no validator could target, and one of more than 32 entries, the most a
+node stores. Each is a startup error; Lighthouse likewise refuses a schedule
+the specification forbids rather than reading it.
+
+The genesis values are built in, rather than fetched from a checkpoint
+provider's `/eth/v1/beacon/genesis` as they once were, because they are
+properties of the chain, not of a provider: fetching them made every `beacon`
+start depend on a provider being reachable. Checkpoint sync is a separate
+concern, needed for the finalized anchor alone, which has no local source.
+Both chains' anchor fetches, with their URL cleaning, base-URL trim and
+first-success fan-out over the URL list, live in
+`bin/ethlambda/src/checkpoint_sync.rs` (see
+[`checkpoint_sync.md`](checkpoint_sync.md)).
 
 ### Bootnodes on `beacon`
 
@@ -336,16 +435,21 @@ them in that directory's `bootstrap_nodes.yaml`.
 It follows the resolved network as a non-validating follower. It anchors a
 RocksDB-backed store at a checkpoint-synced (or resumed) finalized state, joins
 the network's gossip and req/resp, and the chain actor imports blocks from there
-(phase0 through gloas), runs fork choice, and, with `--execution-endpoint`,
+(phase0 through heze, and PQ), runs fork choice, and, with `--execution-endpoint`,
 asks an execution client about payloads. It never proposes or attests. See [`beacon_wire.md`](./beacon_wire.md) for what goes on the wire and
 how to check a run against the live network.
 
 ### One entry point, two chains
 
 Both sub-commands run through `run_node` in `bin/ethlambda/src/main.rs`. Each
-parses into a single `cli::Options`, whose `network` field is `Network::Lean` or
-`Network::Mainnet` and carries that chain's own flags. `run_node` does what is
-not chain-specific, branches once, and shares the shutdown:
+parses into a single `cli::Options { common, network }`, whose `network` field
+is `Network::Lean` (a boxed `LeanOptions`) or `Network::Mainnet { mainnet,
+execution }` (`MainnetOptions`, the flags `beacon` has of its own, plus the
+execution client to validate payloads against), and carries that chain's own
+flags. A flag one chain does not take is therefore unreachable on the other's
+path by construction, rather than an `Option` nobody unwraps. `--network` is
+carried unresolved, so `run_node` is where a bad value is reported. `run_node`
+does what is not chain-specific, branches once, and shares the shutdown:
 
 | step | lean | mainnet |
 |---|---|---|
@@ -364,13 +468,35 @@ not chain-specific, branches once, and shares the shutdown:
 | spawn the chain actor and wire it to P2P | yes | yes: record this start's custody set in the data directory (`StartupCustody::record`), then `BlockChain::spawn_beacon` |
 | ctrl-c or SIGTERM, stop and join the actors | shared | shared |
 
+Two of those orderings are load-bearing. The `HIVE_LEAN_TEST_DRIVER` return
+must stay ahead of everything that loads keys, configs or genesis, which a
+Hive test-driver run does not supply. And `--network` must be resolved before
+`--bootnodes` is read, since `beacon`'s entries are added to the network's own
+list.
+
 `ChainSetup` is what the `match` produces: the wire configuration, the ENR
 entries that describe it, the store the req/resp handlers answer from, the
 node-name roster, and a `ChainActor` saying what to spawn: lean's validator keys
-and `BlockChainConfig`, or beacon's marker. The operator-supplied half of the discv5 configuration (node
+and `BlockChainConfig`, or what `BlockChain::spawn_beacon` needs beyond the
+store (the custody columns, the engine client and the like). The operator-supplied half of the discv5 configuration (node
 key, ports, bootnodes, peer target) is the same on either chain, so it is filled
 in once below the match; everything after it, including the chain actor spawn
 and the shutdown, is shared.
+
+`ChainSetup` is a data bag, not an abstraction. The `match` that fills it stays
+inline in `run_node`, because moving it into a method would relocate the
+branch rather than remove it. Below it there is one `build_swarm`, one
+`P2P::spawn`, one HTTP server (`start_rpc_server` or `start_beacon_rpc_server`,
+picked by `Store::chain()` rather than by the sub-command, so the surface and
+the data behind it cannot disagree), and one chain actor: `ChainActor` selects
+between `BlockChain::spawn` and `BlockChain::spawn_beacon`, never between
+spawning one and not. The `InitP2P`/`InitBlockChain` wiring and
+`wait_for_shutdown` are shared too.
+
+`P2P::spawn` runs before the chain actor is spawned and wired, so gossip that
+arrives in between finds `P2PServer`'s `blockchain` still `None` and is not
+handed to any chain actor: every access to it is conditional (`if let Some`,
+or `let ... else` returning), and the window is a handful of statements.
 
 `beacon::wire_params` reads `genesis_time` and `genesis_validators_root` off
 the resolved network (a built-in network's two constants, or a loaded
@@ -381,7 +507,10 @@ digest. It builds nothing: one `build_swarm` serves both chains, dispatching on
 the `WireConfig` variant for the topics, the req/resp protocol set, the
 gossipsub `seen_ttl`, the identify version and the connection limits.
 
-Both chains run a chain actor, so `RunningNode` carries a plain `BlockChain`.
+Both chains run a chain actor, so `RunningNode` carries a plain `BlockChain`,
+not an `Option`: there is always exactly one to stop and join, and `run_node`
+spawns and wires it before building the struct, so `beacon` gets the same
+graceful shutdown `node` does.
 
 ## `validator` flags
 
@@ -391,11 +520,12 @@ performs duties against a beacon node's standard REST API. It works against any
 conformant beacon node, this repository's `beacon` subcommand or another
 implementation's, so none of the [common flags](#common-flags) apply to it.
 
-> **Slashing protection** lives in `--validators-dir/slashing_protection.json`,
-> locked to one process, so `--validators-dir` must be writable: a read-only
-> mount of the keys (a Kubernetes Secret, a `:ro` volume) fails at startup, as
-> does a record that is a symlink (say, onto another volume) rather than a
-> regular file, since a dangling one would read as "no record"; and
+> **Slashing protection** lives in `--validators-dir/slashing_protection.sqlite`,
+> a SQLite database locked to one process, so `--validators-dir` must be
+> writable: a read-only mount of the keys (a Kubernetes Secret, a `:ro` volume)
+> fails at startup, as does a record, or a SQLite file beside it, that is a
+> symlink (say, onto another volume) rather than a regular file, since a
+> dangling one would read as "no record"; and
 > the directory should be a local disk, since every signature waits for the
 > record to be flushed to it, and the lock that keeps a second process off it
 > is an `flock`, which a network filesystem may not honour. Unix only. Run the
@@ -409,6 +539,61 @@ implementation's, so none of the [common flags](#common-flags) apply to it.
 > brings its history with [`slashing-protection import`](#slashing-protection),
 > or in the same keymanager API request that imports the key. See
 > [Spec Deviations](./spec_deviations.md#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history).
+>
+> While the client runs, the database is in SQLite's WAL mode, with
+> `slashing_protection.sqlite-wal` beside it (exclusive locking, so no `-shm`
+> file; `synchronous = FULL`, and `fullfsync` on macOS, so every commit is on
+> the disk before the signature exists). A signature waits for one small commit
+> to that write-ahead log: an attestation batch is one row naming the validators
+> it raised, a block another, and a leanXMSS batch's next leaves one more, in
+> the same commit as the attestations or block they sign. Once 32 commits have
+> built up (about an epoch of BLS duties, about eight slots of PQ ones), at the
+> end of a slot, the client folds those rows into each validator's watermarks
+> and each leanXMSS key's next leaf, and checkpoints the write-ahead log.
+> Stopped cleanly (a shutdown signal, or the end of an `import`), the record is
+> `slashing_protection.sqlite` alone, every row folded, in rollback mode,
+> readable by any SQLite tool. After a crash, `slashing_protection.sqlite-wal`
+> is still there and holds the latest commits: the next start reads both and
+> folds them. **Back up the two files together, and restore them together**,
+> never one beside the other's. A `slashing_protection.sqlite` copied without
+> its `-wal` while the client ran, or after a crash, may lack the newest
+> watermarks and leaves, and every start and `slashing-protection` command
+> refuses it, naming the missing file, rather than read it as complete. If that
+> `-wal` is truly lost, rebuild the record from a history: remove the database
+> and import an interchange exported elsewhere (with
+> `--init-slashing-protection` only for keys that have signed nothing since, as
+> for any key without a record).
+>
+> The tables, for inspecting or repairing the record by hand with the `sqlite3`
+> shell, the client stopped: `chain` (the `genesis_validators_root`, a start
+> counter and `clean_shutdown`), `validators` (`id`, `pubkey`), `watermarks`
+> (`validator_id`, `block_slot`, `source_epoch`, `target_epoch`, `NULL` for
+> never signed), `leanxmss_keys` (`id`, the 40-byte `pubkey`), `leanxmss_leaves`
+> (`key_id`, `next_leaf`), and the three logs, `attestation_log` (a source, a
+> target and the validators' ids packed as little-endian `u32`s), `block_log`
+> (`validator_id`, `slot`) and `leaf_log` (each key's id as a little-endian
+> `u32`, then its next leaf as a little-endian `u64`), empty after a clean stop.
+> A leanXMSS key's blocks and attestations are under a `validators` row naming
+> its 48-byte request form, eight zero bytes and then the key. Two views join
+> them: `SELECT hex(pubkey), block_slot, source_epoch, target_epoch FROM
+> validator_watermarks;` and `SELECT hex(pubkey), next_leaf FROM
+> leanxmss_leaf_counters;`. Slots, epochs and leaves are stored as the signed
+> 64-bit integer with the same bits, so values below 2^63 read as themselves.
+> Never lower a `next_leaf`: a leaf that signs two messages can let others forge
+> signatures under it. A crashed record should be opened by the client first,
+> which folds it; a `sqlite3` session on one must end with `PRAGMA journal_mode
+> = DELETE;`, since the shell's own close otherwise checkpoints and deletes the
+> `-wal` and leaves a database the next start refuses as a copy taken without
+> it.
+>
+> Up to v3.0.0-rc.4 the record was `slashing_protection.json`, a JSON file.
+> The first start of a later release moves it into the database and leaves a
+> marker under that name, which those releases refuse to start with rather
+> than take the directory for one with nothing signed. To go back to one of
+> them, export the history with this release, stop it cleanly, remove the
+> database and the marker, and import it with the older one. Keep the marker
+> otherwise: it is how an older binary started on this directory by mistake
+> knows to stop.
 
 ### Several beacon nodes: the chain check
 
@@ -507,6 +692,20 @@ builder registrations at the next slot.
 Offsets into the slot (`*_DUE_BPS`) above 10000 basis points are held to the
 slot's end, so a node serving a wrong one cannot park a duty past its slot.
 
+In the code: the comparisons are `crate::chain_check`
+(`first_chain_difference` between nodes, `first_identity_difference` for the
+`--network` fields, `warn_if_schedule_differs` for the once-an-epoch schedule
+warning, `merge_schedule` for the fork merge), run by
+`FallbackBeaconNode::establish` (`establish_on` with `--network`) at startup
+and `FallbackBeaconNode::check_nodes` every slot. The schedule merge reads what
+each node last served (`FallbackBeaconNode::served_configs`; a node has a say
+only if it answered one of its last `MISSES_BEFORE_SAY_IS_LOST`, 3, checks)
+and swaps the result
+into the `SharedConfig` the slot clock and the signing domains read. A send
+counts as `Delivery::Everywhere` once every usable node took it, and
+`BeaconNodeApi::readmissions` is what tells the preferences service and the
+duty loop that a skipped node was let back in.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--beacon-nodes` | required | Base URLs of the beacon nodes to use, comma-separated or repeated. Every node on this client's chain is asked `/eth/v1/node/syncing` once a slot and ranked by the answer, list order breaking ties. The first that answers serves the request, so the order is a preference, not load balancing. A node on another chain, or not checked yet, is skipped: see [the chain check](#several-beacon-nodes-the-chain-check), [The per-slot sync check](#the-per-slot-sync-check) and [Ranking and broadcast](#ranking-and-broadcast) |
@@ -521,7 +720,7 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--metrics-port` | `5064` | Prometheus metrics port |
 | `--keymanager-port` | `5062` | Keymanager API port. Only bound with `--enable-keymanager` |
 | `--suggested-fee-recipient` | none | Execution address to receive block rewards, `0x`-prefixed, for every validator the keymanager API gives no address of its own. Optional, and startup warns when it is absent: without it the beacon node pays its own fallback address (on ethlambda, `beacon --fallback-fee-recipient`), which is the zero address unless its operator set one, and may not be yours. The addresses reach each beacon node as one `prepare_beacon_proposer` request every slot, listing each validator that has an index on chain and an address, as Lighthouse's validator client sends it. The zero address is accepted, as every other client accepts it, but reported at error at startup: it burns the rewards, and builder registrations and proposer preferences sign it for the builder to pay |
-| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon node's `/eth/v1/config/spec`) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's, Hoodi's and Platåberget's schedules name `200000000`, so none of them needs the flag. Must be positive |
+| `--gas-limit` | the network's schedule, else `60000000` | The gas limit every validator targets, unless the keymanager API gives it its own. Before gloas it goes into builder registrations (with `--builder-proposals`). From gloas it goes into the proposer preferences, which are published for every proposal, and the beacon node builds this client's own payloads toward it as well. Without it, each validator targets the gas limit the network's `GAS_LIMIT_SCHEDULE` (served on the beacon node's `/eth/v1/config/spec`) names for the proposal's epoch, and `60000000` for an epoch the schedule names none or a node that does not serve it, as Lighthouse does; Sepolia's, Hoodi's and Platåberget's schedules name `200000000`, and mainnet's does from its gloas epoch 505600 (before it, the `60000000` fallback applies), so none of them needs the flag. Must be positive |
 | `--graffiti` | none | Text for the graffiti field of proposed blocks, for every validator the keymanager API gives no graffiti of its own. Conflicts with `--graffiti-file`, as in Lighthouse. At most 32 bytes as UTF-8, right-padded with zeros. Refused rather than truncated if longer. Without it a block request carries no graffiti and the beacon node applies its own default; an ethlambda beacon node appends both clients' versions to whatever the graffiti is (see [`rpc.md`](rpc.md#validator-endpoints)). See [Graffiti](#graffiti) |
 | `--graffiti-file` | none | A file of per-validator graffiti in Lighthouse's format (`default: <text>`, `<0xpubkey>: <text>`), read again before every proposal and ahead of the keymanager API's per-validator graffiti. Conflicts with `--graffiti`, as in Lighthouse. A file that does not parse refuses startup; once running, a bad read logs a warning and the validator's own graffiti applies, else none. See [Graffiti](#graffiti) |
 | `--enable-keymanager` | off | Serve the keymanager API: keystores, remote keys, plus each validator's own fee recipient, graffiti and gas limit. Off by default because it mutates key material |
@@ -532,8 +731,8 @@ slot's end, so a node serving a wrong one cannot park a duty past its slot.
 | `--prefer-builder-proposals` | off | Take the builder's block whenever there is a valid bid: this client sends `builder_boost_factor = u64::MAX`. The beacon node still keeps its local payload when its execution client sets `shouldOverrideBuilder`. From gloas with or without `--builder-proposals`; before gloas only with it. Conflicts with `--builder-boost-factor` and `--self-build-only` |
 | `--builder-min-bid` | `0` | The smallest builder bid, in gwei, a gloas block may be built on: sent as `produceBlockV4`'s `min_bid`, so the node takes no p2p bid whose value plus execution payment is below it, however the boost factor weighs it. Gloas only, and taken with or without `--builder-proposals`. Worth setting with `--prefer-builder-proposals`, which otherwise takes a 1-gwei bid over the local payload. `0` sets no floor. At PQ, whose `produceBlockV3` request carries no floor, the client applies it to the block it is given (see [PQ validators](#pq-validators-leanxmss-keys)). Conflicts with `--self-build-only` |
 | `--self-build-only` | off | Never sign a block built on a builder's payload (Lodestar's `executiononly`). From gloas each block request asks for no bid (`builder_boost_factor` `0`, `min_bid` `2^64 - 1`), and a block whose bid names a builder anyway, from a node that ignores `min_bid`, is refused before slashing protection records the slot. When the beacon node cannot build the payload itself, the slot is missed rather than built on a bid. Before gloas nothing changes: without `--builder-proposals` a blinded block is already refused. Conflicts with `--builder-proposals`, `--builder-boost-factor`, `--prefer-builder-proposals` and `--builder-min-bid` |
-| `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing. A leanXMSS key with no leaf record gets one too, unless either record shows it has signed: a slashing-protection entry with no leaf record, or a leaf record that has handed out leaves with no slashing-protection history, means one of the two was lost, and is refused whatever the flag says. See [PQ validators](#pq-validators-leanxmss-keys) |
-| `--pq-first-unused-leaf` | the leaf after the range's first | The leaf a leaf record started by `--init-slashing-protection` starts at, for a leanXMSS key whose registration's proof of possession was signed at a later leaf than the first of its range, or that has signed under another client. One value for every key whose record is started, so past the highest leaf any of them used. Also how a key whose slashing history has blocks or attestations but no leaf watermark (another client's interchange) is taken on: both records then start at it, which must be at or past the leaf record's next leaf. Refused below the second leaf of a key's range and above one past its last, and without `--init-slashing-protection`. A key whose records agree keeps them, and startup warns when the flag changes nothing. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing. A leanXMSS key the record does not know has its leaves started too, past the first of its range. A key the record holds without its leaves is refused whatever the flag says, unless it has signed blocks or attestations and `--pq-first-unused-leaf` names where its leaves start. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--pq-first-unused-leaf` | the leaf after the range's first | Where the leaves of a leanXMSS key started by `--init-slashing-protection` start, for a key whose registration's proof of possession was signed at a later leaf than the first of its range, or that has signed under another client and brings no EIP-8559 history (an imported one names its leaves, and needs neither flag). One value for every key started, so past the highest leaf any of them used. Also how a key whose slashing history has blocks or attestations but no leaves (another client's version 5 interchange) is taken on: its leaves then start at it, which the operator vouches is past every leaf the key used. Refused below the second leaf of a key's range and above one past its last, and without `--init-slashing-protection`. A key whose leaves are recorded keeps them, and startup warns when the flag changes nothing. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--distributed` | off | Distributed validator mode, for keys that are shares behind middleware such as Obol Charon: whether a validator aggregates attestations or sync committee contributions is decided by the combined selection proofs the middleware returns. `--beacon-nodes` must point at the middleware. Refused with `--enable-doppelganger-protection`. See [Distributed validators](#distributed-validators) |
 | `--shut-down-when-slashed` | off | Stop when the chain reports a loaded validator slashed, exiting with code `3`, rather than only dropping that key's duties: the proposer, attester and aggregation ones of a BLS key, every one of a leanXMSS key. See [Slashed validators](#slashed-validators) |
@@ -546,11 +745,38 @@ Attestations, block proposals and attestation aggregation, and from gloas on
 the self-built payload envelope and the payload timeliness committee vote.
 
 Each epoch it resolves its validators' indices, fetches their attester duties
-for this epoch and the next, fetches this epoch's proposer duties, subscribes
+for this epoch and the next, fetches this epoch's proposer duties (from fulu
+the next epoch's too, through the v2 endpoint, since the state's proposer
+lookahead fixes them an epoch ahead), subscribes
 to the committee subnets the attester duties need, and registers each
 validator's fee recipient with the beacon node. The subscription also tells the
 node which committees this client will aggregate for, which it has to know in
 advance so it can collect the votes.
+
+That refresh normally runs after the epoch's first block, beside the slot's other
+duties rather than in front of them, and is cut off at the end of the slot; a
+refresh cut off or failed keeps the schedule already held and is tried again
+at the next slot. Ahead of the block (`ahead_of_block` in
+`crates/validator/src/lib.rs`) a slot asks for one of three things:
+
+- **The whole refresh**, only when one is due and the schedule held cannot say
+  who acts this epoch: no index resolved yet (the first slot served) or no
+  attester schedule for the epoch. That one is not cut off at the slot's end: with nothing held
+  there is no duty to get back to, and a refresh restarted every slot could
+  never get past a hung first node, so each request is left to its own
+  timeout and the fallback reaches the next node.
+- **This epoch's proposer duties alone**, when none are held: before fulu,
+  where they cannot be fetched an epoch ahead, or after a prefetch that
+  failed. Bounded by the proposal's own budget, the attester offset.
+- **Nothing**, otherwise. That is the case at every fulu epoch's first slot,
+  whose proposers the previous epoch's refresh already fetched, so the refresh
+  then runs after the block.
+
+A refresh whose duties fetch every node refuses as syncing (a `503`) keeps the
+held schedule but stops proposals until a refresh gets through, since that
+schedule, prefetched from fulu, would otherwise have blocks built on a head the
+node has not validated. From fulu, a reorg between refreshes is followed slot
+by slot (see [below](#proposer-duties-are-less-durable-than-attester-ones)).
 
 With `--builder-proposals`, before gloas, it also signs a builder registration
 (fee recipient and gas limit) for each validator the node resolved and sends
@@ -558,14 +784,18 @@ them to every node: the full set after each epoch's refresh, in batches, and
 every slot only the registrations whose fee recipient or gas limit changed
 through the keymanager API. A block request then carries a
 `builder_boost_factor`, and when the node answers with a blinded block it is
-signed like a full one and published to `blinded_blocks` on the node that
+signed like a full one, its slot recorded in slashing protection before the
+signature exists, and published to `blinded_blocks` on the node that
 produced it, with no failover. A publish that node does not confirm is logged
 at error and counted as unconfirmed, not as a missed proposal, since the relay
 may still publish the block.
 
 From the epoch before gloas on, it also signs a proposer preferences message
 (fee recipient and target gas limit) for each of its proposal slots in the
-current and next gloas epoch, and sends them to every node. This happens every
+current and next gloas epoch (`PreferencesService`,
+`crates/validator/src/preferences.rs`), under the proposal epoch's fork version
+(see [Spec Deviations](./spec_deviations.md#the-validator-clients-proposer-preferences)),
+and sends them to every node. This happens every
 slot, whether or not `--builder-proposals` is set: from gloas the preferences
 are what carry a proposal's fee recipient, and a node ignores builders' bids
 for a slot with none. It reads those duties from the v2 proposer duties
@@ -662,7 +892,10 @@ not fail the proposal. A
 block that commits to a builder's bid is signed and published, and its envelope
 left to that builder; with `--self-build-only` such a block is refused before
 slashing protection records the slot or the block is signed (only the RANDAO
-reveal, which is not slashable, was signed before the request).
+reveal, which is not slashable, was signed before the request). The bid terms
+a request carries come from `ProposalService::bid_terms`, and the refusal of a
+bid that is not `BUILDER_INDEX_SELF_BUILD` is in
+`ProposalService::produce_and_sign`.
 
 Each epoch it also fetches the payload timeliness committee duties for the
 validators it holds, for this epoch and the next when they are gloas ones. The
@@ -683,7 +916,9 @@ than after them, since a payload that arrives early can come before the
 aggregation. The attestation and the committee vote are each bounded by the
 end of the slot.
 
-Sync committee duties run beside the attester and committee work, not after it.
+Sync committee duties (`SyncCommitteeService`,
+`crates/validator/src/sync_committee.rs`) run at every fork the client serves,
+not only from gloas, beside the attester and committee work, not after it.
 Each epoch the client fetches its sync duties for the current period and the
 next (`POST /eth/v1/validator/duties/sync/{epoch}`, asked at the period's first
 epoch) and posts `sync_committee_subscriptions` for the current period's seats,
@@ -708,14 +943,17 @@ by [`ethlambda voluntary-exit`](#voluntary-exit).
 
 ### PQ validators (leanXMSS keys)
 
-At the PQ fork (consensus-specs `specs/pq`, the `pq-orbit` branch) a validator
-signs with a 160-bit leanXMSS key and reveals RANDAO with its leanVRF proof for
-the slot. The client signs those duties for every key whose definitions entry
-names a 40-byte public key, on a loop of its own beside the BLS duties, which
-serve no PQ slot. A network at PQ from genesis is what this is built and
-tested for. On one that schedules PQ later, the BLS duties stop at the fork,
-and a leanXMSS key gets duties only once the node's head state holds it (see
-[Not done yet at PQ](#pq-validators-leanxmss-keys)).
+At the PQ fork (consensus-specs `specs/izar`, `izar` on the Beacon API) a
+validator signs with a 160-bit leanXMSS key and reveals RANDAO with its leanVRF
+proof for the slot. The client signs those duties for every key whose
+definitions entry names a 40-byte public key, on a loop of its own beside the
+BLS duties, which serve no PQ slot. On a network that schedules PQ after
+genesis (orb-devnet-1), the BLS duties stop at the fork and the leanXMSS loop
+takes over at the upgrade epoch's first slot: the node resolves a leanXMSS key
+across the upgrade (the key the validator registered in heze, once finalized),
+so the keys are found while the head is still the last heze block, and that
+slot fetches the upgrade epoch's duties. Load both sets of keys, the BLS ones
+for the epochs before the fork.
 
 **Running one.** Point `--validators-dir` at the `keys` directory eth2-val-tools'
 `pq-keys` writes and `--secrets-dir` at its `secrets` directory; the key files
@@ -759,7 +997,7 @@ arguments.
 | File | What it holds | Checked against |
 |---|---|---|
 | `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the ERC-8517 path `m/5326/3600/<chain>/0/<account>`, the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, as raw bytes |
-| `<fp>-<chain>-validator.json` | `leanvm` (`0.24`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
+| `<fp>-<chain>-validator.json` | `leanvm` (`0.26`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
 | `<fp>-<chain>-validator.bin` | 80 bytes per account: the key, then the VRF root | The keystore's key; the VRF tree's root |
 | `<fp>-<chain>-validator.xmss` | Each account's leanXMSS tree cache: level 10 of the tree | The key's root, which it must hash to; the seed, from which its first and last node are rebuilt |
 | `<fp>-<chain>-validator.vrf` | Each account's VRF root and tree cache | The root, which it must hash to; the seed, whose first and last slot must open under it |
@@ -780,58 +1018,37 @@ passes it, under a public key that is then not the seed's. Such a key has no
 duties, since the client signs only for a validator the registry holds under
 exactly that key, and each signature is verified under the public key before it
 is sent. Key
-files of leanVM 0.23 (no `leanvm` in the parameters file, or no parameters file
-at all) and keystores with 32-byte keys are refused by name: make the keys
+files of an earlier leanVM (another `leanvm` in the parameters file, or none, or
+no parameters file at all) and keystores with 32-byte keys are refused by name: make the keys
 again with a current `pq-keys`.
 
-**The leaf record.** A leanXMSS leaf must never sign two messages. Each key's
-record of the leaves it used lives in `pq_leaf_counters/0x<pubkey>.json` under
-`--validators-dir`, with its key, range, the leaf it started at, the next leaf
-and a checksum. The slashing-protection record keeps the key's next leaf as well
-(`pq_leaf_watermark`), whatever the leaf signs: blocks, attestations, payload
-votes, envelopes and preferences alike. Every signature reserves its leaf first:
-the watermark moves past it, in the same write that records the block or
-attestation it signs, then the leaf record, each written to a temporary file,
-flushed, renamed over the old one and the directory flushed. So a crash or a
-restart wastes a leaf rather than reusing one, and two duties signing at once
-take two leaves. One client holds a key's leaf record at a time, by an
-exclusive lock on the `.lock` file beside it, and one process holds a key once,
-whichever validators directory its leaf record is in.
+**The leaves a key used.** A leanXMSS leaf must never sign two messages. The
+[slashing-protection database](#validator-flags) keeps each key's next unused
+leaf, in tables of its own keyed by the key's 40 bytes, whatever the leaf
+signs: blocks, attestations, payload votes, envelopes and preferences alike.
+Every signature reserves its leaf first: the next leaf moves past it in the
+transaction that records the block or attestation it signs, one transaction for
+every key of a batch (a slot's attestations, a slot's payload votes), and the
+leaf is handed out only once that transaction is durable, flushed to the
+write-ahead log, which a crash leaves for the next start to read. So a crash or
+a restart wastes a leaf rather than reusing one, and two duties signing at once
+take two leaves. A key's history and its leaves are one record, restored
+together; no local check can tell when the whole directory was restored from an
+old copy, so never run a key from one. A spent key, which must be rotated, signs
+nothing.
 
-The watermark is never behind the leaf record, and never more than a leaf
-ahead of it. A leaf ahead is what a stop between the two writes leaves: the
-leaf in between never signed, and startup brings the leaf record up to the
-watermark, wasting it. Any other difference means one of them is an old copy,
-or gone, and the client refuses to start:
+A key whose leaves the record does not hold may have signed at any of them:
 
-| Leaf record | Slashing-protection record | What it would risk |
-|---|---|---|
-| More than a leaf behind the watermark | Newer | Signing again at leaves already used |
-| Missing | Holds the key | The same: the leaves it used are unknown |
-| Ahead of the watermark, by any number of leaves | Older | A block or vote conflicting with one signed since, at a new leaf |
-| Leaves handed out | No history for the key | The same: the history was lost |
-| Any | Signed blocks or attestations, no watermark | Either: nothing shows which leaves they used |
+| Record | Start |
+|---|---|
+| The key's leaves | Taken on; with no entry for the key, only with `--init-slashing-protection` |
+| An entry with no blocks or attestations, no leaves | Refused, whatever the flags say: restore the record, or import the key's EIP-8559 history |
+| Signed blocks or attestations, no leaves | Refused, unless `--init-slashing-protection` and `--pq-first-unused-leaf` name a leaf past every one the key signed at: another client's version 5 interchange names none |
+| Nothing | Refused, unless `--init-slashing-protection`: its leaves then start past the range's first leaf, which the registration's proof of possession signs at |
 
-`--init-slashing-protection` alone changes none of these. Restore the newest
-copy of whichever record is behind; both belong in one backup. Signed history
-with no watermark comes from another client's interchange, which names no
-leaves: start once with `--init-slashing-protection` and
-`--pq-first-unused-leaf` naming a leaf past every one the key signed at, and at
-least its leaf record's next leaf, and both records start there. A directory
-written before leaf records named their starting leaf is in that shape: its
-leaf records still load, with their counters, but its slashing-protection
-record holds no watermark, so a key that has attested or proposed is taken on
-once with those two flags. No local check can tell
-when the whole directory was restored from an old copy, so never run a key from
-one. A record of another key or range, a damaged one, and a spent key, which
-must be rotated, are refused as well.
-
-A key neither record knows does not start either, unless
-`--init-slashing-protection` is set: its leaf record then starts past the range's
-first leaf, which the registration's proof of possession signs at. An existing
-leaf record is never replaced. When the proof of possession was signed at a
-later leaf, or the key has signed under another client, name the first leaf it
-has not used:
+Recorded leaves are never moved back. When the proof of possession was signed
+at a later leaf, or the key has signed under another client, name the first
+leaf it has not used:
 
 ```sh
 # A key over leaves 0:65535 whose last signature elsewhere was at leaf 4095.
@@ -839,11 +1056,14 @@ ethlambda validator ... \
   --init-slashing-protection --pq-first-unused-leaf 4096
 ```
 
-To bring such a key's slashing history too, stop the other client, start this
-one once with those flags and `--enable-doppelganger-protection`, which signs
-nothing for at least two epochs, stop it, and only then run
-[`slashing-protection import`](#slashing-protection): an interchange imported
-first registers the key with no leaf record, which is refused.
+A key that signed under another client brings its leaves with its history
+instead: stop the other client, export its EIP-8559 (version 6) interchange,
+and run [`slashing-protection import`](#slashing-protection) before this
+client's next start, which takes the key on past every leaf the interchange
+names, with no flag. A version 5 interchange names no leaves: import it, then
+start once with those two flags, naming a leaf past every one the key signed
+at, and with `--enable-doppelganger-protection`, which signs nothing for at
+least two epochs.
 
 **Duties at PQ.** Each epoch the client resolves its keys off the head state
 (`/eth/v1/beacon/states/head/validators`, asked by the 40-byte key, which
@@ -872,7 +1092,7 @@ delays no vote:
    hex of its SSZ, with the [graffiti](#graffiti) (`--graffiti-file` included)
    and `--builder-boost-factor`, the block is checked by slashing protection and
    signed, and published to `POST /eth/v2/beacon/blocks`
-   (`Eth-Consensus-Version: pq`); the self-built payload's envelope is then
+   (`Eth-Consensus-Version: izar`); the self-built payload's envelope is then
    signed by the proposer and published with its blobs. With `--self-build-only`
    the factor is `0`, and a block built on a builder's bid is refused before
    the slot is recorded or a leaf used. That request has no bid floor, so a block
@@ -903,19 +1123,20 @@ validator exits through an execution-layer request), and a BLS signature asked
 for at a PQ epoch is refused before any signer sees it. With
 `--enable-doppelganger-protection` a leanXMSS key signs nothing at all until
 it is cleared, payload votes and preferences included: a second client
-running the key keeps leaf records of its own.
+running the key keeps a record of its leaves of its own.
 
-**Not done yet at PQ.** Crossing the fork: a key is resolved by its 40-byte
-key off the node's head, and a pre-PQ head holds BLS keys, so the upgrade
-epoch's duties wait for the first PQ block, which another client must
-propose. Key files are read from disk only (no cache URL); the attestation and
+**Not done yet at PQ.** The upgrade epoch's duties are fetched at its first
+slot, not the epoch before: the node serves no fork epoch's payload committee
+duties before the fork, and the client takes an epoch's duties only when its
+proposer, attester and committee answers agree. Key files are read from disk
+only (no cache URL); the attestation and
 payload vote wait for their offsets rather than the slot's block or payload;
 and the keymanager API neither imports ERC-8519 keystores nor lists leanXMSS
 keys. A leanXMSS key cannot be
 held by a remote signer.
 
-**References.** consensus-specs `specs/pq/validator.md` (the leaf counter, the
-VRF tree, the duties) and `specs/pq/beacon-chain.md` (`xmss_sign`, the signing
+**References.** consensus-specs `specs/izar/validator.md` (the leaf counter, the
+VRF tree, the duties) and `specs/izar/beacon-chain.md` (`xmss_sign`, the signing
 root followed by eight zero bytes); ERC-8517 and ERC-8519; eth2-val-tools'
 `pq-keys` (`erc8517.go`, `erc8519.go`, `stored.go`, `recordfile.go`).
 
@@ -928,7 +1149,9 @@ optimistic validator must not propose, attest or take part in sync
 committees. So every slot the client asks every configured node on its chain
 (see [the chain check](#several-beacon-nodes-the-chain-check))
 `GET /eth/v1/node/syncing`, all at once, a sixth of a slot before the slot's
-boundary: 2 s on 12 s slots, as Lighthouse does. That is after the previous
+boundary: 2 s on 12 s slots, as Lighthouse does. The probe runs on a task of
+its own (`crate::beacon_node::health`) and keeps each node's answer in
+`NodeHealth`, which the fallback ranks and skips nodes by. That is after the previous
 slot's last duty and leaves a healthy node time to answer, so the duty loop
 reads the answers at the boundary and never waits for one. A node gets until
 the next slot's probe to answer.
@@ -977,8 +1200,8 @@ the next slot's probe to answer.
 ### Ranking and broadcast
 
 With several `--beacon-nodes`, every request walks the nodes in rank order
-and takes the first answer. The rank comes from each node's last sync probe,
-best first, as Lighthouse ranks its nodes:
+and takes the first answer. The rank (`health::Tier`) comes from each node's
+last sync probe, best first, as Lighthouse ranks its nodes:
 
 1. synced and validated: not syncing, not optimistic, execution client
    online, and at most 8 slots behind by its own `sync_distance`
@@ -1013,8 +1236,8 @@ Every node here means every node on this client's chain: a node the
 or has not checked yet, is never probed, asked or sent a broadcast, whatever
 its rank, and an envelope whose producer left the chain goes to the others.
 
-`--broadcast` sends signed messages to every node at once rather than to the
-first that accepts them, so they reach the network through every node's gossip
+`--broadcast` (`fallback::Broadcast`) sends signed messages to every node at
+once rather than to the first that accepts them, so they reach the network through every node's gossip
 mesh: `attestations` (attestations, aggregates, payload attestations),
 `blocks` (blocks and envelopes) and `sync-committee` (messages and
 contributions), comma-separated. None by default, as in Lighthouse, so the
@@ -1128,7 +1351,10 @@ silent for a full epoch, through the standard
 
 Withheld while a key is checked: attestations, blocks (with the RANDAO reveal)
 and aggregates, the last because a node marks an aggregator live and would
-report this client as a doppelganger of itself. Everything else goes on: duties
+report this client as a doppelganger of itself. The duty loop drops those
+duties before slashing protection records anything, and `SigningContext`
+refuses those four signatures for a key not yet cleared on its own as well,
+so no other path can sign one. Everything else goes on: duties
 are fetched and subnets subscribed, so the key is ready the moment it is
 cleared, and sync committee messages and contributions, payload timeliness
 votes, builder registrations, proposer preferences and voluntary exits are
@@ -1283,6 +1509,34 @@ takes the first that answers, and nothing confirms it against another. A node
 that wrongly reports a key slashed stops the client with the flag on, and
 costs that key an epoch of duties without it.
 
+### BLS (0x00) withdrawal credentials
+
+The same refresh reads each loaded key's `validator.withdrawal_credentials`,
+and warns about every validator still on `0x00` (BLS) credentials, in a line
+starting `Validators with 0x00 (BLS) withdrawal credentials loaded` whose
+`validators` field lists their indices and `count` how many there are. It
+says that `0x00` withdrawal credentials are in the process of being
+deprecated, that the operation to change them is being removed in a later
+fork, and to migrate them as soon as possible, and links
+[deprecatebls.com](https://deprecatebls.com/).
+
+Such a validator has no execution address to be paid to: its rewards, and its
+balance once it exits, stay locked until its BLS withdrawal key signs a
+`BLSToExecutionChange` to `0x01` credentials. The warning names validator
+indices, which is what the tools that sign the change ask for.
+
+A key is warned about by the first refresh that finds it on `0x00`
+credentials, not every epoch, in one line for every key that refresh finds:
+at startup, at the first refresh after a keymanager import (normally within
+an epoch), or at the first refresh after its deposit is processed. Its status
+does not matter: pending and exited validators are as stuck. A key deleted
+and imported again is warned about again if a refresh ran while it was gone;
+one re-imported before the next refresh is not, since both refreshes found
+it. The warning changes nothing else:
+the key keeps every duty, and a node that leaves the credentials out of its
+answer, or sends malformed ones, warns about nothing rather than costing the
+key its duties.
+
 ### Duty offsets come from the network
 
 The slot length and the duty offsets are read from the beacon node's
@@ -1306,7 +1560,8 @@ to agree with itself.
 The offsets are deadlines, not start times. The specification has an attester
 sign once it has the slot's block or once the offset has passed, whichever comes
 first, a sync committee member likewise, and a payload timeliness committee
-member as soon as it has seen the payload and its blob data. So the client reads
+member as soon as it has seen the payload and its blob data. So the client
+(`crate::head_monitor`, over `crate::beacon_node::events`) reads
 every beacon node's `GET /eth/v1/events`, one connection per topic: `head`, and
 on a network that schedules gloas `execution_payload_available` as well, opened
 when gloas first shows in the fork schedule, at startup or once the chain check
@@ -1346,11 +1601,30 @@ client's subscription turns that work on (see
 ### Proposer duties are less durable than attester ones
 
 Worth knowing if a proposal is ever missed after a reorg. An attester schedule
-depends on the block two epochs back and survives anything shallower; a
-proposer schedule depends on the block one epoch back, so a reorg that leaves
-attester duties untouched can still move a proposer between slots. This client
-fetches proposer duties once per epoch, at the boundary, so a reorg inside the
-epoch is not picked up until the next one.
+depends on the block two epochs back and survives anything shallower; before
+fulu a proposer schedule depends on the block one epoch back, so a reorg that
+leaves attester duties untouched can still move a proposer between slots.
+Before fulu this client fetches proposer duties once per epoch, so a reorg
+inside the epoch is not picked up until the next refresh.
+
+From fulu the state's proposer lookahead fixes an epoch's proposers during the
+epoch before it, and the v2 proposer duties endpoint names the same dependent
+root as the attester and payload timeliness committee schedules. So every slot
+from fulu, after the slot's duties and sends and bounded by the slot's end,
+the client asks for the v2 proposer duties of this epoch and the next
+(`follow_dependent_roots` in `crates/validator/src/lib.rs`), replacing the
+held proposer schedule when the root moved, and refetches the attester and
+committee schedules, then sends the subnet subscriptions again, only when a
+reorg moved that root. One cheap request stands in for three: a node answers
+it from the state's lookahead, where the other two walk the epoch's
+committees. A held schedule is then never more than a slot behind the chain
+the node follows, the next epoch's lookahead included, which an ordinary
+one-slot reorg at the epoch boundary would otherwise leave stale. This
+following is polled rather than driven by the event stream's `head` events
+(which start duties, see [Duties start on the block](#duties-start-on-the-block)):
+it does not depend on a stream being up, and a node more than 32 slots behind
+sends no `head` at all. A slot whose epoch refresh was due skips it, since the
+refresh compares every root itself.
 
 ### Remote signing (Web3Signer)
 
@@ -1364,9 +1638,18 @@ and payload attestation included; a slot's attestations are requested
 concurrently, so a hundred keys behind one signer cost one round trip rather
 than a hundred in series.
 
+Such a key's signing method is `SigningMethod::Web3Signer`
+(`crates/validator/src/keys/store.rs`), holding the signer's client
+(`keys/web3signer.rs`) in place of a decrypted secret, and every
+`SigningContext::sign_*` is async. Each looks the key up under the
+validator store's read guard and releases it before signing: the store's lock
+is a write-preferring `tokio::sync::RwLock`, so a guard held across a signer's
+round trip would let one queued keymanager write stall every other duty's
+signature behind it.
+
 Because the message travels in full, the signer's own slashing protection
 applies to it, on top of this client's: a remote key has a record in
-[`slashing_protection.json`](#slashing-protection) like a local one, and a
+[`slashing_protection.sqlite`](#slashing-protection) like a local one, and a
 block or attestation is checked against it and recorded before the signer is
 asked. So a remote key written into the definitions file by hand is refused at
 startup until it has a record, the same as a local keystore; one imported
@@ -1380,16 +1663,17 @@ signer that cannot be reached, and an answer that does not verify: every
 signature a signer returns is checked against the validator's public key and
 the signing root before it is used, so a signer holding another key under that
 pubkey, or computing another root, costs the signature rather than publishing
-one no peer accepts. That check runs off the duty loop, a core per signature,
-so a large batch of answers does not hold the loop up. Each duty asks for its
-signatures all at once
-and gives each one 2 seconds: a signer that has not answered by then loses the
+one no peer accepts. That check runs off the duty loop, on the blocking pool a
+core per signature (`SigningContext::verified`), never inline on the duty
+task, so a large batch of answers does not hold the loop up. Each duty asks
+for its signatures all at once (`signing::sign_all`)
+and gives each one 2 seconds (`SIGNING_BUDGET`): a signer that has not answered by then loses the
 signatures it owes and no others, so the duty publishes whatever arrived,
 local keys and other signers' keys included. It publishes them together,
 though, so while a signer hangs every duty's batch goes out up to 2 seconds
 late, the local keys' share of it too: an attestation is then published 2
 seconds after the attestation offset, still ahead of the aggregation one. One
-signer is sent at most 64
+signer is sent at most 64 (`MAX_CONCURRENT_REQUESTS`)
 requests at a time and the rest of a batch waits its turn inside the same 2
 seconds, so a signer costs this client 64 connections however many keys it
 holds; the sub-command also raises its open-file limit at startup, as `node`
@@ -1398,7 +1682,8 @@ remembered once produced, so the one the epoch's subnet subscription asked for
 is not asked for again by the aggregation. Those subscriptions are sent from a
 task of their own, started once the epoch's first slot has had its block, so
 the round trips for their selection proofs never stand between a slot boundary
-and a proposal. With no duty waiting on that task, its proofs get 8 seconds
+and a proposal; they are not sent from the epoch refresh itself. With no duty
+waiting on that task, its proofs get 8 seconds (`SUBSCRIPTION_SIGNING_BUDGET`)
 rather than 2: one that misses is a duty subscribed without the aggregator
 role, and at startup, or with thousands of remote keys, two epochs of proofs
 queue for the signer's 64 request slots. Nothing is asked of the signer at startup or at
@@ -1477,21 +1762,23 @@ wrote for local keystores loads as it is; those fields are not kept when the
 file is next rewritten. The `url` must not carry credentials, a query string
 or a fragment.
 
+A signer is known by its URL as `Web3Signer::normalize_url` renders it: as the
+URL parser reads it (surrounding whitespace stripped, host lowercased), with
+any trailing slash trimmed. Every request is built from that rendering and
+clients are keyed by it, so `https://Signer:9000` and `https://signer:9000/`
+are one signer, with one client and one cap on requests in flight, and a
+stray space in a definitions file does not end up inside every request URL.
+
 The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system's trust store plus the Mozilla root store bundled into the
 binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry;
-embedded ethrex's own requests read the system store alone). A signer behind
-an internal CA is therefore reached once
-that CA is in the system store: on Debian or Ubuntu (the image included), a
+preferences are forwarded to, the beacon node API, ClickHouse telemetry).
+A signer behind an internal CA is therefore reached once that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under `/usr/local/share/ca-certificates/` and a run of
 `update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
-directory) replaces the system store rather than adding to it, and embedded
-ethrex reads them too, with no compiled-in roots to fall back on. One of them
-must therefore name a copy of the whole store with the CA added (say
-`/etc/ssl/certs/ca-certificates.crt` with the CA appended), never the CA alone,
-which would leave ethrex unable to reach any public endpoint.
+directory) replaces the system store rather than adding to it; the bundled
+Mozilla roots are trusted either way.
 The store is read when a client is built, which for all but a signer added
 through the keymanager API is at startup, so a CA added later takes a restart.
 There is no per-signer CA option (Lighthouse's
@@ -1536,8 +1823,10 @@ a remote key imported with no record starts as never having signed, and `DELETE
 /remotekeys` leaves the record in place. `DELETE /keystores` exports nothing for
 a key a remote signer holds.
 
-A delete through either route reads the definitions file once and saves it
-once for the whole request, and takes the keys out of memory in between, so a
+A delete through either route (`keystores::delete_keys` for both) reads the
+definitions file once and saves it once for the whole request, and takes the
+keys out of memory in between, holding the store's write lock only for those
+in-memory removals, never across the read or the save, so a
 request naming hundreds of keys does not hold up the duties' signatures. The
 two routes can only disagree with the file about a key's kind after the file
 was edited by hand under a running client. A delete that then finds the key in
@@ -1602,10 +1891,13 @@ the enabled entry, the one a restart reads.
 The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file but which
-this client does not run, one that enables a disabled entry say, keeps the
-entry's values and runs with them at once; if one of them is malformed the
-import is refused and nothing is written.
+values with it. The keystore file and its password file stay on disk: `deleted`
+means this client has stopped using the key, and a restart does not load it
+again. Whoever moves the key to another machine removes the two files by hand.
+Importing a key whose entry is already in the file but which this client does
+not run, one that enables a disabled entry say, keeps the entry's values and
+runs with them at once; if one of them is malformed the import is refused and
+nothing is written.
 
 A few answers worth knowing: `GET feerecipient` is a `500` when the validator
 has no address and there is no `--suggested-fee-recipient` default, as
@@ -1986,10 +2278,12 @@ stays valid across every fork to come. The command signs that way, and the
 
 ## `slashing-protection`
 
-Moves the validator client's EIP-3076 history in and out of its
-`--validators-dir`, offline. It takes the lock the client holds while running,
-so it refuses while a client runs on that directory, and it needs no beacon
-node: the record names its own chain.
+Moves the validator client's signing history in and out of its
+`--validators-dir`, offline: EIP-3076 (version 5) for BLS keys, EIP-8559
+(version 6) for leanXMSS keys, whose history also names the leaves they used.
+It takes the lock the client holds while running, so it refuses while a client
+runs on that directory, and it needs no beacon node: the record names its own
+chain.
 
 ```sh
 # Bring a key's history from another client before its first start here.
@@ -1998,21 +2292,36 @@ ethlambda slashing-protection import --validators-dir ./validators interchange.j
 # Hand the history over before running the keys elsewhere.
 ethlambda slashing-protection export --validators-dir ./validators out.json
 ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xab..,0xcd.. out.json
+
+# The leanXMSS keys, as EIP-8559, into a file of their own.
+ethlambda slashing-protection export --validators-dir ./validators --leanxmss pq.json
 ```
 
 | Sub-command | Does |
 |---|---|
-| `import <file>` | Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain |
-| `export [--pubkeys ...] <file>` | Writes the record, or the named validators' part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file |
+| `import <file>` | Merges an interchange, complete or minimal, into the record: version 5 for BLS keys, version 6 for leanXMSS keys, told apart by `interchange_format_version`. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange's chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node's chain, and an interchange for another chain than an existing record's is refused. Written through a rollback journal, folding first whatever a crash left in the `-wal`, and leaves the database a single file |
+| `export [--pubkeys ...] <file>` | Writes the BLS keys' part of the record, or the named BLS keys' (48 bytes), as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete, and so does a leanXMSS key named in its 48-byte request form. With no `--pubkeys`, a record holding leanXMSS keys too logs that they were left out. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. A record a crash left with its `-wal` is read with it, which needs the database file to be writable by the process (still writing nothing); where it is not, the export fails, naming the `-wal`, rather than read the database without it: copy both files to a writable directory and export there. Refuses to overwrite an existing file |
+| `export --leanxmss [--pubkeys ...] <file>` | The same for the leanXMSS keys, or the named ones (40 bytes), as a minimal version 6 interchange: each key's highest block and attestation, and `used_leaf_ranges` of one range, from leaf 0 to the one before its next unused leaf. A key the record holds leaves of but no entry for is exported with its leaves and no block or attestation, and logged. A key whose leaves the record does not hold (registered by another client's version 5 history) fails an export that names it, rather than being written with no range, which would read as a key that never signed; with no `--pubkeys` it is left out, and logged by name |
 
-A leanXMSS key is listed by its 48-byte request form (eight zero bytes, then the
-key), and its entry carries one field EIP-3076 does not define,
-`pq_leaf_watermark`, the key's next unused leaf. An import merges it by maximum
-too, so a history moved between ethlambda clients still says which leaves are
-spent. Another client may refuse a file with a field it does not know: export
-the BLS keys for it with `--pubkeys`. Import a leanXMSS key's history only once
-the directory has its leaf record (see
-[PQ validators](#pq-validators-leanxmss-keys)).
+A file holds one kind of key: a version 5 interchange has no place for a
+leaf, and a version 6 one names leanXMSS keys only. Version 5 files this
+client wrote before EIP-8559, with leanXMSS keys in their 48-byte request form
+and a `pq_leaf_watermark` beside them, still import, and account for those
+leaves the same way.
+
+**Importing a leanXMSS key's leaves.** A version 6 import raises the key's
+next unused leaf in the slashing-protection record, in the transaction that
+merges its blocks and attestations, to the leaf past the highest leaf any range
+names (a history whose ranges leave gaps is taken as having used every leaf
+below that one), never lowering it. The client's next start takes the key on
+from there, without `--init-slashing-protection`. A key with no ranges and
+nothing signed starts past the proof of possession's leaf. A key whose history
+names leaves past its last is spent: it loads, signs nothing, and is logged at
+`warn`. Blocks or attestations with no ranges name no leaves: the key is then
+taken on as with another client's version 5 history, by
+`--init-slashing-protection --pq-first-unused-leaf`, or once an interchange
+naming its leaves is imported. The [keymanager API](#the-keymanager-api)
+refuses a history naming a leanXMSS key: it handles BLS keystores only.
 
 ## `benchmark import` flags
 

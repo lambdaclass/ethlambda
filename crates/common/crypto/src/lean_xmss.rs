@@ -3,15 +3,17 @@
 //!
 //! **Not** the XMSS that lean consensus signs with ([`crate::signature`]). That
 //! one is leanVM's own scheme over BLAKE2s. This one is leanVM's `lean_xmss`
-//! crate at the `bindings-v0.24.0` tag: one XMSS tree of height 32 over
+//! crate at the `bindings-v0.26.0` tag (lean-xmss `3b90ffe`, context
+//! `leanXMSS:160-v1`): one XMSS tree of height 32 over
 //! WOTS+C one-time keys, hashed with Keccak-256 truncated to 160 bits. Its
 //! sizes are the ones consensus-specs `eda0e51e` gives its containers:
 //!
-//! - a public key is [`XMSS_PUBLIC_KEY_SIZE`] (40) bytes,
+//! - a public key is [`XMSS_PUBLIC_KEY_SIZE`] (40) bytes, the public
+//!   parameter then the Merkle root (`P || root`),
 //! - a message is [`XMSS_MESSAGE_SIZE`] (40) bytes, a 32-byte signing root
 //!   followed by 8 zero bytes ([`message_from_signing_root`]),
 //! - a signature is [`XMSS_SIGNATURE_SIZE`] (2264) bytes, and starts with its
-//!   leaf index, four bytes little endian.
+//!   leaf index, four bytes big endian.
 //!
 //! Consensus verifies `(pubkey, message, signature)` at whatever leaf the
 //! signature names: nothing ties a leaf to a slot or an epoch. Keeping a leaf
@@ -21,9 +23,10 @@
 //! # Keys over a range of leaves
 //!
 //! A full key hashes all `2^32` one-time keys, which takes hours. A
-//! [`SecretKey::pruned`] key covers a range of leaf indices only, for testnets
-//! and tests; its public key is not the full key's, and it refuses to sign
-//! outside its range. The secret is a 32-byte seed; what [`SecretKey`] keeps
+//! [`SecretKey::pruned`] key has the leaf indices `0..2^b` only (lean-xmss's
+//! `keygen S b`), for testnets and tests; its public key is not the full key's,
+//! and it refuses to sign outside its range. Any other range was a key until
+//! leanVM 0.25 and is refused since 0.26. The secret is a 32-byte seed; what [`SecretKey`] keeps
 //! beside it is one level of the tree, which [`SecretKey::cache_to_bytes`]
 //! saves and [`SecretKey::from_cache_bytes`] reloads without rehashing.
 //!
@@ -111,6 +114,9 @@ pub enum LeanXmssError {
     /// A range of leaf indices that holds none, or ends past the last one.
     #[error("leaf range {first}..={last} holds no leaf of a leanXMSS key")]
     EmptyLeafRange { first: u64, last: u64 },
+    /// A range that is not the first `2^b` leaves: leanVM 0.26 has no such key.
+    #[error("leaf range {first}..={last} is not the first 2^b leaves of a leanXMSS key")]
+    UnsupportedLeafRange { first: LeafIndex, last: LeafIndex },
     /// A saved cache that is malformed, or not the cache of this seed and
     /// public key.
     #[error("the leanXMSS key cache does not belong to this seed and public key")]
@@ -199,13 +205,13 @@ impl From<Signature> for XmssSignature {
 }
 
 /// The leaf index at the front of an encoded signature, without decoding the
-/// rest: four bytes, little endian. Refuses bytes that are not a signature's
+/// rest: four bytes, big endian. Refuses bytes that are not a signature's
 /// width.
 pub fn signature_leaf_index(signature: &[u8]) -> Result<LeafIndex, LeanXmssError> {
     let bytes = sized::<XMSS_SIGNATURE_SIZE>("signature", signature)?;
     let mut index = [0u8; XMSS_LEAF_INDEX_SIZE];
     index.copy_from_slice(&bytes[..XMSS_LEAF_INDEX_SIZE]);
-    Ok(LeafIndex::from_le_bytes(index))
+    Ok(LeafIndex::from_be_bytes(index))
 }
 
 /// `xmss_verify`: whether `signature` signs `message` under `pubkey` at the
@@ -233,7 +239,7 @@ pub fn verify_bytes(pubkey: &[u8], message: &[u8], signature: &[u8]) -> bool {
     verify(&pubkey, message, &signature)
 }
 
-/// Whether the public parameter of `public_key`, its second half, is the one
+/// Whether the public parameter of `public_key`, its first half, is the one
 /// `seed` gives over `leaves`: a hash of the two, so this costs one
 /// permutation. `false` for a key of another seed or of another range. `true`
 /// says nothing of the key's root.
@@ -241,6 +247,13 @@ pub fn is_key_of(seed: &Seed, public_key: &PublicKey, leaves: &RangeInclusive<Le
     let (public_param, mut sk_prf) = internals::key_values(seed, leaves);
     internals::wipe(&mut sk_prf);
     public_param == *internals::pk_public_param(&public_key.0)
+}
+
+/// The `b` of a key over `leaves`, when they are the first `2^b` leaves: the
+/// only ranges a leanXMSS key has.
+fn log_leaves(leaves: &RangeInclusive<LeafIndex>) -> Option<u32> {
+    let count = u64::from(*leaves.end()) + 1;
+    (*leaves.start() == 0 && count.is_power_of_two()).then(|| count.trailing_zeros())
 }
 
 /// The leaves a saved cache says its key is over: what its first eight bytes
@@ -348,8 +361,8 @@ impl std::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
-    /// The key of `seed` over the leaf indices `leaves`, both ends included.
-    /// Hashes every one-time key of the range once, so its cost grows with the
+    /// The key of `seed` over the leaf indices `leaves`, both ends included,
+    /// which must be the first `2^b` leaves ([`log_leaves`]). Hashes every one-time key of the range once, so its cost grows with the
     /// range's length; unless the range is every leaf, the public key is not
     /// the specification's full key. Refuses an empty range and one that ends
     /// past the last leaf.
@@ -361,9 +374,11 @@ impl SecretKey {
         }
         let first = leaf_index(first)?;
         let last = leaf_index(last)?;
-        scheme::LeanXmssExpandedSecretKey::pruned(seed, first..=last)
+        let unsupported = LeanXmssError::UnsupportedLeafRange { first, last };
+        log_leaves(&(first..=last))
+            .and_then(|b| scheme::LeanXmssExpandedSecretKey::pruned(seed, b))
             .map(Self)
-            .ok_or(empty)
+            .ok_or(unsupported)
     }
 
     /// Reloads a key from its seed, its public key and the bytes of
@@ -480,8 +495,8 @@ mod tests {
         assert_eq!(pk.to_bytes().len(), 40);
         let bytes = signature.to_bytes();
         assert_eq!(bytes.len(), 2264);
-        // The leaf index, four bytes little endian, leads the signature.
-        assert_eq!(bytes[..4], 5u32.to_le_bytes());
+        // The leaf index, four bytes big endian, leads the signature.
+        assert_eq!(bytes[..4], 5u32.to_be_bytes());
         assert_eq!(signature.leaf_index(), 5);
         assert_eq!(signature_leaf_index(&bytes), Ok(5));
 
@@ -498,7 +513,7 @@ mod tests {
 
     #[test]
     fn signing_is_deterministic_and_round_trips_through_bytes() {
-        let sk = key(10..=12);
+        let sk = key(0..=15);
         let first = sk.sign(&message(2), 11).unwrap();
         let again = sk.sign(&message(2), 11).unwrap();
         assert_eq!(first, again);
@@ -544,7 +559,7 @@ mod tests {
         // Another key, of another seed or of the same seed's other range.
         let other_seed = SecretKey::pruned(&[0x11; SEED_SIZE], 0..=3).unwrap();
         assert!(!verify(&other_seed.public_key(), &message(3), &signature));
-        let other_range = key(0..=4);
+        let other_range = key(0..=7);
         assert_ne!(other_range.public_key(), pk);
         assert!(!verify(&other_range.public_key(), &message(3), &signature));
         let mut pk_bytes = pk.to_bytes();
@@ -563,7 +578,7 @@ mod tests {
         let pk = sk.public_key();
         let mut bytes = sk.sign(&message(5), 1).unwrap().to_bytes();
         for leaf in [0u32, 2, 3, 1 << 20, u32::MAX] {
-            bytes[..4].copy_from_slice(&leaf.to_le_bytes());
+            bytes[..4].copy_from_slice(&leaf.to_be_bytes());
             assert!(!verify_bytes(&pk.to_bytes(), &message(5), &bytes), "{leaf}");
         }
     }
@@ -597,30 +612,26 @@ mod tests {
 
     #[test]
     fn a_leaf_outside_the_key_is_refused_not_signed() {
-        let sk = key(4..=6);
-        assert_eq!(sk.leaf_indices(), 4..=6);
+        let sk = key(0..=3);
+        assert_eq!(sk.leaf_indices(), 0..=3);
         assert_eq!(
-            sk.sign(&message(7), 3).unwrap_err(),
+            sk.sign(&message(7), 4).unwrap_err(),
             LeanXmssError::LeafOutsideKey {
-                leaf_index: 3,
-                first: 4,
-                last: 6,
+                leaf_index: 4,
+                first: 0,
+                last: 3,
             }
         );
-        assert!(matches!(
-            sk.sign(&message(7), 7),
-            Err(LeanXmssError::LeafOutsideKey { leaf_index: 7, .. })
-        ));
         // A leaf the specification's `Uint64` can name but the scheme cannot.
         assert_eq!(
             sk.sign(&message(7), 1 << 32).unwrap_err(),
             LeanXmssError::LeafIndexOutOfRange(1 << 32)
         );
-        assert!(sk.sign(&message(7), 6).is_ok());
+        assert!(sk.sign(&message(7), 3).is_ok());
     }
 
     #[test]
-    fn an_empty_or_too_wide_range_is_refused() {
+    fn a_range_no_key_has_is_refused() {
         assert!(matches!(
             SecretKey::pruned(&SEED, RangeInclusive::new(5, 4)),
             Err(LeanXmssError::EmptyLeafRange { first: 5, last: 4 })
@@ -633,22 +644,29 @@ mod tests {
             SecretKey::pruned(&SEED, (1 << 32)..=(1 << 32)).unwrap_err(),
             LeanXmssError::LeafIndexOutOfRange(1 << 32)
         );
-        // The last leaf of the full range is a leaf like any other.
-        let top = key(u64::from(u32::MAX)..=u64::from(u32::MAX));
-        let signature = top.sign(&message(8), u64::from(u32::MAX)).unwrap();
-        assert_eq!(signature.to_bytes()[..4], u32::MAX.to_le_bytes());
-        assert!(verify(&top.public_key(), &message(8), &signature));
+        // Only the first 2^b leaves are a key's.
+        let top = u32::MAX;
+        for (first, last) in [(0, 2), (1, 1), (4, 7), (0, top - 1), (top, top)] {
+            assert_eq!(
+                SecretKey::pruned(&SEED, u64::from(first)..=u64::from(last)).unwrap_err(),
+                LeanXmssError::UnsupportedLeafRange { first, last }
+            );
+            assert_eq!(log_leaves(&(first..=last)), None);
+        }
+        assert_eq!(log_leaves(&(0..=0)), Some(0));
+        assert_eq!(log_leaves(&(0..=15)), Some(4));
+        assert_eq!(log_leaves(&(0..=top)), Some(32));
     }
 
     #[test]
     fn a_key_reloads_from_its_cache_and_refuses_another_s() {
-        let sk = key(0..=9);
+        let sk = key(0..=15);
         let pk = sk.public_key();
         let cache = sk.cache_to_bytes();
 
         let reloaded = SecretKey::from_cache_bytes(&SEED, &pk, &cache).unwrap();
         assert_eq!(reloaded.public_key(), pk);
-        assert_eq!(reloaded.leaf_indices(), 0..=9);
+        assert_eq!(reloaded.leaf_indices(), 0..=15);
         let signature = reloaded.sign(&message(9), 9).unwrap();
         assert_eq!(signature, sk.sign(&message(9), 9).unwrap());
         assert!(verify(&pk, &message(9), &signature));
@@ -658,7 +676,7 @@ mod tests {
             SecretKey::from_cache_bytes(&[0x11; SEED_SIZE], &pk, &cache).unwrap_err(),
             LeanXmssError::CacheMismatch
         );
-        let other = key(0..=8).public_key();
+        let other = key(0..=7).public_key();
         assert!(SecretKey::from_cache_bytes(&SEED, &other, &cache).is_err());
         assert!(SecretKey::from_cache_bytes(&SEED, &pk, &cache[..cache.len() - 1]).is_err());
         assert!(SecretKey::from_cache_bytes(&SEED, &pk, &[]).is_err());
@@ -666,15 +684,21 @@ mod tests {
         let last = damaged.len() - 1;
         damaged[last] ^= 1;
         assert!(SecretKey::from_cache_bytes(&SEED, &pk, &damaged).is_err());
+        // A cache naming a range no key has.
+        let mut other_range = cache;
+        other_range[4..8].copy_from_slice(&14u32.to_le_bytes());
+        assert_eq!(
+            SecretKey::from_cache_bytes(&SEED, &pk, &other_range).unwrap_err(),
+            LeanXmssError::CacheMismatch
+        );
     }
 
     /// The stored level rebuilt from the seed is leanVM's own, whole
-    /// subtrees and the surrogates of cut ones alike: ranges that start, end
-    /// or fit inside one node of it, and both ends of the tree.
+    /// subtrees and the surrogates of cut ones alike: ranges that fit inside
+    /// one node of it, fill one, and span several.
     #[test]
     fn a_stored_node_is_the_one_its_seed_gives() {
-        let top = u32::MAX;
-        for leaves in [0..=0, 0..=15, 7..=1023, 1000..=3000, top - 1030..=top] {
+        for leaves in [0..=0, 0..=15, 0..=1023, 0..=4095] {
             let key = key(u64::from(*leaves.start())..=u64::from(*leaves.end()));
             let cache = key.cache_to_bytes();
             assert_eq!(cache_leaf_indices(&cache), Some(leaves.clone()));
@@ -691,15 +715,17 @@ mod tests {
 
     #[test]
     fn a_public_key_names_its_seed_and_its_range() {
-        let public_key = key(0..=9).public_key();
-        assert!(is_key_of(&SEED, &public_key, &(0..=9)));
-        assert!(!is_key_of(&SEED, &public_key, &(0..=10)));
-        assert!(!is_key_of(&[0x11; SEED_SIZE], &public_key, &(0..=9)));
-        // The root is not bound: only the parameter half is read.
+        let public_key = key(0..=15).public_key();
+        assert!(is_key_of(&SEED, &public_key, &(0..=15)));
+        assert!(!is_key_of(&SEED, &public_key, &(0..=31)));
+        assert!(!is_key_of(&[0x11; SEED_SIZE], &public_key, &(0..=15)));
+        // The root, the key's second half, is not bound: only the parameter
+        // half is read.
         let mut bytes = public_key.to_bytes();
-        bytes[0] ^= 1;
+        let root_at = bytes.len() - internals::N;
+        bytes[root_at] ^= 1;
         let other_root = PublicKey::from_bytes(&bytes).unwrap();
-        assert!(is_key_of(&SEED, &other_root, &(0..=9)));
+        assert!(is_key_of(&SEED, &other_root, &(0..=15)));
     }
 
     /// A public key and a cache forged together, the seed's own public
@@ -708,11 +734,11 @@ mod tests {
     /// Refused whichever end of the stored level was changed, and fast.
     #[test]
     fn a_cache_and_public_key_that_agree_but_are_not_the_seeds_are_refused() {
-        let leaves = 0..=3000;
+        let leaves = 0..=4095;
         let key = key(leaves);
         let cache = key.cache_to_bytes();
         let last_node = cache.len() - internals::N;
-        for (at, leaf_index) in [(CACHE_RANGE_SIZE, 0), (last_node, 3000)] {
+        for (at, leaf_index) in [(CACHE_RANGE_SIZE, 0), (last_node, 4095)] {
             let mut forged = cache.clone();
             forged[at] ^= 1;
             let public_key = forged_public_key(&key, &forged);
@@ -759,8 +785,10 @@ mod tests {
                 .map(|(children, index)| internals::node(public_param, level, index, children))
                 .collect();
         }
+        // The root is the key's second half (`P || root`).
         let mut bytes = public_key.to_bytes();
-        bytes[..internals::N].copy_from_slice(&nodes[0]);
+        let root_at = bytes.len() - internals::N;
+        bytes[root_at..].copy_from_slice(&nodes[0]);
         PublicKey::from_bytes(&bytes).unwrap()
     }
 
@@ -781,11 +809,12 @@ mod tests {
         out
     }
 
-    /// eth2-val-tools' known answer (its ERC-8519 keystore vectors): the
-    /// public key, over leaves `0..=15`, of the leanXMSS seed ERC-8517
-    /// expands from the account seed of `m/5326/3600/1/0/0` of the BIP-39
-    /// test mnemonic. Another implementation of the same scheme gets the
-    /// same key from the same seed and range.
+    /// eth2-val-tools' known answer (its ERC-8519 keystore vectors, at its
+    /// leanVM 0.25 commit a75bec2f): the public key, over leaves `0..=15`, of
+    /// the leanXMSS seed ERC-8517 expands from the account seed of
+    /// `m/5326/3600/1/0/0` of the BIP-39 test mnemonic. Another
+    /// implementation of the same scheme gets the same key from the same seed
+    /// and range, and leanVM 0.26 the same key as 0.25.
     #[test]
     fn a_pruned_key_matches_eth2_val_tools_known_answer() {
         let seed: Seed =
@@ -796,7 +825,7 @@ mod tests {
         let key = SecretKey::pruned(&seed, 0..=15).unwrap();
         assert_eq!(
             hex::encode(key.public_key().to_bytes()),
-            "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06"
+            "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58"
         );
     }
 

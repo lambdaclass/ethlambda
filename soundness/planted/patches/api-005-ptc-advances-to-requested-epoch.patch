@@ -1,0 +1,18 @@
+# Planted bug: PTC duties past the head's window advance the head state to the requested epoch instead of the first epoch whose window covers it
+# Invariant: API-005
+# Expect: beacon::ptc::tests::next_epoch_duties_advance_only_to_the_lookahead_boundary
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 93ba493d..2eb928ac 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -271,9 +271,7 @@ fn ptc_duties(
+     let state: Arc<BeaconState> = if readable_from_head {
+         head_state
+     } else {
+-        let lookahead_epoch = epoch
+-            .saturating_sub(preset::MIN_SEED_LOOKAHEAD)
+-            .max(config.gloas_fork_epoch);
++        let lookahead_epoch = epoch;
+         state_for_epoch(store, head_root, lookahead_epoch)?
+     };
+ 

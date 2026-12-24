@@ -5,7 +5,7 @@
 //! [`VRF_PROOF_SIZE`]-byte `VRFProof`, which `process_randao` checks with
 //! `is_valid_vrf_proof` ([`verify_proof`]).
 //!
-//! The tree is leanVM's `lean_vrf` crate at the `bindings-v0.24.0` tag,
+//! The tree is leanVM's `lean_vrf` crate at the `bindings-v0.26.0` tag,
 //! the construction the specification's honest validator guide writes out
 //! (`compute_vrf_secret`, `compute_vrf_leaf`, `compute_vrf_node`): every value
 //! is the first 40 bytes of a SHAKE256 output.
@@ -202,10 +202,9 @@ pub fn proof_from_values(values: &[Bytes40; VRF_TREE_DEPTH + 1]) -> Proof {
 }
 
 /// The specification's `shake256`: the first 40 bytes of the SHAKE256 output
-/// of `parts`, concatenated (`shake256(data) -> Bytes40`). Behind the PQ
-/// fork's legacy derivations (`compute_legacy_xmss_pubkey`,
-/// `compute_legacy_vrf_root`, `compute_validator_deposit_pubkey`), and the
-/// hash the VRF tree is built from.
+/// of `parts`, concatenated (`shake256(data) -> Bytes40`). The hash the VRF
+/// tree is built from. The legacy key derivations used it too until
+/// consensus-specs #6021 moved them to Keccak-256.
 pub fn shake256(parts: &[&[u8]]) -> Bytes40 {
     use sha3::Shake256;
     use sha3::digest::{ExtendableOutput, Update, XofReader};

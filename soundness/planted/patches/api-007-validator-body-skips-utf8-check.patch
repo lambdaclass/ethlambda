@@ -1,0 +1,18 @@
+# Planted bug: json_body parses the body's bytes again, which skips a member the request does not define without checking it is UTF-8, so a committee subscription or proposer preparation beside such a member takes effect
+# Invariant: API-007
+# Expect: beacon::validator::tests::an_entry_body_that_is_not_utf8_is_refused_and_changes_nothing
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..c77c4b5f 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -130,9 +130,7 @@ pub(crate) fn routes() -> Router<Store> {
+ /// a body whose ignored member is not would be read as the text around it.
+ /// Such a body is the same `400`, which does not quote it.
+ pub(crate) fn json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+-    const INVALID: ApiError = ApiError::BadRequest("invalid request body");
+-    let text = std::str::from_utf8(body).map_err(|_| INVALID)?;
+-    serde_json::from_str(text).map_err(|_| INVALID)
++    serde_json::from_slice(body).map_err(|_| ApiError::BadRequest("invalid request body"))
+ }
+ 
+ /// The array a submission route takes, by its `Content-Type`: the SSZ list

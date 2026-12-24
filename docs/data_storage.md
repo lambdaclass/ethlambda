@@ -69,7 +69,7 @@ The two implementations live in `crates/storage/src/backend/`:
 
 | Backend           | Details                                                                                                                                                                                                                       |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RocksDBBackend`  | One column family per table. Writes go through a native `WriteBatch` with `sync=false` (no fsync per commit). `States` and `StateDiffs` keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. |
+| `RocksDBBackend`  | One column family per table. Writes go through a native `WriteBatch` with `sync=false` (no fsync per commit). `States` and `StateDiffs` keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. `DataColumns` and `PendingDataColumns` do the same, for the reason given under [DataColumns](#datacolumns). |
 | `InMemoryBackend` | A `HashMap` per table behind an `RwLock`. Its `prefix_iterator` sorts keys lexicographically to match RocksDB's iteration order, because pruning relies on slot-ordered early-stop scans (see [Key encoding](#key-encoding)). |
 
 ### Store: all the semantics
@@ -236,10 +236,10 @@ pruned.
 
 That walk never writes the common ancestor itself, and at bootstrap the head
 is the anchor, so the anchor's own slot is written separately: by `init_store`
-on a lean directory, and by `index_beacon_anchor` (called from the beacon
+on a lean directory, and by `init_beacon_anchor` (called from the beacon
 `get_forkchoice_store`) on a beacon one, keyed by the anchor block's slot
-rather than the anchor state's. A beacon directory bootstrapped before
-`index_beacon_anchor` existed has no row for its anchor.
+rather than the anchor state's. A beacon directory bootstrapped before the
+bootstrap wrote this row has none for its anchor.
 
 Backs the plans of both chains' BlocksByRange answers over req/resp
 (`Store::canonical_beacon_blocks`, and `Store::canonical_blocks` on lean,
@@ -264,7 +264,7 @@ whenever a block crosses a `SNAPSHOT_ANCHOR_INTERVAL`-slot boundary. These
 anchors are the base every diff chain resolves against, so reconstruction
 always terminates. Pruned below the finalized block's snapshot interval (see
 [Pruning](#pruning)), which never removes a snapshot a kept state's chain
-still needs.
+still needs, nor the genesis snapshot at slot 0.
 
 The genesis validator registry is constant for the life of the chain
 (`validators` is fixed at genesis; the lean STF never mutates it), but it has
@@ -296,19 +296,21 @@ different checkpoints.
 | `config`                       | `Config`     | both   | The node's runtime configuration, except the keys below that have rows of their own |
 | `config_gas_limit_schedule`    | `List[GasLimitScheduleEntry, 32]` | both | `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261); absent in a directory written before it |
 | `config_min_transaction_gas`   | `u64`        | both   | `MIN_TRANSACTION_GAS` (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it |
+| `config_attester_slashings_disabled_epoch` | `u64` | both | `ATTESTER_SLASHINGS_DISABLED_EPOCH` (fulu, EIP-8560); absent in a directory written before it |
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
-| `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted; absent means 0 |
+| `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0 |
 | `safe_target`                  | `H256`       | lean   | Current safe target (see [lmd_ghost.md](lmd_ghost.md))        |
 | `latest_justified`             | `Checkpoint` | both   | Latest justified checkpoint                                   |
 | `latest_finalized`             | `Checkpoint` | both   | Latest finalized checkpoint                                   |
 | `beacon_unrealized_justified`  | `Checkpoint` | beacon | Unrealized justified checkpoint (beacon `Checkpoint`)         |
 | `beacon_unrealized_finalized`  | `Checkpoint` | beacon | Unrealized finalized checkpoint (beacon `Checkpoint`)         |
+| `beacon_fast_confirmed_root`   | `H256`       | beacon | The root the [Fast Confirmation Rule](beacon_stf.md#fast-confirmation-rule) last reported as confirmed; rewritten whenever a run reports a different root, and read once per process (`Store::fast_confirmation_restart_root`) for `get_restart_resilient_confirmed_root`. Absent until a run has confirmed anything |
 | `validator_custody_count`      | `u64`        | beacon | Highest custody group count attached validators have required; only ever raised, absent until one has (see [Validator custody](beacon_wire.md#validator-custody)) |
-| `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns |
+| `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns. Both rows are absent in a directory written before them, which reads as no record |
 | `custody_since_slot`           | `u64`        | beacon | First slot from which every column of `custodied_group_count` is held; `Status` reports it when later than the anchor |
-| `p2p_metadata_seq_number`      | `u64`        | beacon | Highest p2p `MetaData` `seq_number` the node has served, written when the P2P actor starts and at every bump, before a peer can be told it; a restart serves one past this, and a start with no row `0` (see [The MetaData sequence number](beacon_wire.md#the-metadata-sequence-number)). Absent until a beacon node of a build that writes it has started |
-| `local_enr`                    | RLP `NodeRecord` | both | The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick or a fork boundary's `eth2` republish finds the served record's `seq` moved, and on a graceful shutdown; a restart starts its record from this one's address and above its `seq` (see [Peer discovery](discovery.md)). Absent until discovery has run |
+| `p2p_metadata_seq_number`      | `u64`        | beacon | Highest p2p `MetaData` `seq_number` the node has served, written when the P2P actor starts and at every bump, before a peer can be told it, and never lowered; a restart serves one past this (staying at `u64::MAX`), and a start with no row `0`. A row that cannot be read or does not decode refuses the start and is left as it is (see [The MetaData sequence number](beacon_wire.md#the-metadata-sequence-number)). Absent until a beacon node of a build that writes it has started |
+| `local_enr`                    | RLP `NodeRecord` | both | The ENR this node last served over discovery, written when the P2P actor starts, when a dial tick, a fork boundary's `eth2` republish, a sync committee subnet change's `syncnets` republish or a validator custody raise's `cgc` republish finds the served record's `seq` moved, and on a graceful shutdown; a restart starts its record from this one's address and above its `seq` (see [Peer discovery](discovery.md)). Absent until discovery has run |
 
 Rows marked for one chain are never written on the other, so reaching one
 through the wrong chain's accessor panics naming the key rather than reading a
@@ -367,8 +369,34 @@ the other two cannot, since both presets write the same layout at the same
 version while bounding every SSZ container differently. None of the three has a
 migration path.
 
+`DB_VERSION` (`crates/storage/src/store.rs`) is 10. It is bumped whenever a
+table's key or value layout changes, and `from_db_state` refuses every other
+value rather than migrating: a lean devnet resyncs in minutes, and a wrong
+guess about an old layout corrupts silently.
+
+| Version | Change |
+| --- | --- |
+| 2 | Added `anchor_slot`, which `from_db_state` requires |
+| 3 | Widened `config` with the runtime keys a `config.yaml` supplies, so an older row decodes into the wrong fields |
+| 4 | Added `PRESET_BASE` and `CONFIG_NAME` at the front of `config`'s encoding, with the same consequence |
+| 5 | Added `BeaconUnrealizedJustifications`: an older directory has no row there for any block it already imported, which would read as "not computed yet" rather than "this directory predates the table" |
+| 6 | Widened `config` with the gloas schedule, timing and churn keys |
+| 7 | Moved `States` and `StateDiffs` from root keys to `slot ‖ root` keys (see [Key encoding](#key-encoding)), so `prune_finalized_states` can drop finalized states with a range delete; an older directory's rows are ones no lookup finds |
+| 8 | Widened heze's PQ registration material (80 bytes for a validator, 40 for a builder) and gave each registration its `slot` |
+| 9 | Izar's PQ validator record (version, execution address, sweep threshold, no credentials), the set-sweep-threshold list in PQ's `ExecutionRequests`, and the PQ state's field positions |
+| 10 | Dropped EIP-8205 (consensus-specs #6056): two fields out of the PQ state and two lists out of PQ's `ExecutionRequests`, so a PQ directory written by 9 holds states, blocks and envelopes that no longer decode |
+
+A `Metadata` row that an older directory simply lacks needs no bump, as long as
+its absence reads as the right answer there. The `config_*` rows above, the
+validator custody rows, `beacon_fast_confirmed_root`, `local_enr`,
+`data_columns_pruned_below`, the
+[Beacon API indexes](#beacon-api-indexes) and the
+[light client data](#light-client-data) were all added that way. The
+`ExecutionPayloadEnvelopes` and `BlockTimeliness` tables were added without a
+bump too.
+
 `config` and `chain` are the odd ones out among the mutable rows: written at
-bootstrap (`init_store` for lean, `init_beacon` for beacon) and not mutated as
+bootstrap (`init_store` for lean, `init_beacon_anchor` for beacon) and not mutated as
 the chain progresses. `chain` is never rewritten (it has a getter,
 `Store::chain`, and no setter). `config` (with its `config_*` rows) is
 rewritten in one place, `Store::replace_config`, by a beacon resume whose
@@ -406,7 +434,7 @@ old one would leave it on the old schedule. From then on the file's values,
 `CONFIG_NAME` included, are the ones the node reports.
 
 A beacon directory **shares** `head`, `latest_justified` and `latest_finalized`
-rather than keeping parallel ones. `init_beacon` seeds all three from one
+rather than keeping parallel ones. `init_beacon_anchor` seeds all three from one
 trusted anchor, exactly as `init_store` seeds them on a lean directory, so
 `update_checkpoints` is a single writer for both chains instead of growing an
 absent-key branch per chain. The specification gives a trusted anchor's
@@ -426,9 +454,10 @@ Note what is *not* in the table. There is no stored beacon head row:
 because a second row denominated in `slot ‖ root` would be a value that could
 drift from the first.
 
-`init_beacon` writes the two beacon-only keys plus `db_version`, `chain`,
+`init_beacon_anchor` writes the two beacon-only keys plus `db_version`, `chain`,
 `preset`, `config` and its `config_*` rows, `time`, `head`, `anchor_slot`,
-`latest_justified` and `latest_finalized` in one atomic batch.
+`latest_justified` and `latest_finalized` in one atomic batch, together with
+the anchor block and state (see [Startup and Restore](#startup-and-restore)).
 
 `anchor_slot` is the odd one among these: every other row is either a format
 tag or something a later writer moves, while this one is written once at
@@ -448,7 +477,7 @@ holds, is read through `Store::finalized_state_root`. That needs no
 chain-specific branch: both chains keep their finalized checkpoint in
 `latest_finalized`, and the epoch-to-slot conversion above touches only the
 slot, never the root. It treats a zero root as `Error::UnanchoredDirectory`
-rather than a valid answer, since both `init_store` and `init_beacon` always
+rather than a valid answer, since both `init_store` and `init_beacon_anchor` always
 anchor at a real block root, so a zero root means the directory was built some
 other way or its metadata was corrupted at rest.
 
@@ -462,7 +491,7 @@ root.
 
 The Beacon API keeps its own indexes as additive `Metadata` rows, every key
 under `beacon_api/v1/` (`crates/storage/src/beacon_api_index.rs`). Additive
-keys rather than new tables: `DB_VERSION` stays 7, an older build opens the
+keys rather than new tables: they bumped no `DB_VERSION`, an older build opens the
 directory and never reads them, and no existing row changes.
 
 | Key | Value | Written |
@@ -476,7 +505,6 @@ directory and never reads them, and no existing row changes.
 | `beacon_api/v1/pending_proposer/<slot be><proposer be>` | the roots of the blocks parked before import for that slot and proposer, at most two (32 or 64 bytes); empty when an earlier row did not read, which reads as unknown | in `insert_pending_block`'s own batch, for a block at or above the finalized slot; range-deleted below it once finality moves |
 | `beacon_api/v1/pending_proposer_tracked` | `1` when the directory was created with the `pending_proposer` rows; otherwise the slot (8 bytes, big-endian) through which blocks an older build parked may have none | with the first metadata of a new beacon directory; at the first resume of a directory an older build wrote |
 | `beacon_api/v1/index_state` | revision, completeness, the backfill cursor, rows indexed | by the backfill |
-
 | `beacon_api/v1/rewards/block/<root>` | the proposer and what each kind of operation earned it (40 bytes) | when the Beacon API first computes a canonical block's rewards; never pruned |
 | `beacon_api/v1/lc/…` | light client data | see [Light client data](#light-client-data) |
 
@@ -567,7 +595,9 @@ to the current one, takes what the newly canonical blocks give, drops what a
 reorg displaced however it ranked, and commits all of it in one batch. The
 candidates of a period rank in slot order, so the best one a reorg leaves is the
 last one left. The latest updates are then swapped in memory as a pair and only
-after that announced on the event stream.
+after that announced on the event stream. Finality settles the candidates whose
+signature slot it covers: all but the last of them are dropped, and a period
+wholly before the finalized one keeps none.
 
 A directory written before these rows, or by a build without them since, is
 filled in by a background task of the RPC server
@@ -582,6 +612,14 @@ the head to go on from the last head collected restarts `index_state` and
 clears `collected_from`, so the backfill waits for the collector's first head
 and then covers the gap; it never stops for good, since the collector can hand
 it more at any time.
+
+The collector and the backfill change these rows only through
+`Store::light_client_writer`, which gives the right to write them to one
+thread at a time. `crates/blockchain/tests/light_client_collection.rs` runs the
+official `light_client/data_collection` vectors (reorgs across forks and sync
+committee periods, checked against what a full node serves after every head)
+through the same collector. The release ships them for the minimal preset only,
+so they run under `make test-beacon-minimal`.
 
 On resume, every pre-gloas block at or above the finalized block (the
 finalized block included) whose record is still `not validated` goes back
@@ -628,6 +666,18 @@ arm looks up the finalized root's own slot (from `BlockHeaders`, which is
 never pruned) and prunes to that instead: lower than or equal to the epoch
 start slot, and always a slot some row actually occupies.
 
+Beacon gossip's finalized-ancestry rule (blocks, columns, and votes whose
+state's `block_roots` no longer reach the finalized block) asks about one
+block at a time, so it walks the table by point reads instead of building
+the whole tree (`Store::live_chain_ancestor`). The key starts with the slot,
+so each hop first reads the block's slot (off its Beacon API summary, or its
+`BlockHeaders` row for a block parked before import), then the row. A parent
+link that does not go down in slot, or a row that does not decode, ends the
+walk as untrustworthy rather than looping. Settled answers are cached in
+memory per finalized checkpoint and block root
+(`Store::settled_finalized_ancestry`, 4,096 entries), and every delete or
+standalone rewrite of a `LiveChain` row forgets them.
+
 Presence in `LiveChain` is what makes a block _visible to fork choice_:
 `insert_pending_block` deliberately writes a block's header/body/proof
 **without** a `LiveChain` entry, persisting the heavy proof data (~3 KB+)
@@ -666,9 +716,9 @@ re-fetching and re-verifying them. The same property is what lets block import
 gate checks presence only and hands fork choice `DataAvailability::ColumnsVerified`,
 so the stored sidecars are not decoded and their KZG proofs are not checked a second
 time. A row damaged on disk after it was written therefore does not stop an import;
-the by-root and by-range handlers serve the stored bytes as they are, so it shows up on
-the requesting peer's side, as a chunk that does not decode, and a read error ends the
-answer where it is, logged. One consequence: a sidecar is stored for
+it surfaces when a by-root or by-range answer reads it, since the codec checks every row
+before it goes out and ends the answer there with a `SERVER_ERROR` chunk, as it does on a
+read error (see below). One consequence: a sidecar is stored for
 any block whose header, parent and proposer check out, whether or not that
 block ever actually imports — an equivocation or an orphaned fork's sidecars
 land here too, since gossip only requires a known, unfinalized parent, not a
@@ -686,24 +736,34 @@ to defer that), so a prefix scan over a block's rows reads its sidecars even
 when only the keys are wanted. Two things keep that off the hot paths:
 
 - **The chain actor keeps every block's stored columns as a `u128` mask**
-  (bit `i` for column `i`), loaded from the keys the first time it looks at a
-  block and updated as it writes, since it is the only writer of this table.
+  (`beacon_reconstruction::ColumnMasks`, bit `i` for column `i`), loaded from
+  the keys the first time it looks at a block and updated as it writes, since
+  it is the only writer of this table.
   Duplicate checks, the custody completeness check and the reconstruction
   threshold read the mask, not the table. A mask is only ever made from a
   complete key scan (`data_column_indices_for_strict`): a scan that fails
   partway keeps no entry, and the next look reads again. New columns are
   written in one `WriteBatch` per delivery (`Store::put_data_columns`), never
-  below the retention prune's floor.
+  below the retention prune's floor. Because presence is read from the mask,
+  a test that writes columns straight into the store after the actor has
+  looked at the block must call the test-only `column_masks.forget` for it,
+  or the actor goes on answering from the mask it loaded before the write.
 - **The two request handlers plan, then read by key.** `canonical_data_column_sidecars`
   and `data_column_sidecars_of` decide which `(slot, root, column)` keys answer
   a request without touching a row (a range reads its `BlockRoots` rows through
-  one RocksDB snapshot, so a reorg mid-plan cannot mix two branches); the
+  one `StorageBackend::begin_snapshot_read` view, a RocksDB snapshot, so a
+  reorg mid-plan cannot mix two branches); the
   codec then reads the rows with point lookups, in batches of at most 16 rows
   on the blocking pool, and writes the stored bytes as they are, never
-  re-encoded (`StoredDataColumns::next_checked_batch`). Each row is decoded
+  re-encoded (`StoredDataColumns::next_checked_batch`). Each batch reads under
+  one of 8 permits shared by every answer to every peer
+  (`MAX_STORED_COLUMN_READERS`), given back before its chunks are written, so
+  a slow peer holds none and at most 8 blocking threads read columns at once.
+  Each row is decoded
   there only to check it names the slot, block root and column it is keyed
-  under; a row that does not, or fails to read, ends the answer with a
-  `SERVER_ERROR` chunk. A column this node does not hold is a miss and is left
+  under; a row that does not, fails to read, or is larger than one chunk
+  carries ends the answer: the rows before it go out, then a `SERVER_ERROR`
+  chunk. A column this node does not hold is a miss and is left
   out. The answer is never in memory whole, where a supernode's full range
   answer (`MAX_REQUEST_DATA_COLUMN_SIDECARS`, 16,384 sidecars) used to be
   read, decoded and held on the p2p actor.
@@ -726,7 +786,8 @@ the anchor and the custody record, so a node never serves a range it pruned.
 `Status` advertises it as `earliest_available_slot` only while it falls inside
 the retention window; pruning only drops columns that have left the window, so
 once the window is whole `Status` names the earliest block instead. The chain
-actor drops a checked sidecar below the floor rather than write it, since
+actor (`store_checked_columns`) drops a checked sidecar below the floor rather
+than write it, since
 finality can move it between the p2p checks and the write, and a row below it
 would escape every later prune, which starts at the floor. The row is
 additive: an older directory has none, and nothing was pruned there, so no
@@ -804,6 +865,19 @@ availability gate believes; an unverified row there would let a peer satisfy
 the gate with a column nothing ever judged. A row moves from here to
 `DataColumns` only by passing every check when it is sent back.
 
+A key holds one copy (`crates/blockchain/src/beacon_columns.rs`). Fulu copies
+that pass the proofs differ only in their header signature
+(`CopyIdentity::Signature`), and the p2p layer says whether a recent state
+verified it (`HeaderSignature`). A verified copy replaces an unchecked one under
+the same key, and a verified one held is never replaced. A second unchecked copy
+that differs does not replace the held one, since neither can be told forged
+here, but marks the key contested: when the held copy is replayed, its column
+is asked for again by root, so a forged copy keeps the authentic one out for no
+longer than that replay. A gloas copy carries no signature and is parked before
+its proofs are checked, so any cell or proof of it can differ; copies are told
+apart by their hash tree root instead (`CopyIdentity::Content`), and a second,
+different one marks the key contested the same way.
+
 The chain actor keeps one key per parked row in memory
 (`sidecars_awaiting_parent`, keyed by the parent root it waits on) and the
 bytes here, because a sidecar carries a cell per blob and the queue's size is
@@ -860,11 +934,11 @@ Keyed by root alone rather than `slot ‖ root`, unlike `LiveChain`/`BlockProof`
 see [Key encoding](#key-encoding) above for why. The slot travels in the value
 instead, written alongside the checkpoint by `Store::set_unrealized_justification`.
 
-Two writers: the anchor, at bootstrap (`get_forkchoice_store`), and
-`compute_pulled_up_tip`, called from `on_block` for every newly imported
-block. Both call `Store::set_unrealized_justification` after the block's own
-`insert_signed_block`/`insert_state` have already run — `compute_pulled_up_tip`
-needs the block's post-state, which does not exist until those have — so the
+Two writers: the anchor, at bootstrap (`init_beacon_anchor`, in the batch that
+writes the rest of it), and `compute_pulled_up_tip`, called from `on_block` for
+every newly imported block. The second calls `Store::set_unrealized_justification`
+after the block's own `insert_signed_block`/`insert_state` have already run — it
+needs the block's post-state, which does not exist until those have — so that
 write is not in the same atomic batch as the block's import. A crash between
 the two leaves that one block without an unrealized-justification entry;
 `has_state` then skips re-importing it on resume, so nothing ever fills the
@@ -897,6 +971,11 @@ or change predictably. Instead, `insert_state` writes:
    to its parent (~68 minutes at 4-second slots). This bounds any
    reconstruction walk to at most `SNAPSHOT_ANCHOR_INTERVAL` diff applications.
 
+The one exception is the first child of a state that is past its own block, as an
+anchor advanced over empty slots is: it is a full snapshot with no diff. Its
+history grew from that block's slot, and a diff would measure it from the
+advanced state's.
+
 This is the lean arm. A beacon state is also a diff or, at an anchor, a
 snapshot, but the diff is a byte delta (`beacon_state_delta`) taken against the
 **nearest snapshot on its branch**, not against its parent, and its frame names
@@ -927,6 +1006,13 @@ than trusted blindly: `validate_history_append`
 don't match the expected slot gap or aren't zero-filled for skipped slots,
 so a broken append surfaces at diff-creation time instead of corrupting a
 later reconstruction.
+
+The `config`/`validators` row has no such check. Lean's diff is lossless only
+because the lean state transition never mutates either field; a change that
+made it mutate one would fail nothing, and every state rebuilt from a diff
+would silently carry its snapshot's values instead. The assumptions are listed
+on `StateDiff::from_states`. A beacon diff is a byte delta and assumes none of
+this.
 
 Reads go through `get_state`, which tries three levels:
 
@@ -962,13 +1048,34 @@ Reads go through `get_state`, which tries three levels:
    table and is memoized in the LRU cache before being returned.
 ```
 
-If the diff chain is broken or the target's header is missing, `get_state`
-returns `None` rather than a partial state. If a read fails, or a state on
-the way does not decode (a snapshot, a delta that does not apply to its base,
-a lean snapshot or diff), it returns an error rather than panicking:
-`Error::StateRebuild` wrapping `Error::Storage` or `Error::CorruptState`. A
-`BlockHeaders` row that does not decode still panics, in the slot lookup that
-reads it before any state row. The store logs every failed rebuild at `error`
+On lean, pass 1 reads the `BlockHeaders` row of every block on the way, which
+has to hash to the root it is kept under, and holds what it follows to it: a
+diff's slot and `base_root` have to be the block's slot and `parent_root`, each
+block older than the one built on it, and none more than
+`HISTORICAL_ROOTS_LIMIT` slots before the target, which is as far as a state's
+history goes. A block with a diff whose header has a zero `state_root` is refused
+too, while one with no state row, as a block waiting for its parent is, has no
+state whatever its header says. Of the diffs before the target's it keeps the
+slot and `base_root` alone, which is all pass 2 takes from them.
+
+A lean snapshot, whether the walk ends on it or the target has one of its own
+and needs no walk, is held to the block by its `latest_block_header`, every
+field of which has to be the stored header's. A `state_root` still zero in a
+snapshot at its block's own slot is the one exception: the snapshot then has to
+hash to the stored header's `state_root`, and is returned and cached with it
+filled in, so that the diff of a child written on it is based on the block's real
+root. A snapshot the walk ends on also has to be at the block's slot, since a
+diff is taken from its parent's post-state. The target's own can be past it, for
+an anchor advanced over empty slots, if its header has the root filled in. None
+can be before its block, and a block whose own `state_root` is zero has no
+snapshot.
+
+If the diff chain is broken or a block's header is missing, `get_state`
+returns `None` rather than a partial state. If a read fails, or a row on the
+way does not decode or does not fit the ones around it (a snapshot, a delta
+that does not apply to its base, a lean snapshot, diff or header), it returns an
+error rather than panicking: `Error::StateRebuild` wrapping `Error::Storage` or
+`Error::CorruptState`. The store logs every failed rebuild at `error`
 (`State rebuild failed`, with the root), once per read rather than once per
 caller, since most callers report the error as something else or not at all.
 Each caller decides what an error costs: p2p's column checks drop the sidecar
@@ -1019,6 +1126,14 @@ slot, which has no lookahead, by running the epoch-start state on to the slot
 outside it. Nothing outlives an advancement: whether it
 gave a state, gave `None` or panicked, its entry is removed, so the next
 caller advances again rather than inheriting the failure.
+
+The Beacon API's duty and attestation data requests (`state_for_epoch`) and
+the chain actor's epoch precompute advance a head state through
+`advance_checkpoint_state_shared`, which takes part in the same advancements:
+it joins one of the key under way, a gossip check's included, and a gossip
+check joins one it started, so one `process_slots` serves them all. It is
+never refused for the cap, since those callers are bounded by their own gates,
+but an advancement it starts counts under the cap while it runs.
 
 ## Write Paths: What a Block Import Persists
 
@@ -1079,7 +1194,10 @@ statements, not a pointer a repair may quietly move to an earlier one — so
 it is treated as needing a fresh anchor. Re-importing a block whose `LiveChain`
 row was dropped this way is idempotent the same way any duplicate is: the skip
 check is keyed on `has_state`, not on whether the block is already on record,
-so a stateless block is reprocessed rather than skipped.
+so a stateless block is reprocessed rather than skipped. Import asks it through
+`Store::has_state_at`, which takes the block's slot and gives the same answer
+without looking up `BlockHeaders` for a block that has no state yet: that
+table is keyed by root alone, so finding no row there costs a read from disk.
 
 ## Pruning
 
@@ -1119,19 +1237,28 @@ processed):
 - `prune_finalized_states`: range-deletes `States` and `StateDiffs` over
   `[watermark, cut)`, where `cut` is the start of the snapshot interval that
   holds the finalized **block** (its own slot from `BlockHeaders`, not the
-  checkpoint's epoch-start slot) and `watermark` is `states_pruned_below`, the
-  previous call's `cut`. The watermark is written in the same atomic batch as
-  the deletes, so consecutive ranges are adjacent and never overlap, even
-  across restarts. Safe because a diff-chain walk stops at the first snapshot
-  on its branch, and the first block of any branch inside an interval is a
-  snapshot, so every walk from a kept state stops at or after `cut`; blocks
-  below finality are never imported again, so nothing is written below the
-  watermark afterwards. A state handed to the writer thread *before* finality
-  moved can still be queued, though, so a call that has a range to delete
-  first flushes that thread (`StateWriterHandle::flush`), and every earlier
-  write commits before the tombstones do. Lean runs it inside
-  `prune_old_data`; beacon runs it from the chain actor's finality horizon,
+  checkpoint's epoch-start slot) and `watermark` is `states_pruned_below`
+  (`KEY_STATES_PRUNED_BELOW`), the previous call's `cut`. Slot 0 is never in
+  the range (the first call starts at slot 1), so a directory anchored at
+  genesis keeps its genesis state for good, as it keeps its genesis block: the
+  Beacon API's `genesis` state id reads it (soundness invariant `STORE-001`).
+  The watermark is written in the same atomic batch as the deletes, so
+  consecutive ranges are adjacent and never overlap, even across restarts.
+  Safe because a diff-chain walk stops at the first snapshot on its branch,
+  and the first block of any branch inside an interval is a snapshot, so every
+  walk from a kept state stops at or after `cut`; blocks below finality are
+  never imported again, so nothing is written below the watermark afterwards.
+  A state handed to the writer thread *before* finality moved can still be
+  queued, though, so a call that has a range to delete first flushes that
+  thread (`StateWriterHandle::flush`), and every earlier write commits before
+  the tombstones do. Lean runs it inside `prune_old_data`; beacon runs it from
+  the chain actor's finality horizon (`evict_held_blocks_at_or_below_finality`),
   after every tick and import, where the common case is one metadata read.
+  Lean does not cut behind its current finalized checkpoint alone, since a
+  reorg can move it back: it takes the lower of that and the finalized
+  checkpoint recorded in the justified block's state, which no head built on
+  that block can finalize less than. A justified checkpoint that moves to
+  another branch can still take finality below it.
 
 **Never pruned, by design:** `BlockHeaders`, `BlockBodies`, `BlockRoots`, and
 `Metadata`. Headers, bodies and the canonical slot index are the full
@@ -1182,7 +1309,7 @@ A `Store` is created through one of four constructors in
 | ---------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `from_anchor_state`    | Lean genesis boot                       | Initializes from the genesis state (no anchor block body)                                          |
 | `get_forkchoice_store` | Lean [checkpoint sync](checkpoint_sync.md) | Initializes from a downloaded finalized state + anchor block, after validating they are consistent |
-| `init_beacon`          | Beacon [checkpoint sync](checkpoint_sync.md) | Writes a beacon directory's `Metadata` in one atomic batch, all seeded to one trusted anchor. The anchor block and state themselves are written separately, by `ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store` (the specification's own construction rules, which this crate cannot depend on) |
+| `init_beacon_anchor`   | Beacon [checkpoint sync](checkpoint_sync.md), or a loaded network's genesis | Initializes from an anchor state + block that `ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store` has checked (the specification's own construction rules, which this crate cannot depend on) |
 | `from_db_state`        | Resume from an existing data directory   | Loads whichever chain the directory holds, without judging whether it is the right one            |
 
 The first two funnel into `init_store`, which writes the anchor in **one
@@ -1196,15 +1323,17 @@ starts at genesis rather than at zero because it is an absolute timestamp, so
 genesis is the value that means "the clock has not moved yet"; every derived
 reading is zero there.
 
-`init_beacon`'s own atomic batch is the beacon-directory keys listed under
-[Metadata](#metadata) above; the anchor's `States`/`BlockHeaders`/`BlockBodies`
-entries are written by its caller instead, through the same `insert_state` and
-`insert_signed_block` an ordinary block import uses, followed by the anchor's
-own `BeaconUnrealizedJustifications` row (`set_unrealized_justification`), the
-same order every later block's import follows too — see
-[BeaconUnrealizedJustifications](#beaconunrealizedjustifications) above. The
-one row an import does not write is the anchor's `BlockRoots` entry, which
-`index_beacon_anchor` adds right after the block (see [BlockRoots](#blockroots)).
+`init_beacon_anchor` writes its anchor in **one atomic batch** as well: the
+beacon-directory keys listed under [Metadata](#metadata) above, with `time` at
+the anchor's own clock, the anchor block's `BlockHeaders` row (a beacon block has
+no `BlockBodies` row), its `LiveChain` and `BlockRoots` entries, the state as a
+full snapshot in `States`, its `BeaconUnrealizedJustifications` row, its Beacon
+API index rows and, for a gloas block, its `BlockTimeliness` row. A backend that
+refuses any of it fails the call with an error and keeps none of it, so no crash
+or full disk leaves metadata naming a head with no block or state behind it.
+Overwriting an older directory, it also deletes the `StateDiffs` row the state
+may have had there. `init_beacon`, which writes the `Metadata` rows alone, is
+what tests build a store without an anchor block with.
 
 `from_db_state` is the restore path: it reads `db_version`, `preset`, `chain`,
 `config` (with whichever `config_*` rows the directory has) and `anchor_slot`

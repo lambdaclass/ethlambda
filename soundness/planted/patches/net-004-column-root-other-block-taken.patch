@@ -1,0 +1,32 @@
+# Planted bug: a column by-root answer may carry another block's sidecar
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..47d48295 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4853,9 +4853,6 @@ fn check_column_root_answer(
+         if !seen.insert(index) {
+             return Err(format!("column {index} sent twice"));
+         }
+-        if sidecar.block_root() != block_root {
+-            return Err(format!("column {index} is another block's"));
+-        }
+     }
+     Ok(())
+ }
+@@ -4887,12 +4884,8 @@ fn split_column_answer(
+     let mut shares: Vec<Vec<DataColumnSidecar>> = asks.iter().map(|_| Vec::new()).collect();
+     for sidecar in sidecars {
+         let block_root = sidecar.block_root();
+-        let Some(share) = asks.iter().position(|ask| ask.block_root == block_root) else {
+-            let index = sidecar.index();
+-            return Err(format!(
+-                "column {index} is of block {block_root}, which was not asked about"
+-            ));
+-        };
++        let named = asks.iter().position(|ask| ask.block_root == block_root);
++        let share = named.unwrap_or(0);
+         shares[share].push(sidecar);
+     }
+     for (ask, share) in asks.iter().zip(&shares) {

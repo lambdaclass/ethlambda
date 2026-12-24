@@ -537,7 +537,7 @@ dependencies = [
  "nom",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "time",
 ]
 
@@ -1164,7 +1164,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1606,7 +1606,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
 dependencies = [
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2010,11 +2010,11 @@ dependencies = [
  "ethlambda-test-fixtures",
  "ethlambda-types",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "serde",
  "serde_json",
  "spawned-concurrency",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2034,7 +2034,7 @@ dependencies = [
  "rand 0.10.1",
  "rayon",
  "sha3 0.10.9",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -2050,7 +2050,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -2075,8 +2075,8 @@ dependencies = [
  "ethlambda-validator",
  "futures",
  "libfuzzer-sys",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2089,7 +2089,7 @@ name = "ethlambda-metrics"
 version = "2.0.1"
 dependencies = [
  "prometheus",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2119,10 +2119,10 @@ dependencies = [
  "hex",
  "libp2p",
  "libp2p-mplex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "lru",
  "rand 0.8.6",
  "rayon",
@@ -2130,7 +2130,7 @@ dependencies = [
  "sha2 0.10.9",
  "snap",
  "spawned-concurrency",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -2155,16 +2155,16 @@ dependencies = [
  "futures-util",
  "hex",
  "itoa",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "reqwest",
  "rustls",
  "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tikv-jemalloc-ctl",
  "tokio",
  "tokio-util",
@@ -2176,11 +2176,10 @@ dependencies = [
 name = "ethlambda-ssz-tree"
 version = "2.0.1"
 dependencies = [
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "rayon",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2195,14 +2194,14 @@ dependencies = [
  "ethlambda-types",
  "foldhash 0.2.0",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "lru",
  "num-bigint",
  "rayon",
  "sha2 0.10.9",
  "sha3 0.10.9",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -2216,11 +2215,11 @@ dependencies = [
  "ethlambda-metrics",
  "ethlambda-types",
  "foldhash 0.2.0",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "lru",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "xdelta3",
 ]
@@ -2231,6 +2230,7 @@ version = "2.0.1"
 dependencies = [
  "bytes",
  "ethlambda-metrics",
+ "ethlambda-types",
  "flate2",
  "hex",
  "http",
@@ -2259,8 +2259,8 @@ dependencies = [
  "ethlambda-state-transition",
  "ethlambda-types",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "serde",
  "serde_json",
 ]
@@ -2271,14 +2271,14 @@ version = "2.0.1"
 dependencies = [
  "ethlambda-ssz-tree",
  "hex",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "serde",
  "sha2 0.10.9",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2298,18 +2298,20 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "libc",
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-derive 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-types 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "mime",
  "pbkdf2",
  "reqwest",
+ "rusqlite",
  "scrypt",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sha2 0.10.9",
  "subtle",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2321,7 +2323,7 @@ dependencies = [
 [[package]]
 name = "ethrex-blockchain"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "crossbeam",
@@ -2337,7 +2339,7 @@ dependencies = [
  "libssz-merkle 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rayon",
  "rustc-hash",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2346,7 +2348,7 @@ dependencies = [
 [[package]]
 name = "ethrex-common"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -2374,14 +2376,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "ethrex-crypto"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -2396,14 +2398,14 @@ dependencies = [
  "ripemd",
  "secp256k1 0.30.0",
  "sha2 0.10.9",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tiny-keccak",
 ]
 
 [[package]]
 name = "ethrex-guest-program"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -2420,13 +2422,13 @@ dependencies = [
  "rkyv",
  "serde",
  "serde_with",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ethrex-l2-common"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -2437,14 +2439,14 @@ dependencies = [
  "rkyv",
  "serde",
  "serde_with",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "ethrex-levm"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",
@@ -2456,25 +2458,25 @@ dependencies = [
  "rustc-hash",
  "serde",
  "strum",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ethrex-metrics"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "ethrex-common",
  "serde",
  "serde_json",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "ethrex-p2p"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2507,7 +2509,7 @@ dependencies = [
  "snap",
  "spawned-concurrency",
  "spawned-rt",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2517,17 +2519,17 @@ dependencies = [
 [[package]]
 name = "ethrex-rlp"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "ethereum-types",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ethrex-storage"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2543,7 +2545,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -2551,7 +2553,7 @@ dependencies = [
 [[package]]
 name = "ethrex-trie"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2565,13 +2567,13 @@ dependencies = [
  "rustc-hash",
  "serde",
  "spin",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ethrex-vm"
 version = "34.0.0"
-source = "git+https://github.com/lambdaclass/ethrex?rev=0f5c78e12edd7caae5d627cf891ad4a6f6724f24#0f5c78e12edd7caae5d627cf891ad4a6f6724f24"
+source = "git+https://github.com/lambdaclass/ethrex?rev=0eda6f00c229f312de8974e0021093e2a7fe5350#0eda6f00c229f312de8974e0021093e2a7fe5350"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",
@@ -2582,7 +2584,7 @@ dependencies = [
  "ethrex-rlp",
  "rustc-hash",
  "serde",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -2606,6 +2608,18 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fastbloom"
@@ -3168,7 +3182,7 @@ dependencies = [
  "ipnet",
  "jni",
  "rand 0.10.1",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tinyvec",
  "tokio",
  "tracing",
@@ -3189,7 +3203,7 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.1",
  "ring",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "url",
@@ -3216,7 +3230,7 @@ dependencies = [
  "resolv-conf",
  "smallvec",
  "system-configuration",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -3772,7 +3786,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "walkdir",
  "windows-link",
 ]
@@ -3890,7 +3904,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM.git?rev=8b49ee6b722003675d0eaeeb6ff005c05075c0e9#8b49ee6b722003675d0eaeeb6ff005c05075c0e9"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
 
 [[package]]
 name = "konst"
@@ -3980,7 +3994,7 @@ dependencies = [
 [[package]]
 name = "lean_vrf"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM.git?rev=8b49ee6b722003675d0eaeeb6ff005c05075c0e9#8b49ee6b722003675d0eaeeb6ff005c05075c0e9"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
 dependencies = [
  "keccak256",
 ]
@@ -3988,7 +4002,7 @@ dependencies = [
 [[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM.git?rev=8b49ee6b722003675d0eaeeb6ff005c05075c0e9#8b49ee6b722003675d0eaeeb6ff005c05075c0e9"
+source = "git+https://github.com/leanEthereum/leanVM.git?rev=5693a0f899bf77f02e59c567e88c8ac22302555a#5693a0f899bf77f02e59c567e88c8ac22302555a"
 dependencies = [
  "keccak256",
 ]
@@ -4077,7 +4091,7 @@ dependencies = [
  "multiaddr",
  "pin-project",
  "rw-stream-sink",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4121,7 +4135,7 @@ dependencies = [
  "prost",
  "rand 0.10.1",
  "rw-stream-sink",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "unsigned-varint",
  "web-time",
@@ -4189,7 +4203,7 @@ dependencies = [
  "prost",
  "prost-codec",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -4208,7 +4222,7 @@ dependencies = [
  "prost",
  "rand 0.10.1",
  "sha2 0.11.1",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "zeroize",
 ]
@@ -4286,7 +4300,7 @@ dependencies = [
  "rand 0.10.1",
  "snow",
  "static_assertions",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "x25519-dalek",
  "zeroize",
@@ -4309,7 +4323,7 @@ dependencies = [
  "rand 0.10.1",
  "ring",
  "socket2",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
@@ -4395,7 +4409,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-webpki",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "x509-parser",
  "yasna 0.6.0",
 ]
@@ -4423,9 +4437,20 @@ checksum = "308e4033fd1ac9312c827405d3bf568ae335a7d8248071dc7c75c8c0b64977f9"
 dependencies = [
  "futures",
  "libp2p-core",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "yamux",
+]
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]
@@ -4440,7 +4465,7 @@ dependencies = [
 [[package]]
 name = "libssz"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073#5cb14378ffdadcb51b387c003567e2630d0c7073"
+source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
 dependencies = [
  "smallvec",
 ]
@@ -4459,7 +4484,7 @@ dependencies = [
 [[package]]
 name = "libssz-derive"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073#5cb14378ffdadcb51b387c003567e2630d0c7073"
+source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4479,9 +4504,9 @@ dependencies = [
 [[package]]
 name = "libssz-merkle"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073#5cb14378ffdadcb51b387c003567e2630d0c7073"
+source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
 dependencies = [
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "sha2 0.10.9",
 ]
 
@@ -4499,10 +4524,10 @@ dependencies = [
 [[package]]
 name = "libssz-types"
 version = "0.3.0"
-source = "git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073#5cb14378ffdadcb51b387c003567e2630d0c7073"
+source = "git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92#11ad9b1c8acd422d7e871b01945e0cc4eb6afb92"
 dependencies = [
- "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
- "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=5cb14378ffdadcb51b387c003567e2630d0c7073)",
+ "libssz 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
+ "libssz-merkle 0.3.0 (git+https://github.com/lambdaclass/libssz?rev=11ad9b1c8acd422d7e871b01945e0cc4eb6afb92)",
  "smallvec",
 ]
 
@@ -4794,7 +4819,7 @@ dependencies = [
  "log",
  "netlink-packet-core",
  "netlink-sys",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5383,7 +5408,7 @@ dependencies = [
  "parking_lot",
  "procfs",
  "protobuf",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5447,7 +5472,7 @@ dependencies = [
  "asynchronous-codec",
  "bytes",
  "prost",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "unsigned-varint",
 ]
 
@@ -5525,7 +5550,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "web-time",
@@ -5549,7 +5574,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tinyvec",
  "tracing",
  "web-time",
@@ -5969,6 +5994,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsqlite-vfs"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rtnetlink"
 version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6020,6 +6054,21 @@ name = "ruint-macro"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48fd7bd8a6377e15ad9d42a8ec25371b94ddc67abe7c8b9127bec79bebaaae18"
+
+[[package]]
+name = "rusqlite"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
+dependencies = [
+ "bitflags 2.11.1",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "hashlink",
+ "libsqlite3-sys",
+ "smallvec",
+ "sqlite-wasm-rs",
+]
 
 [[package]]
 name = "rustc-hash"
@@ -6680,7 +6729,7 @@ dependencies = [
  "pin-project-lite",
  "spawned-macros",
  "spawned-rt",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -6747,6 +6796,16 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der 0.8.2",
+]
+
+[[package]]
+name = "sqlite-wasm-rs"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
+dependencies = [
+ "cc",
+ "rsqlite-vfs",
 ]
 
 [[package]]
@@ -6904,11 +6963,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.18",
+ "thiserror-impl 2.0.21",
 ]
 
 [[package]]
@@ -6924,13 +6983,13 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -7218,7 +7277,7 @@ checksum = "f09cb459317a3811f76644334473239d696cd8efc606963ae7d1c308cead3b74"
 dependencies = [
  "ansi_term",
  "smallvec",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
 ]
@@ -7399,6 +7458,12 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"
@@ -7999,7 +8064,7 @@ dependencies = [
  "nom",
  "oid-registry",
  "rusticata-macros",
- "thiserror 2.0.18",
+ "thiserror 2.0.21",
  "time",
 ]
 

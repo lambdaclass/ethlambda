@@ -261,7 +261,7 @@ async fn produce(world: &World, app: &Router, slot: Slot) -> PqBlockContents {
         "{}",
         String::from_utf8_lossy(&reply.body)
     );
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     assert_eq!(reply.header("eth-execution-payload-blinded"), Some("false"));
     assert_eq!(reply.header("eth-execution-payload-included"), Some("true"));
     PqBlockContents::from_ssz_bytes(&reply.body).expect("PQ's BlockContents")
@@ -279,22 +279,22 @@ async fn the_spec_reports_every_pq_key() {
     let data = &reply.json()["data"];
     let config = &world.config;
     let expected = [
-        ("PQ_FORK_EPOCH", "0".to_string()),
-        ("PQ_FORK_VERSION", hex_of(config.fork_version(ForkName::Pq))),
+        ("IZAR_FORK_EPOCH", "0".to_string()),
+        ("IZAR_FORK_VERSION", hex_of(config.izar_fork_version.0)),
         ("CORE_SIZE", config.core_size.0.to_string()),
         ("ORBIT_SIZE", config.orbit_size.0.to_string()),
         (
-            "ATTESTATION_SUBNET_COUNT_PQ",
-            config.attestation_subnet_count_pq.0.to_string(),
+            "ATTESTATION_SUBNET_COUNT_IZAR",
+            config.attestation_subnet_count_izar.0.to_string(),
         ),
         (
-            "SUBNETS_PER_NODE_PQ",
-            config.subnets_per_node_pq.0.to_string(),
+            "SUBNETS_PER_NODE_IZAR",
+            config.subnets_per_node_izar.0.to_string(),
         ),
-        ("PTC_SIZE_PQ", preset::ptc_size_pq().to_string()),
+        ("PTC_SIZE_IZAR", preset::ptc_size_izar().to_string()),
         ("ATTESTING_SET_EPOCHS", "3".to_string()),
         ("ATTESTING_SET_LIMIT", "16384".to_string()),
-        ("MAX_ATTESTATIONS_PQ", "16".to_string()),
+        ("MAX_ATTESTATIONS_IZAR", "16".to_string()),
         (
             "MAX_ATTESTATION_SIGNATURES_PER_BLOCK",
             preset::max_attestation_signatures_per_block().to_string(),
@@ -308,32 +308,36 @@ async fn the_spec_reports_every_pq_key() {
             preset::max_orbit_attestation_signatures_per_block().to_string(),
         ),
         (
-            "MAX_ATTESTER_SLASHINGS_PQ",
-            preset::max_attester_slashings_pq().to_string(),
+            "MAX_ATTESTER_SLASHINGS_IZAR",
+            preset::max_attester_slashings_izar().to_string(),
         ),
-        (
-            "MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
-            "64".to_string(),
-        ),
-        (
-            "MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
-            "4".to_string(),
-        ),
-        (
-            "PREREGISTRATIONS_LIMIT",
-            preset::preregistrations_limit().to_string(),
-        ),
-        (
-            "PREREGISTRATION_EXPIRY_EPOCHS",
-            preset::preregistration_expiry_epochs().to_string(),
-        ),
-        ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16".to_string()),
+        ("MAX_EFFECTIVE_BALANCE_IZAR", "8192000000000".to_string()),
+        ("TIMELY_SOURCE_WEIGHT_IZAR", "15".to_string()),
+        ("TIMELY_HEAD_WEIGHT_IZAR", "15".to_string()),
     ];
     for (key, value) in expected {
         assert_eq!(data[key], value, "{key}");
     }
     assert_eq!(data["DOMAIN_ORBIT"], "0x12000000");
-    assert_eq!(data["VOLUNTARY_EXIT_REQUEST_TYPE"], "0x09");
+    // Removed from Izar in consensus-specs v1.7.3.
+    for removed in [
+        "VOLUNTARY_EXIT_REQUEST_TYPE",
+        "SWEEP_THRESHOLD_REQUEST_TYPE",
+    ] {
+        assert!(data.get(removed).is_none(), "{removed}");
+    }
+    assert_eq!(
+        config.fork_version(ForkName::Pq),
+        config.izar_fork_version.0
+    );
+    // Nothing goes out under a name consensus-specs #6044 took away.
+    let stale: Vec<&String> = data
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|key| key.starts_with("PQ_FORK_") || key.ends_with("_PQ"))
+        .collect();
+    assert!(stale.is_empty(), "{stale:?}");
 }
 
 #[tokio::test]
@@ -398,7 +402,7 @@ async fn pq_duties_name_the_attesting_set_by_its_leanxmss_keys() {
         assert_eq!(duty["pubkey"], hex_of(world.signers.pubkey(proposer).0));
     }
 
-    // PTC duties: PTC_SIZE_PQ seats a slot, each named by its leanXMSS key.
+    // PTC duties: PTC_SIZE_IZAR seats a slot, each named by its leanXMSS key.
     let reply = send(
         &app,
         post_json(
@@ -422,7 +426,7 @@ async fn pq_duties_name_the_attesting_set_by_its_leanxmss_keys() {
             &world.config,
         )
         .unwrap();
-        assert_eq!(ptc.len(), preset::ptc_size_pq());
+        assert_eq!(ptc.len(), preset::ptc_size_izar());
         assert!(ptc.contains(&index));
     }
 
@@ -459,7 +463,7 @@ async fn a_produced_pq_block_signed_with_leanxmss_is_published() {
     // yet in this node's database (`publication::import_status`).
     let signed = chain::sign_block(world.state(), block.clone(), &world.signers);
     let request = Request::post("/eth/v2/beacon/blocks")
-        .header("eth-consensus-version", "pq")
+        .header("eth-consensus-version", "izar")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(signed.to_ssz()))
         .unwrap();
@@ -479,7 +483,7 @@ async fn a_produced_pq_block_signed_with_leanxmss_is_published() {
         inner.message.body.graffiti.0[0] ^= 1;
     }
     let request = Request::post("/eth/v2/beacon/blocks")
-        .header("eth-consensus-version", "pq")
+        .header("eth-consensus-version", "izar")
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(forged.to_ssz()))
         .unwrap();
@@ -512,7 +516,7 @@ async fn a_submitted_pq_vote_is_pooled_published_and_packed() {
         &app,
         post_json(
             "/eth/v2/beacon/pool/attestations",
-            Some("pq"),
+            Some("izar"),
             serde_json::json!([bad]),
         ),
     )
@@ -527,7 +531,7 @@ async fn a_submitted_pq_vote_is_pooled_published_and_packed() {
         &app,
         post_json(
             "/eth/v2/beacon/pool/attestations",
-            Some("pq"),
+            Some("izar"),
             serde_json::json!([vote]),
         ),
     )
@@ -582,7 +586,7 @@ fn early_votes(world: &World) -> Vec<pq::SingleAttestation> {
 }
 
 async fn submit(app: &Router, votes: &[&pq::SingleAttestation]) -> Reply {
-    send(app, post_json(POOL, Some("pq"), serde_json::json!(votes))).await
+    send(app, post_json(POOL, Some("izar"), serde_json::json!(votes))).await
 }
 
 /// A vote submitted again byte for byte is answered as it was the first
@@ -740,9 +744,9 @@ async fn the_pool_lists_its_pq_votes() {
 
     let reply = list("").await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     let json = reply.json();
-    assert_eq!(json["version"], "pq");
+    assert_eq!(json["version"], "izar");
     assert_eq!(json["data"], serde_json::json!(expected));
 
     let one = &expected[0];
@@ -816,7 +820,7 @@ async fn the_pq_head_state_and_registry_are_served() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     let state = BeaconState::from_ssz(ForkName::Pq, &reply.body).expect("a PQ state");
     assert_eq!(state.slot(), world.state().slot());
     assert_eq!(state.validator_count(), validators());
@@ -827,9 +831,9 @@ async fn the_pq_head_state_and_registry_are_served() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
     let json = reply.json();
-    assert_eq!(json["version"], "pq");
+    assert_eq!(json["version"], "izar");
     assert_eq!(
         json["data"]["validators"][3]["pubkey"],
         hex_of(world.signers.pubkey(3).0)
@@ -857,8 +861,8 @@ async fn the_pq_head_state_and_registry_are_served() {
     // The head block and its header, PQ's, with its leanXMSS signature.
     let reply = send(&app, get("/eth/v2/beacon/blocks/head", "application/json")).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
-    assert_eq!(reply.header("eth-consensus-version"), Some("pq"));
-    assert_eq!(reply.json()["version"], "pq");
+    assert_eq!(reply.header("eth-consensus-version"), Some("izar"));
+    assert_eq!(reply.json()["version"], "izar");
     let reply = send(&app, get("/eth/v1/beacon/headers/head", "application/json")).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
     let json = reply.json();
@@ -962,6 +966,55 @@ async fn pq_slashings_are_taken_and_bls_only_operations_refused() {
     assert_eq!(world.network.operations.lock().unwrap().len(), 1);
 }
 
+/// Izar ends EIP-8560, so with enforcement on (its default) a PQ chain takes
+/// attester slashings again: one POSTed to the pool is checked, published and
+/// pooled, and the next produced block slashes the validator it proves guilty.
+#[tokio::test]
+async fn a_submitted_pq_attester_slashing_is_published_and_packed() {
+    use ethlambda_types::beacon::operation::BeaconOperation;
+
+    let world = World::new();
+    assert!(world.store.enforce_eip_8560(), "on by default");
+    let app = world.app(Some(fake_engine().await));
+    let state = world.state();
+    let data = chain::attestation_data(state, state.slot(), world.anchor.root);
+    let slashing = chain::double_vote(state, data, &world.signers, &[2, 5], &[5]);
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v2/beacon/pool/attester_slashings",
+            Some("izar"),
+            serde_json::json!(slashing),
+        ),
+    )
+    .await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(
+        *world.network.operations.lock().unwrap(),
+        vec![BeaconOperation::PqAttesterSlashing(Box::new(
+            slashing.clone()
+        ))]
+    );
+
+    // The packer keeps the validators who signed both votes, here 5 alone.
+    let block = produce(&world, &app, 1).await.block;
+    let [packed] = &block.body.attester_slashings[..] else {
+        panic!("one slashing in the block");
+    };
+    for (packed, posted) in [
+        (&packed.attestation_1, &slashing.attestation_1),
+        (&packed.attestation_2, &slashing.attestation_2),
+    ] {
+        assert_eq!(packed.data, posted.data);
+        assert_eq!(packed.attesting_indices[..], [5]);
+    }
+}
+
 /// A head still at heze, one epoch before the upgrade, asked for the PQ
 /// epoch's duties: the upgrade redraws that epoch's committees, proposers
 /// and PTC, so each answer comes from the head advanced across the upgrade,
@@ -1057,6 +1110,55 @@ async fn duties_for_the_pq_upgrade_epoch_come_from_past_the_upgrade() {
         assert_eq!(duty["pubkey"], hex_of(world.signers.pubkey(proposer).0));
     }
 
+    // A validator client resolves its leanXMSS keys at the head before it
+    // asks for its duties. The heze head holds BLS keys only, so a lookup
+    // naming only leanXMSS keys is answered from past the upgrade too, with
+    // the records the upgrade gives the validators that registered them.
+    let named: Vec<ValidatorIndex> = vec![0, 3, 5];
+    let keys: Vec<String> = named
+        .iter()
+        .map(|&index| hex_of(world.signers.pubkey(index).0))
+        .collect();
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v1/beacon/states/head/validators",
+            None,
+            serde_json::json!({ "ids": keys }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    let json = reply.json();
+    let entries = json["data"].as_array().unwrap();
+    assert_eq!(entries.len(), named.len());
+    for (entry, &index) in entries.iter().zip(&named) {
+        assert_eq!(entry["index"], index.to_string());
+        assert_eq!(entry["status"], "active_ongoing");
+        let validator = &entry["validator"];
+        assert_eq!(validator["pubkey"], hex_of(world.signers.pubkey(index).0));
+        assert_eq!(
+            validator["vrf_root"],
+            hex_of(world.signers.vrf_root(index).0)
+        );
+    }
+    // By index, the head's own record: its BLS key.
+    let reply = send(
+        &app,
+        post_json(
+            "/eth/v1/beacon/states/head/validators",
+            None,
+            serde_json::json!({ "ids": ["3"] }),
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let json = reply.json();
+    assert_eq!(
+        json["data"][0]["validator"]["pubkey"],
+        hex_of(world.anchor.post.validator(3).unwrap().pubkey.0)
+    );
+
     // The PTC of a fork epoch is drawn at the fork, so it is not served
     // before the epoch starts.
     let reply = send(
@@ -1069,4 +1171,78 @@ async fn duties_for_the_pq_upgrade_epoch_come_from_past_the_upgrade() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+}
+
+/// The upgrade epoch's first slot by the wall clock, the head still the last
+/// heze block: a validator client takes an epoch's duties only when its
+/// proposer, attester and PTC answers name one dependent root, and the
+/// upgrade's first block has no other proposer than one that did. So all
+/// three are served, from past the upgrade and under the head's root, and the
+/// slot's proposer is handed a PQ block on the heze head.
+#[tokio::test]
+async fn the_upgrade_slot_serves_every_duty_and_a_pq_block_on_the_heze_head() {
+    use ethlambda_state_transition::beacon::heze_test_chain;
+
+    let spe = preset::slots_per_epoch();
+    // The upgrade is at epoch 1 or 2, so its first slot is below 2 * spe + 1.
+    let signers = Signers::new(heze_test_chain::VALIDATORS, 1, 2 * spe + 1);
+    let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
+    let pq_epoch = config.fork_epoch(ForkName::Pq);
+    let fork_slot = pq_epoch * spe;
+    let now_ms = now_ms();
+    let genesis_time = now_ms / 1000 - fork_slot * config.slot_duration_ms / 1000;
+    let anchor = anchor.at_genesis_time(genesis_time);
+    let mut store = chain::store(&anchor, &config);
+    store.set_time_ms(now_ms).unwrap();
+    assert_eq!(anchor.post.fork_name(), ForkName::Heze);
+    let world = World {
+        config: config.clone(),
+        signers,
+        anchor,
+        store,
+        network: Arc::new(RecordingNetwork::default()),
+    };
+    let app = world.app(Some(fake_engine().await));
+    let every_index: Vec<String> = (0..heze_test_chain::VALIDATORS)
+        .map(|index| index.to_string())
+        .collect();
+    let head_root = hex_of(world.anchor.root.0);
+
+    for path in ["attester", "ptc"] {
+        let reply = send(
+            &app,
+            post_json(
+                &format!("/eth/v1/validator/duties/{path}/{pq_epoch}"),
+                None,
+                serde_json::json!(every_index),
+            ),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {:?}", reply.json());
+        let json = reply.json();
+        assert_eq!(json["dependent_root"], head_root, "{path}");
+        assert!(!json["data"].as_array().unwrap().is_empty(), "{path}");
+        for duty in json["data"].as_array().unwrap() {
+            let index: ValidatorIndex = duty["validator_index"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                duty["pubkey"],
+                hex_of(world.signers.pubkey(index).0),
+                "{path}"
+            );
+        }
+    }
+    let reply = send(
+        &app,
+        get(
+            &format!("/eth/v2/validator/duties/proposer/{pq_epoch}"),
+            "application/json",
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.json());
+    assert_eq!(reply.json()["dependent_root"], head_root);
+
+    let block = produce(&world, &app, fork_slot).await.block;
+    assert_eq!(block.slot, fork_slot);
+    assert_eq!(block.parent_root, world.anchor.root);
 }

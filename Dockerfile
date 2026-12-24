@@ -86,18 +86,10 @@ LABEL org.opencontainers.image.source=https://github.com/lambdaclass/ethlambda
 LABEL org.opencontainers.image.description="A minimalist and fast Beacon Chain and Lean Chain client written in Rust by LambdaClass"
 LABEL org.opencontainers.image.licenses="MIT"
 
-# A CA store. ethlambda's own HTTP clients use rustls and trust it next to the
-# roots compiled into the binary, so they work without one. The `include-ethrex`
-# build also compiles reqwest's native-tls backend in (ethrex keeps reqwest's
-# default features), and embedded ethrex's clients read the system store alone:
-# without one, every HTTPS request they make fails (#944).
-#
-# A private CA goes into this store: a derived image that adds it under
-# /usr/local/share/ca-certificates and runs `update-ca-certificates`, or a copy
-# of /etc/ssl/certs/ca-certificates.crt with the CA appended, named by
-# `SSL_CERT_FILE`. Never a file holding the CA alone: `SSL_CERT_FILE` replaces
-# the store for ethrex's OpenSSL clients too, and they have no compiled-in roots
-# to fall back on, so every public request they make would fail.
+# A CA store, trusted by ethlambda's HTTP clients next to the roots compiled into
+# the binary, so public endpoints work without one. It is here for a private CA:
+# a derived image adds it under /usr/local/share/ca-certificates and runs
+# `update-ca-certificates`.
 #
 # Above the ARGs: a RUN after an ARG gets it in its environment, so a new
 # commit would invalidate this layer and run apt-get again.
@@ -121,7 +113,7 @@ COPY --from=builder /app/ethlambda /usr/local/bin
 COPY --chmod=755 bin/ethlambda/pq/ethlambda-pq /usr/local/bin/ethlambda-pq
 
 # Copy licenses
-COPY LICENSE ./
+COPY LICENSE-MIT LICENSE-APACHE ./
 
 # 9000/tcp, 9000/udp - P2P networking (discv5: always on for beacon, --discovery.enable for node; --discovery.port)
 # 9001/udp - libp2p QUIC connections

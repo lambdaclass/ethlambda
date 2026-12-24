@@ -1,0 +1,19 @@
+# Planted bug: the attester_slashing topic is decompressed and decoded before EIP-8560 is asked, so garbage is rejected instead of ignored
+# Invariant: FC-001
+# Expect: gossipsub::handler::tests::eip_8560_ignores_the_attester_slashing_topic_before_reading_it
+diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
+index 53c06f3d0..cbae13dba 100644
+--- a/crates/net/p2p/src/gossipsub/handler.rs
++++ b/crates/net/p2p/src/gossipsub/handler.rs
+@@ -351,11 +351,6 @@ fn triage_beacon_gossip(
+         Ok(resolved) => resolved,
+         Err(outcome) => return Dispatch::Report(outcome),
+     };
+-    if kind == TopicKind::Global(beacon_topics::ATTESTER_SLASHING)
+-        && gossip::operations::attester_slashings_disabled(&server.store, unix_now_ms())
+-    {
+-        return Dispatch::Report(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
+-    }
+     let payload = match decompress_message_within(data, topic.bound) {
+         Ok(payload) => payload,
+         Err(err) => {

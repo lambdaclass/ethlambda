@@ -290,15 +290,15 @@ mod tests {
     }
 
     /// PQ's `compute_subscribed_subnets` is this function over
-    /// `ATTESTATION_SUBNET_COUNT_PQ` and `SUBNETS_PER_NODE_PQ`: one subnet,
+    /// `ATTESTATION_SUBNET_COUNT_IZAR` and `SUBNETS_PER_NODE_IZAR`: one subnet,
     /// the same for every node id and epoch, which is what
     /// `topics::attestation_subnets_at` subscribes to.
     #[test]
     fn every_node_id_names_pqs_one_subnet() {
         let mainnet = Config::mainnet();
         let mut config = mainnet.clone();
-        config.attestation_subnet_count = mainnet.attestation_subnet_count_pq.0;
-        config.subnets_per_node = mainnet.subnets_per_node_pq.0;
+        config.attestation_subnet_count = mainnet.attestation_subnet_count_izar.0;
+        config.subnets_per_node = mainnet.subnets_per_node_izar.0;
         for seed in 0u8..32 {
             let subnets =
                 compute_subscribed_subnets([seed; 32], 1_000 * seed as u64, &config).unwrap();

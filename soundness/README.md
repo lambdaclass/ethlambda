@@ -48,7 +48,10 @@ exists.
 (`AREA-NNN`), a `milestone`, a `chain`, a `status`, a `title` and `summary`,
 the files it `covers`, the `tests` that check it (grouped by crate and test
 binary, named by full path), a `min_executed` floor, and its
-`planted_patches`.
+`planted_patches`. A test group's `target` is `lib` for the unit tests of the
+crate's library, `bin:<name>` for those of its binary `<name>` (a crate with
+no library, such as `ethlambda`), or `test:<name>` for `tests/<name>.rs`. A
+name is ASCII letters, digits, `_` and `-`, not starting with `-`.
 
 `chain` is required and is one of `"beacon"` (`ethlambda beacon`, the Beacon
 Chain), `"lean"` (`ethlambda node`, Lean consensus) or `"shared"` (code both
@@ -66,9 +69,14 @@ them:
 
 - `tests/drift_guard.rs` checks, from the sources alone, that every covered
   path matches a tracked file, that every test name resolves to a `#[test]` or
-  `#[tokio::test]` function in a file of its crate whose module path the name
-  starts with, with no `#[ignore]`, `#[cfg]` or `#[cfg_attr]` on it, and that
-  every patch in `planted/patches/` is registered by exactly one invariant,
+  `#[tokio::test]` function in a file of its target whose module path the name
+  starts with, inside exactly the inline modules the rest of it gives, with
+  no `#[ignore]`, `#[cfg]` or `#[cfg_attr]` on it, that a
+  `lib` or `bin:<name>` target is one the crate's `Cargo.toml` and tracked
+  files define (looking for its tests only in the files its root's `mod`
+  declarations reach, so a library's modules are not those of a binary beside
+  it), and that every patch in `planted/patches/` is registered by exactly one
+  invariant,
   names that invariant and one of its tests, and still applies
   (`git apply --check`).
 - `verify.sh --invariants` runs every group with `--exact` and requires it to
@@ -110,7 +118,7 @@ soundness/
 ├── invariants.toml             the registry
 ├── unsafe_baseline.toml        reviewed `unsafe`, per file
 ├── verify.sh                   the single runner
-├── src/lib.rs                  registry types, glob matching, the `unsafe` lexer
+├── src/lib.rs                  registry types, glob matching, library and binary targets, the `unsafe` lexer
 ├── src/main.rs                 soundness-registry: plan, patches, check-roadmap, check-changelog, unsafe-scan
 ├── tests/drift_guard.rs        holds the registry to the tree
 ├── scripts/lib.sh              shell helpers shared by verify.sh and planted/run.sh

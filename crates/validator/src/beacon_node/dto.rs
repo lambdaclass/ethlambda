@@ -20,7 +20,7 @@
 //! | `AttesterDuty` | pubkey, validator_index, committee_index, committee_length, committees_at_slot, validator_committee_index, slot | all seven, all used |
 //! | Genesis | genesis_time, genesis_validators_root, genesis_fork_version | the first two; the fork version comes from `/config/spec` |
 //! | Syncing | head_slot, sync_distance, is_syncing, is_optimistic, el_offline | all five: is_syncing and is_optimistic gate signing; el_offline and sync_distance rank the node, stopping nothing; head_slot is recorded; head_slot and sync_distance are read leniently |
-//! | `ValidatorResponse` | index, balance, status, validator | index, status, validator.pubkey and validator.slashed; the single-validator form also reads the activation, exit and withdrawable epochs |
+//! | `ValidatorResponse` | index, balance, status, validator | index, status, validator.pubkey, validator.slashed and validator.withdrawal_credentials (read leniently); the single-validator form also reads the activation, exit and withdrawable epochs |
 //! | `ProposerDuty` | pubkey, validator_index, slot | all three, all used |
 //! | `ProposerPreparation` | validator_index, fee_recipient | both, sent not read |
 //!
@@ -39,8 +39,8 @@ use ethlambda_types::beacon::containers::shared::{AttestationData, Checkpoint};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset::Preset;
 use ethlambda_types::beacon::primitives::{
-    BLS_PUBKEY_SIZE, BLS_SIGNATURE_SIZE, BlsPubkey, BlsSignature, CommitteeIndex, Epoch, Root,
-    Slot, ValidatorIndex, Version,
+    BLS_PUBKEY_SIZE, BLS_SIGNATURE_SIZE, BlsPubkey, BlsSignature, CommitteeIndex, Epoch, HASH_SIZE,
+    Root, Slot, ValidatorIndex, Version,
 };
 use libssz::SszDecode as _;
 use libssz_types::SszList;
@@ -400,6 +400,42 @@ pub struct ValidatorInnerDto {
     /// duties. See [`crate::slashed`].
     #[serde(default)]
     pub slashed: bool,
+    /// The validator's withdrawal credentials, read only for their prefix:
+    /// [`BLS_WITHDRAWAL_PREFIX`] ones are warned about (see
+    /// [`crate::bls_credentials`]). Optional, and read leniently by
+    /// [`withdrawal_prefix`], for the same reason as `slashed`: the warning is
+    /// advice, and must never cost a key its duties. A value that is not a
+    /// string reads as absent ([`lenient_string`]), rather than failing the
+    /// answer.
+    ///
+    /// [`BLS_WITHDRAWAL_PREFIX`]: ethlambda_types::beacon::constants::BLS_WITHDRAWAL_PREFIX
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub withdrawal_credentials: Option<String>,
+}
+
+/// The first byte of a validator's withdrawal credentials, its prefix, or
+/// `None` when the node left them out or sent something other than 32 bytes
+/// of hex. Never an error: the prefix only decides whether a warning is
+/// logged, and refusing the whole answer over it would cost every key its
+/// duties.
+pub fn withdrawal_prefix(credentials: Option<&str>) -> Option<u8> {
+    let credentials = parse_root(credentials?)
+        .inspect_err(|err| debug!(%err, "Ignoring malformed withdrawal credentials"))
+        .ok()?;
+    Some(credentials.0[0])
+}
+
+/// A string, and `None` for any other JSON value: null, a number, a list, an
+/// object. For fields read only as advice, where a malformed value must not
+/// fail the answer around it.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(text)) => Some(text),
+        _ => None,
+    })
 }
 
 /// One entry of `POST /eth/v1/validator/liveness/{epoch}`'s answer.
@@ -624,10 +660,12 @@ impl TryFrom<SyncCommitteeSelectionDto> for SyncCommitteeSelection {
 pub fn parse_root(text: &str) -> Result<Root> {
     let bytes = hex::decode(text.strip_prefix("0x").unwrap_or(text))
         .map_err(|err| Error::Decode(format!("bad root hex: {err}")))?;
-    let array: [u8; 32] = bytes.try_into().map_err(|got: Vec<u8>| {
-        Error::Decode(format!("root is {} bytes, expected 32", got.len()))
-    })?;
-    Ok(Root::from(array))
+    Root::try_from_slice(&bytes).ok_or_else(|| {
+        Error::Decode(format!(
+            "root is {} bytes, expected {HASH_SIZE}",
+            bytes.len()
+        ))
+    })
 }
 
 /// Decode one `0x`-prefixed hex field, naming it in the error.
@@ -700,7 +738,8 @@ fn spec_u64(value: &serde_json::Value, key: &str) -> Result<Option<u64>> {
         .map_err(|err| Error::Decode(format!("config/spec: bad integer for {key}: {err}")))
 }
 
-/// The key a spec response names a fork's activation epoch under.
+/// The key a spec response names a fork's activation epoch under
+/// (`IZAR_FORK_EPOCH` for [`ForkName::Pq`], whose name is `izar`).
 pub(crate) fn fork_epoch_key(fork: ForkName) -> String {
     format!("{}_FORK_EPOCH", fork.as_str().to_uppercase())
 }
@@ -713,6 +752,16 @@ pub(crate) fn fork_version_key(fork: ForkName) -> String {
         other => format!("{}_FORK_VERSION", other.as_str().to_uppercase()),
     }
 }
+
+/// The epoch of the separate PQ fork the specification had until
+/// consensus-specs #6044 merged it into Izar, read when a node from before
+/// that serves no `IZAR_FORK_EPOCH`, key by key as Lodestar reads it.
+const PQ_FORK_EPOCH_KEY: &str = "PQ_FORK_EPOCH";
+
+/// [`PQ_FORK_EPOCH_KEY`]'s version, read when a node serves no
+/// `IZAR_FORK_VERSION`. Where both are served, Izar's is the one the fork
+/// signs under.
+const PQ_FORK_VERSION_KEY: &str = "PQ_FORK_VERSION";
 
 /// `key`, or an error naming it: for the values a client cannot guess.
 fn required<T>(value: Option<T>, key: &str) -> Result<T> {
@@ -949,9 +998,20 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
         if fork == ForkName::Phase0 {
             continue;
         }
-        let (epoch_key, version_key) = (fork_epoch_key(fork), fork_version_key(fork));
-        let epoch = spec_u64(value, &epoch_key)?;
-        let version = spec_version(value, &version_key)?;
+        let (mut epoch_key, version_key) = (fork_epoch_key(fork), fork_version_key(fork));
+        let mut epoch = spec_u64(value, &epoch_key)?;
+        let mut version = spec_version(value, &version_key)?;
+        if fork == ForkName::Pq {
+            // `IZAR_FORK_*` first, each absent one taken from its `PQ_FORK_*`
+            // twin.
+            if epoch.is_none() {
+                epoch = spec_u64(value, PQ_FORK_EPOCH_KEY)?;
+                epoch_key = PQ_FORK_EPOCH_KEY.to_string();
+            }
+            if version.is_none() {
+                version = spec_version(value, PQ_FORK_VERSION_KEY)?;
+            }
+        }
         if matches!(fork, ForkName::Gloas | ForkName::Heze | ForkName::Pq) {
             // The forks a node may not know yet. Unscheduled is stated, not
             // inherited from the defaults, so a default that changes cannot
@@ -1169,6 +1229,8 @@ pub(crate) fn complete_spec(overrides: &[(&str, &str)]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethlambda_types::beacon::constants::{DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER};
+    use ethlambda_types::beacon::signing::compute_domain;
 
     /// A real `GET /eth/v1/validator/attestation_data` body.
     const ATTESTATION_DATA: &str = r#"{
@@ -1434,7 +1496,7 @@ mod tests {
             "status": "active_ongoing",
             "validator": {
                 "pubkey": "0x9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07",
-                "withdrawal_credentials": "0x010000000000000000000000000000000000000000000000000000000000",
+                "withdrawal_credentials": "0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134",
                 "effective_balance": "32000000000",
                 "slashed": false,
                 "activation_eligibility_epoch": "0",
@@ -1474,6 +1536,52 @@ mod tests {
         let response: DataResponse<Vec<ValidatorEntryDto>> =
             serde_json::from_str(&without).expect("parses without the flag");
         assert!(!response.data[0].validator.slashed);
+    }
+
+    /// The withdrawal credentials are read for their prefix alone, and a node
+    /// that leaves them out, or sends something other than 32 bytes of hex,
+    /// or something other than a string, still has its answer read: the
+    /// prefix is then unknown.
+    #[test]
+    fn a_validator_entry_carries_its_withdrawal_prefix_leniently() {
+        let prefix_of = |body: &str| {
+            let response: DataResponse<Vec<ValidatorEntryDto>> =
+                serde_json::from_str(body).expect("parses");
+            withdrawal_prefix(response.data[0].validator.withdrawal_credentials.as_deref())
+        };
+        assert_eq!(prefix_of(VALIDATORS), Some(0x01));
+
+        let bls = VALIDATORS.replace(
+            "0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134",
+            "0x00f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+        );
+        assert_eq!(prefix_of(&bls), Some(0x00));
+
+        for credentials in [
+            r#""0x0100""#,
+            r#""0xzz0000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134""#,
+            "null",
+            "0",
+            "[]",
+            "{}",
+            "true",
+        ] {
+            let body = VALIDATORS.replace(
+                r#""0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134""#,
+                credentials,
+            );
+            assert_eq!(prefix_of(&body), None, "{credentials}");
+        }
+
+        let without = VALIDATORS.replace(
+            r#""withdrawal_credentials": "0x010000000000000000000000f97e180c050e5ab072211ad2c213eb5aee4df134","#,
+            "",
+        );
+        assert!(
+            !without.contains("withdrawal_credentials"),
+            "the field is gone"
+        );
+        assert_eq!(prefix_of(&without), None);
     }
 
     #[test]
@@ -1673,18 +1781,28 @@ mod tests {
     /// the epoch must name the version.
     #[test]
     fn gloas_is_optional_but_its_epoch_needs_its_version() {
-        let config = config_from_spec_response(&complete_spec(&[])).expect("builds");
+        // A node that does not know gloas yet, though mainnet schedules it.
+        let mut unscheduled = complete_spec(&[]);
+        let keys = unscheduled.as_object_mut().unwrap();
+        keys.remove("GLOAS_FORK_EPOCH");
+        keys.remove("GLOAS_FORK_VERSION");
+        let config = config_from_spec_response(&unscheduled).expect("builds");
         assert_eq!(config.fork_epoch(ForkName::Gloas), FAR_FUTURE_EPOCH);
+
+        let config = config_from_spec_response(&complete_spec(&[])).expect("builds");
+        assert_eq!(config.fork_epoch(ForkName::Gloas), 505_600);
+        assert_eq!(config.fork_version(ForkName::Gloas), [7, 0, 0, 0]);
 
         let scheduled = complete_spec(&[
             ("GLOAS_FORK_EPOCH", "500000"),
-            ("GLOAS_FORK_VERSION", "0x07000000"),
+            ("GLOAS_FORK_VERSION", "0x08000000"),
         ]);
         let config = config_from_spec_response(&scheduled).expect("builds");
         assert_eq!(config.fork_epoch(ForkName::Gloas), 500_000);
-        assert_eq!(config.fork_version(ForkName::Gloas), [7, 0, 0, 0]);
+        assert_eq!(config.fork_version(ForkName::Gloas), [8, 0, 0, 0]);
 
-        let no_version = complete_spec(&[("GLOAS_FORK_EPOCH", "500000")]);
+        let mut no_version = unscheduled.clone();
+        no_version["GLOAS_FORK_EPOCH"] = serde_json::Value::String("500000".into());
         let err = config_from_spec_response(&no_version).expect_err("must reject");
         assert!(err.to_string().contains("GLOAS_FORK_VERSION"), "got {err}");
     }
@@ -1717,35 +1835,86 @@ mod tests {
         assert!(err.to_string().contains("HEZE_FORK_VERSION"), "got {err}");
     }
 
-    /// PQ is optional the same way: no other client lists its keys today, and
-    /// a node that does not must still be usable.
+    /// PQ is optional the same way: a node that does not know the fork must
+    /// still be usable.
     #[test]
     fn pq_is_optional_but_its_epoch_needs_its_version() {
         let mut without_pq = complete_spec(&[]);
-        for key in ["PQ_FORK_EPOCH", "PQ_FORK_VERSION"] {
+        for key in ["IZAR_FORK_EPOCH", "IZAR_FORK_VERSION"] {
             without_pq.as_object_mut().unwrap().remove(key);
         }
         let config = config_from_spec_response(&without_pq).expect("builds");
         assert_eq!(config.fork_epoch(ForkName::Pq), FAR_FUTURE_EPOCH);
 
-        let scheduled = complete_spec(&[
-            ("GLOAS_FORK_EPOCH", "0"),
-            ("GLOAS_FORK_VERSION", "0x07000000"),
-            ("HEZE_FORK_EPOCH", "1"),
-            ("HEZE_FORK_VERSION", "0x08000000"),
-            ("PQ_FORK_EPOCH", "2"),
-            ("PQ_FORK_VERSION", "0xef000000"),
-        ]);
-        let config = config_from_spec_response(&scheduled).expect("builds");
-        assert_eq!(config.fork_epoch(ForkName::Pq), 2);
-        assert_eq!(config.fork_version(ForkName::Pq), [0xef, 0, 0, 0]);
-        let served = spec_json_of(&config);
-        assert_eq!(served["PQ_FORK_EPOCH"], "2");
-        assert_eq!(config_from_spec_response(&served).expect("builds"), config);
-
-        let no_version = complete_spec(&[("PQ_FORK_EPOCH", "2")]);
+        let no_version = complete_spec(&[("IZAR_FORK_EPOCH", "2")]);
         let err = config_from_spec_response(&no_version).expect_err("must reject");
-        assert!(err.to_string().contains("PQ_FORK_VERSION"), "got {err}");
+        assert!(err.to_string().contains("IZAR_FORK_VERSION"), "got {err}");
+        let legacy_no_version = complete_spec(&[("PQ_FORK_EPOCH", "2")]);
+        let err = config_from_spec_response(&legacy_no_version).expect_err("must reject");
+        assert!(err.to_string().contains("PQ_FORK_EPOCH"), "got {err}");
+    }
+
+    /// The PQ fork as each client's node serves it on orb-devnet-1: Prysm and
+    /// Lodestar under `IZAR_FORK_*` alone, a node naming both pairs (the
+    /// network's `config.yaml` has both, with two versions), and one naming
+    /// the older `PQ_FORK_*` alone. The fork's version is Izar's
+    /// wherever it is served, and every domain from the fork on is computed
+    /// under it.
+    #[test]
+    fn the_pq_fork_is_read_off_izars_keys_first() {
+        let heze = [0x90, 0x00, 0x00, 0x38];
+        let izar = [0xa0, 0x00, 0x00, 0x38];
+        let before = [
+            ("GLOAS_FORK_EPOCH", "0"),
+            ("GLOAS_FORK_VERSION", "0x80000038"),
+            ("HEZE_FORK_EPOCH", "1"),
+            ("HEZE_FORK_VERSION", "0x90000038"),
+        ];
+        let izar_keys = [
+            ("IZAR_FORK_EPOCH", "5"),
+            ("IZAR_FORK_VERSION", "0xa0000038"),
+        ];
+        let pq_keys = [("PQ_FORK_EPOCH", "5"), ("PQ_FORK_VERSION", "0xef000038")];
+        let izar_only: Vec<_> = before.iter().chain(&izar_keys).copied().collect();
+        let both: Vec<_> = izar_only.iter().chain(&pq_keys).copied().collect();
+        let legacy: Vec<_> = before
+            .iter()
+            .chain(&[("PQ_FORK_EPOCH", "5"), ("PQ_FORK_VERSION", "0xa0000038")])
+            .copied()
+            .collect();
+        let gvr = Root::repeat_byte(0x66);
+        for (name, overrides) in [
+            ("izar only", izar_only),
+            ("both", both),
+            ("pq only", legacy),
+        ] {
+            let config = config_from_spec_response(&complete_spec(&overrides)).expect(name);
+            assert_eq!(config.fork_epoch(ForkName::Pq), 5, "{name}");
+            assert_eq!(config.fork_version(ForkName::Pq), izar, "{name}");
+            assert_eq!(config.fork_at_epoch(4), ForkName::Heze, "{name}");
+            assert_eq!(config.fork_at_epoch(5), ForkName::Pq, "{name}");
+            // The domains both validator clients sign under (the PQ one's
+            // leanXMSS duties go through the same `SigningContext::domain`):
+            // heze's before the fork, Izar's from it, never
+            // `PQ_FORK_VERSION`'s.
+            let context = crate::signing::SigningContext::new(config.clone(), gvr);
+            for (epoch, version) in [(4, heze), (5, izar), (6, izar)] {
+                for domain_type in [DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER] {
+                    let expected = compute_domain(domain_type, version, gvr);
+                    assert_eq!(
+                        context.domain(domain_type, epoch),
+                        expected,
+                        "{name} at {epoch}"
+                    );
+                }
+            }
+            // A node reports the fork back under Izar's keys.
+            let served = spec_json_of(&config);
+            assert_eq!(served["IZAR_FORK_EPOCH"], "5", "{name}");
+            assert_eq!(served["IZAR_FORK_VERSION"], "0xa0000038", "{name}");
+            assert!(served.get("PQ_FORK_VERSION").is_none(), "{name}");
+            assert_eq!(config_from_spec_response(&served).expect(name), config);
+        }
     }
 
     /// A node on the minimal preset parses on its own terms: the base is that

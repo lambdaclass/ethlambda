@@ -1,5 +1,5 @@
 //! What each loaded leanXMSS key does at PQ, slot by slot
-//! (consensus-specs `specs/pq/validator.md`).
+//! (consensus-specs `specs/izar/validator.md`).
 //!
 //! - **Propose** in the slots `/eth/v1/validator/duties/proposer/{epoch}`
 //!   gives a loaded key, whether or not the validator attests that epoch: the
@@ -20,15 +20,14 @@
 //! # Every signature takes a new leaf
 //!
 //! [`reserve_leaves`] records the leaf as used on disk, in the
-//! slashing-protection record and then in the key's leaf record, before the
-//! signature exists, so a signature abandoned at a deadline, a crash or a
-//! restart wastes its leaf and never reuses it. A block or an attestation is
-//! checked and recorded in that same slashing-protection write, under the
-//! key's 48-byte request form, as a BLS key's would be. Doppelganger protection withholds
-//! every signature of a key it has not cleared, payload votes and
-//! preferences included: a second client running the key keeps leaf
-//! records of its own, and the two would sign different messages at the
-//! same leaves.
+//! slashing-protection record, before the signature exists, so a signature
+//! abandoned at a deadline, a crash or a restart wastes its leaf and never
+//! reuses it. A block or an attestation is checked and recorded in that same
+//! transaction, under the key's 48-byte request form, as a BLS key's would
+//! be. Doppelganger protection withholds every signature of a key it has not
+//! cleared, payload votes and preferences included: a second client running
+//! the key keeps a record of its leaves of its own, and the two would sign
+//! different messages at the same leaves.
 //!
 //! # The schedule follows the chain
 //!
@@ -509,6 +508,8 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 pubkey: entry.pubkey.to_request_key(),
                 status: entry.status.clone(),
                 slashed: entry.slashed,
+                // Only the BLS withdrawal credentials warning reads it.
+                withdrawal_prefix: None,
             })
             .collect();
         self.context.slashed().observe_pq(&reported)?;
@@ -1065,8 +1066,8 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         let block_root = produced.block.hash_tree_root();
         measured.reached(ProposeStep::Signing);
         let signing_root = self.context.block_signing_root(block_root, slot);
-        // The slot is recorded in the write that moves the key's watermark
-        // past the leaf the block is signed at. A block that could not be
+        // The slot is recorded in the transaction that moves the key's next
+        // leaf past the leaf the block is signed at. A block that could not be
         // recorded with its leaf is refused as one slashing protection
         // judged unsafe is; one whose signature fails after is not.
         let reserved = self
@@ -1887,7 +1888,10 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 .duration_since(SystemTime::now())
                 .unwrap_or_default();
             match tokio::time::timeout(until_end, self.serve_slot(&clock, slot)).await {
-                Ok(served) => served?,
+                Ok(served) => {
+                    served?;
+                    self.compact_record(&shutdown).await;
+                }
                 Err(_) => {
                     warn!(%slot, "The slot ended before its PQ duties were done");
                     // The slot's end is the cutoff its proposal is dropped at.
@@ -1897,6 +1901,31 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 }
             }
         }
+    }
+
+    /// Fold the slashing-protection record's logs into its rows, once enough
+    /// writes have built up ([`SlashingProtection::compact_if_due`]): every
+    /// few slots, since a PQ slot's payload votes, envelope and preferences
+    /// are writes too.
+    ///
+    /// Called with the slot's duties done, `follow_dependent_roots` the last
+    /// of them, so the fold delays no signature. Not after a slot that ran
+    /// past its end, whose fold would hold the record while the next slot's
+    /// proposal waits for it; a later slot folds instead, or past its bound
+    /// the write that reaches it. A fold that fails costs nothing but a
+    /// longer write-ahead log: every write is already durable, and a start
+    /// reads the logs.
+    ///
+    /// [`SlashingProtection::compact_if_due`]: slashing_protection::SlashingProtection::compact_if_due
+    async fn compact_record(&self, shutdown: &CancellationToken) {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let compacted =
+            slashing_protection::blocking(&self.protection, |record| record.compact_if_due()).await;
+        let _ = compacted.inspect_err(
+            |err| warn!(%err, "Could not fold the slashing-protection record's write-ahead log"),
+        );
     }
 
     /// One slot's duties, each by its deadline: the refresh when the epoch
@@ -2102,8 +2131,8 @@ mod tests {
         config: Config,
     }
 
-    /// Two validators, 0 and 1, whose keys are loaded and whose leaf records
-    /// are started, with `node` answering for them.
+    /// Two validators, 0 and 1, whose keys are loaded and whose leaves are
+    /// started, with `node` answering for them.
     fn world(config: Config, node: MockBeaconNode) -> World {
         let dir = tempfile::tempdir().unwrap();
         let directory = write_key_directory(dir.path(), &KeySpec::new(2, 0..=63, 0..=255));
@@ -2171,15 +2200,13 @@ mod tests {
             )
         }
 
-        /// Validator `index`'s next unused leaf, which its leaf record and
-        /// the slashing-protection record must agree on.
+        /// Validator `index`'s next unused leaf, as the slashing-protection
+        /// record holds it.
         fn next_leaf(&self, index: usize) -> u64 {
             let key = self.key(index);
-            let next = key.counter().unwrap().next_leaf_index();
             let protection = self.protection.lock().unwrap();
-            let watermark = protection.pq_leaf_watermark(&key.request_key());
-            assert_eq!(watermark, Some(next), "validator {index}");
-            next
+            let next = protection.next_leaf(&key.pubkey());
+            next.unwrap_or_else(|| panic!("validator {index} has no leaves"))
         }
 
         /// The subscriptions the last refresh sends, from a task of its own,
@@ -3035,6 +3062,64 @@ mod tests {
         assert!(world.node.subscriptions.lock().unwrap().is_empty());
     }
 
+    /// The loop folds the record's logs at the end of a slot once enough
+    /// writes have built up, truncating its write-ahead log, and not once
+    /// the client is stopping.
+    #[tokio::test]
+    async fn the_loop_folds_the_slashing_protection_record_after_a_slot() {
+        let mut config = config(0);
+        config.slot_duration_ms = 1000;
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let mut world = world(config, node_for(slot));
+        let mut record = slashing_protection::SlashingProtection::open(
+            &world.directory.validators_dir,
+            GENESIS_VALIDATORS_ROOT,
+            &[],
+            true,
+        )
+        .unwrap();
+        world
+            .keys
+            .bind_leaf_counters(&mut record, true, None)
+            .unwrap();
+        let key = world.directory.keys[0].pubkey;
+        for leaf in 1..=slashing_protection::database::COMPACT_LOG_ENTRIES as u64 {
+            let recorded = record.record_pq_signatures(&[(key, leaf)], &PqSigning::Unslashable);
+            assert_eq!(recorded.unwrap(), [Ok(())]);
+        }
+        let wal = record.path().unwrap().with_extension("sqlite-wal");
+        let uncompacted = || wal.metadata().unwrap().len();
+        world.protection = SharedProtection::new(record);
+        let service = Arc::new(world.service(world.context()));
+
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        service.compact_record(&stopping).await;
+        assert!(uncompacted() > 0, "nothing is folded once stopping");
+
+        let shared = crate::shared_config::SharedConfig::new(world.config.clone());
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let clock = SlotClock::from_shared(now - slot, shared);
+        let shutdown = CancellationToken::new();
+        let running = tokio::spawn(service.clone().run(clock, shutdown.clone(), |_| true));
+        let folded = async {
+            while uncompacted() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), folded)
+            .await
+            .expect("a slot's end folds the logs");
+        shutdown.cancel();
+        running.await.unwrap().unwrap();
+        let next = world.protection.lock().unwrap().next_leaf(&key);
+        let written = slashing_protection::database::COMPACT_LOG_ENTRIES as u64 + 1;
+        assert!(next >= Some(written), "{next:?}: no leaf was lowered");
+    }
+
     /// A reorg past the block that fixes the next epoch's duties: they are
     /// fetched again within a slot, and the proposals they hold are announced
     /// over the new root, once, while the old root's are sent no more.
@@ -3117,7 +3202,7 @@ mod tests {
         let service = world.service(world.context());
         service.refresh(EPOCH).await.unwrap();
         let key = world.key(0);
-        while key.counter().unwrap().remaining() > 0 {
+        while key.remaining(&world.protection.lock().unwrap()) > 0 {
             let mut protection = world.protection.lock().unwrap();
             reserve_leaves(
                 &mut protection,
@@ -3150,7 +3235,7 @@ mod tests {
         let service = world.service(world.context());
         service.refresh(EPOCH).await.unwrap();
         let key = world.key(1);
-        while key.counter().unwrap().remaining() > 0 {
+        while key.remaining(&world.protection.lock().unwrap()) > 0 {
             let mut protection = world.protection.lock().unwrap();
             reserve_leaves(
                 &mut protection,

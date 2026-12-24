@@ -1,13 +1,15 @@
 //! What `P2PServer` does with gossip, on either chain.
 //!
-//! One entry point and one dispatch, the shape `crate::req_resp::handlers` has:
-//! the topic says which chain a message belongs to, so nothing above this module
-//! branches on which chain the node follows. Handler names follow the same
-//! convention as there, lean prefixed and beacon bare.
+//! One entry point, the shape `crate::req_resp::handlers` has: only it asks
+//! which chain the node follows, so nothing above this module branches on it.
+//! Handler names follow the same convention as there, lean prefixed and beacon
+//! bare.
 
 use std::time::Instant;
 
-use ethlambda_network_api::{AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource};
+use ethlambda_network_api::{
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, EnvelopeColumns,
+};
 use ethlambda_state_transition::beacon::das;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome, RejectReason};
 use ethlambda_telemetry::pq_events::{Stamp, attestation, cl, publication::Publication};
@@ -17,7 +19,7 @@ use ethlambda_types::{
     beacon::containers::{DataColumnSidecar, SignedBeaconBlock, electra::SingleAttestation},
     beacon::fork::ForkName,
     beacon::operation::BeaconOperation,
-    beacon::primitives::{ForkDigest, ValidatorIndex},
+    beacon::primitives::{ForkDigest, Slot, ValidatorIndex},
     block::SignedBlock,
     primitives::HashTreeRoot as _,
     time::unix_now_ms,
@@ -38,27 +40,25 @@ use super::{
 use crate::beacon::cl_telemetry;
 use crate::beacon::column_checks::{ColumnArrival, check_and_forward, passed_rows_under};
 use crate::beacon::constants::ATTESTATION_SUBNET_COUNT;
-use crate::beacon::decode::BeaconGossip;
+use crate::beacon::decode::{BeaconGossip, TopicKind};
 use crate::beacon::verdict::{self, Dispatch, GossipId, Validated};
-use crate::beacon::{BeaconWire, decode as beacon_decode, size_bounds, topics as beacon_topics};
+use crate::beacon::{
+    BeaconWire, builder_market, decode as beacon_decode, size_bounds, topics as beacon_topics,
+};
 use crate::swarm_adapter::PublishOutcome;
 use crate::{P2PServer, metrics};
 
 /// What `P2PServer` does with a gossip message, whichever chain it came from.
 ///
-/// Read the topic's kind, undo the snappy framing, dispatch. None of those three
-/// is chain-specific: the two wires name their topics disjointly
-/// (`/leanconsensus/…/block` against `/eth2/…/beacon_block`) and frame with the
-/// same raw snappy, so the topic alone says where a message goes and nothing
-/// here asks `server.wire`. That mirrors req/resp, where the protocol id plays
-/// the same part.
-///
-/// One match, with both chains' topics at the same level. Only the SSZ container
-/// behind the decompressed bytes differs, and that is a handler's business.
-/// Beacon topics get a verdict through [`crate::beacon::verdict`]: gossipsub
-/// holds the message until `verdict::report` answers for it. Lean topics are
-/// forwarded by gossipsub without one, since lean gossip validation is out of
-/// scope here.
+/// The wire this node runs picks the path, not the topic, because the wire is
+/// what decides how gossipsub treats the message meanwhile. On the beacon wire
+/// gossipsub holds every message until `verdict::report` answers for it, so
+/// every one goes to [`handle_beacon_gossip`] and gets a verdict through
+/// [`crate::beacon::verdict`], one whose topic is no beacon topic at all
+/// included: left unanswered, it would stay held until gossipsub's cache drops
+/// it. On the lean wire gossipsub forwards messages without one, since lean
+/// gossip validation is out of scope here, and the topic's kind picks the
+/// handler.
 pub async fn handle_gossip_message(
     server: &mut P2PServer,
     ctx: &Context<P2PServer>,
@@ -73,118 +73,173 @@ pub async fn handle_gossip_message(
     // timed from wire arrival. Lean's aggregation and attestation handlers
     // are the only paths that ignore it.
     let wire_at = Instant::now();
+    trace!(
+        topic = %message.topic,
+        peer_count = server.connected_peers.len(),
+        "P2P message received"
+    );
+    // A beacon topic is resolved, bounded, decompressed and judged in one
+    // place, which answers with exactly one verdict.
+    if let Some(wire) = server.wire.beacon() {
+        let topic = message.topic.as_str();
+        // The `cl` profile's receipt of a block or envelope, here: before
+        // decompression, decode or any check. Its decode starts right after.
+        let cl_token = topic_kind(topic)
+            .and_then(|kind| cl_telemetry::tracked_kind(server, topic, kind))
+            .and_then(|object_kind| cl::received(object_kind, topic, &message_id.0));
+        if let Some(token) = cl_token {
+            cl::decode_started(token);
+        }
+        // The attestation profile's reading of a vote's delivery, at the same
+        // ingress; recorded once the decode exposes the vote.
+        let vote_ingress = topic_kind(topic).and_then(cl_telemetry::vote_ingress);
+        let id = GossipId {
+            message_id,
+            propagation_source,
+            received_at: wire_at,
+            kind: beacon_metric_kind(topic),
+            cl: cl_token,
+        };
+        handle_beacon_gossip(server, wire, ctx, id, topic, &message.data, vote_ingress);
+        return;
+    }
+
     let Some(kind) = topic_kind(message.topic.as_str()) else {
         trace!(topic = %message.topic, "Gossip on an unparseable topic");
         return;
     };
-    // A beacon topic needs a verdict: gossipsub holds the message until
-    // `verdict::report` answers for it. `None` for a lean topic, which the
-    // lean wire forwards without asking.
-    let mut beacon_id = beacon_topics::metric_kind(kind).map(|metric_kind| GossipId {
-        message_id,
-        propagation_source,
-        received_at: wire_at,
-        kind: metric_kind,
-        cl: None,
-    });
-    trace!(
-        kind,
-        peer_count = server.connected_peers.len(),
-        "P2P message received"
-    );
-    // The `cl` profile's receipt of a block or envelope, here: before
-    // decompression, decode or any check. Its decode starts right after.
-    if let Some(id) = beacon_id.as_mut()
-        && let Some(object_kind) = cl_telemetry::tracked_kind(server, message.topic.as_str(), kind)
-    {
-        id.cl = cl::received(object_kind, message.topic.as_str(), &id.message_id.0);
-        if let Some(token) = id.cl {
-            cl::decode_started(token);
-        }
-    }
-    // The attestation profile's reading of a vote's delivery, at the same
-    // ingress; recorded once the decode exposes the vote.
-    let vote_ingress = cl_telemetry::vote_ingress(kind);
-
     let compressed_len = message.data.len();
-    let bound = beacon_payload_bound(server, message.topic.as_str(), kind);
-    let payload = match decompress(&message.data, kind, bound) {
-        Ok(payload) => payload,
-        Err(err) => {
-            if let Some(token) = beacon_id.as_ref().and_then(|id| id.cl) {
-                cl::decoded(token, None, None);
-            }
-            if let Some(id) = beacon_id {
-                let reason = match err {
-                    DecompressError::TooLarge { .. } => RejectReason::Oversized,
-                    DecompressError::Snap(_) => RejectReason::Decompress,
-                };
-                verdict::report(server, id, Outcome::Reject(reason));
-            }
-            return;
-        }
+    let Ok(payload) = decompress_lean(&message.data, kind) else {
+        return;
     };
-
     match kind {
         BLOCK_TOPIC_KIND => handle_lean_block(server, &payload, compressed_len, wire_at).await,
         AGGREGATION_TOPIC_KIND => handle_lean_aggregation(server, &payload, compressed_len).await,
         kind if kind.starts_with(ATTESTATION_SUBNET_TOPIC_PREFIX) => {
             handle_lean_attestation(server, &payload, compressed_len).await
         }
-        _ => match beacon_id {
-            Some(id) => handle_beacon_gossip(
-                server,
-                ctx,
-                id,
-                message.topic.as_str(),
-                kind,
-                &payload,
-                vote_ingress,
-            ),
-            None => trace!(topic = %message.topic, "Gossip on an unhandled topic"),
-        },
+        _ => trace!(topic = %message.topic, "Gossip on an unhandled topic"),
     }
 }
 
-/// Undo the snappy framing both wires use.
+/// The verdict a beacon message on a topic of `kind` gets at `now_ms` without
+/// its bytes being read, or `None` when they decide.
 ///
-/// The failure bookkeeping is the one asymmetric part, and stays that way:
-/// beacon counts what it drops per topic kind, lean has no counterpart metric.
-/// Both log.
-///
-/// Gated on [`beacon_topics::metric_kind`] rather than
-/// [`beacon_topics::SUBSCRIBED_TOPIC_KINDS`] directly, and labelled with its
-/// answer rather than the raw `kind`: a data column or attestation subnet's
-/// `kind` is a per-subnet string (`data_column_sidecar_7`), and counting that
-/// verbatim would give the metric one label value per subnet rather than one
-/// per family, the same collapse every other beacon gossip counter already
-/// does for those two families.
-///
-/// `bound` is the topic's type-specific byte bound, when it has one the SSZ
-/// decoder does not enforce (see [`beacon_payload_bound`]).
-fn decompress(data: &[u8], kind: &str, bound: Option<usize>) -> Result<Vec<u8>, DecompressError> {
-    let decompressed = match bound {
-        Some(bound) => decompress_message_within(data, bound),
-        None => decompress_message(data),
-    };
-    decompressed.inspect_err(|err| {
-        error!(%err, kind, "Failed to decompress gossipped message");
-        if let Some(metric_kind) = beacon_topics::metric_kind(kind) {
-            metrics::inc_beacon_gossip(metric_kind, "decompress_failed");
-        }
-    })
+/// One rule answers here: on the `attester_slashing` topic, EIP-8560's
+/// `[IGNORE]` comes before every other condition of the topic, so while it
+/// applies ([`gossip::operations::attester_slashings_disabled`]: in gloas and
+/// heze, not from Izar on) the message is ignored, and never relayed, before
+/// it is decompressed or decoded. `None` on a lean node, which has no such
+/// topic.
+fn verdict_before_reading(server: &P2PServer, kind: &str, now_ms: u64) -> Option<Outcome> {
+    server.wire.beacon()?;
+    (kind == beacon_topics::ATTESTER_SLASHING
+        && gossip::operations::attester_slashings_disabled(&server.store, now_ms))
+    .then_some(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
 }
 
-/// The byte bound a beacon gossip payload on `topic` must decompress within,
-/// below `MAX_PAYLOAD_SIZE`: gloas's EIP-7688 bounds, by the fork of the
-/// topic's own digest (see [`crate::beacon::size_bounds`]). `None` on a lean
-/// node, and for every topic whose type bounds itself at decode.
-fn beacon_payload_bound(server: &P2PServer, topic: &str, kind: &str) -> Option<usize> {
-    let wire = server.wire.beacon()?;
-    let topic_fork = beacon_topics::topic_digest(topic)
-        .and_then(|digest| wire.schedule.fork_for_digest(digest))
-        .unwrap_or(wire.fork);
-    size_bounds::gossip_payload_bound(topic_fork, kind, &wire.config)
+/// The metric label of a message on a topic whose name has no kind this node
+/// knows: one value for them all, since the name is the sender's to write.
+const UNKNOWN_TOPIC_KIND: &str = "unknown";
+
+/// The metric label of a message that arrived on `topic` on the beacon wire:
+/// its kind's ([`beacon_topics::metric_kind`]), also when the topic turns out
+/// malformed elsewhere, and [`UNKNOWN_TOPIC_KIND`] when it names none.
+fn beacon_metric_kind(topic: &str) -> &'static str {
+    topic_kind(topic)
+        .and_then(beacon_topics::metric_kind)
+        .unwrap_or(UNKNOWN_TOPIC_KIND)
+}
+
+/// Undo the raw snappy framing of a lean gossip message, within
+/// `MAX_PAYLOAD_SIZE`. Logs a failure; lean has no counterpart of beacon's
+/// per-topic drop metric.
+fn decompress_lean(data: &[u8], kind: &str) -> Result<Vec<u8>, DecompressError> {
+    decompress_message(data)
+        .inspect_err(|err| error!(%err, kind, "Failed to decompress gossipped message"))
+}
+
+/// A beacon gossip topic resolved against the fork schedule, once per message:
+/// the digest its name carries, the fork that digest is scheduled for, and the
+/// most bytes a payload on it may decompress to there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedTopic {
+    digest: ForkDigest,
+    fork: ForkName,
+    bound: usize,
+}
+
+/// Resolve `topic` against `wire`'s configuration and fork schedule: its
+/// canonical spelling, a subnet the network has included
+/// ([`beacon_decode::parse_topic`]), the fork its digest is scheduled for
+/// (previous, current or upcoming, blob-parameter-only digests included), and
+/// its payload bound at that fork ([`size_bounds::topic_bound`]),
+/// which is `None` when no such topic exists at the fork.
+///
+/// There is no fallback to the fork this node publishes under: a topic that
+/// does not resolve, for its spelling, for a digest no scheduled fork has, or
+/// for a kind its fork does not have, is rejected here. This node joins none
+/// of those, and gossipsub delivers only topics it joined.
+fn resolve_topic(wire: &BeaconWire, topic: &str) -> Result<(TopicKind, ResolvedTopic), Outcome> {
+    let Some((digest, kind)) = beacon_decode::parse_topic(topic, &wire.config) else {
+        debug!(topic, "Beacon gossip on a topic not spelled as one");
+        return Err(Outcome::Reject(RejectReason::Malformed));
+    };
+    let Some(fork) = wire.schedule.fork_for_digest(digest) else {
+        debug!(
+            topic,
+            "Beacon gossip under a fork digest the schedule does not have"
+        );
+        return Err(Outcome::Reject(RejectReason::Malformed));
+    };
+    let sizes = size_bounds::PresetSizes::active();
+    let Some(bound) = size_bounds::topic_bound(&sizes, fork, kind, &wire.config) else {
+        debug!(
+            topic,
+            fork = fork.as_str(),
+            "Beacon gossip on a topic its digest's fork does not have"
+        );
+        return Err(Outcome::Reject(RejectReason::Malformed));
+    };
+    Ok((
+        kind,
+        ResolvedTopic {
+            digest,
+            fork,
+            bound,
+        },
+    ))
+}
+
+/// Whether a decoded message about `slot` belongs on `topic`.
+///
+/// A topic's digest is computed at the epoch of the message sent on it
+/// (`phase0/p2p-interface.md`, "Topics and messages"; from fulu the digest
+/// also changes at every blob schedule entry), so a message about a slot
+/// whose scheduled digest is another one was sent on the wrong topic, even
+/// when the two forks share a container layout and it decoded. Compared by
+/// digest rather than by fork, so a blob-parameter-only boundary inside one
+/// fork counts too. Only for messages whose slot says when they were made:
+/// exits and slashings carry evidence about other epochs, and are published
+/// under the digest of the time they are sent.
+fn check_topic_digest(
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    kind: &'static str,
+    slot: Slot,
+) -> Result<(), Outcome> {
+    let expected = wire.digest_for_slot(slot);
+    if expected == topic.digest {
+        return Ok(());
+    }
+    debug!(
+        kind,
+        slot,
+        topic_digest = %hex::encode(topic.digest),
+        slot_digest = %hex::encode(expected),
+        "Beacon gossip about a slot of another fork digest"
+    );
+    Err(Outcome::Reject(RejectReason::Malformed))
 }
 
 /// SSZ-decode a lean gossip payload, or `None` after logging why.
@@ -279,91 +334,23 @@ async fn handle_lean_attestation(server: &mut P2PServer, payload: &[u8], compres
 
 /// Decide what to do with one beacon gossip message, then do it. Every path
 /// ends in exactly one verdict for `id`, reported here or by the blocking
-/// task a [`Dispatch::Validate`] spawns.
+/// task a [`Dispatch::Validate`] spawns: [`triage_beacon_gossip`] answers
+/// every message with one [`Dispatch`].
 fn handle_beacon_gossip(
     server: &P2PServer,
+    wire: &BeaconWire,
     ctx: &Context<P2PServer>,
     id: GossipId,
     topic: &str,
-    kind: &str,
-    payload: &[u8],
+    data: &[u8],
     vote_ingress: Option<Stamp>,
 ) {
-    let Some(wire) = server.wire.beacon() else {
-        // Beacon topics are never subscribed on a lean node, whose gossipsub
-        // holds nothing for a verdict.
-        debug!(kind, "Beacon gossip arrived on a lean node");
-        return;
+    let measured = Measured {
+        cl: id.cl,
+        vote: vote_ingress.map(|received| (received, id.message_id.0.as_slice())),
     };
-    // The fork comes from the topic's own digest: while a boundary's window is
-    // open the node is subscribed under two, and `wire.fork` is only the one it
-    // publishes under.
-    let topic_digest = beacon_topics::topic_digest(topic);
-    let topic_fork = topic_digest
-        .and_then(|digest| wire.schedule.fork_for_digest(digest))
-        .unwrap_or(wire.fork);
-    let dispatch = if !topic_fork.is_followed() {
-        // A topic of a fork whose containers this build has but whose rules it
-        // does not: judging its messages would run another fork's rules on
-        // them, and an honest peer on that fork must not be scored for it.
-        metrics::inc_beacon_gossip(kind, "unsupported_fork");
-        Dispatch::Report(Outcome::Ignore(IgnoreReason::UnsupportedFork))
-    } else if !beacon_topics::exists_at(topic_fork, kind) {
-        // A topic the fork removed. This node subscribes to none under that
-        // fork's digest, so nothing should arrive on one.
-        metrics::inc_beacon_gossip(kind, "unsupported_fork");
-        Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer))
-    } else if kind == beacon_topics::BEACON_BLOCK {
-        triage_block_measured(server, wire, payload, id.cl)
-    } else if let Some(subnet_id) = beacon_topics::data_column_subnet(kind) {
-        triage_data_column(server, topic_fork, payload, subnet_id)
-    } else if kind == beacon_topics::BEACON_AGGREGATE_AND_PROOF {
-        triage_aggregate(server, wire, payload, id.received_at)
-    } else if let Some(subnet_id) = beacon_topics::attestation_subnet(kind) {
-        let delivery = vote_ingress.zip(topic_digest).map(|(received, digest)| {
-            (
-                cl_telemetry::VoteDelivery {
-                    received,
-                    topic,
-                    gossip_id: &id.message_id.0,
-                },
-                digest,
-            )
-        });
-        triage_attestation_measured(server, topic_fork, payload, subnet_id, delivery)
-    } else if kind == beacon_topics::EXECUTION_PAYLOAD {
-        triage_envelope_measured(server, topic_fork, payload, id.cl)
-    } else if kind == beacon_topics::PAYLOAD_ATTESTATION_MESSAGE {
-        let delivery = vote_ingress.zip(topic_digest).map(|(received, digest)| {
-            (
-                cl_telemetry::VoteDelivery {
-                    received,
-                    topic,
-                    gossip_id: &id.message_id.0,
-                },
-                digest,
-            )
-        });
-        triage_payload_attestation_measured(server, topic_fork, payload, delivery)
-    } else if kind == beacon_topics::EXECUTION_PAYLOAD_BID {
-        crate::beacon::builder_market::triage_execution_payload_bid(server, topic_fork, payload)
-    } else if kind == beacon_topics::PROPOSER_PREFERENCES {
-        crate::beacon::builder_market::triage_proposer_preferences(server, topic_fork, payload)
-    } else if matches!(
-        kind,
-        beacon_topics::VOLUNTARY_EXIT
-            | beacon_topics::PROPOSER_SLASHING
-            | beacon_topics::ATTESTER_SLASHING
-            | beacon_topics::BLS_TO_EXECUTION_CHANGE
-    ) {
-        triage_operation(server, wire, topic_fork, kind, payload)
-    } else if let Some(subnet_id) = beacon_topics::sync_committee_subnet(kind) {
-        triage_sync_committee_message(server, payload, subnet_id)
-    } else if kind == beacon_topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF {
-        triage_sync_contribution(server, payload)
-    } else {
-        triage_other(wire, kind, payload)
-    };
+    let dispatch =
+        triage_beacon_gossip_measured(server, wire, id.kind, id.received_at, topic, data, measured);
     match dispatch {
         Dispatch::Report(outcome) => {
             // A cheap check never answers `Queue`: with no decoded object in
@@ -376,11 +363,157 @@ fn handle_beacon_gossip(
     }
 }
 
+/// Everything a beacon gossip message gets before its stateful checks, as one
+/// [`Dispatch`]: the topic resolved once ([`resolve_topic`]), the compressed
+/// data held to `max_compressed_len(MAX_PAYLOAD_SIZE)` and the length snappy
+/// declares to the topic's bound, then the payload decoded in the container
+/// of the topic's fork and given its cheap checks.
+///
+/// One rule comes ahead of the decompression: on the `attester_slashing`
+/// topic, EIP-8560's `[IGNORE]` must be evaluated before every other
+/// condition of the topic, so while it applies
+/// ([`gossip::operations::attester_slashings_disabled`]) the message is
+/// ignored, and never relayed, without its bytes being read at all.
+///
+/// `metric_kind` is the topic's metric label ([`beacon_metric_kind`]), and
+/// `received_at` when the message came off the wire.
+#[cfg(test)]
+fn triage_beacon_gossip(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    metric_kind: &'static str,
+    received_at: Instant,
+    topic: &str,
+    data: &[u8],
+) -> Dispatch {
+    let measured = Measured::default();
+    triage_beacon_gossip_measured(
+        server,
+        wire,
+        metric_kind,
+        received_at,
+        topic,
+        data,
+        measured,
+    )
+}
+
+/// What the telemetry profiles read of one delivery at its ingress, for its
+/// triage to complete.
+#[derive(Clone, Copy, Default)]
+struct Measured<'a> {
+    /// The attempt the `cl` profile tracks a block or envelope as.
+    cl: Option<cl::ProcessingToken>,
+    /// When a vote arrived, and its gossip message id.
+    vote: Option<(Stamp, &'a [u8])>,
+}
+
+/// [`triage_beacon_gossip`] for a delivery the telemetry profiles may track.
+fn triage_beacon_gossip_measured(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    metric_kind: &'static str,
+    received_at: Instant,
+    topic_name: &str,
+    data: &[u8],
+    measured: Measured<'_>,
+) -> Dispatch {
+    let (kind, topic) = match resolve_topic(wire, topic_name) {
+        Ok(resolved) => resolved,
+        Err(outcome) => {
+            if let Some(token) = measured.cl {
+                cl::decoded(token, None, None);
+            }
+            return Dispatch::Report(outcome);
+        }
+    };
+    // Ahead of the decompression, which every other rule needs.
+    if let TopicKind::Global(global) = kind
+        && let Some(outcome) = verdict_before_reading(server, global, unix_now_ms())
+    {
+        return Dispatch::Report(outcome);
+    }
+    let vote_delivery = measured
+        .vote
+        .map(|(received, gossip_id)| cl_telemetry::VoteDelivery {
+            received,
+            topic: topic_name,
+            gossip_id,
+        });
+    let payload = match decompress_message_within(data, topic.bound) {
+        Ok(payload) => payload,
+        Err(err) => {
+            if let Some(token) = measured.cl {
+                cl::decoded(token, None, None);
+            }
+            error!(%err, kind = metric_kind, "Failed to decompress gossipped message");
+            metrics::inc_beacon_gossip(metric_kind, "decompress_failed");
+            let reason = match err {
+                DecompressError::TooLarge { .. } | DecompressError::CompressedTooLarge { .. } => {
+                    RejectReason::Oversized
+                }
+                DecompressError::Snap(_) => RejectReason::Decompress,
+            };
+            return Dispatch::Report(Outcome::Reject(reason));
+        }
+    };
+    let payload = payload.as_slice();
+    match kind {
+        TopicKind::Global(beacon_topics::BEACON_BLOCK) => {
+            triage_block_measured(server, wire, &topic, payload, measured.cl)
+        }
+        TopicKind::DataColumn { subnet_id } => {
+            triage_data_column(server, wire, &topic, payload, subnet_id)
+        }
+        TopicKind::Global(beacon_topics::BEACON_AGGREGATE_AND_PROOF) => {
+            triage_aggregate(server, wire, &topic, payload, received_at)
+        }
+        TopicKind::Attestation { subnet_id } => {
+            triage_attestation_measured(server, wire, &topic, payload, subnet_id, vote_delivery)
+        }
+        TopicKind::Global(beacon_topics::EXECUTION_PAYLOAD) => {
+            triage_envelope_measured(server, wire, &topic, payload, measured.cl)
+        }
+        TopicKind::Global(beacon_topics::PAYLOAD_ATTESTATION_MESSAGE) => {
+            triage_payload_attestation_measured(server, wire, &topic, payload, vote_delivery)
+        }
+        TopicKind::Global(beacon_topics::EXECUTION_PAYLOAD_BID) => {
+            triage_bid_on_topic(server, wire, &topic, payload)
+        }
+        TopicKind::Global(beacon_topics::PROPOSER_PREFERENCES) => {
+            triage_preferences_on_topic(server, wire, &topic, payload)
+        }
+        TopicKind::Global(
+            operation @ (beacon_topics::VOLUNTARY_EXIT
+            | beacon_topics::PROPOSER_SLASHING
+            | beacon_topics::ATTESTER_SLASHING
+            | beacon_topics::BLS_TO_EXECUTION_CHANGE),
+        ) => triage_operation(server, wire, topic.fork, operation, payload),
+        TopicKind::SyncCommittee { subnet_id } => {
+            triage_sync_committee_message(server, wire, &topic, payload, subnet_id)
+        }
+        TopicKind::Global(beacon_topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF) => {
+            triage_sync_contribution(server, wire, &topic, payload)
+        }
+        TopicKind::Global(other) => triage_other(wire, other, payload),
+    }
+}
+
 /// Decode a beacon block and run its cheap gossip checks: a verdict already,
 /// or the object for [`verdict::spawn_stateful_checks`] to take further.
+///
+/// Decoded in the container of the topic's fork, never one read off the
+/// block's own slot, then held to the topic's digest by its slot
+/// ([`check_topic_digest`]): electra's and fulu's blocks share a layout, so a
+/// block of one fork decodes on the other's topic, and only its slot tells.
 #[cfg(test)]
-fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispatch {
-    triage_block_measured(server, wire, payload, None)
+fn triage_block(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+) -> Dispatch {
+    triage_block_measured(server, wire, topic, payload, None)
 }
 
 /// [`triage_block`] for a delivery the `cl` profile tracks as the attempt
@@ -388,11 +521,12 @@ fn triage_block(server: &P2PServer, wire: &BeaconWire, payload: &[u8]) -> Dispat
 fn triage_block_measured(
     server: &P2PServer,
     wire: &BeaconWire,
+    topic: &ResolvedTopic,
     payload: &[u8],
     cl_token: Option<cl::ProcessingToken>,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::BEACON_BLOCK;
-    let decoded = beacon_decode::decode_block(&wire.config, payload);
+    let decoded = beacon_decode::decode_block_for_fork(topic.fork, payload);
     let decoded_at = cl_token.and_then(|_| cl::now());
     if let (Some(token), Err(_)) = (cl_token, &decoded) {
         cl::decoded(token, decoded_at, None);
@@ -430,6 +564,9 @@ fn triage_block_measured(
         bytes = payload.len(),
         "Beacon block decoded"
     );
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, block.slot()) {
+        return Dispatch::Report(outcome);
+    }
     let now_ms = unix_now_ms();
     if let Err(outcome) =
         gossip::block::cheap_checks(&server.seen_blocks, &server.store, &block, now_ms)
@@ -454,19 +591,22 @@ fn triage_block_measured(
 /// node holds topics under two digests (see `beacon::transition`), so a late
 /// but perfectly legitimate sidecar can still arrive on the old digest's
 /// topic, and a clock check ahead of the decode would drop it, mistaking it for
-/// the new fork's shape just because the clock has moved on. `fork` is the one
-/// the message's own topic digest names, and it picks the container to decode
+/// the new fork's shape just because the clock has moved on. The topic's fork
+/// is the one its own digest names, and it picks the container to decode
 /// (fulu's and gloas's differ) and the cheap rules to run. On a decode failure
 /// it also decides the verdict: a failure under a fork this build does not
 /// follow is its own gap, so `Ignore`; under a followed fork it is the
-/// sender's fault, so `Reject`.
+/// sender's fault, so `Reject`. A sidecar that decodes is held to the topic's
+/// digest by its slot ([`check_topic_digest`]).
 fn triage_data_column(
     server: &P2PServer,
-    fork: ForkName,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
     payload: &[u8],
     subnet_id: u64,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::DATA_COLUMN_SIDECAR_KIND;
+    let fork = topic.fork;
     let sidecar = match beacon_decode::decode_data_column_sidecar(fork, payload) {
         Ok(sidecar) => sidecar,
         Err(err) => {
@@ -480,6 +620,9 @@ fn triage_data_column(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, sidecar.slot()) {
+        return Dispatch::Report(outcome);
+    }
     let now_ms = unix_now_ms();
     let cheap = match &sidecar {
         DataColumnSidecar::Fulu(sidecar) => gossip::column::cheap_checks(
@@ -505,15 +648,18 @@ fn triage_data_column(
 
 /// Decode a beacon aggregate and run its cheap gossip checks: a verdict
 /// already, or the object for [`verdict::spawn_stateful_checks`] to take
-/// further. Same shape as [`triage_block`]/[`triage_data_column`].
+/// further. Same shape as [`triage_block`]/[`triage_data_column`], decoded in
+/// the topic fork's container and held to the topic's digest by its slot:
+/// electra's, fulu's and gloas's aggregates share a layout.
 fn triage_aggregate(
     server: &P2PServer,
     wire: &BeaconWire,
+    topic: &ResolvedTopic,
     payload: &[u8],
     received_at: Instant,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::BEACON_AGGREGATE_AND_PROOF;
-    let aggregate = match beacon_decode::decode_aggregate_and_proof(&wire.config, payload) {
+    let aggregate = match beacon_decode::decode_aggregate_for_fork(topic.fork, payload) {
         Ok(aggregate) => aggregate,
         // An aggregate at a slot of a fork this build has no rules for, as a
         // block's in `triage_block`.
@@ -529,6 +675,9 @@ fn triage_aggregate(
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
     metrics::observe_beacon_aggregate_decode(received_at.elapsed());
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, aggregate.slot()) {
+        return Dispatch::Report(outcome);
+    }
 
     let data = aggregate.data();
     let (target_epoch, target_root) = aggregate.target();
@@ -584,27 +733,49 @@ fn triage_aggregate(
 /// would in any case be a small slice of the votes the aggregate topic
 /// already carries in full.
 #[cfg(test)]
-pub(crate) fn triage_attestation(
+pub(crate) fn triage_attestation_at(
     server: &P2PServer,
-    fork: ForkName,
+    slot: Slot,
     payload: &[u8],
     subnet_id: u64,
 ) -> Dispatch {
-    triage_attestation_measured(server, fork, payload, subnet_id, None)
+    let wire = server.wire.beacon().expect("a beacon wire");
+    let digest = wire.digest_for_slot(slot);
+    let topic = ResolvedTopic {
+        digest,
+        fork: wire
+            .schedule
+            .fork_for_digest(digest)
+            .expect("the schedule's own digest"),
+        bound: crate::MAX_PAYLOAD_SIZE,
+    };
+    triage_attestation(server, wire, &topic, payload, subnet_id)
+}
+
+#[cfg(test)]
+fn triage_attestation(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+    subnet_id: u64,
+) -> Dispatch {
+    triage_attestation_measured(server, wire, topic, payload, subnet_id, None)
 }
 
 /// [`triage_attestation`] for a delivery whose ingress the attestation
-/// profile read, under the topic's fork digest: its receipt is recorded once
+/// profile read: its receipt is recorded, under the topic's fork digest, once
 /// the vote is decoded, before any check.
 fn triage_attestation_measured(
     server: &P2PServer,
-    fork: ForkName,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
     payload: &[u8],
     subnet_id: u64,
-    delivery: Option<(cl_telemetry::VoteDelivery<'_>, ForkDigest)>,
+    delivery: Option<cl_telemetry::VoteDelivery<'_>>,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::BEACON_ATTESTATION_KIND;
-    let attestation = match beacon_decode::decode_attestation(fork, payload) {
+    let attestation = match beacon_decode::decode_attestation(topic.fork, payload) {
         Ok(attestation) => attestation,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -613,7 +784,7 @@ fn triage_attestation_measured(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
-    if let Some((delivery, digest)) = delivery {
+    if let Some(delivery) = delivery {
         match &attestation {
             beacon_decode::Attestation::Electra(single) => {
                 let vote = attestation::Vote {
@@ -622,7 +793,7 @@ fn triage_attestation_measured(
                     committee_index: single.committee_index,
                     attester_index: single.attester_index,
                 };
-                cl_telemetry::vote_received(delivery, digest, subnet_id, vote, || {
+                cl_telemetry::vote_received(delivery, topic.digest, subnet_id, vote, || {
                     single.hash_tree_root()
                 });
             }
@@ -633,13 +804,16 @@ fn triage_attestation_measured(
                     committee_index: single.committee_index,
                     attester_index: single.attester_index,
                 };
-                cl_telemetry::vote_received(delivery, digest, subnet_id, vote, || {
+                cl_telemetry::vote_received(delivery, topic.digest, subnet_id, vote, || {
                     single.hash_tree_root()
                 });
             }
             // A pre-electra singleton `Attestation`: outside this profile.
             beacon_decode::Attestation::Phase0(_) => {}
         }
+    }
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, attestation.data().slot) {
+        return Dispatch::Report(outcome);
     }
     let single = match attestation {
         beacon_decode::Attestation::Electra(single) => single,
@@ -706,22 +880,30 @@ fn triage_pq_attestation(
 }
 
 /// Decode an execution payload envelope and run its cheap gossip checks.
-/// Same shape as [`triage_block`]. `fork` is the topic's digest's, which says
-/// which fork's envelope the bytes are.
+/// Same shape as [`triage_block`]; the envelope's slot is its payload's
+/// `slot_number`, the one it is published under. The topic's fork says which
+/// fork's envelope the bytes are.
 #[cfg(test)]
-fn triage_envelope(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
-    triage_envelope_measured(server, fork, payload, None)
+fn triage_envelope(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+) -> Dispatch {
+    triage_envelope_measured(server, wire, topic, payload, None)
 }
 
 /// [`triage_envelope`] for a delivery the `cl` profile tracks as the attempt
 /// `cl_token` names.
 fn triage_envelope_measured(
     server: &P2PServer,
-    fork: ForkName,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
     payload: &[u8],
     cl_token: Option<cl::ProcessingToken>,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD;
+    let fork = topic.fork;
     let decoded = beacon_decode::decode_execution_payload_envelope(fork, payload);
     let decoded_at = cl_token.and_then(|_| cl::now());
     if let (Some(token), Err(_)) = (cl_token, &decoded) {
@@ -736,8 +918,12 @@ fn triage_envelope_measured(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
+    let slot = envelope.payload().slot_number;
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, slot) {
+        return Dispatch::Report(outcome);
+    }
     debug!(
-        slot = envelope.payload().slot_number,
+        slot,
         builder_index = envelope.builder_index(),
         block_root = %ShortRoot(&envelope.beacon_block_root().0),
         fork = fork.as_str(),
@@ -761,24 +947,30 @@ fn triage_envelope_measured(
     Dispatch::Validate(Validated::Envelope(Box::new(envelope)))
 }
 
-/// Decode a payload attestation message and run its cheap gossip checks.
-/// Same shape as [`triage_envelope`].
+/// Decode a payload attestation message, in the container of the topic's
+/// fork, and run its cheap gossip checks. Same shape as [`triage_block`].
 #[cfg(test)]
-fn triage_payload_attestation(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
-    triage_payload_attestation_measured(server, fork, payload, None)
+fn triage_payload_attestation(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+) -> Dispatch {
+    triage_payload_attestation_measured(server, wire, topic, payload, None)
 }
 
 /// [`triage_payload_attestation`] for a delivery whose ingress the `cl-ptc`
-/// profile read, under the topic's fork digest: its receipt is recorded once
+/// profile read: its receipt is recorded, under the topic's fork digest, once
 /// the vote is decoded, before any check.
 fn triage_payload_attestation_measured(
     server: &P2PServer,
-    fork: ForkName,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
     payload: &[u8],
-    delivery: Option<(cl_telemetry::VoteDelivery<'_>, ForkDigest)>,
+    delivery: Option<cl_telemetry::VoteDelivery<'_>>,
 ) -> Dispatch {
     const KIND: &str = beacon_topics::PAYLOAD_ATTESTATION_MESSAGE;
-    let message = match beacon_decode::decode_payload_attestation_message(fork, payload) {
+    let message = match beacon_decode::decode_payload_attestation_message(topic.fork, payload) {
         Ok(message) => message,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -787,8 +979,11 @@ fn triage_payload_attestation_measured(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
-    if let Some((delivery, digest)) = delivery {
-        cl_telemetry::ptc_vote_received(delivery, digest, &message);
+    if let Some(delivery) = delivery {
+        cl_telemetry::ptc_vote_received(delivery, topic.digest, &message);
+    }
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, message.data().slot) {
+        return Dispatch::Report(outcome);
     }
     // `trace` rather than `debug`: the committee votes in one burst per slot.
     trace!(
@@ -806,6 +1001,48 @@ fn triage_payload_attestation_measured(
         return Dispatch::Report(outcome);
     }
     Dispatch::Validate(Validated::PayloadAttestation(message))
+}
+
+/// Decode a gloas builder bid, hold it to the topic's digest by its slot, then
+/// give it the builder market's own triage.
+fn triage_bid_on_topic(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+) -> Dispatch {
+    const KIND: &str = beacon_topics::EXECUTION_PAYLOAD_BID;
+    let bid = match builder_market::decode_bid(topic.fork, payload) {
+        Ok(bid) => bid,
+        Err(outcome) => return Dispatch::Report(outcome),
+    };
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, bid.message().slot) {
+        return Dispatch::Report(outcome);
+    }
+    builder_market::triage_bid(server, bid)
+}
+
+/// Decode gloas proposer preferences, hold them to the topic's digest by the
+/// slot they are for, then give them the builder market's own triage. By
+/// `proposal_slot`, not by the clock: preferences for the first slots of an
+/// upcoming fork are sent on that fork's topic before it activates, and belong
+/// there.
+fn triage_preferences_on_topic(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+) -> Dispatch {
+    const KIND: &str = beacon_topics::PROPOSER_PREFERENCES;
+    let preferences = match builder_market::decode_preferences(topic.fork, payload) {
+        Ok(preferences) => preferences,
+        Err(outcome) => return Dispatch::Report(outcome),
+    };
+    let slot = preferences.message().proposal_slot;
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, slot) {
+        return Dispatch::Report(outcome);
+    }
+    builder_market::triage_preferences(server, preferences)
 }
 
 /// Decode one of the four operation topics (`voluntary_exit`,
@@ -849,19 +1086,9 @@ fn triage_operation(
             beacon_decode::AttesterSlashing::Electra(slashing) => {
                 BeaconOperation::AttesterSlashing(slashing)
             }
-            // The pool, the rules and block production hold electra's shape,
-            // which every gloas slashing converts to unless one of its
-            // attestations names more than `MAX_VALIDATORS_PER_SLOT`
-            // attesters, which gloas's `is_valid_indexed_attestation` rejects.
+            // The pool, the rules and block production hold electra's shape.
             beacon_decode::AttesterSlashing::Gloas(slashing) => {
-                match ethlambda_types::beacon::containers::electra::AttesterSlashing::try_from(
-                    &slashing,
-                ) {
-                    Ok(slashing) => BeaconOperation::AttesterSlashing(slashing),
-                    Err(_) => {
-                        return Dispatch::Report(Outcome::Reject(RejectReason::InvalidOperation));
-                    }
-                }
+                BeaconOperation::AttesterSlashing((&slashing).into())
             }
             beacon_decode::AttesterSlashing::Pq(slashing) => {
                 BeaconOperation::PqAttesterSlashing(Box::new(slashing))
@@ -919,14 +1146,18 @@ fn triage_decoded_operation(
     Dispatch::Validate(Validated::Operation(Box::new(operation)))
 }
 
-/// Decode `sync_committee_contribution_and_proof`, the one beacon topic with
-/// nothing particular to report, and count it. Ignored rather than validated:
-/// it has no consumer, so this always answers `Dispatch::Report`.
 /// Decode a `sync_committee_{subnet_id}` message and run its cheap gossip
-/// checks. Same shape as [`triage_block`]. The fork does not matter: the
-/// container is the same everywhere it exists, and the stateful half picks
-/// the signing domain from the message's own slot.
-fn triage_sync_committee_message(server: &P2PServer, payload: &[u8], subnet_id: u64) -> Dispatch {
+/// checks. Same shape as [`triage_block`]. The fork does not pick the
+/// container, which is the same everywhere it exists, and the stateful half
+/// picks the signing domain from the message's own slot; that slot is still
+/// held to the topic's digest.
+fn triage_sync_committee_message(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+    subnet_id: u64,
+) -> Dispatch {
     const KIND: &str = beacon_topics::SYNC_COMMITTEE_KIND;
     let message = match beacon_decode::decode_sync_committee_message(payload) {
         Ok(message) => message,
@@ -937,6 +1168,9 @@ fn triage_sync_committee_message(server: &P2PServer, payload: &[u8], subnet_id: 
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, message.slot) {
+        return Dispatch::Report(outcome);
+    }
     // `trace` rather than `debug`: a subcommittee votes in one burst per slot.
     trace!(
         slot = message.slot,
@@ -962,8 +1196,13 @@ fn triage_sync_committee_message(server: &P2PServer, payload: &[u8], subnet_id: 
 }
 
 /// Decode a `sync_committee_contribution_and_proof` and run its cheap gossip
-/// checks. Same shape as [`triage_block`].
-fn triage_sync_contribution(server: &P2PServer, payload: &[u8]) -> Dispatch {
+/// checks. Same shape as [`triage_sync_committee_message`].
+fn triage_sync_contribution(
+    server: &P2PServer,
+    wire: &BeaconWire,
+    topic: &ResolvedTopic,
+    payload: &[u8],
+) -> Dispatch {
     const KIND: &str = beacon_topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF;
     let signed = match beacon_decode::decode_sync_committee_contribution(payload) {
         Ok(signed) => signed,
@@ -975,6 +1214,9 @@ fn triage_sync_contribution(server: &P2PServer, payload: &[u8]) -> Dispatch {
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
     let contribution = &signed.message.contribution;
+    if let Err(outcome) = check_topic_digest(wire, topic, KIND, contribution.slot) {
+        return Dispatch::Report(outcome);
+    }
     debug!(
         slot = contribution.slot,
         subcommittee_index = contribution.subcommittee_index,
@@ -1529,6 +1771,14 @@ pub async fn publish_execution_payload_envelope(
         );
     }
 
+    // The columns below go to the chain actor whichever checks they still owe,
+    // so it need not ask peers or the execution client for them. An envelope
+    // published without its blobs leaves them to be found as usual.
+    let columns = if sidecars.is_empty() {
+        EnvelopeColumns::NotHeld
+    } else {
+        EnvelopeColumns::HandedOver
+    };
     if let Some(blockchain) = server.blockchain.clone() {
         // This node's own envelope names no gossip attempt.
         let arrival = BlockArrival {
@@ -1536,7 +1786,7 @@ pub async fn publish_execution_payload_envelope(
             ..BlockArrival::now()
         };
         let _ = blockchain
-            .new_execution_payload_envelope(Box::new(envelope), arrival)
+            .new_execution_payload_envelope(Box::new(envelope), arrival, columns)
             .inspect_err(|err| error!(%err, "Failed to hand the published envelope to the chain"));
     }
     check_and_forward(
@@ -1722,14 +1972,12 @@ pub async fn publish_beacon_operation(server: &mut P2PServer, operation: BeaconO
         .swarm_handle
         .publish(topic, compress_message(&operation.to_ssz()));
     debug!(kind, "Published operation to gossipsub");
-    if let BeaconOperation::AttesterSlashing(slashing) = operation
-        && let Some(ref blockchain) = server.blockchain
+    if let Some(ref blockchain) = server.blockchain
+        && let Some(slashing) = operation.attester_slashing()
     {
-        let _ = blockchain
-            .new_attester_slashing(Box::new(slashing))
-            .inspect_err(
-                |err| error!(%err, "Failed to hand the published attester slashing to the chain"),
-            );
+        let _ = blockchain.new_attester_slashing(slashing).inspect_err(
+            |err| error!(%err, "Failed to hand the published attester slashing to the chain"),
+        );
     }
 }
 
@@ -1806,8 +2054,11 @@ pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
 #[cfg(test)]
 mod tests {
     use ethlambda_types::beacon::config::Config;
-    use ethlambda_types::beacon::containers::{AttestationData, electra, gloas, phase0, shared};
+    use ethlambda_types::beacon::containers::{
+        AttestationData, electra, gloas, phase0, pq, shared,
+    };
     use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::operation::WireAttesterSlashing;
     use ethlambda_types::beacon::preset;
     use ethlambda_types::beacon::primitives::Slot;
 
@@ -1878,16 +2129,41 @@ mod tests {
         Config::mainnet().with_fork_epoch(ForkName::Electra, 0)
     }
 
+    fn beacon(server: &P2PServer) -> &BeaconWire {
+        server
+            .wire
+            .beacon()
+            .expect("a beacon server has a beacon wire")
+    }
+
+    /// The topic a message about `slot` is published on: the digest the
+    /// schedule has for `slot`'s epoch, and the fork of that digest.
+    fn topic_at(wire: &BeaconWire, slot: Slot) -> ResolvedTopic {
+        let digest = wire.digest_for_slot(slot);
+        let fork = wire
+            .schedule
+            .fork_for_digest(digest)
+            .expect("the schedule's own digest");
+        topic_for(wire, fork, slot)
+    }
+
+    /// [`topic_at`], read as `fork`'s topic whatever the schedule says, for
+    /// triage checks of one fork's rules on a slot of another.
+    fn topic_for(wire: &BeaconWire, fork: ForkName, slot: Slot) -> ResolvedTopic {
+        ResolvedTopic {
+            digest: wire.digest_for_slot(slot),
+            fork,
+            bound: crate::MAX_PAYLOAD_SIZE,
+        }
+    }
+
     #[tokio::test]
     async fn garbage_bytes_on_the_block_topic_are_rejected_as_undecodable() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        let wire = server
-            .wire
-            .beacon()
-            .expect("a beacon server has a beacon wire");
+        let wire = beacon(&server);
 
         assert!(matches!(
-            triage_block(&server, wire, &[0xff; 3]),
+            triage_block(&server, wire, &topic_at(wire, 0), &[0xff; 3]),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -1908,13 +2184,11 @@ mod tests {
         .to_ssz()
     }
 
-    async fn triage_block_under(config: Config, payload: &[u8]) -> Dispatch {
+    /// What triage answers for `payload` on the topic of `slot`.
+    async fn triage_block_under(config: Config, slot: Slot, payload: &[u8]) -> Dispatch {
         let server = unconnected_beacon_server(config, 0).await;
-        let wire = server
-            .wire
-            .beacon()
-            .expect("a beacon server has a beacon wire");
-        triage_block(&server, wire, payload)
+        let wire = beacon(&server);
+        triage_block(&server, wire, &topic_at(wire, slot), payload)
     }
 
     /// Triage computes no block root on the p2p actor's thread: not for a
@@ -1942,16 +2216,19 @@ mod tests {
                 .expect("a beacon server has a beacon wire")
         }
 
+        // The topic a block at slot 1 is published on, the same for all three.
+        let topic = topic_at(wire(&fresh), 1);
+
         let before = message_roots_computed::on_this_thread();
         assert!(matches!(
-            triage_block(&finalized, wire(&finalized), &payload),
+            triage_block(&finalized, wire(&finalized), &topic, &payload),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::Finalized))
         ));
         assert!(matches!(
-            triage_block(&seen, wire(&seen), &payload),
+            triage_block(&seen, wire(&seen), &topic, &payload),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
         ));
-        match triage_block(&fresh, wire(&fresh), &payload) {
+        match triage_block(&fresh, wire(&fresh), &topic, &payload) {
             Dispatch::Validate(Validated::Block { block_root, .. }) => {
                 assert_eq!(block_root, None, "triage left the root to the worker")
             }
@@ -2010,7 +2287,7 @@ mod tests {
         let slot = config.gloas_fork_epoch * preset::slots_per_epoch();
 
         assert!(matches!(
-            triage_block_under(config, &mismatched_block_bytes(slot)).await,
+            triage_block_under(config, slot, &mismatched_block_bytes(slot)).await,
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2033,12 +2310,12 @@ mod tests {
         };
 
         assert!(matches!(
-            triage_block_under(config.clone(), &block_at(4)).await,
+            triage_block_under(config.clone(), 4, &block_at(4)).await,
             Dispatch::Validate(Validated::Block { block, .. })
                 if block.fork_name() == ForkName::Pq
         ));
         assert!(matches!(
-            triage_block_under(config, &block_at(1_000_000)).await,
+            triage_block_under(config, 1_000_000, &block_at(1_000_000)).await,
             Dispatch::Report(Outcome::Ignore(IgnoreReason::FutureSlot))
         ));
     }
@@ -2089,7 +2366,7 @@ mod tests {
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
 
         assert!(matches!(
-            triage_block_under(config, &[0xff; 3]).await,
+            triage_block_under(config, 0, &[0xff; 3]).await,
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2101,7 +2378,7 @@ mod tests {
         let slot = config.fulu_fork_epoch * preset::slots_per_epoch();
 
         assert!(matches!(
-            triage_block_under(config, &mismatched_block_bytes(slot)).await,
+            triage_block_under(config, slot, &mismatched_block_bytes(slot)).await,
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2109,9 +2386,16 @@ mod tests {
     #[tokio::test]
     async fn garbage_bytes_on_a_data_column_subnet_are_rejected_as_undecodable() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let wire = beacon(&server);
 
         assert!(matches!(
-            triage_data_column(&server, ForkName::Fulu, &[0xff; 3], 0),
+            triage_data_column(
+                &server,
+                wire,
+                &topic_for(wire, ForkName::Fulu, 0),
+                &[0xff; 3],
+                0
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2119,14 +2403,16 @@ mod tests {
     #[tokio::test]
     async fn a_far_future_sidecar_is_ignored() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let wire = beacon(&server);
         // `is_future_slot` compares it with the clock's own slot, which no
         // real clock brings anywhere near `u64::MAX`, so its start time is
         // never computed.
         let sidecar = valid_shaped_sidecar(u64::MAX, 0);
         let payload = sidecar.to_ssz();
+        let topic = topic_for(wire, ForkName::Fulu, u64::MAX);
 
         assert!(matches!(
-            triage_data_column(&server, ForkName::Fulu, &payload, 0),
+            triage_data_column(&server, wire, &topic, &payload, 0),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::FutureSlot))
         ));
     }
@@ -2143,11 +2429,18 @@ mod tests {
             ..Config::mainnet()
         };
         let server = unconnected_beacon_server(config, 0).await;
+        let wire = beacon(&server);
         let sidecar = valid_shaped_sidecar(4, 0);
         let payload = sidecar.to_ssz();
 
         assert!(matches!(
-            triage_data_column(&server, ForkName::Fulu, &payload, 0),
+            triage_data_column(
+                &server,
+                wire,
+                &topic_for(wire, ForkName::Fulu, 4),
+                &payload,
+                0
+            ),
             Dispatch::Validate(Validated::Column(_))
         ));
     }
@@ -2161,26 +2454,34 @@ mod tests {
             ..Config::mainnet()
         };
         let server = unconnected_beacon_server(config, 0).await;
+        let wire = beacon(&server);
         let sidecar = ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
             index: 0,
             slot: 4,
             ..Default::default()
         };
         let payload = sidecar.to_ssz();
+        let gloas_topic = topic_for(wire, ForkName::Gloas, 4);
 
         assert!(matches!(
-            triage_data_column(&server, ForkName::Gloas, &payload, 0),
+            triage_data_column(&server, wire, &gloas_topic, &payload, 0),
             Dispatch::Validate(Validated::Column(_))
         ));
         // Gloas's rule has no header to read a proposer from, but it does have
         // a subnet rule.
         assert!(matches!(
-            triage_data_column(&server, ForkName::Gloas, &payload, 1),
+            triage_data_column(&server, wire, &gloas_topic, &payload, 1),
             Dispatch::Report(Outcome::Reject(RejectReason::WrongSubnet))
         ));
         // The same bytes under fulu's topic are not a fulu sidecar.
         assert!(matches!(
-            triage_data_column(&server, ForkName::Fulu, &payload, 0),
+            triage_data_column(
+                &server,
+                wire,
+                &topic_for(wire, ForkName::Fulu, 4),
+                &payload,
+                0
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2194,11 +2495,18 @@ mod tests {
             ..Config::mainnet()
         };
         let server = unconnected_beacon_server(config, 0).await;
+        let wire = beacon(&server);
         let sidecar = valid_shaped_sidecar(4, 0);
         let payload = sidecar.to_ssz();
 
         assert!(matches!(
-            triage_data_column(&server, ForkName::Fulu, &payload, 1),
+            triage_data_column(
+                &server,
+                wire,
+                &topic_for(wire, ForkName::Fulu, 4),
+                &payload,
+                1
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::WrongSubnet))
         ));
     }
@@ -2206,13 +2514,16 @@ mod tests {
     #[tokio::test]
     async fn garbage_bytes_on_the_aggregate_topic_are_rejected_as_undecodable() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
-        let wire = server
-            .wire
-            .beacon()
-            .expect("a beacon server has a beacon wire");
+        let wire = beacon(&server);
 
         assert!(matches!(
-            triage_aggregate(&server, wire, &[0xff; 3], Instant::now()),
+            triage_aggregate(
+                &server,
+                wire,
+                &topic_at(wire, 0),
+                &[0xff; 3],
+                Instant::now()
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2230,7 +2541,7 @@ mod tests {
         let payload = electra_aggregate(4, 1).to_ssz();
 
         assert!(matches!(
-            triage_aggregate(&server, wire, &payload, Instant::now()),
+            triage_aggregate(&server, wire, &topic_at(wire, 4), &payload, Instant::now()),
             Dispatch::Report(Outcome::Reject(RejectReason::NonZeroDataIndex))
         ));
     }
@@ -2249,7 +2560,7 @@ mod tests {
         let payload = electra_aggregate(4, 1).to_ssz();
 
         assert!(matches!(
-            triage_aggregate(&server, wire, &payload, Instant::now()),
+            triage_aggregate(&server, wire, &topic_at(wire, 4), &payload, Instant::now()),
             Dispatch::Report(Outcome::Reject(RejectReason::CommitteeBits))
         ));
     }
@@ -2265,7 +2576,7 @@ mod tests {
         let payload = electra_aggregate(4, 2).to_ssz();
 
         assert!(matches!(
-            triage_aggregate(&server, wire, &payload, Instant::now()),
+            triage_aggregate(&server, wire, &topic_at(wire, 4), &payload, Instant::now()),
             Dispatch::Report(Outcome::Reject(RejectReason::DataIndexOutOfRange))
         ));
     }
@@ -2279,7 +2590,7 @@ mod tests {
             .expect("a beacon server has a beacon wire");
 
         assert!(matches!(
-            triage_attestation(&server, wire.fork, &[0xff; 3], 0),
+            triage_attestation(&server, wire, &topic_for(wire, wire.fork, 0), &[0xff; 3], 0),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2300,7 +2611,7 @@ mod tests {
         let payload = phase0_attestation(4).to_ssz();
 
         assert!(matches!(
-            triage_attestation(&server, wire.fork, &payload, 0),
+            triage_attestation(&server, wire, &topic_for(wire, wire.fork, 4), &payload, 0),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::NoConsumer))
         ));
     }
@@ -2317,7 +2628,7 @@ mod tests {
         let payload = electra_single_attestation(4, 1).to_ssz();
 
         assert!(matches!(
-            triage_attestation(&server, wire.fork, &payload, 0),
+            triage_attestation(&server, wire, &topic_for(wire, wire.fork, 4), &payload, 0),
             Dispatch::Report(Outcome::Reject(RejectReason::NonZeroDataIndex))
         ));
     }
@@ -2338,12 +2649,18 @@ mod tests {
         // Past the index rule, and turned away by the clock instead: slot 4 is
         // long outside the epoch window of a mainnet genesis.
         assert!(matches!(
-            triage_attestation(&server, wire.fork, &flagged, 0),
+            triage_attestation(&server, wire, &topic_for(wire, wire.fork, 4), &flagged, 0),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::OutsideEpochWindow))
         ));
         let out_of_range = electra_single_attestation(4, 2).to_ssz();
         assert!(matches!(
-            triage_attestation(&server, wire.fork, &out_of_range, 0),
+            triage_attestation(
+                &server,
+                wire,
+                &topic_for(wire, wire.fork, 4),
+                &out_of_range,
+                0
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::DataIndexOutOfRange))
         ));
     }
@@ -2478,10 +2795,49 @@ mod tests {
         assert_eq!(*chain.aggregates.lock().unwrap(), [(aggregate, vec![3, 4])]);
     }
 
+    /// While EIP-8560 applies at the clock, a message on the
+    /// `attester_slashing` topic is ignored before its bytes are read, from its
+    /// epoch (here gloas's) through heze; before it, from Izar on, or with enforcement off,
+    /// the bytes decide. The other operation topics are unchanged.
+    #[tokio::test]
+    async fn eip_8560_ignores_the_attester_slashing_topic_in_gloas_and_heze_only() {
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_fork_epoch(ForkName::Heze, 3)
+            .with_fork_epoch(ForkName::Pq, 4)
+            .with_attester_slashings_disabled_epoch(2);
+        let mut server = unconnected_beacon_server(config.clone(), 0).await;
+        let store_config = server.store.config();
+        let start = |epoch: u64| {
+            store_config.genesis_time_ms()
+                + epoch * preset::slots_per_epoch() * config.slot_duration_ms
+        };
+        let ignored = Some(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
+        let topic = beacon_topics::ATTESTER_SLASHING;
+        for (epoch, expected) in [(1, None), (2, ignored), (3, ignored), (4, None)] {
+            let now_ms = start(epoch);
+            assert_eq!(
+                verdict_before_reading(&server, topic, now_ms),
+                expected,
+                "epoch {epoch}"
+            );
+            for other in [
+                beacon_topics::PROPOSER_SLASHING,
+                beacon_topics::VOLUNTARY_EXIT,
+                beacon_topics::BEACON_BLOCK,
+            ] {
+                assert_eq!(verdict_before_reading(&server, other, now_ms), None);
+            }
+        }
+        server.store.set_enforce_eip_8560(false);
+        assert_eq!(verdict_before_reading(&server, topic, start(3)), None);
+    }
+
     /// Gossip never delivers a node its own message, so the hand-off is the
     /// only way the chain actor sees an attester slashing submitted through
-    /// the Beacon API before a block includes it. No other operation is
-    /// handed on.
+    /// the Beacon API before a block includes it, PQ's as well as electra's.
+    /// No other operation is handed on.
     #[tokio::test]
     async fn a_published_attester_slashing_is_handed_to_the_chain() {
         let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -2512,7 +2868,30 @@ mod tests {
             BeaconOperation::AttesterSlashing(slashing.clone()),
         )
         .await;
-        assert_eq!(*chain.attester_slashings.lock().unwrap(), [slashing]);
+        let pq_half = |head: u8| pq::IndexedAttestation {
+            attesting_indices: vec![3u64, 5].try_into().expect("a short index list"),
+            data: AttestationData {
+                beacon_block_root: ethlambda_types::beacon::primitives::Root::repeat_byte(head),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        };
+        let pq_slashing = Box::new(pq::AttesterSlashing {
+            attestation_1: pq_half(1),
+            attestation_2: pq_half(2),
+        });
+        publish_beacon_operation(
+            &mut server,
+            BeaconOperation::PqAttesterSlashing(pq_slashing.clone()),
+        )
+        .await;
+        assert_eq!(
+            *chain.attester_slashings.lock().unwrap(),
+            [
+                WireAttesterSlashing::Electra(Box::new(slashing)),
+                WireAttesterSlashing::Pq(pq_slashing)
+            ]
+        );
     }
 
     /// A payload that does not decode as a gloas envelope is the sender's
@@ -2522,11 +2901,21 @@ mod tests {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
 
         assert!(matches!(
-            triage_envelope(&server, ForkName::Gloas, &[0xff; 3]),
+            triage_envelope(
+                &server,
+                beacon(&server),
+                &topic_for(beacon(&server), ForkName::Gloas, 0),
+                &[0xff; 3]
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
         assert!(matches!(
-            triage_payload_attestation(&server, ForkName::Gloas, &[0xff; 3]),
+            triage_payload_attestation(
+                &server,
+                beacon(&server),
+                &topic_for(beacon(&server), ForkName::Gloas, 0),
+                &[0xff; 3]
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2540,7 +2929,16 @@ mod tests {
         let payload = envelope.to_ssz();
 
         assert!(matches!(
-            triage_envelope(&server, ForkName::Gloas, &payload),
+            triage_envelope(
+                &server,
+                beacon(&server),
+                &topic_for(
+                    beacon(&server),
+                    ForkName::Gloas,
+                    envelope.payload().slot_number
+                ),
+                &payload
+            ),
             Dispatch::Validate(Validated::Envelope(decoded)) if *decoded == envelope
         ));
 
@@ -2548,7 +2946,16 @@ mod tests {
             .seen_envelopes
             .record(envelope.beacon_block_root(), envelope.builder_index());
         assert!(matches!(
-            triage_envelope(&server, ForkName::Gloas, &payload),
+            triage_envelope(
+                &server,
+                beacon(&server),
+                &topic_for(
+                    beacon(&server),
+                    ForkName::Gloas,
+                    envelope.payload().slot_number
+                ),
+                &payload
+            ),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
         ));
     }
@@ -2565,7 +2972,12 @@ mod tests {
         };
 
         assert!(matches!(
-            triage_payload_attestation(&server, ForkName::Gloas, &message.to_ssz()),
+            triage_payload_attestation(
+                &server,
+                beacon(&server),
+                &topic_for(beacon(&server), ForkName::Gloas, message.data.slot),
+                &message.to_ssz()
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::PreGloasSlot))
         ));
     }
@@ -2583,7 +2995,12 @@ mod tests {
         };
         message.data.slot = 1_000_000;
         assert!(matches!(
-            triage_payload_attestation(&server, ForkName::Gloas, &message.to_ssz()),
+            triage_payload_attestation(
+                &server,
+                beacon(&server),
+                &topic_for(beacon(&server), ForkName::Gloas, message.data.slot),
+                &message.to_ssz()
+            ),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::NotCurrentSlot))
         ));
     }
@@ -2603,7 +3020,13 @@ mod tests {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
 
         assert!(matches!(
-            triage_sync_committee_message(&server, &[0xff; 3], 1),
+            triage_sync_committee_message(
+                &server,
+                beacon(&server),
+                &topic_at(beacon(&server), 0),
+                &[0xff; 3],
+                1
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2613,7 +3036,12 @@ mod tests {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
 
         assert!(matches!(
-            triage_sync_contribution(&server, &[0xff; 3]),
+            triage_sync_contribution(
+                &server,
+                beacon(&server),
+                &topic_at(beacon(&server), 0),
+                &[0xff; 3]
+            ),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
     }
@@ -2624,11 +3052,23 @@ mod tests {
         let wall = server.wire.beacon().expect("beacon wire").wall_slot();
 
         assert!(matches!(
-            triage_sync_committee_message(&server, &sync_message_bytes(wall - 5), 1),
+            triage_sync_committee_message(
+                &server,
+                beacon(&server),
+                &topic_at(beacon(&server), wall - 5),
+                &sync_message_bytes(wall - 5),
+                1
+            ),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::NotCurrentSlot))
         ));
         assert!(matches!(
-            triage_sync_committee_message(&server, &sync_message_bytes(wall), 1),
+            triage_sync_committee_message(
+                &server,
+                beacon(&server),
+                &topic_at(beacon(&server), wall),
+                &sync_message_bytes(wall),
+                1
+            ),
             Dispatch::Validate(Validated::SyncCommitteeMessage { subnet_id: 1, .. })
         ));
     }
@@ -2640,13 +3080,715 @@ mod tests {
         server.seen_sync_messages.record(wall, 3, 1);
 
         assert!(matches!(
-            triage_sync_committee_message(&server, &sync_message_bytes(wall), 1),
+            triage_sync_committee_message(
+                &server,
+                beacon(&server),
+                &topic_at(beacon(&server), wall),
+                &sync_message_bytes(wall),
+                1
+            ),
             Dispatch::Report(Outcome::Ignore(IgnoreReason::AlreadySeen))
         ));
         // Another subnet is another key.
         assert!(matches!(
-            triage_sync_committee_message(&server, &sync_message_bytes(wall), 2),
+            triage_sync_committee_message(
+                &server,
+                beacon(&server),
+                &topic_at(beacon(&server), wall),
+                &sync_message_bytes(wall),
+                2
+            ),
             Dispatch::Validate(_)
         ));
+    }
+
+    /// Mainnet's schedule with gloas after its last blob schedule entry, so
+    /// electra, fulu (twice more, at each entry) and gloas all have digests.
+    fn every_digest_config() -> Config {
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = 420_000;
+        config.with_attester_slashings_disabled_epoch(420_000)
+    }
+
+    /// The first digest the schedule has for `fork`.
+    fn digest_of(wire: &BeaconWire, fork: ForkName) -> ForkDigest {
+        wire.schedule
+            .entries()
+            .iter()
+            .find(|entry| entry.fork == fork)
+            .expect("a scheduled fork")
+            .digest
+    }
+
+    /// What a message with `data` on the topic `name` gets, from its arrival
+    /// off the wire: one dispatch, so one verdict.
+    fn arrive(server: &P2PServer, name: &str, data: &[u8]) -> Dispatch {
+        triage_beacon_gossip(
+            server,
+            beacon(server),
+            beacon_metric_kind(name),
+            Instant::now(),
+            name,
+            data,
+        )
+    }
+
+    fn is_malformed(dispatch: &Dispatch) -> bool {
+        matches!(
+            dispatch,
+            Dispatch::Report(Outcome::Reject(RejectReason::Malformed))
+        )
+    }
+
+    fn is_oversized(dispatch: &Dispatch) -> bool {
+        matches!(
+            dispatch,
+            Dispatch::Report(Outcome::Reject(RejectReason::Oversized))
+        )
+    }
+
+    /// Every topic the electra, fulu and gloas digests carry admits a payload
+    /// of exactly its bound and refuses one byte more, from the length snappy
+    /// declares; a topic its fork does not have is refused whatever it holds.
+    #[tokio::test]
+    async fn every_topic_admits_its_bound_and_refuses_one_byte_more() {
+        let config = every_digest_config();
+        let mut server = unconnected_beacon_server(config.clone(), 0).await;
+        // The wall clock is past this schedule's last epochs, where EIP-8560
+        // ignores the `attester_slashing` topic before its bytes are read
+        // (`eip_8560_ignores_the_attester_slashing_topic_before_reading_it`);
+        // off, so that topic's bound is checked too.
+        server.store.set_enforce_eip_8560(false);
+        let wire = beacon(&server);
+        let kinds = beacon_topics::SUBSCRIBED_TOPIC_KINDS
+            .into_iter()
+            .chain(beacon_topics::GLOAS_TOPIC_KINDS)
+            .chain([
+                "beacon_attestation_0",
+                "data_column_sidecar_0",
+                "sync_committee_0",
+            ]);
+        for fork in [ForkName::Electra, ForkName::Fulu, ForkName::Gloas] {
+            let digest = digest_of(wire, fork);
+            for kind in kinds.clone() {
+                let name = beacon_topics::topic_name(digest, kind);
+                let sizes = size_bounds::PresetSizes::MAINNET;
+                let Some(bound) = size_bounds::payload_bound(&sizes, fork, kind, &config) else {
+                    let payload = compress_message(&[0u8; 8]);
+                    assert!(is_malformed(&arrive(&server, &name, &payload)), "{name}");
+                    continue;
+                };
+                let at = compress_message(&vec![0u8; bound]);
+                assert!(
+                    !is_oversized(&arrive(&server, &name, &at)),
+                    "{name}: {bound}"
+                );
+                let over = compress_message(&vec![0u8; bound + 1]);
+                assert!(
+                    is_oversized(&arrive(&server, &name, &over)),
+                    "{name}: {bound} + 1"
+                );
+            }
+        }
+    }
+
+    /// No fallback to the fork this node publishes under: a digest no
+    /// scheduled fork has is answered before the data is even read, here not
+    /// snappy at all.
+    #[tokio::test]
+    async fn a_topic_under_an_unscheduled_digest_is_rejected_before_decompression() {
+        let server = unconnected_beacon_server(every_digest_config(), 0).await;
+        let name = beacon_topics::topic_name([0xde, 0xad, 0xbe, 0xef], beacon_topics::BEACON_BLOCK);
+        assert!(is_malformed(&arrive(&server, &name, &[0xff; 3])));
+    }
+
+    /// A scheduled digest does not save a topic spelled otherwise than this
+    /// node spells its own: an uppercase digest, a subnet id with a leading
+    /// zero, a subnet past its family's count.
+    #[tokio::test]
+    async fn a_topic_spelled_otherwise_is_rejected_before_decompression() {
+        let server = unconnected_beacon_server(every_digest_config(), 0).await;
+        let wire = beacon(&server);
+        let digest = wire
+            .schedule
+            .entries()
+            .iter()
+            .map(|entry| hex::encode(entry.digest))
+            .find(|digest| digest.bytes().any(|byte| byte.is_ascii_alphabetic()))
+            .expect("a digest with a letter in it");
+        for name in [
+            format!("/eth2/{}/beacon_block/ssz_snappy", digest.to_uppercase()),
+            format!("/eth2/{digest}/beacon_attestation_01/ssz_snappy"),
+            format!("/eth2/{digest}/beacon_attestation_64/ssz_snappy"),
+            format!("/eth2/{digest}/data_column_sidecar_128/ssz_snappy"),
+            format!("/eth2/{digest}/sync_committee_4/ssz_snappy"),
+        ] {
+            assert!(is_malformed(&arrive(&server, &name, &[0xff; 3])), "{name}");
+        }
+    }
+
+    fn electra_block_bytes(slot: Slot) -> Vec<u8> {
+        electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Default::default(),
+                state_root: Default::default(),
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        }
+        .to_ssz()
+    }
+
+    /// Electra's and fulu's blocks share a layout, so a block of either fork
+    /// decodes on the other's topic; its slot names the digest it belongs
+    /// under, and on the other one it is rejected. On its own topic it goes
+    /// on to the block rules.
+    #[tokio::test]
+    async fn a_block_on_the_topic_of_another_fork_is_rejected_though_it_decodes() {
+        let config = Config::mainnet();
+        let server = unconnected_beacon_server(config.clone(), 0).await;
+        let wire = beacon(&server);
+        let first_fulu_slot = config.fulu_fork_epoch * preset::slots_per_epoch();
+        let last_electra_slot = first_fulu_slot - 1;
+        let electra_topic = beacon_topics::topic_name(
+            digest_of(wire, ForkName::Electra),
+            beacon_topics::BEACON_BLOCK,
+        );
+        let fulu_topic =
+            beacon_topics::topic_name(digest_of(wire, ForkName::Fulu), beacon_topics::BEACON_BLOCK);
+        let block = |slot| compress_message(&electra_block_bytes(slot));
+
+        assert!(is_malformed(&arrive(
+            &server,
+            &fulu_topic,
+            &block(last_electra_slot)
+        )));
+        assert!(is_malformed(&arrive(
+            &server,
+            &electra_topic,
+            &block(first_fulu_slot)
+        )));
+        for (topic, slot) in [
+            (&electra_topic, last_electra_slot),
+            (&fulu_topic, first_fulu_slot),
+        ] {
+            let dispatch = arrive(&server, topic, &block(slot));
+            assert!(
+                !is_malformed(&dispatch)
+                    && !matches!(
+                        dispatch,
+                        Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+                    ),
+                "{topic}"
+            );
+        }
+    }
+
+    /// The aggregate topic's sibling of the block test above: electra's,
+    /// fulu's and gloas's aggregates share a layout.
+    #[tokio::test]
+    async fn an_aggregate_on_the_topic_of_another_fork_is_rejected_though_it_decodes() {
+        let config = every_digest_config();
+        let server = unconnected_beacon_server(config.clone(), 0).await;
+        let wire = beacon(&server);
+        let slots_per_epoch = preset::slots_per_epoch();
+        let last_electra_slot = config.fulu_fork_epoch * slots_per_epoch - 1;
+        let last_fulu_slot = config.gloas_fork_epoch * slots_per_epoch - 1;
+        let topic = |fork| {
+            beacon_topics::topic_name(
+                digest_of(wire, fork),
+                beacon_topics::BEACON_AGGREGATE_AND_PROOF,
+            )
+        };
+        let aggregate = |slot| compress_message(&electra_aggregate(slot, 0).to_ssz());
+
+        assert!(is_malformed(&arrive(
+            &server,
+            &topic(ForkName::Fulu),
+            &aggregate(last_electra_slot)
+        )));
+        assert!(is_malformed(&arrive(
+            &server,
+            &topic(ForkName::Gloas),
+            &aggregate(last_fulu_slot)
+        )));
+        assert!(!is_malformed(&arrive(
+            &server,
+            &topic(ForkName::Electra),
+            &aggregate(last_electra_slot)
+        )));
+    }
+
+    /// A blob schedule entry moves the digest inside fulu. An attestation is
+    /// held to the digest of its own epoch, not to its fork: one from before
+    /// the entry still belongs on the previous digest's topic, which stays
+    /// joined for a while after the boundary, and one from after it belongs
+    /// only on the new one.
+    #[tokio::test]
+    async fn an_attestation_is_held_to_the_blob_schedule_digest_of_its_epoch() {
+        let config = Config::mainnet();
+        let server = unconnected_beacon_server(config.clone(), 0).await;
+        let wire = beacon(&server);
+        let slots_per_epoch = preset::slots_per_epoch();
+        let entry_epoch = config
+            .blob_schedule
+            .iter()
+            .map(|entry| entry.epoch)
+            .min()
+            .expect("mainnet schedules blob parameter changes");
+        let first_after = entry_epoch * slots_per_epoch;
+        let last_before = first_after - 1;
+        let previous = wire.digest_for_slot(last_before);
+        let next = wire.digest_for_slot(first_after);
+        assert_ne!(previous, next);
+        assert_eq!(
+            wire.schedule.fork_for_digest(previous),
+            Some(ForkName::Fulu)
+        );
+        assert_eq!(wire.schedule.fork_for_digest(next), Some(ForkName::Fulu));
+        let on = |digest, slot| {
+            let name = beacon_topics::attestation_topic_name(digest, 0);
+            let payload = compress_message(&electra_single_attestation(slot, 0).to_ssz());
+            arrive(&server, &name, &payload)
+        };
+
+        assert!(!is_malformed(&on(previous, last_before)));
+        assert!(is_malformed(&on(previous, first_after)));
+        assert!(!is_malformed(&on(next, first_after)));
+        assert!(is_malformed(&on(next, last_before)));
+    }
+
+    fn sync_contribution_bytes(slot: Slot) -> Vec<u8> {
+        use ethlambda_types::beacon::containers::altair;
+        altair::SignedContributionAndProof {
+            message: altair::ContributionAndProof {
+                aggregator_index: 3,
+                contribution: altair::SyncCommitteeContribution {
+                    slot,
+                    beacon_block_root: Default::default(),
+                    subcommittee_index: 1,
+                    aggregation_bits: Default::default(),
+                    signature: Default::default(),
+                },
+                selection_proof: Default::default(),
+            },
+            signature: Default::default(),
+        }
+        .to_ssz()
+    }
+
+    /// The other messages that name their slot are held to the topic's digest
+    /// by it too: one for the last slot before the topic's digest takes over
+    /// is rejected though it decodes, and one for the first slot under it goes
+    /// on to its own rules.
+    #[tokio::test]
+    async fn every_message_about_a_slot_is_held_to_its_topics_digest() {
+        let config = every_digest_config();
+        let server = unconnected_beacon_server(config.clone(), 0).await;
+        let wire = beacon(&server);
+        let slots_per_epoch = preset::slots_per_epoch();
+        let fulu_column = |slot| valid_shaped_sidecar(slot, 0).to_ssz();
+        let gloas_column = |slot| {
+            gloas::DataColumnSidecar {
+                index: 0,
+                slot,
+                ..Default::default()
+            }
+            .to_ssz()
+        };
+        let envelope = |slot| {
+            let mut envelope = crate::test_support::envelope(1, 3);
+            let ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope::Gloas(gloas) =
+                &mut envelope
+            else {
+                unreachable!("built as gloas")
+            };
+            gloas.message.payload.slot_number = slot;
+            envelope.to_ssz()
+        };
+        let payload_attestation = |slot| {
+            let mut message = gloas::PayloadAttestationMessage {
+                validator_index: 3,
+                data: Default::default(),
+                signature: Default::default(),
+            };
+            message.data.slot = slot;
+            message.to_ssz()
+        };
+        let bid = |slot| {
+            let mut bid = gloas::SignedExecutionPayloadBid::default();
+            bid.message.slot = slot;
+            bid.to_ssz()
+        };
+        type Build<'a> = &'a dyn Fn(Slot) -> Vec<u8>;
+        let cases: [(ForkName, &str, Build<'_>); 7] = [
+            (ForkName::Fulu, "sync_committee_1", &sync_message_bytes),
+            (
+                ForkName::Fulu,
+                beacon_topics::SYNC_COMMITTEE_CONTRIBUTION_AND_PROOF,
+                &sync_contribution_bytes,
+            ),
+            (ForkName::Fulu, "data_column_sidecar_0", &fulu_column),
+            (ForkName::Gloas, "data_column_sidecar_0", &gloas_column),
+            (ForkName::Gloas, beacon_topics::EXECUTION_PAYLOAD, &envelope),
+            (
+                ForkName::Gloas,
+                beacon_topics::PAYLOAD_ATTESTATION_MESSAGE,
+                &payload_attestation,
+            ),
+            (ForkName::Gloas, beacon_topics::EXECUTION_PAYLOAD_BID, &bid),
+        ];
+        for (fork, kind, build) in cases {
+            let first_slot = match fork {
+                ForkName::Fulu => config.fulu_fork_epoch,
+                _ => config.gloas_fork_epoch,
+            } * slots_per_epoch;
+            let name = beacon_topics::topic_name(digest_of(wire, fork), kind);
+            let sent = |slot| arrive(&server, &name, &compress_message(&build(slot)));
+
+            assert!(is_malformed(&sent(first_slot - 1)), "{name}");
+            let on_its_topic = sent(first_slot);
+            assert!(
+                !is_malformed(&on_its_topic)
+                    && !matches!(
+                        on_its_topic,
+                        Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+                    ),
+                "{name}"
+            );
+        }
+    }
+
+    /// Exits and slashings are evidence about the past: whatever epochs they
+    /// name, they belong on the topic of the time they are sent.
+    #[tokio::test]
+    async fn exits_and_slashings_about_past_epochs_belong_on_the_current_topic() {
+        let mut server = unconnected_beacon_server(every_digest_config(), 0).await;
+        // Off, or EIP-8560 would ignore the attester slashing before it is
+        // decoded, past this schedule's gloas epoch, and the case would pass
+        // without reaching what it checks.
+        server.store.set_enforce_eip_8560(false);
+        let wire = beacon(&server);
+        let digest = digest_of(wire, ForkName::Fulu);
+        for (kind, payload) in [
+            (
+                beacon_topics::VOLUNTARY_EXIT,
+                shared::SignedVoluntaryExit::default().to_ssz(),
+            ),
+            (
+                beacon_topics::PROPOSER_SLASHING,
+                shared::ProposerSlashing::default().to_ssz(),
+            ),
+            (
+                beacon_topics::ATTESTER_SLASHING,
+                electra::AttesterSlashing {
+                    attestation_1: indexed_attestation(),
+                    attestation_2: indexed_attestation(),
+                }
+                .to_ssz(),
+            ),
+        ] {
+            let name = beacon_topics::topic_name(digest, kind);
+            let dispatch = arrive(&server, &name, &compress_message(&payload));
+            assert!(
+                !is_malformed(&dispatch)
+                    && !matches!(
+                        dispatch,
+                        Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+                    ),
+                "{kind}"
+            );
+        }
+    }
+
+    fn is_attester_slashings_disabled(dispatch: &Dispatch) -> bool {
+        matches!(
+            dispatch,
+            Dispatch::Report(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
+        )
+    }
+
+    /// While EIP-8560 applies at the wall clock, a message on the
+    /// `attester_slashing` topic is ignored before every other rule of the
+    /// topic, its bytes never read: not snappy at all, past the topic's bound,
+    /// or a well-formed slashing, under every digest that carries the topic.
+    /// Ignored, it is not relayed. The other operation topics are unchanged.
+    #[tokio::test]
+    async fn eip_8560_ignores_the_attester_slashing_topic_before_reading_it() {
+        let config = every_digest_config();
+        let server = unconnected_beacon_server(config.clone(), 0).await;
+        assert!(
+            gossip::operations::attester_slashings_disabled(&server.store, unix_now_ms()),
+            "the premise: the wall clock is past this schedule's gloas epoch"
+        );
+        let wire = beacon(&server);
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed_attestation(),
+            attestation_2: indexed_attestation(),
+        };
+        for fork in [ForkName::Electra, ForkName::Fulu, ForkName::Gloas] {
+            let name =
+                beacon_topics::topic_name(digest_of(wire, fork), beacon_topics::ATTESTER_SLASHING);
+            assert!(
+                is_attester_slashings_disabled(&arrive(&server, &name, &[0xff; 3])),
+                "{name}: garbage"
+            );
+            let sizes = size_bounds::PresetSizes::MAINNET;
+            let bound =
+                size_bounds::payload_bound(&sizes, fork, beacon_topics::ATTESTER_SLASHING, &config)
+                    .expect("the topic has a bound");
+            let over = compress_message(&vec![0u8; bound + 1]);
+            assert!(
+                is_attester_slashings_disabled(&arrive(&server, &name, &over)),
+                "{name}: oversized"
+            );
+            let valid = compress_message(&slashing.to_ssz());
+            assert!(
+                is_attester_slashings_disabled(&arrive(&server, &name, &valid)),
+                "{name}: well formed"
+            );
+        }
+        let exit_topic = beacon_topics::topic_name(
+            digest_of(wire, ForkName::Gloas),
+            beacon_topics::VOLUNTARY_EXIT,
+        );
+        assert!(matches!(
+            arrive(&server, &exit_topic, &[0xff; 3]),
+            Dispatch::Report(Outcome::Reject(RejectReason::Decompress))
+        ));
+    }
+
+    /// Before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or with enforcement off, the
+    /// `attester_slashing` topic's own rules answer, as ever: garbage fails
+    /// to decompress.
+    #[tokio::test]
+    async fn eip_8560_leaves_the_attester_slashing_topic_alone_before_the_fork_or_when_off() {
+        let garbage_is_refused = |server: &P2PServer, fork| {
+            let name = beacon_topics::topic_name(
+                digest_of(beacon(server), fork),
+                beacon_topics::ATTESTER_SLASHING,
+            );
+            matches!(
+                arrive(server, &name, &[0xff; 3]),
+                Dispatch::Report(Outcome::Reject(RejectReason::Decompress))
+            )
+        };
+
+        // Never disabled: the wall clock is before it, however late.
+        let unscheduled = Config::mainnet().with_attester_slashings_disabled_epoch(u64::MAX);
+        let before = unconnected_beacon_server(unscheduled, 0).await;
+        assert!(!gossip::operations::attester_slashings_disabled(
+            &before.store,
+            unix_now_ms()
+        ));
+        assert!(garbage_is_refused(&before, ForkName::Fulu));
+
+        let mut off = unconnected_beacon_server(every_digest_config(), 0).await;
+        off.store.set_enforce_eip_8560(false);
+        for fork in [ForkName::Fulu, ForkName::Gloas] {
+            assert!(garbage_is_refused(&off, fork), "{fork:?}");
+        }
+    }
+
+    /// One attester's vote about the genesis epoch.
+    fn indexed_attestation() -> electra::IndexedAttestation {
+        electra::IndexedAttestation {
+            attesting_indices: vec![0u64].try_into().expect("one index fits"),
+            data: Default::default(),
+            signature: Default::default(),
+        }
+    }
+
+    /// Proposer preferences name the slot they are for, which may be in a
+    /// fork that has not activated yet: with the clock halfway through the
+    /// last epoch before gloas, inside its first epoch's proposer lookahead,
+    /// preferences for gloas's first slot are sent on gloas's topic, belong
+    /// there and go on to their stateful checks. Preferences for the slot
+    /// before it do not belong there.
+    #[tokio::test]
+    async fn preferences_for_an_upcoming_fork_are_validated_on_its_topic_before_it_activates() {
+        let mut config = every_digest_config();
+        let first_gloas_slot = config.gloas_fork_epoch * preset::slots_per_epoch();
+        let wall_slot = first_gloas_slot - preset::slots_per_epoch() / 2;
+        config.genesis_time = (unix_now_ms() - wall_slot * config.slot_duration_ms) / 1_000;
+        let server = unconnected_beacon_server(config, 0).await;
+        let wire = beacon(&server);
+        assert!(
+            (wall_slot..wall_slot + 2).contains(&wire.wall_slot()),
+            "half an epoch of pre-gloas clock is left"
+        );
+        let name = beacon_topics::topic_name(
+            digest_of(wire, ForkName::Gloas),
+            beacon_topics::PROPOSER_PREFERENCES,
+        );
+        let preferences = |slot| {
+            let mut preferences = gloas::SignedProposerPreferences::default();
+            preferences.message.proposal_slot = slot;
+            preferences
+        };
+        let arrive_for = |slot| {
+            arrive(
+                &server,
+                &name,
+                &compress_message(&preferences(slot).to_ssz()),
+            )
+        };
+
+        assert!(matches!(
+            arrive_for(first_gloas_slot),
+            Dispatch::Validate(Validated::ProposerPreferences(decoded))
+                if *decoded == preferences(first_gloas_slot)
+        ));
+        assert!(is_malformed(&arrive_for(first_gloas_slot - 1)));
+    }
+
+    /// A length preamble of six bytes is no snappy block's, though the
+    /// decompressor would read it: refused on a topic whose bound the payload
+    /// is well within, where the same payload with a valid preamble decodes.
+    #[tokio::test]
+    async fn a_length_preamble_over_five_bytes_is_refused_on_a_beacon_topic() {
+        let server = unconnected_beacon_server(every_digest_config(), 0).await;
+        let name = beacon_topics::topic_name(
+            digest_of(beacon(&server), ForkName::Fulu),
+            beacon_topics::VOLUNTARY_EXIT,
+        );
+        let compressed = compress_message(&shared::SignedVoluntaryExit::default().to_ssz());
+        assert_eq!(compressed[0], 112, "the exit's length, in one byte");
+        let respelled = |preamble: &[u8]| [preamble, &compressed[1..]].concat();
+
+        let refused = Outcome::Reject(RejectReason::Decompress);
+        let is_refused =
+            |dispatch| matches!(dispatch, Dispatch::Report(outcome) if outcome == refused);
+        let five = respelled(&[0xf0, 0x80, 0x80, 0x80, 0x00]);
+        assert!(!is_refused(arrive(&server, &name, &five)));
+        let six = respelled(&[0xf0, 0x80, 0x80, 0x80, 0x80, 0x00]);
+        assert!(
+            decompress_message(&six).is_ok(),
+            "the decompressor reads it"
+        );
+        assert!(is_refused(arrive(&server, &name, &six)));
+    }
+
+    /// A topic is resolved under the network's own subnet counts, here fewer
+    /// attestation subnets and more column subnets than mainnet's: the last
+    /// subnet's message is read, to find garbage, and the next one's is not.
+    #[tokio::test]
+    async fn a_subnet_is_a_topic_up_to_the_networks_own_count() {
+        let mut config = every_digest_config();
+        config.attestation_subnet_count = 32;
+        config.data_column_sidecar_subnet_count = 256;
+        let server = unconnected_beacon_server(config, 0).await;
+        let digest = digest_of(beacon(&server), ForkName::Fulu);
+        let garbage = compress_message(&[0xff; 3]);
+        for (last, next) in [
+            ("beacon_attestation_31", "beacon_attestation_32"),
+            ("data_column_sidecar_255", "data_column_sidecar_256"),
+        ] {
+            let on = |kind| arrive(&server, &beacon_topics::topic_name(digest, kind), &garbage);
+            assert!(matches!(
+                on(last),
+                Dispatch::Report(Outcome::Reject(RejectReason::Decode))
+            ));
+            assert!(is_malformed(&on(next)), "{next}");
+        }
+    }
+
+    /// Gossipsub holds every message that arrives on the beacon wire until a
+    /// verdict answers for it, so one on a topic that is no beacon topic gets
+    /// its verdict too, exactly one, from the handler's entry point: a name
+    /// with no kind, with a kind no beacon topic has (lean's among them), or
+    /// with a subnet that is not a number. They share one metric label; a kind
+    /// this node knows keeps its own.
+    #[tokio::test]
+    async fn every_malformed_beacon_topic_gets_exactly_one_verdict() {
+        use crate::swarm_adapter::{SwarmCommand, SwarmHandle};
+        use libp2p::gossipsub::{MessageAcceptance, TopicHash};
+        use spawned_concurrency::tasks::ActorStart as _;
+
+        // The context of another server's actor: nothing here spawns on it.
+        let other = unconnected_beacon_server(Config::mainnet(), 0)
+            .await
+            .start();
+        let ctx = other.context();
+        let mut server = unconnected_beacon_server(every_digest_config(), 0).await;
+        let (swarm_handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = swarm_handle;
+        let digest = hex::encode(digest_of(beacon(&server), ForkName::Fulu));
+        let of_kind = |kind: &str| format!("/eth2/{digest}/{kind}/ssz_snappy");
+        let column = beacon_topics::DATA_COLUMN_SIDECAR_KIND;
+        let attestation = beacon_topics::BEACON_ATTESTATION_KIND;
+
+        for (name, label) in [
+            (String::new(), "unknown"),
+            ("beacon_block".to_string(), "unknown"),
+            (format!("/eth2/{digest}"), "unknown"),
+            (of_kind(""), "unknown"),
+            (of_kind("blob_sidecar_0"), "unknown"),
+            (of_kind(BLOCK_TOPIC_KIND), "unknown"),
+            (of_kind("sync_committee"), "unknown"),
+            (
+                format!("/leanconsensus/devnet0/{BLOCK_TOPIC_KIND}/ssz_snappy"),
+                "unknown",
+            ),
+            (of_kind("beacon_attestation_"), "unknown"),
+            (of_kind("beacon_attestation_x"), "unknown"),
+            (of_kind("data_column_sidecar_1a"), "unknown"),
+            (of_kind("sync_committee_-1"), "unknown"),
+            (
+                of_kind("beacon_attestation_18446744073709551616"),
+                "unknown",
+            ),
+            (of_kind("beacon_attestation_64"), attestation),
+            (of_kind("data_column_sidecar_0128"), column),
+            (
+                "/eth2/deadbeef/beacon_block/ssz_snappy".to_string(),
+                beacon_topics::BEACON_BLOCK,
+            ),
+        ] {
+            let id = MessageId::new(name.as_bytes());
+            let source = PeerId::random();
+            let message = Message {
+                source: None,
+                data: compress_message(&[0xff; 3]),
+                sequence_number: None,
+                topic: TopicHash::from_raw(name.clone()),
+            };
+            handle_gossip_message(&mut server, &ctx, source, id.clone(), message).await;
+
+            let Ok(SwarmCommand::ReportValidation {
+                message_id,
+                propagation_source,
+                acceptance: MessageAcceptance::Reject,
+                kind,
+            }) = commands.try_recv()
+            else {
+                panic!("{name:?} was not rejected");
+            };
+            assert_eq!((message_id, propagation_source), (id, source), "{name:?}");
+            assert_eq!(kind, label, "{name:?}");
+            assert!(commands.try_recv().is_err(), "{name:?} got a second answer");
+        }
+        ctx.stop();
+    }
+
+    /// The compressed ceiling is the same on every topic, whatever its own
+    /// bound: data past `max_compressed_len(MAX_PAYLOAD_SIZE)` is refused on
+    /// the smallest topic by its length.
+    #[tokio::test]
+    async fn data_past_the_compressed_ceiling_is_refused_on_any_topic() {
+        let server = unconnected_beacon_server(every_digest_config(), 0).await;
+        let wire = beacon(&server);
+        let name = beacon_topics::topic_name(
+            digest_of(wire, ForkName::Fulu),
+            beacon_topics::VOLUNTARY_EXIT,
+        );
+        let ceiling = 32 + crate::MAX_PAYLOAD_SIZE + crate::MAX_PAYLOAD_SIZE / 6;
+        assert!(is_oversized(&arrive(
+            &server,
+            &name,
+            &vec![0u8; ceiling + 1]
+        )));
     }
 }

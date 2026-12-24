@@ -15,23 +15,29 @@ use axum::body::Bytes;
 use axum::extract::{Query, State, rejection::QueryRejection};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use ethlambda_state_transition::beacon::block_production::{advance_to_slot, check_blinded_block};
+use ethlambda_state_transition::beacon::block_production::check_blinded_block;
+use ethlambda_state_transition::beacon::fork_choice;
+use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
 use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
+use ethlambda_state_transition::beacon::stf::bellatrix::compute_timestamp_at_slot;
 use ethlambda_state_transition::beacon::stf::block::BlockProcessingOptions;
 use ethlambda_state_transition::beacon::stf::verify_proposer_signature;
 use ethlambda_storage::Store;
+use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_types::ShortRoot;
-use ethlambda_types::beacon::builder::SignedBlindedBeaconBlock;
+use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
+use ethlambda_types::beacon::containers::BeaconState;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{HashTreeRoot as _, Root, Slot};
-use ethlambda_types::beacon::signing::compute_start_slot_at_epoch;
+use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use tracing::{error, info, warn};
 
 use super::admission::RpcAdmission;
 use super::builder_client::BuilderError;
 use super::builder_flow::Builder;
 use super::proposal::{
-    refuse_finalized_slot, refuse_future_slot, refuse_parent_behind_finality, require_fulu_slot,
+    advance_published_parent, refuse_finalized_slot, refuse_future_slot,
+    refuse_parent_behind_finality, require_fulu_slot,
 };
 use super::publication::{
     BroadcastQuery, BroadcastValidation, block_imported, import_status, proposer_equivocates,
@@ -231,11 +237,14 @@ pub(crate) fn finalized_slot(store: &Store) -> Slot {
 /// Checked like `post_block`'s fulu path, before anything leaves this node:
 /// the block is after the finalized slot, the parent is held and can descend
 /// from the finalized checkpoint, the block is after it, its proposer is the
-/// one the parent's state names for the slot, and the proposer's signature
-/// verifies.
-/// Then the slot is claimed, and the block goes to the builder. The claim is
-/// given back if the block is refused before the hand-off (an equivocation),
-/// and kept from the hand-off on.
+/// one the parent's state names for the slot, the proposer's signature
+/// verifies, and gossip's blob limit, finalized ancestry, parent payload and
+/// payload timestamp rules hold.
+/// Then the slot is claimed, and what may have changed while the checks ran
+/// is checked again ([`recheck_before_hand_off`]): the finalized slot, the
+/// parent's ancestry and payload, and another block of the proposer's for
+/// the slot. Then the block goes to the builder. The claim is given back if
+/// the block is refused before the hand-off, and kept from the hand-off on.
 ///
 /// Admitted through the API's publish gate (`publish_jobs`, as `post_block`
 /// is) before anything expensive: the decode, the parent's state, its
@@ -260,10 +269,10 @@ pub(crate) fn finalized_slot(store: &Store) -> Slot {
 /// (`check_blinded_block`: `eth1_data`, deposits, every operation and its
 /// signature, the sync aggregate, the commitments and requests), only the
 /// payload being a stand-in built from the builder's header, and the
-/// post-state root must be the block's; at `consensus_and_equivocation` a
-/// block whose proposer has another block for the slot that this node holds
-/// is refused just before the hand-off. A failure is a `400`, and the block
-/// does not reach the builder.
+/// post-state root must be the block's; at `consensus_and_equivocation` the
+/// check for another block of the proposer's for the slot fails closed, a
+/// `503`, when the parked blocks cannot vouch for the slot. A failure is a
+/// `400`, and the block does not reach the builder.
 pub(crate) async fn post_blinded_block(
     State(store): State<Store>,
     builder: Option<Extension<Arc<Builder>>>,
@@ -313,14 +322,8 @@ pub(crate) async fn post_blinded_block(
     };
     // A refusal here drops the claim, giving the slot back: the block never
     // reaches the builder.
-    if validation >= BroadcastValidation::ConsensusAndEquivocation {
-        match proposer_equivocates(&store, slot, signed.message.proposer_index, root) {
-            Ok(false) => {}
-            Ok(true) => {
-                return ApiError::BadRequest("the block is an equivocation").into_response();
-            }
-            Err(err) => return err.into_response(),
-        }
+    if let Err(err) = recheck_before_hand_off(&store, &signed.message, root, validation) {
+        return err.into_response();
     }
 
     // Committed at the hand-off: once the builder may have the block, the
@@ -370,8 +373,10 @@ pub(crate) async fn post_blinded_block(
 /// A blinded block's checks, on the blocking pool: it decodes, its slot is a
 /// fulu one after the finalized slot and not in the future, its parent is
 /// held and can descend from the finalized checkpoint, it is after it, its
-/// proposer is the slot's and signed it, and `validation` passes. With the
-/// block's root, which the claim and the import wait are keyed by.
+/// proposer is the slot's and signed it, it keeps gossip's remaining block
+/// rules ([`gossip_rules`]), and `validation` passes. With the block's root,
+/// which the claim and the import wait are keyed by. A refusal here comes
+/// before the slot is claimed, so it leaves the slot free.
 fn check_blinded(
     store: &Store,
     encoding: BodyEncoding,
@@ -409,10 +414,11 @@ fn check_blinded(
     if slot <= parent_state.slot() {
         return Err(ApiError::BadRequest("the block is not after its parent"));
     }
-    let state = advance_to_slot(&parent_state, slot, &config).map_err(|err| {
-        warn!(slot, %err, "Advancing a published blinded block's parent state failed");
-        ApiError::BadRequest("advancing the parent state failed")
-    })?;
+    let state = advance_published_parent(store, parent_root, &parent_state, slot, &config)
+        .map_err(|err| {
+            warn!(slot, %err, "Advancing a published blinded block's parent state failed");
+            ApiError::BadRequest("advancing the parent state failed")
+        })?;
     let proposer = get_beacon_proposer_index(&state)
         .map_err(|_| ApiError::BadRequest("no proposer for the slot"))?;
     if signed.message.proposer_index != proposer {
@@ -422,6 +428,7 @@ fn check_blinded(
     if !verify_proposer_signature(&state, proposer, root, &signed.signature) {
         return Err(ApiError::BadRequest("invalid block signature"));
     }
+    gossip_rules(store, &signed.message, &parent_state)?;
     if validation >= BroadcastValidation::Consensus {
         check_blinded_block(
             &state,
@@ -436,6 +443,217 @@ fn check_blinded(
         })?;
     }
     Ok((signed, root))
+}
+
+/// Fulu's `beacon_block` gossip rules that the checks before them leave out,
+/// at every `broadcast_validation` level: the builder publishes the block, and
+/// peers would penalize it, or drop it unrelayed, for breaking one.
+///
+/// In gossip's order: the blob commitments are within the epoch's limit, the
+/// parent's rules hold ([`parent_rules`]), and the payload's timestamp is the
+/// slot's. A broken rule is a `400` naming it, worded as the full-block route
+/// words it.
+fn gossip_rules(
+    store: &Store,
+    block: &BlindedBeaconBlock,
+    parent_state: &BeaconState,
+) -> Result<(), ApiError> {
+    let config = store.config();
+    // [REJECT] The number of blob commitments is within the epoch's limit.
+    let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(block.slot));
+    if block.body.blob_kzg_commitments.len() as u64 > max_blobs {
+        return Err(gossip_refusal(Outcome::Reject(RejectReason::TooManyBlobs)));
+    }
+    parent_rules(store, block.parent_root)?;
+    // [REJECT] The execution payload's timestamp is the slot's.
+    let timestamp = block.body.execution_payload_header.timestamp;
+    if timestamp != compute_timestamp_at_slot(parent_state, block.slot, &config) {
+        return Err(gossip_refusal(Outcome::Reject(
+            RejectReason::PayloadTimestamp,
+        )));
+    }
+    Ok(())
+}
+
+/// The `400` for a block breaking one of gossip's rules, naming it.
+fn gossip_refusal(outcome: Outcome) -> ApiError {
+    ApiError::BadRequestDetail(format!(
+        "the block fails gossip validation: {}",
+        super::bids::describe(&outcome)
+    ))
+}
+
+/// The `400` for a parent whose chain is not shown to reach the finalized
+/// checkpoint.
+const DESCENT_UNPROVEN: &str =
+    "the block's parent is not known to descend from the finalized checkpoint";
+
+/// The gossip rules on the block's parent, which fork choice can change while
+/// the block is checked, so [`recheck_before_hand_off`] runs them again: the
+/// finalized checkpoint is an ancestor ([`finalized_descent`], from a parent
+/// above the finalized slot too, which [`refuse_parent_behind_finality`]
+/// leaves alone), and the parent's payload was not found invalid.
+///
+/// A chain that passes the checkpoint at another block is gossip's REJECT. A
+/// chain whose descent is not shown is refused too, since the builder's
+/// hand-off binds the proposer to the block: only a block shown to extend the
+/// finalized chain goes out. The payload rule comes first, so a parent that
+/// was invalidated (which loses its `LiveChain` row, so its descent is not
+/// shown either) is refused for its payload, as gossip's IGNORE.
+fn parent_rules(store: &Store, parent_root: Root) -> Result<(), ApiError> {
+    let descent = finalized_descent(store, parent_root)?;
+    // [REJECT] The finalized checkpoint is an ancestor of the block.
+    if descent == FinalizedDescent::Conflicts {
+        return Err(gossip_refusal(Outcome::Reject(
+            RejectReason::FinalizedNotAncestor,
+        )));
+    }
+    // [IGNORE] The parent passed validation, its execution payload included.
+    if parent_payload_invalidated(store, parent_root)? {
+        return Err(gossip_refusal(Outcome::Ignore(
+            IgnoreReason::ParentPayloadInvalid,
+        )));
+    }
+    if descent == FinalizedDescent::Unproven {
+        return Err(ApiError::BadRequest(DESCENT_UNPROVEN));
+    }
+    Ok(())
+}
+
+/// Where a parent's chain stands relative to the finalized checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalizedDescent {
+    /// The parent is the finalized block, or its chain's `LiveChain` rows
+    /// lead back to it.
+    Descends,
+    /// The chain passes the finalized checkpoint's start slot at another
+    /// block: a fork.
+    Conflicts,
+    /// The walk stopped short: a block on the way has no `LiveChain` row and
+    /// sits above the finalized block's own slot (or has no stored slot), or
+    /// a row does not step to a lower slot.
+    Unproven,
+}
+
+/// Where `parent_root`'s chain stands relative to the finalized checkpoint,
+/// walked back by `LiveChain` rows as gossip validation and import walk it,
+/// to the block at or below the checkpoint's start slot, which must be the
+/// finalized block.
+///
+/// A parent that is the finalized block reads nothing. Any other reads
+/// `LiveChain`'s small rows once ([`Store::block_index`]), as gossip
+/// validation's walk does, never a block. Each step must go to a strictly
+/// lower slot, so the walk ends within the parent's distance from the
+/// checkpoint whatever the rows say: a row that does not (a cycle) shows
+/// nothing.
+///
+/// A walk that falls off `LiveChain` is told apart by the slot of the block
+/// it could not look up, against the finalized block's own, both read from
+/// `BlockHeaders`, which is never pruned. Finality pruning drops the rows
+/// below the finalized block's own slot, so a block at or below it other than
+/// the finalized block is on a fork: a conflict. Above it the row went some
+/// other way (`invalidate_subtree` deletes a refused parent's rows while its
+/// state stays), so the descent is not shown, and neither is it when either
+/// block has no stored slot.
+fn finalized_descent(store: &Store, parent_root: Root) -> Result<FinalizedDescent, ApiError> {
+    let finalized = store.beacon_finalized_checkpoint();
+    if parent_root == finalized.root {
+        return Ok(FinalizedDescent::Descends);
+    }
+    let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
+    let index = store.block_index();
+    let mut root = parent_root;
+    let mut previous_slot: Option<Slot> = None;
+    loop {
+        if root == finalized.root {
+            return Ok(FinalizedDescent::Descends);
+        }
+        let Some(&(slot, parent)) = index.get(&root) else {
+            return off_live_chain(store, finalized.root, root);
+        };
+        if previous_slot.is_some_and(|previous| slot >= previous) {
+            return Ok(FinalizedDescent::Unproven);
+        }
+        if slot <= checkpoint_slot {
+            return Ok(FinalizedDescent::Conflicts);
+        }
+        previous_slot = Some(slot);
+        root = parent;
+    }
+}
+
+/// [`finalized_descent`]'s answer for a walk that fell off `LiveChain` at
+/// `missing`, a block other than the finalized one.
+fn off_live_chain(
+    store: &Store,
+    finalized_root: Root,
+    missing: Root,
+) -> Result<FinalizedDescent, ApiError> {
+    let slot_of = |root: &Root| {
+        store.stored_block_slot(root).map_err(|err| {
+            warn!(%err, "Reading a published blinded block's ancestor failed");
+            ApiError::Internal("store read failed")
+        })
+    };
+    match (slot_of(&missing)?, slot_of(&finalized_root)?) {
+        (Some(missing_slot), Some(finalized_block_slot))
+            if missing_slot <= finalized_block_slot =>
+        {
+            Ok(FinalizedDescent::Conflicts)
+        }
+        _ => Ok(FinalizedDescent::Unproven),
+    }
+}
+
+/// What may have changed while [`check_blinded`] ran (its consensus check is
+/// a state transition), checked again under the claim, with no `.await`
+/// before the hand-off: finality may have passed the slot, the parent may
+/// have been invalidated or left the finalized chain ([`parent_rules`]), and
+/// another block of the proposer's for the slot may have arrived.
+///
+/// Gossip keeps the first block with a valid signature per proposer and
+/// slot, so a different one this node holds (parked or imported) refuses the
+/// block at every level: the builder's peers would ignore it, and the
+/// hand-off would still bind the proposer to it. The same root again is a
+/// retry, and passes. Below `consensus_and_equivocation` only a block found
+/// refuses; that level also refuses, with a `503`, when the parked blocks
+/// cannot vouch for the slot ([`proposer_equivocates`]).
+fn recheck_before_hand_off(
+    store: &Store,
+    block: &BlindedBeaconBlock,
+    root: Root,
+    validation: BroadcastValidation,
+) -> Result<(), ApiError> {
+    refuse_finalized_slot(store, block.slot)?;
+    parent_rules(store, block.parent_root)?;
+    match proposer_equivocates(store, block.slot, block.proposer_index, root) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(ApiError::BadRequest("the block is an equivocation")),
+        Err(ApiError::ServiceUnavailable(_))
+            if validation < BroadcastValidation::ConsensusAndEquivocation =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the execution client found `parent_root`'s payload invalid.
+///
+/// Fork choice's verdict answers for a gloas parent. A pre-gloas parent's own
+/// verdict reads `VALID` whenever fork choice still knows the block, even once
+/// `invalidate_subtree` has refused it, so its execution record answers too.
+fn parent_payload_invalidated(store: &Store, parent_root: Root) -> Result<bool, ApiError> {
+    if fork_choice::block_payload_status(store, parent_root).is_invalidated() {
+        return Ok(true);
+    }
+    match store.api_execution_verdict(&parent_root) {
+        Ok(verdict) => Ok(verdict == Some(ExecutionVerdict::Invalid)),
+        Err(err) => {
+            warn!(%err, "Reading a published blinded block's parent verdict failed");
+            Err(ApiError::Internal("store read failed"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -590,5 +808,472 @@ mod tests {
             Ok(()),
             "the stale commit did not commit the newer entry, so its give-back freed the slot"
         );
+    }
+}
+
+/// The gossip rules [`check_blinded`] applies before the slot is claimed,
+/// each driven through the route on blocks imported for real (so they have
+/// `LiveChain` rows): a block breaking one is refused at every level, never
+/// reaches the builder, and leaves the slot free for an honest block.
+#[cfg(test)]
+mod gossip_rule_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::{Extension, Router};
+    use ethlambda_blockchain::SyncStatusController;
+    use ethlambda_blockchain::metrics::SyncStatus;
+    use ethlambda_network_api::RpcToP2PRef;
+    use ethlambda_state_transition::beacon::block_production::advance_to_slot;
+    use ethlambda_state_transition::beacon::fork_choice::{
+        DataAvailability, PayloadValidity, get_forkchoice_store, invalidate_subtree, on_block,
+    };
+    use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+    use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+    use ethlambda_storage::Store;
+    use ethlambda_storage::backend::InMemoryBackend;
+    use ethlambda_storage::beacon_api_index::ExecutionVerdict;
+    use ethlambda_storage::{StorageBackend as _, Table};
+    use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedBlindedBeaconBlock};
+    use ethlambda_types::beacon::config::Config;
+    use ethlambda_types::beacon::constants::DOMAIN_BEACON_PROPOSER;
+    use ethlambda_types::beacon::containers::{SignedBeaconBlock, electra};
+    use ethlambda_types::beacon::fork::ForkName;
+    use ethlambda_types::beacon::preset;
+    use ethlambda_types::beacon::primitives::{
+        Bytes32, HashTreeRoot as _, KzgCommitment, Root, Slot,
+    };
+    use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_signing_root};
+    use http_body_util::BodyExt as _;
+    use libssz::SszEncode as _;
+    use tower::ServiceExt as _;
+
+    use crate::beacon::ApiError;
+    use crate::beacon::builder_client::BuilderClient;
+    use crate::beacon::builder_client::mock_relay::MockRelay;
+    use crate::beacon::builder_flow::Builder;
+    use crate::beacon::proposal::test_support::NEVER_TRIP;
+    use crate::beacon::publication::BroadcastValidation;
+    use crate::test_utils::{RecordingNetwork, finalize_at, fulu_anchor, fulu_signed_block_on};
+
+    const LEVELS: [&str; 3] = ["gossip", "consensus", "consensus_and_equivocation"];
+
+    /// A fork-choice store on a fulu anchor, which it finalizes.
+    struct Chain {
+        store: Store,
+        config: Config,
+        anchor_root: Root,
+        anchor_slot: Slot,
+    }
+
+    impl Chain {
+        fn new() -> Self {
+            Self::on(Arc::new(InMemoryBackend::new()))
+        }
+
+        /// [`Self::new`] on a backend the caller keeps, to edit its rows.
+        fn on(backend: Arc<InMemoryBackend>) -> Self {
+            let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+            let (anchor_state, anchor_block) = fulu_anchor();
+            let anchor_root = anchor_block.message_hash_tree_root();
+            let anchor_slot = anchor_state.slot();
+            let store = get_forkchoice_store(backend, anchor_state, anchor_block, &config).unwrap();
+            Self {
+                store,
+                config,
+                anchor_root,
+                anchor_slot,
+            }
+        }
+
+        /// A block at `slot` on `parent_root`, imported through fork choice.
+        fn import(&mut self, parent_root: Root, slot: Slot) -> Root {
+            let parent_state = self.store.get_state(&parent_root).unwrap().unwrap();
+            let block = fulu_signed_block_on(&parent_state, slot, &self.config);
+            let root = block.message_hash_tree_root();
+            let clock = self.store.config();
+            self.store
+                .set_time_ms(clock.genesis_time_ms() + slot * clock.slot_duration_ms)
+                .unwrap();
+            let committees = self.store.committee_cache();
+            on_block(
+                &mut self.store,
+                block,
+                &self.config,
+                &DataAvailability::NotRequired,
+                &PayloadValidity::NotRequired,
+                &committees,
+            )
+            .unwrap();
+            root
+        }
+
+        /// A valid block at `slot` on `parent_root`, blinded, with `edit`
+        /// applied, and signed by the slot's proposer.
+        fn blinded_on(
+            &self,
+            parent_root: Root,
+            slot: Slot,
+            edit: impl FnOnce(&mut electra::BeaconBlock),
+        ) -> SignedBlindedBeaconBlock {
+            let parent_state = self.store.get_state(&parent_root).unwrap().unwrap();
+            let SignedBeaconBlock::Fulu(full) =
+                fulu_signed_block_on(&parent_state, slot, &self.config)
+            else {
+                unreachable!("built as fulu")
+            };
+            let mut block = full.message;
+            edit(&mut block);
+            let advanced = advance_to_slot(&parent_state, slot, &self.config).unwrap();
+            let message = BlindedBeaconBlock::from(block);
+            let domain = get_domain(&advanced, DOMAIN_BEACON_PROPOSER, None);
+            let signature = sign_for(
+                message.proposer_index as usize,
+                compute_signing_root(message.hash_tree_root(), domain),
+            );
+            SignedBlindedBeaconBlock { message, signature }
+        }
+    }
+
+    /// The publish routes on `store`, with a builder pointing at a mock relay.
+    async fn builder_app(store: &Store) -> (MockRelay, Router) {
+        let relay = MockRelay::start(store.config().genesis_fork_version).await;
+        let client =
+            BuilderClient::new(relay.url.clone(), Duration::from_secs(1), "ethlambda/test")
+                .unwrap();
+        let builder = Arc::new(Builder::new(
+            client,
+            NEVER_TRIP,
+            SyncStatusController::new(SyncStatus::Synced),
+        ));
+        let network: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+        let app = crate::beacon::proposal::routes()
+            .with_state(store.clone())
+            .layer(Extension(network))
+            .layer(Extension(builder));
+        (relay, app)
+    }
+
+    async fn post(
+        app: &Router,
+        block: &SignedBlindedBeaconBlock,
+        level: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::post(format!(
+            "/eth/v2/beacon/blinded_blocks?broadcast_validation={level}"
+        ))
+        .header("content-type", "application/octet-stream")
+        .header("eth-consensus-version", "fulu")
+        .body(Body::from(block.to_ssz()))
+        .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// The refusal message of a block breaking gossip's `rule`.
+    fn gossip(rule: &str) -> String {
+        format!("the block fails gossip validation: {rule}")
+    }
+
+    /// `refused` is a 400 with `message` at every level, with nothing handed
+    /// to the builder; then `honest`, another block for the same slot, goes
+    /// to the builder, so no refusal claimed the slot.
+    async fn refused_at_every_level_leaving_the_slot_free(
+        store: &Store,
+        refused: &SignedBlindedBeaconBlock,
+        honest: &SignedBlindedBeaconBlock,
+        message: &str,
+    ) {
+        assert_eq!(refused.message.slot, honest.message.slot);
+        assert_ne!(
+            refused.message.hash_tree_root(),
+            honest.message.hash_tree_root()
+        );
+        let (relay, app) = builder_app(store).await;
+        for level in LEVELS {
+            let (status, json) = post(&app, refused, level).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{level}: {json}");
+            assert_eq!(json["message"], message, "{level}");
+        }
+        assert!(relay.blinded_blocks().is_empty());
+        let (status, json) = post(&app, honest, "gossip").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(relay.blinded_blocks(), std::slice::from_ref(honest));
+    }
+
+    #[tokio::test]
+    async fn a_payload_off_its_slots_timestamp_is_refused_leaving_the_slot_free() {
+        let chain = Chain::new();
+        let slot = chain.anchor_slot + 1;
+        let refused = chain.blinded_on(chain.anchor_root, slot, |block| {
+            block.body.execution_payload.timestamp += 1;
+        });
+        let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &refused,
+            &honest,
+            &gossip("reject: payload_timestamp"),
+        )
+        .await;
+    }
+
+    /// One commitment over the epoch's limit is refused; a block at the
+    /// limit goes through.
+    #[tokio::test]
+    async fn blob_commitments_over_the_epochs_limit_are_refused_leaving_the_slot_free() {
+        let chain = Chain::new();
+        let slot = chain.anchor_slot + 1;
+        let max = chain
+            .config
+            .max_blobs_per_block(compute_epoch_at_slot(slot)) as usize;
+        let commitments = |count: usize| {
+            move |block: &mut electra::BeaconBlock| {
+                block.body.blob_kzg_commitments =
+                    vec![KzgCommitment::default(); count].try_into().unwrap();
+            }
+        };
+        let refused = chain.blinded_on(chain.anchor_root, slot, commitments(max + 1));
+        let honest = chain.blinded_on(chain.anchor_root, slot, commitments(max));
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &refused,
+            &honest,
+            &gossip("reject: too_many_blobs"),
+        )
+        .await;
+    }
+
+    /// The finalized block sits one slot past the anchor, below its epoch's
+    /// start; a sibling of it past that start is a parent above the
+    /// finalized slot whose chain passes it at the anchor instead.
+    #[tokio::test]
+    async fn a_parent_on_a_fork_off_the_finalized_chain_is_refused_leaving_the_slot_free() {
+        let mut chain = Chain::new();
+        let checkpoint_slot = chain.anchor_slot + preset::slots_per_epoch();
+        let finalized = chain.import(chain.anchor_root, chain.anchor_slot + 1);
+        let sibling = chain.import(chain.anchor_root, checkpoint_slot + 1);
+        finalize_at(&mut chain.store, sibling, finalized, checkpoint_slot);
+        assert_eq!(super::finalized_slot(&chain.store), checkpoint_slot);
+
+        let slot = checkpoint_slot + 2;
+        let refused = chain.blinded_on(sibling, slot, |_| {});
+        let honest = chain.blinded_on(finalized, slot, |_| {});
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &refused,
+            &honest,
+            &gossip("reject: finalized_not_ancestor"),
+        )
+        .await;
+    }
+
+    /// `invalidate_subtree` drops the parent's `LiveChain` row and records
+    /// its payload invalid, keeping its state.
+    #[tokio::test]
+    async fn a_parent_whose_payload_was_found_invalid_is_refused_leaving_the_slot_free() {
+        let mut chain = Chain::new();
+        let parent = chain.import(chain.anchor_root, chain.anchor_slot + 1);
+        assert_eq!(invalidate_subtree(&mut chain.store, parent), 1);
+
+        let slot = chain.anchor_slot + 2;
+        let refused = chain.blinded_on(parent, slot, |_| {});
+        let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &refused,
+            &honest,
+            &gossip("ignore: parent_payload_invalid"),
+        )
+        .await;
+    }
+
+    /// A parent above the finalized slot whose `LiveChain` row is gone with
+    /// no invalid verdict on record (`invalidate_subtree` deletes the rows
+    /// even when its verdict write fails): its descent from the finalized
+    /// checkpoint is not shown, so the block is refused.
+    #[tokio::test]
+    async fn a_parent_with_no_live_chain_row_is_refused_leaving_the_slot_free() {
+        let mut chain = Chain::new();
+        let parent_slot = chain.anchor_slot + 1;
+        let parent = chain.import(chain.anchor_root, parent_slot);
+        chain
+            .store
+            .delete_live_chain_entries(&[(parent_slot, parent)]);
+        assert!(chain.store.live_chain_entry(&parent).is_none());
+        assert_ne!(
+            chain.store.api_execution_verdict(&parent).unwrap(),
+            Some(ExecutionVerdict::Invalid)
+        );
+
+        let slot = parent_slot + 1;
+        let refused = chain.blinded_on(parent, slot, |_| {});
+        let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &refused,
+            &honest,
+            super::DESCENT_UNPROVEN,
+        )
+        .await;
+    }
+
+    /// A `LiveChain` row stepping up a slot instead of down (two blocks
+    /// naming each other as parent) ends the walk: the descent is not shown,
+    /// and the block is refused rather than walked forever.
+    #[tokio::test]
+    async fn a_cycle_in_the_live_chain_rows_is_refused_leaving_the_slot_free() {
+        let mut chain = Chain::new();
+        let first_slot = chain.anchor_slot + 1;
+        let first = chain.import(chain.anchor_root, first_slot);
+        let second = chain.import(first, first_slot + 1);
+        chain
+            .store
+            .insert_live_chain_entry(first_slot, first, second);
+        assert_eq!(
+            chain.store.live_chain_entry(&first),
+            Some((first_slot, second))
+        );
+
+        let slot = first_slot + 2;
+        let refused = chain.blinded_on(second, slot, |_| {});
+        let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
+        refused_at_every_level_leaving_the_slot_free(
+            &chain.store,
+            &refused,
+            &honest,
+            super::DESCENT_UNPROVEN,
+        )
+        .await;
+    }
+
+    /// Gossip keeps the first block per proposer and slot: one this node
+    /// holds refuses a different block of the same proposer for the slot at
+    /// every level, before the builder sees it, while a retry of the held
+    /// block itself goes to the builder.
+    #[tokio::test]
+    async fn a_different_block_of_the_proposers_for_a_held_slot_is_refused_and_a_retry_passes() {
+        let mut chain = Chain::new();
+        let slot = chain.anchor_slot + 1;
+        // Held as gossip leaves a block it took first: stored and indexed at
+        // its slot. Only its proposer and slot matter here, so it is stored
+        // rather than imported; its graffiti tells it from `honest`.
+        let graffiti = |block: &mut electra::BeaconBlock| {
+            block.body.graffiti = Bytes32::repeat_byte(7);
+        };
+        let anchor_state = chain.store.get_state(&chain.anchor_root).unwrap().unwrap();
+        let SignedBeaconBlock::Fulu(mut held) =
+            fulu_signed_block_on(&anchor_state, slot, &chain.config)
+        else {
+            unreachable!("built as fulu")
+        };
+        graffiti(&mut held.message);
+        let held_root = held.message.hash_tree_root();
+        chain
+            .store
+            .insert_signed_block(held_root, SignedBeaconBlock::Fulu(held))
+            .unwrap();
+        let retry = chain.blinded_on(chain.anchor_root, slot, graffiti);
+        assert_eq!(retry.message.hash_tree_root(), held_root);
+        let honest = chain.blinded_on(chain.anchor_root, slot, |_| {});
+        assert_eq!(honest.message.proposer_index, retry.message.proposer_index);
+
+        let (relay, app) = builder_app(&chain.store).await;
+        for level in LEVELS {
+            let (status, json) = post(&app, &honest, level).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{level}: {json}");
+            assert_eq!(json["message"], "the block is an equivocation", "{level}");
+        }
+        assert!(relay.blinded_blocks().is_empty());
+        let (status, json) = post(&app, &retry, "gossip").await;
+        assert!(status.is_success(), "{status}: {json}");
+        assert_eq!(relay.blinded_blocks(), std::slice::from_ref(&retry));
+    }
+
+    /// The checks rerun under the claim, just before the hand-off, see what
+    /// fork choice did while the first ones ran: a parent invalidated since
+    /// refuses a block that passed them.
+    #[test]
+    fn the_recheck_before_the_hand_off_sees_an_invalidation_since() {
+        let mut chain = Chain::new();
+        let parent = chain.import(chain.anchor_root, chain.anchor_slot + 1);
+        let block = chain.blinded_on(parent, chain.anchor_slot + 2, |_| {});
+        let root = block.message.hash_tree_root();
+        let recheck = |store: &Store| {
+            super::recheck_before_hand_off(store, &block.message, root, BroadcastValidation::Gossip)
+        };
+        assert!(recheck(&chain.store).is_ok());
+
+        assert_eq!(invalidate_subtree(&mut chain.store, parent), 1);
+        match recheck(&chain.store) {
+            Err(ApiError::BadRequestDetail(message)) => {
+                assert_eq!(message, gossip("ignore: parent_payload_invalid"))
+            }
+            other => panic!("not the invalid parent's refusal: {other:?}"),
+        }
+    }
+
+    /// Likewise finality moved past the block's slot since the first checks.
+    #[test]
+    fn the_recheck_before_the_hand_off_sees_finality_since() {
+        let mut chain = Chain::new();
+        let checkpoint_slot = chain.anchor_slot + preset::slots_per_epoch();
+        let finalized = chain.import(chain.anchor_root, chain.anchor_slot + 1);
+        let block = chain.blinded_on(finalized, chain.anchor_slot + 2, |_| {});
+        let root = block.message.hash_tree_root();
+        let recheck = |store: &Store| {
+            super::recheck_before_hand_off(store, &block.message, root, BroadcastValidation::Gossip)
+        };
+        assert!(recheck(&chain.store).is_ok());
+
+        let head = chain.import(finalized, checkpoint_slot + 1);
+        finalize_at(&mut chain.store, head, finalized, checkpoint_slot);
+        match recheck(&chain.store) {
+            Err(ApiError::BadRequest(message)) => {
+                assert_eq!(message, "the block is not after the finalized slot")
+            }
+            other => panic!("not the finalized slot's refusal: {other:?}"),
+        }
+    }
+
+    /// A parent that is the finalized block is shown to descend without
+    /// reading `LiveChain`: here a row no scan can read sits at a slot nothing
+    /// else asks about, and a block on the finalized block still goes to the
+    /// builder at every level, while one on any other parent, whose walk
+    /// scans the table, fails.
+    #[tokio::test]
+    async fn a_parent_that_is_the_finalized_block_reads_no_live_chain_row() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut chain = Chain::on(Arc::clone(&backend));
+        let slot = chain.anchor_slot + 2;
+        let other_parent = chain.import(chain.anchor_root, chain.anchor_slot + 1);
+        // A parent root that does not decode, under a well-formed key.
+        let key = [
+            (chain.anchor_slot + 50).to_be_bytes().as_slice(),
+            Root::repeat_byte(0x5a).0.as_slice(),
+        ]
+        .concat();
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .put_batch(Table::LiveChain, vec![(key, vec![0xff; 3])])
+            .unwrap();
+        batch.commit().unwrap();
+
+        let (relay, app) = builder_app(&chain.store).await;
+        let on_finalized = chain.blinded_on(chain.anchor_root, slot, |_| {});
+        for level in LEVELS {
+            let (status, json) = post(&app, &on_finalized, level).await;
+            assert!(status.is_success(), "{level}: {status} {json}");
+        }
+        assert_eq!(relay.blinded_blocks().len(), LEVELS.len());
+
+        let on_other = chain.blinded_on(other_parent, slot + 1, |_| {});
+        let (status, _) = post(&app, &on_other, "gossip").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "its walk scans");
+        assert_eq!(relay.blinded_blocks().len(), LEVELS.len());
     }
 }

@@ -12,7 +12,7 @@ name: Docker Security
 #   architectures `release.yaml` publishes, `linux/amd64` and `linux/arm64`,
 #   are scanned, each by its own matrix job on a native runner, since their OS
 #   packages can differ. A pull request that touches the image's inputs builds
-#   the minimal image locally for that job's architecture and scans that; the
+#   the image locally for that job's architecture and scans that; the
 #   weekly run and a manual dispatch scan that architecture's image of a
 #   published multi-arch tag. The gate also fails when the scanned image is of
 #   another architecture than the job's (Trivy ignores `--platform` for a
@@ -23,7 +23,7 @@ name: Docker Security
 #   findings are reported in the summary and the JSON artifact, but do not fail
 #   it, so an upstream OS advisory cannot turn unrelated pull requests red.
 #
-# - `reproducible-build`: builds the minimal image twice from scratch and
+# - `reproducible-build`: builds the image twice from scratch and
 #   fails unless both builds produce a byte-identical `ethlambda` binary. Both
 #   builds run in one job, minutes apart, so they almost always resolve the
 #   same base images and Debian packages: this checks that compiling the
@@ -116,7 +116,7 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/trivy" --version
 
-      # Pull requests scan what they would publish: the minimal image built
+      # Pull requests scan what they would publish: the image built
       # from the pull request's own tree. The path filter above already limits
       # these runs to changes of the image's inputs (or of this workflow).
       - name: Set up Docker Buildx
@@ -130,7 +130,7 @@ jobs:
           set -euo pipefail
           echo "source_date_epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
 
-      - name: Build minimal image
+      - name: Build image
         if: github.event_name == 'pull_request'
         uses: docker/build-push-action@v6.19.2
         with:
@@ -146,9 +146,9 @@ jobs:
           tags: ethlambda:pr-scan
           platforms: ${{ matrix.arch.platform }}
           # The registry layer cache release.yaml and docker_publish.yaml write
-          # for this architecture's minimal variant. The package is public, so
+          # for this architecture's regular image. The package is public, so
           # reading needs no login; nothing here writes to it.
-          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-${{ matrix.arch.name }}-minimal
+          cache-from: type=registry,ref=ghcr.io/lambdaclass/ethlambda:buildcache-${{ matrix.arch.name }}-default
 
       - name: Select scan target
         id: target

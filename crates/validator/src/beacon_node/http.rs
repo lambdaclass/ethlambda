@@ -58,7 +58,7 @@ use crate::beacon_node::dto::{
     ProposerPreparationDto, PtcDutyDto, SignedAggregateAndProofOutDto, SingleAttestationDto,
     SyncCommitteeSelectionDto, SyncCommitteeSubscriptionDto, SyncDutyDto, SyncingDto,
     ValidatorDetailsDto, ValidatorEntryDto, VersionedResponse, config_from_spec_response,
-    encode_hex, parse_pubkey, parse_root,
+    encode_hex, parse_pubkey, parse_root, withdrawal_prefix,
 };
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
@@ -1275,6 +1275,9 @@ impl BeaconNodeApi for HttpBeaconNode {
                     pubkey: parse_registry_key(&entry.validator.pubkey)?,
                     status: entry.status,
                     slashed: entry.validator.slashed,
+                    withdrawal_prefix: withdrawal_prefix(
+                        entry.validator.withdrawal_credentials.as_deref(),
+                    ),
                 })
             })
             .collect()
@@ -3916,7 +3919,7 @@ mod tests {
                 async move {
                     (
                         [
-                            ("eth-consensus-version", "pq"),
+                            ("eth-consensus-version", "izar"),
                             ("content-type", "application/octet-stream"),
                         ],
                         body,

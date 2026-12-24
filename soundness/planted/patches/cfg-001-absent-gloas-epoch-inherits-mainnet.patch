@@ -1,0 +1,15 @@
+# Planted bug: a config file that does not name GLOAS_FORK_EPOCH gets mainnet's gloas epoch
+# Invariant: CFG-001
+# Expect: beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets
+diff --git a/crates/common/types/src/beacon/config.rs b/crates/common/types/src/beacon/config.rs
+index 621966f30..e24c1d53a 100644
+--- a/crates/common/types/src/beacon/config.rs
++++ b/crates/common/types/src/beacon/config.rs
+@@ -914,7 +914,6 @@ pub struct Config {
+     /// mainnet's date would fork it there.
+     #[serde(
+         with = "crate::beacon::serde_helpers::quoted_or_bare",
+-        default = "unscheduled"
+     )]
+     pub gloas_fork_epoch: Epoch,
+     /// The `Fork.current_version` a heze block or attestation signs under.

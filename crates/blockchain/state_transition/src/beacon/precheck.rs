@@ -25,10 +25,7 @@ use crate::beacon::bls;
 use crate::beacon::config::Config;
 use crate::beacon::constants::DOMAIN_BEACON_PROPOSER;
 use crate::beacon::containers::{BeaconState, SignedBeaconBlock};
-use crate::beacon::fork::ForkName;
-use crate::beacon::helpers::misc::{
-    compute_domain, compute_epoch_at_slot, compute_signing_root, compute_start_slot_at_epoch,
-};
+use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::primitives::{Root, Slot, ValidatorIndex};
 
@@ -181,34 +178,17 @@ fn block_domain(
 ///
 /// The PQ upgrade is the one exception: it draws the proposers of its epoch
 /// and the next again (`upgrade_to_pq`), so a state from before the upgrade
-/// has not fixed any proposer at or after `PQ_FORK_EPOCH`.
+/// has not fixed any proposer at or after `IZAR_FORK_EPOCH`.
+///
+/// [`lookahead_proposer`](crate::beacon::helpers::fulu::lookahead_proposer)'s
+/// answer, which every reader of the window shares so that none of them
+/// misses the PQ exception.
 pub(crate) fn fixed_proposer(
     parent_state: &BeaconState,
     slot: Slot,
     config: &Config,
 ) -> Option<ValidatorIndex> {
-    let is_pq_state = matches!(parent_state, BeaconState::Pq(_));
-    if !is_pq_state && compute_epoch_at_slot(slot) >= config.fork_epoch(ForkName::Pq) {
-        return None;
-    }
-    // Gloas, heze and PQ keep fulu's lookahead field unchanged, so all four
-    // answer the same way.
-    let (state_slot, lookahead) = match parent_state {
-        BeaconState::Fulu(state) => (state.slot, &state.proposer_lookahead),
-        BeaconState::Gloas(state) => (state.slot, &state.proposer_lookahead),
-        BeaconState::Heze(state) => (state.slot, &state.proposer_lookahead),
-        BeaconState::Pq(state) => (state.slot, &state.proposer_lookahead),
-        BeaconState::Phase0(_)
-        | BeaconState::Altair(_)
-        | BeaconState::Bellatrix(_)
-        | BeaconState::Capella(_)
-        | BeaconState::Deneb(_)
-        | BeaconState::Electra(_)
-        | BeaconState::Lean(_) => return None,
-    };
-    let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(state_slot));
-    let offset = usize::try_from(slot.checked_sub(window_start)?).ok()?;
-    lookahead.get(offset).copied()
+    crate::beacon::helpers::fulu::lookahead_proposer(parent_state, slot, config)
 }
 
 #[cfg(test)]
@@ -216,6 +196,7 @@ mod tests {
     use super::*;
     use crate::beacon::containers::phase0;
     use crate::beacon::fork::ForkName;
+    use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
     use crate::beacon::helpers::test_state::{secret_key_for, with_validators_at};
     use crate::beacon::preset;
     use crate::beacon::primitives::{BlsPubkey, BlsSignature};

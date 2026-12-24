@@ -95,11 +95,10 @@ struct EpochDuties<T> {
     dependent_root: Root,
     /// [`DutiesService::indices_grown`] when the schedule was fetched. A
     /// schedule narrowed to the indices held then lacks every validator added
-    /// since, whatever its root says, so the proposer and payload committee
-    /// schedules are replaced once this falls behind: from fulu an epoch's
-    /// proposers are fetched an epoch ahead, before that epoch's refresh
-    /// resolves a key imported meanwhile. The attester schedule is stamped
-    /// too but still keyed on its root alone.
+    /// since, whatever its root says, so every schedule is replaced once this
+    /// falls behind: an epoch's attester and payload committee duties, and from
+    /// fulu its proposers, are fetched an epoch ahead, before that epoch's
+    /// refresh resolves a key imported, or a validator activated, meanwhile.
     indices_seen: u64,
     duties: Vec<T>,
 }
@@ -237,7 +236,8 @@ impl<B: BeaconNodeApi> DutiesService<B> {
     }
 
     /// Fetch `epoch`'s duties, replacing anything held for it if the beacon
-    /// node's `dependent_root` has changed.
+    /// node's `dependent_root` has changed, or if a validator was added since
+    /// the held ones were fetched.
     ///
     /// Returns whether the schedule changed, which is what tells the caller to
     /// re-send subnet subscriptions.
@@ -259,8 +259,7 @@ impl<B: BeaconNodeApi> DutiesService<B> {
             .await?;
 
         let changed = match self.by_epoch.get(&epoch) {
-            Some(held) if held.dependent_root == fetched.dependent_root => false,
-            Some(held) => {
+            Some(held) if held.dependent_root != fetched.dependent_root => {
                 warn!(
                     %epoch,
                     held = %hex::encode(&held.dependent_root.0[..4]),
@@ -269,6 +268,8 @@ impl<B: BeaconNodeApi> DutiesService<B> {
                 );
                 true
             }
+            // The same root: kept, unless a validator was added since.
+            Some(held) => held.indices_seen != self.indices_grown,
             None => true,
         };
 
@@ -1434,6 +1435,54 @@ mod tests {
 
         assert!(service.proposer_at_slot(96, 3).is_some());
         assert!(service.proposer_at_slot(99, 3).is_none());
+    }
+
+    /// An epoch's attester duties are fetched an epoch ahead too, so the same
+    /// root must not keep a schedule asked for before a validator was added:
+    /// it would attest to nothing for up to two epochs. The change is reported,
+    /// since the node is owed the new validator's subnet subscription.
+    #[tokio::test]
+    async fn an_attester_schedule_narrowed_before_an_index_was_added_is_replaced() {
+        let node =
+            Arc::new(MockBeaconNode::new().with_duties(4, root(1), vec![duty(1337, 128, 2)]));
+        let mut service = DutiesService::new(node.clone(), vec![1337]);
+        assert!(service.refresh(4).await.expect("first"));
+        assert!(service.take_attesters_moved());
+
+        service.set_indices(vec![1337, 42]);
+        node.set_duties(4, root(1), vec![duty(1337, 128, 2), duty(42, 129, 5)]);
+
+        assert!(service.refresh(4).await.expect("second"), "a change");
+        assert!(service.take_attesters_moved());
+        let added = service.at_slot(129, 4);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].validator_index, 42);
+        assert_eq!(service.at_slot(128, 4).len(), 1);
+
+        // Replaced once: the schedule now held was asked for with every index.
+        assert!(!service.refresh(4).await.expect("third"));
+        assert!(!service.take_attesters_moved());
+    }
+
+    /// The attester half of [`an_index_set_that_only_shrank_keeps_the_held_schedule`].
+    #[tokio::test]
+    async fn an_index_set_that_only_shrank_keeps_the_held_attester_schedule() {
+        let node = Arc::new(MockBeaconNode::new().with_duties(
+            3,
+            root(1),
+            vec![duty(1337, 96, 2), duty(42, 97, 5)],
+        ));
+        let mut service = DutiesService::new(node.clone(), vec![1337, 42]);
+        assert!(service.refresh(3).await.expect("first"));
+        assert!(service.take_attesters_moved());
+
+        service.set_indices(vec![1337]);
+        node.set_duties(3, root(1), vec![duty(1337, 99, 2)]);
+
+        assert!(!service.refresh(3).await.expect("second"), "no change");
+        assert!(!service.take_attesters_moved());
+        assert_eq!(service.at_slot(96, 3).len(), 1);
+        assert!(service.at_slot(99, 3).is_empty());
     }
 
     fn ptc_duty(validator_index: ValidatorIndex, slot: Slot) -> PtcDutyDto {

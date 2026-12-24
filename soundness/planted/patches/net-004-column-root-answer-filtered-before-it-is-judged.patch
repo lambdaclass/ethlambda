@@ -1,0 +1,19 @@
+# Planted bug: the unrequested columns of a by-root answer are dropped before it is judged, so padding hides behind the filter
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..8e8e4ff7 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4991,6 +4991,11 @@ fn take_combined_column_answer(
+     let received = sidecars.len();
+     trace!(%peer, blocks, received, "Received DataColumnsByRoot response");
+ 
++    let requested = |index| asked.asks.iter().any(|ask| ask.columns.contains(&index));
++    let sidecars: Vec<_> = sidecars
++        .into_iter()
++        .filter(|sidecar| requested(sidecar.index()))
++        .collect();
+     // Refused whole, and settled as a failed request, so each lookup asks its
+     // columns of another peer and not of this one again.
+     let shares = match split_column_answer(sidecars, &asked.asks) {

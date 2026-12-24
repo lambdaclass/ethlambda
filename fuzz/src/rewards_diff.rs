@@ -5,7 +5,7 @@
 //! The first byte's low bit picks the part:
 //!
 //! - An epoch. A fuzzed state at the last slot of an epoch, of any fork phase0
-//!   to gloas: validators that are not active yet, exited, slashed or
+//!   to heze: validators that are not active yet, exited, slashed or
 //!   withdrawable, effective balances of any number of increments and some of
 //!   a fraction of one, inactivity scores near zero and far from it, every
 //!   combination of votes, and finality on either side of the inactivity
@@ -14,7 +14,7 @@
 //!   the reference's, from the state as it is and from one the epoch's steps
 //!   ahead of rewards have already run on. Then the epoch transition has to
 //!   move every balance by exactly that much.
-//! - A block. A fuzzed altair to gloas block, some of them the first of their
+//! - A block. A fuzzed altair to heze block, some of them the first of their
 //!   fork, with votes late and early, wrong and repeated, double proposals,
 //!   double votes that overlap, and a sync committee whose members hold
 //!   several seats and sign from some of them. What its proposer and its sync
@@ -56,10 +56,25 @@ use ethlambda_types::beacon::primitives::{BlsSignature, Epoch, Root, Slot, Valid
 use crate::Outcome;
 use crate::input::Input;
 
+/// The forks with reward accounting: every beacon fork but PQ, whose epochs
+/// and blocks the node refuses to account for and [`reference`] does not
+/// model.
+const FORKS: [ForkName; 9] = [
+    ForkName::Phase0,
+    ForkName::Altair,
+    ForkName::Bellatrix,
+    ForkName::Capella,
+    ForkName::Deneb,
+    ForkName::Electra,
+    ForkName::Fulu,
+    ForkName::Gloas,
+    ForkName::Heze,
+];
+
 pub fn fuzz_rewards_diff(data: &[u8]) -> Outcome {
     crate::select_preset();
     let mut input = Input::new(data);
-    let fork = ForkName::ALL[input.below(ForkName::ALL.len() as u64) as usize];
+    let fork = FORKS[input.below(FORKS.len() as u64) as usize];
     if input.bool() {
         block_rewards(&mut input, fork)
     } else {
@@ -458,7 +473,7 @@ const VALIDATORS: u64 = 64;
 /// One registry per fork with real keys, at the first slot of epoch 1, which
 /// the input then changes.
 static REGISTRIES: LazyLock<Vec<BeaconState>> = LazyLock::new(|| {
-    ForkName::ALL
+    FORKS
         .into_iter()
         .map(|fork| with_signing_validators_at(fork, VALIDATORS as usize))
         .collect()
@@ -474,7 +489,7 @@ fn block_rewards(input: &mut Input, fork: ForkName) -> Outcome {
     // upgraded fulu state does not.
     let is_first_of_its_fork = fork < ForkName::Gloas && input.chance(25);
     let (config, parent_fork, parent_slot, slot) = if is_first_of_its_fork {
-        let parent_fork = ForkName::ALL[fork_position(fork) - 1];
+        let parent_fork = FORKS[fork_position(fork) - 1];
         let start = 2 * epoch_slots;
         (
             config_from(fork, 2),
@@ -560,10 +575,10 @@ fn block_rewards(input: &mut Input, fork: ForkName) -> Outcome {
 }
 
 fn fork_position(fork: ForkName) -> usize {
-    ForkName::ALL
+    FORKS
         .iter()
         .position(|scheduled| *scheduled == fork)
-        .expect("a beacon fork")
+        .expect("a fork with reward accounting")
 }
 
 /// The post-state of a block at `slot`, whose registry, votes so far and sync
@@ -815,7 +830,7 @@ mod tests {
         for seed in 0..400 {
             let bytes = filler(seed, 1200);
             let mut input = Input::new(&bytes);
-            let fork = ForkName::ALL[1 + (seed % 7) as usize];
+            let fork = FORKS[1 + (seed % 7) as usize];
             let config = config_from(fork, 0);
             let current = fuzzed_epoch(&mut input);
             let state = accounting_state(&mut input, fork, current);

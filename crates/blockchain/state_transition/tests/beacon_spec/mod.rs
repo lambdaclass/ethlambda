@@ -108,9 +108,16 @@ pub fn preset() -> &'static str {
 /// reach would let `Config::fork_at_epoch` resolve a state the case never
 /// claims to be, on any config a later runner builds this way.
 pub fn fork_active_from_genesis(case: &Case) -> Config {
+    active_from_genesis(case.fork)
+}
+
+/// The active preset's configuration with every fork up to and including
+/// `last` at genesis. See [`fork_active_from_genesis`], and [`transition`],
+/// whose cases start on the fork before their directory's.
+pub fn active_from_genesis(last: ForkName) -> Config {
     ForkName::ALL
         .into_iter()
-        .take_while(|fork| *fork <= case.fork)
+        .take_while(|fork| *fork <= last)
         .filter(|fork| *fork != ForkName::Phase0)
         .fold(Config::active(), |config, fork| {
             config.with_fork_epoch(fork, 0)
@@ -161,11 +168,27 @@ pub fn case_config(case: &Case) -> Config {
 /// right function, since that mapping is specific to each runner; only the gate
 /// is one line.
 ///
-/// Heze is the last fork [`ForkName`] models, so every fork directory the
-/// pinned release ships is in scope. Its `heze` tree is the heze this crate
-/// follows from `v1.7.0-beta.6` on: EIP-7805's inclusion lists moved back to a
-/// feature fork (consensus-specs #5927) and EIP-8483 moved in (#5933).
-pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Heze;
+/// PQ is the specification's Izar, whose cases sit under `izar`. Those generated
+/// with BLS ignored (`bls_setting: 2`) are ignored: see [`case_trial`].
+pub const HIGHEST_IMPLEMENTED_FORK: ForkName = ForkName::Pq;
+
+/// The runners that take PQ's (`izar`) cases: every one the release ships.
+/// [`fixture_fork_trials`] fails on a runner directory that is not here, so a
+/// new one cannot go unnoticed.
+pub const PQ_RUNNERS: &[&str] = &[
+    "epoch_processing",
+    "fast_confirmation",
+    "finality",
+    "fork",
+    "fork_choice",
+    "networking",
+    "operations",
+    "random",
+    "rewards",
+    "sanity",
+    "ssz_static",
+    "transition",
+];
 
 /// The root of the extracted fixture tree.
 ///
@@ -428,7 +451,7 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// Empty today. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.0-beta.6` the release
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.3` the release
 /// ships no directory under either preset tree that `ForkName::parse` does not
 /// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release
@@ -468,16 +491,16 @@ pub fn lean_is_not_a_fixture_fork(handler: &str) -> ! {
 
 /// Panics, naming the fixture handler [`ForkName::Pq`] reached.
 ///
-/// PQ parses as a fork, so a `pq` directory would collect cases, but it is
-/// past [`HIGHEST_IMPLEMENTED_FORK`], so [`case_trial`] reports every one as
-/// ignored and no handler runs one. Named arms rather than a catch-all, for
-/// the reason [`lean_is_not_a_fixture_fork`] gives.
+/// For the handlers PQ has no cases of, since it removes what they test (the
+/// eth1 deposit, the signed voluntary exit, the embedded execution payload).
+/// Named arms rather than a catch-all, for the reason
+/// [`lean_is_not_a_fixture_fork`] gives.
 #[cold]
 #[track_caller]
 pub fn pq_is_not_a_fixture_fork(handler: &str) -> ! {
     unreachable!(
         "ForkName::Pq reached the {handler} fixture handler; \
-         its cases are past HIGHEST_IMPLEMENTED_FORK and are never run"
+         PQ removes what it tests, so the release should ship no such case"
     )
 }
 
@@ -522,6 +545,26 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
         })
         .collect();
 
+    // PQ's runner directories nobody takes: without this, a runner a release
+    // adds would leave no trace.
+    let unwired: Vec<String> = read_dir_sorted(&fixture_root().join(preset()).join("izar"))
+        .into_iter()
+        .map(|runner| runner.file_name().to_string_lossy().into_owned())
+        .filter(|runner| !PQ_RUNNERS.contains(&runner.as_str()))
+        .collect();
+    trials.push(Trial::test(
+        "fixture_forks/every_izar_runner_is_wired",
+        move || {
+            if unwired.is_empty() {
+                return Ok(());
+            }
+            Err(Failed::from(format!(
+                "the fixture release ships izar runners no runner here takes: {}",
+                unwired.join(", ")
+            )))
+        },
+    ));
+
     trials.push(Trial::test(
         "fixture_forks/every_directory_is_accounted_for",
         move || {
@@ -555,7 +598,9 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 /// is repeated here.
 ///
 /// A case whose fork this crate does not implement is marked ignored rather than
-/// run, which is what [`Case::in_scope`] gates. The harness used to tally those
+/// run, which is what [`Case::in_scope`] gates, and so is an unsigned PQ case
+/// (`bls_setting: 2`): its stub signatures would get it rejected whatever rule
+/// it is about. The harness used to tally those
 /// itself and print the count; the test harness counts ignored tests already,
 /// and names each one, which is strictly more than the tally said.
 ///
@@ -566,7 +611,8 @@ pub fn case_trial(
     case: Case,
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
-    let ignored = !case.in_scope();
+    let unsigned_pq = case.fork == ForkName::Pq && fork_choice::bls_ignored(&case);
+    let ignored = !case.in_scope() || unsigned_pq;
     let name = format!("{runner}/{}", case.id());
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }

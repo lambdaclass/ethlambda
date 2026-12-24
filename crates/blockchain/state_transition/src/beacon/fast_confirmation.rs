@@ -1,14 +1,15 @@
 //! The Fast Confirmation Rule (FCR), after consensus-specs' `phase0`,
 //! `bellatrix` and `gloas` `fast-confirmation.md`.
 //!
-//! **Spec version: consensus-specs `v1.7.0-beta.6`**, the release the rest of
+//! **Spec version: consensus-specs `v1.7.3`**, the release the rest of
 //! this crate is pinned to, whose `fast_confirmation` fixtures run against this
 //! module (`tests/beacon_spec/fast_confirmation.rs`). The rule was ported from
 //! `master` at `f993cf2` before that, and `v1.7.0-beta.5` adds one change on
 //! top of it: `get_node_support_between_slots` takes a set of nodes, so the
 //! gloas empty-slot discount counts the parent's PENDING node beside its
-//! payload node (#5789). `v1.7.0-beta.6` changes none of the three files. A
-//! later bump should diff them against `v1.7.0-beta.6`.
+//! payload node (#5789). No release since changes a rule of it
+//! (#6045 only names the lookup of a checkpoint's state). A later bump should
+//! diff the three files above against `v1.7.3`.
 //!
 //! One Rust function per specification function, named as the specification
 //! names it, so the two can be read side by side. Two deliberate shapes differ
@@ -83,12 +84,21 @@
 //!   the specification's function, [`get_restart_resilient_confirmed_root`]
 //!   only decides what a run reports; its answer is never written back into
 //!   `confirmed_root` (see [`run_fast_confirmation`]).
+//! - Once the store runs PQ's rules, an observed justified checkpoint from
+//!   before the upgrade whose state cannot be advanced across it (it finalized
+//!   none of the registrations the upgrade keeps, so the upgrade has no
+//!   attesting candidate) is a balance source that confirms nothing, where
+//!   the specification raises (see [`observed_balance_source`] and
+//!   `docs/spec_deviations.md`). Balance sources are read where the
+//!   specification reads them, per block checked, so an empty chain reads
+//!   none.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ethlambda_storage::{Store, WeightRules};
+use ethlambda_types::ShortRoot;
 pub use ethlambda_types::beacon::fork_choice::FastConfirmationVariables;
 use ethlambda_types::beacon::fork_choice::JustifiedBalances;
 use tracing::info;
@@ -290,6 +300,10 @@ struct RunContext {
     /// [`slot_equivocators`], by slot.
     slot_equivocators: RefCell<HashMap<Slot, Arc<Vec<ValidatorIndex>>>>,
     sources: RefCell<HashMap<BalanceKey, Arc<BalanceSource>>>,
+    /// Observed justified checkpoints from before the PQ upgrade whose
+    /// states this run found cannot cross it (see
+    /// [`observed_balance_source`]), so each is tried once per run.
+    uncrossable_sources: RefCell<HashSet<BalanceKey>>,
     scores: RefCell<HashMap<BalanceKey, Arc<RootMap<Gwei>>>>,
     /// [`slot_committee_weight`], by source, slot and the later range it
     /// leaves out.
@@ -318,6 +332,7 @@ impl RunContext {
             committee_members: RefCell::default(),
             slot_equivocators: RefCell::default(),
             sources: RefCell::default(),
+            uncrossable_sources: RefCell::default(),
             scores: RefCell::default(),
             slot_weights: RefCell::default(),
             range_weights: RefCell::default(),
@@ -705,21 +720,83 @@ fn pulled_up_head_balances(fcr_store: &FastConfirmationStore) -> Result<Arc<Just
 }
 
 /// `get_previous_balance_source`: the state of the previous epoch's observed
-/// justified checkpoint.
-fn get_previous_balance_source(fcr_store: &FastConfirmationStore) -> Result<Arc<BalanceSource>> {
-    balance_source(
+/// justified checkpoint, or `None` when it is from before the PQ upgrade and
+/// cannot cross it (see [`observed_balance_source`]).
+fn get_previous_balance_source(
+    fcr_store: &FastConfirmationStore,
+) -> Result<Option<Arc<BalanceSource>>> {
+    observed_balance_source(
         fcr_store,
-        BalanceKey::of(fcr_store.previous_epoch_observed_justified_checkpoint),
+        fcr_store.previous_epoch_observed_justified_checkpoint,
     )
 }
 
 /// `get_current_balance_source`: the state of the current epoch's observed
-/// justified checkpoint.
-fn get_current_balance_source(fcr_store: &FastConfirmationStore) -> Result<Arc<BalanceSource>> {
-    balance_source(
+/// justified checkpoint, or `None` when it is from before the PQ upgrade and
+/// cannot cross it (see [`observed_balance_source`]).
+fn get_current_balance_source(
+    fcr_store: &FastConfirmationStore,
+) -> Result<Option<Arc<BalanceSource>>> {
+    observed_balance_source(
         fcr_store,
-        BalanceKey::of(fcr_store.current_epoch_observed_justified_checkpoint),
+        fcr_store.current_epoch_observed_justified_checkpoint,
     )
+}
+
+/// The balance source of an observed justified checkpoint, the state
+/// `get_checkpoint_state` names for it, or `None` when that state does not
+/// exist because the checkpoint's branch cannot cross the PQ upgrade.
+///
+/// Once the store runs PQ's rules, `get_checkpoint_state` reads a checkpoint
+/// from before the upgrade at `IZAR_FORK_EPOCH`, its block state advanced across
+/// the upgrade ([`fork_choice::pq_checkpoint`]). Izar's upgrade gives a
+/// validator its registered key only if the registration was last written at
+/// or below the finalized slot of the state it upgrades
+/// (`upgrade_validators_to_izar`), and exits every other validator at the
+/// upgrade epoch. An observed checkpoint's state can be older than
+/// the chain's finality, so it can keep none, and its upgraded state then has
+/// no attesting candidate: the upgrade's own proposer draw
+/// (`compute_balance_weighted_selection`) asserts `total > 0`, in the
+/// specification as here. That happens at the upgrade epoch's first slot,
+/// whose previous epoch's observed checkpoint is two epochs old.
+///
+/// The specification raises there; this reads such a source as one that
+/// confirms nothing: [`is_one_confirmed`] against it is `False`, so the rule
+/// takes its own "cannot reconfirm" path instead of failing the run (see
+/// `docs/spec_deviations.md`). Scoped to that call: a checkpoint `pq_checkpoint`
+/// rewrites, whose block state exists, failing to advance. Any other failure,
+/// a missing state included, still fails the run.
+fn observed_balance_source(
+    fcr_store: &FastConfirmationStore,
+    checkpoint: Checkpoint,
+) -> Result<Option<Arc<BalanceSource>>> {
+    let key = BalanceKey::of(checkpoint);
+    if fcr_store.run.uncrossable_sources.borrow().contains(&key) {
+        return Ok(None);
+    }
+    let crosses_upgrade =
+        fork_choice::pq_checkpoint(fcr_store.store, checkpoint, fcr_store.config) != checkpoint;
+    match balance_source(fcr_store, key) {
+        Ok(source) => Ok(Some(source)),
+        Err(error)
+            if crosses_upgrade
+                && fcr_store
+                    .store
+                    .has_state(&checkpoint.root)
+                    .expect("state lookup") =>
+        {
+            info!(
+                checkpoint_epoch = checkpoint.epoch,
+                checkpoint_root = %ShortRoot(&checkpoint.root.0),
+                %error,
+                "Fast confirmation: an observed checkpoint from before the PQ upgrade cannot cross \
+                 it; nothing is confirmed against it"
+            );
+            fcr_store.run.uncrossable_sources.borrow_mut().insert(key);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// `get_total_balance(source, indices)`'s floor: at least one
@@ -1406,8 +1483,12 @@ pub fn is_confirmed_chain_safe(
 
     // Run is_one_confirmed for each block in the confirmed chain with the previous epoch balance source
     let chain_roots = get_ancestor_roots(fcr_store, confirmed_root, start_root_exclusive)?;
-    let previous_balance_source = get_previous_balance_source(fcr_store)?;
     for root in chain_roots {
+        // Read for a root only, as the specification's `all(...)` reads it:
+        // an empty chain never asks for the source.
+        let Some(previous_balance_source) = get_previous_balance_source(fcr_store)? else {
+            return Ok(false);
+        };
         if !is_one_confirmed(fcr_store, &previous_balance_source, root)? {
             return Ok(false);
         }
@@ -1644,7 +1725,6 @@ pub fn find_latest_confirmed_descendant(
         // Starting with the child of the latest_confirmed_root
         // move towards the head in attempt to advance the confirmed block
         // and stop when the first unconfirmed descendant is encountered
-        let current_balance_source = get_current_balance_source(fcr_store)?;
         for block_root in canonical_roots {
             let block_epoch = get_block_epoch(fcr_store, block_root)?;
 
@@ -1660,6 +1740,10 @@ pub fn find_latest_confirmed_descendant(
                 break;
             }
 
+            // Read where the specification reads it, once a block gets this far.
+            let Some(current_balance_source) = get_current_balance_source(fcr_store)? else {
+                break;
+            };
             if !is_one_confirmed(fcr_store, &current_balance_source, block_root)? {
                 break;
             }
@@ -1675,7 +1759,6 @@ pub fn find_latest_confirmed_descendant(
         let canonical_roots = get_ancestor_roots(fcr_store, head, confirmed_root)?;
 
         let mut tentative_confirmed_root = confirmed_root;
-        let current_balance_source = get_current_balance_source(fcr_store)?;
 
         for block_root in canonical_roots {
             let block_epoch = get_block_epoch(fcr_store, block_root)?;
@@ -1691,6 +1774,9 @@ pub fn find_latest_confirmed_descendant(
                 }
             }
 
+            let Some(current_balance_source) = get_current_balance_source(fcr_store)? else {
+                break;
+            };
             if !is_one_confirmed(fcr_store, &current_balance_source, block_root)? {
                 break;
             }
@@ -2375,12 +2461,16 @@ mod tests {
         }
 
         fn source(&self) -> Arc<BalanceSource> {
-            get_current_balance_source(&self.fcr()).expect("balance source")
+            get_current_balance_source(&self.fcr())
+                .expect("balance source")
+                .expect("a source that crosses no upgrade")
         }
 
         fn is_one_confirmed(&self, root: Root) -> bool {
             let fcr = self.fcr();
-            let source = get_current_balance_source(&fcr).expect("balance source");
+            let source = get_current_balance_source(&fcr)
+                .expect("balance source")
+                .expect("a source that crosses no upgrade");
             is_one_confirmed(&fcr, &source, root).expect("is_one_confirmed")
         }
 
@@ -3838,6 +3928,355 @@ mod tests {
         assert!(confirmed.iter().all(|root| *root == links[0].root));
     }
 
+    // -- PQ: an observed checkpoint that cannot cross the upgrade ------------
+
+    /// The slot every PQ registration of [`UpgradeChain`] was written at:
+    /// after the stale checkpoint's finalized slot (0), at or below the
+    /// anchor's finalized slot (the first slot of epoch 1).
+    const REGISTRATION_SLOT: Slot = 1;
+
+    /// A heze chain about to cross into PQ, the shape orb1-interop's had at
+    /// its upgrade (epoch 5): registrations written at slot 9; the rule's
+    /// observed checkpoints `(3, root@24)`, whose state had finalized nothing
+    /// past slot 0, and `(4, root@32)`, whose state had finalized slot 16; a
+    /// block every slot up to the upgrade, then none at its first two slots.
+    ///
+    /// Here the upgrade is at epoch 3. The heze chains built here carry no
+    /// attestations, so the finality an attested chain reaches is set on the
+    /// anchor's state by hand.
+    struct UpgradeChain {
+        config: Config,
+        /// The stale checkpoint's block, at the first slot of epoch 1. Its
+        /// state finalized nothing past slot 0, so advanced across the
+        /// upgrade it keeps no registration.
+        stale: Link,
+        /// The store's anchor, at the first slot of epoch 2, a child of
+        /// `stale` whose state finalized epoch 1: the chain's upgrade keeps
+        /// every registration.
+        anchor: Link,
+        /// A heze block at every slot after the anchor before the upgrade,
+        /// then the PQ chain from the upgrade's third slot on.
+        blocks: Vec<Link>,
+        fork_slot: Slot,
+        end: Slot,
+    }
+
+    impl UpgradeChain {
+        fn new() -> Self {
+            use crate::beacon::containers::heze;
+            use crate::beacon::heze_test_chain;
+
+            let spe = spe();
+            let epochs_after = 2;
+            let signers = Signers::new(heze_test_chain::VALIDATORS, 64, (5 + epochs_after) * spe);
+            let (heze_anchor, config) = pq_test_chain::heze_anchor(&signers, spe, spe / 2);
+            let stale_epoch = get_current_epoch(&heze_anchor.post);
+            assert_eq!(
+                heze_anchor.post.slot(),
+                compute_start_slot_at_epoch(stale_epoch)
+            );
+            let config = config.with_fork_epoch(ForkName::Pq, stale_epoch + 2);
+            let fork_slot = compute_start_slot_at_epoch(stale_epoch + 2);
+
+            // The stale checkpoint: the registrations postdate its finality.
+            let mut stale_post = heze_anchor.post.clone();
+            {
+                let BeaconState::Heze(inner) = &mut stale_post else {
+                    unreachable!("built as heze")
+                };
+                assert_eq!(inner.finalized_checkpoint.epoch, 0);
+                let registrations: Vec<_> = inner
+                    .validator_pq_registrations
+                    .iter()
+                    .cloned()
+                    .map(|mut registration| {
+                        registration.slot = REGISTRATION_SLOT;
+                        registration
+                    })
+                    .collect();
+                inner.validator_pq_registrations = registrations.into();
+            }
+            stale_post.apply_pending_mutations();
+            let SignedBeaconBlock::Heze(mut stale_block) = heze_anchor.block else {
+                unreachable!("built as heze")
+            };
+            stale_block.message.state_root = stale_post.hash_tree_root();
+            let stale = Link {
+                root: stale_block.message.hash_tree_root(),
+                block: SignedBeaconBlock::Heze(stale_block),
+                post: stale_post,
+            };
+
+            // The anchor: the stale state one epoch on, finalized at the
+            // stale checkpoint, as an attested chain would have finalized it.
+            let anchor_slot = compute_start_slot_at_epoch(stale_epoch + 1);
+            let mut anchor_post = stale.post.clone();
+            crate::beacon::stf::process_slots(&mut anchor_post, anchor_slot, &config)
+                .expect("the slots advance");
+            let proposer_index =
+                crate::beacon::helpers::accessors::get_beacon_proposer_index(&anchor_post)
+                    .expect("a proposer");
+            let body = heze::BeaconBlockBody::empty();
+            {
+                let BeaconState::Heze(inner) = &mut anchor_post else {
+                    unreachable!("built as heze")
+                };
+                let stale_checkpoint = Checkpoint {
+                    epoch: stale_epoch,
+                    root: stale.root,
+                };
+                inner.previous_justified_checkpoint = stale_checkpoint;
+                inner.current_justified_checkpoint = stale_checkpoint;
+                inner.finalized_checkpoint = stale_checkpoint;
+                inner.latest_block_header = BeaconBlockHeader {
+                    slot: anchor_slot,
+                    proposer_index,
+                    parent_root: stale.root,
+                    state_root: Root::ZERO,
+                    body_root: body.hash_tree_root(),
+                };
+                inner.latest_execution_payload_bid.slot = anchor_slot;
+            }
+            anchor_post.apply_pending_mutations();
+            let message = heze::BeaconBlock {
+                slot: anchor_slot,
+                proposer_index,
+                parent_root: stale.root,
+                state_root: anchor_post.hash_tree_root(),
+                body,
+            };
+            let anchor = Link {
+                root: message.hash_tree_root(),
+                block: SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+                    message,
+                    signature: Default::default(),
+                }),
+                post: anchor_post,
+            };
+
+            // A heze block at every slot up to the upgrade, its payload never
+            // revealed.
+            let mut blocks: Vec<Link> = Vec::new();
+            for _ in anchor_slot + 1..fork_slot {
+                let parent = blocks.last().unwrap_or(&anchor);
+                let link = heze_test_chain::build_on(
+                    &parent.post,
+                    heze_test_chain::Parent::Empty,
+                    heze::ExecutionRequests::default(),
+                );
+                blocks.push(Link {
+                    block: link.block,
+                    root: link.root,
+                    post: link.post,
+                });
+            }
+            // The PQ chain, voted on by the core, from the upgrade's third
+            // slot: the node saw no block at the first two.
+            let last_heze = blocks.last().expect("heze blocks");
+            let first_pq = pq_test_chain::build_block(
+                &last_heze.post,
+                fork_slot + 2,
+                &signers,
+                &pq_test_chain::Contents::default(),
+                &config,
+            );
+            let end = fork_slot + epochs_after * spe;
+            blocks.extend(pq_test_chain::build_chain(
+                first_pq,
+                end,
+                &signers,
+                &config,
+                pq_test_chain::in_core,
+            ));
+            UpgradeChain {
+                config,
+                stale,
+                anchor,
+                blocks,
+                fork_slot,
+                end,
+            }
+        }
+
+        /// A store anchored at [`Self::anchor`], holding the stale block and
+        /// its state as the anchor's parent.
+        fn store(&self) -> Store {
+            let mut store = pq_test_chain::store(&self.anchor, &self.config);
+            store
+                .insert_signed_block(self.stale.root, self.stale.block.clone())
+                .expect("insert");
+            store
+                .insert_state(self.stale.root, self.stale.post.clone())
+                .expect("insert state");
+            store
+        }
+
+        fn stale_checkpoint(&self) -> Checkpoint {
+            Checkpoint {
+                epoch: get_current_epoch(&self.stale.post),
+                root: self.stale.root,
+            }
+        }
+
+        fn anchor_checkpoint(&self) -> Checkpoint {
+            Checkpoint {
+                epoch: get_current_epoch(&self.anchor.post),
+                root: self.anchor.root,
+            }
+        }
+
+        /// Follows the chain from the slot after the anchor through
+        /// [`Self::end`], the rule run at the start of every slot, before
+        /// that slot's block is imported. After the run of the slot before
+        /// the upgrade, the rule's variables are set to what orb1-interop's
+        /// held then: the stale checkpoint observed at the start of that
+        /// epoch, and `confirmed` confirmed.
+        ///
+        /// Returns every run's outcome, by slot.
+        fn follow(&self, confirmed: &Link) -> Vec<(Slot, Result<Option<FastConfirmation>>)> {
+            let mut store = self.store();
+            let mut runs = Vec::new();
+            for slot in self.anchor.block.slot() + 1..=self.end {
+                pq_test_chain::tick_to(&mut store, slot, &self.config);
+                let head = get_head_node(&store, &self.config).expect("a head").root;
+                runs.push((slot, run_fast_confirmation(&store, &self.config, head)));
+                if slot + 1 == self.fork_slot {
+                    let mut variables = store.fast_confirmation().expect("the run's variables");
+                    variables.current_epoch_observed_justified_checkpoint = self.stale_checkpoint();
+                    variables.previous_epoch_greatest_unrealized_checkpoint =
+                        self.anchor_checkpoint();
+                    variables.confirmed_root = confirmed.root;
+                    store.set_fast_confirmation(
+                        slot,
+                        variables,
+                        confirmed.block.slot(),
+                        confirmed.root,
+                    );
+                }
+                if let Some(link) = self.blocks.iter().find(|link| link.block.slot() == slot) {
+                    pq_test_chain::import(&mut store, link, &self.config);
+                }
+            }
+            runs
+        }
+    }
+
+    /// Panics naming every run in `runs` that failed.
+    fn assert_every_run_succeeds(runs: &[(Slot, Result<Option<FastConfirmation>>)]) {
+        let failures: Vec<String> = runs
+            .iter()
+            .filter_map(|(slot, run)| run.as_ref().err().map(|error| format!("{slot}: {error}")))
+            .collect();
+        assert!(failures.is_empty(), "failed runs: {failures:?}");
+    }
+
+    /// The root cause: advanced across the upgrade, the stale checkpoint's
+    /// state has no finalized registration (Izar's
+    /// `upgrade_validators_to_izar`), exits every validator at the
+    /// upgrade epoch, and the upgrade's proposer draw finds no candidate, as
+    /// the specification's `assert total > 0` does. The anchor's crosses.
+    #[test]
+    fn a_checkpoint_finalized_before_the_registrations_cannot_cross_the_upgrade() {
+        let chain = UpgradeChain::new();
+        let mut store = chain.store();
+        pq_test_chain::tick_to(&mut store, chain.fork_slot, &chain.config);
+        let error = crate::beacon::fork_choice::checkpoint_state(
+            &store,
+            &chain.stale_checkpoint(),
+            &chain.config,
+        )
+        .expect_err("no attesting candidate at the upgrade");
+        assert!(
+            matches!(
+                error,
+                Error::SpecAssert("compute_balance_weighted_selection: total > 0")
+            ),
+            "{error}"
+        );
+        let anchor_state = crate::beacon::fork_choice::checkpoint_state(
+            &store,
+            &chain.anchor_checkpoint(),
+            &chain.config,
+        )
+        .expect("the anchor's chain crosses the upgrade");
+        assert_eq!(anchor_state.fork_name(), ForkName::Pq);
+    }
+
+    /// At the upgrade's first slot the rule rotates the stale checkpoint into
+    /// the previous epoch's observed one. With nothing confirmed past the
+    /// current one's block, the chain it re-confirms is empty, and the
+    /// specification's `all(...)` never reads the previous epoch's balance
+    /// source: the run succeeds, and every run after it.
+    #[test]
+    fn an_empty_confirmed_chain_reads_no_balance_source_at_the_upgrade() {
+        let chain = UpgradeChain::new();
+        let runs = chain.follow(&chain.anchor);
+        assert_every_run_succeeds(&runs);
+    }
+
+    /// With blocks confirmed past the current observed checkpoint's, the
+    /// chain re-confirmed at the upgrade's first slot is not empty, and the
+    /// specification reads the stale checkpoint's state there, which raises.
+    /// That source confirms nothing instead: the confirmed chain is not
+    /// re-confirmed, the rule falls back to the finalized block and carries on
+    /// from there, and it runs at every slot before, at and after the
+    /// upgrade, before the first PQ block and after it.
+    #[test]
+    fn the_rule_runs_at_every_slot_across_the_upgrade_with_an_uncrossable_checkpoint() {
+        let chain = UpgradeChain::new();
+        let confirmed = chain
+            .blocks
+            .iter()
+            .rfind(|link| link.block.slot() < chain.fork_slot)
+            .expect("a heze block");
+        let runs = chain.follow(confirmed);
+        assert_every_run_succeeds(&runs);
+
+        let (_, at_the_upgrade) = runs
+            .iter()
+            .find(|(slot, _)| *slot == chain.fork_slot)
+            .expect("a run at the upgrade's first slot");
+        let reported = at_the_upgrade
+            .as_ref()
+            .expect("succeeded")
+            .as_ref()
+            .expect("ran")
+            .block;
+        assert_eq!(
+            reported, chain.anchor.root,
+            "a chain the stale source cannot re-confirm falls back to the finalized block"
+        );
+    }
+
+    /// The scope of the above: a stale source is read as confirming nothing
+    /// only when its block state exists and fails to cross the upgrade. One
+    /// with no state still fails the run, and a source from after the upgrade
+    /// is read as before.
+    #[test]
+    fn only_a_pre_upgrade_state_that_cannot_cross_reads_as_confirming_nothing() {
+        let chain = UpgradeChain::new();
+        let mut store = chain.store();
+        pq_test_chain::tick_to(&mut store, chain.fork_slot, &chain.config);
+        let head = chain.anchor.root;
+        let at = |previous: Checkpoint, current: Checkpoint| {
+            let mut variables = FastConfirmationVariables::at_finalized(chain.anchor_checkpoint());
+            variables.previous_epoch_observed_justified_checkpoint = previous;
+            variables.current_epoch_observed_justified_checkpoint = current;
+            FastConfirmationStore::new(&store, &chain.config, variables, head)
+        };
+
+        let fcr = at(chain.stale_checkpoint(), chain.anchor_checkpoint());
+        assert!(get_previous_balance_source(&fcr).unwrap().is_none());
+        assert!(get_current_balance_source(&fcr).unwrap().is_some());
+
+        let unknown = Checkpoint {
+            epoch: chain.stale_checkpoint().epoch,
+            root: Root::repeat_byte(0xee),
+        };
+        let fcr = at(unknown, chain.anchor_checkpoint());
+        assert!(get_previous_balance_source(&fcr).is_err());
+    }
+
     // -- optimistic sync under gloas -----------------------------------------
 
     /// A store over `blocks`, the first of them the anchor (finalized at
@@ -3908,7 +4347,9 @@ mod tests {
         let variables = FastConfirmationVariables::at_finalized(anchor);
         let fcr = FastConfirmationStore::new(store, config, variables, head);
         assert_eq!(fcr.run.rules, ForkRules::Gloas);
-        let source = get_current_balance_source(&fcr).expect("balance source");
+        let source = get_current_balance_source(&fcr)
+            .expect("balance source")
+            .expect("a source that crosses no upgrade");
         is_one_confirmed(&fcr, &source, root).expect("is_one_confirmed")
     }
 

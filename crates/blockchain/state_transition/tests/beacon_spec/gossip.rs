@@ -20,7 +20,7 @@ use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, DataColumnSidecar, PayloadAttestationMessage, SignedAggregateAndProof,
     SignedBeaconBlock, SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
-    SignedProposerPreferences, altair, electra, gloas, phase0,
+    SignedProposerPreferences, altair, electra, gloas, phase0, pq,
 };
 use ethlambda_state_transition::beacon::fork_choice::{
     self, DataAvailability, PayloadStatusEnum, PayloadValidity, Store,
@@ -32,7 +32,7 @@ use ethlambda_state_transition::beacon::gossip::{
     SeenSyncContributions,
 };
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCache;
-use ethlambda_state_transition::beacon::primitives::Root;
+use ethlambda_state_transition::beacon::primitives::{HashTreeRoot as _, Root};
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_storage::{CacheKey, ForkCheckpoints};
 use ethlambda_types::beacon::containers::{capella, shared};
@@ -70,32 +70,46 @@ const HANDLERS: &[&str] = &[
 /// have both fulu's and gloas's, and so do the aggregate and attestation
 /// rules (`beacon::gossip::{aggregate, attestation}`): electra's, which fulu
 /// keeps, and gloas's payload-flag modification of them. Heze modifies no
-/// gossip rule, so every topic that runs gloas's vectors runs heze's too.
+/// gossip rule, so every topic that runs gloas's vectors runs heze's too, and
+/// PQ (Izar) has rules for every topic it keeps.
 fn validated_forks(handler: &str) -> &'static [ForkName] {
     match handler {
-        "gossip_data_column_sidecar" | "gossip_beacon_block" => {
-            &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze]
-        }
-        "gossip_beacon_aggregate_and_proof" | "gossip_beacon_attestation" => {
-            &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze]
-        }
+        "gossip_data_column_sidecar" | "gossip_beacon_block" => &[
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Pq,
+        ],
+        // PQ has no aggregates.
+        "gossip_beacon_aggregate_and_proof" => &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze],
+        "gossip_beacon_attestation" => &[
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Pq,
+        ],
         "gossip_execution_payload_envelope"
         | "gossip_payload_attestation_message"
         | "gossip_execution_payload_bid"
-        | "gossip_proposer_preferences" => &[ForkName::Gloas, ForkName::Heze],
+        | "gossip_proposer_preferences" => &[ForkName::Gloas, ForkName::Heze, ForkName::Pq],
         // Phase0's and capella's rules as electra leaves them (its
         // `AttesterSlashing`, its exit domain and its pending-withdrawal exit
         // rule), which neither fulu, gloas nor heze changes beyond gloas's
         // `AttesterSlashing` container. `gossip::operations` takes an
         // electra, fulu, gloas or heze head, so all four forks' vectors run.
-        "gossip_voluntary_exit"
-        | "gossip_proposer_slashing"
-        | "gossip_attester_slashing"
-        | "gossip_bls_to_execution_change" => &[
+        "gossip_voluntary_exit" | "gossip_bls_to_execution_change" => &[
             ForkName::Electra,
             ForkName::Fulu,
             ForkName::Gloas,
             ForkName::Heze,
+        ],
+        // The two PQ keeps, with leanXMSS signatures.
+        "gossip_proposer_slashing" | "gossip_attester_slashing" => &[
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+            ForkName::Pq,
         ],
         // Altair's rules, which neither fulu, gloas nor heze changes.
         "gossip_sync_committee_message" | "gossip_sync_committee_contribution_and_proof" => {
@@ -220,8 +234,9 @@ struct GossipMessage {
 impl GossipMessage {
     /// The Unix time in milliseconds the message arrives at.
     ///
-    /// A message whose specification rule takes no time (the envelope and
-    /// the slashings, as of v1.7.0-beta.6) names none, yet every rule here
+    /// A message whose specification rule takes no time (the envelope, the
+    /// proposer slashing and, before fulu's EIP-8560 rule, the attester
+    /// slashing, as of v1.7.3) names none, yet every rule here
     /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
     /// the store at. Nothing that rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {
@@ -365,7 +380,6 @@ fn rule_reads_head(topic: &str) -> bool {
 /// block's `state_root` is the root of the state so amended.
 fn rebase_stale_header(state: &mut BeaconState, anchor: &mut SignedBeaconBlock) {
     use ethlambda_state_transition::beacon::containers::BeaconBlockHeader;
-    use ethlambda_state_transition::beacon::primitives::HashTreeRoot as _;
 
     // The header that names `message`, with the state root left for the store.
     macro_rules! header_of {
@@ -384,6 +398,7 @@ fn rebase_stale_header(state: &mut BeaconState, anchor: &mut SignedBeaconBlock) 
         SignedBeaconBlock::Fulu(block) => header_of!(block.message),
         SignedBeaconBlock::Gloas(block) => header_of!(block.message),
         SignedBeaconBlock::Heze(block) => header_of!(block.message),
+        SignedBeaconBlock::Pq(block) => header_of!(block.message),
         _ => return,
     };
     if state.slot() != header.slot {
@@ -396,8 +411,63 @@ fn rebase_stale_header(state: &mut BeaconState, anchor: &mut SignedBeaconBlock) 
         SignedBeaconBlock::Fulu(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Gloas(block) => block.message.state_root = state_root,
         SignedBeaconBlock::Heze(block) => block.message.state_root = state_root,
+        SignedBeaconBlock::Pq(block) => block.message.state_root = state_root,
         _ => unreachable!("returned above for every other fork"),
     }
+}
+
+/// Whether `state` sits in `anchor`'s slot without having recorded it: its
+/// `latest_block_header` is an earlier block's.
+fn has_stale_header(state: &BeaconState, anchor: &SignedBeaconBlock) -> bool {
+    state.slot() == anchor.slot() && state.latest_block_header().slot < anchor.slot()
+}
+
+/// The store of a PQ attestation vector whose anchor pair is loose the way
+/// [`rebase_stale_header`] describes.
+///
+/// These votes are signed over the anchor's root, so the block cannot be
+/// rewritten, and `get_forkchoice_store` refuses the pair as shipped. The store
+/// is seeded by hand instead, with the rows the attestation rules read: the
+/// block, its state, and both checkpoints on it. The state's header names the
+/// block, with the block's own `state_root` filled in, so that advancing the
+/// state records the root the votes name.
+fn store_on_unrecorded_anchor(
+    mut state: BeaconState,
+    anchor: SignedBeaconBlock,
+    config: &Config,
+) -> Result<Store, String> {
+    let (root, slot, state_root) = (
+        anchor.message_hash_tree_root(),
+        anchor.slot(),
+        anchor.state_root(),
+    );
+    let mut rebased = anchor.clone();
+    rebase_stale_header(&mut state, &mut rebased);
+    state.latest_block_header_mut().state_root = state_root;
+    if state.latest_block_header().hash_tree_root() != root {
+        return Err("the rebased header does not name the anchor".into());
+    }
+
+    let checkpoint = Checkpoint {
+        epoch: slot / ethlambda_state_transition::beacon::preset::slots_per_epoch(),
+        root,
+    };
+    let mut store = Store::init_beacon(
+        Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+        state.genesis_time(),
+        config.clone(),
+        root,
+        Store::beacon_checkpoint_as_stored(checkpoint),
+        slot,
+    );
+    let seed = |store: &mut Store| -> Result<(), ethlambda_storage::Error> {
+        store.set_time_ms(config.genesis_time_ms() + slot * config.slot_duration_ms)?;
+        store.insert_signed_block(root, anchor)?;
+        store.index_beacon_anchor(root)?;
+        store.insert_state(root, state)
+    };
+    seed(&mut store).map_err(|err| format!("seeding the anchor: {err}"))?;
+    Ok(store)
 }
 
 /// The store the case describes: its anchor, then each listed block.
@@ -423,9 +493,16 @@ fn build_store(
         }
         rebase_stale_header(&mut state, &mut anchor_block);
     }
-    let backend = Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
-    let mut store = fork_choice::get_forkchoice_store(backend, state, anchor_block, config)
-        .map_err(|err| format!("get_forkchoice_store: {err:?}"))?;
+    let mut store = if case.fork == ForkName::Pq
+        && meta.topic == "beacon_attestation"
+        && has_stale_header(&state, &anchor_block)
+    {
+        store_on_unrecorded_anchor(state, anchor_block, config)?
+    } else {
+        let backend = Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        fork_choice::get_forkchoice_store(backend, state, anchor_block, config)
+            .map_err(|err| format!("get_forkchoice_store: {err:?}"))?
+    };
     let builder_market = is_builder_market_topic(&meta.topic);
     let trusted = builder_market;
     let mut imported = Vec::new();
@@ -661,12 +738,15 @@ fn run_case(case: &Case) -> Result<(), String> {
     let mut store = build_store(case, &meta, state, &config)?;
     // `on_block` records no head, and the rules that read `get_head(store)`
     // read the recorded one, which the chain actor keeps current. Without
-    // this it stays at the anchor, which v1.7.0-beta.5's
+    // this it stays at the anchor, which the
     // `missed_period_boundary_slot` vectors tell apart: their head is a block
     // a sync committee period past the anchor. Only for those topics: a case
     // for another may override finality with a root the store does not hold,
     // which no head walk can start from.
-    if rule_reads_head(&meta.topic) {
+    // PQ's attestation rule reads its committees off the head state too, and
+    // with no block after the anchor the head is the anchor already.
+    let pq_vote = case.fork == ForkName::Pq && meta.topic == "beacon_attestation";
+    if rule_reads_head(&meta.topic) || (pq_vote && meta.blocks.len() > 1) {
         fork_choice::get_head(&mut store, &config)
             .map_err(|err| format!("computing the head: {err:?}"))?;
     }
@@ -759,6 +839,26 @@ fn run_case(case: &Case) -> Result<(), String> {
                 }
                 outcome
             }
+            "beacon_attestation" if case.fork == ForkName::Pq => {
+                let attestation =
+                    pq::SingleAttestation::from_ssz_bytes(&case.ssz_bytes(&message.message))
+                        .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
+                let subnet_id = message
+                    .subnet_id
+                    .ok_or("a beacon_attestation message names its subnet")?;
+                let outcome = rules::pq_attestation::validate(
+                    &seen_attestations,
+                    &store,
+                    &attestation,
+                    subnet_id,
+                    now_ms,
+                );
+                if outcome == Outcome::Accept {
+                    seen_attestations
+                        .record_vote(attestation.data.target.epoch, attestation.attester_index);
+                }
+                outcome
+            }
             "beacon_attestation" => {
                 let attestation =
                     electra::SingleAttestation::from_ssz_bytes(&case.ssz_bytes(&message.message))
@@ -832,6 +932,17 @@ fn run_case(case: &Case) -> Result<(), String> {
                     now_ms,
                 )
             }
+            "proposer_slashing" if case.fork == ForkName::Pq => {
+                let slashing =
+                    pq::ProposerSlashing::from_ssz_bytes(&case.ssz_bytes(&message.message))
+                        .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
+                validate_operation(
+                    &mut seen_operations,
+                    &store,
+                    BeaconOperation::PqProposerSlashing(Box::new(slashing)),
+                    now_ms,
+                )
+            }
             "proposer_slashing" => {
                 let bytes = case.ssz_bytes(&message.message);
                 let slashing = shared::ProposerSlashing::from_ssz_bytes(&bytes)
@@ -843,6 +954,17 @@ fn run_case(case: &Case) -> Result<(), String> {
                     now_ms,
                 )
             }
+            "attester_slashing" if case.fork == ForkName::Pq => {
+                let slashing =
+                    pq::AttesterSlashing::from_ssz_bytes(&case.ssz_bytes(&message.message))
+                        .map_err(|err| format!("decoding {}: {err:?}", message.message))?;
+                validate_operation(
+                    &mut seen_operations,
+                    &store,
+                    BeaconOperation::PqAttesterSlashing(Box::new(slashing)),
+                    now_ms,
+                )
+            }
             "attester_slashing" => {
                 let bytes = case.ssz_bytes(&message.message);
                 let decoding = |err| format!("decoding {}: {err:?}", message.message);
@@ -851,8 +973,7 @@ fn run_case(case: &Case) -> Result<(), String> {
                 let slashing = if case.fork.has_payload_envelopes() {
                     let slashing =
                         gloas::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?;
-                    electra::AttesterSlashing::try_from(&slashing)
-                        .map_err(|err| format!("converting {}: {err:?}", message.message))?
+                    electra::AttesterSlashing::from(&slashing)
                 } else {
                     electra::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?
                 };

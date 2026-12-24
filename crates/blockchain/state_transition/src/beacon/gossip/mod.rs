@@ -34,11 +34,12 @@ pub use sync_committee::{SeenSyncCommitteeMessages, SeenSyncContributions};
 
 use std::num::NonZeroUsize;
 
+use ethlambda_storage::LiveChainAncestor;
 use lru::LruCache;
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::{GENESIS_EPOCH, MAXIMUM_GOSSIP_CLOCK_DISPARITY};
-use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, heze, pq};
+use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint};
 use crate::beacon::fork::ForkName;
 use crate::beacon::fork_choice::{self, PayloadStatusEnum, Store};
 use crate::beacon::helpers::accessors::get_block_root_at_slot;
@@ -47,7 +48,6 @@ use crate::beacon::lean_boundary::lean_fork_unreachable;
 use crate::beacon::precheck::PrecheckError;
 use crate::beacon::preset;
 use crate::beacon::primitives::{Epoch, Root, Slot, ValidatorIndex};
-use crate::beacon::stf::gloas::GloasRequests;
 
 /// A gossip message's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +239,11 @@ pub enum IgnoreReason {
     /// A PQ attestation whose target is before the upgrade, which no block
     /// may include (EIP-8558).
     BeforePqUpgrade,
+    /// An attester slashing on its own (gossip or the Beacon API) while
+    /// EIP-8560 applies at the wall clock's epoch, in gloas or heze: ignored
+    /// before any other rule of the topic, never applied to fork choice,
+    /// never relayed.
+    AttesterSlashingsDisabled,
 }
 
 impl IgnoreReason {
@@ -288,6 +293,7 @@ impl IgnoreReason {
             Self::SyncCommitteeUnavailable => "sync_committee_unavailable",
             Self::UpgradeEpoch => "upgrade_epoch",
             Self::BeforePqUpgrade => "before_pq_upgrade",
+            Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }
 }
@@ -296,9 +302,8 @@ impl IgnoreReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     Decompress,
-    /// The uncompressed payload is larger than its type can encode to: a gloas
-    /// topic's EIP-7688 byte bound, since a progressive type has no limit of
-    /// its own.
+    /// The uncompressed payload is larger than its type can encode to, which a
+    /// gloas topic checks before decompressing it.
     Oversized,
     Decode,
     WrongSubnet,
@@ -357,9 +362,6 @@ pub enum RejectReason {
     InactiveBuilder,
     /// Preferences' dependent block is later than the shuffling's dependent slot.
     DependentRootTooLate,
-    /// A gloas block body (or its parent execution requests) carries more of
-    /// an operation than its limit, or any deposit.
-    OperationLimit,
     /// A gloas bid's `parent_block_root` is not the block's `parent_root`.
     BidParentMismatch,
     /// A gloas block builds on its parent's empty branch, but its bid's
@@ -377,8 +379,6 @@ pub enum RejectReason {
     BlockHashMismatch,
     /// The root of a gloas envelope's execution requests is not its bid's.
     ExecutionRequestsRootMismatch,
-    /// A gloas envelope's payload carries more withdrawals than its limit.
-    TooManyWithdrawals,
     /// A gloas envelope's parent beacon block root is not its block's parent
     /// root (consensus-specs #5821).
     ParentBeaconBlockRootMismatch,
@@ -412,8 +412,16 @@ pub enum RejectReason {
     /// A PQ payload attestation's slot is before the PQ fork.
     PrePqSlot,
     /// A PQ attester slashing carries more signatures than a block can
-    /// (`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`).
+    /// (`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`), or a PQ block's
+    /// attestations or attester slashings carry more in total than it may
+    /// (EIP-8558).
     TooManySignatures,
+    /// An attestation or attester slashing in a PQ block does not carry one
+    /// signature for each attester it names (EIP-8558).
+    WrongSignatureCount,
+    /// A block subject to EIP-8560 (its slot's epoch at or after
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar) whose body carries an attester slashing.
+    AttesterSlashingsDisabled,
 }
 
 impl RejectReason {
@@ -455,7 +463,6 @@ impl RejectReason {
             Self::NotPayloadBuilder => "not_payload_builder",
             Self::InactiveBuilder => "inactive_builder",
             Self::DependentRootTooLate => "dependent_root_too_late",
-            Self::OperationLimit => "operation_limit",
             Self::BidParentMismatch => "bid_parent_mismatch",
             Self::BidNotOnParentHead => "bid_not_on_parent_head",
             Self::DataIndexOutOfRange => "data_index_out_of_range",
@@ -464,7 +471,6 @@ impl RejectReason {
             Self::BuilderIndexMismatch => "builder_index_mismatch",
             Self::BlockHashMismatch => "block_hash_mismatch",
             Self::ExecutionRequestsRootMismatch => "execution_requests_root_mismatch",
-            Self::TooManyWithdrawals => "too_many_withdrawals",
             Self::ParentBeaconBlockRootMismatch => "parent_beacon_block_root_mismatch",
             Self::GasLimitMismatch => "gas_limit_mismatch",
             Self::TooManyTransactions => "too_many_transactions",
@@ -478,6 +484,8 @@ impl RejectReason {
             Self::SubcommitteeIndex => "subcommittee_index",
             Self::PrePqSlot => "pre_pq_slot",
             Self::TooManySignatures => "too_many_signatures",
+            Self::WrongSignatureCount => "wrong_signature_count",
+            Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
         }
     }
 }
@@ -573,63 +581,6 @@ impl SeenBlockColumns {
     }
 }
 
-/// `verify_execution_requests_limits` (`specs/gloas/p2p-interface.md` before
-/// v1.7.0-beta.6). consensus-specs #5642 (v1.7.0-beta.6) dropped this rule: the limits are
-/// now the list types' own, which decoding enforces, so a message off the
-/// wire always passes it. Kept for a value built in memory, which the types
-/// do not bound.
-///
-/// The four lists the specification named: withdrawals, consolidations,
-/// builder deposits and builder exits. Deposit requests are deliberately not
-/// checked: gloas's `DepositRequests` has no limit (`LIMIT = None`), so a
-/// limit here would reject a block that import accepts.
-///
-/// Shared by [`block`] (a block's parent execution requests) and [`envelope`].
-///
-/// Takes gloas's five lists as [`GloasRequests`], which heze's wider
-/// container converts into too; heze's own two lists are bounded by
-/// [`pq_registration_requests_within_limits`].
-pub(crate) fn execution_requests_within_limits(requests: &GloasRequests<'_>) -> bool {
-    requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
-        && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_deposits.len() as u64
-            <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
-        && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
-}
-
-/// Heze's `verify_execution_requests_limits` (`specs/heze/p2p-interface.md`
-/// before v1.7.0-beta.6), the part it added to gloas's: the two post-quantum
-/// registration request lists are within their per-payload limits
-/// (EIP-8483). Redundant with decoding since #5642, like
-/// [`execution_requests_within_limits`].
-pub(crate) fn pq_registration_requests_within_limits(requests: &heze::ExecutionRequests) -> bool {
-    requests.validator_pq_registrations.len() as u64
-        <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_pq_registrations.len() as u64
-            <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
-}
-
-/// PQ's execution request limits: heze's lists and the three PQ adds (two
-/// preregistration request lists and the voluntary exit requests), each
-/// within its per-payload limit. Redundant with decoding, whose list types
-/// carry the same bounds, like [`execution_requests_within_limits`].
-pub(crate) fn pq_requests_within_limits(requests: &pq::ExecutionRequests) -> bool {
-    requests.withdrawals.len() <= preset::MAX_WITHDRAWAL_REQUESTS_PER_PAYLOAD
-        && requests.consolidations.len() <= preset::MAX_CONSOLIDATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_deposits.len() as u64
-            <= preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD
-        && requests.builder_exits.len() as u64 <= preset::MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD
-        && requests.validator_pq_registrations.len() as u64
-            <= preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_pq_registrations.len() as u64
-            <= preset::MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.validator_preregistrations.len() as u64
-            <= preset::MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.builder_preregistrations.len() as u64
-            <= preset::MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD
-        && requests.voluntary_exits.len() as u64 <= preset::MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD
-}
-
 /// The specification's `compute_time_at_slot_ms`: the clock reading at the
 /// start of `slot`.
 pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
@@ -649,11 +600,12 @@ pub(crate) fn slot_start_ms(config: &Config, slot: Slot) -> u64 {
 /// time, which `slot * slot_duration_ms` would overflow for a far-future
 /// slot. The sum is taken in `u128`, so no clock reading overflows it either,
 /// and a reading past slot `u64::MAX` answers `u64::MAX`, which no slot is
-/// after.
+/// after. A slot duration of zero counts as one millisecond rather than
+/// dividing by it.
 fn slot_with_disparity(config: &Config, now_ms: u64) -> Option<Slot> {
     let now_ms = u128::from(now_ms) + u128::from(MAXIMUM_GOSSIP_CLOCK_DISPARITY);
     let since_genesis_ms = now_ms.checked_sub(u128::from(config.genesis_time_ms()))?;
-    let slot = since_genesis_ms / u128::from(config.slot_duration_ms);
+    let slot = since_genesis_ms / u128::from(config.slot_duration_ms.max(1));
     Some(Slot::try_from(slot).unwrap_or(Slot::MAX))
 }
 
@@ -857,11 +809,15 @@ pub(crate) fn finalized_start_slot(store: &Store) -> Slot {
 ///    finality lags past the window: its state still names the stalled
 ///    finalized checkpoint.
 /// 3. Fork choice's block tree ([`finalized_ancestry`]), the specification's
-///    own walk. It scans `LiveChain`, which a stalled finality makes long, so
-///    it runs only for a vote whose state is past the window and whose chain
-///    records a different finalized and justified history than the store's:
-///    a vote on a branch the store finalized past, or one whose state never
-///    caught up with a finalization the store pulled up from another branch.
+///    own walk, down `LiveChain` by point reads from the vote block to the
+///    finalized epoch's start, with its settled verdict cached per
+///    `(finalized checkpoint, block root)`. It runs only for a vote whose
+///    state is past the window and whose chain records a different finalized
+///    and justified history than the store's: a vote on a branch the store
+///    finalized past, or one whose state never caught up with a finalization
+///    the store pulled up from another branch. A stalled finality makes that
+///    walk long, so every vote for one block after the first is answered
+///    from the cache rather than walking again.
 ///
 /// Before this fell through to step 3, step 1 failing was `IGNORE` outright,
 /// so once finality fell a window behind, every vote was dropped: not
@@ -902,32 +858,36 @@ pub(crate) fn vote_descends_from_finalized(
 /// block on the state's own chain, exactly what `get_checkpoint_block` would
 /// walk to. Lighthouse's `is_finalized_checkpoint_or_descendant` reads its
 /// proto-array nodes' copies of these checkpoints the same way before it
-/// walks.
+/// walks. All three are compared whole, epoch and root.
 ///
-/// One exception: until its chain justifies anything, a state carries the
-/// genesis state's placeholder, epoch 0 with a zero root, where the store
-/// holds its anchor's root (`get_forkchoice_store`'s `anchor_checkpoint`).
-/// A store whose finalized epoch is still 0 is still finalized at its anchor
-/// (finality only ever moves to a later epoch, and an anchor in a later
-/// epoch starts the store there), and every state the store holds was built
-/// on that anchor, so the anchor is an ancestor of the block any of them is
-/// the post-state of. That is a network that has never finalized, where this
-/// rule was first seen failing.
+/// One exception: until its chain finalizes anything, a state's finalized
+/// checkpoint is the genesis state's placeholder, epoch 0 with a zero root,
+/// where the store holds its anchor's root (`get_forkchoice_store`'s
+/// `anchor_checkpoint`). A store whose finalized epoch is still 0 is still
+/// finalized at its anchor (finality only ever moves to a later epoch, and an
+/// anchor in a later epoch starts the store there), and every state the
+/// store holds was built on that anchor, so the anchor is an ancestor of the
+/// block any of them is the post-state of. That is a network that has never
+/// finalized, where this rule was first seen failing. The placeholder counts
+/// only as the state's finalized record: a state still finalized at it can
+/// hold it as justified too, never the other way round, so a placeholder in
+/// a justified record beside some other finalized one is a state this
+/// reasoning says nothing about, and it is left to the walk.
 fn state_records_checkpoint(state: &BeaconState, checkpoint: Checkpoint) -> bool {
     let genesis_placeholder = Checkpoint {
         epoch: GENESIS_EPOCH,
         root: Root::ZERO,
     };
+    let finalized = state.finalized_checkpoint();
+    if finalized == genesis_placeholder && checkpoint.epoch == GENESIS_EPOCH {
+        return true;
+    }
     [
-        state.finalized_checkpoint(),
+        finalized,
         state.current_justified_checkpoint(),
         state.previous_justified_checkpoint(),
     ]
-    .into_iter()
-    .any(|recorded| {
-        recorded == checkpoint
-            || (recorded == genesis_placeholder && checkpoint.epoch == GENESIS_EPOCH)
-    })
+    .contains(&checkpoint)
 }
 
 /// Where a block's chain stands relative to the finalized checkpoint.
@@ -948,6 +908,17 @@ pub(crate) enum FinalizedAncestry {
 }
 
 impl FinalizedAncestry {
+    /// What [`Store::settled_finalized_ancestry`] keeps: whether the
+    /// finalized checkpoint is an ancestor, or `None` while that is unknown,
+    /// which is never kept.
+    fn settled(self) -> Option<bool> {
+        match self {
+            Self::Descends => Some(true),
+            Self::Conflicts => Some(false),
+            Self::Unknown => None,
+        }
+    }
+
     /// The verdict this ancestry alone dictates, shared by `block` and
     /// `column`'s `stateful_checks`.
     pub(crate) fn verdict(self) -> Result<(), Outcome> {
@@ -988,26 +959,62 @@ impl FinalizedAncestry {
 ///
 /// If either block has no `BlockHeaders` row there is no slot to compare, so
 /// that is `Unknown` too, and so is a walk that falls off at the finalized
-/// block's own row, which pruning always keeps.
+/// block's own row, which pruning always keeps, and one that meets a row it
+/// cannot trust ([`LiveChainAncestor::Broken`]: unreadable, or a parent not
+/// below its child in slot).
+///
+/// The walk is [`Store::live_chain_ancestor`]: point reads down the parent
+/// links to the finalized epoch's start, never a scan of every `LiveChain`
+/// row, which a stalled finality makes long. Blocks, columns and votes past
+/// their state's `block_roots` window all ask it, many for the same root, so
+/// its settled verdicts (`Descends`, `Conflicts`) are cached per
+/// `(finalized checkpoint, root)` by [`Store::settled_finalized_ancestry`]:
+/// a root asked about again costs a lookup, not a walk. `Unknown` is never
+/// cached, since a row arriving later can settle it. Every `LiveChain`
+/// delete (finality pruning, `fork_choice::invalidate_subtree`) forgets the
+/// cache, so a verdict read through a removed row does not outlive it, and a
+/// finality advance changes the key.
 pub(crate) fn finalized_ancestry(store: &Store, root: Root) -> FinalizedAncestry {
     let finalized = store.beacon_finalized_checkpoint();
-    let index = store.block_index();
+    let settled = store.settled_finalized_ancestry(finalized, root, || {
+        walk_finalized_ancestry(store, finalized, root).settled()
+    });
+    match settled {
+        Some(true) => FinalizedAncestry::Descends,
+        Some(false) => FinalizedAncestry::Conflicts,
+        None => FinalizedAncestry::Unknown,
+    }
+}
+
+/// [`finalized_ancestry`]'s walk, uncached.
+fn walk_finalized_ancestry(store: &Store, finalized: Checkpoint, root: Root) -> FinalizedAncestry {
     let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
-    match fork_choice::get_ancestor_or_missing(&index, root, checkpoint_slot) {
-        Ok(ancestor) if ancestor == finalized.root => FinalizedAncestry::Descends,
-        Ok(_) => FinalizedAncestry::Conflicts,
-        Err(missing) => missing_row_ancestry(store, finalized.root, missing),
+    match store.live_chain_ancestor(root, checkpoint_slot) {
+        LiveChainAncestor::Found(ancestor) if ancestor == finalized.root => {
+            FinalizedAncestry::Descends
+        }
+        LiveChainAncestor::Found(_) => FinalizedAncestry::Conflicts,
+        LiveChainAncestor::Missing {
+            root: missing,
+            slot: Some(missing_slot),
+        } => missing_row_ancestry(store, finalized.root, missing, missing_slot),
+        LiveChainAncestor::Missing { slot: None, .. } | LiveChainAncestor::Broken(_) => {
+            FinalizedAncestry::Unknown
+        }
     }
 }
 
 /// [`finalized_ancestry`]'s verdict for a walk that fell off `LiveChain` at
-/// `missing`. Its two `BlockHeaders` reads each decode a whole block, which
-/// only a walk that has already failed pays for.
-fn missing_row_ancestry(store: &Store, finalized_root: Root, missing: Root) -> FinalizedAncestry {
-    let Some((missing_slot, _)) = store.block_entry(&missing) else {
-        return FinalizedAncestry::Unknown;
-    };
-    let Some((finalized_slot, _)) = store.block_entry(&finalized_root) else {
+/// `missing`, a block at `missing_slot`. Reads the finalized block's slot out
+/// of its block row without decoding it, which only a walk that has already
+/// failed pays for.
+fn missing_row_ancestry(
+    store: &Store,
+    finalized_root: Root,
+    missing: Root,
+    missing_slot: Slot,
+) -> FinalizedAncestry {
+    let Ok(Some(finalized_slot)) = store.stored_block_slot(&finalized_root) else {
         return FinalizedAncestry::Unknown;
     };
     if missing != finalized_root && missing_slot <= finalized_slot {
@@ -1019,8 +1026,14 @@ fn missing_row_ancestry(store: &Store, finalized_root: Root, missing: Root) -> F
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use ethlambda_storage::backend::InMemoryBackend;
+    use ethlambda_storage::{StorageBackend, Table};
+
     use super::test_support::{
-        GENESIS_TIME, PastAFork, empty_block, store, store_finalized_past_a_fork,
+        FINALIZED_EPOCH, GENESIS_TIME, PastAFork, empty_block, store, store_finalized_past_a_fork,
+        store_finalized_past_a_fork_on,
     };
     use super::*;
 
@@ -1432,9 +1445,28 @@ mod tests {
     /// states still carry the genesis placeholder, a zero root.
     #[test]
     fn a_store_never_finalized_past_its_genesis_anchor_takes_the_placeholder() {
+        let store = store_finalized_at_its_genesis_anchor();
+        let state = vote_state_at(past_the_window(0));
+        assert_eq!(state.finalized_checkpoint(), GENESIS_PLACEHOLDER);
+
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            Ok(())
+        );
+    }
+
+    /// What a state that has justified nothing holds in all three records.
+    const GENESIS_PLACEHOLDER: Checkpoint = Checkpoint {
+        epoch: GENESIS_EPOCH,
+        root: Root::ZERO,
+    };
+
+    /// A store of a network that has never finalized: finalized at its
+    /// genesis anchor, epoch 0 under the anchor's own root.
+    fn store_finalized_at_its_genesis_anchor() -> Store {
         let genesis = Root::repeat_byte(0x9e);
-        let store = Store::init_beacon(
-            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new()),
+        Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
             GENESIS_TIME,
             Config::mainnet().with_fork_epoch(ForkName::Fulu, 0),
             genesis,
@@ -1443,20 +1475,198 @@ mod tests {
                 slot: 0,
             },
             0,
-        );
-        let state = vote_state_at(past_the_window(0));
-        assert_eq!(
-            state.finalized_checkpoint(),
-            Checkpoint {
-                epoch: GENESIS_EPOCH,
-                root: Root::ZERO
-            }
-        );
+        )
+    }
 
+    /// A state's finalized, current justified and previous justified records,
+    /// each settable on its own.
+    fn justification_records() -> [fn(&mut BeaconState) -> &mut Checkpoint; 3] {
+        [
+            BeaconState::finalized_checkpoint_mut,
+            BeaconState::current_justified_checkpoint_mut,
+            BeaconState::previous_justified_checkpoint_mut,
+        ]
+    }
+
+    /// Once the store has finalized past genesis, the placeholder in any of a
+    /// vote state's records stands for nothing the store holds: the walk
+    /// decides, and cannot place this vote.
+    #[test]
+    fn a_store_finalized_past_genesis_never_takes_the_placeholder() {
+        let PastAFork { store, .. } = store_finalized_past_a_fork();
+        assert!(store.beacon_finalized_checkpoint().epoch > GENESIS_EPOCH);
+        let elsewhere = Checkpoint {
+            epoch: FINALIZED_EPOCH + 5,
+            root: Root::repeat_byte(0x55),
+        };
+        for placeholder in justification_records() {
+            let mut state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+            for record in justification_records() {
+                *record(&mut state) = elsewhere;
+            }
+            *placeholder(&mut state) = GENESIS_PLACEHOLDER;
+            assert_eq!(
+                vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+                Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+            );
+        }
+    }
+
+    /// The placeholder stands for the genesis anchor only as a state's
+    /// finalized record. In a justified one, beside a finalized record naming
+    /// something else, it says nothing about the anchor, even while the store
+    /// is still finalized there: the walk decides, and cannot place this vote.
+    #[test]
+    fn the_genesis_placeholder_counts_only_as_the_states_finalized_record() {
+        let store = store_finalized_at_its_genesis_anchor();
+        let elsewhere = Checkpoint {
+            epoch: 2,
+            root: Root::repeat_byte(0x55),
+        };
+        let [_, current_justified, previous_justified] = justification_records();
+        for placeholder in [current_justified, previous_justified] {
+            let mut state = vote_state_at(past_the_window(0));
+            for record in justification_records() {
+                *record(&mut state) = elsewhere;
+            }
+            *placeholder(&mut state) = GENESIS_PLACEHOLDER;
+            assert_eq!(
+                vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+                Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+            );
+        }
+    }
+
+    /// A verdict the walk settles is cached, and a late `INVALID` that takes
+    /// the vote block's `LiveChain` row takes the cached verdict with it. The
+    /// gossip check asks through a clone of the store, as p2p's tasks do,
+    /// while the chain actor's invalidation runs on the original.
+    #[test]
+    fn an_invalidated_subtree_takes_back_a_cached_ancestry() {
+        let PastAFork {
+            mut store,
+            descendant,
+            ..
+        } = store_finalized_past_a_fork();
+        let gossip_store = store.clone();
+        let state = vote_state_at(past_the_window(finalized_start_slot(&store)));
+        for _ in 0..2 {
+            assert_eq!(
+                vote_descends_from_finalized(&gossip_store, &state, descendant),
+                Ok(())
+            );
+        }
+
+        assert_eq!(fork_choice::invalidate_subtree(&mut store, descendant), 1);
         assert_eq!(
-            vote_descends_from_finalized(&store, &state, UNPLACEABLE),
+            vote_descends_from_finalized(&gossip_store, &state, descendant),
+            Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
+        );
+    }
+
+    /// Every vote for a block after the first is answered from the cache
+    /// rather than by walking again: with the vote block's `LiveChain` row
+    /// removed behind the store's back, which a walk falls off above the
+    /// finalized block, the cached verdict still answers. A finality advance
+    /// asks afresh under its new checkpoint, even one that prunes nothing,
+    /// and so forgets nothing.
+    #[test]
+    fn a_repeated_vote_is_answered_from_the_cache_until_finality_moves() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let PastAFork {
+            mut store,
+            finalized,
+            descendant,
+            ..
+        } = store_finalized_past_a_fork_on(Arc::clone(&backend));
+        let first = store.beacon_finalized_checkpoint();
+        // Past the window of the next epoch's start too, so that after the
+        // advance below the walk is still what answers.
+        let next_start = compute_start_slot_at_epoch(FINALIZED_EPOCH + 1);
+        let state = vote_state_at(past_the_window(next_start));
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, descendant),
             Ok(())
         );
+
+        // `LiveChain`'s own row layout: the block's slot, big-endian, then
+        // its root, under its parent's root.
+        let slot = store
+            .stored_block_slot(&descendant)
+            .expect("read")
+            .expect("stored");
+        let key = [slot.to_be_bytes().as_slice(), descendant.0.as_slice()].concat();
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .delete_batch(Table::LiveChain, vec![key.clone()])
+            .expect("delete row");
+        batch.commit().expect("commit");
+        assert_eq!(
+            walk_finalized_ancestry(&store, first, descendant),
+            FinalizedAncestry::Unknown,
+            "a walk now falls off at the vote block, above the finalized one"
+        );
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, descendant),
+            Ok(())
+        );
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(Table::LiveChain, vec![(key, finalized.0.to_vec())])
+            .expect("put row back");
+        batch.commit().expect("commit");
+
+        // The chain that finalizes the next epoch has no block between the
+        // finalized block and that epoch's start, so `descendant` is on a
+        // branch it left. Nothing below the finalized block is left to prune.
+        let next = Checkpoint {
+            epoch: FINALIZED_EPOCH + 1,
+            root: finalized,
+        };
+        fork_choice::update_checkpoints(&mut store, next, next);
+        assert_eq!(store.beacon_finalized_checkpoint(), next);
+        assert_eq!(
+            vote_descends_from_finalized(&store, &state, descendant),
+            Err(Outcome::Ignore(IgnoreReason::FinalizedNotAncestor))
+        );
+    }
+
+    /// The store's walk by point reads answers as fork choice's walk over the
+    /// whole index does, from every block of the fixture, a pruned one and
+    /// one never stored, to every slot around the finalized one.
+    #[test]
+    fn the_point_walk_answers_as_the_index_walk() {
+        let PastAFork {
+            store,
+            finalized,
+            descendant,
+            fork_base,
+            fork_tip,
+        } = store_finalized_past_a_fork();
+        let index = store.block_index();
+        let epoch_start = compute_start_slot_at_epoch(FINALIZED_EPOCH);
+        let roots = [
+            Root::ZERO,
+            finalized,
+            descendant,
+            fork_base,
+            fork_tip,
+            UNPLACEABLE,
+        ];
+        for root in roots {
+            for slot in [0, 1, epoch_start - 1, epoch_start, epoch_start + 1] {
+                let by_points = match store.live_chain_ancestor(root, slot) {
+                    LiveChainAncestor::Found(ancestor) => Ok(ancestor),
+                    LiveChainAncestor::Missing { root, .. } => Err(root),
+                    LiveChainAncestor::Broken(at) => panic!("no row here is corrupt: {at:?}"),
+                };
+                assert_eq!(
+                    by_points,
+                    fork_choice::get_ancestor_or_missing(&index, root, slot),
+                    "from {root:?} to slot {slot}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1466,9 +1676,14 @@ mod tests {
         let mut store = store(0);
         let missing = Root::repeat_byte(0x01);
         let tip = Root::repeat_byte(0x02);
-        store
-            .insert_pending_block(missing, empty_block(0, Root::ZERO))
-            .expect("insert pending block");
+        for (root, block) in [
+            (missing, empty_block(0, Root::ZERO)),
+            (tip, empty_block(5, missing)),
+        ] {
+            store
+                .insert_pending_block(root, block)
+                .expect("insert pending block");
+        }
         store.insert_live_chain_entry(5, tip, missing);
 
         assert_eq!(finalized_ancestry(&store, tip), FinalizedAncestry::Unknown);

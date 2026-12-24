@@ -1,0 +1,19 @@
+# Planted bug: a column range answer may list its slots in any order
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..b3fcaaef 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4462,10 +4462,7 @@ fn check_column_range_answer(
+     let mut earlier_blocks = HashSet::new();
+     for (previous, next) in neighbours(sidecars) {
+         let (previous_slot, next_slot) = (previous.slot(), next.slot());
+-        if next_slot < previous_slot {
+-            return Err(format!("slot {next_slot} follows slot {previous_slot}"));
+-        }
+-        if next_slot > previous_slot {
++        if next_slot != previous_slot {
+             if has_gloas {
+                 earlier_blocks.insert(previous.block_root());
+             }
