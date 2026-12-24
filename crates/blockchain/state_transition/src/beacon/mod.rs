@@ -88,6 +88,7 @@ pub mod gloas_block_production;
 pub mod gossip;
 pub mod hash;
 pub mod helpers;
+pub mod history;
 pub mod kzg;
 pub mod light_client;
 pub mod payload_attestation_pool;

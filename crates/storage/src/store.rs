@@ -2767,6 +2767,18 @@ pub struct Store {
     /// from `ethlambda beacon --history`. Off in every constructor, so nothing
     /// deletes blocks unless the node was started to.
     prunes_block_history: bool,
+    /// Held by a prune of block history and by a write of it
+    /// ([`Self::insert_block_history`]), each of which reads the pruned floor
+    /// and then acts on it, on different threads.
+    block_history_lock: Arc<Mutex<()>>,
+}
+
+/// The lowest block of the chain held. See [`Store::oldest_linked_block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldestBlock {
+    pub slot: u64,
+    pub root: H256,
+    pub parent_root: H256,
 }
 
 /// A block's `(slot, parent_root, state_root)`, as [`Store::block_fields`]
@@ -3529,6 +3541,7 @@ impl Store {
             finalized_ancestry: Default::default(),
             enforce_eip_8560: true,
             prunes_block_history: false,
+            block_history_lock: Default::default(),
         }
     }
 
@@ -5549,9 +5562,11 @@ impl Store {
     /// below [`anchor_slot`](Self::anchor_slot) whenever the checkpoint
     /// state's own slot was empty, until
     /// [`prune_block_history_before`](Self::prune_block_history_before) moves
-    /// past it. Nothing writes the index below the anchor block. Read from the
-    /// index rather than cached, so it holds across a resume with no row of
-    /// its own: one seek, since the index is keyed by big-endian slot.
+    /// past it, or a backfill
+    /// ([`insert_block_history`](Self::insert_block_history)) moves it down.
+    /// Read from the index rather than cached, so it holds across a resume
+    /// with no row of its own: one seek, since the index is keyed by
+    /// big-endian slot.
     pub fn earliest_canonical_block_slot(&self) -> Result<Option<u64>, Error> {
         Ok(self.block_floor_and_earliest()?.1)
     }
@@ -9082,6 +9097,7 @@ impl Store {
         if self.chain != Chain::Beacon || !self.api_index_state()?.complete {
             return Ok(None);
         }
+        let _guard = self.block_history_lock.lock().unwrap();
         let floor = self.block_history_pruned_below()?;
         let from = floor.max(GENESIS_SLOT + 1);
         let cutoff = cutoff_slot.min(self.states_pruned_below()?);
@@ -9135,6 +9151,107 @@ impl Store {
         batch.put_batch(Table::Metadata, floor_entries)?;
         batch.commit()?;
         Ok(Some(start..end))
+    }
+
+    /// The lowest block the chain held reaches from `from` without a gap: the
+    /// last ancestor, parent by parent, that is held and that the canonical
+    /// index names. `None` when `from` itself is not.
+    ///
+    /// Not simply the lowest row of the index: a directory given a new
+    /// checkpoint after a long stop holds the chain from before the stop as
+    /// well, with a gap in between.
+    ///
+    /// One small read per block passed over, so on a long history call it off
+    /// the actors.
+    pub fn oldest_linked_block(&self, from: H256) -> Result<Option<OldestBlock>, Error> {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let mut oldest = None;
+        let mut root = from;
+        while let Some((slot, parent_root)) =
+            crate::beacon_api_index::block_link_in(view.as_ref(), &root)?
+        {
+            let older = oldest.is_none_or(|oldest: OldestBlock| slot < oldest.slot);
+            if !older || canonical_root_in(view.as_ref(), slot)? != Some(root) {
+                break;
+            }
+            oldest = Some(OldestBlock {
+                slot,
+                root,
+                parent_root,
+            });
+            root = parent_root;
+        }
+        Ok(oldest)
+    }
+
+    /// Store finalized blocks fetched from below the oldest one held, `above`,
+    /// with their envelopes: `blocks` in slot order, each the parent of the
+    /// next and the last one `above`'s. Returns whether they were stored.
+    ///
+    /// Everything is one batch, so a crash leaves the chain held without a gap
+    /// whichever side of it the write fell. The caller has verified every
+    /// signature; these blocks are history, and get none of what an import
+    /// writes for fork choice (no `LiveChain` row, no state). What marks them
+    /// admitted ([`Self::has_admitted_block`]) is what marks any finalized
+    /// block: their Beacon API rows and the canonical index naming them.
+    ///
+    /// The rows the index had for the slots between are dropped, since a
+    /// branch that lost may have left them there before a gap.
+    ///
+    /// Answers `false`, writing nothing, when `above` is not held any more or
+    /// the blocks reach below the pruned floor: a prune got there first.
+    pub fn insert_block_history(
+        &self,
+        above: H256,
+        blocks: &[(H256, SignedBeaconBlock)],
+        envelopes: &[gloas::SignedExecutionPayloadEnvelope],
+    ) -> Result<bool, Error> {
+        let (Some((_, first)), Some((last_root, _))) = (blocks.first(), blocks.last()) else {
+            return Ok(false);
+        };
+        let _guard = self.block_history_lock.lock().unwrap();
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let floor = pruned_floor_in(view.as_ref(), KEY_BLOCK_HISTORY_PRUNED_BELOW)?;
+        let link = |root: &H256| crate::beacon_api_index::block_link_in(view.as_ref(), root);
+        let above_slot = match link(&above)? {
+            Some((slot, parent_root)) if parent_root == *last_root => slot,
+            _ => return Ok(false),
+        };
+        if first.slot() < floor.max(GENESIS_SLOT + 1) {
+            return Ok(false);
+        }
+        let from = link(&first.parent_root())?.map_or(first.slot(), |(slot, _)| slot + 1);
+        drop(view);
+
+        let mut headers = Vec::with_capacity(blocks.len());
+        let mut canonical = Vec::with_capacity(blocks.len());
+        let mut index = Vec::new();
+        for (root, block) in blocks {
+            headers.push((root.to_ssz(), encode_beacon_block_value(block)));
+            canonical.push((encode_block_root_key(block.slot()), root.to_ssz()));
+            index.extend(crate::beacon_api_index::block_entries(root, block));
+        }
+        let envelopes = envelopes
+            .iter()
+            .map(|envelope| {
+                let message = &envelope.message;
+                let slot = message.payload.slot_number;
+                let key = encode_slot_root_key(slot, &message.beacon_block_root);
+                (key, envelope.to_ssz())
+            })
+            .collect();
+        let mut batch = self.backend.begin_write().map_err(Error::Storage)?;
+        batch.delete_range(
+            Table::BlockRoots,
+            &encode_block_root_key(from),
+            &encode_block_root_key(above_slot),
+        )?;
+        batch.put_batch(Table::BlockHeaders, headers)?;
+        batch.put_batch(Table::BlockRoots, canonical)?;
+        batch.put_batch(Table::Metadata, index)?;
+        batch.put_batch(Table::ExecutionPayloadEnvelopes, envelopes)?;
+        batch.commit()?;
+        Ok(true)
     }
 
     /// Delete every verified sidecar of a slot below `cutoff_slot`, and record
@@ -17712,6 +17829,90 @@ mod tests {
             store.prune_block_history_before(9, 100).unwrap(),
             Some(1..9)
         );
+    }
+
+    /// Block history goes in as one run of the chain: admitted and canonical,
+    /// out of fork choice, and over whatever rows a branch that lost had left
+    /// in between.
+    #[test]
+    fn block_history_joins_the_chain_below_the_oldest_block() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let blocks = {
+            let mut parent = H256::repeat_byte(9);
+            [3, 4, 6, 7].map(|slot| {
+                let block = gloas_test_block(slot, parent);
+                parent = block.message_hash_tree_root();
+                (parent, block)
+            })
+        };
+        let anchor = blocks[3].0;
+        let checkpoint = Checkpoint {
+            root: anchor,
+            slot: 7,
+        };
+        let config = gloas_config_from(0);
+        let mut store = Store::init_beacon(backend, 0, config, anchor, checkpoint, 7);
+        store
+            .insert_signed_block(anchor, blocks[3].1.clone())
+            .unwrap();
+        store.index_beacon_anchor(anchor).unwrap();
+        // The chain from before a long stop: a block at slot 2 that the new
+        // ones do not reach yet, and a stale row at slot 5, empty on this one.
+        let mut batch = store.backend.begin_write().unwrap();
+        let stale = [(5, H256::repeat_byte(5)), (2, H256::repeat_byte(2))]
+            .map(|(slot, root)| (encode_block_root_key(slot), root.to_ssz()));
+        batch.put_batch(Table::BlockRoots, stale.into()).unwrap();
+        batch.commit().unwrap();
+
+        let oldest = |store: &Store| store.oldest_linked_block(anchor).unwrap().unwrap().slot;
+        assert_eq!(oldest(&store), 7, "not the lowest row of the index");
+
+        let live = store.block_index().len();
+        let envelope = {
+            let mut envelope = test_envelope(blocks[2].0);
+            envelope.message.payload.slot_number = 6;
+            envelope
+        };
+        // Not the parent of what is above it: refused.
+        assert!(
+            !store
+                .insert_block_history(anchor, &blocks[..2], &[])
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_block_history(anchor, &blocks[..3], &[envelope])
+                .unwrap()
+        );
+
+        assert_eq!(oldest(&store), 3);
+        for (root, block) in &blocks[..3] {
+            assert!(store.has_admitted_block(root).unwrap());
+            let canonical = store.canonical_root_at_slot(block.slot()).unwrap();
+            assert_eq!(canonical, Some(*root));
+        }
+        assert_eq!(store.canonical_root_at_slot(5).unwrap(), None);
+        assert_eq!(store.block_index().len(), live, "nothing for fork choice");
+        let envelope = store.get_execution_payload_envelope(&blocks[2].0).unwrap();
+        assert!(envelope.is_some());
+    }
+
+    /// A prune that passed the slots first wins: nothing is stored below its
+    /// floor, where no later prune would look.
+    #[test]
+    fn block_history_below_the_pruned_floor_is_not_stored() {
+        let (store, chain, _) = store_with_block_history(Arc::new(InMemoryBackend::new()), 12, 10);
+        let block = store.get_signed_block(&chain[5].1).unwrap().unwrap();
+        assert_eq!(block.slot(), 6);
+        assert!(store.prune_block_history_before(8, 100).unwrap().is_some());
+        let above = chain[7];
+        assert_eq!(above.0, 8);
+        let parent = gloas_test_block(7, chain[5].1);
+        let parent_root = parent.message_hash_tree_root();
+        assert_eq!(parent_root, chain[6].1);
+        let stored = store.insert_block_history(above.1, &[(parent_root, parent)], &[]);
+        assert!(!stored.unwrap());
+        assert!(!store.has_admitted_block(&parent_root).unwrap());
     }
 
     /// A prune floor row that is not an SSZ `u64` (a short or long value) is

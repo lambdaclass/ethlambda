@@ -960,6 +960,15 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
 
+## Data columns are not backfilled
+
+- **Spec:** a node started from a checkpoint MUST backfill the data columns of
+  its custody groups over the last `MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`
+  epochs (fulu `p2p-interface.md`).
+- **ethlambda:** serves the ones it has gathered since its checkpoint, and
+  `Status` says so. Blocks and envelopes are
+  [backfilled](./beacon_wire.md#block-backfill).
+
 ## Range answers with something left out are taken
 
 - **The specification:** fulu `p2p-interface.md`,

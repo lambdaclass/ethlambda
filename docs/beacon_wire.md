@@ -1202,7 +1202,7 @@ below the earliest canonical block this node holds gets
 `RESOURCE_UNAVAILABLE`: no block below it was ever written, or it has been
 [pruned](./data_storage.md#block-history-pruning), and an empty or partial
 answer would read as skipped slots. That is the anchor block until pruning
-passes it. The anchor block can sit below
+passes it or a [backfill](#block-backfill) goes below it. The anchor block can sit below
 `Store::anchor_slot`, the checkpoint state's slot, when the slots between them
 were empty, and a range starting at it is served. The boundary is the lowest
 slot `BlockRoots` names at or above the pruned floor, read back on each request
@@ -1810,11 +1810,11 @@ connected starts nothing.
 
 `Status` is store-derived: head from `Store::beacon_head`, the finalized
 checkpoint from `Store::beacon_finalized_checkpoint`, and
-`earliest_available_slot` from the anchor's own slot rather than
+`earliest_available_slot` from the oldest block held rather than
 `finalized_epoch * SLOTS_PER_EPOCH`, since this node holds the blocks from its
-anchor on, until
-[block history pruning](./data_storage.md#block-history-pruning) passes the
-anchor and the pruned floor takes its place. A start that custodies more groups
+anchor on, or from as far down as a [backfill](#block-backfill) has come, until
+[block history pruning](./data_storage.md#block-history-pruning) passes that and
+the pruned floor takes its place. A start that custodies more groups
 than the data directory held moves it later, to the slot after that start's
 head: the new groups' columns are held
 only from there (see [Validator custody](#validator-custody)), and so does
@@ -1834,6 +1834,65 @@ node runs on one, since its anchor block is written in the batch that seeds
 lighthouse's relevance check exempts a zero
 `finalized_root` from its finalized-root comparison, reading it as "this peer is
 syncing" rather than as a conflicting chain.
+
+### Block backfill
+
+A node started from a checkpoint holds nothing older, while the specification
+asks every node for `compute_min_epochs_for_block_requests()` epochs of blocks,
+and of envelopes from gloas on. `ethlambda beacon` always fetches them
+(`crates/net/p2p/src/beacon/backfill.rs`), downwards from the oldest block held
+to `Config::block_history_cutoff`, the same slot
+[pruning](./data_storage.md#block-history-pruning) works up to.
+
+At the 78 KB per slot our mainnet nodes store, the 33,024 epochs before gloas
+are on the order of 80 GB, and the 14,299 from it on some 36 GB.
+
+One step at a time, with one request in flight:
+
+1. 64 slots of blocks, by range, from a peer whose `Status` names an
+   `earliest_available_slot` at or below them.
+2. Off the actor, the parent links and the proposer signatures. The last block
+   must be the parent of the oldest one held and each other the parent of the
+   next. That is how a block the peer left out is told from an empty slot: a
+   root commits to its parent, so the hole shows as soon as the block above it
+   and the one below are both in hand. Slots answered empty are passed over,
+   and asked again if the block below them does not link. The signatures are
+   verified in one batch, with the keys of the head's state (the validator
+   registry only grows) and the domain of each block's own fork.
+3. From gloas on, the envelopes, by range, of the blocks whose child builds on
+   their payload, which the child's bid says. Each is held to its block and
+   its bid and to its own block hash, and its signature is verified when its
+   key is known (below). What the checks leave out against gossip's are rules
+   that need the block's post-state, all of them on fields the block hash
+   commits to. A batch is not stored until it has every envelope it needs.
+4. Blocks and envelopes in one write
+   ([`Store::insert_block_history`](./data_storage.md#block-history-backfill)).
+   Nothing reaches the chain actor, fork choice or the execution client.
+
+A step starts only while the head is within four slots of the clock and no
+range sync session or by-root lookup is open, three seconds after the last one
+at the soonest. Each peer is asked at most once in ten seconds, and left alone
+for five minutes after an answer that was no use. No peer is penalized. A
+Sepolia node with 40 peers, thirteen of which it had reason to ask, made 6.5
+slots a second; at that rate mainnet's pre-gloas window takes about two days.
+
+**Some signatures cannot be checked.** Gloas gives a departed builder's index
+to a new one, so the key an old envelope was signed with can be gone from every
+recent state (its builder's `deposit_epoch` is then not before the block). As
+the specification has it, such an envelope is held to everything else, then
+stored and served as it came, and counted in
+`lean_beacon_backfilled_total{kind="envelope_signer_unknown"}`. A signature
+whose key is known is always verified.
+
+**An envelope nobody has holds the backfill where it is**, rather than leaving
+a gap: it goes on asking, and says so in the log once a minute.
+
+**Columns are not backfilled.** The column window
+(`MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS`, 4,096 epochs) fills only as the
+chain advances, about 18 days, and until it is whole `Status` names the column
+floor. Peers are therefore not told of the older blocks before then, although a
+by-range request for them is answered as soon as they are stored;
+`data_column_sidecars_by_range` goes on refusing below its own floor.
 
 ## The ENR
 

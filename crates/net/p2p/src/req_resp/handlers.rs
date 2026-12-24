@@ -45,6 +45,7 @@ use super::{
     messages::{ResponseCode, error_message},
 };
 use crate::beacon::BeaconWire;
+use crate::beacon::backfill;
 use crate::beacon::column_checks::{self, ColumnVerdict};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::handler::{self as beacon_handler, StatusVersion};
@@ -387,7 +388,8 @@ async fn handle_outbound_response(
                         kind @ (PendingRequestKind::Root(_)
                         | PendingRequestKind::Range { .. }
                         | PendingRequestKind::EnvelopeRoot(_)
-                        | PendingRequestKind::EnvelopeRange { .. }),
+                        | PendingRequestKind::EnvelopeRange { .. }
+                        | PendingRequestKind::Backfill),
                     ) => {
                         error!(
                             %peer,
@@ -415,6 +417,9 @@ async fn handle_outbound_response(
                 // Removed here, like the other terminal answers: this
                 // response is the whole exchange for the id.
                 match server.outbound_requests.remove(&request_id) {
+                    Some(PendingRequestKind::Backfill) => {
+                        backfill::on_envelopes(server, peer, envelopes, ctx);
+                    }
                     Some(PendingRequestKind::EnvelopeRoot(block_root)) => {
                         handle_envelopes_by_root_response(server, peer, block_root, envelopes, ctx)
                             .await;
@@ -490,6 +495,9 @@ async fn handle_outbound_response(
                 // carries either has the root that was asked for or
                 // the request has failed, on either wire.
                 match server.outbound_requests.remove(&request_id) {
+                    Some(PendingRequestKind::Backfill) => {
+                        backfill::on_blocks(server, peer, blocks, ctx);
+                    }
                     Some(PendingRequestKind::Root(root)) => {
                         handle_blocks_by_root_response(server, blocks, peer, root, request_id, ctx)
                             .await;
@@ -576,6 +584,7 @@ async fn handle_outbound_response(
                 Some(PendingRequestKind::EnvelopeRange { session, .. }) => {
                     release_envelope_gate(server, ctx, session).await;
                 }
+                Some(PendingRequestKind::Backfill) => backfill::on_failure(server, peer, ctx),
                 // An untracked request. A `Status` answered with
                 // an error (`RateLimited`, say) ends a handshake
                 // as surely as a failure does, or the peer would
@@ -665,6 +674,7 @@ async fn handle_outbound_failure(
             );
             release_envelope_gate(server, ctx, session).await;
         }
+        Some(PendingRequestKind::Backfill) => backfill::on_failure(server, peer, ctx),
         // The handshake is the only *tracked* request kind absent
         // here: every other outcome for a `Root`, `Range` or `Columns`
         // id is handled above, so reaching `None` means either the
@@ -5452,6 +5462,7 @@ async fn retire_unanswered(
         PendingRequestKind::EnvelopeRange { session, .. } => {
             release_envelope_gate(server, ctx, session).await;
         }
+        PendingRequestKind::Backfill => backfill::on_failure(server, peer, ctx),
     }
 }
 
@@ -5561,6 +5572,7 @@ pub(crate) mod tests {
             payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
+            backfill: Default::default(),
             range_sync_state: None,
             range_fetched_through: 0,
             beacon_status: None,

@@ -614,6 +614,9 @@ pub(crate) enum PendingRequestKind {
         /// rest of the span; see `ENVELOPE_FOLLOW_UP_WINDOW`.
         follow_ups_until: Instant,
     },
+    /// The one request the block backfill has out, for blocks or for
+    /// envelopes. What it asked for is in [`beacon::backfill::Backfill`].
+    Backfill,
 }
 
 /// Which single-protocol field of [`ReqResp`] an outbound request travels
@@ -1888,6 +1891,7 @@ impl P2P {
             payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
+            backfill: Default::default(),
             range_sync_state: None,
             range_fetched_through,
             beacon_status: None,
@@ -2031,6 +2035,14 @@ impl P2P {
         })
     }
 
+    /// Start fetching the blocks and envelopes older than the ones held. See
+    /// [`beacon::backfill`]. Call it once, on a beacon node.
+    pub fn start_backfill(&self) {
+        let _ = (self.handle.context())
+            .send(p2p_protocol::BackfillBlocks)
+            .inspect_err(|err| warn!(%err, "Could not start the block backfill"));
+    }
+
     pub fn actor_ref(&self) -> &ActorRef<P2PServer> {
         &self.handle
     }
@@ -2137,6 +2149,8 @@ pub struct P2PServer {
     /// ask (`queue_missing_columns` also drops a stale one to replace it).
     pub(crate) pending_column_requests: HashMap<H256, PendingColumnRequest>,
     pub(crate) outbound_requests: HashMap<ReqRespRequestId, PendingRequestKind>,
+    /// Beacon only, and idle until [`P2P::start_backfill`] is called.
+    pub(crate) backfill: beacon::backfill::Backfill,
     pub(crate) range_sync_state: Option<RangeSyncState>,
 
     /// Highest slot a range answer has handed to the chain actor, whether or
@@ -2547,6 +2561,13 @@ pub(crate) trait P2PProtocol: Send + Sync {
     /// [`peer_heads`].
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn refresh_peer_status(&self) -> Result<(), ActorError>;
+    /// Take the block backfill's next step if one is due; see
+    /// [`beacon::backfill::tick`].
+    #[allow(dead_code)] // invoked via send_after, not called directly
+    fn backfill_blocks(&self) -> Result<(), ActorError>;
+    /// A block backfill step's work off the actor is done.
+    #[allow(dead_code)] // sent by the step's own task
+    fn backfill_step_done(&self, done: beacon::backfill::StepDone) -> Result<(), ActorError>;
 }
 
 #[actor(protocol = P2PProtocol)]
@@ -2838,6 +2859,24 @@ impl P2PServer {
             p2p_protocol::RefreshPeerStatus,
         );
         self.refresh_due_peer_statuses().await;
+    }
+
+    #[send_handler]
+    async fn handle_backfill_blocks(
+        &mut self,
+        _msg: p2p_protocol::BackfillBlocks,
+        ctx: &Context<Self>,
+    ) {
+        beacon::backfill::tick(self, ctx).await;
+    }
+
+    #[send_handler]
+    async fn handle_backfill_step_done(
+        &mut self,
+        msg: p2p_protocol::BackfillStepDone,
+        ctx: &Context<Self>,
+    ) {
+        beacon::backfill::on_step_done(self, msg.done, ctx);
     }
 
     /// The deadline of a range batch held back for custody. Scheduled once,
@@ -4980,6 +5019,7 @@ pub(crate) mod test_support {
             payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
             outbound_requests: HashMap::new(),
+            backfill: Default::default(),
             range_sync_state: None,
             range_fetched_through: 0,
             beacon_status: None,

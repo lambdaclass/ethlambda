@@ -42,6 +42,33 @@ static LEAN_PEER_DISCONNECTION_EVENTS_TOTAL: LazyLock<IntCounterVec> = LazyLock:
     .unwrap()
 });
 
+static LEAN_BEACON_BACKFILL_OLDEST_SLOT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!(
+        "lean_beacon_backfill_oldest_slot",
+        "Slot of the oldest block the block backfill has reached"
+    )
+    .unwrap()
+});
+
+static LEAN_BEACON_BACKFILLED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "lean_beacon_backfilled_total",
+        "Objects the block backfill has stored",
+        &["kind"]
+    )
+    .unwrap()
+});
+
+pub(crate) fn set_backfill_oldest_slot(slot: u64) {
+    LEAN_BEACON_BACKFILL_OLDEST_SLOT.set(slot as i64);
+}
+
+pub(crate) fn inc_backfilled(kind: &str, count: u64) {
+    LEAN_BEACON_BACKFILLED_TOTAL
+        .with_label_values(&[kind])
+        .inc_by(count);
+}
+
 // --- Gossip Message Size Histograms ---
 //
 // `compression` label values:

@@ -1090,6 +1090,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         });
     }
 
+    if serves_beacon_api {
+        p2p.start_backfill();
+    }
+
     wait_for_shutdown(RunningNode {
         p2p,
         blockchain,
