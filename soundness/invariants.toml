@@ -2580,8 +2580,7 @@ summary = """
 Gossip traffic in bytes is served by topic kind: the subnets of a family and
 the fork digests of a topic add up under one label out of a fixed set, and a
 topic of no known kind has none. Only topics this node joined are counted, so
-no topic a peer names adds a series, or bytes to one, and the number of topics
-gossipsub keeps counters for is bounded.
+no topic a peer names adds a series, or bytes to one.
 """
 covers = [
     "crates/net/p2p/src/gossipsub/byte_metrics.rs",
