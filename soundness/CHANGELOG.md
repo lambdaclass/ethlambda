@@ -88,9 +88,9 @@ milestone tables below stand as they are. See the README's "EthLib" section.
   as many (`PEER-002` 14 to 16, `DA-003` 25 to 26, `LC-001` and `LC-002` 1
   to 2). A planted patch in `beacon/fork_schedule.rs` (the `eth2` entry skips
   blob-parameter forks) and one in `beacon/das.rs` (the custody walk hashes a
-  big-endian node id) each fail that file's vector test, so there are 291
-  patches with the twelve of `FC-001`: 57 of S0, 92 of S1 (`PEER-002` 11,
-  `DA-003` 18) and 142 of S2. The Rust parser they share and the script read the file alike
+  big-endian node id) each fail that file's vector test, so there are 445
+  patches in all: 75 of S0, 119 of S1 (`PEER-002` 11, `DA-003` 18) and 251 of
+  S2. The Rust parser they share and the script read the file alike
   (lines broken at `\n` alone, a `\r` before it dropped, words separated by
   spaces and tabs alone, any other control character refused, the script
   decoding the bytes with no newline translation) and hold every
@@ -211,15 +211,53 @@ The last full run is of the clean commit
 tree was clean before and after the run. It does not cover the two patches
 planted for the vector tests of `PEER-002` and `DA-003`, nor the glued text and
 further words the scan of Lean text refuses now: "Checks since the full run"
-has what was run for those. That commit's change now sits on `d68f286d`, which
-adds four commits the run did not include: #1169 (the era replay, its docs,
-two workflows and one built-in network file) and #1168 (the release workflow
-and `RELEASE.md`), which change nothing an invariant covers, #1161
-(EIP-8560 and consensus-specs v1.7.1), which adds `FC-001` with its twelve
-patches and changes 21 files that 18 of the 34 other invariants cover, and
-#878 (`ssz-tree`'s write buffers, inner-node hashes and leaves, the epoch
-write-back that uses them, and the era replay's report), which changes no file
-an invariant covers.
+has what was run for those. That commit's change now sits on `33c93fdc`, which
+adds nine commits the run did not include, counted here against the 34
+invariants it ran:
+
+- #1169 (the era replay, its docs, two workflows and one built-in network
+  file), #1168 (the release workflow and `RELEASE.md`) and #878 (`ssz-tree`'s
+  write buffers, inner-node hashes and leaves, the epoch write-back that uses
+  them, and the era replay's report) change no file they cover.
+- #1161 (EIP-8560 and consensus-specs v1.7.1) adds `FC-001` with its twelve
+  patches and changes 21 files that 18 of them cover.
+- #1171 (the removal of the embedded ethrex execution client) changes no file
+  they cover. It drops a clippy pass from `make lint` and moves `soundness/`
+  from `toml` `0.8.23` to `1.1.3`, the parser that reads the registry, the
+  EthLib manifest, the `unsafe` baseline and each crate's `Cargo.toml`.
+- #1175 (the batch for v3.0.0) adds `DA-004`, `EVENT-001`, `STORE-003` and
+  `SYNC-002` with their 50 patches, changes 20 files that 28 of them cover,
+  rewrites six patches of `FC-001`, `NET-004` and `PEER-006` to plant the same
+  bugs in the changed code, and has the drift guard find a registered test by
+  its module.
+- #1170 changes no file: its tree is the one #1175 left. #1196 (`libssz` at
+  `70102bd6`) changes no file they cover, though that crate decides every
+  `hash_tree_root`.
+- #1199 (consensus-specs v1.7.3, dependency updates and the hardening the
+  sections below describe) adds 23 invariants with their 101 patches, takes
+  `FC-001` to 27 tests and 15 patches, changes 40 files that 26 of them cover,
+  and rewrites ten patches of `API-007`, `CFG-001`, `CPU-001`, `DA-003`,
+  `FC-001`, `GOSSIP-001`, `PEER-002` and `STATE-001` to plant the same bugs in
+  the changed code.
+
+#1175 names three EthLib references. `DA-004` rests on
+`isValidDataColumnSidecarsByRootResponse`, which `DA-003` and `NET-004` already
+named, and `SYNC-002` on `processSlot` and `processBlockHeader`; the manifest
+lists all three. It changes no vector, fingerprint or pinned value, and none of
+the seven files outside `soundness/` that this change edits. Near the functions
+the vector tests call, it makes `fork_at_slot` in `light_client.rs` visible to
+the crate, and in `ethlambda-types` it changes `Config::genesis_time_ms`, which
+saturates now, how three sizes in `preset.rs` are written, with the same values,
+and the SSZ code of the shared types.
+
+#1199 names no EthLib reference, so the manifest stays at 75, and it changes no
+vector, fingerprint or pinned value. It changes one of those seven files,
+`discovery/admission.rs`, where a record is refused now when it names no address
+to dial on the kind of network the filter is for. The fork-entry test's filter
+is a private network's and its records name a loopback address, which such a
+network dials, so its answers still turn on the fork entries alone. In
+`ethlambda-types` it adds `ATTESTER_SLASHINGS_DISABLED_EPOCH` to `Config`, which
+none of the functions the vector tests call reads.
 
 `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --full` exited 0 in
 `7371` s: 13 of 13 gates passed, none skipped or not run. It is the first full
@@ -265,7 +303,7 @@ registered tests, all of them run for each of its patches):
 
 #### Checks since the full run
 
-No full run with all 35 invariants and 291 patches is recorded yet.
+No full run with all 62 invariants and 445 patches is recorded yet.
 
 On the clean commit `2a67d72c8325d96d481ffe8a882baf61d7fb035c`, parent
 `5d285785`, on `b79007b0` with 34 invariants and 279 patches:
@@ -330,8 +368,8 @@ the files the script reads):
   so a reference could have named a declaration there. It refuses
   `1.s!"{x}"` and `1.dbg_trace "{x}"`, as 4.31.0, 4.32.2 and 4.35.0 do.
 
-For the refusal of an exponent right after a number's point, added next, on
-`d68f286d`:
+For the refusal of an exponent right after a number's point, added next, with
+#878 below it:
 
 - `cargo test --manifest-path soundness/Cargo.toml` passed 46 of 46 tests (38
   unit, 8 drift guard), and `test_check_ethlib_diff.py` 90 of 90. With the new
@@ -375,6 +413,33 @@ For the refusal of a name right after a `#`, added last, on `44fe639b`:
   doc comment, whose body the comparison does not read as one. The scan as it
   was before missed 2,806, all with a name after a `#`. The comparison is not in
   the repository.
+
+On `33c93fdc`, with 62 invariants, 572 registered tests and 445 patches, on
+macOS, on a clean tree that differs from the tree
+`7adf079789ffa652607569a74d0510357fab8c7d` in this file alone:
+
+- 65 of 65 `soundness/` tests passed (57 unit, 8 drift guard, which finds each
+  of the 445 patches registered once and applying), and 91 of 91 in
+  `test_check_ethlib_diff.py`. `soundness/` fmt and clippy, lockfile parity
+  (`soundness/` shares 14 crates with the root, `fuzz/` 641), the feature
+  graph, roadmap sync (62 invariants), changelog sync (17, 10 and 35 enforced
+  invariants) and the spec refs (35 `spec-ref:` annotations resolve in
+  consensus-specs v1.7.3) pass.
+- Against EthLib at `762332b7`, `check-ethlib` checked 75 references (48
+  definitions, 27 theorems) of 17 invariants in 32 files, and
+  `check_ethlib_diff.py` 127 vectors, with 38 of 38 fingerprints and 15 of 15
+  constants matched and 32 custody vectors replayed.
+- The five EthLib vector tests pass, and the update ranking one under the
+  minimal preset too. So do the 245 registered tests of `ethlambda-p2p` and the
+  84 of `ethlambda-state-transition`, by exact name, and every other test of
+  those two libraries that is not ignored: 1,063 and 951 in all.
+- With the two patches planted for the vector tests applied together by hand,
+  `custody_matches_the_pinned_ethlib_vectors` and
+  `enr_fork_entries_match_the_pinned_ethlib_vectors` fail, and the three other
+  vector tests pass. With both taken out again, all five pass.
+- Of `make lint`, its three checks that are not clippy passes were run, and
+  clippy on those two crates alone. The registered tests of the other crates,
+  the fuzz corpus replay and `planted/run.sh` were not run.
 
 ### Remaining limitations
 
@@ -508,7 +573,7 @@ At `9db0e05d` (tree `e8c4624e`):
   Its test needs the `rocksdb` feature, which this runner does not build with, so
   it is run by `make test-node` and not registered here.
 - `./soundness/verify.sh --full` has not been recorded with all 62 in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ## S2 — envelopes, lagging heads, block answers and nodes without an engine
 
@@ -659,7 +724,7 @@ invariants` and `S2 invariants` tables below.
   `ethlambda-rpc`, `ethlambda-blockchain`, `ethlambda-engine`,
   `ethlambda-types` and `ethlambda` passes too.
 - `./soundness/verify.sh --full` has not been recorded with all 62 in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ### Remaining limitations
 
@@ -707,7 +772,7 @@ all of them: 39 enforced invariants, 14 in S0, 9 in S1 and 16 in S2.
   invariants, and the changelog's tables match the 14, 9 and 16 of S0, S1 and
   S2.
 - `./soundness/verify.sh --full` has not been recorded with all 39 in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ## S1 — combined column requests
 
