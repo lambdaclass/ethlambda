@@ -98,6 +98,7 @@ jobs:
                 fi
                 echo "$candidate is available"
                 echo "image=$candidate" >> "$GITHUB_OUTPUT"
+                echo "${sha:-$GITHUB_SHA}" > "$RUNNER_TEMP/replayed-commit"
                 exit 0
               fi
             done
@@ -112,6 +113,18 @@ jobs:
             echo "$IMAGE not published yet, retrying in 60 s"
             sleep 60
           done
+
+      # Read by ci_slack_notifications.yml, so its card names the commit that
+      # was replayed, which the fallback above can make a later one than the
+      # run's own.
+      - name: Record the replayed commit
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: replayed-commit
+          path: ${{ runner.temp }}/replayed-commit
+          overwrite: true
 
   matrix:
     name: Select eras

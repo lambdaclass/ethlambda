@@ -890,6 +890,27 @@ class RunFallbacks(unittest.TestCase):
         self.assertEqual(filled["head_sha"], SHA)
         self.assertEqual(filled["repository"], {"html_url": REPO_URL})
 
+    def test_a_tested_commit_replaces_the_runs_own_everywhere(self):
+        other = "f" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "commit.json")
+            path.write_text(json.dumps({"sha": other, "commit": {"message": "Later one\n\nBody"}}), encoding="utf-8")
+            run = fsm.with_commit(make_run(event="schedule"), str(path))
+        for payload in (fsm.workflow_failure(run, [], NOW), fsm.workflow_success(run, [], NOW)):
+            text = json.dumps(payload)
+            self.assertIn(other[:7], payload["text"])
+            self.assertNotIn(SHA[:7], text)
+            self.assertNotIn("Fix the thing", text)
+
+    def test_an_unreadable_tested_commit_keeps_the_runs_own(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            path = Path(directory, "commit.json")
+            self.assertEqual(fsm.with_commit(make_run(), str(path)), make_run())
+            for content in ("", "[]", '{"message": "Not Found"}'):
+                path.write_text(content, encoding="utf-8")
+                self.assertEqual(fsm.with_commit(make_run(), str(path)), make_run(), content)
+        self.assertEqual(fsm.with_commit(make_run(), None), make_run())
+
 
 # --- Workflow wiring ---------------------------------------------------------
 
@@ -1235,6 +1256,9 @@ class Wiring(unittest.TestCase):
         text = workflow_text("era_replay.yml")
         self.assertNotIn("publish_slack.sh", text)
         self.assertNotIn("SLACK", text)
+        # The artifact its card's commit comes from.
+        self.assertIn("name: replayed-commit\n", text)
+        self.assertIn("-n replayed-commit ", self.central())
 
     def test_daily_ci_posts_manual_runs_to_the_test_channel_only(self):
         text = workflow_text("daily_ci.yml")

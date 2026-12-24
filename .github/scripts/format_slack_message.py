@@ -402,6 +402,23 @@ def with_fallbacks(
     return run
 
 
+def with_commit(run: dict, path: str | None) -> dict:
+    """The run, naming the commit object in `path` instead of its own: for a
+    workflow that tested another commit than the one it was started for."""
+    if path is None:
+        return run
+    try:
+        commit = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        warn(f"cannot read the commit from {path} ({error}); the card names the run's own")
+        return run
+    sha = as_dict(commit).get("sha")
+    if not sha:
+        warn(f"{path} does not hold a commit object; the card names the run's own")
+        return run
+    return {**run, "head_sha": sha, "head_commit": as_dict(as_dict(commit).get("commit"))}
+
+
 def describe_trigger(run: dict) -> str:
     event = run.get("event") or "unknown"
     branch = run.get("head_branch") or ""
@@ -895,6 +912,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         sub = kinds.add_parser(name)
         sub.add_argument("--run", help="run object (gh api .../actions/runs/<id>); may be missing")
         sub.add_argument("--jobs", help="jobs of the attempt (gh api --paginate .../jobs --jq '.jobs[]'); may be missing")
+        sub.add_argument("--commit", help="commit object (gh api .../commits/<sha>) to name instead of the run's own")
         sub.add_argument("--workflow", "--workflow-name", dest="workflow", help="workflow name, default the run's")
         sub.add_argument("--trigger", help="trigger text, default derived from the run")
         # What the calling workflow knows without the API, used where the run
@@ -945,11 +963,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def run_from_args(args: argparse.Namespace) -> dict:
-    return with_fallbacks(
+    run = with_fallbacks(
         load_run(args.run),
         event=args.event, branch=args.branch, sha=args.sha,
         repository=args.repository, server_url=args.server_url, run_url=args.run_url,
     )
+    return with_commit(run, args.commit)
 
 
 def build(args: argparse.Namespace, now: datetime) -> dict:

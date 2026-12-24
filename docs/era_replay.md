@@ -108,7 +108,7 @@ the first fulu era, and `561+562` is the same for gloas (epoch 143616). Sepolia
 1379 and 1380 are not chained, see Known limits.
 
 Each job uploads its `report.json`. A scheduled run's result goes to Slack through
-`ci_slack_notifications.yml`: a failure lists the commit, each failing entry
+`ci_slack_notifications.yml`: a failure lists the commit that was replayed, each failing entry
 with the step it failed at, and the run URL. Manual dispatch takes an `image` and
 an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.

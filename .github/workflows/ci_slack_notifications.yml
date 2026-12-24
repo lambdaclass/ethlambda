@@ -134,6 +134,30 @@ jobs:
             rm -f "$RUNNER_TEMP/jobs.jsonl"
           fi
 
+      # An era replay can test a later commit than the run's own, when that one
+      # never got an image. Without the artifact (no image at all, say) the
+      # card names the run's commit.
+      - name: Look up the commit an era replay tested
+        if: github.event.workflow_run.name == 'Era replay'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          sha=""
+          if gh run download "$RUN_ID" -R "$REPOSITORY" -n replayed-commit -D "$RUNNER_TEMP/replayed"; then
+            sha=$(cat "$RUNNER_TEMP/replayed/replayed-commit")
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::warning::run $RUN_ID recorded no replayed commit; the card names the run's own"
+            exit 0
+          fi
+          if ! gh api "repos/$REPOSITORY/commits/$sha" > "$RUNNER_TEMP/commit.json"; then
+            echo "::warning::could not look up commit $sha; the card names the run's own"
+            rm -f "$RUNNER_TEMP/commit.json"
+          fi
+
       - name: Build the Slack message
         env:
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
@@ -147,8 +171,12 @@ jobs:
           if [ -f "$RUNNER_TEMP/jobs.jsonl" ]; then
             jobs=(--jobs "$RUNNER_TEMP/jobs.jsonl")
           fi
+          commit=()
+          if [ -f "$RUNNER_TEMP/commit.json" ]; then
+            commit=(--commit "$RUNNER_TEMP/commit.json")
+          fi
           python3 .github/scripts/format_slack_message.py "$kind" \
-            --run "$RUNNER_TEMP/run.json" "${jobs[@]}" --output "$RUNNER_TEMP/slack.json"
+            --run "$RUNNER_TEMP/run.json" "${jobs[@]}" "${commit[@]}" --output "$RUNNER_TEMP/slack.json"
 
       # Each secret in its own variable, and the one to post to chosen by
       # name: publish_slack.sh reads only that one, so a missing secret fails
