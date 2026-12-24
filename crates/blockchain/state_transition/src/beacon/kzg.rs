@@ -43,36 +43,55 @@ pub type CellsPerExtBlob = [c_kzg::Cell; c_kzg::CELLS_PER_EXT_BLOB];
 /// A proof for each cell of an extended blob.
 type ProofsPerExtBlob = [KzgProof; c_kzg::CELLS_PER_EXT_BLOB];
 
-/// The Ethereum mainnet trusted setup, parsed once.
+/// The Ethereum mainnet trusted setup, parsed once, without the tables that
+/// speed up cell proofs: what every function here uses but the two on
+/// [`KZG_SETTINGS_WITH_TABLES`].
 ///
 /// The setup is four thousand G1 points in both monomial and Lagrange form
 /// plus sixty-five G2 points, embedded in the `c-kzg` binary by the
-/// `ethereum_kzg_settings` feature. Parsing that is not free, and every
-/// function in this module needs the result, so a per-call load would repeat
-/// the parse on every gossiped blob and every block. `LazyLock` runs it
-/// exactly once, on first use; every later call reuses the same settings.
-/// c-kzg's own `ethereum_kzg_settings` helper happens to cache internally as
-/// well, but wrapping it here keeps that behavior a property of this module's
-/// code rather than an implementation detail of c-kzg's that this module would
+/// `ethereum_kzg_settings` feature, and parsing it takes seconds of CPU.
+/// `LazyLock` does it once, on first use or in [`load_settings`]. c-kzg's own
+/// `ethereum_kzg_settings` helper happens to cache internally as well, but
+/// wrapping it here keeps that behavior a property of this module's code
+/// rather than an implementation detail of c-kzg's that this module would
 /// otherwise be relying on implicitly.
-///
-/// The precompute argument (0-15) trades memory and load time for faster
-/// cell proofs. Per c-kzg's own documentation it only affects
-/// [`compute_cells_and_kzg_proofs`] and [`recover_cells_and_kzg_proofs`],
-/// which switch from Pippenger's algorithm to a fixed-base multi-scalar
-/// multiplication over precomputed tables; verification and commitments are
-/// unchanged. Both are on a supernode's path: recovery rebuilds every missing
-/// column of a block once half of them arrived, and the proofs of a
-/// proposer's blobs are computed the same way. 8 is the value c-kzg
-/// recommends for applications that call them: its README measures (Apple
-/// M1) 96 MiB of tables, a load of 2.26 s rather than 1.69 s at 0, paid once
-/// per process on first use, and 181 ms per proof computation rather than
-/// 311 ms.
 static KZG_SETTINGS: LazyLock<&'static c_kzg::KzgSettings> =
+    LazyLock::new(|| c_kzg::ethereum_kzg_settings(0));
+
+/// The same setup with c-kzg's precomputed tables, for
+/// [`compute_cells_and_kzg_proofs`] and [`recover_cells_and_kzg_proofs`] only.
+///
+/// The precompute argument (0-15) trades memory and load time for faster cell
+/// proofs: those two functions switch from Pippenger's algorithm to a
+/// fixed-base multi-scalar multiplication over the tables. Per c-kzg's own
+/// documentation it changes nothing else, so a node that only verifies must
+/// not pay for them. 8 is a value c-kzg recommends for applications that call
+/// the two: its README measures (Apple M1) 96 MiB of tables, a load of 2.26 s
+/// rather than 1.69 s at 0, and 181 ms per proof computation rather than
+/// 311 ms.
+///
+/// A second full setup rather than tables added to [`KZG_SETTINGS`], since
+/// c-kzg only builds them while loading one: a process that uses both holds
+/// the points twice, about 3 MiB more.
+static KZG_SETTINGS_WITH_TABLES: LazyLock<&'static c_kzg::KzgSettings> =
     LazyLock::new(|| c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE));
 
-/// The precompute value [`KZG_SETTINGS`] is loaded with; see there.
+/// The precompute value [`KZG_SETTINGS_WITH_TABLES`] is loaded with; see
+/// there.
 const KZG_PRECOMPUTE: u64 = 8;
+
+/// Load the setup every KZG check uses now rather than on the first one.
+/// Blocks for as long as the load takes.
+pub fn load_settings() {
+    LazyLock::force(&KZG_SETTINGS);
+}
+
+/// Load the setup [`compute_cells_and_kzg_proofs`] and
+/// [`recover_cells_and_kzg_proofs`] use now, for a node that will rebuild
+/// columns. Blocks for as long as the load takes.
+pub fn load_settings_with_tables() {
+    LazyLock::force(&KZG_SETTINGS_WITH_TABLES);
+}
 
 /// Scalar field modulus of BLS12-381: the deneb spec's `BLS_MODULUS`, copied
 /// verbatim from its constants table.
@@ -259,7 +278,7 @@ pub fn compute_cells_and_kzg_proofs(
     blob: &[u8],
 ) -> Result<(Box<CellsPerExtBlob>, Box<ProofsPerExtBlob>)> {
     let blob = to_blob(blob)?;
-    let (cells, proofs) = KZG_SETTINGS
+    let (cells, proofs) = KZG_SETTINGS_WITH_TABLES
         .compute_cells_and_kzg_proofs(&blob)
         .map_err(|_| Error::SpecAssert("blob is the evaluation of a valid polynomial"))?;
     Ok((cells, proofs_from_c_kzg(proofs)))
@@ -276,7 +295,7 @@ pub fn recover_cells_and_kzg_proofs(
     cell_indices: &[u64],
     cells: &[c_kzg::Cell],
 ) -> Result<(Box<CellsPerExtBlob>, Box<ProofsPerExtBlob>)> {
-    let (cells, proofs) = KZG_SETTINGS
+    let (cells, proofs) = KZG_SETTINGS_WITH_TABLES
         .recover_cells_and_kzg_proofs(cell_indices, cells)
         .map_err(|_| Error::SpecAssert("cell_indices and cells recover a valid extended blob"))?;
     Ok((cells, proofs_from_c_kzg(proofs)))
