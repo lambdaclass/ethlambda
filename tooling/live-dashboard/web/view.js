@@ -33,11 +33,14 @@ export function fmtMs(ms) {
   return `${(ms * 1e6).toFixed(0)}ns`;
 }
 
-export function fmtBytesRate(v) {
+export function fmtBytes(v) {
   if (none(v)) return DOT;
-  if (v >= 1e6) return `${(v / 1e6).toFixed(1)} MB/s`;
-  return `${(v / 1e3).toFixed(v < 1e4 ? 1 : 0)} kB/s`;
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)} GB`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(1)} MB`;
+  return `${(v / 1e3).toFixed(v > 0 && v < 1e4 ? 1 : 0)} kB`;
 }
+
+export const fmtBytesRate = (v) => (none(v) ? DOT : `${fmtBytes(v)}/s`);
 
 export const fmtGb = (v) => (none(v) ? DOT : `${(v / 1e9).toFixed(v < 1e10 ? 2 : 0)} GB`);
 

@@ -78,6 +78,11 @@ export class State {
     return [...this.columns.keys()].filter((key) => key.startsWith(prefix));
   }
 
+  /** Whether the node counts gossip in bytes; every build counts messages. */
+  hasBytes() {
+    return this.keys('bytes_in:').length > 0;
+  }
+
   /** Index of the first sample no older than `t`. */
   indexAt(t) {
     let i = this.ts.length;

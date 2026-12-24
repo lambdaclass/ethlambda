@@ -17,8 +17,9 @@ const TILES = {
 };
 export const LAYOUT = new Layout('ethlambda-live.silver-layout.v1', TILES);
 
-export const READING = `<div class="meta">The two are built differently, so a box on one side has no exact twin on the other: ethlambda splits out Checks and Fork choice, Silver does both in BeaconState, data column checks aside. Its messages also include request/response and peer upkeep, which ethlambda's do not.</div>
-  <div class="meta">ethlambda's times are means and its arrows count messages; Silver's times are medians and its arrows count bytes. A message Silver sends to several tiles counts once per tile.</div>`;
+/** How to read the two side by side; `bytes`: whether ethlambda counts them. */
+export const reading = (bytes) => `<div class="meta">The two are built differently, so a box on one side has no exact twin on the other: ethlambda splits out Checks and Fork choice, Silver does both in BeaconState, data column checks aside. Its messages also include request/response and peer upkeep, which ethlambda's do not.</div>
+  <div class="meta">ethlambda's times are means, Silver's are medians. The arrows on the left are ${bytes ? "ethlambda's gossip in bytes, and all of Silver's p2p traffic in bytes" : "ethlambda's gossip in messages, but all of Silver's p2p traffic in bytes"}. A message Silver sends to several tiles counts once per tile.</div>`;
 
 const P2P = { recv: ['p2p in', 0], sent: ['p2p out', 1] };
 const id = (name) => `silver:${name}`;

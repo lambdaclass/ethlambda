@@ -3,7 +3,7 @@
 
 import { headTable } from './compare.js';
 import { diagram } from './flow.js';
-import { swatch, topicName, trafficChart } from './gossip_traffic.js';
+import { dirName, swatch, topicName, trafficChart, unitOf } from './gossip_traffic.js';
 import { attestations, clientLegend } from './slot_charts.js';
 import { colour, escape, fmtMs, fmtSecs, int, percentile } from './view.js';
 
@@ -29,12 +29,13 @@ function headLine(state) {
 }
 
 function trafficCard(state, specs) {
+  const unit = unitOf(state);
   let legend = '';
   const cells = ['recv', 'relayed'].map((dir) => {
-    const { spec, topics } = trafficChart(state, dir);
+    const { spec, topics } = trafficChart(state, dir, unit);
     specs.set(`home-${dir}`, { ...spec, height: TRAFFIC_HEIGHT, cornerLabels: null });
     legend ||= topics.map(({ topic, colour: c }) => `<span>${swatch(c)}${escape(topicName(topic))}</span>`).join('');
-    return `<div><p class="meta">${dir}</p><div class="chart" data-chart="home-${dir}"></div></div>`;
+    return `<div><p class="meta">${dirName(unit, dir)}</p><div class="chart" data-chart="home-${dir}"></div></div>`;
   });
   return `<div class="home-card home-rows" data-goto="gossip" data-goto-view="traffic"><div class="home-pair">${cells.join('')}</div><div class="home-legend">${legend}</div></div>`;
 }
@@ -47,6 +48,6 @@ export function render(state, _ui, specs) {
     <h2>block import <span class="meta">arrival → imported</span></h2>${importTable(state)}
     ${against}
     <div class="home-card home-rows" data-goto="${state.meta.compare ? 'compare' : 'slots'}"><h3>${votes}</h3><div class="chart" data-chart="home-votes"></div>${clientLegend(state)}</div>
-    <h2>gossip traffic <span class="meta">messages per 100 ms</span></h2>${trafficCard(state, specs)}
+    <h2>gossip traffic <span class="meta">${unitOf(state)} per 100 ms</span></h2>${trafficCard(state, specs)}
     <h2>data flow</h2><div class="home-card home-rows flow" data-goto="flow">${diagram(state)}</div>`;
 }

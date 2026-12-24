@@ -24,6 +24,17 @@ const TOPICS: &str = "block_gossip,block,head,data_column_sidecar,chain_reorg";
 /// What the browsers draw from: counts (`_n`), and seconds spent (`_s`).
 const RELAYED: &[Relayed] = &[
     Relayed("lean_beacon_gossip_messages_total", &["topic"], "msgs"),
+    // Gossipsub's own counts, which not every build exports.
+    Relayed(
+        "gossipsub_topic_msg_recv_bytes_unfiltered_total",
+        &["topic"],
+        "bytes_in",
+    ),
+    Relayed(
+        "gossipsub_topic_msg_sent_bytes_total",
+        &["topic"],
+        "bytes_out",
+    ),
     Relayed(
         "lean_beacon_gossip_validation_total",
         &["kind", "outcome", "reason"],

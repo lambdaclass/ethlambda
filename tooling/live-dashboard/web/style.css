@@ -79,6 +79,7 @@ td.bar { width: 40%; min-width: 120px; }
   font: inherit; color: var(--muted); background: var(--panel); cursor: pointer;
   border: 1px solid var(--line); border-radius: 4px; padding: 2px 10px;
 }
+.tab-row { display: flex; gap: 4px 24px; flex-wrap: wrap; }
 .subtabs button.active { color: var(--fg); border-color: var(--accent); }
 .subtabs button.stale { text-decoration: line-through; }
 table.dense th, table.dense td { padding: 2px 6px; }
@@ -251,7 +252,7 @@ a:focus-visible, button:focus-visible { outline: 1px solid var(--accent); outlin
 /* Scrollbars and form controls follow the theme. */
 :root { color-scheme: dark; }
 :root[data-theme="light"] { color-scheme: light; }
-.gossip-traffic { grid-template-columns: minmax(220px, 350px) minmax(0, 1fr); }
+.gossip-traffic { grid-template-columns: minmax(220px, 400px) minmax(0, 1fr); }
 table.apply-big td { font-variant-numeric: tabular-nums; }
 .duo { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); margin-bottom: 18px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 6px 10px 8px; min-width: 0; }

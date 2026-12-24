@@ -8,7 +8,7 @@ import {
 } from './flow_layout.js';
 import * as silver from './flow_silver.js';
 import { TOPICS } from './gossip_traffic.js';
-import { colour, escape, fmtMs, fmtRate } from './view.js';
+import { colour, escape, fmtBytesRate, fmtMs, fmtRate } from './view.js';
 
 /** A hexagon: every straight tile-to-tile line clears every other box. */
 const TILES = {
@@ -91,9 +91,10 @@ const P2P = {
 };
 
 export function diagram(state, ui = {}) {
-  const arrows = Object.entries(P2P).map(([dir, { label, keys, about }]) => {
+  const { arrows: sides, fmt } = p2p(state);
+  const arrows = Object.entries(sides).map(([dir, { label, keys, about }]) => {
     const rate = total(state, keys(state));
-    return { dir, id: `p2p:${dir}`, label, title: about, rate, value: fmtRate(rate) };
+    return { dir, id: `p2p:${dir}`, label, title: about, rate, value: fmt(rate) };
   });
   return svg({ flow: 'own', tiles: TILES, net: 'network', ...edges(state, ui), arrows, notes: notes(state), selected: ui.selected });
 }
@@ -102,7 +103,8 @@ const UNSELECTED = '<div class="flow-side flow-unselected">select a spot or arro
 
 /** What is selected, over everything the browser has kept. */
 function detail(state, ui, specs) {
-  const dir = ui.selected?.startsWith('p2p:') ? P2P[ui.selected.slice(4)] : null;
+  const gossip = p2p(state);
+  const dir = ui.selected?.startsWith('p2p:') ? gossip.arrows[ui.selected.slice(4)] : null;
   const queue = QUEUES.find((q) => q.id === ui.selected);
   if (!dir && !queue) return state.meta.compare?.telemetry ? silver.detail(state, ui, specs) : UNSELECTED;
   const [ts, count] = state.buckets(dir ? dir.keys(state) : queue.count);
@@ -114,9 +116,23 @@ function detail(state, ui, specs) {
   for (const [key, title, t] of [['flow-wait', 'queue wait, mean', queue?.wait], ['flow-work', 'handler time, mean', queue?.work]]) {
     if (t) chart(key, `${title} per 1 s bucket`, 'mean', state.meanBuckets(...t), fmtMs);
   }
-  chart('flow-count', 'messages per second, 1 s buckets', 'msgs/s', count, fmtRate);
+  if (dir) chart('flow-count', 'per second, 1 s buckets', gossip.unit, count, gossip.fmt);
+  else chart('flow-count', 'messages per second, 1 s buckets', 'msgs/s', count, fmtRate);
   const title = dir ? dir.label : `${TILES[queue.from].label} → ${TILES[queue.to].label}: ${queue.name}`;
   return `<div class="flow-side">${detailPanel(escape(title), `<div class="flow-charts">${slots.join('')}</div>`)}</div>`;
+}
+
+/** The arrows' numbers: bytes where the node counts them. */
+function p2p(state) {
+  if (!state.hasBytes()) return { arrows: P2P, unit: 'msgs/s', fmt: fmtRate };
+  return {
+    unit: 'bytes/s',
+    fmt: fmtBytesRate,
+    arrows: {
+      recv: { label: 'gossip in', keys: () => state.keys('bytes_in:'), about: 'Gossip received in the last second, repeated copies included' },
+      sent: { label: 'gossip out', keys: () => state.keys('bytes_out:'), about: 'Gossip sent in the last second, once per peer' },
+    },
+  };
 }
 
 /** Both clients' diagrams, on the same scales. */
@@ -138,7 +154,7 @@ export function render(state, ui, specs) {
       <div><span class="meta">spot colour: the receiver's time per message</span> <span class="ramp">100ns ${colourRamp()} 300ms</span> <span class="meta">grey: nothing this second · hover a spot for its name, click for its history · hover a line to split it · drag a box to move it</span></div>
       <div><span class="meta">line width and orange shade: messages/s · spot size: its own messages/s</span> ${widths}</div>
       <div class="meta">Counted by the node over the last second. Votes on attestation subnets stop at Checks: once verified they are relayed, not imported.</div>
-      ${both ? silver.READING : ''}
+      ${both ? silver.reading(state.hasBytes()) : ''}
     </div></section>${reset}`;
 }
 
