@@ -31,7 +31,7 @@ use ethlambda_types::beacon::containers::electra::AttesterSlashing;
 use ethlambda_types::beacon::containers::shared::{ProposerSlashing, SignedVoluntaryExit};
 use ethlambda_types::beacon::operation::BeaconOperation;
 
-use super::{IgnoreReason, Outcome, RejectReason, is_future_epoch};
+use super::{IgnoreReason, Outcome, RejectReason, is_future_epoch, slot_with_disparity};
 use crate::beacon::ForkName;
 use crate::beacon::bls;
 use crate::beacon::config::Config;

@@ -51,7 +51,7 @@ use std::collections::{HashMap, VecDeque};
 
 use ethlambda_engine::EngineError;
 use ethlambda_engine::types::PayloadStatusValue;
-use ethlambda_network_api::FetchRequest;
+use ethlambda_network_api::{EnvelopeColumns, FetchRequest};
 use ethlambda_state_transition::beacon::execution_block_hash::compute_execution_block_hash;
 use ethlambda_state_transition::beacon::fork_choice::{
     self, PayloadStatus, PayloadStatusEnum, PayloadValidity,
@@ -166,6 +166,9 @@ pub(crate) struct HeldEnvelope {
     /// at arrival rather than at redrive, and which it is recorded as seen at
     /// ([`BlockChainServer::record_envelope_seen`]).
     event_ms: u64,
+    /// Whether this node published the envelope's columns itself and is
+    /// handing them over too, so a hold need not ask anyone for them.
+    columns: EnvelopeColumns,
 }
 
 impl HeldEnvelope {
@@ -181,6 +184,7 @@ impl HeldEnvelope {
             envelope,
             slot,
             event_ms,
+            columns: EnvelopeColumns::NotHeld,
         }
     }
 }
@@ -333,16 +337,32 @@ fn envelope_matches_bid(
 impl BlockChainServer {
     /// Take an envelope: verify it now, or hold it until what it waits on
     /// arrives. Callers may hand over envelopes nothing has checked (a
-    /// checkpoint source's, for one); the actor verifies them itself. The
-    /// caller then settles the queues.
+    /// checkpoint source's, for one); the actor verifies them itself. `columns`
+    /// is where its data columns will come from. The caller then settles the
+    /// queues.
+    pub(crate) async fn receive_envelope_with(
+        &mut self,
+        envelope: impl Into<SignedExecutionPayloadEnvelope>,
+        event_ms: u64,
+        columns: EnvelopeColumns,
+    ) {
+        let config = self.store.config();
+        let arrival_slot = fork_choice::get_current_slot(&self.store, &config);
+        let held = HeldEnvelope {
+            columns,
+            ..HeldEnvelope::new(envelope, arrival_slot, event_ms)
+        };
+        self.apply_or_hold_envelope(held).await;
+    }
+
+    /// [`Self::receive_envelope_with`] for an envelope from someone else.
+    #[cfg(test)]
     pub(crate) async fn receive_envelope(
         &mut self,
         envelope: impl Into<SignedExecutionPayloadEnvelope>,
         event_ms: u64,
     ) {
-        let config = self.store.config();
-        let arrival_slot = fork_choice::get_current_slot(&self.store, &config);
-        self.apply_or_hold_envelope(HeldEnvelope::new(envelope, arrival_slot, event_ms))
+        self.receive_envelope_with(envelope, event_ms, EnvelopeColumns::NotHeld)
             .await;
     }
 
@@ -442,12 +462,8 @@ impl BlockChainServer {
         if let Some(missing) =
             missing_columns_for_envelope(commitment_count, &self.custody_columns, present)
         {
-            let first_hold = !self.envelopes.awaiting_columns.contains_key(&root);
             let commitments = bid.blob_kzg_commitments.to_vec();
-            self.hold_envelope_awaiting_columns(root, &block, held, missing);
-            if first_hold && self.envelopes.awaiting_columns.contains_key(&root) {
-                self.ask_execution_client_for_columns(root, slot, commitments);
-            }
+            self.hold_envelope_awaiting_columns(root, &block, held, missing, commitments);
             return false;
         }
 
@@ -824,12 +840,17 @@ impl BlockChainServer {
     /// is checked first, and a parked envelope counts as seen
     /// ([`Self::record_envelope_seen`]) from then on: the columns are the
     /// committee's `blob_data_available`, not its `payload_present`.
+    ///
+    /// The `missing` columns are looked for from peers, and from the execution
+    /// client by the bid's `commitments`. An envelope this node published with
+    /// its columns is only held, see [`EnvelopeColumns::HandedOver`].
     fn hold_envelope_awaiting_columns(
         &mut self,
         root: H256,
         block: &SignedBeaconBlock,
         mut held: HeldEnvelope,
         missing: Vec<u64>,
+        commitments: Vec<KzgCommitment>,
     ) {
         let slot = block.slot();
         held.slot = slot;
@@ -859,9 +880,18 @@ impl BlockChainServer {
             "Holding an envelope: its sampled columns have not all arrived yet"
         );
         self.record_envelope_seen(block, &held);
+        // This node's own columns are on their way through the chain checks:
+        // the execution client's copies would be the same 128 columns built,
+        // proven and published a second time. Should they not arrive after
+        // all, `redrive_envelopes_awaiting_columns` asks peers for them at the
+        // next slot like any other's.
+        let look_for_columns = held.columns == EnvelopeColumns::NotHeld;
         self.envelopes.awaiting_columns.insert(root, held);
-        if !missing.is_empty() {
-            self.request_missing_columns(root, missing);
+        if look_for_columns {
+            if !missing.is_empty() {
+                self.request_missing_columns(root, missing);
+            }
+            self.ask_execution_client_for_columns(root, slot, commitments);
         }
         self.publish_envelope_queues();
     }
@@ -1842,6 +1872,7 @@ pub(crate) mod tests {
             &block,
             HeldEnvelope::new(forged, 1, 0),
             vec![],
+            vec![],
         );
         assert!(server.envelopes.awaiting_columns.is_empty());
 
@@ -1849,6 +1880,7 @@ pub(crate) mod tests {
             root(PARENT),
             &block,
             HeldEnvelope::new(honest.clone(), 1, 0),
+            vec![],
             vec![],
         );
         assert_eq!(
@@ -1920,6 +1952,7 @@ pub(crate) mod tests {
             &block,
             HeldEnvelope::new(case.envelope(PARENT_ENVELOPE), 1, arrival),
             vec![3],
+            vec![],
         );
 
         assert!(
@@ -1968,6 +2001,7 @@ pub(crate) mod tests {
             &block,
             HeldEnvelope::new(case.envelope(PARENT_ENVELOPE), 1, arrival),
             vec![],
+            vec![],
         );
 
         assert!(
@@ -2001,6 +2035,7 @@ pub(crate) mod tests {
             root(PARENT),
             &block,
             HeldEnvelope::new(bad_signature, 1, on_time),
+            vec![],
             vec![],
         );
         assert!(server.envelopes.awaiting_columns.is_empty());
@@ -2056,6 +2091,7 @@ pub(crate) mod tests {
                 root(FULL_PARENT),
                 &block,
                 HeldEnvelope::new(case.envelope(envelope_hex), 1, on_time),
+                vec![],
                 vec![],
             );
 
@@ -2147,6 +2183,69 @@ pub(crate) mod tests {
             server.store.beacon_envelope_seen_ms(&root(PARENT)),
             Some(since_genesis(&server, on_time))
         );
+    }
+
+    /// Holding a gossiped envelope for its columns asks peers and the execution
+    /// client for them. Holding this node's own, whose columns it published and
+    /// is handing over too, asks neither; if they have not landed by the next
+    /// slot's redrive, peers are asked after all.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn an_own_envelope_is_held_without_asking_for_its_columns() {
+        for (columns, asks) in [
+            (EnvelopeColumns::HandedOver, 0),
+            (EnvelopeColumns::NotHeld, 1),
+        ] {
+            let case = Case::new("get_head", TIEBREAK);
+            let mut server = case.server(12);
+            let (client, mock) =
+                mock_engine(status_json("VALID", None), status_json("SYNCING", None)).await;
+            server.engine = Some(client);
+            let p2p = Arc::new(crate::tests::RecordingP2P::default());
+            server.p2p = Some(p2p.clone());
+            server.custody_columns = vec![3];
+            server
+                .on_block(case.block(PARENT), ImportTimings::default())
+                .await;
+            let fetches_before = p2p.fetches.lock().unwrap().len();
+            let block = stored_block(&server, PARENT);
+            let slot = block.slot();
+            let held = HeldEnvelope {
+                columns,
+                ..HeldEnvelope::new(case.envelope(PARENT_ENVELOPE), slot, 0)
+            };
+
+            let commitments = vec![KzgCommitment::default()];
+            server.hold_envelope_awaiting_columns(root(PARENT), &block, held, vec![3], commitments);
+
+            assert!(
+                server
+                    .envelopes
+                    .awaiting_columns
+                    .contains_key(&root(PARENT))
+            );
+            let fetches = || p2p.fetches.lock().unwrap().len() - fetches_before;
+            assert_eq!(fetches(), asks, "{columns:?}: peers");
+            // The ask runs on a task of its own: wait for the one expected, or
+            // long enough that one sent by mistake would have shown up.
+            for _ in 0..50 {
+                if asks > 0 && count(&mock, "engine_getBlobsV2") == asks {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                count(&mock, "engine_getBlobsV2"),
+                asks,
+                "{columns:?}: the execution client"
+            );
+
+            server.redrive_envelopes_awaiting_columns();
+            assert_eq!(fetches(), asks + 1, "{columns:?}: the redrive");
+        }
     }
 
     #[tokio::test]

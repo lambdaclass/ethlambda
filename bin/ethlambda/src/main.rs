@@ -51,8 +51,8 @@ use ethlambda_blockchain::key_manager::{KeyRole, ValidatorKeyPair};
 use ethlambda_crypto::signature::ValidatorSecretKey;
 use ethlambda_engine::{EngineClient, JwtSecret};
 use ethlambda_network_api::{
-    BlockArrival, InitBlockChain, InitP2P, ToBlockChainToP2PRef, ToP2PToBlockChainRef,
-    ToRpcToP2PRef,
+    BlockArrival, EnvelopeColumns, InitBlockChain, InitP2P, ToBlockChainToP2PRef,
+    ToP2PToBlockChainRef, ToRpcToP2PRef,
 };
 use ethlambda_p2p::{
     Bootnode, LeanWireConfig, P2P, PeerId, SwarmConfig, WireConfig,
@@ -1084,7 +1084,11 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             let envelope = checkpoint_sync::fetch_anchor_envelope(&urls, anchor_root, fork).await;
             if let Some(envelope) = envelope {
                 let _ = chain
-                    .new_execution_payload_envelope(Box::new(envelope), BlockArrival::now())
+                    .new_execution_payload_envelope(
+                        Box::new(envelope),
+                        BlockArrival::now(),
+                        EnvelopeColumns::NotHeld,
+                    )
                     .inspect_err(|err| warn!(%err, "Failed to hand over the anchor's envelope"));
             }
         });

@@ -904,6 +904,7 @@ pub(crate) mod tests {
             &self,
             _envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             _arrival: BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), ActorError> {
             Ok(())
         }
