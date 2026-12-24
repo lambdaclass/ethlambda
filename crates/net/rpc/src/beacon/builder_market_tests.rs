@@ -250,6 +250,8 @@ pub(crate) struct World {
     pub(crate) market: SharedBuilderMarket,
     pub(crate) network: Arc<RecordingNetwork>,
     fee_recipients: FeeRecipients,
+    /// Off as with `--disable-graffiti-client-versions`.
+    graffiti_client_versions: bool,
 }
 
 impl World {
@@ -371,6 +373,7 @@ impl World {
             market: SharedBuilderMarket::default(),
             network: Arc::default(),
             fee_recipients: FeeRecipients::default(),
+            graffiti_client_versions: true,
         }
     }
 
@@ -390,14 +393,15 @@ impl World {
             )))
             .layer(Extension(SharedPayloadAttestationPool::default()))
             .layer(Extension(SharedSyncCommitteePool::default()))
-            .layer(Extension(crate::beacon::graffiti::OwnVersion(Arc::new(
-                ethlambda_engine::types::ClientVersionV1 {
+            .layer(Extension(crate::beacon::graffiti::OwnVersion {
+                version: Arc::new(ethlambda_engine::types::ClientVersionV1 {
                     code: "LA".to_string(),
                     name: "ethlambda".to_string(),
                     version: "ethlambda/test".to_string(),
                     commit: "0x3c4d7e8f".to_string(),
-                },
-            ))))
+                }),
+                in_graffiti: self.graffiti_client_versions,
+            }))
             .layer(Extension(self.market.clone()))
             .layer(Extension(self.fee_recipients.clone()))
             .layer(Extension(CustodyColumns::default()))
@@ -841,6 +845,32 @@ fn produced_root(reply: &Reply) -> H256 {
     BeaconBlock::from_ssz_bytes(&reply.body)
         .unwrap()
         .hash_tree_root()
+}
+
+/// A gloas block's graffiti names both clients, unless the operator opted out:
+/// then it is what the validator client sent.
+#[tokio::test]
+async fn a_gloas_block_names_the_clients_unless_the_operator_opted_out() {
+    for graffiti_client_versions in [true, false] {
+        let world = World {
+            graffiti_client_versions,
+            ..World::proposing()
+        };
+        let engine = fake_engine(GWEI, false).await;
+        let app = world.app(Some(&engine));
+        let reveal = randao_reveal(&world.advanced());
+
+        let reply = send(&app, graffiti_production(reveal, "", 0x41)).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let block = BeaconBlock::from_ssz_bytes(&reply.body).unwrap();
+        let mut sent = [0u8; 32];
+        sent[0] = 0x41;
+        if graffiti_client_versions {
+            assert!(block.body.graffiti.0.starts_with(b"A "));
+        } else {
+            assert_eq!(block.body.graffiti.0, sent);
+        }
+    }
 }
 
 /// The status `GET .../execution_payload_envelopes/{SLOT}/{root}` answers.
@@ -2759,14 +2789,15 @@ async fn the_new_routes_are_wired_with_the_production_layers() {
             .layer(Extension::<RpcToP2PRef>(world.network.clone()))
             .layer(Extension(SharedPayloadAttestationPool::default()))
             .layer(Extension(SharedSyncCommitteePool::default()))
-            .layer(Extension(crate::beacon::graffiti::OwnVersion(Arc::new(
-                ethlambda_engine::types::ClientVersionV1 {
+            .layer(Extension(crate::beacon::graffiti::OwnVersion {
+                version: Arc::new(ethlambda_engine::types::ClientVersionV1 {
                     code: "LA".to_string(),
                     name: "ethlambda".to_string(),
                     version: "ethlambda/test".to_string(),
                     commit: "0x3c4d7e8f".to_string(),
-                },
-            ))))
+                }),
+                in_graffiti: true,
+            }))
             .layer(Extension(world.market.clone()))
             .layer(Extension(CustodyColumns::default()))
             .layer(Extension(FeeRecipients::default()))

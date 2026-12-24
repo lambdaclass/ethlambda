@@ -3819,3 +3819,47 @@ names = [
     "req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again",
     "req_resp::handlers::tests::only_a_refused_column_is_held_against_its_sender",
 ]
+
+[[invariant]]
+id = "API-013"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A block's graffiti names the clients unless the operator opted out"
+summary = """
+Block production appends the execution client's and this client's versions to
+the validator client's graffiti, never shortening it, unless the node runs with
+`--disable-graffiti-client-versions`. Then every block it produces, gloas ones
+included, carries the graffiti byte for byte as the validator client sent it,
+and 32 zero bytes when it sent none.
+"""
+covers = [
+    "bin/ethlambda/src/cli.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
+    "crates/net/rpc/src/beacon/graffiti.rs",
+    "crates/net/rpc/src/beacon/proposal.rs",
+    "crates/net/rpc/src/lib.rs",
+]
+min_executed = 5
+planted_patches = [
+    "api-013-opt-out-drops-the-text.patch",
+    "api-013-opt-out-ignored.patch",
+    "api-013-versions-never-appended.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "cli::tests::graffiti_names_the_clients_unless_disabled",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::gloas_proposal::builder_market_tests::a_gloas_block_names_the_clients_unless_the_operator_opted_out",
+    "beacon::graffiti::tests::opted_out_graffiti_is_left_as_it_came",
+    "beacon::validator_client_tests::a_block_request_without_graffiti_gets_the_version_suffix_alone",
+    "beacon::validator_client_tests::an_operator_who_opted_out_gets_the_graffiti_as_sent",
+]

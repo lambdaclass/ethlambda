@@ -54,13 +54,18 @@ use crate::test_utils::{RecordingNetwork, beacon_store_at, idle_engine};
 
 const COUNT: usize = 64;
 
-/// The version this node reports for itself, as `ethlambda beacon` builds it.
-fn own_version() -> ethlambda_engine::types::ClientVersionV1 {
-    ethlambda_engine::types::ClientVersionV1 {
+/// The version this node reports for itself, as `ethlambda beacon` builds it,
+/// appended to graffiti when `in_graffiti` says so.
+fn own_version(in_graffiti: bool) -> crate::beacon::graffiti::OwnVersion {
+    let version = Arc::new(ethlambda_engine::types::ClientVersionV1 {
         code: "LA".to_string(),
         name: "ethlambda".to_string(),
         version: "ethlambda/test".to_string(),
         commit: "0x3c4d7e8f".to_string(),
+    });
+    crate::beacon::graffiti::OwnVersion {
+        version,
+        in_graffiti,
     }
 }
 
@@ -173,7 +178,7 @@ async fn spawn_server(
     std::net::SocketAddr,
 ) {
     let sync_pool = SharedSyncCommitteePool::default();
-    spawn_server_sharing(store, engine, sync_pool, builder).await
+    spawn_server_sharing(store, engine, sync_pool, builder, own_version(true)).await
 }
 
 /// [`spawn_server`] pooling sync committee messages in `sync_pool`, so a second
@@ -185,6 +190,7 @@ async fn spawn_server_sharing(
     engine: Option<ethlambda_engine::EngineClient>,
     sync_pool: SharedSyncCommitteePool,
     builder: Option<Arc<crate::beacon::builder_flow::Builder>>,
+    own_version: crate::beacon::graffiti::OwnVersion,
 ) -> (
     HttpBeaconNode,
     Arc<RecordingNetwork>,
@@ -212,9 +218,7 @@ async fn spawn_server_sharing(
         .layer(Extension(crate::CustodyColumns(Vec::new())))
         .layer(Extension(crate::beacon::validator::FeeRecipients::default()))
         .layer(Extension(engine))
-        .layer(Extension(crate::beacon::graffiti::OwnVersion(Arc::new(
-            own_version(),
-        ))));
+        .layer(Extension(own_version));
     let router = match builder {
         Some(builder) => router.layer(Extension(builder)),
         None => router,
@@ -1081,6 +1085,7 @@ async fn produce_with_pool(
         slot,
         randao_reveal,
         request,
+        store,
     }
 }
 
@@ -1108,6 +1113,8 @@ struct Proposal {
     randao_reveal: BlsSignature,
     /// What the block was asked for with, to ask for it again.
     request: BlockRequest,
+    /// The served store, for a second node over the same head.
+    store: Store,
 }
 
 /// A proposer's slot through this node: the block produced from this node's
@@ -1263,6 +1270,27 @@ async fn a_block_request_without_graffiti_gets_the_version_suffix_alone() {
     let mut expected = [0u8; 32];
     expected[..12].copy_from_slice(b"RH1a2bLA3c4d");
     assert_eq!(fulu_block(&produced).body.graffiti.0, expected);
+}
+
+/// With `--disable-graffiti-client-versions` a block carries the validator
+/// client's graffiti as sent, empty included.
+#[tokio::test]
+async fn an_operator_who_opted_out_gets_the_graffiti_as_sent() {
+    let p = produce_for_proposer(0).await;
+    let engine = Some(fake_execution_client(0).await);
+    let sync_pool = SharedSyncCommitteePool::default();
+    let opted_out = own_version(false);
+    let (client, ..) =
+        spawn_server_sharing(p.store.clone(), engine, sync_pool, None, opted_out).await;
+    for graffiti in [p.request.graffiti, None] {
+        let request = BlockRequest {
+            graffiti,
+            ..p.request.clone()
+        };
+        let produced = client.produce_block(&request).await.unwrap();
+        let sent = graffiti.unwrap_or_default();
+        assert_eq!(fulu_block(&produced).body.graffiti.0, sent.0);
+    }
 }
 
 /// A voluntary exit in the node's pool rides in the block it produces. The
@@ -1485,7 +1513,8 @@ async fn serve_fulu_pinned_under(
         head_root,
         slot + clock_ahead,
     );
-    let (client, network, _, _) = spawn_server_sharing(store, engine, sync_pool, None).await;
+    let (client, network, _, _) =
+        spawn_server_sharing(store, engine, sync_pool, None, own_version(true)).await;
     let genesis = client.genesis().await.expect("genesis");
     let spec = client
         .spec()
@@ -1805,7 +1834,7 @@ mod gloas {
         let store =
             beacon_store_with_head_block(state.clone(), config(), block, head_root, clock_slot);
         let (client, network, payload_pool, _address) =
-            spawn_server_sharing(store.clone(), engine, sync_pool, None).await;
+            spawn_server_sharing(store.clone(), engine, sync_pool, None, own_version(true)).await;
         let genesis = client.genesis().await.expect("genesis");
         let spec = client
             .spec()
