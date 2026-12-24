@@ -1,0 +1,15 @@
+# Planted bug: a peer that answers empty at the head it claims is not failed
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_empty_at_its_own_head_is_failed
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1116,7 +1116,7 @@ impl RangeSyncState {
+         end_slot: u64,
+         wall_slot: u64,
+     ) -> bool {
+-        let Some(&head) = self.peer_set.get(peer).filter(|head| **head > end_slot) else {
++        let Some(&head) = self.peer_set.get(peer) else {
+             return false;
+         };
+         self.in_flight = false;

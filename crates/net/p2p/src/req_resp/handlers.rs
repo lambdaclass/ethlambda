@@ -5320,10 +5320,11 @@ fn check_beacon_range_chain(blocks: &[SignedBeaconBlock]) -> Result<H256, String
 ///
 /// The counterpart of [`handle_lean_blocks_by_range_response`]. The by-root
 /// answer has no counterpart here, because it needs none:
-/// [`handle_blocks_by_root_response`] answers for both wires. An answer the
-/// request does not allow is refused whole ([`check_block_range_answer`]): an
-/// empty one, one of more blocks than slots asked for, or one with a block
-/// outside them. So is one whose blocks are not a single chain in slot order
+/// [`handle_blocks_by_root_response`] answers for both wires. An empty
+/// answer to a session's request is its sender's word that the chain skipped
+/// those slots ([`take_empty_range_answer`]). An answer the request does not
+/// allow is refused whole ([`check_block_range_answer`]): one of more blocks
+/// than slots asked for, or one with a block outside them. So is one whose blocks are not a single chain in slot order
 /// ([`check_range_chain`]). The chunk-level checks that fail the whole answer,
 /// on the fork digest and the SSZ shape, already ran in the codec.
 ///

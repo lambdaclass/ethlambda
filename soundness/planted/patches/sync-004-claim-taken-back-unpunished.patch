@@ -1,0 +1,15 @@
+# Planted bug: a peer lowers its claim into the slots it answered empty and is not failed
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_status_does_not_reset_what_a_peer_answered_empty
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -607,7 +607,7 @@ pub(crate) fn observe(
+         .and_then(|state| state.empty_through(&peer))
+         .filter(|through| report == Report::Future || head_slot <= *through);
+     if let Some(through) = taken_back {
+-        fail_empty_answers(server, &peer, through);
++        debug!(%peer, through, "A peer took its empty answers back");
+     }
+     // Not synced from on a head it merged in before: one claiming the future
+     // is not to be believed about the present, and one whose head this node
