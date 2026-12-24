@@ -929,8 +929,17 @@ The one reveal the state transition mixes in unchecked is block production's
 under the Beacon API's `skip_randao_verification` (`RandaoVerification::Skip`),
 whose reveal is the point at infinity and verifies against no key.
 
-Two details worth knowing:
+Three details worth knowing:
 
+- `kzg` holds the trusted setup twice. `KZG_SETTINGS`, without c-kzg's
+  precomputed tables, serves all verification, the commitments and
+  `compute_cells`; `ethlambda beacon` starts loading it in the background before
+  the checkpoint download, so the seconds that takes do not fall on the first
+  columns to verify. `KZG_SETTINGS_WITH_TABLES` adds about 96 MiB of tables that
+  only `compute_cells_and_kzg_proofs` and `recover_cells_and_kzg_proofs` use. A
+  supernode, which rebuilds missing columns, loads it at startup too; any other
+  node loads it only if it ever recovers a blob (the Beacon API's blob routes).
+  `ethlambda node` loads neither.
 - Every BLS function re-validates its inputs on each call rather than trusting a
   wrapper validated once. `BlsPubkey` is deliberately unvalidated on construction,
   because deposit processing has to be able to hold a key that never validates, so
