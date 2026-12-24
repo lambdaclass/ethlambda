@@ -1198,13 +1198,17 @@ empty slots skipped: `BlockRoots` holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
 is never read. A root answer follows the order the roots were asked in, and
 leaves out any root this node does not hold. A range whose `start_slot` is
-below the earliest canonical block this node holds, the anchor block, gets
-`RESOURCE_UNAVAILABLE`: no block below it was ever written, and an empty or
-partial answer would read as skipped slots. That block can sit below
+below the earliest canonical block this node holds gets
+`RESOURCE_UNAVAILABLE`: no block below it was ever written, or it has been
+[pruned](./data_storage.md#block-history-pruning), and an empty or partial
+answer would read as skipped slots. That is the anchor block until pruning
+passes it. The anchor block can sit below
 `Store::anchor_slot`, the checkpoint state's slot, when the slots between them
 were empty, and a range starting at it is served. The boundary is the lowest
-slot `BlockRoots` names, read back on each request, so it holds across a
-restart, and it is never above `Store::anchor_slot`. A range starting at or
+slot `BlockRoots` names at or above the pruned floor, read back on each request
+(`Store::earliest_servable_block_slot`), so it holds across a restart and in
+the middle of a prune, and it is never above the later of `Store::anchor_slot`
+and that floor. A range starting at or
 above it is answered as above. Every range protocol, envelopes and columns
 included, reads a window whose `start_slot + count` is past `u64::MAX` as
 ending at that slot, and serves what it holds up to it.
@@ -1253,8 +1257,8 @@ not the digest its slot implies, ends the stream.
 Both are bounded by `MAX_REQUEST_PAYLOADS`: a by-root list over it fails to
 decode, and a by-range `count` over it is truncated, which the specification's
 "Clients MAY limit the number of payload envelopes in the response" allows.
-A by-range request starting below `Store::anchor_slot` gets
-`RESOURCE_UNAVAILABLE`, and a window before gloas is simply empty.
+A by-range request starting below the earliest block held gets
+`RESOURCE_UNAVAILABLE`, as for blocks, and a window before gloas is simply empty.
 
 A by-range answer is also bounded by bytes, under the same sentence of the
 specification. An execution block may be 8 MiB of RLP (EIP-7934), so 128
@@ -1807,18 +1811,20 @@ connected starts nothing.
 `Status` is store-derived: head from `Store::beacon_head`, the finalized
 checkpoint from `Store::beacon_finalized_checkpoint`, and
 `earliest_available_slot` from the anchor's own slot rather than
-`finalized_epoch * SLOTS_PER_EPOCH`, since this node keeps only the unfinalized
-window above its anchor and the epoch's first slot is not necessarily one it
-holds. A start that custodies more groups than the data directory held moves it
-later, to the slot after that start's head: the new groups' columns are held
+`finalized_epoch * SLOTS_PER_EPOCH`, since this node holds the blocks from its
+anchor on, until
+[block history pruning](./data_storage.md#block-history-pruning) passes the
+anchor and the pruned floor takes its place. A start that custodies more groups
+than the data directory held moves it later, to the slot after that start's
+head: the new groups' columns are held
 only from there (see [Validator custody](#validator-custody)), and so does
 retention pruning. Both apply only while that column floor is inside the
 column retention window (`max(current_epoch -
 MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH)` on): fulu's
 `Status` v2 names the earliest available block, unless the node cannot serve
 every sidecar of the window, in which case it names the slot it can serve them
-from. So once every column of the window is held, `Status` names the anchor
-again, and pruning columns that have left the window does not move it, while
+from. So once every column of the window is held, `Status` names the earliest
+block again, and pruning columns that have left the window does not move it, while
 `data_column_sidecars_by_range` still refuses below the column floor. Naming
 that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. A store whose head names no stored block has no

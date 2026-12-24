@@ -738,6 +738,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                      packs them into the blocks it produces"
                 );
             }
+            beacon::set_block_history(&mut store, mainnet.history);
             let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
             let params =

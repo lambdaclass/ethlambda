@@ -287,6 +287,13 @@ impl From<BeaconOptions> for Options {
     }
 }
 
+/// What `ethlambda beacon` does with old block history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum History {
+    Prune,
+    Archive,
+}
+
 /// The `node` sub-command's argv: the common flags plus lean's own.
 ///
 /// The `node` sub-command owns the top-level `Parser` attributes, so this is a
@@ -424,6 +431,17 @@ pub(crate) struct MainnetOptions {
     /// persisted: it holds for this run only.
     #[arg(long)]
     pub(crate) disable_eip_8560: bool,
+
+    /// How much finalized block history to keep: `prune` or `archive`.
+    ///
+    /// `prune` deletes beacon blocks and execution payload envelopes older
+    /// than the window peers must be able to ask for
+    /// (`compute_min_epochs_for_block_requests()`: 33024 epochs on mainnet
+    /// before gloas, about 147 days, and 14299 from it, about 64), and never
+    /// past finality. `archive` keeps them all. What `prune` deleted does not
+    /// come back when the node is restarted with `archive`.
+    #[arg(long, value_enum, default_value_t = History::Prune)]
+    pub(crate) history: History,
 
     /// Execution address a locally built payload pays when no validator
     /// client has named a fee recipient for the proposer (through
@@ -1324,6 +1342,14 @@ mod tests {
         let mut args = beacon_args();
         args.push("--disable-eip-8560");
         assert!(parse_beacon(args).mainnet.disable_eip_8560);
+    }
+
+    #[test]
+    fn block_history_is_pruned_unless_archived() {
+        assert_eq!(parse_beacon(beacon_args()).mainnet.history, History::Prune);
+        let mut args = beacon_args();
+        args.extend(["--history", "archive"]);
+        assert_eq!(parse_beacon(args).mainnet.history, History::Archive);
     }
 
     /// EIP-8560 is a Beacon Chain rule, so the flag is beacon-only.

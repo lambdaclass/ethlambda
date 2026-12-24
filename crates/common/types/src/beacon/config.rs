@@ -57,8 +57,8 @@ use libssz_types::SszList;
 use crate::beacon::constants;
 use crate::beacon::fork::ForkName;
 use crate::beacon::lean_fork_unreachable;
-use crate::beacon::preset::Preset;
-use crate::beacon::primitives::{Epoch, ExecutionBlockHash, Gwei, U256, Uint256, Version};
+use crate::beacon::preset::{Preset, slots_per_epoch};
+use crate::beacon::primitives::{Epoch, ExecutionBlockHash, Gwei, Slot, U256, Uint256, Version};
 use crate::chain_config::ChainConfig;
 use crate::constants::INTERVALS_PER_SLOT;
 
@@ -978,6 +978,49 @@ pub struct Config {
     /// inherited it would fail to start.
     #[serde(default)]
     pub gas_limit_schedule: GasLimitSchedule,
+}
+
+impl Config {
+    /// `compute_min_epochs_for_block_requests()`: how many epochs back from
+    /// `epoch` a node must still serve blocks, and from gloas their envelopes
+    /// (phase0 and gloas `p2p-interface.md`). 33,024 with mainnet's values
+    /// before gloas and 14,299 from it.
+    ///
+    /// Computed as the specification does, not read from
+    /// [`Self::min_epochs_for_block_requests`], a config key holding the
+    /// phase0 value alone. Absurd config values saturate.
+    pub fn compute_min_epochs_for_block_requests(&self, epoch: Epoch) -> u64 {
+        let churn_epochs = if epoch < self.gloas_fork_epoch {
+            self.churn_limit_quotient
+        } else {
+            let exit = 3 * u128::from(self.churn_limit_quotient_gloas);
+            let consolidation = u128::from(self.consolidation_churn_limit_quotient);
+            let quotient = exit
+                .saturating_mul(consolidation)
+                .checked_div(2 * consolidation + exit);
+            u64::try_from(quotient.unwrap_or(0)).unwrap_or(u64::MAX)
+        };
+        self.min_validator_withdrawability_delay
+            .saturating_add(churn_epochs / 2)
+    }
+
+    /// The slot below which beacon blocks and their envelopes may be dropped at
+    /// `current_slot`: the first slot of the oldest epoch peers may still ask
+    /// for. The store bounds it by finality.
+    ///
+    /// Blocks are kept as long as columns even on a network whose block window
+    /// is the shorter one (the minimal preset's config has 272 epochs of blocks
+    /// to 4096 of columns): a by-range column answer goes through the canonical
+    /// index, so a node without the blocks could not serve the columns it must.
+    pub fn block_history_cutoff(&self, current_slot: Slot) -> Slot {
+        let current_epoch = current_slot / slots_per_epoch();
+        let window = self
+            .compute_min_epochs_for_block_requests(current_epoch)
+            .max(self.min_epochs_for_data_column_sidecars_requests);
+        current_epoch
+            .saturating_sub(window)
+            .saturating_mul(slots_per_epoch())
+    }
 }
 
 /// The `GLOAS_FORK_EPOCH` an absent key reads as: not scheduled.
@@ -2367,5 +2410,72 @@ mod tests {
         let entry = &json["BLOB_SCHEDULE"][0];
         assert_eq!(entry["EPOCH"], "100");
         assert_eq!(entry["MAX_BLOBS_PER_BLOCK"], "9");
+    }
+
+    /// The window the specification's two arithmetics give, switching at the
+    /// gloas fork epoch, and unchanged by the config key that names only the
+    /// phase0 value.
+    #[test]
+    fn the_block_request_window_follows_the_fork() {
+        let config = Config {
+            gloas_fork_epoch: 100,
+            min_epochs_for_block_requests: 1,
+            ..Config::mainnet()
+        };
+        assert_eq!(config.compute_min_epochs_for_block_requests(0), 33_024);
+        assert_eq!(config.compute_min_epochs_for_block_requests(99), 33_024);
+        assert_eq!(config.compute_min_epochs_for_block_requests(100), 14_299);
+
+        // The minimal preset's quotients: 256 + 32 / 2, then
+        // 256 + (3 * 16 * 32 / (2 * 32 + 3 * 16)) / 2.
+        let minimal = Config {
+            churn_limit_quotient: 32,
+            churn_limit_quotient_gloas: 16,
+            consolidation_churn_limit_quotient: 32,
+            ..config.clone()
+        };
+        assert_eq!(minimal.compute_min_epochs_for_block_requests(99), 272);
+        assert_eq!(minimal.compute_min_epochs_for_block_requests(100), 262);
+
+        // A config file's values never overflow or divide by zero.
+        let zero = Config {
+            churn_limit_quotient_gloas: 0,
+            consolidation_churn_limit_quotient: 0,
+            ..config.clone()
+        };
+        assert_eq!(zero.compute_min_epochs_for_block_requests(100), 256);
+        let huge = Config {
+            churn_limit_quotient_gloas: u64::MAX,
+            consolidation_churn_limit_quotient: u64::MAX,
+            ..config
+        };
+        assert!(huge.compute_min_epochs_for_block_requests(100) > u64::MAX / 16);
+    }
+
+    /// The window is measured from the current slot's epoch and is the shorter
+    /// one from the gloas fork epoch on, so the cutoff jumps there.
+    #[test]
+    fn the_block_history_cutoff_follows_the_window_across_the_gloas_fork() {
+        let spe = slots_per_epoch();
+        let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 50_000);
+        let cutoff = |slot| config.block_history_cutoff(slot);
+        assert_eq!(cutoff(33_024 * spe), 0, "the window has not passed yet");
+        assert_eq!(cutoff(33_025 * spe), spe);
+        assert_eq!(cutoff(33_026 * spe - 1), spe, "whole epochs only");
+        assert_eq!(cutoff(49_999 * spe), (49_999 - 33_024) * spe);
+        assert_eq!(cutoff(50_000 * spe), (50_000 - 14_299) * spe);
+    }
+
+    /// The minimal preset's config keeps blocks for 272 epochs and columns
+    /// for 4096: the blocks stay for the columns.
+    #[test]
+    fn block_history_is_kept_as_long_as_columns_must_be_served() {
+        let spe = slots_per_epoch();
+        let config = Config {
+            churn_limit_quotient: 32,
+            ..Config::mainnet()
+        };
+        assert_eq!(config.compute_min_epochs_for_block_requests(5_000), 272);
+        assert_eq!(config.block_history_cutoff(5_000 * spe), 904 * spe);
     }
 }

@@ -471,6 +471,70 @@ pub(crate) fn block_entries(root: &Root, block: &SignedBeaconBlock) -> Vec<(Vec<
     ]
 }
 
+/// The lowest slot at or above `from` with an indexed block, on any branch.
+pub(crate) fn first_indexed_slot_in(
+    view: &dyn StorageReadView,
+    from: u64,
+) -> Result<Option<u64>, Error> {
+    let first = view
+        .first_at_or_after(Table::Metadata, &[SLOT, &from.to_be_bytes()].concat())
+        .map_err(storage)?;
+    let Some((key, _)) = first else {
+        return Ok(None);
+    };
+    // Past the last slot row the seek lands on another key of the table.
+    let Some(rest) = key.strip_prefix(SLOT) else {
+        return Ok(None);
+    };
+    let slot = rest
+        .first_chunk::<8>()
+        .ok_or_else(|| Error::CorruptIndex("slot index key".to_owned()))?;
+    Ok(Some(u64::from_be_bytes(*slot)))
+}
+
+/// Every indexed block root at `slot`, read through `view`.
+pub(crate) fn roots_at_slot_in(view: &dyn StorageReadView, slot: u64) -> Result<Vec<Root>, Error> {
+    roots_at_slot_capped_in(view, slot, usize::MAX)
+}
+
+fn roots_at_slot_capped_in(
+    view: &dyn StorageReadView,
+    slot: u64,
+    limit: usize,
+) -> Result<Vec<Root>, Error> {
+    let prefix = [SLOT, &slot.to_be_bytes()].concat();
+    view.prefix_iterator(Table::Metadata, &prefix)
+        .map_err(storage)?
+        .take(limit)
+        .map(|entry| {
+            let (key, _) = entry.map_err(storage)?;
+            key.get(prefix.len()..)
+                .and_then(Root::try_from_slice)
+                .ok_or_else(|| Error::CorruptIndex("slot index key".to_owned()))
+        })
+        .collect()
+}
+
+/// Every key of this index about the block at `root`, for the prune that
+/// deletes the block: what [`block_entries`] wrote, its execution verdict and
+/// the location of its post-state. A block with no summary was never indexed,
+/// so only a verdict can be about it.
+pub(crate) fn keys_of_block_in(
+    view: &dyn StorageReadView,
+    root: &Root,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let mut keys = vec![execution_key(root)];
+    if let Some(summary) = indexed_block_summary_in(view, root)? {
+        keys.extend([
+            block_key(root),
+            slot_key(summary.slot, root),
+            parent_key(&summary.parent_root, summary.slot, root),
+            state_key(&summary.state_root),
+        ]);
+    }
+    Ok(keys)
+}
+
 /// The row recording where the state with `state_root` lives.
 pub(crate) fn state_entry(state_root: &Root, location: &StateLocation) -> (Vec<u8>, Vec<u8>) {
     (state_key(state_root), location.encode())
@@ -655,22 +719,8 @@ impl Store {
         slot: u64,
         limit: usize,
     ) -> Result<Vec<Root>, Error> {
-        let prefix = [SLOT, &slot.to_be_bytes()].concat();
         let view = self.backend_ref().begin_read().map_err(storage)?;
-        let mut roots = Vec::new();
-        for entry in view
-            .prefix_iterator(Table::Metadata, &prefix)
-            .map_err(storage)?
-            .take(limit)
-        {
-            let (key, _) = entry.map_err(storage)?;
-            let root = key
-                .get(prefix.len()..)
-                .and_then(Root::try_from_slice)
-                .ok_or_else(|| Error::CorruptIndex("slot index key".to_owned()))?;
-            roots.push(root);
-        }
-        Ok(roots)
+        roots_at_slot_capped_in(view.as_ref(), slot, limit)
     }
 
     /// Every indexed child of `parent_root`, on any branch, as

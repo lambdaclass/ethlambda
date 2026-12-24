@@ -13,4 +13,4 @@ index 58e19b207..3d4641c88 100644
 +        epoch >= self.config.gloas_fork_epoch
      }
  
-     /// Replaces the persisted configuration with `config`, on disk and in
+     /// Whether block history past the window peers must serve is to be pruned

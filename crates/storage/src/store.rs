@@ -340,6 +340,16 @@ const KEY_P2P_METADATA_SEQ_NUMBER: &[u8] = b"p2p_metadata_seq_number";
 /// restarts included. Adding it did not bump [`DB_VERSION`]: an older
 /// directory simply has no row, and nothing was pruned there.
 const KEY_DATA_COLUMNS_PRUNED_BELOW: &[u8] = b"data_columns_pruned_below";
+/// The slot below which beacon block history has been pruned: every block of an
+/// earlier slot, except genesis at slot 0, is gone with its execution payload
+/// envelope and the rows about it. Its value has type [`u64`] and it's
+/// SSZ-encoded; absent means nothing has been pruned yet.
+///
+/// Written in the same batch as the deletes it describes, so what `Status` and
+/// the by-range answers read off it is right at any point of a long prune and
+/// after a crash in one. Adding it did not bump [`DB_VERSION`]: an older
+/// directory simply has no row, and nothing was pruned there.
+const KEY_BLOCK_HISTORY_PRUNED_BELOW: &[u8] = b"block_history_pruned_below";
 /// The on-disk format this build reads and writes.
 ///
 /// Bumped whenever a table's key or value layout changes. `from_db_state`
@@ -2322,6 +2332,29 @@ fn metadata_in<T: SszDecode>(view: &dyn StorageReadView, key: &'static [u8]) -> 
         .ok_or_else(|| Error::CorruptMetadata(name()))
 }
 
+/// A slot a prune recorded under the `Metadata` key `key` as its exclusive
+/// upper bound; zero when it has never run. A row that is not an SSZ `u64` is
+/// an error, never a panic: the network's request path reads these.
+fn pruned_floor_in(view: &dyn StorageReadView, key: &'static [u8]) -> Result<u64, Error> {
+    match metadata_in(view, key) {
+        Err(Error::MissingMetadata(_)) => Ok(0),
+        floor => floor,
+    }
+}
+
+/// The lowest slot at or above `from` with a canonical block.
+fn first_canonical_slot_in(view: &dyn StorageReadView, from: u64) -> Result<Option<u64>, Error> {
+    let first = view
+        .first_at_or_after(Table::BlockRoots, &encode_block_root_key(from))
+        .map_err(Error::Storage)?;
+    let Some((key, _root)) = first else {
+        return Ok(None);
+    };
+    let slot = <[u8; 8]>::try_from(key.as_ref())
+        .map_err(|_| Error::CorruptIndex(format!("block root index key of {} bytes", key.len())))?;
+    Ok(Some(u64::from_be_bytes(slot)))
+}
+
 /// [`Store::latest_finalized`] through a view the caller already holds.
 pub(crate) fn finalized_checkpoint_in(view: &dyn StorageReadView) -> Result<Checkpoint, Error> {
     metadata_in(view, KEY_LATEST_FINALIZED)
@@ -2729,6 +2762,11 @@ pub struct Store {
     /// turns it off at startup, before the store is cloned into any actor,
     /// which is why a plain copy per clone is enough.
     enforce_eip_8560: bool,
+    /// Whether the chain actor prunes block history past the window peers must
+    /// serve. A per-run policy like [`Self::enforce_eip_8560`], set at startup
+    /// from `ethlambda beacon --history`. Off in every constructor, so nothing
+    /// deletes blocks unless the node was started to.
+    prunes_block_history: bool,
 }
 
 /// A block's `(slot, parent_root, state_root)`, as [`Store::block_fields`]
@@ -3490,6 +3528,7 @@ impl Store {
             light_client_turn: Default::default(),
             finalized_ancestry: Default::default(),
             enforce_eip_8560: true,
+            prunes_block_history: false,
         }
     }
 
@@ -3710,6 +3749,18 @@ impl Store {
     /// self.config.izar_fork_epoch` goes here.
     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
         self.enforce_eip_8560 && epoch >= self.config.gloas_fork_epoch
+    }
+
+    /// Whether block history past the window peers must serve is to be pruned
+    /// ([`Self::prune_block_history_before`]).
+    pub fn prunes_block_history(&self) -> bool {
+        self.prunes_block_history
+    }
+
+    /// Turns block history pruning on or off for this `Store` and every clone
+    /// taken from it afterwards.
+    pub fn set_prunes_block_history(&mut self, prune: bool) {
+        self.prunes_block_history = prune;
     }
 
     /// Replaces the persisted configuration with `config`, on disk and in
@@ -3949,10 +4000,10 @@ impl Store {
                     // walk from one of its descendants down to a slot at or
                     // above it stops at or above the finalized block rather
                     // than falling through a gap. Read from `BlockHeaders`
-                    // rather than `LiveChain`/`block_index()`: the former is
-                    // never pruned, so it still answers after however many
-                    // finalizations have already run, while the latter is
-                    // exactly the table being pruned here.
+                    // rather than `LiveChain`/`block_index()`: the former
+                    // always holds the finalized block (its prune stops below
+                    // it), while the latter is exactly the table being pruned
+                    // here.
                     match self.block_entry(&finalized.root) {
                         Some((block_slot, _)) => {
                             let pruned_chain =
@@ -5488,28 +5539,45 @@ impl Store {
         Ok(blocks)
     }
 
-    /// The lowest slot the canonical `BlockRoots` index has a row for, or
-    /// `None` while it has none.
+    /// The lowest slot the canonical `BlockRoots` index has a row for, at or
+    /// above the floor block history was pruned to, or `None` while it has
+    /// none. The floor leaves out the genesis row, which pruning keeps: the
+    /// blocks after it are gone, so the chain held does not start there.
     ///
     /// On a beacon directory this is the anchor block's slot once
     /// [`index_beacon_anchor`](Self::index_beacon_anchor) has run, which sits
     /// below [`anchor_slot`](Self::anchor_slot) whenever the checkpoint
-    /// state's own slot was empty. Nothing writes the index below the anchor
-    /// block, and nothing prunes it. Read from the index rather than cached,
-    /// so it holds across a resume with no row of its own: one seek, since
-    /// the index is keyed by big-endian slot.
+    /// state's own slot was empty, until
+    /// [`prune_block_history_before`](Self::prune_block_history_before) moves
+    /// past it. Nothing writes the index below the anchor block. Read from the
+    /// index rather than cached, so it holds across a resume with no row of
+    /// its own: one seek, since the index is keyed by big-endian slot.
     pub fn earliest_canonical_block_slot(&self) -> Result<Option<u64>, Error> {
-        let view = self.backend.begin_read().map_err(Error::Storage)?;
-        let Some((key, _root)) = view
-            .first_at_or_after(Table::BlockRoots, &encode_block_root_key(0))
-            .map_err(Error::Storage)?
-        else {
-            return Ok(None);
-        };
-        let slot = <[u8; 8]>::try_from(key.as_ref()).map_err(|_| {
-            Error::CorruptIndex(format!("block root index key of {} bytes", key.len()))
-        })?;
-        Ok(Some(u64::from_be_bytes(slot)))
+        Ok(self.block_floor_and_earliest()?.1)
+    }
+
+    /// The floor block history was pruned to and the earliest canonical block
+    /// at or above it, off one snapshot, so a prune in between cannot pair one
+    /// of its floors with the blocks of another.
+    fn block_floor_and_earliest(&self) -> Result<(u64, Option<u64>), Error> {
+        let view = self.backend.begin_snapshot_read().map_err(Error::Storage)?;
+        let floor = pruned_floor_in(view.as_ref(), KEY_BLOCK_HISTORY_PRUNED_BELOW)?;
+        Ok((floor, first_canonical_slot_in(view.as_ref(), floor)?))
+    }
+
+    /// The lowest slot a by-range answer about blocks or their envelopes may
+    /// start at: the earliest canonical block held
+    /// ([`Self::earliest_canonical_block_slot`]).
+    ///
+    /// Never above the anchor slot while that is still held: an index with no
+    /// row yet, or none at the anchor block (a directory indexed before the
+    /// anchor's row was written), is served from the anchor slot on. Once
+    /// pruning has passed the anchor it is never above the pruned floor
+    /// instead, which can name an empty slot.
+    pub fn earliest_servable_block_slot(&self) -> Result<u64, Error> {
+        let (floor, earliest) = self.block_floor_and_earliest()?;
+        let limit = self.anchor_slot.max(floor);
+        Ok(earliest.map_or(limit, |slot| slot.min(limit)))
     }
 
     /// Write a beacon anchor's own slot into the canonical `BlockRoots` index.
@@ -8963,15 +9031,110 @@ impl Store {
     /// Read on the network's request path and in the chain actor, so a failed
     /// read or a row that is not an SSZ `u64` is an error, never a panic.
     pub fn data_columns_pruned_below(&self) -> Result<u64, Error> {
-        let view = self.backend.begin_read()?;
-        let row = view.read_with(Table::Metadata, KEY_DATA_COLUMNS_PRUNED_BELOW, |bytes| {
-            u64::from_ssz_bytes(bytes).ok()
-        })?;
-        match row {
-            None => Ok(0),
-            Some(Some(floor)) => Ok(floor),
-            Some(None) => Err(Error::CorruptMetadata("data_columns_pruned_below")),
+        pruned_floor_in(
+            self.backend.begin_read()?.as_ref(),
+            KEY_DATA_COLUMNS_PRUNED_BELOW,
+        )
+    }
+
+    /// The slot below which every beacon block but genesis has been pruned
+    /// ([`Self::prune_block_history_before`]); zero before the first prune.
+    pub fn block_history_pruned_below(&self) -> Result<u64, Error> {
+        pruned_floor_in(
+            self.backend.begin_read()?.as_ref(),
+            KEY_BLOCK_HISTORY_PRUNED_BELOW,
+        )
+    }
+
+    /// Delete the beacon blocks below `cutoff_slot`, on every branch, with
+    /// their envelopes and the rows about them, `max_slots` slots at a time,
+    /// and record how far it got as the new floor. Returns the slots dropped,
+    /// or `None` when there is nothing below the cutoff.
+    ///
+    /// Everything is one batch: a crash leaves either the blocks and the old
+    /// floor or neither, and the next call goes on from the floor. A caller
+    /// with a backlog calls again until it answers `None`.
+    ///
+    /// What it never deletes:
+    /// - **genesis**, block and all (invariant `STORE-001`);
+    /// - **a block at or above [`Self::states_pruned_below`]**, whatever the
+    ///   cutoff. That mark is the start of the finalized block's snapshot
+    ///   interval, so this keeps the finalized block and everything after it,
+    ///   and the block row of every state still stored, whose slot a reader
+    ///   holding only the root looks up there;
+    /// - **light client rows**: a bootstrap and a period's best update are
+    ///   whole by themselves, and documented as kept for good.
+    ///
+    /// `BlockHeaders` is keyed by root, so the blocks are found through the
+    /// canonical index and the Beacon API's index of every admitted block by
+    /// slot, which is what reaches the branches that lost. A directory whose
+    /// API index is still being backfilled is left alone until it is complete:
+    /// a side block the index does not name yet would be passed over, and
+    /// nothing looks below the floor again. A block parked before import and
+    /// never admitted is in neither index, and stays.
+    ///
+    /// Reads a row per block, so call it off the chain actor's thread.
+    pub fn prune_block_history_before(
+        &self,
+        cutoff_slot: u64,
+        max_slots: u64,
+    ) -> Result<Option<Range<u64>>, Error> {
+        if self.chain != Chain::Beacon || !self.api_index_state()?.complete {
+            return Ok(None);
         }
+        let floor = self.block_history_pruned_below()?;
+        let from = floor.max(GENESIS_SLOT + 1);
+        let cutoff = cutoff_slot.min(self.states_pruned_below()?);
+        if cutoff <= from {
+            return Ok(None);
+        }
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        // Skip to the first block held: a chain anchored at a checkpoint has
+        // nothing in the slots below it.
+        let first_canonical = first_canonical_slot_in(view.as_ref(), from)?;
+        let first_indexed = crate::beacon_api_index::first_indexed_slot_in(view.as_ref(), from)?;
+        let Some(start) = first_canonical
+            .into_iter()
+            .chain(first_indexed)
+            .min()
+            .filter(|&start| start < cutoff)
+        else {
+            return Ok(None);
+        };
+        let end = cutoff.min(start.saturating_add(max_slots));
+
+        let mut roots = HashSet::new();
+        let mut metadata_keys = Vec::new();
+        for slot in start..end {
+            roots.extend(canonical_root_in(view.as_ref(), slot)?);
+            roots.extend(crate::beacon_api_index::roots_at_slot_in(
+                view.as_ref(),
+                slot,
+            )?);
+        }
+        for root in &roots {
+            metadata_keys.extend(crate::beacon_api_index::keys_of_block_in(
+                view.as_ref(),
+                root,
+            )?);
+            metadata_keys.push(crate::block_rewards::block_rewards_key(root));
+        }
+        drop(view);
+
+        let root_keys: Vec<Vec<u8>> = roots.iter().map(|root| root.to_ssz()).collect();
+        let mut batch = self.backend.begin_write().map_err(Error::Storage)?;
+        batch.delete_batch(Table::BlockTimeliness, root_keys.clone())?;
+        batch.delete_batch(Table::BlockHeaders, root_keys)?;
+        batch.delete_batch(Table::Metadata, metadata_keys)?;
+        // Both keys lead with the big-endian slot, as in
+        // `prune_data_columns_before`.
+        for table in [Table::BlockRoots, Table::ExecutionPayloadEnvelopes] {
+            batch.delete_range(table, &from.to_be_bytes(), &end.to_be_bytes())?;
+        }
+        let floor_entries = vec![(KEY_BLOCK_HISTORY_PRUNED_BELOW.to_vec(), end.to_ssz())];
+        batch.put_batch(Table::Metadata, floor_entries)?;
+        batch.commit()?;
+        Ok(Some(start..end))
     }
 
     /// Delete every verified sidecar of a slot below `cutoff_slot`, and record
@@ -17373,6 +17536,182 @@ mod tests {
         // The floor is on disk, not in this `Store`.
         let reopened = beacon_test_store(backend);
         assert_eq!(reopened.data_columns_pruned_below().unwrap(), 8);
+    }
+
+    /// A gloas chain over genesis for the block history prune: a block at
+    /// every slot of `1..=last` but slot 5, a second block at slot 3 that lost,
+    /// an envelope for each, and the rows an import, an execution verdict and
+    /// a rewards query leave. States count as pruned below `states_from`.
+    ///
+    /// Returns the store, the canonical `(slot, root)`s from genesis on, and
+    /// the losing block's root.
+    fn store_with_block_history(
+        backend: Arc<dyn StorageBackend>,
+        last: u64,
+        states_from: u64,
+    ) -> (Store, Vec<(u64, H256)>, H256) {
+        let genesis = beacon_test_block(0, H256::ZERO);
+        let genesis_root = genesis.message_hash_tree_root();
+        let checkpoint = Checkpoint {
+            root: genesis_root,
+            slot: 0,
+        };
+        let config = gloas_config_from(0);
+        let mut store = Store::init_beacon(backend, 0, config, genesis_root, checkpoint, 0);
+        store.insert_signed_block(genesis_root, genesis).unwrap();
+        store.index_beacon_anchor(genesis_root).unwrap();
+
+        let mut chain = vec![(0, genesis_root)];
+        let mut side = H256::ZERO;
+        for slot in (1..=last).filter(|&slot| slot != 5) {
+            let parent = chain.last().unwrap().1;
+            if slot == 3 {
+                // Its state root sets it apart from the canonical block.
+                let mut block = gloas_test_block(slot, parent);
+                if let SignedBeaconBlock::Gloas(block) = &mut block {
+                    block.message.state_root = H256::repeat_byte(0x51);
+                }
+                side = block.message_hash_tree_root();
+                store.insert_signed_block(side, block).unwrap();
+                store.insert_verified_payload(slot, &test_envelope(side));
+            }
+            let root = make_canonical(&mut store, gloas_test_block(slot, parent));
+            store.insert_verified_payload(slot, &test_envelope(root));
+            chain.push((slot, root));
+        }
+        let rewards = crate::block_rewards::StoredBlockRewards {
+            proposer_index: 0,
+            attestations: 1,
+            sync_aggregate: 2,
+            proposer_slashings: 3,
+            attester_slashings: 4,
+        };
+        for root in chain.iter().map(|&(_, root)| root).chain([side]) {
+            store.set_gloas_block_timeliness(root, [true, true]);
+            store.record_execution_verdict(root, crate::beacon_api_index::ExecutionVerdict::Valid);
+            store.put_block_rewards(&root, &rewards).unwrap();
+        }
+        store.backfill_beacon_api_index(usize::MAX).unwrap();
+        store.set_metadata(KEY_STATES_PRUNED_BELOW, &states_from);
+        (store, chain, side)
+    }
+
+    /// How many rows of the block tables, and how many `Metadata` keys, name
+    /// `root` as the block they are about.
+    fn rows_about(backend: &dyn StorageBackend, root: &H256) -> usize {
+        let view = backend.begin_read().unwrap();
+        let tables = [
+            Table::BlockHeaders,
+            Table::BlockTimeliness,
+            Table::ExecutionPayloadEnvelopes,
+            Table::Metadata,
+        ];
+        let keys = tables.iter().flat_map(|&table| {
+            view.prefix_keys(table, &[])
+                .unwrap()
+                .map(|key| key.unwrap())
+                .collect::<Vec<_>>()
+        });
+        keys.filter(|key| key.ends_with(&root.0)).count()
+    }
+
+    #[test]
+    fn pruning_block_history_drops_every_branch_and_every_row_below_the_cutoff() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let (store, chain, side) = store_with_block_history(backend.clone(), 12, 10);
+        let genesis_rows = rows_about(backend.as_ref(), &chain[0].1);
+        // Block, timeliness, envelope; summary, slot, parent, verdict, rewards.
+        assert_eq!(rows_about(backend.as_ref(), &side), 8);
+        assert_eq!(store.earliest_servable_block_slot().unwrap(), 0);
+
+        assert_eq!(
+            store.prune_block_history_before(6, 100).unwrap(),
+            Some(1..6)
+        );
+
+        for &(slot, root) in &chain[1..] {
+            let kept = slot >= 6;
+            let rows = rows_about(backend.as_ref(), &root);
+            assert_eq!(rows, if kept { 8 } else { 0 }, "slot {slot}");
+            assert_eq!(store.has_admitted_block(&root).unwrap(), kept);
+            assert_eq!(store.canonical_root_at_slot(slot).unwrap().is_some(), kept);
+        }
+        assert_eq!(rows_about(backend.as_ref(), &side), 0, "the losing block");
+        // Genesis keeps everything (STORE-001), but the chain no longer
+        // starts there.
+        assert_eq!(rows_about(backend.as_ref(), &chain[0].1), genesis_rows);
+        assert_eq!(
+            store.canonical_root_at_slot(0).unwrap(),
+            Some(chain[0].1),
+            "genesis stays canonical"
+        );
+        assert_eq!(store.block_history_pruned_below().unwrap(), 6);
+        assert_eq!(store.earliest_canonical_block_slot().unwrap(), Some(6));
+        assert_eq!(store.earliest_servable_block_slot().unwrap(), 6);
+
+        // Not above the floor: nothing to do.
+        assert_eq!(store.prune_block_history_before(6, 100).unwrap(), None);
+        assert_eq!(store.prune_block_history_before(2, 100).unwrap(), None);
+    }
+
+    /// Whatever cutoff it is given, the prune stops where states are still
+    /// held, which is at or below the finalized block.
+    #[test]
+    fn pruning_block_history_never_reaches_a_block_whose_state_may_be_held() {
+        let (store, chain, _) = store_with_block_history(Arc::new(InMemoryBackend::new()), 12, 8);
+        assert_eq!(
+            store.prune_block_history_before(u64::MAX, 100).unwrap(),
+            Some(1..8)
+        );
+        let kept = chain.iter().filter(|(slot, _)| *slot >= 8);
+        for (slot, root) in kept {
+            assert!(store.has_admitted_block(root).unwrap(), "slot {slot}");
+        }
+        assert_eq!(
+            store.prune_block_history_before(u64::MAX, 100).unwrap(),
+            None
+        );
+    }
+
+    /// A prune stopped between two batches leaves a floor that is right for
+    /// what is left, and a reopened store goes on from it. The floor may name
+    /// an empty slot, which is where answers then start.
+    #[test]
+    fn an_interrupted_block_history_prune_resumes_from_its_floor() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let (store, chain, _) = store_with_block_history(backend.clone(), 12, 10);
+        assert_eq!(store.prune_block_history_before(9, 4).unwrap(), Some(1..5));
+        drop(store);
+
+        let store = Store::from_db_state(backend.clone()).unwrap().unwrap();
+        assert_eq!(store.block_history_pruned_below().unwrap(), 5);
+        assert_eq!(store.earliest_canonical_block_slot().unwrap(), Some(6));
+        assert_eq!(
+            store.earliest_servable_block_slot().unwrap(),
+            5,
+            "slot 5 was empty, and saying so is an answer"
+        );
+        // The next batch starts at the first block left.
+        assert_eq!(store.prune_block_history_before(9, 4).unwrap(), Some(6..9));
+        assert_eq!(store.prune_block_history_before(9, 4).unwrap(), None);
+        assert_eq!(rows_about(backend.as_ref(), &chain[7].1), 0, "slot 8");
+        assert_eq!(store.earliest_servable_block_slot().unwrap(), 9);
+    }
+
+    /// While the Beacon API index is being backfilled a losing block may not
+    /// be in it yet, so nothing is pruned past it.
+    #[test]
+    fn block_history_is_not_pruned_while_the_api_index_is_incomplete() {
+        let (store, _, _) = store_with_block_history(Arc::new(InMemoryBackend::new()), 12, 10);
+        store
+            .write_index_state(&Default::default(), Vec::new())
+            .expect("reset the index state");
+        assert_eq!(store.prune_block_history_before(9, 100).unwrap(), None);
+        store.backfill_beacon_api_index(usize::MAX).unwrap();
+        assert_eq!(
+            store.prune_block_history_before(9, 100).unwrap(),
+            Some(1..9)
+        );
     }
 
     /// A prune floor row that is not an SSZ `u64` (a short or long value) is

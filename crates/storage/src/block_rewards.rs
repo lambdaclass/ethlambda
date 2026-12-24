@@ -60,7 +60,7 @@ impl StoredBlockRewards {
     }
 }
 
-fn block_rewards_key(root: &H256) -> Vec<u8> {
+pub(crate) fn block_rewards_key(root: &H256) -> Vec<u8> {
     [BLOCK_REWARDS, &root.0].concat()
 }
 
