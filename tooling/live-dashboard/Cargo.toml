@@ -6,12 +6,14 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Same dependencies, at the same versions, as `tooling/event-monitor`.
+# Same dependencies, at the same versions, as `tooling/event-monitor`, and
+# flate2 as in `tooling/heap-profile`.
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8.9"
 clap = { version = "4.6.3", features = ["derive"] }
 eventsource-stream = "0.2.3"
+flate2 = "1.1"
 futures-util = "0.3.33"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "stream", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }

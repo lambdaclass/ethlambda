@@ -22,8 +22,8 @@ with a switch to messages, and in messages otherwise. The two count differently:
 bytes include repeated copies and every peer sent to, messages only first copies.
 
 One collector follows the node and serves every browser from memory, so viewers
-add no load to the node. Peer addresses are never sent to browsers. It is its
-own Cargo workspace and depends on no ethlambda crate.
+add no load to the node. Peer addresses and IDs are never sent to browsers, which
+get a random label per peer instead. It is its own Cargo workspace and depends on no ethlambda crate.
 
 ## Run
 

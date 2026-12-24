@@ -8,6 +8,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 
 use crate::node::unix_now;
+use crate::outage::Outage;
 use crate::state::Hub;
 
 const BINS_PER_SEC: f64 = 10.0;
@@ -19,15 +20,27 @@ const STALLED: Duration = Duration::from_secs(20);
 /// `side`: 0 for the configured node, 1 for the client it is compared with.
 pub async fn follow(client: reqwest::Client, api_url: String, side: usize, hub: Hub) {
     let url = format!("{api_url}/eth/v1/events?topics=single_attestation,block_gossip");
+    let mut outage = Outage::new(
+        [
+            "attestation stream",
+            "the other client's attestation stream",
+        ][side],
+    );
     loop {
-        if let Err(err) = count(&client, &url, side, &hub).await {
-            tracing::warn!(side, %err, "attestation stream failed; reconnecting");
+        if let Err(err) = count(&client, &url, side, &hub, &mut outage).await {
+            outage.failed(&err);
         }
         tokio::time::sleep(RETRY).await;
     }
 }
 
-async fn count(client: &reqwest::Client, url: &str, side: usize, hub: &Hub) -> anyhow::Result<()> {
+async fn count(
+    client: &reqwest::Client,
+    url: &str,
+    side: usize,
+    hub: &Hub,
+    outage: &mut Outage,
+) -> anyhow::Result<()> {
     let response = client.get(url).send().await?.error_for_status()?;
     let mut events = response.bytes_stream().eventsource();
     let mut ticks = tokio::time::interval(Duration::from_secs_f64(1.0 / BINS_PER_SEC));
@@ -36,6 +49,7 @@ async fn count(client: &reqwest::Client, url: &str, side: usize, hub: &Hub) -> a
     // delivers nothing must leave a gap, not a line of zeros.
     let first = tokio::time::timeout(STALLED, events.next()).await?;
     first.context("closed before its first event")??;
+    outage.worked();
     let mut last_event = Instant::now();
     let mut open = Bin {
         at: bin_now(),

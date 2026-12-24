@@ -2,7 +2,7 @@ import { DOT, escape, fmtCount, fmtSecs } from './view.js';
 
 // [header, sort key, cell, tooltip]
 const COLUMNS = [
-  ['peer', (p) => p.id, (p) => escape(p.id.slice(-8))],
+  ['peer', (p) => p.label, (p) => escape(p.label), 'A random label, new each time the dashboard starts.'],
   ['direction', (p) => p.direction, (p) => escape(p.direction)],
   ['transport', (p) => p.transport, (p) => p.transport],
   ['ip', (p) => p.ip, (p) => `v${p.ip}`],
@@ -15,7 +15,7 @@ export function render(state, ui) {
   ui.desc ??= true;
   const peers = [...(state.peers ?? [])];
   const key = COLUMNS[ui.sort][1];
-  peers.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.id < b.id ? -1 : 1) * (ui.desc ? -1 : 1));
+  peers.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.label < b.label ? -1 : 1) * (ui.desc ? -1 : 1));
   const badge = (label, n) => `<span class="badge">${escape(label)} ${n}</span>`;
   const count = (test) => peers.filter(test).length;
   const { scores = {}, columns = {}, goodbyes = {}, mesh } = state.node?.peers ?? {};
@@ -36,7 +36,7 @@ export function render(state, ui) {
     ${perColumn.length ? `<p class="summary"><span class="meta">peers per data column this node keeps</span> ${badge('fewest', Math.min(...perColumn))}${badge('most', Math.max(...perColumn))}</p>` : ''}
     <p class="summary"><span class="meta">goodbyes since start</span> ${reasons}</p>
     <section><table class="dense"><thead><tr>${head}</tr></thead><tbody>${body || `<tr><td colspan="${COLUMNS.length}" class="empty">no peers yet</td></tr>`}</tbody></table></section>
-    <p class="meta">Addresses are left out: they belong to other operators.</p>`;
+    <p class="meta">Addresses and peer IDs are left out: they belong to other operators.</p>`;
 }
 
 export function click(target, ui) {

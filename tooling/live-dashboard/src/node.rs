@@ -1,14 +1,16 @@
 //! Follows the ethlambda node: its event stream, `/metrics` and peer list.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::config::NodeConfig;
+use crate::outage::Outage;
 use crate::phases::PhaseTracker;
 use crate::prom::{Relayed, Scrape, quantile, relayed};
 use crate::state::{Hub, Meta};
@@ -158,11 +160,11 @@ pub async fn fetch_meta(client: &reqwest::Client, node: &NodeConfig) -> anyhow::
 }
 
 pub async fn follow_events(client: reqwest::Client, node: NodeConfig, meta: Meta, hub: Hub) {
+    let mut outage = Outage::new("event stream");
     loop {
         hub.publish("connected", json!(false));
-        if let Err(err) = stream_events(&client, &node, &meta, &hub).await {
-            tracing::warn!(%err, "event stream failed; reconnecting");
-        }
+        let ended = stream_events(&client, &node, &meta, &hub, &mut outage).await;
+        outage.failed(&ended.err().unwrap_or_else(|| anyhow!("closed by the node")));
         tokio::time::sleep(RETRY).await;
     }
 }
@@ -172,9 +174,11 @@ async fn stream_events(
     node: &NodeConfig,
     meta: &Meta,
     hub: &Hub,
+    outage: &mut Outage,
 ) -> anyhow::Result<()> {
     let url = format!("{}/eth/v1/events?topics={TOPICS}", node.api_url);
     let response = client.get(url).send().await?.error_for_status()?;
+    outage.worked();
     hub.publish("connected", json!(true));
     let mut events = response.bytes_stream().eventsource();
     while let Some(event) = events.next().await {
@@ -198,7 +202,8 @@ fn apply_event(meta: &Meta, hub: &Hub, topic: &str, data: &Value, now: f64) {
     };
     let Some(root) = root.as_str() else { return };
     let start = meta.genesis_time as f64 + (slot * meta.slot_ms) as f64 / 1000.0;
-    let at = (now - start) * 1000.0;
+    // To 0.1 ms: more digits are most of what a new browser downloads.
+    let at = ((now - start) * 10_000.0).round() / 10.0;
     // Catch-up and backfill say nothing about how a slot went.
     if at > 2.0 * meta.slot_ms as f64 {
         return;
@@ -221,6 +226,7 @@ fn apply_event(meta: &Meta, hub: &Hub, topic: &str, data: &Value, now: f64) {
 
 pub async fn poll_metrics(client: reqwest::Client, node: NodeConfig, hub: Hub) {
     let url = format!("{}/metrics", node.metrics_url);
+    let mut outage = Outage::new("/metrics");
     let mut tracker = PhaseTracker::default();
     let mut window: VecDeque<(f64, Scrape)> = VecDeque::new();
     let mut viewed_at = 0.0;
@@ -231,10 +237,16 @@ pub async fn poll_metrics(client: reqwest::Client, node: NodeConfig, hub: Hub) {
         let scrape = match scrape(&client, &url).await {
             Ok(scrape) => scrape,
             Err(err) => {
-                tracing::warn!(%err, "metrics scrape failed");
+                if outage.failed(&err) {
+                    hub.publish("metrics", json!(false));
+                }
                 continue;
             }
         };
+        if outage.is_down() {
+            hub.publish("metrics", json!(true));
+        }
+        outage.worked();
         let now = unix_now();
         if let Some(phases) = tracker.observe(&scrape) {
             hub.set_phases(phases);
@@ -265,7 +277,7 @@ pub async fn poll_metrics(client: reqwest::Client, node: NodeConfig, hub: Hub) {
 async fn scrape(client: &reqwest::Client, url: &str) -> anyhow::Result<Scrape> {
     let response = client
         .get(url)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(5))
         .send()
         .await?
         .error_for_status()?;
@@ -311,6 +323,10 @@ fn node_view(old: &Scrape, new: &Scrape) -> Value {
 /// Peers without their addresses: the page may be public, and those belong to
 /// other operators.
 pub async fn poll_peers(client: reqwest::Client, node: NodeConfig, hub: Hub) {
+    // Browsers get a random label: even part of a peer ID can be matched to an
+    // address in the public DHT.
+    let labels = RandomState::new();
+    let mut outage = Outage::new("peer list");
     let mut first_seen: HashMap<String, f64> = HashMap::new();
     let mut baseline = true;
     let mut ticks = tokio::time::interval(PEERS_INTERVAL);
@@ -321,10 +337,11 @@ pub async fn poll_peers(client: reqwest::Client, node: NodeConfig, hub: Hub) {
         let reply = match get_json(&client, url).await {
             Ok(reply) => reply,
             Err(err) => {
-                tracing::warn!(%err, "peer list failed");
+                outage.failed(&err);
                 continue;
             }
         };
+        outage.worked();
         let now = unix_now();
         let peers: Vec<Value> = reply["data"]
             .as_array()
@@ -340,7 +357,7 @@ pub async fn poll_peers(client: reqwest::Client, node: NodeConfig, hub: Hub) {
                         .or_insert(if baseline { 0.0 } else { now });
                 let address = peer["last_seen_p2p_address"].as_str().unwrap_or_default();
                 Some(json!({
-                    "id": id,
+                    "label": format!("{:08x}", labels.hash_one(id) as u32),
                     "direction": peer["direction"],
                     "transport": if address.contains("/quic") { "quic" } else { "tcp" },
                     "ip": if address.starts_with("/ip6") { 6 } else { 4 },
@@ -348,7 +365,12 @@ pub async fn poll_peers(client: reqwest::Client, node: NodeConfig, hub: Hub) {
                 }))
             })
             .collect();
-        let live: HashSet<&str> = peers.iter().filter_map(|p| p["id"].as_str()).collect();
+        let live: HashSet<&str> = reply["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["peer_id"].as_str())
+            .collect();
         first_seen.retain(|id, _| live.contains(id.as_str()));
         baseline = false;
         hub.publish("peers", json!(peers));

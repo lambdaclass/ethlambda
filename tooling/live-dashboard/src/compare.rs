@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::config::CompareConfig;
 use crate::node::unix_now;
+use crate::outage::Outage;
 use crate::state::Hub;
 
 const HISTORY_SECS: f64 = 6.0 * 3600.0;
@@ -91,6 +92,8 @@ impl Prometheus<'_> {
 /// Prometheus writes a sample as `[time, "value"]`.
 fn point(value: &Value) -> Option<(f64, f64)> {
     let number: f64 = value[1].as_str()?.parse().ok()?;
+    // Four decimals suit cores and milliseconds alike.
+    let number = (number * 1e4).round() / 1e4;
     number.is_finite().then_some((value[0].as_f64()?, number))
 }
 
@@ -113,19 +116,29 @@ pub async fn run(client: reqwest::Client, config: CompareConfig, hub: Hub) {
     let mut slots: [[Arrivals; 2]; 2] = Default::default();
     let mut from = unix_now() - HISTORY_SECS;
     let mut round = 0;
+    let mut slots_outage = Outage::new("comparison: slot query");
+    let mut resources_outage = Outage::new("comparison: resource query");
     loop {
         match refresh_slots(&prometheus, &mut slots, from).await {
             Ok(until) => {
+                slots_outage.worked();
                 // Overlap, so a scrape that was late to land is picked up.
                 from = until - 120.0;
                 publish_slots(&slots, &hub);
             }
-            Err(err) => tracing::warn!(%err, "comparison: slot query failed"),
+            Err(err) => {
+                slots_outage.failed(&err);
+            }
         }
         if round % SLOW_EVERY == 0 {
             match resources(&prometheus).await {
-                Ok(payload) => hub.publish("compare", payload),
-                Err(err) => tracing::warn!(%err, "comparison: resource query failed"),
+                Ok(payload) => {
+                    resources_outage.worked();
+                    hub.publish("compare", payload);
+                }
+                Err(err) => {
+                    resources_outage.failed(&err);
+                }
             }
         }
         round += 1;

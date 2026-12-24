@@ -204,9 +204,9 @@ jobs:
 
   # tooling/event-monitor, tooling/heap-profile and tooling/live-dashboard each
   # declare their own [workspace] table, so both jobs above stop at the root
-  # members and never reach them. Hence their own job, and the `workspaces` input below pointing
-  # the cache at their target dirs. heap-profile must stay out of the root
-  # workspace: see its README.
+  # members and never reach them. Hence their own job, and the `workspaces` input
+  # below pointing the cache at their target dirs. heap-profile must stay out of
+  # the root workspace: see its README.
   #
   # `--locked` so the committed Cargo.lock is actually enforced: without it
   # cargo silently resolves and rewrites the lockfile in CI, and a stale or
@@ -248,6 +248,25 @@ jobs:
       - name: Test live-dashboard
         working-directory: tooling/live-dashboard
         run: cargo test --locked
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+
+      # The page has no build step, so nothing else would notice a syntax error
+      # or an import of a name that is gone. `app.js` needs a browser to run and
+      # is only parsed; loading the rest checks their imports too.
+      - name: Check live-dashboard's page
+        working-directory: tooling/live-dashboard
+        run: |
+          cp -r web "$RUNNER_TEMP/web"
+          cd "$RUNNER_TEMP/web"
+          echo '{"type":"module"}' > package.json
+          node --check app.js
+          for file in *.js; do
+            [ "$file" = app.js ] || node -e 'import(process.argv[1])' "./$file"
+          done
 
       - name: Lint heap-profile
         working-directory: tooling/heap-profile

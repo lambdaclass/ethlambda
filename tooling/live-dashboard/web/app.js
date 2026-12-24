@@ -16,7 +16,7 @@ const LABELS = { slots: 'Slots', peers: 'Peers', gossip: 'Gossip', flow: 'Data f
 const TICK_MS = 100;
 /** Panes that draw nothing within a slot. */
 const SLOW = { peers: 1000 };
-const EVENTS = ['slot', 'sample', 'votes', 'pairs', 'node', 'peers', 'compare', 'delay', 'connected', 'silver'];
+const EVENTS = ['slot', 'sample', 'votes', 'pairs', 'node', 'peers', 'compare', 'delay', 'connected', 'metrics', 'silver'];
 
 const root = document.getElementById('pane');
 const nav = document.getElementById('nav');
@@ -57,9 +57,17 @@ function show() {
   render();
 }
 
-function showStatus(text, live) {
+function showStatus(text, live = false) {
   status.textContent = text;
   status.className = live ? 'live' : 'down';
+}
+
+/** Which of the node's two feeds have stopped: each feeds different charts. */
+function nodeStatus() {
+  const metrics = state.metrics ?? true;
+  if (state.connected && metrics) showStatus('live', true);
+  else if (state.connected) showStatus('metrics stopped');
+  else showStatus(metrics ? 'events stopped' : 'node unreachable');
 }
 
 root.addEventListener('mouseover', (e) => PANES[active]?.hover?.(e.target, ui[active], root));
@@ -91,17 +99,17 @@ document.addEventListener('keydown', (e) => {
 const source = new EventSource('stream');
 source.addEventListener('snapshot', (e) => {
   state = new State(JSON.parse(e.data));
-  showStatus(state.connected ? 'live' : 'node unreachable', state.connected);
+  nodeStatus();
   show();
 });
 for (const event of EVENTS) {
   source.addEventListener(event, (e) => {
     state.apply(event, JSON.parse(e.data));
-    if (event === 'connected') showStatus(state.connected ? 'live' : 'node unreachable', state.connected);
+    if (event === 'connected' || event === 'metrics') nodeStatus();
   });
 }
 source.onerror = () => {
-  showStatus('reconnecting', false);
+  showStatus('reconnecting');
   // The browser gives up by itself after some errors, such as a proxy's 502.
   if (source.readyState === EventSource.CLOSED) setTimeout(() => location.reload(), 5000);
 };
