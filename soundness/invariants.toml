@@ -3027,3 +3027,236 @@ names = [
     "store::tests::a_truncated_state_delta_is_an_error",
     "store::tests::the_snapshot_walk_follows_old_parent_linked_rows_to_the_snapshot",
 ]
+
+[[invariant]]
+id = "DA-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "An envelope waits for its columns only when nothing else can refuse it"
+summary = """
+An envelope for an imported gloas block, whose sampled columns are not all
+stored, is held in the one place its block has only once it passed every check
+it is applied under: `verify_execution_payload_envelope`, the builder's
+signature included, the block hash recomputed from the payload, and the gossip
+rules. The builder that won the bid can sign any number of envelopes naming
+the bid's block hash, so a signature alone would let one of them hold the place
+until the columns came in and have the honest envelope dropped. A rule that
+cannot be answered refuses nothing: the finalized block's own envelope is
+ignored by the gossip rules for its age, and its children may still wait for
+it.
+
+Not covered: with every sampled column stored, an envelope is applied without
+being held, and there the recomputed hash only decides whether it counts as
+seen. A payload that does not hash to its block hash is then refused by the
+execution client, and by nothing on a node run without one.
+"""
+covers = [
+    "crates/blockchain/src/beacon_envelope.rs",
+]
+min_executed = 2
+planted_patches = [
+    "da-006-envelope-parked-on-its-signature-alone.patch",
+    "da-006-unanswered-rule-refuses-the-envelope.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_envelope::tests::a_builders_second_envelope_does_not_take_the_parking_slot",
+    "beacon_envelope::tests::the_finalized_blocks_own_envelope_parks_and_an_altered_one_does_not",
+]
+
+[[invariant]]
+id = "DA-007"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A by-root answer carries no column of a block this node has not imported or has refused"
+summary = """
+A `DataColumnSidecarsByRoot` answer is planned from admitted blocks: a block
+parked before import has a row and may have columns, but its state transition has
+not run, so its root is passed over as an unknown one is. So is the root of a
+block whose payload the execution client found `INVALID`, whose import rows
+outlive the verdict.
+
+The specification has a client serve a sidecar as soon as it passes the gossip
+rules, which is before its block is imported (docs/spec_deviations.md, "Data
+columns are served by root only once their block is imported").
+"""
+covers = [
+    "crates/storage/src/store.rs",
+]
+min_executed = 1
+planted_patches = [
+    "da-007-parked-blocks-columns-served.patch",
+    "da-007-refused-blocks-columns-served.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::a_root_answer_leaves_out_the_columns_of_parked_and_refused_blocks",
+]
+
+[[invariant]]
+id = "GOSSIP-003"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A head behind the clock is not held against an honest peer"
+summary = """
+The operation, payload attestation and sync committee topics are judged against
+the head's post-state, which is behind the wall clock while the node catches up
+and at the start of an epoch, or of a fork, whose first slots are empty.
+
+While the head state's epoch is before the clock's, a validator it does not
+know, or not as active yet or for long enough, is an IGNORE for an exit, a
+slashing or a credential change. With the head at the clock's epoch it is the
+specification's REJECT, and what no later state could accept is a REJECT either
+way. A slashing's domain is the one `get_domain` gives once the head reaches the
+clock's epoch, so one over a new fork's first slots is judged under that fork
+before any of its blocks is imported, and one over slots of a fork still to come
+under the current one. A payload attestation is judged under the schedule's fork
+at its slot. For it and for a sync committee message or contribution, a slot the
+head has no committee for is an IGNORE, asked before whether the head knows the
+validator.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/operations.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs",
+]
+min_executed = 7
+planted_patches = [
+    "gossip-003-head-at-the-clock-ignores.patch",
+    "gossip-003-lagging-head-rejects.patch",
+    "gossip-003-payload-vote-under-the-heads-fork.patch",
+    "gossip-003-payload-voter-looked-up-before-its-committee.patch",
+    "gossip-003-slashed-validator-excused.patch",
+    "gossip-003-slashing-under-a-fork-to-come.patch",
+    "gossip-003-slashing-under-the-heads-fork.patch",
+    "gossip-003-sync-aggregator-looked-up-before-its-committee.patch",
+    "gossip-003-sync-voter-looked-up-before-its-committee.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::operations::tests::a_slashing_is_judged_under_the_new_fork_before_the_head_reaches_it",
+    "beacon::gossip::operations::tests::a_slashing_over_a_fork_still_to_come_is_judged_under_the_current_one",
+    "beacon::gossip::operations::tests::a_validator_newer_than_a_lagging_head_is_ignored_and_rejected_at_the_head",
+    "beacon::gossip::operations::tests::a_lagging_head_still_rejects_what_no_later_state_accepts",
+    "beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind",
+    "beacon::gossip::payload_attestation::tests::a_vote_no_window_answers_is_ignored_even_from_an_unknown_validator",
+    "beacon::gossip::sync_committee::tests::a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator",
+]
+
+[[invariant]]
+id = "GOSSIP-004"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A gloas sidecar no bid could make valid is rejected before the store is read"
+summary = """
+A gossiped gloas column sidecar whose column index is out of range, or that
+carries no cell, not one proof a cell, or more cells than its epoch allows a bid
+to commit to, is a REJECT in the checks the P2P actor runs inline. It reads no
+store row, takes no permit of the blocking pool, and is not queued for its
+block.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+]
+min_executed = 1
+planted_patches = [
+    "gossip-004-misshapen-sidecar-goes-on-to-the-store.patch",
+    "gossip-004-missing-proof-taken.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::column::tests::a_misshapen_gloas_sidecar_is_rejected_before_the_store_is_read",
+]
+
+[[invariant]]
+id = "NET-007"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A block answer is held to its request and hashed off the P2P actor"
+summary = """
+An answer to a by-root request, which names one block, holds at most one, and an
+answer to a range request at least one block and at most one a slot asked for,
+each at one of those slots, on beacon and lean alike. It is judged as received,
+with nothing filtered out first: one the request does not allow is refused
+whole, charged to its peer, and none of its blocks reaches the chain actor. A
+lean range answer is one chain in slot order too, as beacon's has to be.
+
+Every root this needs is computed on the blocking pool, lean's as well as
+beacon's (`NET-003`), and a lean batch whose session ended while it was checked
+is dropped, whatever the check found.
+"""
+covers = [
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 6
+planted_patches = [
+    "net-007-by-root-count-not-checked.patch",
+    "net-007-ended-lean-sessions-batch-counted.patch",
+    "net-007-lean-range-answer-hashed-on-the-actor.patch",
+    "net-007-lean-range-chain-not-checked.patch",
+    "net-007-padded-beacon-range-answer-taken.patch",
+    "net-007-range-count-not-checked.patch",
+    "net-007-range-window-not-checked.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_block_range_answer_its_request_does_not_allow_is_refused",
+    "req_resp::handlers::tests::a_by_root_answer_of_more_than_one_block_is_a_failed_attempt",
+    "req_resp::handlers::tests::a_checked_lean_batch_counts_only_for_the_session_that_sent_it",
+    "req_resp::handlers::tests::a_lean_range_answer_that_is_not_one_chain_is_refused",
+    "req_resp::handlers::tests::a_padded_beacon_range_answer_fails_its_batch",
+    "req_resp::handlers::tests::lean_block_answers_are_hashed_off_the_actor",
+]
+
+[[invariant]]
+id = "API-012"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A node without an execution client serves no contribution and no gloas block"
+summary = """
+No block is optimistic on a node run without an execution client, since nothing
+there checks one, so the optimistic checks alone would pass a chain nobody
+validated. `GET /eth/v1/validator/sync_committee_contribution` and
+`POST /eth/v4/validator/blocks/{slot}` answer `503` on such a node, the second
+whatever builder bids it holds for the slot. A request that is malformed is
+still a `400` there.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/sync_committee.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
+]
+min_executed = 2
+planted_patches = [
+    "api-012-block-produced-on-a-bid-without-an-execution-client.patch",
+    "api-012-contribution-served-without-an-execution-client.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::gloas_proposal::tests::producing_without_an_execution_client_is_a_503",
+    "beacon::sync_committee::tests::a_contribution_without_an_execution_client_is_a_503",
+]

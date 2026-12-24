@@ -94,6 +94,74 @@ At `9db0e05d` (tree `e8c4624e`):
 - `./soundness/verify.sh --full` has not been recorded with all 46 in the
   registry; the last full run is the one at `1b39b5cf` below.
 
+## S2 — envelopes, lagging heads, block answers and nodes without an engine
+
+`DA-006`, `DA-007`, `GOSSIP-003`, `GOSSIP-004`, `NET-007` and `API-012` join S2.
+Their rows are in the `S2 invariants` table under "Foundation, S0 network and
+Beacon API bounds, S2 light client and rewards". 19 tests, 24 patches.
+
+- `cpu-001-slashing-keys-on-the-global-pool` was rewritten against the call it
+  removes, which now takes the clock. What it plants, and the test it must fail,
+  are unchanged.
+- The payload attestation pool's tests signed under a state whose `fork` was all
+  zeros on a gloas schedule. Their state now names the version the schedule
+  gives, which is what a validator client signs under.
+
+### Evidence
+
+- `./soundness/verify.sh --structural` passes its eight gates, and
+  `./soundness/verify.sh --invariants` runs 470 registered tests by exact name,
+  all passing.
+- The Beacon spec vectors pass on both presets with the fixture-driven unit
+  tests on: 7,928 mainnet and 54,238 minimal cases, 505 and 507 of them gossip
+  ones.
+- `./soundness/planted/run.sh`, given the 24 patches, the rewritten one, and the
+  three `NET-003` ones on the by-root path lean now shares, killed 28 of 28:
+
+| Patch | Invariant | Result | Tests run | Failed | Expected failure |
+|---|---|---|---|---|---|
+| `api-012-block-produced-on-a-bid-without-an-execution-client.patch` | API-012 | KILLED | 2 | 1 | `beacon::gloas_proposal::tests::producing_without_an_execution_client_is_a_503` |
+| `api-012-contribution-served-without-an-execution-client.patch` | API-012 | KILLED | 2 | 1 | `beacon::sync_committee::tests::a_contribution_without_an_execution_client_is_a_503` |
+| `cpu-001-slashing-keys-on-the-global-pool.patch` | CPU-001 | KILLED | 5 | 1 | `beacon::gossip::operations::tests::an_attester_slashing_is_checked_while_rayons_global_pool_is_busy` |
+| `da-006-envelope-parked-on-its-signature-alone.patch` | DA-006 | KILLED | 2 | 2 | `beacon_envelope::tests::a_builders_second_envelope_does_not_take_the_parking_slot` |
+| `da-006-unanswered-rule-refuses-the-envelope.patch` | DA-006 | KILLED | 2 | 1 | `beacon_envelope::tests::the_finalized_blocks_own_envelope_parks_and_an_altered_one_does_not` |
+| `da-007-parked-blocks-columns-served.patch` | DA-007 | KILLED | 1 | 1 | `store::tests::a_root_answer_leaves_out_the_columns_of_parked_and_refused_blocks` |
+| `da-007-refused-blocks-columns-served.patch` | DA-007 | KILLED | 1 | 1 | `store::tests::a_root_answer_leaves_out_the_columns_of_parked_and_refused_blocks` |
+| `gossip-003-head-at-the-clock-ignores.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::operations::tests::a_validator_newer_than_a_lagging_head_is_ignored_and_rejected_at_the_head` |
+| `gossip-003-lagging-head-rejects.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::operations::tests::a_validator_newer_than_a_lagging_head_is_ignored_and_rejected_at_the_head` |
+| `gossip-003-payload-vote-under-the-heads-fork.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind` |
+| `gossip-003-payload-voter-looked-up-before-its-committee.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::payload_attestation::tests::a_vote_no_window_answers_is_ignored_even_from_an_unknown_validator` |
+| `gossip-003-slashed-validator-excused.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::operations::tests::a_lagging_head_still_rejects_what_no_later_state_accepts` |
+| `gossip-003-slashing-under-a-fork-to-come.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::operations::tests::a_slashing_over_a_fork_still_to_come_is_judged_under_the_current_one` |
+| `gossip-003-slashing-under-the-heads-fork.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::operations::tests::a_slashing_is_judged_under_the_new_fork_before_the_head_reaches_it` |
+| `gossip-003-sync-aggregator-looked-up-before-its-committee.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::sync_committee::tests::a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator` |
+| `gossip-003-sync-voter-looked-up-before-its-committee.patch` | GOSSIP-003 | KILLED | 7 | 1 | `beacon::gossip::sync_committee::tests::a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator` |
+| `gossip-004-misshapen-sidecar-goes-on-to-the-store.patch` | GOSSIP-004 | KILLED | 1 | 1 | `beacon::gossip::column::tests::a_misshapen_gloas_sidecar_is_rejected_before_the_store_is_read` |
+| `gossip-004-missing-proof-taken.patch` | GOSSIP-004 | KILLED | 1 | 1 | `beacon::gossip::column::tests::a_misshapen_gloas_sidecar_is_rejected_before_the_store_is_read` |
+| `net-003-by-root-answer-hashed-on-the-actor.patch` | NET-003 | KILLED | 9 | 1 | `req_resp::handlers::tests::a_beacon_by_root_answer_is_hashed_off_the_calling_thread` |
+| `net-003-by-root-hashing-unbounded.patch` | NET-003 | KILLED | 9 | 1 | `req_resp::handlers::tests::by_root_answers_are_hashed_under_a_bounded_number_of_permits` |
+| `net-003-stale-by-root-answer-taken.patch` | NET-003 | KILLED | 9 | 3 | `req_resp::handlers::tests::a_by_root_answer_is_taken_only_while_its_request_is_in_flight` |
+| `net-007-by-root-count-not-checked.patch` | NET-007 | KILLED | 6 | 1 | `req_resp::handlers::tests::a_by_root_answer_of_more_than_one_block_is_a_failed_attempt` |
+| `net-007-ended-lean-sessions-batch-counted.patch` | NET-007 | KILLED | 6 | 1 | `req_resp::handlers::tests::a_checked_lean_batch_counts_only_for_the_session_that_sent_it` |
+| `net-007-lean-range-answer-hashed-on-the-actor.patch` | NET-007 | KILLED | 6 | 1 | `req_resp::handlers::tests::lean_block_answers_are_hashed_off_the_actor` |
+| `net-007-lean-range-chain-not-checked.patch` | NET-007 | KILLED | 6 | 1 | `req_resp::handlers::tests::a_lean_range_answer_that_is_not_one_chain_is_refused` |
+| `net-007-padded-beacon-range-answer-taken.patch` | NET-007 | KILLED | 6 | 1 | `req_resp::handlers::tests::a_padded_beacon_range_answer_fails_its_batch` |
+| `net-007-range-count-not-checked.patch` | NET-007 | KILLED | 6 | 1 | `req_resp::handlers::tests::a_block_range_answer_its_request_does_not_allow_is_refused` |
+| `net-007-range-window-not-checked.patch` | NET-007 | KILLED | 6 | 2 | `req_resp::handlers::tests::a_block_range_answer_its_request_does_not_allow_is_refused` |
+
+### Remaining limitations
+
+- An envelope whose sampled columns are all stored is applied without being held.
+  On a node without an execution client nothing there refuses a payload that does
+  not hash to its block hash (`DA-006`).
+- A node holding a block for some of its sampled columns serves none of the ones
+  it has by root until the block is imported, where the specification has it
+  serve each as soon as it passes the gossip rules (`DA-007`).
+- With the head behind the clock, a forged operation naming a validator the head
+  does not know is ignored, and its sender is not penalized (`GOSSIP-003`).
+- `./soundness/verify.sh --full` was not run with these six in the registry: the
+  other planted patches were checked to apply, not run again.
+
 ## S2 — gossip byte counters
 
 `NET-006` joins S2. Its row is in the `S2 invariants` table under "Foundation,
@@ -1855,6 +1923,12 @@ The Makefile's two test halves at `9e5ee06c`:
 | `DA-005` | Beacon | A gloas root was held to the slot of the first sidecar parked for it, and that slot is the sender's word. One sidecar naming a wrong slot had every honest gossiped column of the block dropped. | The block's stored row decides once there is one, and what was parked under another slot is dropped. Until then the columns that lost are remembered and asked for by root when the block imports. |
 | `STORE-004` | Shared | `repair_head` returned at once when the head had a state, and otherwise removed only the blocks between the head and the ancestor it rewound to. A stateless leaf on another branch stayed in `LiveChain`, where `get_head` fails on it, and hopped blocks kept the summaries that read as "imported". | Every live block above the finalized one with no state and no descendant with one goes, with its summary, slot and parent rows, in one batch with the head's move. Which have a state is read from keys alone. |
 | `STORE-005` | Beacon | `unframe` sliced a stored frame unchecked, the walks to a snapshot followed whatever base it named, and its target length was allocated as read. `execution_payload_envelopes_of` expected every named block's row to give its slot, on the P2P actor. | Each is an error with its reason: a short frame, a base not earlier than its child, more deltas than an interval has slots, a target past 1 GiB. The state writer, whose thread died on a corrupt parent row, writes a snapshot instead. A corrupt block row fails the envelope plan, which is answered with a server error. |
+| `DA-006` | Beacon | An envelope waiting for its columns was held on the builder's signature alone, one per block, and one that failed the gossip rules was logged as not seen and held all the same. A builder that won its bid could sign a second envelope over the same block hash, have it arrive first, and shut its own honest one, or its proposer's block, out until the columns came in. | It is now held only once it passed every check it is applied under and hashes to the bid's block hash, and a refused one leaves the place to the next. A rule that cannot be answered still refuses nothing, so the finalized block's own envelope is held as before |
+| `DA-007` | Beacon | `data_column_sidecars_of` asked only for a block row, which a parked block has too, so a peer naming its root was served the columns of a block whose state transition had not run, and of one whose payload the execution client had refused. | Both are now passed over like a root this node does not hold |
+| `GOSSIP-003` | Beacon | Slashings and payload attestations took their domain from the head state's `fork`, so past a fork boundary, and until a block of the new fork was imported, a valid one was a REJECT. So was any operation of a validator deposited or activated since the head, while the head was behind the clock, and a sync or payload vote whose committee the head could not name when it did not know the validator either. | The domain is now the one the head will have at the clock's epoch, and what only a later head can answer is an IGNORE |
+| `GOSSIP-004` | Beacon | `cheap_checks_gloas` left a sidecar's shape to the stateful checks, so an empty or oversized one took a blocking-pool permit, a block read and, for an unknown block, a place in the queue. | The rules that need no bid now run inline |
+| `NET-007` | Shared | No by-root handler refused an answer of more blocks than the one asked for, and both range handlers dropped the blocks outside the range and took the rest, so a peer could pad an answer with as many as the wire allows. Lean hashed its by-root and range answers on the P2P actor, and never checked that a range was one chain. | Answers are now refused whole, and lean's are checked on the blocking pool as beacon's are |
+| `API-012` | Beacon | The sync contribution route asked only whether the block was optimistic, which none is on a node without an execution client, and `produceBlockV4` built on a pooled bid there. | Both answer `503` without an execution client, whatever bids the node holds; a malformed request is still a `400` |
 
 ### Evidence
 

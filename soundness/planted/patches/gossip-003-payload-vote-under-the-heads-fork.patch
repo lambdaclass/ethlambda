@@ -1,0 +1,20 @@
+# Planted bug: a payload attestation is judged under the fork the head state is still in
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs b/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
+@@ -161,11 +161,10 @@
+         return Err(Outcome::Reject(RejectReason::NotInPtc));
+     }
+     // [REJECT] The signature is valid.
+-    let domain = get_domain_from_schedule(
+-        &config,
++    let domain = crate::beacon::helpers::accessors::get_domain(
+         &state,
+         DOMAIN_PTC_ATTESTER,
+-        compute_epoch_at_slot(data.slot),
++        Some(compute_epoch_at_slot(data.slot)),
+     );
+     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
+     let validator = bls::IndexedPubkey {
