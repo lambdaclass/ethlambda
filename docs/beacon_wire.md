@@ -307,9 +307,9 @@ matching `reject_block_failed_validation` vectors are in `SKIPPED`. An
 `execution_payload` whose block state is not in the cache p2p reads (a parent
 imported moments ago, say) is queued and forwarded to the chain actor, which
 verifies every envelope itself, without being propagated. And a
-`payload_attestation_message` is applied to fork choice after p2p verified its
-signature, with the actor re-checking only the store-state conditions (known
-block, current slot, committee seat).
+`payload_attestation_message` is applied to fork choice after p2p, or the Beacon
+API for a submitted one, verified its signature, with the actor re-checking only
+the store-state conditions (known block, current slot, committee seat).
 
 A gloas `data_column_sidecar` whose block has not been seen, or has no
 post-state yet, is queued like any other, but its gossip verdict is held rather
