@@ -2206,6 +2206,11 @@ impl BlockChainServer {
                         None => (None, None),
                     };
                 if let Err(err) = imported {
+                    // The verdict may have taken imported ancestors out of
+                    // fork choice before `on_block` returned.
+                    if matches!(validity, fork_choice::PayloadValidity::Invalidated { .. }) {
+                        self.discard_blocks_held_on_evicted_parents();
+                    }
                     return (timings, Err(err.into()));
                 }
 
@@ -3304,6 +3309,7 @@ impl BlockChainServer {
                 // announcing the new head from here would re-enter the call
                 // being answered.
                 if removed > 0 {
+                    self.discard_blocks_held_on_evicted_parents();
                     self.update_head_from_fork_choice();
                 }
             }
@@ -3425,6 +3431,18 @@ impl BlockChainServer {
                 .has_state_at(slot, &block_root)
                 .expect("DB read should succeed")
         {
+            // Unless an `INVALID` verdict has since taken it out of fork
+            // choice: its post-state is still here, but nothing may build on
+            // it.
+            if self.is_evicted_block(&block_root) {
+                debug!(
+                    %slot,
+                    block_root = %ShortRoot(&block_root.0),
+                    "Refusing a block the execution client's verdict took out of fork choice"
+                );
+                self.discard_pending_subtree(block_root);
+                return None;
+            }
             debug!(
                 %slot,
                 block_root = %ShortRoot(&block_root.0),
@@ -3608,6 +3626,22 @@ impl BlockChainServer {
 
             // Request the actual missing block from network
             self.request_missing_block(missing_root);
+            return None;
+        }
+
+        // The parent's post-state outlives a verdict that takes the parent out
+        // of fork choice, and a block built on a refused payload is refused
+        // with it, as is everything waiting on this block.
+        if self.is_evicted_block(&parent_root) {
+            warn!(
+                %slot,
+                proposer,
+                block_root = %ShortRoot(&block_root.0),
+                parent_root = %ShortRoot(&parent_root.0),
+                "Refusing a block: the execution client's verdict took its parent out of fork choice"
+            );
+            metrics::inc_beacon_blocks_refused_before_transition("parent_evicted");
+            self.discard_pending_subtree(block_root);
             return None;
         }
 
@@ -4299,6 +4333,71 @@ impl BlockChainServer {
                 to_discard.push(child_root);
             }
         }
+    }
+
+    /// Whether the block at `root` was imported and then taken out of fork
+    /// choice by an `INVALID` verdict ([`Store::is_evicted_block`]). A read
+    /// that fails answers yes: with no answer, building on the block is what
+    /// is not safe.
+    pub(crate) fn is_evicted_block(&self, root: &H256) -> bool {
+        self.store.is_evicted_block(root).unwrap_or_else(|err| {
+            warn!(
+                block_root = %ShortRoot(&root.0),
+                %err,
+                "Could not tell whether a block is still in fork choice; treating it as refused"
+            );
+            true
+        })
+    }
+
+    /// Drop everything held on a block an `INVALID` verdict took out of fork
+    /// choice, with its descendants: the blocks waiting for that block, for
+    /// its payload or, themselves its children, for their columns, and the
+    /// envelopes waiting to be applied to it.
+    ///
+    /// Run after every verdict that removed blocks. Each of these waits ends
+    /// on an event the removal does not stop (columns land, an envelope is
+    /// verified), and would then try to build on a block that is gone.
+    ///
+    /// Found by asking every root something is held on, rather than from the
+    /// list of blocks removed: a verdict that arrives with a block's import
+    /// removes its ancestors inside `fork_choice::on_block`, which has no
+    /// view of these queues.
+    pub(crate) fn discard_blocks_held_on_evicted_parents(&mut self) {
+        let mut held_on: HashMap<H256, Vec<H256>> = HashMap::new();
+        for &root in self.pending_blocks.keys() {
+            held_on.entry(root).or_default();
+        }
+        for (&root, children) in &self.envelopes.blocks_awaiting_parent_payload {
+            held_on.entry(root).or_default().extend(children.keys());
+        }
+        for &root in (self.envelopes.awaiting_import.keys())
+            .chain(self.envelopes.awaiting_columns.keys())
+            .chain(self.envelopes.awaiting_engine.keys())
+        {
+            held_on.entry(root).or_default();
+        }
+        for &block_root in self.blocks_awaiting_columns.keys() {
+            if let Some((_slot, parent_root)) = self.store.block_entry(&block_root) {
+                held_on.entry(parent_root).or_default().push(block_root);
+            }
+        }
+        for (root, children) in held_on {
+            if !self.is_evicted_block(&root) {
+                continue;
+            }
+            debug!(
+                block_root = %ShortRoot(&root.0),
+                "Dropping what was held on a block taken out of fork choice"
+            );
+            self.envelopes.awaiting_columns.remove(&root);
+            self.envelopes.awaiting_engine.remove(&root);
+            self.discard_pending_subtree(root);
+            for child in children {
+                self.discard_pending_subtree(child);
+            }
+        }
+        self.publish_envelope_queues();
     }
 
     /// Drop every held block whose slot is now at or below the finalized
@@ -7085,13 +7184,10 @@ mod tests {
         );
     }
 
-    /// Each successful head computation publishes the fork-choice snapshot
-    /// the Beacon API's debug routes read, carrying what the anchor's import
-    /// recorded, and each publish takes the next version.
-    #[test]
-    fn a_head_recompute_publishes_the_fork_choice_snapshot() {
+    /// A store anchored on a fulu block whose state holds validators, so fork
+    /// choice can compute a head on it. Returns the anchor's root and state.
+    fn fulu_anchor_store() -> (Store, H256, BeaconState) {
         use ethlambda_state_transition::beacon::helpers::test_state::with_validators_at;
-        use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, electra};
         use ethlambda_types::primitives::HashTreeRoot as _;
 
         let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
@@ -7117,11 +7213,205 @@ mod tests {
         let anchor_root = anchor.message_hash_tree_root();
         let store = fork_choice::get_forkchoice_store(
             Arc::new(InMemoryBackend::new()),
-            state,
+            state.clone(),
             anchor,
             &config,
         )
         .expect("anchor store");
+        (store, anchor_root, state)
+    }
+
+    /// The answer to a `forkchoiceUpdated` that no payload on its head's
+    /// chain is valid.
+    fn invalid_with_no_valid_ancestor() -> EnginePayloadStatus {
+        EnginePayloadStatus {
+            status: ethlambda_engine::PayloadStatusValue::Invalid,
+            latest_valid_hash: Some(H256::ZERO),
+            validation_error: None,
+        }
+    }
+
+    /// `F -- b1 -- b2`, with `F` the finalized block and `b2` the head, and a
+    /// sibling branch `F -- a1`, each block with a post-state and a cached
+    /// payload hash, `F`'s included, as after finality's prune.
+    fn server_with_an_unfinalized_branch() -> (BlockChainServer, H256, [H256; 3]) {
+        let (mut store, finalized, state) = fulu_anchor_store();
+        let slot = state.slot();
+        store.insert_beacon_el_block_hash(finalized, slot, H256::repeat_byte(0xf0));
+        let b1 = fulu_block(finalized, slot + 1, 0);
+        let b1_root = b1.message_hash_tree_root();
+        let b2 = fulu_block(b1_root, slot + 2, 0);
+        let b2_root = b2.message_hash_tree_root();
+        let a1 = fulu_block(finalized, slot + 1, 1);
+        let a1_root = a1.message_hash_tree_root();
+        for (root, block, hash) in [
+            (b1_root, b1, 0xb1),
+            (b2_root, b2, 0xb2),
+            (a1_root, a1, 0xa1),
+        ] {
+            let slot = block.slot();
+            store.insert_signed_block(root, block).expect("insert");
+            store.insert_state(root, state.clone()).expect("insert");
+            store.insert_beacon_el_block_hash(root, slot, H256::repeat_byte(hash));
+            store.insert_beacon_optimistic_root(root, slot);
+        }
+        store
+            .update_checkpoints(ethlambda_storage::ForkCheckpoints::head_only(b2_root))
+            .expect("move head");
+        (beacon_server(store), finalized, [b1_root, b2_root, a1_root])
+    }
+
+    /// EIP-3675 lets an execution client answer `INVALID` with an all-zero
+    /// `latestValidHash`: no payload on the head's chain is valid. The
+    /// finalized block is on that chain and cannot go, but everything above
+    /// it does, and the head moves to a branch the verdict said nothing
+    /// about.
+    #[test]
+    fn an_all_zero_latest_valid_hash_moves_the_head_off_the_refused_branch() {
+        let (mut server, finalized, [b1, b2, a1]) = server_with_an_unfinalized_branch();
+
+        server.apply_forkchoice_verdict(
+            b2,
+            H256::repeat_byte(0xb2),
+            false,
+            &invalid_with_no_valid_ancestor(),
+        );
+
+        let index = server.store.block_index();
+        assert!(index.contains_key(&finalized), "the finalized block stays");
+        assert!(index.contains_key(&a1), "the sibling branch stays");
+        assert!(!index.contains_key(&b1));
+        assert!(!index.contains_key(&b2));
+        for root in [b1, b2] {
+            assert_eq!(
+                server.store.api_execution_verdict(&root).unwrap(),
+                Some(ExecutionVerdict::Invalid)
+            );
+        }
+        let (_slot, head) = server.store.beacon_head().expect("a head");
+        assert_eq!(head, a1);
+    }
+
+    /// A leaf whose state was never written fails every head computation that
+    /// reaches it, whichever branch the head is on. The repair a restart runs
+    /// takes it out, and the head is found again.
+    #[test]
+    fn a_stateless_leaf_beside_the_head_is_repaired_and_the_head_found() {
+        let (server, _finalized, [_b1, b2, a1]) = server_with_an_unfinalized_branch();
+        let mut store = server.store.clone();
+        let config = store.config();
+        let slot = store.block_entry(&b2).expect("stored").0;
+        let leaf = fulu_block(a1, slot, 1);
+        let leaf_root = leaf.message_hash_tree_root();
+        store.insert_signed_block(leaf_root, leaf).expect("insert");
+        assert!(matches!(
+            fork_choice::get_head(&mut store, &config),
+            Err(BeaconError::SpecAssert(_))
+        ));
+
+        store.repair_head().expect("repair");
+
+        assert!(!store.block_index().contains_key(&leaf_root));
+        let head = fork_choice::get_head(&mut store, &config).expect("a head");
+        assert!([b2, a1].contains(&head));
+    }
+
+    /// A verdict that takes blocks out of fork choice takes what was waiting
+    /// on them too: a block waiting for its parent, one waiting for its
+    /// columns, and what waits on those. Nothing held on the sibling branch
+    /// is touched.
+    #[test]
+    fn a_verdict_that_evicts_blocks_drops_what_was_held_on_them() {
+        let (mut server, _finalized, [_b1, b2, a1]) = server_with_an_unfinalized_branch();
+        let slot = server.store.block_entry(&b2).expect("stored").0;
+        let mut held = |parent, slot, columns: usize| {
+            let block = fulu_block(parent, slot, columns);
+            let root = block.message_hash_tree_root();
+            server
+                .store
+                .insert_pending_block(root, block)
+                .expect("park");
+            root
+        };
+        let for_columns = held(b2, slot + 1, 1);
+        let its_child = held(for_columns, slot + 2, 0);
+        let waiting = held(b2, slot + 1, 0);
+        let on_sibling = held(a1, slot + 1, 1);
+        server.blocks_awaiting_columns = [(for_columns, slot + 1), (on_sibling, slot + 1)].into();
+        for (parent, child) in [(for_columns, its_child), (b2, waiting)] {
+            server
+                .pending_blocks
+                .entry(parent)
+                .or_default()
+                .insert(child);
+            server.pending_block_parents.insert(child, parent);
+        }
+
+        server.apply_forkchoice_verdict(
+            b2,
+            H256::repeat_byte(0xb2),
+            false,
+            &invalid_with_no_valid_ancestor(),
+        );
+
+        assert!(server.pending_blocks.is_empty());
+        assert!(server.pending_block_parents.is_empty());
+        assert_eq!(
+            server.blocks_awaiting_columns.keys().collect::<Vec<_>>(),
+            [&on_sibling]
+        );
+    }
+
+    /// A block a verdict took out of fork choice keeps its post-state, which
+    /// is what an import otherwise reads as "already here" and as "its child
+    /// can be built". Neither a second copy of it nor a child brings its
+    /// branch back.
+    #[tokio::test]
+    async fn an_evicted_block_is_not_imported_again_and_takes_no_child() {
+        let (mut server, _finalized, [_b1, b2, a1]) = server_with_an_unfinalized_branch();
+        let again = server.store.get_signed_block(&b2).unwrap().expect("stored");
+        let slot = again.slot();
+        server.apply_forkchoice_verdict(
+            b2,
+            H256::repeat_byte(0xb2),
+            false,
+            &invalid_with_no_valid_ancestor(),
+        );
+        assert!(server.store.has_state(&b2).unwrap(), "the premise");
+
+        let child = fulu_block(b2, slot + 1, 0);
+        let child_root = child.message_hash_tree_root();
+        let grandchild = H256::repeat_byte(0x9c);
+        server
+            .pending_blocks
+            .entry(child_root)
+            .or_default()
+            .insert(grandchild);
+        server.pending_block_parents.insert(grandchild, child_root);
+        let mut queue = VecDeque::new();
+        for block in [again, child] {
+            let outcome = server
+                .process_or_pend_block(block, ImportTimings::default(), &mut queue)
+                .await;
+            assert!(outcome.is_none());
+        }
+
+        assert!(queue.is_empty(), "nothing released");
+        assert!(server.pending_blocks.is_empty(), "nothing left waiting");
+        assert!(server.pending_block_parents.is_empty());
+        assert!(!server.store.has_block(&child_root), "not even parked");
+        let index = server.store.block_index();
+        assert!(!index.contains_key(&b2));
+        assert!(!index.contains_key(&child_root));
+        assert_eq!(server.store.head().expect("head"), a1);
+    }
+
+    /// Each successful head computation publishes the fork-choice snapshot
+    /// the Beacon API's debug routes read, carrying what the anchor's import
+    /// recorded, and each publish takes the next version.
+    #[test]
+    fn a_head_recompute_publishes_the_fork_choice_snapshot() {
+        let (store, anchor_root, _state) = fulu_anchor_store();
         let mut server = beacon_server(store);
         assert!(server.store.fork_choice_snapshot().is_none());
 

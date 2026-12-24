@@ -18,8 +18,8 @@ use rayon::prelude::*;
 use tracing::debug;
 
 use super::{
-    IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlockColumns, SeenColumns,
-    finalized_ancestry, finalized_start_slot, is_future_slot,
+    FinalizedAncestry, IgnoreReason, Outcome, QueueReason, RejectReason, SeenBlockColumns,
+    SeenColumns, finalized_ancestry, finalized_start_slot, is_future_slot,
 };
 use crate::beacon::bls;
 use crate::beacon::config::Config;
@@ -39,7 +39,7 @@ use crate::beacon::lean_boundary::lean_block_unreachable;
 use crate::beacon::precheck;
 use crate::beacon::preset;
 use crate::beacon::primitives::HashTreeRoot as _;
-use crate::beacon::primitives::{BlsSignature, KzgCommitment, Root, Slot, ValidatorIndex};
+use crate::beacon::primitives::{BlsSignature, Epoch, KzgCommitment, Root, Slot, ValidatorIndex};
 use crate::beacon::stf;
 use crate::metrics;
 
@@ -539,6 +539,13 @@ fn judge_header(
     parks_unverified: bool,
 ) -> Result<Result<(), ChainVerdict>, Unjudged> {
     let header = &signed_header.message;
+    // Before the state read, which for an old parent is a rebuild from
+    // storage: its block row alone says it cannot be on the finalized chain.
+    if is_settled_off_the_finalized_chain(store, header.parent_root) {
+        return Ok(Err(ChainVerdict::Drop(Outcome::Reject(
+            RejectReason::FinalizedNotAncestor,
+        ))));
+    }
     let parent_state = match store
         .get_state_rationed(&header.parent_root)
         .map_err(Unjudged::ReadFailed)?
@@ -572,6 +579,24 @@ fn judge_header(
         Err(Outcome::Ignore(IgnoreReason::Overloaded)) => Err(Unjudged::Busy),
         judged => Ok(judged.map_err(ChainVerdict::Drop)),
     }
+}
+
+/// Whether the block at `parent_root` sits at or below the finalized epoch's
+/// start slot and is not the finalized block: no descendant of it that skips
+/// the finalized block is one this node will import, whatever signed it.
+///
+/// Costs a few point reads: the walk behind [`finalized_ancestry`] ends at its
+/// first block for a parent this low, so a header can be asked this before
+/// anything about it is checked. A parent above that slot, not stored, or
+/// whose place cannot be told answers `false`, and is judged in full.
+fn is_settled_off_the_finalized_chain(store: &Store, parent_root: Root) -> bool {
+    let finalized = store.beacon_finalized_checkpoint();
+    parent_root != finalized.root
+        && matches!(
+            store.stored_block_slot(&parent_root),
+            Ok(Some(slot)) if slot <= compute_start_slot_at_epoch(finalized.epoch)
+        )
+        && finalized_ancestry(store, parent_root) == FinalizedAncestry::Conflicts
 }
 
 /// Why [`judge_header`] gave no answer about a header.
@@ -759,14 +784,16 @@ enum PastLookahead {
 
 /// The rules that read the parent's post-state and nothing of the sidecar but
 /// its signed header, shared by [`stateful_checks`] and [`judge_header`]: in
-/// order, `NotAfterParent`, the signature, the expected proposer and the
-/// finalized ancestry.
+/// order, `NotAfterParent`, the signature, the expected proposer when the
+/// parent's lookahead names it, the finalized ancestry, and the expected
+/// proposer when the parent has to be advanced to find it.
 ///
 /// Signature first, mirroring [`super::block::stateful_checks`]'s own order: a
 /// forged header naming a real parent is caught by
 /// [`header_signature_is_valid`] before this pays for the finalized-ancestry
-/// walk (a full `LiveChain` scan), and before its caller pays for the
-/// inclusion proof or the KZG proofs.
+/// walk, and before its caller pays for the inclusion proof or the KZG proofs.
+/// The advancement last: it is the one step whose cost grows with how old a
+/// parent the header names, and any validator can sign a header naming any.
 fn judge_header_against_parent(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
@@ -784,26 +811,31 @@ fn judge_header_against_parent(
     header_signature_is_valid(signed_header, parent_state, &config)?;
     // [REJECT] Proposed by the proposer the parent's state fixes for the
     // slot. Read from its lookahead when that covers the slot; past it, only
-    // the chain path pays to find out.
-    let expected = match (
-        precheck::fixed_proposer(parent_state, header.slot),
-        past_lookahead,
-    ) {
-        (Some(expected), _) => Some(expected),
-        (None, PastLookahead::Queue) => None,
-        (None, PastLookahead::Advance) => Some(advanced_proposer(
-            store,
-            header.parent_root,
-            parent_state,
-            header.slot,
-        )?),
-    };
-    if expected.is_some_and(|expected| header.proposer_index != expected) {
+    // the chain path pays to find out, below.
+    let fixed = precheck::fixed_proposer(parent_state, header.slot);
+    if fixed.is_some_and(|expected| header.proposer_index != expected) {
         return Err(Outcome::Reject(RejectReason::WrongProposer));
     }
     // [REJECT] The finalized checkpoint is an ancestor of the sidecar's block.
-    finalized_ancestry(store, header.parent_root).verdict()
+    finalized_ancestry(store, header.parent_root).verdict()?;
+    if fixed.is_none() && past_lookahead == PastLookahead::Advance {
+        let expected = advanced_proposer(store, header.parent_root, parent_state, header.slot)?;
+        if header.proposer_index != expected {
+            return Err(Outcome::Reject(RejectReason::WrongProposer));
+        }
+    }
+    Ok(())
 }
+
+/// How many epochs a parent other than the head is advanced to find a column's
+/// expected proposer ([`advanced_proposer`]).
+///
+/// Each epoch is an epoch transition and a merkleization per slot, for a
+/// `(parent, epoch)` pair the header's signer picks. While the chain finalizes,
+/// no live parent is this far behind the clock. Past it, a branch that is not
+/// the head's and got no block for over an hour and a half on mainnet is not
+/// taken up from its columns.
+const MAX_COLUMN_ADVANCE_EPOCHS: Epoch = 16;
 
 /// The proposer `parent_state` names for `slot`, past the reach of its own
 /// lookahead ([`precheck::fixed_proposer`]): the parent is brought into the
@@ -820,6 +852,11 @@ fn judge_header_against_parent(
 /// state is cloned to advance it, never changed: it is the store's cached
 /// copy. An electra parent of a fulu-epoch slot is upgraded on the way.
 ///
+/// At most [`MAX_COLUMN_ADVANCE_EPOCHS`] epochs, past which the answer is
+/// `Err(Ignore(StateUnavailable))`. The head is advanced however far: after
+/// the chain stood still, its next block is as far from the head as the halt
+/// was long, and imports only once its columns pass here.
+///
 /// `Err(Ignore(Overloaded))` when no advancement ran here: the store was
 /// already advancing as many other checkpoint states as it allows, or another
 /// caller's advancement of the same key, which this one shared, failed.
@@ -834,9 +871,15 @@ fn advanced_proposer(
 ) -> Result<ValidatorIndex, Outcome> {
     let config = store.config();
     let epoch = compute_epoch_at_slot(slot);
-    if compute_epoch_at_slot(parent_state.slot()) == epoch {
+    let parent_epoch = compute_epoch_at_slot(parent_state.slot());
+    if parent_epoch == epoch {
         return proposer_in_epoch(parent_state, slot, &config)
             .ok_or(Outcome::Ignore(IgnoreReason::Internal));
+    }
+    if epoch.saturating_sub(parent_epoch) > MAX_COLUMN_ADVANCE_EPOCHS
+        && !store.head().is_ok_and(|head| head == parent_root)
+    {
+        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     }
     let key = CacheKey::CheckpointState {
         epoch,
@@ -1088,6 +1131,13 @@ pub fn judgeable_block_gloas(store: &Store, root: &Root) -> Result<SignedBeaconB
         Ok(false) => return Err(Outcome::Queue(QueueReason::BlockNotReady)),
         Err(_) => return Err(Outcome::Ignore(IgnoreReason::Internal)),
     }
+    // The post-state outlives an `INVALID` verdict that takes the block out of
+    // fork choice, and nothing brings such a block back.
+    match store.is_evicted_block(root) {
+        Ok(false) => {}
+        Ok(true) => return Err(Outcome::Ignore(IgnoreReason::BlockInvalidated)),
+        Err(_) => return Err(Outcome::Ignore(IgnoreReason::Internal)),
+    }
     match store.get_signed_block(root) {
         Ok(Some(block)) => Ok(block),
         // Stored a moment ago and gone now (pruned): nothing to judge against.
@@ -1209,7 +1259,8 @@ mod tests {
     use crate::beacon::containers::{SignedBeaconBlock, electra, fulu, shared};
     use crate::beacon::fork::ForkName;
     use crate::beacon::gossip::test_support::{
-        GENESIS_TIME, fulu_parent, insert_indexed_block, seen_columns, slot_start_ms, store,
+        FINALIZED_EPOCH, GENESIS_TIME, PastAFork, fulu_parent, insert_indexed_block, seen_columns,
+        slot_start_ms, store, store_finalized_past_a_fork, store_finalized_past_a_fork_on,
         store_with_config,
     };
     use crate::beacon::gossip::{IgnoreReason, Outcome, QueueReason, RejectReason};
@@ -2209,6 +2260,133 @@ mod tests {
             )))
         );
         assert!(prechecks.headers.is_empty());
+    }
+
+    /// A column naming a parent from before finality, genesis or a fork that
+    /// lost, is refused on the parent's block row alone. The parent's state is
+    /// stored but does not decode, so reading it would show in the verdict, as
+    /// it does for a parent that is not settled yet.
+    #[test]
+    fn a_parent_below_finality_is_refused_before_its_state_is_read() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let PastAFork {
+            store,
+            finalized,
+            fork_base,
+            fork_tip,
+            ..
+        } = store_finalized_past_a_fork_on(backend.clone());
+        let corrupt = [Root::ZERO, fork_base, fork_tip, finalized]
+            .map(|root| {
+                let slot = store.stored_block_slot(&root).expect("read").expect("held");
+                let key = [slot.to_be_bytes().as_slice(), root.as_slice()].concat();
+                (key, vec![ForkName::Fulu.selector()])
+            })
+            .to_vec();
+        let mut batch = backend.begin_write().expect("write batch");
+        batch.put_batch(Table::States, corrupt).expect("put state");
+        batch.commit().expect("commit");
+        let slot = compute_start_slot_at_epoch(FINALIZED_EPOCH) + 5;
+        let judged = |parent_root| {
+            let mut card = sidecar(slot, 1, 0);
+            card.signed_block_header.message.parent_root = parent_root;
+            let header = card.signed_block_header;
+            judge_header(&store, &header, true)
+        };
+
+        for parent_root in [Root::ZERO, fork_base] {
+            assert!(
+                matches!(
+                    judged(parent_root),
+                    Ok(Err(ChainVerdict::Drop(Outcome::Reject(
+                        RejectReason::FinalizedNotAncestor
+                    ))))
+                ),
+                "{parent_root:?}"
+            );
+        }
+        for parent_root in [fork_tip, finalized] {
+            assert!(
+                matches!(judged(parent_root), Err(Unjudged::ReadFailed(_))),
+                "{parent_root:?} is judged in full"
+            );
+        }
+    }
+
+    /// Past the parent's lookahead the parent has to be advanced to name the
+    /// slot's proposer, which any validator's signature over any slot could
+    /// ask for. A parent off the finalized chain is refused first, with
+    /// nothing advanced; the same header under a parent on it is not.
+    #[test]
+    fn a_parent_off_the_finalized_chain_is_never_advanced() {
+        let PastAFork {
+            store,
+            descendant,
+            fork_tip,
+            ..
+        } = store_finalized_past_a_fork();
+        let config = store.config();
+        let parent = fulu_parent(3);
+        let window_start = compute_start_slot_at_epoch(compute_epoch_at_slot(parent.slot()));
+        let beyond = window_start + preset::proposer_lookahead_length() as Slot;
+        let judged = |parent_root| {
+            store.cache_state(CacheKey::BlockState(parent_root), Arc::new(parent.clone()));
+            let card = signed_child(&parent, parent_root, beyond, 5, 5, &config);
+            let verdict = judge_header(&store, &card.signed_block_header, true);
+            let advanced = store.cached_state(CacheKey::CheckpointState {
+                epoch: compute_epoch_at_slot(beyond),
+                root: parent_root,
+            });
+            (
+                verdict.unwrap_or_else(|_| panic!("judged")),
+                advanced.is_some(),
+            )
+        };
+
+        assert_eq!(
+            judged(fork_tip),
+            (
+                Err(ChainVerdict::Drop(Outcome::Reject(
+                    RejectReason::FinalizedNotAncestor
+                ))),
+                false
+            )
+        );
+        let (verdict, advanced) = judged(descendant);
+        assert_ne!(
+            verdict,
+            Err(ChainVerdict::Drop(Outcome::Reject(
+                RejectReason::FinalizedNotAncestor
+            )))
+        );
+        assert!(advanced, "the control: this one is advanced to be judged");
+    }
+
+    /// A parent is advanced a bounded number of epochs, except the head: after
+    /// a halt of any length its next block is that far from it, and never
+    /// imports if its columns are refused.
+    #[test]
+    fn only_the_head_is_advanced_past_the_epoch_bound() {
+        let parent = fulu_parent(3);
+        let store = store(0);
+        let head = store.head().expect("a head");
+        let other = Root::repeat_byte(0xbd);
+        let parent_epoch = compute_epoch_at_slot(parent.slot());
+        let start_of = |gap| compute_start_slot_at_epoch(parent_epoch + gap);
+        let advanced = |root, gap| {
+            let answer = advanced_proposer(&store, root, &parent, start_of(gap));
+            let cached = store.cached_state(CacheKey::CheckpointState {
+                epoch: parent_epoch + gap,
+                root,
+            });
+            (answer.map(drop), cached.is_some())
+        };
+
+        let past = MAX_COLUMN_ADVANCE_EPOCHS + 1;
+        let refused = Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
+        assert_eq!(advanced(other, past), (refused, false));
+        assert_eq!(advanced(other, past - 1), (Ok(()), true));
+        assert_eq!(advanced(head, past), (Ok(()), true));
     }
 
     /// Where gossip queues, `chain_checks` drops: the parent already has a

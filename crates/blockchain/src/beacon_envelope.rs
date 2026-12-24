@@ -60,6 +60,7 @@ use ethlambda_state_transition::beacon::gossip::envelope as gossip_envelope;
 use ethlambda_state_transition::beacon::gossip::{Outcome, RejectReason};
 use ethlambda_state_transition::beacon::stf::ExecutionEngine;
 use ethlambda_state_transition::beacon::stf::gloas as stf_gloas;
+use ethlambda_storage::beacon_api_index::ExecutionVerdict;
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{SignedBeaconBlock, gloas};
 use ethlambda_types::beacon::primitives::KzgCommitment;
@@ -338,14 +339,23 @@ impl BlockChainServer {
     /// is waiting on. `true` when the envelope was verified and recorded.
     async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
         let root = held.envelope.message.beacon_block_root;
+        // The persisted record answers with the scratch one: a block that went
+        // with the refused payload it builds on has no scratch verdict of its
+        // own, and its post-state would let its envelope be judged and applied.
         if self
             .store
             .beacon_block_payload_status(root)
             .is_invalidated()
+            || matches!(
+                self.store.api_execution_verdict(&root),
+                Ok(Some(ExecutionVerdict::Invalid))
+            )
+            || self.is_evicted_block(&root)
         {
             trace!(
                 block_root = %ShortRoot(&root.0),
-                "Dropping an envelope whose payload the execution client found invalid"
+                "Dropping an envelope whose payload, or whose block, the execution client's \
+                 verdict refused"
             );
             return false;
         }
@@ -3865,5 +3875,70 @@ pub(crate) mod tests {
         server.settle_envelopes().await;
         assert!(server.store.has_verified_payload(&root(FULL_PARENT)));
         assert!(server.envelopes.awaiting_engine.is_empty());
+    }
+
+    /// A gloas block that went with the refused payload it builds on keeps
+    /// its post-state, and its envelope arriving again would be judged against
+    /// it. It is dropped unjudged, and so is one that was already waiting,
+    /// while the EMPTY child's own keeps waiting.
+    #[tokio::test]
+    async fn an_evicted_gloas_blocks_envelope_is_dropped() {
+        use crate::beacon_payloads::tests::{chain_with_full_and_empty_children, zero_envelope};
+        use ethlambda_state_transition::beacon::gossip::IgnoreReason;
+        use ethlambda_state_transition::beacon::gossip::column::judgeable_block_gloas;
+        use ethlambda_state_transition::beacon::helpers::test_state;
+
+        let (mut store, b3, full, empty) = chain_with_full_and_empty_children();
+        for (root, slot) in [(full, 4), (empty, 5)] {
+            let mut state = test_state::with_validators_at(ForkName::Gloas, 1);
+            state.latest_block_header_mut().slot = slot;
+            store.insert_state(root, state).expect("insert");
+        }
+        let mut server = beacon_server(store);
+        let held = |root, slot| HeldEnvelope::new(zero_envelope(root, slot), slot, 0);
+        for (root, slot) in [(full, 4), (empty, 5)] {
+            server
+                .envelopes
+                .awaiting_columns
+                .insert(root, held(root, slot));
+        }
+        assert!(!server.store.is_evicted_block(&full).unwrap());
+
+        assert!(server.condemn_payload_chain(b3, None));
+
+        assert!(server.store.is_evicted_block(&full).unwrap());
+        assert_eq!(
+            server.envelopes.awaiting_columns.keys().collect::<Vec<_>>(),
+            [&empty]
+        );
+        assert_eq!(
+            judgeable_block_gloas(&server.store, &full).unwrap_err(),
+            Outcome::Ignore(IgnoreReason::BlockInvalidated)
+        );
+        assert!(judgeable_block_gloas(&server.store, &empty).is_ok());
+
+        // Nothing but the block's own eviction may stop it here. The store's
+        // clock is advanced to an envelope's arrival right before it is
+        // judged, so it tells one that was from one that was not.
+        for root in [full, empty] {
+            server.store.remove_verified_payload(&root);
+        }
+        server.store.seed_beacon_block_payload_status_scratch_only(
+            full,
+            4,
+            PayloadStatusEnum::Syncing,
+        );
+        let clock = |server: &BlockChainServer| server.store.time_ms().expect("a clock");
+        let before = clock(&server);
+        let arrived = |root, slot: u64| {
+            let mut envelope = zero_envelope(root, slot);
+            // What its block's bid commits to.
+            envelope.message.payload.block_hash = H256::repeat_byte(0x30 + slot as u8);
+            HeldEnvelope::new(envelope, slot, before + 1)
+        };
+        assert!(!server.apply_or_hold_envelope(arrived(full, 4)).await);
+        assert_eq!(clock(&server), before, "not judged");
+        assert!(!server.apply_or_hold_envelope(arrived(empty, 5)).await);
+        assert!(clock(&server) > before, "judged, and refused by it");
     }
 }

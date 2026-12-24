@@ -107,7 +107,11 @@ stateful half on a permit pool of their own (`builder_validation_permits`), so
 a bid burst cannot starve blocks, columns or attestations. Whatever is accepted
 goes into the node's one shared `BuilderMarket`, which the Beacon API and block
 production read. Neither is ever queued: a message whose parent or dependent
-block is unknown is ignored. A bid is capped at 196,932 decompressed bytes
+block is unknown is ignored. Preferences are judged before their signature is
+checked, so their rules cost no more than the last few epochs' blocks: whether a
+dependent root is possible is asked of the head's state, then of the live blocks
+past the dependent slot (`Store::has_live_chain_child_after`), never of the whole
+index, and a dependent state is advanced at most four epochs. A bid is capped at 196,932 decompressed bytes
 (see the EIP-7688 bounds below). The node publishes both: a bid on the digest of
 its slot, preferences on the digest of the proposal slot, which in the epoch
 before gloas is the gloas digest already joined. Envelopes the node publishes
@@ -1306,7 +1310,8 @@ A root named more than once is answered once, at its first place: one stored
 envelope must not be able to fill a whole answer. This node's own by-root
 requests name a single root, so they are never cut short. A by-root row is
 decoded before it goes out, as a by-range row is, and one that does not decode
-ends the answer where it is.
+ends the answer where it is. A named block whose own row does not say its slot
+fails the plan instead, and the request is answered with a server error.
 
 Reading an answer is bounded the same way. A peer may send
 `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
@@ -1461,6 +1466,15 @@ the slot's epoch start through `Store::advance_checkpoint_state` (one
 that, and likewise not remembered); a parent already in the slot's epoch is
 read as it is, with no advancement. Both bounds are described in
 [data_storage.md](./data_storage.md).
+
+Any validator can sign a header naming any parent and slot, so what such a
+header can cost is bounded by the parent it names. One at or below finality that
+is not the finalized block is refused on its block row alone, before its state
+is read. One above it is held to the finalized ancestry before it is advanced,
+and is advanced at most `MAX_COLUMN_ADVANCE_EPOCHS` (16) epochs, past which the
+column is ignored. The head is the exception, advanced however far: after the
+chain stood still its next block is that far from it, and imports only once its
+columns pass here.
 
 Second, the proofs of every sidecar still standing, in near-equal sub-batches
 of at most 16 columns (`KZG_BATCH_COLUMNS`), each one

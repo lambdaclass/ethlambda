@@ -202,6 +202,11 @@ pub enum IgnoreReason {
     /// not, so a peer that relayed it on an optimistic verdict is not
     /// penalized.
     ParentPayloadInvalid,
+    /// A gloas sidecar or envelope names a block that was imported and then
+    /// taken out of fork choice by an `INVALID` verdict on a payload it builds
+    /// on. Not queued, since the block does not come back; IGNORE rather than
+    /// REJECT for the reason [`Self::ParentPayloadInvalid`] is.
+    BlockInvalidated,
     /// A gloas vote names the full payload (`data.index == 1`) of a block whose
     /// envelope has not been seen and verified (the specification lets it be
     /// queued until it is).
@@ -270,6 +275,7 @@ impl IgnoreReason {
             Self::ImpossibleDependentRoot => "impossible_dependent_root",
             Self::ParentPayloadUnverified => "parent_payload_unverified",
             Self::ParentPayloadInvalid => "parent_payload_invalid",
+            Self::BlockInvalidated => "block_invalidated",
             Self::PayloadEnvelopeUnseen => "payload_envelope_unseen",
             Self::PayloadOptimistic => "payload_optimistic",
             Self::NotCurrentSlot => "not_current_slot",

@@ -890,6 +890,14 @@ checked by its unit tests only.
   only decides what is reported (the event and the safe block); its answer is
   never written into the rule's own `confirmed_root`, so the rule extends its
   own confirmation chain with the observed checkpoints it actually has.
+- **Optimistic blocks.** `is_one_confirmed` is false for a block whose payload
+  the execution client has not vouched for, as the specification has it. Two
+  roots reach the report without that check: the justified checkpoint's block the
+  chain restarts from at an epoch's first slot, and the one restored after a
+  restart. Both are held to it here too
+  ([spec_deviations.md](./spec_deviations.md#fast-confirmation-never-reports-an-optimistic-block)).
+  A restored root that is only waiting for its verdict is kept, unreported, and
+  reported once the verdict is in.
 - **Tests.** The release's vectors are collected but ignored (see above), so
   what checks the rule is the pyspec scenarios ported as unit tests in the
   module, on a store built directly (see the comment above them for what they

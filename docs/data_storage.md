@@ -69,7 +69,7 @@ The two implementations live in `crates/storage/src/backend/`:
 
 | Backend           | Details                                                                                                                                                                                                                       |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RocksDBBackend`  | One column family per table. Writes go through a native `WriteBatch` with `sync=false` (no fsync per commit). `States` and `StateDiffs` keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. `DataColumns` and `PendingDataColumns` do the same, for the reason given under [DataColumns](#datacolumns). |
+| `RocksDBBackend`  | One column family per table. Writes go through a native `WriteBatch` with `sync=false` (no fsync per commit). `States` and `StateDiffs` keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. A column family this build has no table for, as one a newer build added, is opened with the rest and left alone: RocksDB refuses to open a database with any of its families unnamed, and going back a build would otherwise need a resync. `DataColumns` and `PendingDataColumns` do the same, for the reason given under [DataColumns](#datacolumns). |
 | `InMemoryBackend` | A `HashMap` per table behind an `RwLock`. Its `prefix_iterator` sorts keys lexicographically to match RocksDB's iteration order, because pruning relies on slot-ordered early-stop scans (see [Key encoding](#key-encoding)). |
 
 ### Store: all the semantics
@@ -526,7 +526,9 @@ entry and state finality pruned before the index existed; a block imported
 since is indexed by its import's own batch. A reader of a block summary falls back to
 decoding the block row when the summary is missing and the block passes that
 same test (`Store::has_admitted_block`), so an unindexed block is
-never reported absent and a parked one is never served. `Store::block_entry` and
+never reported absent and a parked one is never served. That test also refuses
+a block an `INVALID` verdict took out of fork choice, whatever rows it left
+([beacon_engine.md](./beacon_engine.md#what-an-evicted-block-leaves-behind)). `Store::block_entry` and
 `Store::block_slot_and_state_root`, which fork choice and block import read,
 never use the summary: they decode the block row, so a summary row that
 disagrees with its block cannot reach consensus. Only the head's own fields
@@ -872,6 +874,15 @@ its proofs are checked, so any cell or proof of it can differ; copies are told
 apart by their hash tree root instead (`CopyIdentity::Content`), and a second,
 different one marks the key contested the same way.
 
+A gloas sidecar's slot is not vouched for either, and a root is parked at one
+slot. Once the block is stored, held or not, its own slot is the only one taken,
+and sidecars parked under another are dropped, rows included. Before that the
+first slot to arrive keeps the root, and the columns that came under another are
+remembered (`ColumnParking::turned_away`): those not parked at the block's own
+slot when it imports are asked for by root in the same request as the contested
+keys. A forged slot therefore costs the honest columns that lost to it one
+request, never their place.
+
 The chain actor keeps one key per parked row in memory
 (`sidecars_awaiting_parent`, keyed by the parent root it waits on) and the
 bytes here, because a sidecar carries a cell per blob and the queue's size is
@@ -981,6 +992,14 @@ one hop, so a directory whose diffs were written parent-linked by an earlier
 build still reads correctly (no `DB_VERSION` bump was needed), and a diff after
 a restart or on a fork finds its snapshot by walking `StateDiffs` frames until
 a root with no diff row.
+
+What a frame says is not trusted, since a row can be corrupt at rest. One too
+short for its header, a base not earlier than the block it is the base of, more
+deltas in a row than an interval has slots (which no build's writer leaves), and
+a target length past 1 GiB (`MAX_STATE_LEN`) are each `Error::CorruptState`,
+before anything is allocated for the state. The writer, which walks the same
+frames to find its base, writes the state as a snapshot instead when its parent's
+frames or block row are corrupt.
 
 A `StateDiff` stores only what cannot be recovered elsewhere: the target slot,
 justified/finalized checkpoints, and the justification fields
@@ -1181,7 +1200,16 @@ moved off the importer's thread.
 [Startup and Restore](#startup-and-restore) below), is what restores that
 property for the head: it walks back to the newest ancestor with a persisted
 state and rewinds there, dropping the `LiveChain` rows of whatever it hops
-over so fork choice does not walk straight back to the stateless tip.
+over so fork choice does not walk straight back to the stateless tip. The same
+shutdown leaves the last blocks of any other branch without their states, and
+the head, healthy or not, says nothing of those: one such leaf fails every head
+computation that reaches it. So the repair looks at every live block above the
+finalized one and removes each that has no state and no descendant with one,
+its `LiveChain` row and its Beacon API summary, slot and parent rows, in one
+batch with the head's move. Which blocks have a state is read off the state
+tables' keys. A stateless block that leads to one with a state is left alone:
+the writer commits in import order and never leaves that gap, and removing it
+would strand the blocks built on it, which read as imported already.
 Justified and finalized are never rewound the same way — they are consensus
 statements, not a pointer a repair may quietly move to an earlier one — so
 `Store::verify_anchor_states` checks them instead, and a directory that fails

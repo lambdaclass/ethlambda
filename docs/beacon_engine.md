@@ -275,7 +275,7 @@ payload is the last valid one, and only the branch that was rejected may die.
 | `latestValidHash` | Condemned |
 |---|---|
 | An execution hash found on this chain | The child of the block carrying it |
-| All zeroes | The deepest indexed ancestor carrying a payload |
+| All zeroes | The earliest indexed ancestor carrying a payload |
 | `null`, or a hash not on this chain | The rejected block itself |
 
 The last row is the specification's own instruction, not a convenience: "when
@@ -287,18 +287,41 @@ meets this whenever the named block is below its anchor.
 
 ### The finality floor
 
-A condemned root at or below the finalized checkpoint is refused: the log says
-so and nothing is removed. Obeying it would delete every `LiveChain` row from
-finality upward, after which `get_head` fails its "block_root in store.blocks"
-check on every call and the node can only report that it cannot compute a head
-until its database is rebuilt.
+The walk above stops at finality. The finalized block keeps its execution hash
+in the cache, so an all-zeroes answer (or one naming a payload below finality)
+reaches it whenever the chain carries payloads. The first two rows then answer
+the earliest block strictly above finality instead: every unfinalized block of
+the refused branch goes and the head moves to a branch the verdict said nothing
+about, while finalized history stays and the log says that the verdict reached
+it. Gloas resolves its payloads by the same rule
+(`beacon_payloads::resolve_invalid_payload`), with the same finality test
+(`fork_choice::is_at_or_below_finality`).
 
-The all-zeroes row above is what reaches this without anyone naming a finalized
-block: the walk it describes stops where the execution hash cache does, and that
-cache is bounded by finality, so its deepest entry is the finalized block
-itself. An execution client condemning finalized history means it and this node
-disagree about what is final, which is an operator emergency rather than
-something to resolve by emptying fork choice.
+Under that sits a floor: `invalidate_subtree` refuses a condemned root at or
+below the finalized checkpoint, which is only ever the head of a chain whose
+head is finalized. Obeying it would delete every `LiveChain` row from finality
+upward, after which `get_head` fails its "block_root in store.blocks" check on
+every call and the node can only report that it cannot compute a head until its
+database is rebuilt. Either way an execution client condemning finalized history
+means it and this node disagree about what is final, which is an operator
+emergency rather than something to resolve by emptying fork choice.
+
+### What an evicted block leaves behind
+
+Removal deletes the block's `LiveChain` row and records `INVALID` for it. Its
+block row, its post-state and its Beacon API summary stay, and each of those
+reads as "imported" somewhere. `Store::is_evicted_block` tells such a block: a
+stored post-state and a recorded verdict, above finality, with no `LiveChain`
+row. The chain actor refuses a second copy of it, a child of it and its gloas
+envelope; gossip ignores columns and envelopes naming it (`block_invalidated`);
+and `Store::has_admitted_block` answers `false`, so no peer or API request is
+served it. Whatever was already waiting on it (blocks held for their parent, its
+payload or their columns, and envelopes) is dropped with every verdict that
+evicts (`discard_blocks_held_on_evicted_parents`).
+
+A gloas block whose *own* payload was refused is not one of these. The verdict
+is about the payload, and the block stays in fork choice with its EMPTY branch,
+so it is still served to peers that need it for that branch.
 
 ## Gloas
 

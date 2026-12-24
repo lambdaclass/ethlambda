@@ -252,7 +252,9 @@ Slot lookups resolve through the head state's `historical_block_hashes`, so **on
 |--------|-----------|
 | `200` | Block (or header) found, returned as JSON |
 | `400` | `block_id` is neither a valid `0x` root nor a decimal slot |
-| `404` | No block at that root, or the slot is empty / out of range |
+| `404` | No block at that root, the slot is empty / out of range, or the block was never imported |
+
+A block held until its parent arrives is stored before anything has checked it, so it is a `404` until it imports (`Store::has_admitted_block`).
 
 Error bodies are JSON: `{ "error": "invalid block_id" }` / `{ "error": "block not found" }`.
 

@@ -731,8 +731,17 @@ pub fn payload_validity(status: &PayloadStatusV1) -> PayloadValidity {
 /// | `latest_valid_hash` | result |
 /// |---|---|
 /// | an execution hash found on this chain | the child of the block carrying it |
-/// | all zeroes | the deepest indexed ancestor carrying a payload |
+/// | all zeroes | the earliest indexed ancestor carrying a payload |
 /// | `None`, or a hash not on this chain | `block_root` itself |
+///
+/// An ancestor in the first two rows is always strictly above finality. The
+/// finalized block keeps its cached payload hash, so an all-zero
+/// `latestValidHash` (or one naming a payload below finality) reaches it
+/// whenever the chain carries payloads, and [`invalidate_subtree`] refuses a
+/// finalized block: answering it would leave the whole refused branch in fork
+/// choice, its head included. The verdict is applied as far as it can be, to
+/// the earliest block above finality, and the disagreement about finalized
+/// history is logged as the operator's problem it is.
 ///
 /// Walked up the rejected block's own ancestry rather than looked up in an index
 /// over every block, because the specification scopes it that way: "the *child*
@@ -767,38 +776,73 @@ pub fn resolve_invalid_block(
     };
 
     // All zeroes: every payload-carrying block on this chain is condemned, so
-    // the answer is the earliest ancestor this store still indexes that carries
-    // one. The walk moves toward genesis, so each step reaches a *shallower*
-    // block, and the last one it can reach is the whole branch's root.
+    // the answer is the earliest ancestor above finality that carries one. The
+    // walk moves toward genesis, so each step reaches a *shallower* block, and
+    // the last one it can reach is the whole branch's root.
     if latest_valid_hash.is_zero() {
         let mut earliest_execution_block = block_root;
         let mut cursor = parent_root;
-        while store.beacon_el_block_hash(cursor).is_some() {
-            earliest_execution_block = cursor;
-            let Some((_slot, parent)) = index.get(&cursor).copied() else {
+        while store.beacon_el_block_hash(cursor).is_some()
+            && let Some((slot, parent)) = index.get(&cursor).copied()
+        {
+            if is_at_or_below_finality(store, cursor, slot) {
+                error_finalized_history_condemned(cursor);
                 break;
-            };
+            }
+            earliest_execution_block = cursor;
             cursor = parent;
         }
         return earliest_execution_block;
     }
 
-    // Walk up from the parent, carrying the block we came from. The first
-    // ancestor whose own payload hash matches is the last valid block, so the
-    // child we arrived from is the first invalid one.
+    // Walk up from the parent, carrying the earliest block above finality we
+    // came through. The first ancestor whose own payload hash matches is the
+    // last valid block, so the child we arrived from is the first invalid one.
     let mut child = block_root;
     let mut cursor = parent_root;
+    let mut passed_finality = false;
     loop {
         if store.beacon_el_block_hash(cursor) == Some(latest_valid_hash) {
+            if passed_finality {
+                error_finalized_history_condemned(cursor);
+            }
             return child;
         }
-        let Some((_slot, parent)) = index.get(&cursor).copied() else {
+        let Some((slot, parent)) = index.get(&cursor).copied() else {
             // Ran off the top of what this store indexes without finding it.
             return block_root;
         };
-        child = cursor;
+        if is_at_or_below_finality(store, cursor, slot) {
+            passed_finality = true;
+        } else {
+            child = cursor;
+        }
         cursor = parent;
     }
+}
+
+/// Whether the block at `root` and `slot` is at or below finality, where no
+/// execution verdict may take it, or its payload, out of fork choice: the
+/// finalized block, or any block at or below its epoch's start slot.
+///
+/// The root is named as well as the slot because the checkpoint root is the
+/// last block at *or before* its epoch's boundary: after a skipped boundary
+/// slot, or at an anchor, the two do not place the same block.
+pub fn is_at_or_below_finality(store: &Store, root: Root, slot: Slot) -> bool {
+    let finalized = store.beacon_finalized_checkpoint();
+    root == finalized.root || slot <= compute_start_slot_at_epoch(finalized.epoch)
+}
+
+/// Logs that an `INVALID` verdict reaches finalized history at `reached`, the
+/// part of it neither [`resolve_invalid_block`] nor its gloas counterpart
+/// applies.
+pub fn error_finalized_history_condemned(reached: Root) {
+    error!(
+        reached = %ShortRoot(&reached.0),
+        "The execution client's INVALID verdict reaches finalized history; condemning only \
+         the unfinalized part of the chain. The execution and consensus layers disagree \
+         about finalized history and this node needs operator attention"
+    );
 }
 
 /// Removes `invalid_root` and every descendant from fork choice, returning how
@@ -851,21 +895,17 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
     // fails its "block_root in store.blocks" check on every call and the node
     // only logs that it cannot compute a head until its database is rebuilt.
     //
-    // Reachable without any disagreement about a *specific* block: EIP-3675 lets
-    // an execution client answer `INVALID` with `latestValidHash = 0x00..0`,
-    // meaning every payload on this chain is invalid, and
-    // [`resolve_invalid_block`]'s zero branch then walks to the earliest ancestor
-    // whose hash this store still caches, which the cache's own finality bound
-    // keeps down to the finalized block.
+    // A verdict that only reaches back into finalized history does not end up
+    // here: [`resolve_invalid_block`] stops above finality. What does is one
+    // about the finalized block itself, when it is the head.
     let finalized = store.beacon_finalized_checkpoint();
-    let finalized_slot = compute_start_slot_at_epoch(finalized.epoch);
     let at_or_below_finality = index
         .get(&invalid_root)
-        .is_some_and(|(slot, _parent)| *slot <= finalized_slot);
+        .is_some_and(|(slot, _parent)| is_at_or_below_finality(store, invalid_root, *slot));
     if invalid_root == finalized.root || at_or_below_finality {
         error!(
             condemned = %ShortRoot(&invalid_root.0),
-            finalized_slot,
+            finalized_epoch = finalized.epoch,
             finalized_root = %ShortRoot(&finalized.root.0),
             "The execution client condemned a finalized block; refusing to invalidate. \
              The execution and consensus layers disagree about finalized history and \
@@ -9612,10 +9652,88 @@ mod tests {
         assert_eq!(invalidate_subtree(&mut store, CHAIN_B1), 1);
     }
 
-    /// An all-zero `latestValidHash` condemns every payload on the chain, and
-    /// [`resolve_invalid_block`]'s walk for it stops only where the execution
-    /// hash cache does, which finality bounds. So the ancestor it answers can
-    /// be finalized history even when no block was named directly.
+    /// `F -- b1 -- b2`, plus `a1`, a sibling of `b1`: every block carries a
+    /// payload whose hash is cached, `F` (`BLOCK_0`) included, as finality's
+    /// prune leaves it.
+    fn store_with_a_finalized_payload() -> Store {
+        let mut store = store_anchored_at(BLOCK_0);
+        for (root, slot, parent, el_hash) in [
+            (BLOCK_0, 2u64, Root::ZERO, 0xb0),
+            (CHAIN_A0, 3, BLOCK_0, 0xa0),
+            (CHAIN_B0, 3, BLOCK_0, 0xc0),
+            (CHAIN_B1, 4, CHAIN_B0, 0xc1),
+        ] {
+            store.insert_live_chain_entry(slot, root, parent);
+            store.insert_beacon_el_block_hash(root, slot, ExecutionBlockHash::repeat_byte(el_hash));
+        }
+        store
+    }
+
+    /// An all-zero `latestValidHash` reaches the finalized block, which keeps
+    /// its cached hash. The verdict must still take every block above it:
+    /// answering the finalized block would have [`invalidate_subtree`] refuse
+    /// the lot and leave the refused branch in fork choice.
+    #[test]
+    fn a_zero_latest_valid_hash_evicts_the_branch_above_the_finalized_block() {
+        let mut store = store_with_a_finalized_payload();
+        let index = store.block_index();
+
+        // As `forkchoiceUpdated` asks, about an imported head, and as an
+        // import does, about a block the index does not hold.
+        for (rejected, parent) in [(CHAIN_B1, CHAIN_B0), (CHAIN_B2, CHAIN_B1)] {
+            assert_eq!(
+                resolve_invalid_block(&store, &index, rejected, parent, Some(Root::ZERO)),
+                CHAIN_B0
+            );
+        }
+
+        assert_eq!(invalidate_subtree(&mut store, CHAIN_B0), 2);
+        let index = store.block_index();
+        assert!(index.contains_key(&BLOCK_0), "the finalized block stays");
+        assert!(index.contains_key(&CHAIN_A0), "the sibling branch stays");
+        assert!(!index.contains_key(&CHAIN_B0));
+        assert!(!index.contains_key(&CHAIN_B1));
+    }
+
+    /// The same for a `latestValidHash` naming a payload below finality that
+    /// is still indexed: the first invalid block is the finalized one, so the
+    /// verdict takes what is above it.
+    #[test]
+    fn a_latest_valid_hash_below_finality_condemns_only_what_is_above_it() {
+        let mut store = store_with_a_finalized_payload();
+        let below = Root::repeat_byte(9);
+        let below_hash = ExecutionBlockHash::repeat_byte(0x99);
+        store.insert_live_chain_entry(0, below, Root::ZERO);
+        store.insert_beacon_el_block_hash(below, 0, below_hash);
+        store.insert_live_chain_entry(2, BLOCK_0, below);
+        let index = store.block_index();
+
+        assert_eq!(
+            resolve_invalid_block(&store, &index, CHAIN_B1, CHAIN_B0, Some(below_hash)),
+            CHAIN_B0
+        );
+        // The finalized payload being the last valid one is no disagreement,
+        // and answers the same block.
+        assert_eq!(
+            resolve_invalid_block(
+                &store,
+                &index,
+                CHAIN_B1,
+                CHAIN_B0,
+                Some(ExecutionBlockHash::repeat_byte(0xb0))
+            ),
+            CHAIN_B0
+        );
+        // A head that is itself finalized has nothing above it to condemn.
+        assert_eq!(
+            resolve_invalid_block(&store, &index, BLOCK_0, below, Some(Root::ZERO)),
+            BLOCK_0
+        );
+        assert_eq!(invalidate_subtree(&mut store, BLOCK_0), 0);
+    }
+
+    /// The floor under [`resolve_invalid_block`]: whatever names a block at
+    /// or below finality, nothing is removed for it.
     #[test]
     fn invalidating_a_block_below_the_finalized_slot_is_refused() {
         let mut store = store_with_two_branches();

@@ -33,10 +33,21 @@
 //! held may be the forged one, so when it is replayed its column is asked for
 //! again by root, and a forged copy cannot keep the authentic one out for
 //! longer than that replay.
+//!
+//! # One slot per root
+//!
+//! Nothing vouches for the slot a gloas sidecar names either, and a root is
+//! parked at one slot. Once this node holds the block, its own slot is the only
+//! one taken, and what was parked under another is dropped for it. Before that
+//! the first slot to arrive keeps the root, and the columns that came under
+//! another are remembered: the ones not parked at the block's own slot by the
+//! time it imports are asked for by root then. So a sidecar naming a wrong slot
+//! costs the honest ones that lost to it one request, not their place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ethlambda_network_api::{HeaderSignature, SidecarOrigin};
+use ethlambda_state_transition::beacon::gossip::Outcome;
 use ethlambda_state_transition::beacon::gossip::column::{
     is_parkable_gloas, judgeable_block_gloas,
 };
@@ -87,6 +98,11 @@ pub(crate) struct ColumnParking {
     /// parent is a gloas root shares it, and its slot says nothing about the
     /// gloas root's.
     pub(crate) root_slots: HashMap<H256, u64>,
+    /// The columns that arrived for a root of [`Self::root_slots`] under
+    /// another slot than it is parked at: see the module doc's "One slot per
+    /// root". Only gloas roots, whose sidecars name a slot of their own, and
+    /// only columns this node samples, so a root has at most those.
+    pub(crate) turned_away: HashMap<H256, BTreeSet<u64>>,
     /// What is known of the copy parked under each key, for the keys parked
     /// through [`BlockChainServer::queue_sidecar_awaiting_parent`].
     pub(crate) copies: HashMap<ParkedColumn, ParkedCopy>,
@@ -187,7 +203,9 @@ impl BlockChainServer {
     /// The gloas half is [`judgeable_block_gloas`], the same call the p2p
     /// check makes first, so this actor and that one can never disagree about
     /// a root that has a state but no block, which would bounce its sidecars
-    /// between them for ever.
+    /// between them for ever. Only its `Queue` parks: any other refusal is one
+    /// no later import changes (a block an `INVALID` verdict took out of fork
+    /// choice), so the checks get the sidecar and drop it.
     ///
     /// The fulu half asks whether the parent's post-state exists
     /// ([`Store::has_state`](ethlambda_storage::Store::has_state)), never
@@ -212,7 +230,8 @@ impl BlockChainServer {
                 })
             }
             DataColumnSidecar::Gloas(gloas) => {
-                judgeable_block_gloas(&self.store, &gloas.beacon_block_root).is_ok()
+                let judged = judgeable_block_gloas(&self.store, &gloas.beacon_block_root);
+                !matches!(judged, Err(Outcome::Queue(_)))
             }
         }
     }
@@ -314,6 +333,15 @@ impl BlockChainServer {
             return;
         }
 
+        if !self.slot_fits(&parked) {
+            trace!(
+                slot = parked.slot,
+                column = parked.index,
+                block_root = %ShortRoot(&parked.block_root.0),
+                "Not parking a data column sidecar: its block is parked, or held, at another slot"
+            );
+            return;
+        }
         if !self.root_fits(parked.block_root, parked.slot) {
             trace!(
                 slot = parked.slot,
@@ -406,23 +434,92 @@ impl BlockChainServer {
         *held = incoming;
     }
 
-    /// Whether a sidecar of the block `root` at `slot` may be parked: the root
-    /// is not already parked at another slot, and this slot has room for it.
+    /// Whether the slot `parked` names is the one its root is parked at, or
+    /// can be: see the module doc's "One slot per root".
+    ///
+    /// The block's stored row answers when there is one, imported or not: its
+    /// root commits to its slot. What was parked for the root under another
+    /// slot is dropped then. Without one the slot parked first stays, and a
+    /// column that came under another is remembered.
+    fn slot_fits(&mut self, parked: &ParkedColumn) -> bool {
+        let root = parked.block_root;
+        // A row that does not read decides nothing, as if there were none.
+        let own_slot = self.store.stored_block_slot(&root).ok().flatten();
+        if own_slot.is_some_and(|slot| slot != parked.slot) {
+            return false;
+        }
+        match self.column_parking.root_slots.get(&root) {
+            Some(&kept) if kept != parked.slot => {
+                if own_slot.is_none() {
+                    let columns = self.column_parking.turned_away.entry(root).or_default();
+                    columns.insert(parked.index);
+                    return false;
+                }
+                self.drop_columns_parked_at_a_wrong_slot(root, kept);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Drop every gloas sidecar parked for `root` at `slot`, which `root`'s
+    /// block is not of: the keys, their rows and what is kept beside them. The
+    /// columns turned away for them stay on record.
+    fn drop_columns_parked_at_a_wrong_slot(&mut self, root: H256, slot: u64) {
+        let mut dropped = Vec::new();
+        if let Some(parked_columns) = self.sidecars_awaiting_parent.get_mut(&root) {
+            // A fulu child of `root` waits under the same key, and stays.
+            parked_columns.retain(|parked| {
+                let keep = parked.block_root != root || parked.slot != slot;
+                if !keep {
+                    dropped.push(*parked);
+                }
+                keep
+            });
+            if parked_columns.is_empty() {
+                self.sidecars_awaiting_parent.remove(&root);
+            }
+        }
+        debug!(
+            slot,
+            block_root = %ShortRoot(&root.0),
+            count = dropped.len(),
+            "Dropping data column sidecars parked at a slot their block is not of"
+        );
+        self.column_parking.count = self.column_parking.count.saturating_sub(dropped.len());
+        for parked in &dropped {
+            self.column_parking.copies.remove(parked);
+        }
+        self.free_parked_root(&root);
+        let keys = dropped
+            .iter()
+            .map(|parked| (parked.slot, parked.block_root, parked.index));
+        let _ = self
+            .store
+            .delete_pending_data_column_sidecars(keys)
+            .inspect_err(|err| error!(%err, "Failed to drop parked data column sidecars"));
+        self.publish_sidecars_awaiting_parent();
+    }
+
+    /// Give back the place `root` holds at the slot it is parked at.
+    fn free_parked_root(&mut self, root: &H256) {
+        if let Some(slot) = self.column_parking.root_slots.remove(root)
+            && let Some(roots) = self.column_parking.roots_by_slot.get_mut(&slot)
+        {
+            roots.remove(root);
+            if roots.is_empty() {
+                self.column_parking.roots_by_slot.remove(&slot);
+            }
+        }
+    }
+
+    /// Whether `slot` has room for sidecars of the block `root`.
     ///
     /// A root this actor already holds as a pending or held block is exempt
     /// from the per-slot cap: an honest block is known, so
     /// [`MAX_PARKED_ROOTS_PER_SLOT`] forged roots at its slot cannot shut
-    /// its columns out. It still has to match the slot
-    /// it was first parked at.
+    /// its columns out.
     fn root_fits(&self, root: H256, slot: u64) -> bool {
-        if self
-            .column_parking
-            .root_slots
-            .get(&root)
-            .is_some_and(|&parked_slot| parked_slot != slot)
-        {
-            return false;
-        }
         self.column_parking
             .roots_by_slot
             .get(&slot)
@@ -474,23 +571,28 @@ impl BlockChainServer {
             .iter()
             .map(|parked| parked.block_root)
             .collect();
+        let mut contested: HashMap<H256, Vec<u64>> = HashMap::new();
         for root in drained_roots {
-            if let Some(slot) = self.column_parking.root_slots.remove(&root)
-                && let Some(roots) = self.column_parking.roots_by_slot.get_mut(&slot)
-            {
-                roots.remove(&root);
-                if roots.is_empty() {
-                    self.column_parking.roots_by_slot.remove(&slot);
+            self.free_parked_root(&root);
+            let Some(mut columns) = self.column_parking.turned_away.remove(&root) else {
+                continue;
+            };
+            let own_slot = self.store.stored_block_slot(&root).ok().flatten();
+            for parked in &parked_columns {
+                if parked.block_root == root && Some(parked.slot) == own_slot {
+                    columns.remove(&parked.index);
                 }
+            }
+            if !columns.is_empty() {
+                contested.entry(root).or_default().extend(columns);
             }
         }
         self.publish_sidecars_awaiting_parent();
 
-        // The contested keys are asked for again now: the copy each holds may
-        // be the forged one, and asking costs a by-root request only for the
-        // rare key a second copy disputed, one per custodian for every block
-        // of this replay together.
-        let mut contested: HashMap<H256, Vec<u64>> = HashMap::new();
+        // The contested keys are asked for again now, with the columns turned
+        // away above: the copy each holds may be the forged one, and asking
+        // costs a by-root request only for the rare key a second copy
+        // disputed, one per custodian for every block of this replay together.
         for parked in &parked_columns {
             if self
                 .column_parking
@@ -568,6 +670,10 @@ impl BlockChainServer {
         self.column_parking
             .root_slots
             .retain(|_, slot| *slot > finalized_slot);
+        let root_slots = &self.column_parking.root_slots;
+        self.column_parking
+            .turned_away
+            .retain(|root, _| root_slots.contains_key(root));
         self.column_parking
             .copies
             .retain(|parked, _| parked.slot > finalized_slot);
@@ -1088,6 +1194,108 @@ mod tests {
                 .any(|parked| parked.slot == 9)
         );
         assert_count_matches(&server);
+    }
+
+    /// A gloas sidecar names its slot itself, so before the block is known a
+    /// forged one that arrives first keeps the root at a wrong slot. The
+    /// honest columns that lost to it are asked for by root the moment the
+    /// block imports, however many wrong slots were tried.
+    #[test]
+    fn columns_that_lost_to_a_forged_slot_are_asked_for_when_the_block_imports() {
+        let (mut server, p2p) = gloas_server();
+        let root = H256::repeat_byte(5);
+        for forged_slot in [9, 8, 7] {
+            park(&mut server, vec![gloas_sidecar_at(forged_slot, root, 0)]);
+        }
+        let honest: Vec<_> = (0..3).map(|i| gloas_sidecar_at(10, root, i)).collect();
+        park(&mut server, honest);
+        assert_eq!(server.column_parking.root_slots.get(&root), Some(&9));
+        assert_eq!(server.sidecars_awaiting_parent[&root].len(), 1);
+
+        server
+            .store
+            .insert_signed_block(root, bare_block(10, H256::ZERO))
+            .expect("insert block");
+        server.drain_sidecars_awaiting_parent(root);
+
+        let fetches = p2p.fetches.lock().unwrap();
+        assert_eq!(fetches.len(), 1, "one request");
+        assert_eq!(fetches[0].block_root, root);
+        assert_eq!(fetches[0].columns, vec![0, 1, 2]);
+        assert!(server.column_parking.turned_away.is_empty());
+        assert!(server.column_parking.root_slots.is_empty());
+        assert_count_matches(&server);
+    }
+
+    /// Once this node holds the block its own slot is known: the honest
+    /// columns take the root over from a forged slot, whose sidecars go with
+    /// their rows, and no other slot is taken after. A fulu child waiting on
+    /// the same root is not part of that. A column that lost before the block
+    /// was held is still asked for.
+    #[test]
+    fn a_held_blocks_own_slot_takes_its_root_back_from_a_forged_one() {
+        let (mut server, p2p) = gloas_server();
+        let root = H256::repeat_byte(5);
+        let child = sidecar_at(11, root);
+        park(&mut server, vec![DataColumnSidecar::Fulu(child)]);
+        let forged = |i| gloas_sidecar_at(9, root, i);
+        park(&mut server, vec![forged(0), forged(1)]);
+        park(&mut server, vec![gloas_sidecar_at(10, root, 5)]);
+        server
+            .store
+            .insert_pending_block(root, bare_block(10, H256::repeat_byte(0xee)))
+            .expect("hold the block");
+
+        let honest = [0, 1].map(|i| gloas_sidecar_at(10, root, i));
+        park(&mut server, honest.to_vec());
+        park(&mut server, vec![forged(2)]);
+
+        let parked_slots = |server: &BlockChainServer| {
+            let mut slots: Vec<(u64, u64)> = server.sidecars_awaiting_parent[&root]
+                .iter()
+                .filter(|parked| parked.block_root == root)
+                .map(|parked| (parked.slot, parked.index))
+                .collect();
+            slots.sort_unstable();
+            slots
+        };
+        assert_eq!(parked_slots(&server), [(10, 0), (10, 1)]);
+        assert_eq!(server.sidecars_awaiting_parent[&root].len(), 3);
+        assert_eq!(server.column_parking.root_slots.get(&root), Some(&10));
+        assert!(!server.column_parking.roots_by_slot.contains_key(&9));
+        assert!(server.column_parking.copies.keys().all(|key| key.slot != 9));
+        assert_count_matches(&server);
+        for index in 0..3 {
+            let row = server.store.take_pending_data_column(9, &root, index);
+            assert_eq!(row.expect("read"), None, "no row left at the wrong slot");
+        }
+
+        server.drain_sidecars_awaiting_parent(root);
+        let replayed = p2p.checks.lock().unwrap().concat();
+        for sidecar in &honest {
+            assert!(replayed.contains(sidecar));
+        }
+        assert!(replayed.iter().all(|sidecar| sidecar.slot() != 9));
+        let fetches = p2p.fetches.lock().unwrap();
+        assert_eq!(fetches.len(), 1);
+        assert_eq!(fetches[0].columns, vec![5]);
+    }
+
+    /// What was turned away for a root goes with the root, at finality too.
+    #[test]
+    fn eviction_forgets_the_columns_turned_away() {
+        let (mut server, _p2p) = gloas_server();
+        let root = H256::repeat_byte(5);
+        park(
+            &mut server,
+            vec![gloas_sidecar_at(9, root, 0), gloas_sidecar_at(10, root, 1)],
+        );
+        assert!(server.column_parking.turned_away.contains_key(&root));
+        server.column_parking.root_slots.insert(root, 0);
+
+        server.evict_sidecars_awaiting_parent_at_or_below_finality();
+
+        assert!(server.column_parking.turned_away.is_empty());
     }
 
     #[test]

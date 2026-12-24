@@ -2316,6 +2316,7 @@ mod tests {
 
     mod blocks {
         use super::*;
+        use ethlambda_storage::{StorageBackend as _, Table};
         use ethlambda_types::{
             primitives::{H256, HashTreeRoot as _},
             state::JustifiedSlots,
@@ -2324,12 +2325,20 @@ mod tests {
         use crate::test_utils::{insert_block_raw, make_block};
 
         /// Build a store whose head state points back at `slot=1` via
-        /// `historical_block_hashes`, with a real block stored at that slot.
+        /// `historical_block_hashes`, with a real block stored at that slot
+        /// as a finalized one is once its state is pruned: named by the
+        /// canonical index, with no live-chain or state row.
         fn store_with_historical_block() -> (Store, H256) {
             let backend = Arc::new(InMemoryBackend::new());
 
             let target_block = make_block(1, H256::ZERO);
             let target_root = insert_block_raw(backend.as_ref(), &target_block);
+            let mut batch = backend.begin_write().expect("write batch");
+            let canonical = vec![(1u64.to_be_bytes().to_vec(), target_root.0.to_vec())];
+            batch
+                .put_batch(Table::BlockRoots, canonical)
+                .expect("put canonical root");
+            batch.commit().expect("commit");
 
             let mut anchor_state = create_test_state();
             anchor_state.slot = 2;
@@ -2396,6 +2405,28 @@ mod tests {
             assert_eq!(json["slot"], 0);
             assert_eq!(json["proposer_index"], 0);
             assert!(json["body_root"].is_string());
+        }
+
+        /// A block parked for its parent has the rows an imported one has,
+        /// and nothing has checked it: neither route serves it, by a root its
+        /// sender chose.
+        #[tokio::test]
+        async fn a_block_never_imported_is_not_served() {
+            let backend = Arc::new(InMemoryBackend::new());
+            let store = Store::from_anchor_state(
+                backend.clone(),
+                create_test_state(),
+                DEFAULT_MILLISECONDS_PER_SLOT,
+            );
+            let parked = insert_block_raw(backend.as_ref(), &make_block(7, H256([0xab; 32])));
+            assert!(store.get_block(&parked).unwrap().is_some(), "the premise");
+
+            for route in ["", "/header"] {
+                let app = test_utils::test_api_router(store.clone());
+                let uri = format!("/lean/v0/blocks/0x{parked:x}{route}");
+                let response = send(app, &uri).await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+            }
         }
 
         #[tokio::test]

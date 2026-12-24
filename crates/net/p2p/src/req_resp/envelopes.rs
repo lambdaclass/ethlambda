@@ -331,7 +331,20 @@ pub(super) async fn handle_execution_payload_envelopes_by_root_request(
     };
 
     let requested = roots.len();
-    let answer = envelopes_by_root(&server.store, &roots);
+    let answer = match envelopes_by_root(&server.store, &roots) {
+        Ok(answer) => answer,
+        Err(err) => {
+            warn!(
+                %peer,
+                requested,
+                %err,
+                "Failed to plan execution payload envelopes by root"
+            );
+            let reason = "failed to read execution payload envelopes";
+            refuse(server, channel, ResponseCode::SERVER_ERROR, reason);
+            return;
+        }
+    };
 
     trace!(
         %peer,
@@ -351,7 +364,10 @@ pub(super) async fn handle_execution_payload_envelopes_by_root_request(
 /// `roots`, in the order asked, each once, looking at no more than
 /// `MAX_REQUEST_PAYLOADS` roots, and cut off once
 /// [`ENVELOPES_BY_ROOT_BYTE_BUDGET`] has been sent.
-fn envelopes_by_root(store: &Store, roots: &[H256]) -> EnvelopesByRoot {
+fn envelopes_by_root(
+    store: &Store,
+    roots: &[H256],
+) -> Result<EnvelopesByRoot, ethlambda_storage::Error> {
     envelopes_by_root_within(store, roots, ENVELOPES_BY_ROOT_BYTE_BUDGET)
 }
 
@@ -361,14 +377,19 @@ fn envelopes_by_root(store: &Store, roots: &[H256]) -> EnvelopesByRoot {
 /// "a list [...] whose length is less than or equal to the number of
 /// requested" envelopes either way, and sending a block's envelope once per
 /// mention would let one stored envelope fill a whole answer.
-fn envelopes_by_root_within(store: &Store, roots: &[H256], budget: usize) -> EnvelopesByRoot {
+fn envelopes_by_root_within(
+    store: &Store,
+    roots: &[H256],
+    budget: usize,
+) -> Result<EnvelopesByRoot, ethlambda_storage::Error> {
     let mut named = HashSet::new();
     let roots = roots
         .iter()
         .take(MAX_REQUEST_PAYLOADS as usize)
         .filter(|root| named.insert(**root))
         .copied();
-    EnvelopeAnswer::new(store.execution_payload_envelopes_of(roots), budget)
+    let envelopes = store.execution_payload_envelopes_of(roots)?;
+    Ok(EnvelopeAnswer::new(envelopes, budget))
 }
 
 #[cfg(test)]
@@ -462,6 +483,11 @@ mod tests {
             sent.push(envelope);
         }
         sent
+    }
+
+    /// What `ExecutionPayloadEnvelopesByRoot` sends for `roots`.
+    fn by_root(store: &Store, roots: &[H256]) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        drain(envelopes_by_root(store, roots).expect("plan"))
     }
 
     /// What `ExecutionPayloadEnvelopesByRange` sends for the window.
@@ -1036,7 +1062,7 @@ mod tests {
             .collect();
         let asked = vec![roots[2], H256::repeat_byte(0xee), roots[0]];
 
-        let served = drain(envelopes_by_root(&store, &asked));
+        let served = by_root(&store, &asked);
 
         assert_eq!(served, vec![envelopes[2].clone(), envelopes[0].clone()]);
     }
@@ -1048,7 +1074,7 @@ mod tests {
         let mut asked = vec![H256::repeat_byte(0xee); MAX_REQUEST_PAYLOADS as usize];
         asked.push(known);
 
-        assert!(drain(envelopes_by_root(&store, &asked)).is_empty());
+        assert!(by_root(&store, &asked).is_empty());
     }
 
     /// By root there is no chain rule: an envelope the canonical chain did
@@ -1062,7 +1088,7 @@ mod tests {
         let envelope = reveal(&mut store, 1, root_1, hash(1));
 
         assert!(served(&store, 1, 1).is_empty());
-        assert_eq!(drain(envelopes_by_root(&store, &[root_1])), vec![envelope]);
+        assert_eq!(by_root(&store, &[root_1]), vec![envelope]);
     }
 
     /// A by-root row is checked before it is sent, like a by-range one: a
@@ -1085,7 +1111,7 @@ mod tests {
             .expect("put");
         batch.commit().expect("commit");
 
-        let mut answer = envelopes_by_root(&store, &roots);
+        let mut answer = envelopes_by_root(&store, &roots).expect("plan");
         let first = answer.next_envelope().expect("the first envelope");
         assert_eq!(first.ssz, envelopes[0].to_ssz());
         assert_eq!(answer.next_envelope(), None);
@@ -1094,7 +1120,36 @@ mod tests {
         assert_eq!(answer.next_envelope(), None);
 
         // Asked for alone, the corrupt row answers empty, not garbage.
-        assert!(drain(envelopes_by_root(&store, &roots[1..2])).is_empty());
+        assert!(by_root(&store, &roots[1..2]).is_empty());
+    }
+
+    /// A block row that names no slot fails the plan, which the handler
+    /// answers with a server error: a peer names whatever root it likes, so
+    /// reading one must not panic the P2P actor.
+    #[test]
+    fn by_root_naming_a_corrupt_block_row_is_refused_not_a_panic() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_on(backend.clone(), 0);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 2);
+        let roots: Vec<H256> = envelopes
+            .iter()
+            .map(|envelope| envelope.message.beacon_block_root)
+            .collect();
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(
+                Table::BlockHeaders,
+                vec![(roots[1].to_ssz(), vec![0xff; 3])],
+            )
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let refused = envelopes_by_root(&store, &roots).err();
+        assert!(
+            matches!(refused, Some(ethlambda_storage::Error::CorruptBlock(root)) if root == roots[1]),
+            "{refused:?}"
+        );
+        assert_eq!(by_root(&store, &roots[..1]), envelopes[..1]);
     }
 
     /// A root named over and over is answered once, so one stored envelope
@@ -1107,7 +1162,7 @@ mod tests {
             .map(|e| e.message.beacon_block_root)
             .collect();
         let repeated = vec![roots[1]; MAX_REQUEST_PAYLOADS as usize];
-        assert_eq!(drain(envelopes_by_root(&store, &repeated)), envelopes[1..2]);
+        assert_eq!(by_root(&store, &repeated), envelopes[1..2]);
 
         // Each at its first place, whatever comes between.
         let asked = [roots[2], roots[0], roots[2], roots[1], roots[0]];
@@ -1116,7 +1171,7 @@ mod tests {
             envelopes[0].clone(),
             envelopes[1].clone(),
         ];
-        assert_eq!(drain(envelopes_by_root(&store, &asked)), once);
+        assert_eq!(by_root(&store, &asked), once);
     }
 
     /// The by-root answer stops once its budget has gone out, in the order
@@ -1131,7 +1186,8 @@ mod tests {
         let mut asked = vec![H256::repeat_byte(0xee)];
         asked.extend(envelopes.iter().rev().map(|e| e.message.beacon_block_root));
         let newest_first: Vec<_> = envelopes.iter().rev().cloned().collect();
-        let within = |budget| drain(envelopes_by_root_within(&store, &asked, budget));
+        let within =
+            |budget| drain(envelopes_by_root_within(&store, &asked, budget).expect("plan"));
 
         assert_eq!(within(2 * size), newest_first[..2]);
         assert_eq!(within(2 * size + 1), newest_first[..3]);
@@ -1139,7 +1195,7 @@ mod tests {
         // however small the budget.
         assert_eq!(within(1), newest_first[..1]);
         assert_eq!(within(5 * size), newest_first);
-        assert_eq!(drain(envelopes_by_root(&store, &asked)), newest_first);
+        assert_eq!(by_root(&store, &asked), newest_first);
     }
 
     /// The by-root answer goes through the codec's `write_response` and
@@ -1168,7 +1224,7 @@ mod tests {
             })
         };
 
-        let answer = envelopes_by_root(&store, &asked);
+        let answer = envelopes_by_root(&store, &asked).expect("plan");
         let response = Response::success(ResponsePayload::ExecutionPayloadEnvelopesByRoot(answer));
         let mut wire = Cursor::new(Vec::new());
         codec()

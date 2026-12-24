@@ -445,9 +445,27 @@ from the Beacon API, and no other way.
 - **ethlambda:** the cached head state is used when it shares the dependent root
   and is in the epoch before the proposal's or the proposal's own (the whole
   canonical case), else the cached `CheckpointState` of the epoch before the
-  proposal's, else IGNORE. Nothing is rebuilt from disk.
+  proposal's, else IGNORE. Nothing is rebuilt from disk, and a cached state is
+  advanced at most `MAX_GOSSIP_ADVANCE_EPOCHS` (4) epochs to become that
+  checkpoint state, IGNORE past it.
 - **Why:** a dependent block about an epoch old is usually out of the 32-state
-  cache, so reading it would IGNORE most honest preferences.
+  cache, so reading it would IGNORE most honest preferences. The advance is paid
+  before the signature is checked, and on a chain that makes blocks it is one or
+  two epochs.
+- **Consequence:** after a halt of more than four epochs preferences are ignored
+  until a block lands, so the first proposer builds its own payload.
+
+## A column's parent is advanced a bounded number of epochs
+
+- **The specification:** a fulu column is proposed by the expected proposer for
+  its slot, read from its parent's state, however far behind the slot that is.
+- **ethlambda:** past the parent's proposer lookahead the state is advanced to
+  the slot's epoch, at most `MAX_COLUMN_ADVANCE_EPOCHS` (16) epochs; past that
+  the column is IGNORE. A parent that is this node's head has no bound.
+- **Why:** each epoch is a transition and a merkleization per slot, for a parent
+  and slot the header's signer picks, and any validator can sign one.
+- **Consequence:** a branch other than the head's that got no block for over 16
+  epochs is not taken up from its columns.
 
 ## The fulu-to-gloas boundary for bids and preferences
 
@@ -979,6 +997,25 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   answer was planned, which this node's own server passes over.
 - **Consequence:** a peer that withholds part of a range costs by-root
   lookups, not the rest of its answer.
+
+## Fast confirmation never reports an optimistic block
+
+- **The specification:** `is_one_confirmed` is false for an optimistic block,
+  and the other two ways a root is confirmed say nothing of it: at the start of
+  an epoch `get_latest_confirmed` restarts from
+  `current_epoch_observed_justified_checkpoint.root`, and
+  `get_restart_resilient_confirmed_root` returns the root confirmed before a
+  restart.
+- **ethlambda:** neither does so while that block is optimistic. The first
+  leaves the confirmed root where it was, the second returns the rule's own. A
+  restored root held back this way is asked about again on every run, not
+  dropped.
+- **Why:** the confirmed root is sent to the execution client as its safe block
+  and published as confirmed. Votes justify a block whatever this node's
+  execution client said of it, and the verdicts a previous process confirmed on
+  may not be ones this process has.
+- **Consequence:** behind a syncing execution client the confirmed root lags at
+  an epoch's start where the specification's would not.
 
 ## `forkchoiceUpdated` for a gloas head
 
