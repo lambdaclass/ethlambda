@@ -427,7 +427,9 @@ below): persistent Merkle trees in the shape of the SSZ one, modeled on the
   binary levels, so its rebuilt successor rehashes only the paths of the
   children that changed. A bottom inner node and its leaves hash level by
   level, one call per level across all of them (`Tree::hash`); above them,
-  changed subtrees hash in parallel. Each call goes to libssz's SHA-256
+  changed subtrees hash in parallel. A composite leaf with no roots yet hashes
+  its elements' own trees together the same way, so 32 validators take one
+  call per level (`Leaf::element_roots`). Each call goes to libssz's SHA-256
   kernel, up to four pairs at a time (`batch.rs`).
 - **Writes are buffered.** `get_mut`, `IndexMut` and `push` record the new
   value (balances and participation in a `SparseMap`, a hash table sorted when
