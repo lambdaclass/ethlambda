@@ -1680,9 +1680,10 @@ the finalized block's own:
   is skipped with no work done.
 - On the blocking pool it reads the stored columns, recovers every blob's
   cells and proofs with `recover_cells_and_kzg_proofs` (one blob per rayon
-  task, `state_transition::beacon::column_reconstruction`), and builds the
-  missing sidecars in the block's own shape (fulu: its header, commitments and
-  inclusion proof; gloas: its root and slot).
+  task, `state_transition::beacon::column_reconstruction`; the KZG tables it
+  uses are loaded at startup, see [beacon_stf.md](./beacon_stf.md#cryptography)),
+  and builds the missing sidecars in the block's own shape (fulu: its header,
+  commitments and inclusion proof; gloas: its root and slot).
 - The rebuilt sidecars go through the chain checks a fetched column gets
   (`beacon_blobs::check_built`), KZG
   proofs included (in parallel 16-column sub-batches), before anything else
