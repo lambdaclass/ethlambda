@@ -1198,12 +1198,12 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored |
 |---------|--------|--------|---------|-------------|--------------|
-| `make test-beacon-mainnet` | 11,173 | 0 | 769 | 1,710 | 13 |
-| `make test-beacon-minimal` | 64,826 | 0 | 2,255 | 10,570 | 209 |
+| `make test-beacon-mainnet` | 11,250 | 0 | 769 | 1,723 | 13 |
+| `make test-beacon-minimal` | 64,856 | 0 | 2,255 | 10,583 | 209 |
 
 These are the full target counts at `v1.7.3`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,638 spec
-cases, 947 state-transition `--lib` tests and 588 blockchain `--lib` tests.
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 9,668 spec
+cases, 977 state-transition `--lib` tests and 605 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
 ship for minimal alone.
