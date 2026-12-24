@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cb65a419.js";
+            window.path_to_searchindex_js = "searchindex-0f08824b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -194,7 +194,7 @@ the networking stack and the storage layer, not their consensus rules (see
 <a href="./architecture.html">Architecture</a> and the <a href="./cli.html">command line</a>).</li>
 </ul>
 <h2 id="codebase-structure"><a class="header" href="#codebase-structure">Codebase structure</a></h2>
-<p>The workspace has 17 crates:</p>
+<p>The workspace has 16 crates:</p>
 <pre><code class="language-text">bin/ethlambda/              # Entry point, CLI, orchestration
   ├─ src/main.rs            # run_node: one entry point for both chains
   ├─ src/cli.rs             # Options { common, network: Lean | Mainnet }
@@ -243,7 +243,7 @@ crates/
 <h2 id="development-workflow"><a class="header" href="#development-workflow">Development workflow</a></h2>
 <h3 id="before-committing"><a class="header" href="#before-committing">Before committing</a></h3>
 <pre><code class="language-bash">make fmt     # cargo fmt --all
-make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
+make lint    # clippy with -D warnings, plus inert-paths-check, prost-limit-check and git-deps-check
 make test    # test-consensus + test-node
 </code></pre>
 <p><code>make lint</code> runs clippy over the whole workspace several times, because one pass
@@ -291,6 +291,7 @@ state transition chapter.</p>
 <tr><td><code>make test-beacon</code></td><td>Beacon Chain spec tests, both presets (<code>test-beacon-mainnet</code>, <code>test-beacon-minimal</code> for one)</td></tr>
 <tr><td><code>make update UPDATE_ARGS="-p &lt;crate&gt;"</code></td><td>Bump dependencies under the 14-day publish-age cooldown (nightly resolver)</td></tr>
 <tr><td><code>make cooldown-check</code></td><td>Fail if a lockfile pins crates younger than the cooldown (same check as CI)</td></tr>
+<tr><td><code>make git-deps-check</code></td><td>Fail if cargo reads a git dependency’s crate differently on its own than <code>Cargo.lock</code> records it (part of <code>make lint</code>)</td></tr>
 <tr><td><code>make docker-build</code></td><td>Build the Docker image (<code>DOCKER_TAG=local</code>)</td></tr>
 <tr><td><code>make run-devnet</code></td><td>Run a local lean devnet with lean-quickstart</td></tr>
 <tr><td><code>make bench</code></td><td>Benchmark block building offline (see <a href="./benchmarking.html">Benchmarking</a>)</td></tr>
@@ -561,16 +562,24 @@ dependencies on <code>lambdaclass/libssz</code>, pinned by <code>rev</code> rath
 <code>main</code>, because the Beacon Chain containers need mutable element access that
 no published release has: <code>DerefMut</code>/<code>IndexMut</code> on <code>SszList</code>
 (lambdaclass/libssz#33), the same on <code>ProgressiveList</code> for gloas’s progressive
-state lists (#37), plus <code>as_chunks</code> in the merkleize fold loop (#35). A
+state lists (#37). The pinned revision also has libssz’s own SHA-256 kernels
+(#43), which hash up to four pairs of nodes at a time and which
+<code>ethlambda-ssz-tree</code> hashes the state’s lists with. A
 routine <code>cargo update</code> must not be able to move the code that decides every
 state root, hence the <code>rev</code>. They are git dependencies rather than a
 <code>[patch.crates-io]</code> override because nothing outside this workspace depends
 on libssz, so there is no second copy to unify, and because the Shadow build
 appends its own <code>[patch.crates-io]</code> table (<code>shadow/cargo-patch.toml</code>) to the
 workspace manifest, which a second table would collide with. Return them to a
-crates.io version once a release carries #33 and #37.</li>
+crates.io version once a release carries #33, #37 and #43.</li>
 <li><strong><code>ethrex</code></strong>: one pin for its three crates, which p2p’s discovery runs on; see
 <a href="./discovery.html">Peer discovery</a>.</li>
+<li><strong><code>rusqlite</code></strong>: the validator client’s slashing-protection record
+(<code>crate::slashing_protection::database</code>; its layout and what a crash leaves
+are in <a href="./cli.html#slashing-protection"><code>slashing-protection</code></a>). It keeps the
+<code>bundled</code> feature, which compiles SQLite into the binary, so the version and
+the durability behaviour the record relies on are the same on every platform
+and image.</li>
 <li><strong><code>spawned-concurrency</code></strong>: the actor (GenServer) framework behind the chain
 and P2P actors.</li>
 <li><strong><code>libp2p</code></strong>: the upstream crates.io release.</li>
@@ -597,6 +606,16 @@ checkpoint-sync and engine clients parse JSON from the network).
 <code>bin/ethlambda/tests/protobuf_nesting.rs</code> pins prost’s default limit in the
 binary’s feature set as the behavioural half of the same check. A new dependency
 that trips it needs the same treatment, kept out of the node, not an exception.</p>
+<h3 id="git-dependencies-read-as-locked"><a class="header" href="#git-dependencies-read-as-locked">Git dependencies read as locked</a></h3>
+<p><code>cargo install --locked</code> resolves twice in one process. When a git dependency’s
+repository has a nested workspace, and a crate under it that belongs to the
+outer one, cargo can read that crate at one workspace’s version the first time
+and at the other’s the second, and the install fails. A build resolves once, so
+nothing else notices. <code>make git-deps-check</code> (part of <code>make lint</code>, and run by CI)
+reads each git dependency’s crate on its own and compares it with what
+<code>Cargo.lock</code> records. A crate it reports needs its fix in the dependency’s
+repository; until the pin carries that fix, list it in the script’s <code>KNOWN</code>,
+which fails once the entry is no longer needed.</p>
 <h3 id="rocksdb-is-a-feature"><a class="header" href="#rocksdb-is-a-feature">RocksDB is a feature</a></h3>
 <p>The persistent backend sits behind <code>ethlambda-storage</code>’s <code>rocksdb</code> feature,
 which is off by default, so the crates that only store through

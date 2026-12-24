@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cb65a419.js";
+            window.path_to_searchindex_js = "searchindex-0f08824b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -2162,7 +2162,7 @@ trait rather than declaring its own. A beacon container needs two more types of
 that family, a 20-byte address and a 256-bit integer, so <code>ethlambda-types</code>
 declares <code>H160</code> and <code>U256</code> itself rather than depending on a crate of Ethereum
 primitives, which would bring a second <code>H256</code> that every root would have to be
-converted through. Each writes out a trait that must not be derived:</p>
+converted through. Two of the answers they give are worth knowing:</p>
 <ul>
 <li><code>U256</code> holds the 32 little-endian bytes SSZ encodes it as, so its encoding,
 decoding and merkleization are the inner array’s and cannot disagree with the
@@ -2171,14 +2171,11 @@ wire. Its stored byte order is therefore the reverse of its numeric one, and
 the least significant byte first and silently invert the
 <code>terminal_total_difficulty</code> comparisons, the only thing the specification
 does with one besides carrying it.</li>
-<li><code>H160</code> writes out <code>libssz_merkle::HashTreeRoot</code> because the derive drops
-<code>is_basic_type</code>, and 20 bytes is the width where that answer matters: a list
-or vector of basic elements packs them into 32-byte chunks, while one of
-composite elements pads each to a leaf of its own. No container holds a
-collection of addresses today, so the two answers agree everywhere the
-question is asked; writing it out keeps the first container that does from
-merkleizing the other way. Every other type there is 32 bytes wide, where
-packing and padding coincide, so the derive is fine for them.</li>
+<li><code>H160</code> is composite, as every byte vector is in the specification: a list or
+vector of addresses gives each a leaf of its own, padded to 32 bytes. No
+container holds one today. <code>H256</code> is written out as a basic type instead: at
+exactly one chunk wide the root is the same, and a tree-backed list then does
+not cache a second copy of each element.</li>
 </ul>
 <h2 id="how-forks-are-represented"><a class="header" href="#how-forks-are-represented">How forks are represented</a></h2>
 <p>Containers that change between forks are defined once per fork as plain structs
@@ -2301,7 +2298,10 @@ element’s root once hashed, and a rebuilt leaf carries over the roots of the
 elements it did not change, so one changed validator costs one validator
 hash plus a fold of the cached roots. A hashed inner node likewise keeps its
 binary levels, so its rebuilt successor rehashes only the paths of the
-children that changed.</li>
+children that changed. A bottom inner node and its leaves hash level by
+level, one call per level across all of them (<code>Tree::hash</code>); above them,
+changed subtrees hash in parallel. Each call goes to libssz’s SHA-256
+kernel, up to four pairs at a time (<code>batch.rs</code>).</li>
 <li><strong>Writes are buffered.</strong> <code>get_mut</code>, <code>IndexMut</code> and <code>push</code> record the new
 value (balances and participation in a <code>SparseMap</code>, a hash table sorted when
 it is applied, so the cost follows the writes and not the list);
@@ -4030,17 +4030,22 @@ end, answered or failed, as an <code>AdapterEvent::Outbound(OutboundEnd)</code>,
 <code>Status</code>, probes, <code>MetaData</code>, <code>Goodbye</code> and every range request never reach a
 third request on one peer. By-root block and envelope fetches are
 deduplicated per root and spread over random peers. Column lookups by root
-are the one producer that queues in practice: one request per held block
-root per custodian, re-asked once a slot, which drains in a few hundred
-milliseconds when the peer answers. A peer that answers nothing is
+are the one producer that can queue. They used to send one request per held
+block root per custodian, re-asked once a slot, which is what Lighthouse
+refused; now the once-a-slot re-ask sends each custodian one request for every
+held block (see <a href="#column-requests-one-per-peer">Column requests, one per peer</a>),
+so a third request to one peer takes a block held on its own at the same
+moment, a retry, or a held set too large for one request. The queue drains in a
+few hundred milliseconds when the peer answers. A peer that answers nothing is
 disconnected 90 s after its last answer, which ends its queue. The exception
 is a custodian that answers pings but lets its column streams time out: the
-lifecycle never closes it, its lane drains at two requests per 10 s timeout,
-and each held root adds one a slot. With the expiry, nothing waits there
-longer than 10 s, so the lane holds at most what arrives in that time, and
-with the size cap never more than 256 however fast it arrives. A waiting
-request costs about 1.3 KiB at worst (a 128-column <code>DataColumnsByRoot</code>
-identifier plus the gate’s bookkeeping), so a full lane is about 330 KiB. The
+lifecycle never closes it, and its lane drains at two requests per 10 s
+timeout. With the expiry, nothing waits there longer than 10 s, so the lane
+holds at most what arrives in that time, and with the size cap never more than
+256 however fast it arrives. A waiting column request costs about 1.3 KiB when
+it is about one block’s 128 columns, and at worst about 11 KiB when it names
+128 blocks for one column each (an identifier with a column list of its own per
+block, plus the gate’s bookkeeping), so a full lane is at most about 3 MiB. The
 expiry is about lateness rather than memory: an answer asked for minutes ago is
 no use to anyone.</p>
 <p>A column lookup is replaced once it has asked nothing for 8 s
@@ -4050,6 +4055,63 @@ not withdrawn, so until they end both lookups’ requests for one root can be in
 custodian’s lane, holding places or waiting. That is safe: each request carries
 its lookup’s id, so a late answer still delivers its columns, and a late failure
 settles nothing of the new lookup’s.</p>
+<h3 id="column-requests-one-per-peer"><a class="header" href="#column-requests-one-per-peer">Column requests, one per peer</a></h3>
+<p><code>data_column_sidecars_by_root/1</code> takes a list of identifiers, each a block
+root and the columns wanted of it, so one request can ask one peer about many
+blocks. Lookups stay per block (<code>pending_column_requests</code>: attempts, backoff,
+written-off peers and misses are each block’s own), but what one step asks of
+one peer is sent together (<code>req_resp::handlers::ColumnBatch</code>):</p>
+<ul>
+<li><strong>Planned per block, sent per peer.</strong> Each block is planned as it always
+was (<code>queue_column_lookup</code>), its custodians taking their turn before the
+next block is planned, and recorded as asked. Then each peer gets one
+request naming every block it was given, in the order planned
+(<code>send_column_batch</code>).</li>
+<li><strong>Each block once per peer.</strong> Asks of one step about one block are merged
+before it is planned (<code>fetch_missing</code>), and a peer’s request holds one
+identifier per block (<code>ColumnBatch::into_requests</code>), so each sidecar of its
+answer belongs to exactly one ask. Should two lookups of one block meet in
+a batch, the later one’s ask stands, since the earlier one ended before it.
+A column named twice is asked for once.</li>
+<li><strong>A request that never went out is undone</strong> (the swarm adapter has stopped;
+<code>take_back_unsent_asks</code>): its columns count as unasked, the lookup’s one ask
+beyond a peer’s custody is available again if this was it, and a peer sent
+nothing gets its turn back. Only the lookup that planned the ask is touched,
+never one that replaced it. A lookup left with nothing on the wire ends, and
+the next ask starts a new one.</li>
+<li><strong>Bounds.</strong> At most <code>MAX_REQUEST_BLOCKS_DENEB</code> (128) blocks, the list’s own
+limit, and at most <code>NUMBER_OF_COLUMNS</code> (128) sidecars a request, well under
+<code>MAX_REQUEST_DATA_COLUMN_SIDECARS</code>: no request asks more than one block’s
+request already could, so its whole answer fits one 10 s response timeout
+as before. A block’s ask is never split across requests. Lighthouse meters
+this protocol by the columns a request names, summed over its identifiers
+(16,384 every 10 s per peer), so asking for the same columns in fewer
+requests spends the same.</li>
+<li><strong>The answer is judged whole, then split by block</strong>, both before anything is
+checked (<code>split_column_answer</code>). One that carries more sidecars than the
+request asks for, a sidecar of a block it does not name or of a column it
+did not ask of that block, or one sidecar twice, is refused whole and fails
+every block the request named, the ones it answered properly included. What
+passes is split because the checks report by column index alone: one call
+over two blocks could let one block’s column answer for the other’s. Each
+block’s share settles its own lookup, as an answer to a request of its own
+would. A block the answer carried nothing for is answered empty: a miss for
+that peer, and held against a custodian like any empty answer, so one answer
+can now add a strike for each block it left out. A refused answer adds none.</li>
+<li><strong>A failure, error response or timeout</strong> settles every block the request
+named as failed (the peer is written off in each lookup), and a block whose
+lookup ended or was replaced meanwhile is ignored, as before. The retries
+those blocks schedule after the same backoff go out together
+(<code>retry_column_lookups</code>), so they are combined too.</li>
+</ul>
+<p>What arrives together is what combines. The chain actor’s once-a-slot re-ask
+of every held block and every envelope held for columns is one message
+(<code>fetch_blocks</code>, <code>redrive_held_columns</code>), as is a replay’s re-ask of its
+contested keys. A block asked about on its own (a fresh hold of a block older
+than the current slot, an envelope’s first hold) is a batch of one and goes
+out at once, so it waits for nothing. Retries scheduled at different times,
+and the retries of answers settled after their checks, which finish one block
+at a time, still go out on their own.</p>
 <h3 id="how-long-a-peer-may-stay"><a class="header" href="#how-long-a-peer-may-stay">How long a peer may stay</a></h3>
 <p>A connection costs the remote nothing to hold and costs this node a slot, so a
 peer has to show it belongs here and go on showing it is there. Both clocks run
@@ -4543,18 +4605,22 @@ since whatever delivered it did so long before this node held it, so it sends
 <code>data_column_sidecars_by_root/1</code> immediately instead: a range-synced catch-up
 hits this on every held block, and without it such a follower imported
 roughly one block per slot, waiting out the redrive below for a request
-gossip was never going to answer. Either way, <code>redrive_held_blocks</code> runs on
-every slot tick: for each block still held it sends the same request for
-exactly the columns still missing. One lookup is split across peers, and each
+gossip was never going to answer. Either way, <code>redrive_held_columns</code> runs on
+every slot tick: for each block (<code>redrive_held_blocks</code>) and envelope
+(<code>redrive_envelopes_awaiting_columns</code>) still held it asks again for exactly the
+columns still missing, all of them in one message, so each custodian gets one
+request for everything held (see
+<a href="#column-requests-one-per-peer">Column requests, one per peer</a>). One lookup
+is split across peers, and each
 request settles on its own once its answer has been through the chain checks:
 what passed leaves the lookup, and what the peer left out is asked again at
 once, without waiting for the lookup’s other requests, with
 <code>MAX_FETCH_RETRIES</code> attempts and backoff doubling from <code>INITIAL_BACKOFF_MS</code>.
 Only a request that left something out spends an attempt. An answer its request
 does not allow fails the request, with none of it checked: more sidecars than
-columns asked for, one of another block or column, or one sent twice
-(<code>check_column_root_answer</code>). It is judged as received, so padding cannot hide
-behind a filter. A peer whose request
+columns asked for, one of a block or a column nobody asked for, or one sent
+twice (<code>split_column_answer</code>, <code>check_column_root_answer</code>). It is judged as
+received, so padding cannot hide behind a filter. A peer whose request
 failed, or that sent a sidecar the checks refused, is not asked again in that
 lookup. A peer that answered without a column is asked for it again only
 while the block is at the tip (it may not have received the column yet), and
@@ -4784,10 +4850,11 @@ from. So once every column of the window is held, <code>Status</code> names the 
 again, and pruning columns that have left the window does not move it, while
 <code>data_column_sidecars_by_range</code> still refuses below the column floor. Naming
 that slot tells a peer not to ask for anything older; naming zero
-would claim genesis is in reach. There is one window where <code>beacon_head</code> answers
-<code>None</code>, between <code>init_beacon</code> seeding <code>KEY_HEAD</code> and fork choice inserting the
-block that root names, and every field but the fork digest falls back to zero
-there. That stays honest: lighthouse’s relevance check exempts a zero
+would claim genesis is in reach. A store whose head names no stored block has no
+<code>beacon_head</code>, and every field but the fork digest falls back to zero for it. No
+node runs on one, since its anchor block is written in the batch that seeds
+<code>KEY_HEAD</code>; a store built by <code>init_beacon</code> alone is one. That stays honest:
+lighthouse’s relevance check exempts a zero
 <code>finalized_root</code> from its finalized-root comparison, reading it as “this peer is
 syncing” rather than as a conflicting chain.</p>
 <h2 id="the-enr"><a class="header" href="#the-enr">The ENR</a></h2>
@@ -6102,11 +6169,12 @@ performs duties against a beacon node’s standard REST API. It works against an
 conformant beacon node, this repository’s <code>beacon</code> subcommand or another
 implementation’s, so none of the <a href="#common-flags">common flags</a> apply to it.</p>
 <blockquote>
-<p><strong>Slashing protection</strong> lives in <code>--validators-dir/slashing_protection.json</code>,
-locked to one process, so <code>--validators-dir</code> must be writable: a read-only
-mount of the keys (a Kubernetes Secret, a <code>:ro</code> volume) fails at startup, as
-does a record that is a symlink (say, onto another volume) rather than a
-regular file, since a dangling one would read as “no record”; and
+<p><strong>Slashing protection</strong> lives in <code>--validators-dir/slashing_protection.sqlite</code>,
+a SQLite database locked to one process, so <code>--validators-dir</code> must be
+writable: a read-only mount of the keys (a Kubernetes Secret, a <code>:ro</code> volume)
+fails at startup, as does a record, or a SQLite file beside it, that is a
+symlink (say, onto another volume) rather than a regular file, since a
+dangling one would read as “no record”; and
 the directory should be a local disk, since every signature waits for the
 record to be flushed to it, and the lock that keeps a second process off it
 is an <code>flock</code>, which a network filesystem may not honour. Unix only. Run the
@@ -6120,6 +6188,47 @@ from disk. A key with no record is refused at startup unless
 brings its history with <a href="#slashing-protection"><code>slashing-protection import</code></a>,
 or in the same keymanager API request that imports the key. See
 <a href="#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history">Spec Deviations</a>.</p>
+<p>While the client runs, the database is in SQLite’s WAL mode, with
+<code>slashing_protection.sqlite-wal</code> beside it (exclusive locking, so no <code>-shm</code>
+file; <code>synchronous = FULL</code>, and <code>fullfsync</code> on macOS, so every commit is on
+the disk before the signature exists). A signature waits for one small
+commit to that write-ahead log: an attestation batch is one row naming the
+validators it raised, a block another. About once an epoch, at the end of a
+slot, the client folds those rows into each validator’s watermarks and
+checkpoints the write-ahead log. Stopped cleanly (a shutdown signal, or the
+end of an <code>import</code>), the record is <code>slashing_protection.sqlite</code> alone, every
+row folded, in rollback mode, readable by any SQLite tool. After a crash,
+<code>slashing_protection.sqlite-wal</code> is still there and holds the latest
+commits: the next start reads both and folds them. <strong>Back up the two files
+together, and restore them together</strong>, never one beside the other’s. A
+<code>slashing_protection.sqlite</code> copied without its <code>-wal</code> while the client ran,
+or after a crash, may lack the newest watermarks, and every start and
+<code>slashing-protection</code> command refuses it, naming the missing file, rather
+than read it as complete. If that <code>-wal</code> is truly lost, rebuild the record
+from a history: remove the database and import an interchange exported
+elsewhere (with <code>--init-slashing-protection</code> only for keys that have signed
+nothing since, as for any key without a record).</p>
+<p>The tables, for inspecting or repairing the record by hand with the
+<code>sqlite3</code> shell, the client stopped: <code>chain</code> (the
+<code>genesis_validators_root</code>, a start counter and <code>clean_shutdown</code>),
+<code>validators</code> (<code>id</code>, <code>pubkey</code>), <code>watermarks</code> (<code>validator_id</code>, <code>block_slot</code>,
+<code>source_epoch</code>, <code>target_epoch</code>, <code>NULL</code> for never signed), and the two logs,
+<code>attestation_log</code> (a source, a target and the validators’ ids packed as
+little-endian <code>u32</code>s) and <code>block_log</code> (<code>validator_id</code>, <code>slot</code>), empty after a
+clean stop. The <code>validator_watermarks</code> view joins the first two: <code>SELECT hex(pubkey), block_slot, source_epoch, target_epoch FROM validator_watermarks;</code>. Slots and epochs are stored as the signed 64-bit
+integer with the same bits, so values below 2^63 read as themselves. A
+crashed record should be opened by the client first, which folds it; a
+<code>sqlite3</code> session on one must end with <code>PRAGMA journal_mode = DELETE;</code>,
+since the shell’s own close otherwise checkpoints and deletes the <code>-wal</code>
+and leaves a database the next start refuses as a copy taken without it.</p>
+<p>Up to v3.0.0-rc.4 the record was <code>slashing_protection.json</code>, a JSON file.
+The first start of a later release moves it into the database and leaves a
+marker under that name, which those releases refuse to start with rather
+than take the directory for one with nothing signed. To go back to one of
+them, export the history with this release, stop it cleanly, remove the
+database and the marker, and import it with the older one. Keep the marker
+otherwise: it is how an older binary started on this directory by mistake
+knows to stop.</p>
 </blockquote>
 <h3 id="several-beacon-nodes-the-chain-check"><a class="header" href="#several-beacon-nodes-the-chain-check">Several beacon nodes: the chain check</a></h3>
 <p>The client learns its chain, the preset, genesis, slot duration and fork
@@ -6786,6 +6895,30 @@ flag back on at the next restart.</p>
 takes the first that answers, and nothing confirms it against another. A node
 that wrongly reports a key slashed stops the client with the flag on, and
 costs that key an epoch of duties without it.</p>
+<h3 id="bls-0x00-withdrawal-credentials"><a class="header" href="#bls-0x00-withdrawal-credentials">BLS (0x00) withdrawal credentials</a></h3>
+<p>The same refresh reads each loaded key’s <code>validator.withdrawal_credentials</code>,
+and warns about every validator still on <code>0x00</code> (BLS) credentials, in a line
+starting <code>Validators with 0x00 (BLS) withdrawal credentials loaded</code> whose
+<code>validators</code> field lists their indices and <code>count</code> how many there are. It
+says that <code>0x00</code> withdrawal credentials are in the process of being
+deprecated, that the operation to change them is being removed in a later
+fork, and to migrate them as soon as possible, and links
+<a href="https://deprecatebls.com/">deprecatebls.com</a>.</p>
+<p>Such a validator has no execution address to be paid to: its rewards, and its
+balance once it exits, stay locked until its BLS withdrawal key signs a
+<code>BLSToExecutionChange</code> to <code>0x01</code> credentials. The warning names validator
+indices, which is what the tools that sign the change ask for.</p>
+<p>A key is warned about by the first refresh that finds it on <code>0x00</code>
+credentials, not every epoch, in one line for every key that refresh finds:
+at startup, at the first refresh after a keymanager import (normally within
+an epoch), or at the first refresh after its deposit is processed. Its status
+does not matter: pending and exited validators are as stuck. A key deleted
+and imported again is warned about again if a refresh ran while it was gone;
+one re-imported before the next refresh is not, since both refreshes found
+it. The warning changes nothing else:
+the key keeps every duty, and a node that leaves the credentials out of its
+answer, or sends malformed ones, warns about nothing rather than costing the
+key its duties.</p>
 <h3 id="duty-offsets-come-from-the-network"><a class="header" href="#duty-offsets-come-from-the-network">Duty offsets come from the network</a></h3>
 <p>The slot length and the duty offsets are read from the beacon node’s
 <code>/eth/v1/config/spec</code>, not divided out of a compiled-in constant. The
@@ -6886,7 +7019,7 @@ round trip would let one queued keymanager write stall every other duty’s
 signature behind it.</p>
 <p>Because the message travels in full, the signer’s own slashing protection
 applies to it, on top of this client’s: a remote key has a record in
-<a href="#slashing-protection"><code>slashing_protection.json</code></a> like a local one, and a
+<a href="#slashing-protection"><code>slashing_protection.sqlite</code></a> like a local one, and a
 block or attestation is checked against it and recorded before the signer is
 asked. So a remote key written into the definitions file by hand is refused at
 startup until it has a record, the same as a local keystore; one imported
@@ -7106,10 +7239,13 @@ the enabled entry, the one a restart reads.</p>
 <p>The fields may also be put in the file by hand before the client starts; a
 malformed one refuses startup, before any keystore is decrypted. Deleting a
 keystore drops its entry and its
-values with it. Importing a key whose entry is already in the file but which
-this client does not run, one that enables a disabled entry say, keeps the
-entry’s values and runs with them at once; if one of them is malformed the
-import is refused and nothing is written.</p>
+values with it. The keystore file and its password file stay on disk: <code>deleted</code>
+means this client has stopped using the key, and a restart does not load it
+again. Whoever moves the key to another machine removes the two files by hand.
+Importing a key whose entry is already in the file but which this client does
+not run, one that enables a disabled entry say, keeps the entry’s values and
+runs with them at once; if one of them is malformed the import is refused and
+nothing is written.</p>
 <p>A few answers worth knowing: <code>GET feerecipient</code> is a <code>500</code> when the validator
 has no address and there is no <code>--suggested-fee-recipient</code> default, as
 Lighthouse answers it; <code>POST feerecipient</code> refuses the zero address, as the
@@ -7474,8 +7610,8 @@ ethlambda slashing-protection export --validators-dir ./validators --pubkeys 0xa
 <tr><th>Sub-command</th><th>Does</th></tr>
 </thead>
 <tbody>
-<tr><td><code>import &lt;file&gt;</code></td><td>Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange’s chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node’s chain</td></tr>
-<tr><td><code>export [--pubkeys ...] &lt;file&gt;</code></td><td>Writes the record, or the named validators’ part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. Refuses to overwrite an existing file</td></tr>
+<tr><td><code>import &lt;file&gt;</code></td><td>Merges a version 5 interchange, complete or minimal, into the record. Each validator is reduced to its highest slot, source and target and merged by maximum, so nothing already recorded is lowered and slashable data in the file is absorbed rather than refused, except an attestation whose source is at or past its target outside genesis, which is refused. All or nothing. With no record yet, the import creates one for the interchange’s chain, and a failed import creates nothing; the client refuses the record at its next start if that is not its beacon node’s chain. Written through a rollback journal, folding first whatever a crash left in the <code>-wal</code>, and leaves the database a single file</td></tr>
+<tr><td><code>export [--pubkeys ...] &lt;file&gt;</code></td><td>Writes the record, or the named validators’ part of it, as a minimal version 5 interchange, readable by its owner only. A named validator with no record fails the export, so a typo or the wrong directory cannot produce a file that reads as complete. Writes nothing to the directory, and the lock is on the directory itself, so a read-only one will do. A record a crash left with its <code>-wal</code> is read with it, which needs the database file to be writable by the process (still writing nothing); where it is not, the export fails, naming the <code>-wal</code>, rather than read the database without it: copy both files to a writable directory and export there. Refuses to overwrite an existing file</td></tr>
 </tbody>
 </table>
 </div>
@@ -7682,7 +7818,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 </code></pre>
 <p><code>validator_count</code> is read from the head state’s validator registry. Lean validators are fixed at genesis (no churn), so it always equals the size of the genesis registry.</p>
 <h3 id="get-leanv0statesfinalized"><a class="header" href="#get-leanv0statesfinalized"><code>GET /lean/v0/states/finalized</code></a></h3>
-<p>SSZ-encoded <code>State</code> at the latest finalized checkpoint (<code>Content-Type: application/octet-stream</code>). The served state has its <code>latest_block_header.state_root</code> zeroed to match the canonical post-state representation the state transition produces, so checkpoint-sync peers reconstruct an identical state root. See <a href="#checkpoint-sync">Checkpoint Sync</a>.</p>
+<p>SSZ-encoded <code>State</code> at the latest finalized checkpoint (<code>Content-Type: application/octet-stream</code>). The served state has its <code>latest_block_header.state_root</code> zeroed only when <code>state.slot == state.latest_block_header.slot</code>. Once the state has advanced past the header’s slot, the historical root is preserved. This matches the canonical state the state transition produces, so checkpoint-sync peers reconstruct an identical state root. Returns <code>404</code> when the store holds no state for the finalized checkpoint, and <code>500</code> when reading it fails, it is not a lean state, or its header is one the state transition never produces: ahead of the state, or behind it with no root filled in. See <a href="#checkpoint-sync">Checkpoint Sync</a>.</p>
 <h3 id="get-leanv0blocksfinalized"><a class="header" href="#get-leanv0blocksfinalized"><code>GET /lean/v0/blocks/finalized</code></a></h3>
 <p>SSZ-encoded <code>SignedBlock</code> at the latest finalized checkpoint, or JSON when the <code>Accept</code> header names <code>application/json</code>. SSZ stays the default, the opposite of the Beacon API’s, deliberately: <code>bin/ethlambda/src/checkpoint_sync.rs</code> and other clients’ lean checkpoint sync read these bytes and may send no <code>Accept</code> at all, so moving the default would break every one of them. The same holds for <code>/lean/v0/states/finalized</code>, which is SSZ only, and the lean surface’s JSON keeps bare integers (see <a href="#encoding">Encoding</a> for the Beacon API’s). The genesis/anchor block has no stored signature, so a placeholder blank proof is synthesized and the endpoint still returns <code>200</code>. Returns <code>404</code> only in the rare case where a non-genesis finalized block’s signature has been pruned below the finalized boundary and can no longer be served.</p>
 <h3 id="get-leanv0checkpointsjustified"><a class="header" href="#get-leanv0checkpointsjustified"><code>GET /lean/v0/checkpoints/justified</code></a></h3>
@@ -8788,8 +8924,10 @@ which a client reads as “cast no vote”. A slot before the gloas fork is a
 <code>400</code>, and a node that is syncing answers <code>503</code>, as does one run without an
 execution client or whose block has an unvalidated execution payload behind
 it (the same rule as attestation data). <code>payload_present</code> is whether
-the block’s envelope reached this node before the slot’s start plus
-<code>PAYLOAD_DUE_BPS</code> of it, judged by arrival time (see
+an envelope for the block that passes the gossip rules reached this node
+before the slot’s start plus <code>PAYLOAD_DUE_BPS</code> of it, judged by arrival time,
+whether or not its columns or the execution client’s verdict have come in
+since (see
 <a href="#payload_present-is-judged-by-the-envelopes-arrival-time">Spec Deviations</a>).
 <code>blob_data_available</code> is true when the bid commits to no blobs, the payload is
 verified, or every column this node custodies for the block is stored.</li>
@@ -9636,7 +9774,7 @@ these are ever sent:</p>
 </thead>
 <tbody>
 <tr><td><code>head</code></td><td><code>{"slot":"10", "block":"0x…", "state":"0x…", "epoch_transition":false, "previous_duty_dependent_root":"0x…", "current_duty_dependent_root":"0x…", "execution_optimistic":false}</code></td><td>The head changed, and is within 32 slots of the wall clock. Deprecated by the specification in favour of <code>head_v2</code>, and still emitted</td></tr>
-<tr><td><code>head_v2</code></td><td><code>{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}</code></td><td>Right after every <code>head</code> (before gloas too, with <code>payload_status</code> <code>full</code>), and a second time for the same block when its payload status goes from empty to full. <code>version</code> is the head state’s fork</td></tr>
+<tr><td><code>head_v2</code></td><td><code>{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}</code></td><td>Right after every <code>head</code> (before gloas too, with <code>payload_status</code> <code>full</code>), and again for the same block when its payload status goes from empty to full, or from full back to empty (the execution client refused the payload). <code>version</code> is the head state’s fork</td></tr>
 <tr><td><code>block</code></td><td><code>{"slot":"10", "block":"0x…", "execution_optimistic":false}</code>; from gloas on also <code>"builder_index":"42", "block_hash":"0x…"</code> (the block’s bid’s), absent before</td><td>A block is imported</td></tr>
 <tr><td><code>block_gossip</code></td><td><code>{"slot":"10", "block":"0x…"}</code></td><td>A block passed gossip validation, or was published through <code>POST /eth/v2/beacon/blocks</code></td></tr>
 <tr><td><code>finalized_checkpoint</code></td><td><code>{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}</code></td><td>The finalized checkpoint advanced</td></tr>
@@ -9694,6 +9832,14 @@ when its payload arrives; <code>block</code> events still show progress.
 <code>chain_reorg</code> and <code>finalized_checkpoint</code> are not gated.</li>
 <li><strong>Order:</strong> each <code>block</code> as it imports, then <code>chain_reorg</code>, <code>head</code>, <code>head_v2</code>,
 <code>finalized_checkpoint</code>.</li>
+<li><strong>Not held for <code>forkchoiceUpdated</code>.</strong> A head whose payload the execution
+client already answered <code>VALID</code> for, with no payload before it still waiting
+for a verdict, is reported before the node sends it <code>forkchoiceUpdated</code>, so
+the execution client may not have made it its own head yet. Any other head is
+reported once that call returns, with the <code>execution_optimistic</code> its answer
+leaves. An <code>INVALID</code> answer moves the head back, reported as any other head
+change, or takes a gloas head’s payload away, reported as a <code>head_v2</code> with
+<code>payload_status</code> <code>empty</code>.</li>
 <li><code>epoch_transition</code> is whether the head’s epoch is later than the previous
 head’s. The dependent roots follow the specification, with the genesis block
 root on underflow (epochs 0 and 1).</li>
@@ -10240,7 +10386,7 @@ samples nothing and publishes no series here.</p>
 <tr><td><code>lean_table_bytes</code></td><td>Gauge</td><td>Estimated byte size of a storage table (key + value bytes)</td><td>After each processed block (one update per table); retains its previous value on empty slots</td><td>table=<code>&lt;table_name&gt;</code></td></tr>
 <tr><td><code>lean_state_write_queue_depth</code></td><td>Gauge</td><td>States handed to the background writer but not yet committed</td><td>On every hand-off and on every commit</td><td></td></tr>
 <tr><td><code>lean_state_write_seconds</code></td><td>Histogram</td><td>Time the background writer spends encoding, diffing and committing one state</td><td>Per state written</td><td></td></tr>
-<tr><td><code>lean_state_cache_lookups_total</code></td><td>Counter</td><td>State cache lookups, by the <code>Store</code> method that made them, the kind of state asked for, and whether the cache held it</td><td>On every <code>get_state</code> (and the writer’s own parent read), <code>get_state_without_caching</code> (the Beacon API’s reads of states it serves), <code>has_state</code> and <code>cached_state</code> call</td><td>method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss</td></tr>
+<tr><td><code>lean_state_cache_lookups_total</code></td><td>Counter</td><td>State cache lookups, by the <code>Store</code> method that made them, the kind of state asked for, and whether the cache held it</td><td>On every <code>get_state</code> (and the writer’s own parent read), <code>get_state_without_caching</code> (the Beacon API’s reads of states it serves), <code>has_state</code> (<code>has_state_at</code> included) and <code>cached_state</code> call</td><td>method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss</td></tr>
 <tr><td><code>lean_state_rebuilds_total</code></td><td>Counter</td><td>Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root</td><td>On every <code>get_state</code> or <code>get_state_without_caching</code> miss (and the writer’s own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero</td><td>role=led,joined</td></tr>
 <tr><td><code>lean_beacon_proto_array_rebuilds_total</code></td><td>Counter</td><td>Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale</td><td>On a head computation that found the cache stale or not following its inputs</td><td>reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow</td></tr>
 <tr><td><code>lean_beacon_proto_array_rebuild_seconds</code></td><td>Histogram</td><td>Time to rebuild the cached beacon fork-choice weights from every latest message</td><td>Per rebuild</td><td></td></tr>
@@ -11297,7 +11443,7 @@ LIMIT 50
 </tbody>
 </table>
 </div>
-<p>Both endpoints on both chains mean “whatever is finalized right now”, so the peer can advance finalization between the state and block requests; a mismatched pair is retried rather than treated as a hard failure (see <a href="#anchor-pairing">Anchor Pairing</a> below).</p>
+<p>On <code>node</code>, both endpoints mean “whatever is finalized right now”, so the peer can advance finalization between the state and block requests and answer them with a state and block that do not pair. That is retried rather than treated as a hard failure: the two are fetched again from the same URL, up to three times in all and one second apart. <code>beacon</code> has no such race. Its block request names the slot read off the downloaded state, so a peer advancing finalization in between does not change which block is asked for, and a mismatched pair fails that URL for the attempt. See <a href="#failure-and-success">Failure and success</a> for the retries both chains share, and <a href="#anchor-pairing">Anchor Pairing</a> for the check itself.</p>
 <p>Timeouts, shared by both chains:</p>
 <ul>
 <li><strong>Connect</strong>: 15 seconds (fail fast if peer is unreachable)</li>
@@ -11334,7 +11480,8 @@ the finalized block’s own columns are exempt from that rule
 (<code>column::chain_checks_gloas</code>); without the exemption such an anchor never gets
 its payload, and the node never imports past it.</p>
 <h3 id="failure-and-success"><a class="header" href="#failure-and-success">Failure and success</a></h3>
-<p>If any step fails (network error, decoding error, verification failure), the node logs the error and exits. There is no automatic retry; restart the node to try again. The database is not modified until verification succeeds, so a failed checkpoint sync leaves the data directory clean.</p>
+<p>A fetch that fails (network error, decoding error, verification failure) is retried before the node gives up. One attempt tries every URL in order and takes the first anchor that verifies; up to five attempts are made, five seconds apart, whatever the failure (<code>fetch_anchor_with_retry</code> on <code>node</code>, <code>fetch_beacon_anchor_with_retry</code> on <code>beacon</code>). On <code>node</code>, a state and block that do not pair are also fetched again from the same URL, up to three times in all and one second apart, before that attempt moves to the next URL. <code>beacon</code> has no such inner loop: a mismatched pair fails that URL for the attempt. When the fifth attempt fails too, the node logs the last error and exits; restart it to try again.</p>
+<p>Nothing is written for an anchor until it has been fetched and verified. <code>beacon</code> then writes the whole anchor in one atomic batch, so a write that fails (a full disk, say) leaves every row the directory had as it was and adds none. It is reported as <code>AnchorWrite</code> rather than as a mismatched pair. An anchor whose times do not fit the millisecond clock the store keeps is refused before that write, as <code>AnchorClockOverflow</code>. A data directory with no chain in it therefore still has none after a failed <code>beacon</code> checkpoint sync. That covers the anchor’s own batch, not everything startup may write. A directory that already holds a chain is first opened to resume from, which on either chain can move its head back to a block whose state was saved, and on <code>beacon</code> can store the network’s current config over the old one, before the node finds it too far behind and fetches a replacement anchor (see <a href="#restarts-and-existing-state">Restarts and Existing State</a>). Those writes stay if the checkpoint sync then fails.</p>
 <p>After successful initialization, the node starts normally: <code>node</code> connects to the P2P network and begins participating from the checkpoint slot; <code>beacon</code> joins the resolved network’s gossip and follows the chain from the anchor, importing blocks (a gloas anchor starts EMPTY, see <a href="#gloas-anchor-the-payload-envelope-beacon-only">the envelope</a>).</p>
 <h2 id="restarts-and-existing-state"><a class="header" href="#restarts-and-existing-state">Restarts and Existing State</a></h2>
 <p>A node restarted against a populated data directory resumes from disk rather than re-initializing, so no flag is needed to preserve the chain across a redeploy. The decision is made before any download, and is the same shape on both chains except for one row:</p>
@@ -11398,7 +11545,7 @@ its payload, and the node never imports past it.</p>
 <tr><td>Finalized epoch &lt;= current epoch</td><td>Finalized checkpoint cannot be in the future</td></tr>
 <tr><td>Justified epoch &gt;= finalized epoch</td><td>Justified must be at or after finalized</td></tr>
 <tr><td>Block header slot &lt;= state slot</td><td>Block header cannot be ahead of the state</td></tr>
-<tr><td>Block’s fork matches state’s fork</td><td>The fetched block must decode as the same fork the state resolved to</td></tr>
+<tr><td>Block’s fork matches state’s fork</td><td>The fetched block must decode as the same fork the state resolved to, or as the older fork the state was upgraded from over empty slots (see <a href="#anchor-pairing">Anchor Pairing</a>)</td></tr>
 <tr><td>Anchor’s fork is followed (<code>refuse_unfollowable_fork</code>)</td><td>A fork the node cannot follow is refused with <code>UnsupportedFork</code> before any store is built. Every fork is followed today, gloas included, so this refuses nothing; a gloas anchor starts with no payload known, so its head is EMPTY and its first FULL child is held until the parent’s envelope is fetched. Runs on both anchor sources, the checkpoint provider’s state and a loaded network’s own genesis state</td></tr>
 <tr><td>Anchor pairing</td><td>See <a href="#anchor-pairing">Anchor Pairing</a> below</td></tr>
 </tbody>
@@ -11409,9 +11556,20 @@ its payload, and the node never imports past it.</p>
 <h2 id="anchor-pairing"><a class="header" href="#anchor-pairing">Anchor Pairing</a></h2>
 <h3 id="beacon-paired-on-the-header-root-not-the-state-root"><a class="header" href="#beacon-paired-on-the-header-root-not-the-state-root">Beacon: paired on the header root, not the state root</a></h3>
 <p>The consensus specification’s <code>get_forkchoice_store</code> asserts <code>anchor_block.state_root == hash_tree_root(anchor_state)</code>: the anchor state is meant to be the anchor block’s own post-state. A checkpoint-synced anchor is not, in general: the Beacon API’s <code>states/finalized</code> endpoint resolves to the state at <code>finalized_checkpoint.epoch.start_slot()</code>, and when that boundary slot was empty (no block was proposed there), the state has advanced past its own <code>latest_block_header</code> by one or more empty slots, so its own root no longer matches what the header committed to. This is routine on mainnet, not a transient race: an empty slot at an epoch boundary is a normal outcome, not a fault to work around.</p>
-<p>Both <code>get_forkchoice_store</code> (<code>ethlambda_state_transition::beacon::fork_choice</code>, the specification’s own construction rules) and the checkpoint-sync path’s own pairing check instead verify that the state’s <code>latest_block_header</code> hashes to the anchor block’s own root, substituting the state’s own root for the header’s <code>state_root</code> field when that field still holds its zero placeholder. (That field is left zero only for the duration of the header’s own slot; <code>process_slot</code> fills it in with the real value the moment the slot moves past it, so once the slot has advanced the header already carries the real value and is trusted as-is.) The header root pins the pair just as precisely as the specification’s check does, since it names exactly one block, and unlike the state’s own root it is unaffected by the state having advanced past that block.</p>
+<p>Both <code>get_forkchoice_store</code> (<code>ethlambda_state_transition::beacon::fork_choice</code>, the specification’s own construction rules) and the checkpoint-sync path’s own pairing check instead verify that the state’s <code>latest_block_header</code> hashes to the anchor block’s own root. When the state and header share a slot, the header’s <code>state_root</code> is always recomputed from the canonical state, with <code>latest_block_header.state_root</code> zeroed, even if the provider supplied a non-zero value. Once the state has advanced past the header’s slot, <code>process_slot</code> has filled in the historical root, which is used unchanged. Both refuse a zero historical root and a header ahead of the state, which the state transition never produces: the checkpoint-sync check with <code>AnchorPairingMismatch</code> and <code>BlockHeaderSlotExceedsState</code>, <code>get_forkchoice_store</code> with a <code>SpecAssert</code> naming the condition.</p>
+<p>What this check pins depends on the same two slots, and only one of the cases is as strong as the specification’s:</p>
+<ul>
+<li><strong>At the block’s own slot</strong> it covers the whole canonicalized state, as the specification’s assertion does. The root put in the header is recomputed from the state with <code>latest_block_header.state_root</code> cleared, so the block commits to every field of that form, and changing any of them changes the header root and the pair is refused. The one value it says nothing about is what the provider put in <code>latest_block_header.state_root</code> itself, which is ignored: a wrong one there neither passes for the root nor refuses the pair, and the store keeps the recomputed root in its place.</li>
+<li><strong>Past the block’s slot</strong> it covers the block alone. The header names exactly one block and carries that block’s post-state root, but nothing ties the state’s other fields to it: the state served is that post-state some empty slots later, and it is not re-derived or compared with a root from anywhere else. Those fields rest on the checkpoint provider, as the choice of anchor itself does (see <a href="#trust-model">Trust model</a>).</li>
+</ul>
+<p>The state and block are normally of one fork. They differ when the slots from a fork’s activation epoch on were empty: the state transition upgrades the state at the fork’s first slot whether or not a block is proposed there, while its latest block stays on the older fork. Both checks accept that pair only when the state is past the block, the block’s fork is the older one, and the network’s schedule puts each of the two on its own slot’s fork. Any other difference is refused, with <code>AnchorForkMismatch</code> in the checkpoint-sync check and a <code>SpecAssert</code> in <code>get_forkchoice_store</code>. An anchor block from before gloas is recorded under its own fork’s rules even when its state is a gloas one.</p>
 <p>This is a <strong>documented deviation from the consensus specification</strong>, not an oversight: lighthouse’s checkpoint-sync client (<code>beacon_node/beacon_chain/src/builder.rs</code>, <code>weak_subjectivity_state</code>) makes the same one, for the same reason.</p>
-<p>Lean’s own anchor pairing (<code>anchor_pair_is_consistent</code>) needs no such deviation: lean’s finalized-state endpoint always names the state at the same slot as the anchor block itself, so there is no epoch-boundary snapping and no empty-slot gap between them to account for.</p>
+<p>Lean’s own anchor pairing (<code>anchor_pair_is_consistent</code>) makes no such allowance, so what the endpoint can export and what the client accepts are two different things:</p>
+<ul>
+<li><strong><code>GET /lean/v0/states/finalized</code> can export either form.</strong> It serves the state the store holds for the finalized block. At the block’s own slot it clears <code>latest_block_header.state_root</code>; for a state stored past that slot it keeps the historical root there.</li>
+<li><strong>The lean checkpoint-sync client takes only the block’s own post-state</strong>, at the block’s slot. A state at any other slot does not pair with the block, whatever root its header holds and whatever root the block commits to, and is refused.</li>
+</ul>
+<p>The two meet in practice because lean stores each finalized block’s post-state at the block’s own slot, with no epoch boundary to advance it to. A source that does serve an advanced state fails the pairing check, and the node treats it as any other pair that does not match (see <a href="#failure-and-success">Failure and success</a>).</p>
 <h2 id="security-considerations"><a class="header" href="#security-considerations">Security Considerations</a></h2>
 <h3 id="trust-model"><a class="header" href="#trust-model">Trust model</a></h3>
 <p>Checkpoint sync operates under a <a href="https://blog.ethereum.org/2014/11/25/proof-stake-learned-love-weak-subjectivity"><strong>weak subjectivity</strong></a> assumption. In proof of work, any node can objectively determine the canonical chain by verifying the most cumulative work. Proof of stake doesn’t have this property: validators can costlessly sign multiple forks, so a node that wasn’t online to observe the chain in real time cannot distinguish the real chain from a fabricated one using protocol rules alone.</p>
@@ -11763,10 +11921,10 @@ therefore touches only the affected slot range, not the whole table. Never
 pruned.</p>
 <p>That walk never writes the common ancestor itself, and at bootstrap the head
 is the anchor, so the anchor’s own slot is written separately: by <code>init_store</code>
-on a lean directory, and by <code>index_beacon_anchor</code> (called from the beacon
+on a lean directory, and by <code>init_beacon_anchor</code> (called from the beacon
 <code>get_forkchoice_store</code>) on a beacon one, keyed by the anchor block’s slot
-rather than the anchor state’s. A beacon directory bootstrapped before
-<code>index_beacon_anchor</code> existed has no row for its anchor.</p>
+rather than the anchor state’s. A beacon directory bootstrapped before the
+bootstrap wrote this row has none for its anchor.</p>
 <p>Backs the plans of both chains’ BlocksByRange answers over req/resp
 (<code>Store::canonical_beacon_blocks</code>, and <code>Store::canonical_blocks</code> on lean,
 called from <code>crates/net/p2p/src/req_resp/handlers.rs</code>): the window’s roots are
@@ -11917,7 +12075,7 @@ validator custody rows, <code>beacon_fast_confirmed_root</code>, <code>local_enr
 <code>ExecutionPayloadEnvelopes</code> and <code>BlockTimeliness</code> tables were added without a
 bump too.</p>
 <p><code>config</code> and <code>chain</code> are the odd ones out among the mutable rows: written at
-bootstrap (<code>init_store</code> for lean, <code>init_beacon</code> for beacon) and not mutated as
+bootstrap (<code>init_store</code> for lean, <code>init_beacon_anchor</code> for beacon) and not mutated as
 the chain progresses. <code>chain</code> is never rewritten (it has a getter,
 <code>Store::chain</code>, and no setter). <code>config</code> (with its <code>config_*</code> rows) is
 rewritten in one place, <code>Store::replace_config</code>, by a beacon resume whose
@@ -11952,7 +12110,7 @@ A resume that passes then writes the config file over <code>config</code> with
 old one would leave it on the old schedule. From then on the file’s values,
 <code>CONFIG_NAME</code> included, are the ones the node reports.</p>
 <p>A beacon directory <strong>shares</strong> <code>head</code>, <code>latest_justified</code> and <code>latest_finalized</code>
-rather than keeping parallel ones. <code>init_beacon</code> seeds all three from one
+rather than keeping parallel ones. <code>init_beacon_anchor</code> seeds all three from one
 trusted anchor, exactly as <code>init_store</code> seeds them on a lean directory, so
 <code>update_checkpoints</code> is a single writer for both chains instead of growing an
 absent-key branch per chain. The specification gives a trusted anchor’s
@@ -11969,9 +12127,10 @@ rule for it.</p>
 <code>beacon_head()</code> derives its pair from <code>head</code> plus the head block’s own entry,
 because a second row denominated in <code>slot ‖ root</code> would be a value that could
 drift from the first.</p>
-<p><code>init_beacon</code> writes the two beacon-only keys plus <code>db_version</code>, <code>chain</code>,
+<p><code>init_beacon_anchor</code> writes the two beacon-only keys plus <code>db_version</code>, <code>chain</code>,
 <code>preset</code>, <code>config</code> and its <code>config_*</code> rows, <code>time</code>, <code>head</code>, <code>anchor_slot</code>,
-<code>latest_justified</code> and <code>latest_finalized</code> in one atomic batch.</p>
+<code>latest_justified</code> and <code>latest_finalized</code> in one atomic batch, together with
+the anchor block and state (see <a href="#startup-and-restore">Startup and Restore</a>).</p>
 <p><code>anchor_slot</code> is the odd one among these: every other row is either a format
 tag or something a later writer moves, while this one is written once at
 bootstrap and never again, like <code>config</code> and <code>chain</code>. It has to be persisted
@@ -11990,7 +12149,7 @@ holds, is read through <code>Store::finalized_state_root</code>. That needs no
 chain-specific branch: both chains keep their finalized checkpoint in
 <code>latest_finalized</code>, and the epoch-to-slot conversion above touches only the
 slot, never the root. It treats a zero root as <code>Error::UnanchoredDirectory</code>
-rather than a valid answer, since both <code>init_store</code> and <code>init_beacon</code> always
+rather than a valid answer, since both <code>init_store</code> and <code>init_beacon_anchor</code> always
 anchor at a real block root, so a zero root means the directory was built some
 other way or its metadata was corrupted at rest.</p>
 <p>Note that this is <em>not</em> the SSZ <code>StateConfig</code> carried inside <code>State</code>. That one is
@@ -12414,11 +12573,11 @@ hit costs no backend round trip.</p>
 <p>Keyed by root alone rather than <code>slot ‖ root</code>, unlike <code>LiveChain</code>/<code>BlockProof</code>:
 see <a href="#key-encoding">Key encoding</a> above for why. The slot travels in the value
 instead, written alongside the checkpoint by <code>Store::set_unrealized_justification</code>.</p>
-<p>Two writers: the anchor, at bootstrap (<code>get_forkchoice_store</code>), and
-<code>compute_pulled_up_tip</code>, called from <code>on_block</code> for every newly imported
-block. Both call <code>Store::set_unrealized_justification</code> after the block’s own
-<code>insert_signed_block</code>/<code>insert_state</code> have already run — <code>compute_pulled_up_tip</code>
-needs the block’s post-state, which does not exist until those have — so the
+<p>Two writers: the anchor, at bootstrap (<code>init_beacon_anchor</code>, in the batch that
+writes the rest of it), and <code>compute_pulled_up_tip</code>, called from <code>on_block</code> for
+every newly imported block. The second calls <code>Store::set_unrealized_justification</code>
+after the block’s own <code>insert_signed_block</code>/<code>insert_state</code> have already run — it
+needs the block’s post-state, which does not exist until those have — so that
 write is not in the same atomic batch as the block’s import. A crash between
 the two leaves that one block without an unrealized-justification entry;
 <code>has_state</code> then skips re-importing it on resume, so nothing ever fills the
@@ -12447,6 +12606,10 @@ when it crosses a <code>SNAPSHOT_ANCHOR_INTERVAL</code> slot boundary relative
 to its parent (~68 minutes at 4-second slots). This bounds any
 reconstruction walk to at most <code>SNAPSHOT_ANCHOR_INTERVAL</code> diff applications.</li>
 </ol>
+<p>The one exception is the first child of a state that is past its own block, as an
+anchor advanced over empty slots is: it is a full snapshot with no diff. Its
+history grew from that block’s slot, and a diff would measure it from the
+advanced state’s.</p>
 <p>This is the lean arm. A beacon state is also a diff or, at an anchor, a
 snapshot, but the diff is a byte delta (<code>beacon_state_delta</code>) taken against the
 <strong>nearest snapshot on its branch</strong>, not against its parent, and its frame names
@@ -12519,13 +12682,32 @@ of parent-linked diffs; on beacon it is one hop, to the interval’s snapshot.</
    The rebuilt state D gets its latest_block_header from the BlockHeaders
    table and is memoized in the LRU cache before being returned.
 </code></pre>
-<p>If the diff chain is broken or the target’s header is missing, <code>get_state</code>
-returns <code>None</code> rather than a partial state. If a read fails, or a state on
-the way does not decode (a snapshot, a delta that does not apply to its base,
-a lean snapshot or diff), it returns an error rather than panicking:
-<code>Error::StateRebuild</code> wrapping <code>Error::Storage</code> or <code>Error::CorruptState</code>. A
-<code>BlockHeaders</code> row that does not decode still panics, in the slot lookup that
-reads it before any state row. The store logs every failed rebuild at <code>error</code>
+<p>On lean, pass 1 reads the <code>BlockHeaders</code> row of every block on the way, which
+has to hash to the root it is kept under, and holds what it follows to it: a
+diff’s slot and <code>base_root</code> have to be the block’s slot and <code>parent_root</code>, each
+block older than the one built on it, and none more than
+<code>HISTORICAL_ROOTS_LIMIT</code> slots before the target, which is as far as a state’s
+history goes. A block with a diff whose header has a zero <code>state_root</code> is refused
+too, while one with no state row, as a block waiting for its parent is, has no
+state whatever its header says. Of the diffs before the target’s it keeps the
+slot and <code>base_root</code> alone, which is all pass 2 takes from them.</p>
+<p>A lean snapshot, whether the walk ends on it or the target has one of its own
+and needs no walk, is held to the block by its <code>latest_block_header</code>, every
+field of which has to be the stored header’s. A <code>state_root</code> still zero in a
+snapshot at its block’s own slot is the one exception: the snapshot then has to
+hash to the stored header’s <code>state_root</code>, and is returned and cached with it
+filled in, so that the diff of a child written on it is based on the block’s real
+root. A snapshot the walk ends on also has to be at the block’s slot, since a
+diff is taken from its parent’s post-state. The target’s own can be past it, for
+an anchor advanced over empty slots, if its header has the root filled in. None
+can be before its block, and a block whose own <code>state_root</code> is zero has no
+snapshot.</p>
+<p>If the diff chain is broken or a block’s header is missing, <code>get_state</code>
+returns <code>None</code> rather than a partial state. If a read fails, or a row on the
+way does not decode or does not fit the ones around it (a snapshot, a delta
+that does not apply to its base, a lean snapshot, diff or header), it returns an
+error rather than panicking: <code>Error::StateRebuild</code> wrapping <code>Error::Storage</code> or
+<code>Error::CorruptState</code>. The store logs every failed rebuild at <code>error</code>
 (<code>State rebuild failed</code>, with the root), once per read rather than once per
 caller, since most callers report the error as something else or not at all.
 Each caller decides what an error costs: p2p’s column checks drop the sidecar
@@ -12634,7 +12816,10 @@ statements, not a pointer a repair may quietly move to an earlier one — so
 it is treated as needing a fresh anchor. Re-importing a block whose <code>LiveChain</code>
 row was dropped this way is idempotent the same way any duplicate is: the skip
 check is keyed on <code>has_state</code>, not on whether the block is already on record,
-so a stateless block is reprocessed rather than skipped.</p>
+so a stateless block is reprocessed rather than skipped. Import asks it through
+<code>Store::has_state_at</code>, which takes the block’s slot and gives the same answer
+without looking up <code>BlockHeaders</code> for a block that has no state yet: that
+table is keyed by root alone, so finding no row there costs a read from disk.</p>
 <h2 id="pruning"><a class="header" href="#pruning">Pruning</a></h2>
 <p>Pruning is driven by finalization and splits into a cheap immediate phase and
 a deferred heavy phase.</p>
@@ -12689,7 +12874,12 @@ queued, though, so a call that has a range to delete first flushes that
 thread (<code>StateWriterHandle::flush</code>), and every earlier write commits before
 the tombstones do. Lean runs it inside <code>prune_old_data</code>; beacon runs it from
 the chain actor’s finality horizon (<code>evict_held_blocks_at_or_below_finality</code>),
-after every tick and import, where the common case is one metadata read.</p>
+after every tick and import, where the common case is one metadata read.
+Lean does not cut behind its current finalized checkpoint alone, since a
+reorg can move it back: it takes the lower of that and the finalized
+checkpoint recorded in the justified block’s state, which no head built on
+that block can finalize less than. A justified checkpoint that moves to
+another branch can still take finality below it.</p>
 </li>
 </ul>
 <p><strong>Never pruned, by design:</strong> <code>BlockHeaders</code>, <code>BlockBodies</code>, <code>BlockRoots</code>, and
@@ -12742,7 +12932,7 @@ network. Everything persisted in the thirteen tables survives, except <code>Pend
 <tbody>
 <tr><td><code>from_anchor_state</code></td><td>Lean genesis boot</td><td>Initializes from the genesis state (no anchor block body)</td></tr>
 <tr><td><code>get_forkchoice_store</code></td><td>Lean <a href="#checkpoint-sync">checkpoint sync</a></td><td>Initializes from a downloaded finalized state + anchor block, after validating they are consistent</td></tr>
-<tr><td><code>init_beacon</code></td><td>Beacon <a href="#checkpoint-sync">checkpoint sync</a></td><td>Writes a beacon directory’s <code>Metadata</code> in one atomic batch, all seeded to one trusted anchor. The anchor block and state themselves are written separately, by <code>ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store</code> (the specification’s own construction rules, which this crate cannot depend on)</td></tr>
+<tr><td><code>init_beacon_anchor</code></td><td>Beacon <a href="#checkpoint-sync">checkpoint sync</a>, or a loaded network’s genesis</td><td>Initializes from an anchor state + block that <code>ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store</code> has checked (the specification’s own construction rules, which this crate cannot depend on)</td></tr>
 <tr><td><code>from_db_state</code></td><td>Resume from an existing data directory</td><td>Loads whichever chain the directory holds, without judging whether it is the right one</td></tr>
 </tbody>
 </table>
@@ -12757,15 +12947,17 @@ base of every future diff chain), and the anchor’s <code>LiveChain</code> entr
 starts at genesis rather than at zero because it is an absolute timestamp, so
 genesis is the value that means “the clock has not moved yet”; every derived
 reading is zero there.</p>
-<p><code>init_beacon</code>’s own atomic batch is the beacon-directory keys listed under
-<a href="#metadata">Metadata</a> above; the anchor’s <code>States</code>/<code>BlockHeaders</code>/<code>BlockBodies</code>
-entries are written by its caller instead, through the same <code>insert_state</code> and
-<code>insert_signed_block</code> an ordinary block import uses, followed by the anchor’s
-own <code>BeaconUnrealizedJustifications</code> row (<code>set_unrealized_justification</code>), the
-same order every later block’s import follows too — see
-<a href="#beaconunrealizedjustifications">BeaconUnrealizedJustifications</a> above. The
-one row an import does not write is the anchor’s <code>BlockRoots</code> entry, which
-<code>index_beacon_anchor</code> adds right after the block (see <a href="#blockroots">BlockRoots</a>).</p>
+<p><code>init_beacon_anchor</code> writes its anchor in <strong>one atomic batch</strong> as well: the
+beacon-directory keys listed under <a href="#metadata">Metadata</a> above, with <code>time</code> at
+the anchor’s own clock, the anchor block’s <code>BlockHeaders</code> row (a beacon block has
+no <code>BlockBodies</code> row), its <code>LiveChain</code> and <code>BlockRoots</code> entries, the state as a
+full snapshot in <code>States</code>, its <code>BeaconUnrealizedJustifications</code> row, its Beacon
+API index rows and, for a gloas block, its <code>BlockTimeliness</code> row. A backend that
+refuses any of it fails the call with an error and keeps none of it, so no crash
+or full disk leaves metadata naming a head with no block or state behind it.
+Overwriting an older directory, it also deletes the <code>StateDiffs</code> row the state
+may have had there. <code>init_beacon</code>, which writes the <code>Metadata</code> rows alone, is
+what tests build a store without an anchor block with.</p>
 <p><code>from_db_state</code> is the restore path: it reads <code>db_version</code>, <code>preset</code>, <code>chain</code>,
 <code>config</code> (with whichever <code>config_*</code> rows the directory has) and <code>anchor_slot</code>
 from <code>Metadata</code>, returning <code>None</code> for an empty DB. A format
@@ -13538,7 +13730,7 @@ the networking stack and the storage layer, not their consensus rules (see
 <a href="#architecture">Architecture</a> and the <a href="#command-line">command line</a>).</li>
 </ul>
 <h2 id="codebase-structure"><a class="header" href="#codebase-structure">Codebase structure</a></h2>
-<p>The workspace has 17 crates:</p>
+<p>The workspace has 16 crates:</p>
 <pre><code class="language-text">bin/ethlambda/              # Entry point, CLI, orchestration
   ├─ src/main.rs            # run_node: one entry point for both chains
   ├─ src/cli.rs             # Options { common, network: Lean | Mainnet }
@@ -13587,7 +13779,7 @@ crates/
 <h2 id="development-workflow"><a class="header" href="#development-workflow">Development workflow</a></h2>
 <h3 id="before-committing"><a class="header" href="#before-committing">Before committing</a></h3>
 <pre><code class="language-bash">make fmt     # cargo fmt --all
-make lint    # clippy with -D warnings, plus inert-paths-check and prost-limit-check
+make lint    # clippy with -D warnings, plus inert-paths-check, prost-limit-check and git-deps-check
 make test    # test-consensus + test-node
 </code></pre>
 <p><code>make lint</code> runs clippy over the whole workspace several times, because one pass
@@ -13635,6 +13827,7 @@ state transition chapter.</p>
 <tr><td><code>make test-beacon</code></td><td>Beacon Chain spec tests, both presets (<code>test-beacon-mainnet</code>, <code>test-beacon-minimal</code> for one)</td></tr>
 <tr><td><code>make update UPDATE_ARGS="-p &lt;crate&gt;"</code></td><td>Bump dependencies under the 14-day publish-age cooldown (nightly resolver)</td></tr>
 <tr><td><code>make cooldown-check</code></td><td>Fail if a lockfile pins crates younger than the cooldown (same check as CI)</td></tr>
+<tr><td><code>make git-deps-check</code></td><td>Fail if cargo reads a git dependency’s crate differently on its own than <code>Cargo.lock</code> records it (part of <code>make lint</code>)</td></tr>
 <tr><td><code>make docker-build</code></td><td>Build the Docker image (<code>DOCKER_TAG=local</code>)</td></tr>
 <tr><td><code>make run-devnet</code></td><td>Run a local lean devnet with lean-quickstart</td></tr>
 <tr><td><code>make bench</code></td><td>Benchmark block building offline (see <a href="#benchmarking">Benchmarking</a>)</td></tr>
@@ -13905,16 +14098,24 @@ dependencies on <code>lambdaclass/libssz</code>, pinned by <code>rev</code> rath
 <code>main</code>, because the Beacon Chain containers need mutable element access that
 no published release has: <code>DerefMut</code>/<code>IndexMut</code> on <code>SszList</code>
 (lambdaclass/libssz#33), the same on <code>ProgressiveList</code> for gloas’s progressive
-state lists (#37), plus <code>as_chunks</code> in the merkleize fold loop (#35). A
+state lists (#37). The pinned revision also has libssz’s own SHA-256 kernels
+(#43), which hash up to four pairs of nodes at a time and which
+<code>ethlambda-ssz-tree</code> hashes the state’s lists with. A
 routine <code>cargo update</code> must not be able to move the code that decides every
 state root, hence the <code>rev</code>. They are git dependencies rather than a
 <code>[patch.crates-io]</code> override because nothing outside this workspace depends
 on libssz, so there is no second copy to unify, and because the Shadow build
 appends its own <code>[patch.crates-io]</code> table (<code>shadow/cargo-patch.toml</code>) to the
 workspace manifest, which a second table would collide with. Return them to a
-crates.io version once a release carries #33 and #37.</li>
+crates.io version once a release carries #33, #37 and #43.</li>
 <li><strong><code>ethrex</code></strong>: one pin for its three crates, which p2p’s discovery runs on; see
 <a href="#peer-discovery-discv5">Peer discovery</a>.</li>
+<li><strong><code>rusqlite</code></strong>: the validator client’s slashing-protection record
+(<code>crate::slashing_protection::database</code>; its layout and what a crash leaves
+are in <a href="#slashing-protection"><code>slashing-protection</code></a>). It keeps the
+<code>bundled</code> feature, which compiles SQLite into the binary, so the version and
+the durability behaviour the record relies on are the same on every platform
+and image.</li>
 <li><strong><code>spawned-concurrency</code></strong>: the actor (GenServer) framework behind the chain
 and P2P actors.</li>
 <li><strong><code>libp2p</code></strong>: the upstream crates.io release.</li>
@@ -13941,6 +14142,16 @@ checkpoint-sync and engine clients parse JSON from the network).
 <code>bin/ethlambda/tests/protobuf_nesting.rs</code> pins prost’s default limit in the
 binary’s feature set as the behavioural half of the same check. A new dependency
 that trips it needs the same treatment, kept out of the node, not an exception.</p>
+<h3 id="git-dependencies-read-as-locked"><a class="header" href="#git-dependencies-read-as-locked">Git dependencies read as locked</a></h3>
+<p><code>cargo install --locked</code> resolves twice in one process. When a git dependency’s
+repository has a nested workspace, and a crate under it that belongs to the
+outer one, cargo can read that crate at one workspace’s version the first time
+and at the other’s the second, and the install fails. A build resolves once, so
+nothing else notices. <code>make git-deps-check</code> (part of <code>make lint</code>, and run by CI)
+reads each git dependency’s crate on its own and compares it with what
+<code>Cargo.lock</code> records. A crate it reports needs its fix in the dependency’s
+repository; until the pin carries that fix, list it in the script’s <code>KNOWN</code>,
+which fails once the entry is no longer needed.</p>
 <h3 id="rocksdb-is-a-feature"><a class="header" href="#rocksdb-is-a-feature">RocksDB is a feature</a></h3>
 <p>The persistent backend sits behind <code>ethlambda-storage</code>’s <code>rocksdb</code> feature,
 which is off by default, so the crates that only store through
@@ -14730,14 +14941,31 @@ over watermarks.</li>
 <li><strong>ethlambda:</strong> the minimal rule. An attestation is signed only if its target
 is above the recorded target and its source is not below the recorded source;
 a block only if its slot is above the recorded slot. The record is
-<code>&lt;validators-dir&gt;/slashing_protection.json</code>, an EIP-3076 version 5 minimal
-interchange naming the chain’s <code>genesis_validators_root</code>. It is written to a
-temporary file, flushed, renamed into place and the directory flushed, all
-before the signature exists, and a write that fails leaves the message
-unsigned. A file that is empty, malformed, of another version or for another
-chain stops the client at startup rather than being read as “nothing
-signed”. An exclusive <code>flock</code> on the validators directory itself, the one
-inode nothing replaces or deletes, keeps a second process away from it. See
+<code>&lt;validators-dir&gt;/slashing_protection.sqlite</code>, a SQLite database holding each
+validator’s three watermarks (<code>validators</code>, <code>watermarks</code>, joined by the
+<code>validator_watermarks</code> view) and the chain’s <code>genesis_validators_root</code>;
+import and export speak EIP-3076 version 5. While the client runs the
+database is in WAL mode (exclusive locking, <code>synchronous = FULL</code>, and
+<code>fullfsync</code> on macOS): each write is one commit to the write-ahead log,
+flushed before the signature exists, an attestation batch as one
+<code>attestation_log</code> row naming the validators it raised and a block as one
+<code>block_log</code> row, and a write that fails leaves the message unsigned. A start
+reads every watermark with the logs replayed on top; about once an epoch the
+logs are folded into the watermarks, off the signing path. A clean stop
+folds them and leaves <code>slashing_protection.sqlite</code> alone, in rollback mode;
+after a crash <code>slashing_protection.sqlite-wal</code> is beside it, holds the latest
+commits, and must be kept and backed up with it. A database that is empty,
+that this client did not create, of another schema version, that fails
+SQLite’s <code>quick_check</code>, whose rows or log rows name validators that do not
+exist or a source at or past its target, that is for another chain, or that
+is in WAL mode without its <code>-wal</code> and was not shut down cleanly (a copy
+taken without the write-ahead log) stops the client at startup rather than
+being read as “nothing signed”, or as older than it is. An exclusive <code>flock</code>
+on the validators directory itself,
+the one inode nothing replaces or deletes, keeps a second process away from
+it. Up to v3.0.0-rc.4 the record was <code>slashing_protection.json</code>, an EIP-3076
+minimal interchange; the first start of a later release moves it into the
+database and leaves in its place a marker those releases refuse. See
 <code>crate::slashing_protection</code>.</li>
 <li><strong>What the strictness costs:</strong> a byte-identical re-sign is refused. A client
 that recorded an attestation, crashed before publishing it, and restarted
@@ -14755,22 +14983,19 @@ reaches it, which during non-finality may be never. That is trust in the
 beacon node, the same trust every attestation already places in it; the
 symptom is the <code>SourceRegressed</code> refusal in the log and a non-zero
 <code>attestations_refused_total</code>. There is no tool that lowers a watermark, by
-design: stop the client, edit <code>slashing_protection.json</code> by hand, and start
-it again. Lowering a watermark is only safe for a key that has not signed
+design: stop the client cleanly, so the logs are folded and the database is
+a single file, lower it with the <code>sqlite3</code> shell (<code>UPDATE watermarks SET source_epoch = ..., target_epoch = ... WHERE validator_id = (SELECT id FROM validators WHERE pubkey = x'...');</code>), and start it again. Lowering a watermark is only safe for a key that has not signed
 past the value written. The same holds for a clock that jumps forward: the
 target is pinned to the slot the local clock asked for, so a beacon node
 that answers for a slot far ahead lets the record run ahead of the chain.
 A bound against the clock would be circular; the guard would be the beacon
 node’s own view of the head, which nothing here checks the clock against
 yet.</li>
-<li><strong>No checksum, and rewritten minimal at every start:</strong> the record is an
-EIP-3076 minimal interchange and nothing more, by design: readable by other
-tools and editable by the operator, which the hand edit above relies on. A
-checksum or a generation counter would make it this client’s private format
-and refuse that edit, to guard against a flipped digit that still parses,
-which the disk’s and the filesystem’s own integrity checks are there for.
-Every start rewrites the file in the minimal shape, so signing roots and
-extra entries dropped in by hand collapse to their maxima.</li>
+<li><strong>No checksum of the watermarks:</strong> SQLite’s <code>quick_check</code> at every start
+finds a damaged database’s structure, not a flipped digit inside a row that
+still reads; the disk’s and the filesystem’s own integrity checks are there
+for that. A checksum of our own would refuse the hand edit above. The
+database is plain SQLite, readable by any SQLite tool.</li>
 <li><strong>Keys with no record:</strong> refused at startup. <code>--init-slashing-protection</code>
 registers them as never having signed, and a key imported through the
 keymanager API with no history is registered the same way before it is
@@ -15069,15 +15294,35 @@ that rule makes a pre-gloas block’s one node FULL.</li>
 </ul>
 <h2 id="payload_present-is-judged-by-the-envelopes-arrival-time"><a class="header" href="#payload_present-is-judged-by-the-envelopes-arrival-time"><code>payload_present</code> is judged by the envelope’s arrival time</a></h2>
 <ul>
-<li><strong>The specification:</strong> a PTC member sets <code>payload_present</code> when it has
-received the block’s envelope by <code>get_payload_due_ms()</code> into the slot.</li>
+<li><strong>The specification:</strong> a PTC member sets <code>payload_present</code> when an envelope
+for the block was seen before <code>get_payload_due_ms()</code> into the slot. It need
+not check the payload’s full validity, but the envelope must pass the
+networking specification’s checks.</li>
 <li><strong>ethlambda:</strong> <code>GET payload_attestation_data</code> compares the time the envelope
-reached the node (<code>Store::beacon_envelope_seen_ms</code>, recorded by the chain
-actor from the arrival time of the envelope, not the time it finished
-verifying; the earliest arrival wins) with the slot’s start plus
-<code>get_payload_due_ms()</code>. An envelope held for its block or columns is
-therefore judged by when it came, as the rule intends. The record lives in
-memory only, pruned with the execution block hash cache.</li>
+reached the node (<code>Store::beacon_envelope_seen_ms</code>) with the slot’s start
+plus <code>get_payload_due_ms()</code> (<code>fork_choice::payload_due_ms_since_genesis</code>).
+The chain actor records that time once the envelope’s block is imported and
+the envelope passes the gossip rules: it matches the bid, the builder signed
+it, it fits the block’s post-state, it carries no more transactions than the
+parent payload’s gas limit allows, and its payload hashes to its block hash
+(recomputed by the node, since gossip validation queues an envelope whose
+block it cannot judge yet before reaching these). That is where it parks for
+its sampled columns, or else just before the execution client is asked about
+it. Neither the columns (<code>blob_data_available</code> reports those) nor the
+client’s verdict holds the record back. An envelope that came before its
+block is recorded when the block imports, still from its own arrival; held
+copies are tried earliest first, and the earliest recorded arrival wins.
+<ul>
+<li>An <code>INVALID</code> verdict after the record leaves it standing: the payload’s
+execution validity is not the committee’s question. So does
+<code>INVALID_BLOCK_HASH</code>: the node recomputed the block hash before recording,
+so that answer is the client disagreeing with the gossip rule.</li>
+<li>Only an arrival before the deadline is recorded, since a later one answers
+<code>false</code> as no record does. Range sync’s envelopes skip the checks.</li>
+<li>The record lives in memory only, pruned with the execution block hash
+cache.</li>
+</ul>
+</li>
 <li><strong>Consequence:</strong> a restart forgets it. Only the slot in flight can be wrong
 (a member asked after a restart answers <code>payload_present = false</code> for an
 envelope that arrived before it), and the next slot’s record starts fresh.</li>
@@ -15102,9 +15347,9 @@ endpoint (<code>sync_duties</code>, <code>crates/net/rpc/src/beacon/validator.rs
 <code>Store::update_checkpoints</code> is its only writer. That writer computes its delta
 by walking from the old head to the new one (<code>block_root_index_changes</code>,
 <code>crates/storage/src/store.rs</code>) and returns early when the two are the same
-root, which is exactly the situation at bootstrap: <code>Store::init_beacon</code> seeds
-<code>KEY_HEAD</code> with the anchor. <code>Store::index_beacon_anchor</code> writes the anchor’s
-row at bootstrap now, but a directory bootstrapped before it existed has none.</p>
+root, which is exactly the situation at bootstrap: <code>Store::init_beacon_anchor</code>
+seeds <code>KEY_HEAD</code> with the anchor. It writes the anchor’s row as well now, but a
+directory bootstrapped by a build from before that has none.</p>
 <p>That slot is the one <code>checkpoint_sync.rs</code> asks a peer for immediately after
 reading that peer’s finalized state, so a <code>404</code> there would make this node
 unusable as a checkpoint-sync source for any client.
@@ -15612,6 +15857,20 @@ position to say. ethlambda’s own beacon node already refuses the data for an
 optimistic block (<code>require_validated</code> in <code>crates/net/rpc/src/beacon/ptc.rs</code>),
 so this matters against other implementations. A node that turns optimistic
 between its probe and the vote is not caught by the client.</li>
+</ul>
+<h2 id="the-keymanager-api-keeps-a-deleted-keystores-files"><a class="header" href="#the-keymanager-api-keeps-a-deleted-keystores-files">The keymanager API keeps a deleted keystore’s files</a></h2>
+<ul>
+<li><strong>The specification:</strong> <code>DELETE /eth/v1/keystores</code> in the
+<a href="https://github.com/ethereum/keymanager-APIs">keymanager API</a> deletes the
+keys it names from the client’s storage.</li>
+<li><strong>ethlambda:</strong> the key is dropped from the running client and from
+<code>validator_definitions.yml</code>, so a restart does not load it, and the answer
+is <code>deleted</code> with the key’s slashing-protection record. The keystore file and
+its password file stay where they are.</li>
+<li><strong>Why:</strong> <code>deleted</code> means the client has stopped using the key, not that it
+destroys an operator’s key material on an HTTP call.</li>
+<li><strong>What it means for tooling:</strong> an operator moving a key to another machine
+removes the two files by hand after the delete.</li>
 </ul>
 <h2 id="the-validator-clients-builder-proposals"><a class="header" href="#the-validator-clients-builder-proposals">The validator client’s builder proposals</a></h2>
 <p>With <code>--builder-proposals</code> the validator client registers its validators with

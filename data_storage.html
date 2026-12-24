@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cb65a419.js";
+            window.path_to_searchindex_js = "searchindex-0f08824b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -398,10 +398,10 @@ therefore touches only the affected slot range, not the whole table. Never
 pruned.</p>
 <p>That walk never writes the common ancestor itself, and at bootstrap the head
 is the anchor, so the anchor’s own slot is written separately: by <code>init_store</code>
-on a lean directory, and by <code>index_beacon_anchor</code> (called from the beacon
+on a lean directory, and by <code>init_beacon_anchor</code> (called from the beacon
 <code>get_forkchoice_store</code>) on a beacon one, keyed by the anchor block’s slot
-rather than the anchor state’s. A beacon directory bootstrapped before
-<code>index_beacon_anchor</code> existed has no row for its anchor.</p>
+rather than the anchor state’s. A beacon directory bootstrapped before the
+bootstrap wrote this row has none for its anchor.</p>
 <p>Backs the plans of both chains’ BlocksByRange answers over req/resp
 (<code>Store::canonical_beacon_blocks</code>, and <code>Store::canonical_blocks</code> on lean,
 called from <code>crates/net/p2p/src/req_resp/handlers.rs</code>): the window’s roots are
@@ -552,7 +552,7 @@ validator custody rows, <code>beacon_fast_confirmed_root</code>, <code>local_enr
 <code>ExecutionPayloadEnvelopes</code> and <code>BlockTimeliness</code> tables were added without a
 bump too.</p>
 <p><code>config</code> and <code>chain</code> are the odd ones out among the mutable rows: written at
-bootstrap (<code>init_store</code> for lean, <code>init_beacon</code> for beacon) and not mutated as
+bootstrap (<code>init_store</code> for lean, <code>init_beacon_anchor</code> for beacon) and not mutated as
 the chain progresses. <code>chain</code> is never rewritten (it has a getter,
 <code>Store::chain</code>, and no setter). <code>config</code> (with its <code>config_*</code> rows) is
 rewritten in one place, <code>Store::replace_config</code>, by a beacon resume whose
@@ -587,7 +587,7 @@ A resume that passes then writes the config file over <code>config</code> with
 old one would leave it on the old schedule. From then on the file’s values,
 <code>CONFIG_NAME</code> included, are the ones the node reports.</p>
 <p>A beacon directory <strong>shares</strong> <code>head</code>, <code>latest_justified</code> and <code>latest_finalized</code>
-rather than keeping parallel ones. <code>init_beacon</code> seeds all three from one
+rather than keeping parallel ones. <code>init_beacon_anchor</code> seeds all three from one
 trusted anchor, exactly as <code>init_store</code> seeds them on a lean directory, so
 <code>update_checkpoints</code> is a single writer for both chains instead of growing an
 absent-key branch per chain. The specification gives a trusted anchor’s
@@ -604,9 +604,10 @@ rule for it.</p>
 <code>beacon_head()</code> derives its pair from <code>head</code> plus the head block’s own entry,
 because a second row denominated in <code>slot ‖ root</code> would be a value that could
 drift from the first.</p>
-<p><code>init_beacon</code> writes the two beacon-only keys plus <code>db_version</code>, <code>chain</code>,
+<p><code>init_beacon_anchor</code> writes the two beacon-only keys plus <code>db_version</code>, <code>chain</code>,
 <code>preset</code>, <code>config</code> and its <code>config_*</code> rows, <code>time</code>, <code>head</code>, <code>anchor_slot</code>,
-<code>latest_justified</code> and <code>latest_finalized</code> in one atomic batch.</p>
+<code>latest_justified</code> and <code>latest_finalized</code> in one atomic batch, together with
+the anchor block and state (see <a href="#startup-and-restore">Startup and Restore</a>).</p>
 <p><code>anchor_slot</code> is the odd one among these: every other row is either a format
 tag or something a later writer moves, while this one is written once at
 bootstrap and never again, like <code>config</code> and <code>chain</code>. It has to be persisted
@@ -625,7 +626,7 @@ holds, is read through <code>Store::finalized_state_root</code>. That needs no
 chain-specific branch: both chains keep their finalized checkpoint in
 <code>latest_finalized</code>, and the epoch-to-slot conversion above touches only the
 slot, never the root. It treats a zero root as <code>Error::UnanchoredDirectory</code>
-rather than a valid answer, since both <code>init_store</code> and <code>init_beacon</code> always
+rather than a valid answer, since both <code>init_store</code> and <code>init_beacon_anchor</code> always
 anchor at a real block root, so a zero root means the directory was built some
 other way or its metadata was corrupted at rest.</p>
 <p>Note that this is <em>not</em> the SSZ <code>StateConfig</code> carried inside <code>State</code>. That one is
@@ -1049,11 +1050,11 @@ hit costs no backend round trip.</p>
 <p>Keyed by root alone rather than <code>slot ‖ root</code>, unlike <code>LiveChain</code>/<code>BlockProof</code>:
 see <a href="#key-encoding">Key encoding</a> above for why. The slot travels in the value
 instead, written alongside the checkpoint by <code>Store::set_unrealized_justification</code>.</p>
-<p>Two writers: the anchor, at bootstrap (<code>get_forkchoice_store</code>), and
-<code>compute_pulled_up_tip</code>, called from <code>on_block</code> for every newly imported
-block. Both call <code>Store::set_unrealized_justification</code> after the block’s own
-<code>insert_signed_block</code>/<code>insert_state</code> have already run — <code>compute_pulled_up_tip</code>
-needs the block’s post-state, which does not exist until those have — so the
+<p>Two writers: the anchor, at bootstrap (<code>init_beacon_anchor</code>, in the batch that
+writes the rest of it), and <code>compute_pulled_up_tip</code>, called from <code>on_block</code> for
+every newly imported block. The second calls <code>Store::set_unrealized_justification</code>
+after the block’s own <code>insert_signed_block</code>/<code>insert_state</code> have already run — it
+needs the block’s post-state, which does not exist until those have — so that
 write is not in the same atomic batch as the block’s import. A crash between
 the two leaves that one block without an unrealized-justification entry;
 <code>has_state</code> then skips re-importing it on resume, so nothing ever fills the
@@ -1082,6 +1083,10 @@ when it crosses a <code>SNAPSHOT_ANCHOR_INTERVAL</code> slot boundary relative
 to its parent (~68 minutes at 4-second slots). This bounds any
 reconstruction walk to at most <code>SNAPSHOT_ANCHOR_INTERVAL</code> diff applications.</li>
 </ol>
+<p>The one exception is the first child of a state that is past its own block, as an
+anchor advanced over empty slots is: it is a full snapshot with no diff. Its
+history grew from that block’s slot, and a diff would measure it from the
+advanced state’s.</p>
 <p>This is the lean arm. A beacon state is also a diff or, at an anchor, a
 snapshot, but the diff is a byte delta (<code>beacon_state_delta</code>) taken against the
 <strong>nearest snapshot on its branch</strong>, not against its parent, and its frame names
@@ -1154,13 +1159,32 @@ of parent-linked diffs; on beacon it is one hop, to the interval’s snapshot.</
    The rebuilt state D gets its latest_block_header from the BlockHeaders
    table and is memoized in the LRU cache before being returned.
 </code></pre>
-<p>If the diff chain is broken or the target’s header is missing, <code>get_state</code>
-returns <code>None</code> rather than a partial state. If a read fails, or a state on
-the way does not decode (a snapshot, a delta that does not apply to its base,
-a lean snapshot or diff), it returns an error rather than panicking:
-<code>Error::StateRebuild</code> wrapping <code>Error::Storage</code> or <code>Error::CorruptState</code>. A
-<code>BlockHeaders</code> row that does not decode still panics, in the slot lookup that
-reads it before any state row. The store logs every failed rebuild at <code>error</code>
+<p>On lean, pass 1 reads the <code>BlockHeaders</code> row of every block on the way, which
+has to hash to the root it is kept under, and holds what it follows to it: a
+diff’s slot and <code>base_root</code> have to be the block’s slot and <code>parent_root</code>, each
+block older than the one built on it, and none more than
+<code>HISTORICAL_ROOTS_LIMIT</code> slots before the target, which is as far as a state’s
+history goes. A block with a diff whose header has a zero <code>state_root</code> is refused
+too, while one with no state row, as a block waiting for its parent is, has no
+state whatever its header says. Of the diffs before the target’s it keeps the
+slot and <code>base_root</code> alone, which is all pass 2 takes from them.</p>
+<p>A lean snapshot, whether the walk ends on it or the target has one of its own
+and needs no walk, is held to the block by its <code>latest_block_header</code>, every
+field of which has to be the stored header’s. A <code>state_root</code> still zero in a
+snapshot at its block’s own slot is the one exception: the snapshot then has to
+hash to the stored header’s <code>state_root</code>, and is returned and cached with it
+filled in, so that the diff of a child written on it is based on the block’s real
+root. A snapshot the walk ends on also has to be at the block’s slot, since a
+diff is taken from its parent’s post-state. The target’s own can be past it, for
+an anchor advanced over empty slots, if its header has the root filled in. None
+can be before its block, and a block whose own <code>state_root</code> is zero has no
+snapshot.</p>
+<p>If the diff chain is broken or a block’s header is missing, <code>get_state</code>
+returns <code>None</code> rather than a partial state. If a read fails, or a row on the
+way does not decode or does not fit the ones around it (a snapshot, a delta
+that does not apply to its base, a lean snapshot, diff or header), it returns an
+error rather than panicking: <code>Error::StateRebuild</code> wrapping <code>Error::Storage</code> or
+<code>Error::CorruptState</code>. The store logs every failed rebuild at <code>error</code>
 (<code>State rebuild failed</code>, with the root), once per read rather than once per
 caller, since most callers report the error as something else or not at all.
 Each caller decides what an error costs: p2p’s column checks drop the sidecar
@@ -1269,7 +1293,10 @@ statements, not a pointer a repair may quietly move to an earlier one — so
 it is treated as needing a fresh anchor. Re-importing a block whose <code>LiveChain</code>
 row was dropped this way is idempotent the same way any duplicate is: the skip
 check is keyed on <code>has_state</code>, not on whether the block is already on record,
-so a stateless block is reprocessed rather than skipped.</p>
+so a stateless block is reprocessed rather than skipped. Import asks it through
+<code>Store::has_state_at</code>, which takes the block’s slot and gives the same answer
+without looking up <code>BlockHeaders</code> for a block that has no state yet: that
+table is keyed by root alone, so finding no row there costs a read from disk.</p>
 <h2 id="pruning"><a class="header" href="#pruning">Pruning</a></h2>
 <p>Pruning is driven by finalization and splits into a cheap immediate phase and
 a deferred heavy phase.</p>
@@ -1324,7 +1351,12 @@ queued, though, so a call that has a range to delete first flushes that
 thread (<code>StateWriterHandle::flush</code>), and every earlier write commits before
 the tombstones do. Lean runs it inside <code>prune_old_data</code>; beacon runs it from
 the chain actor’s finality horizon (<code>evict_held_blocks_at_or_below_finality</code>),
-after every tick and import, where the common case is one metadata read.</p>
+after every tick and import, where the common case is one metadata read.
+Lean does not cut behind its current finalized checkpoint alone, since a
+reorg can move it back: it takes the lower of that and the finalized
+checkpoint recorded in the justified block’s state, which no head built on
+that block can finalize less than. A justified checkpoint that moves to
+another branch can still take finality below it.</p>
 </li>
 </ul>
 <p><strong>Never pruned, by design:</strong> <code>BlockHeaders</code>, <code>BlockBodies</code>, <code>BlockRoots</code>, and
@@ -1377,7 +1409,7 @@ network. Everything persisted in the thirteen tables survives, except <code>Pend
 <tbody>
 <tr><td><code>from_anchor_state</code></td><td>Lean genesis boot</td><td>Initializes from the genesis state (no anchor block body)</td></tr>
 <tr><td><code>get_forkchoice_store</code></td><td>Lean <a href="checkpoint_sync.html">checkpoint sync</a></td><td>Initializes from a downloaded finalized state + anchor block, after validating they are consistent</td></tr>
-<tr><td><code>init_beacon</code></td><td>Beacon <a href="checkpoint_sync.html">checkpoint sync</a></td><td>Writes a beacon directory’s <code>Metadata</code> in one atomic batch, all seeded to one trusted anchor. The anchor block and state themselves are written separately, by <code>ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store</code> (the specification’s own construction rules, which this crate cannot depend on)</td></tr>
+<tr><td><code>init_beacon_anchor</code></td><td>Beacon <a href="checkpoint_sync.html">checkpoint sync</a>, or a loaded network’s genesis</td><td>Initializes from an anchor state + block that <code>ethlambda_state_transition::beacon::fork_choice::get_forkchoice_store</code> has checked (the specification’s own construction rules, which this crate cannot depend on)</td></tr>
 <tr><td><code>from_db_state</code></td><td>Resume from an existing data directory</td><td>Loads whichever chain the directory holds, without judging whether it is the right one</td></tr>
 </tbody>
 </table>
@@ -1392,15 +1424,17 @@ base of every future diff chain), and the anchor’s <code>LiveChain</code> entr
 starts at genesis rather than at zero because it is an absolute timestamp, so
 genesis is the value that means “the clock has not moved yet”; every derived
 reading is zero there.</p>
-<p><code>init_beacon</code>’s own atomic batch is the beacon-directory keys listed under
-<a href="#metadata">Metadata</a> above; the anchor’s <code>States</code>/<code>BlockHeaders</code>/<code>BlockBodies</code>
-entries are written by its caller instead, through the same <code>insert_state</code> and
-<code>insert_signed_block</code> an ordinary block import uses, followed by the anchor’s
-own <code>BeaconUnrealizedJustifications</code> row (<code>set_unrealized_justification</code>), the
-same order every later block’s import follows too — see
-<a href="#beaconunrealizedjustifications">BeaconUnrealizedJustifications</a> above. The
-one row an import does not write is the anchor’s <code>BlockRoots</code> entry, which
-<code>index_beacon_anchor</code> adds right after the block (see <a href="#blockroots">BlockRoots</a>).</p>
+<p><code>init_beacon_anchor</code> writes its anchor in <strong>one atomic batch</strong> as well: the
+beacon-directory keys listed under <a href="#metadata">Metadata</a> above, with <code>time</code> at
+the anchor’s own clock, the anchor block’s <code>BlockHeaders</code> row (a beacon block has
+no <code>BlockBodies</code> row), its <code>LiveChain</code> and <code>BlockRoots</code> entries, the state as a
+full snapshot in <code>States</code>, its <code>BeaconUnrealizedJustifications</code> row, its Beacon
+API index rows and, for a gloas block, its <code>BlockTimeliness</code> row. A backend that
+refuses any of it fails the call with an error and keeps none of it, so no crash
+or full disk leaves metadata naming a head with no block or state behind it.
+Overwriting an older directory, it also deletes the <code>StateDiffs</code> row the state
+may have had there. <code>init_beacon</code>, which writes the <code>Metadata</code> rows alone, is
+what tests build a store without an anchor block with.</p>
 <p><code>from_db_state</code> is the restore path: it reads <code>db_version</code>, <code>preset</code>, <code>chain</code>,
 <code>config</code> (with whichever <code>config_*</code> rows the directory has) and <code>anchor_slot</code>
 from <code>Metadata</code>, returning <code>None</code> for an empty DB. A format

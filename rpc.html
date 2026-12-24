@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cb65a419.js";
+            window.path_to_searchindex_js = "searchindex-0f08824b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -345,7 +345,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 </code></pre>
 <p><code>validator_count</code> is read from the head state’s validator registry. Lean validators are fixed at genesis (no churn), so it always equals the size of the genesis registry.</p>
 <h3 id="get-leanv0statesfinalized"><a class="header" href="#get-leanv0statesfinalized"><code>GET /lean/v0/states/finalized</code></a></h3>
-<p>SSZ-encoded <code>State</code> at the latest finalized checkpoint (<code>Content-Type: application/octet-stream</code>). The served state has its <code>latest_block_header.state_root</code> zeroed to match the canonical post-state representation the state transition produces, so checkpoint-sync peers reconstruct an identical state root. See <a href="./checkpoint_sync.html">Checkpoint Sync</a>.</p>
+<p>SSZ-encoded <code>State</code> at the latest finalized checkpoint (<code>Content-Type: application/octet-stream</code>). The served state has its <code>latest_block_header.state_root</code> zeroed only when <code>state.slot == state.latest_block_header.slot</code>. Once the state has advanced past the header’s slot, the historical root is preserved. This matches the canonical state the state transition produces, so checkpoint-sync peers reconstruct an identical state root. Returns <code>404</code> when the store holds no state for the finalized checkpoint, and <code>500</code> when reading it fails, it is not a lean state, or its header is one the state transition never produces: ahead of the state, or behind it with no root filled in. See <a href="./checkpoint_sync.html">Checkpoint Sync</a>.</p>
 <h3 id="get-leanv0blocksfinalized"><a class="header" href="#get-leanv0blocksfinalized"><code>GET /lean/v0/blocks/finalized</code></a></h3>
 <p>SSZ-encoded <code>SignedBlock</code> at the latest finalized checkpoint, or JSON when the <code>Accept</code> header names <code>application/json</code>. SSZ stays the default, the opposite of the Beacon API’s, deliberately: <code>bin/ethlambda/src/checkpoint_sync.rs</code> and other clients’ lean checkpoint sync read these bytes and may send no <code>Accept</code> at all, so moving the default would break every one of them. The same holds for <code>/lean/v0/states/finalized</code>, which is SSZ only, and the lean surface’s JSON keeps bare integers (see <a href="#encoding">Encoding</a> for the Beacon API’s). The genesis/anchor block has no stored signature, so a placeholder blank proof is synthesized and the endpoint still returns <code>200</code>. Returns <code>404</code> only in the rare case where a non-genesis finalized block’s signature has been pruned below the finalized boundary and can no longer be served.</p>
 <h3 id="get-leanv0checkpointsjustified"><a class="header" href="#get-leanv0checkpointsjustified"><code>GET /lean/v0/checkpoints/justified</code></a></h3>
@@ -1451,8 +1451,10 @@ which a client reads as “cast no vote”. A slot before the gloas fork is a
 <code>400</code>, and a node that is syncing answers <code>503</code>, as does one run without an
 execution client or whose block has an unvalidated execution payload behind
 it (the same rule as attestation data). <code>payload_present</code> is whether
-the block’s envelope reached this node before the slot’s start plus
-<code>PAYLOAD_DUE_BPS</code> of it, judged by arrival time (see
+an envelope for the block that passes the gossip rules reached this node
+before the slot’s start plus <code>PAYLOAD_DUE_BPS</code> of it, judged by arrival time,
+whether or not its columns or the execution client’s verdict have come in
+since (see
 <a href="./spec_deviations.html#payload_present-is-judged-by-the-envelopes-arrival-time">Spec Deviations</a>).
 <code>blob_data_available</code> is true when the bid commits to no blobs, the payload is
 verified, or every column this node custodies for the block is stored.</li>
@@ -2299,7 +2301,7 @@ these are ever sent:</p>
 </thead>
 <tbody>
 <tr><td><code>head</code></td><td><code>{"slot":"10", "block":"0x…", "state":"0x…", "epoch_transition":false, "previous_duty_dependent_root":"0x…", "current_duty_dependent_root":"0x…", "execution_optimistic":false}</code></td><td>The head changed, and is within 32 slots of the wall clock. Deprecated by the specification in favour of <code>head_v2</code>, and still emitted</td></tr>
-<tr><td><code>head_v2</code></td><td><code>{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}</code></td><td>Right after every <code>head</code> (before gloas too, with <code>payload_status</code> <code>full</code>), and a second time for the same block when its payload status goes from empty to full. <code>version</code> is the head state’s fork</td></tr>
+<tr><td><code>head_v2</code></td><td><code>{"version":"gloas", "data":{"slot":"10", "block":"0x…", "state":"0x…", "payload_status":"full", "epoch_transition":false, "current_epoch_dependent_root":"0x…", "next_epoch_dependent_root":"0x…", "execution_optimistic":false}}</code></td><td>Right after every <code>head</code> (before gloas too, with <code>payload_status</code> <code>full</code>), and again for the same block when its payload status goes from empty to full, or from full back to empty (the execution client refused the payload). <code>version</code> is the head state’s fork</td></tr>
 <tr><td><code>block</code></td><td><code>{"slot":"10", "block":"0x…", "execution_optimistic":false}</code>; from gloas on also <code>"builder_index":"42", "block_hash":"0x…"</code> (the block’s bid’s), absent before</td><td>A block is imported</td></tr>
 <tr><td><code>block_gossip</code></td><td><code>{"slot":"10", "block":"0x…"}</code></td><td>A block passed gossip validation, or was published through <code>POST /eth/v2/beacon/blocks</code></td></tr>
 <tr><td><code>finalized_checkpoint</code></td><td><code>{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}</code></td><td>The finalized checkpoint advanced</td></tr>
@@ -2357,6 +2359,14 @@ when its payload arrives; <code>block</code> events still show progress.
 <code>chain_reorg</code> and <code>finalized_checkpoint</code> are not gated.</li>
 <li><strong>Order:</strong> each <code>block</code> as it imports, then <code>chain_reorg</code>, <code>head</code>, <code>head_v2</code>,
 <code>finalized_checkpoint</code>.</li>
+<li><strong>Not held for <code>forkchoiceUpdated</code>.</strong> A head whose payload the execution
+client already answered <code>VALID</code> for, with no payload before it still waiting
+for a verdict, is reported before the node sends it <code>forkchoiceUpdated</code>, so
+the execution client may not have made it its own head yet. Any other head is
+reported once that call returns, with the <code>execution_optimistic</code> its answer
+leaves. An <code>INVALID</code> answer moves the head back, reported as any other head
+change, or takes a gloas head’s payload away, reported as a <code>head_v2</code> with
+<code>payload_status</code> <code>empty</code>.</li>
 <li><code>epoch_transition</code> is whether the head’s epoch is later than the previous
 head’s. The dependent roots follow the specification, with the genesis block
 root on underflow (epochs 0 and 1).</li>
