@@ -138,6 +138,35 @@ The metrics below are not part of the [leanMetrics specification](https://github
 | `lean_reqresp_request_size_bytes` | Histogram | Bytes size of a req/resp request (raw SSZ or snappy on-wire) | On req/resp request send/receive | protocol=status,blocks_by_root<br>compression=raw,snappy | 64, 128, 256, 512, 1024, 4096, 16384, 65536 |
 | `lean_reqresp_response_chunk_size_bytes` | Histogram | Bytes size of a single req/resp response chunk (raw SSZ or snappy on-wire) | On req/resp response chunk send/receive | protocol=status,blocks_by_root<br>compression=raw,snappy | 128, 1024, 10000, 100000, 500000, 1000000, 5000000, 10000000 |
 
+### Gossip Traffic
+
+Read from gossipsub's own counters at each scrape
+(`crates/net/p2p/src/gossipsub/byte_metrics.rs`), on both wires. These are
+ethlambda-specific, not part of the leanMetrics spec.
+
+| Name | Type | Usage | Sample collection event | Labels | Buckets |
+|------|------|-------|-------------------------|--------|---------|
+| `lean_gossip_sent_bytes_total` | Counter | Bytes of gossip messages sent, published and forwarded alike | When gossipsub queues a message, once per peer | topic | |
+| `lean_gossip_received_bytes_total` | Counter | Bytes of gossip messages received, first copies only | On the first copy of each message | topic | |
+| `lean_gossip_received_unfiltered_bytes_total` | Counter | Bytes of gossip messages received, duplicates included | On every copy | topic | |
+
+`topic` is the topic kind: every subnet of a family shares a label, and so do a
+topic's fork digests. A kind appears once a message was counted on it.
+
+A message counts as gossipsub encodes it: the snappy-compressed payload and the
+topic name. Gossipsub's control messages, stream framing and encryption, and
+req/resp, are not in here, so the sums are below what the network interface
+reports. A message counted as sent can still be dropped from a slow peer's queue.
+
+Only topics this node has joined are counted. What it publishes on a subnet it
+has not joined, such as the columns of its own block outside its custody, is
+missing from `lean_gossip_sent_bytes_total`.
+
+```promql
+# Copies received per message that was new, by topic, weighted by size
+rate(lean_gossip_received_unfiltered_bytes_total[5m]) / rate(lean_gossip_received_bytes_total[5m])
+```
+
 ### Peer Discovery
 
 See [Peer discovery](./discovery.md), which is always on for `beacon` and

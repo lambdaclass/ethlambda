@@ -36,6 +36,7 @@ libp2p = { version = "0.57.1", features = [
     "gossipsub",
     "identify",
     "macros",
+    "metrics",
     "noise",
     "quic",
     "request-response",
@@ -50,6 +51,10 @@ libp2p = { version = "0.57.1", features = [
 # the muxer was deprecated, so it is taken directly, at the release that
 # libp2p's own dev-dependency names. See the `muxers` module for the measurement.
 libp2p-mplex = "0.44.0"
+
+# To read the registry gossipsub counts into, at the release libp2p uses. See
+# `gossipsub::byte_metrics`.
+prometheus-client = "0.25"
 
 snap = "1.1"
 
