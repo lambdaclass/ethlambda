@@ -1,0 +1,14 @@
+# Planted bug: sidecars dropped for naming a wrong slot leave their rows behind
+# Invariant: DA-005
+# Expect: beacon_columns::tests::a_held_blocks_own_slot_takes_its_root_back_from_a_forged_one
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -493,6 +493,7 @@
+         self.free_parked_root(&root);
+         let keys = dropped
+             .iter()
++            .take(0)
+             .map(|parked| (parked.slot, parked.block_root, parked.index));
+         let _ = self
+             .store

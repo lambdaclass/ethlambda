@@ -1,0 +1,15 @@
+# Planted bug: a column's parent is advanced however many epochs its header asks for
+# Invariant: GOSSIP-002
+# Expect: beacon::gossip::column::tests::only_the_head_is_advanced_past_the_epoch_bound
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -879,7 +879,7 @@
+     if epoch.saturating_sub(parent_epoch) > MAX_COLUMN_ADVANCE_EPOCHS
+         && !store.head().is_ok_and(|head| head == parent_root)
+     {
+-        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
++        debug!("past the bound");
+     }
+     let key = CacheKey::CheckpointState {
+         epoch,

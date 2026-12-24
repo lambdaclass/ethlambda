@@ -1,0 +1,15 @@
+# Planted bug: the root restored after a restart is reported while its block is optimistic
+# Invariant: FC-004
+# Expect: beacon::fast_confirmation::tests::a_restored_root_is_reported_only_once_its_block_is_validated
+diff --git a/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs b/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
+--- a/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
++++ b/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
+@@ -1752,7 +1752,7 @@
+         .store
+         .is_beacon_block_optimistic(root_before_restart)
+     {
+-        return Ok(fcr_store.confirmed_root);
++        return Ok(root_before_restart);
+     }
+ 
+     Ok(root_before_restart)

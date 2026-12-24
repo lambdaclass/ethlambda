@@ -1,0 +1,15 @@
+# Planted bug: a state delta based on itself, or on a later block, is followed
+# Invariant: STORE-005
+# Expect: store::tests::a_state_delta_not_based_on_an_earlier_block_is_an_error
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -780,7 +780,7 @@
+         let Some(child_slot) = self.child_slot.replace(slot) else {
+             return Ok(());
+         };
+-        if slot >= child_slot {
++        if slot > child_slot.saturating_mul(1_000) {
+             return Err(format!(
+                 "a state delta at slot {child_slot} is based on slot {slot}"
+             ));

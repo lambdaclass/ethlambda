@@ -1,0 +1,15 @@
+# Planted bug: a block whose LiveChain row finality pruned reads as evicted
+# Invariant: FC-003
+# Expect: store::tests::beacon_api_index::a_block_is_evicted_only_with_its_state_kept_and_above_finality
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -9056,7 +9056,7 @@
+             return Ok(false);
+         }
+         let finalized = finalized_checkpoint_in(view.as_ref())?;
+-        Ok(slot > finalized.slot && *root != finalized.root)
++        Ok(slot > 0 && *root != finalized.root)
+     }
+ 
+     /// `root`'s `LiveChain` row, its slot and parent root, by two point reads

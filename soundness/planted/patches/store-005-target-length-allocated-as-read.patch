@@ -1,0 +1,14 @@
+# Planted bug: a state delta's target length is allocated as the row gives it
+# Invariant: STORE-005
+# Expect: beacon_state_delta::tests::a_target_length_no_state_has_is_refused_before_it_is_allocated
+diff --git a/crates/storage/src/beacon_state_delta.rs b/crates/storage/src/beacon_state_delta.rs
+--- a/crates/storage/src/beacon_state_delta.rs
++++ b/crates/storage/src/beacon_state_delta.rs
+@@ -96,7 +96,6 @@
+     }
+     let output_buffer_len = u32::try_from(target_len)
+         .ok()
+-        .filter(|_| target_len <= MAX_STATE_LEN)
+         .ok_or_else(|| {
+             format!("target length {target_len} is past the {MAX_STATE_LEN} bytes a state may take")
+         })?;

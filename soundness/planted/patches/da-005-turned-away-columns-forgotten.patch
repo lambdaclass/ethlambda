@@ -1,0 +1,15 @@
+# Planted bug: a column that lost its place to a forged slot is dropped with no trace
+# Invariant: DA-005
+# Expect: beacon_columns::tests::columns_that_lost_to_a_forged_slot_are_asked_for_when_the_block_imports
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -451,8 +451,6 @@
+         match self.column_parking.root_slots.get(&root) {
+             Some(&kept) if kept != parked.slot => {
+                 if own_slot.is_none() {
+-                    let columns = self.column_parking.turned_away.entry(root).or_default();
+-                    columns.insert(parked.index);
+                     return false;
+                 }
+                 self.drop_columns_parked_at_a_wrong_slot(root, kept);

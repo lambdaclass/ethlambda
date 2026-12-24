@@ -1,0 +1,15 @@
+# Planted bug: a block taken out of fork choice by the repair keeps the rows that vouch for it as imported
+# Invariant: STORE-004
+# Expect: store::tests::repair_head_unindexes_the_blocks_it_hops_over
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3222,7 +3222,7 @@
+                     crate::beacon_api_index::block_entry_keys(root, *slot, parent_root)
+                 })
+                 .collect();
+-            batch.delete_batch(Table::Metadata, index_keys)?;
++            let _: Vec<Vec<u8>> = index_keys;
+         }
+         batch.delete_batch(Table::BlockRoots, block_root_deletes)?;
+         batch.put_batch(Table::BlockRoots, block_root_entries)?;

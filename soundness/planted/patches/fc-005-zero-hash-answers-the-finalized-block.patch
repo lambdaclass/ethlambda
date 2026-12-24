@@ -1,0 +1,19 @@
+# Planted bug: an all-zero latestValidHash walks on to the finalized block, which nothing removes, so the refused branch stays in fork choice
+# Invariant: FC-005
+# Expect: beacon::fork_choice::tests::a_zero_latest_valid_hash_evicts_the_branch_above_the_finalized_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -785,11 +785,10 @@
+         while store.beacon_el_block_hash(cursor).is_some()
+             && let Some((slot, parent)) = index.get(&cursor).copied()
+         {
++            earliest_execution_block = cursor;
+             if is_at_or_below_finality(store, cursor, slot) {
+-                error_finalized_history_condemned(cursor);
+                 break;
+             }
+-            earliest_execution_block = cursor;
+             cursor = parent;
+         }
+         return earliest_execution_block;

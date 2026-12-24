@@ -1,0 +1,16 @@
+# Planted bug: the state writer panics on a corrupt parent delta
+# Invariant: STORE-005
+# Expect: store::tests::a_state_over_a_corrupt_parent_delta_is_written_whole
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -1355,7 +1355,8 @@
+             Some((last_root, snapshot_root)) if last_root == parent_root => snapshot_root,
+             _ => {
+                 let view = self.backend.begin_read().expect("read view");
+-                nearest_snapshot_root(view.as_ref(), &parent_root)?
++                nearest_snapshot_root(view.as_ref(), &parent_root)
++                    .expect("read")
+                     .expect("parent state must exist to diff against")
+             }
+         };

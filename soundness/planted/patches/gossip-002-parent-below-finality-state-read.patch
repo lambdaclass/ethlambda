@@ -1,0 +1,15 @@
+# Planted bug: a column naming a parent from before finality has that parent's state read first
+# Invariant: GOSSIP-002
+# Expect: beacon::gossip::column::tests::a_parent_below_finality_is_refused_before_its_state_is_read
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -591,7 +591,7 @@
+ /// whose place cannot be told answers `false`, and is judged in full.
+ fn is_settled_off_the_finalized_chain(store: &Store, parent_root: Root) -> bool {
+     let finalized = store.beacon_finalized_checkpoint();
+-    parent_root != finalized.root
++    parent_root == finalized.root
+         && matches!(
+             store.stored_block_slot(&parent_root),
+             Ok(Some(slot)) if slot <= compute_start_slot_at_epoch(finalized.epoch)
