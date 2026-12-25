@@ -1,0 +1,16 @@
+# Planted bug: a record naming the unspecified address is dialed, which Linux connects to this host
+# Invariant: PEER-008
+# Expect: discovery::admission::tests::a_record_is_dialed_only_where_its_networks_peers_can_be
+diff --git a/crates/net/p2p/src/discovery/admission.rs b/crates/net/p2p/src/discovery/admission.rs
+index d70aa80..5fceae3 100644
+--- a/crates/net/p2p/src/discovery/admission.rs
++++ b/crates/net/p2p/src/discovery/admission.rs
+@@ -473,7 +473,7 @@ fn is_dialable_address(ip: IpAddr, public_only: bool) -> bool {
+         return is_globally_routable(ip);
+     }
+     let ip = ip.to_canonical();
+-    !(ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST))
++    !(ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST))
+ }
+ 
+ /// Apply the spec's admission checks to a discovered ENR.

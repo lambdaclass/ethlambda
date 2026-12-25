@@ -1,0 +1,15 @@
+# Planted bug: a head at the clock's epoch ignores what the specification rejects
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::operations::tests::a_validator_newer_than_a_lagging_head_is_ignored_and_rejected_at_the_head
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -396,7 +396,7 @@
+     /// at the clock's epoch. Before that, an IGNORE: the sender may be right,
+     /// and gossipsub's penalty for invalid messages grows with their square.
+     fn unless_behind(self, state: &BeaconState, reason: RejectReason) -> Outcome {
+-        if get_current_epoch(state) < self.epoch {
++        if get_current_epoch(state) <= self.epoch {
+             return Outcome::Ignore(IgnoreReason::StateUnavailable);
+         }
+         Outcome::Reject(reason)

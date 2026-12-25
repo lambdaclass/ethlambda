@@ -84,7 +84,7 @@ WORKDIR /app
 
 LABEL org.opencontainers.image.source=https://github.com/lambdaclass/ethlambda
 LABEL org.opencontainers.image.description="A minimalist and fast Beacon Chain and Lean Chain client written in Rust by LambdaClass"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 # A CA store, trusted by ethlambda's HTTP clients next to the roots compiled into
 # the binary, so public endpoints work without one. It is here for a private CA:

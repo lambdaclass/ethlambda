@@ -72,6 +72,9 @@ This is the recommended option for production deployments since it reduces trust
    Timeouts, shared by both chains:
    - **Connect**: 15 seconds (fail fast if peer is unreachable)
    - **Read**: 15 seconds of inactivity that resets on each successful read, so large states can download as long as data keeps flowing
+   - **Total**: 30 minutes for one request, its body included. The read timeout alone lets a peer that sends a byte now and then hold startup for good; this is long enough for a 350 MB state at 1.6 Mbit/s
+
+   Each body is read up to a cap: 1 GiB for a state, `MAX_PAYLOAD_SIZE` (10 MiB) for a block or an envelope. A longer `Content-Length` is refused before the body is read, and a longer stream at the chunk that crosses the cap, and the next URL is tried.
 
 2. **Fork resolution (beacon only)**: SSZ carries no type tag, so decoding the downloaded state first requires knowing which fork's container shape to decode it as. `BeaconState::slot_from_ssz` reads the slot straight off its fixed byte offset, without decoding the rest of the container; the configured fork schedule then names the fork at that slot. The `Eth-Consensus-Version` response header is not consulted at all. This matches lighthouse's checkpoint-sync client, and removes any dependence on the peer setting that header correctly: a self-describing slot cannot lie about its own fork the way a header can. The anchor block is decoded the same way, reusing the gossip path's own slot-peeking decoder.
 

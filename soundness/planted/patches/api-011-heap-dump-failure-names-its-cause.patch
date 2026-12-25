@@ -1,0 +1,16 @@
+# Planted bug: a failed dump answers with the error, which can name paths on the host
+# Invariant: API-011
+# Expect: heap_profiling::tests::a_dump_that_fails_frees_the_gate
+diff --git a/crates/net/rpc/src/heap_profiling.rs b/crates/net/rpc/src/heap_profiling.rs
+index d214ad2..b3b65d1 100644
+--- a/crates/net/rpc/src/heap_profiling.rs
++++ b/crates/net/rpc/src/heap_profiling.rs
+@@ -179,7 +179,7 @@ where
+             .into_response(),
+         Ok(Err(err)) => {
+             tracing::error!(%err, "Dumping the heap profile failed");
+-            failed()
++            (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+         }
+         Err(err) => {
+             tracing::error!(%err, "The heap profile task failed");

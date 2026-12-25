@@ -365,7 +365,9 @@ fn triage_beacon_gossip(
                 DecompressError::TooLarge { .. } | DecompressError::CompressedTooLarge { .. } => {
                     RejectReason::Oversized
                 }
-                DecompressError::Snap(_) => RejectReason::Decompress,
+                DecompressError::Snap(_) | DecompressError::ImpossibleLength { .. } => {
+                    RejectReason::Decompress
+                }
             };
             return Dispatch::Report(Outcome::Reject(reason));
         }
@@ -1451,24 +1453,27 @@ pub(crate) fn beacon_wall_slot(wire: &BeaconWire) -> u64 {
 /// phase0's `validator.md` ("Attestation subnet subscription": an aggregator
 /// joins its committee's subnet for the slot), and remember until when.
 ///
-/// A backbone subnet is already joined for good and is left alone. A subnet
-/// named twice keeps the later slot.
+/// A backbone subnet is remembered like any other, since the votes pooled for
+/// aggregators are those of the subnets remembered here
+/// (`Validated::forward` in `beacon::verdict`), but its topic is already
+/// joined for good and is left alone. A subnet named twice keeps the later
+/// slot.
 pub fn join_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64)>) {
     let Some(wire) = server.wire.beacon() else {
         return;
     };
     let mut joined = Vec::new();
     for (subnet_id, slot) in subnets {
-        if subnet_id >= ATTESTATION_SUBNET_COUNT
-            || wire.topics.attestation_topics.contains_key(&subnet_id)
-        {
+        if subnet_id >= ATTESTATION_SUBNET_COUNT {
             continue;
         }
         let until = server
             .aggregator_subnets
             .entry(subnet_id)
             .or_insert_with(|| {
-                joined.push(subnet_id);
+                if !wire.is_backbone_subnet(subnet_id) {
+                    joined.push(subnet_id);
+                }
                 slot
             });
         *until = (*until).max(slot);
@@ -1561,7 +1566,8 @@ pub fn prune_attestation_pool(server: &P2PServer) {
     server.store.attestation_pool().prune_before(now);
 }
 
-/// Leave every aggregator subnet whose last slot has passed.
+/// Forget every aggregator subnet whose last slot has passed, and leave its
+/// topic unless this node backbones it.
 pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
     let Some(wire) = server.wire.beacon() else {
         return;
@@ -1575,6 +1581,9 @@ pub fn leave_expired_aggregator_subnets(server: &mut P2PServer) {
         .collect();
     for subnet_id in &expired {
         server.aggregator_subnets.remove(subnet_id);
+        if wire.is_backbone_subnet(*subnet_id) {
+            continue;
+        }
         for held in wire.held_topics() {
             let topic = beacon_topics::attestation_topic_name(held.fork_digest, *subnet_id);
             server.swarm_handle.unsubscribe(IdentTopic::new(topic));
@@ -1910,6 +1919,21 @@ mod tests {
         ));
     }
 
+    /// A gloas sidecar of column 0 with one blob's cell and proof, so the rules
+    /// on its shape pass.
+    fn shaped_gloas_sidecar(
+        slot: u64,
+    ) -> ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
+        let shaped = valid_shaped_sidecar(slot, 0);
+        ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
+            index: 0,
+            slot,
+            column: shaped.column.to_vec().try_into().expect("one cell"),
+            kzg_proofs: shaped.kzg_proofs.to_vec().try_into().expect("one proof"),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn a_gloas_sidecar_decodes_by_its_topics_fork_and_is_judged_by_gloas_rules() {
         let now_ms = unix_now_ms();
@@ -1920,11 +1944,7 @@ mod tests {
         };
         let server = unconnected_beacon_server(config, 0).await;
         let wire = beacon(&server);
-        let sidecar = ethlambda_types::beacon::containers::gloas::DataColumnSidecar {
-            index: 0,
-            slot: 4,
-            ..Default::default()
-        };
+        let sidecar = shaped_gloas_sidecar(4);
         let payload = sidecar.to_ssz();
         let gloas_topic = topic_for(wire, ForkName::Gloas, 4);
 
@@ -2173,7 +2193,10 @@ mod tests {
     #[tokio::test]
     async fn a_gloas_attester_slashing_is_decoded_by_the_topics_fork() {
         use ethlambda_types::beacon::containers::{electra, gloas};
-        let server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        // Never disabled, or EIP-8560 would ignore the slashing once the wall
+        // clock has reached mainnet's epoch.
+        let config = Config::mainnet().with_attester_slashings_disabled_epoch(u64::MAX);
+        let server = unconnected_beacon_server(config, 0).await;
         let wire = server
             .wire
             .beacon()
@@ -2502,7 +2525,7 @@ mod tests {
     fn every_digest_config() -> Config {
         let mut config = Config::mainnet();
         config.gloas_fork_epoch = 420_000;
-        config
+        config.with_attester_slashings_disabled_epoch(420_000)
     }
 
     /// The first digest the schedule has for `fork`.
@@ -2549,7 +2572,7 @@ mod tests {
     async fn every_topic_admits_its_bound_and_refuses_one_byte_more() {
         let config = every_digest_config();
         let mut server = unconnected_beacon_server(config.clone(), 0).await;
-        // The wall clock is past this schedule's gloas epoch, where EIP-8560
+        // The wall clock is past this schedule's last epochs, where EIP-8560
         // ignores the `attester_slashing` topic before its bytes are read
         // (`eip_8560_ignores_the_attester_slashing_topic_before_reading_it`);
         // off, so that topic's bound is checked too.
@@ -2785,14 +2808,7 @@ mod tests {
         let wire = beacon(&server);
         let slots_per_epoch = preset::slots_per_epoch();
         let fulu_column = |slot| valid_shaped_sidecar(slot, 0).to_ssz();
-        let gloas_column = |slot| {
-            gloas::DataColumnSidecar {
-                index: 0,
-                slot,
-                ..Default::default()
-            }
-            .to_ssz()
-        };
+        let gloas_column = |slot| shaped_gloas_sidecar(slot).to_ssz();
         let envelope = |slot| {
             let mut envelope = crate::test_support::envelope(1, 3);
             envelope.message.payload.slot_number = slot;
@@ -2950,7 +2966,7 @@ mod tests {
         ));
     }
 
-    /// Before `GLOAS_FORK_EPOCH`, or with enforcement off, the
+    /// Before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or with enforcement off, the
     /// `attester_slashing` topic's own rules answer, as ever: garbage fails
     /// to decompress.
     #[tokio::test]
@@ -2966,8 +2982,8 @@ mod tests {
             )
         };
 
-        // Gloas unscheduled: the wall clock is before it, however late.
-        let unscheduled = Config::mainnet().with_fork_epoch(ForkName::Gloas, u64::MAX);
+        // Never disabled: the wall clock is before it, however late.
+        let unscheduled = Config::mainnet().with_attester_slashings_disabled_epoch(u64::MAX);
         let before = unconnected_beacon_server(unscheduled, 0).await;
         assert!(!gossip::operations::attester_slashings_disabled(
             &before.store,

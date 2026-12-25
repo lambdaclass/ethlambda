@@ -50,6 +50,10 @@ pub struct RpcConfig {
     /// `build.rs`), so the binary supplies it here rather than the `net/rpc`
     /// crate building it itself.
     pub version: &'static str,
+    /// Serve heap dumps at `/debug/jemalloc/heap` on the metrics port. The port
+    /// takes no authentication, and a dump is the process's memory map and its
+    /// sampled allocations, so the operator has to ask for it.
+    pub heap_profiling: bool,
 }
 
 /// Start the RPC server in Hive test-driver mode.
@@ -115,9 +119,10 @@ pub async fn start_http_servers(
     api_router: Option<Router>,
     shutdown: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let metrics_app = Router::new()
-        .merge(metrics::start_prometheus_metrics_api())
-        .merge(build_debug_router());
+    let mut metrics_app = metrics::start_prometheus_metrics_api();
+    if config.heap_profiling {
+        metrics_app = metrics_app.merge(build_debug_router());
+    }
 
     let Some(api_router) = api_router else {
         return serve(
@@ -1173,6 +1178,58 @@ pub(crate) mod test_utils {
     /// [`beacon_store_at`], under `config` instead of mainnet's schedule.
     pub(crate) fn beacon_store_with_config(state: BeaconState, config: Config) -> (Store, H256) {
         beacon_store_with_genesis(state, config, 1_606_824_023)
+    }
+
+    /// Moves `store`'s `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560) to
+    /// `epoch`. Before `store` is cloned: see [`Store::replace_config`].
+    pub(crate) fn disable_attester_slashings_from(store: &mut Store, epoch: u64) {
+        let config = (*store.config()).clone();
+        store.replace_config(config.with_attester_slashings_disabled_epoch(epoch));
+    }
+
+    /// `validators` (ascending) voting together for each of the two blocks
+    /// `blocks` names, in `state`'s epoch: a valid double-vote slashing of
+    /// every one.
+    pub(crate) fn double_vote(
+        state: &BeaconState,
+        validators: &[u64],
+        blocks: (u8, u8),
+    ) -> ethlambda_types::beacon::containers::electra::AttesterSlashing {
+        use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+        use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_ATTESTER;
+        use ethlambda_types::beacon::containers::{electra, shared};
+        use ethlambda_types::beacon::primitives::{HashTreeRoot as _, Root};
+        use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_signing_root};
+
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let domain = get_domain(state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let vote = |block: u8| {
+            let data = shared::AttestationData {
+                slot,
+                beacon_block_root: Root::repeat_byte(block),
+                target: shared::Checkpoint {
+                    epoch,
+                    root: Root::ZERO,
+                },
+                ..Default::default()
+            };
+            let signing_root = compute_signing_root(data.hash_tree_root(), domain);
+            let signatures: Vec<_> = validators
+                .iter()
+                .map(|&validator| sign_for(validator as usize, signing_root))
+                .collect();
+            electra::IndexedAttestation {
+                attesting_indices: validators.to_vec().try_into().unwrap(),
+                data,
+                signature: ethlambda_state_transition::beacon::bls::aggregate(&signatures).unwrap(),
+            }
+        };
+        electra::AttesterSlashing {
+            attestation_1: vote(blocks.0),
+            attestation_2: vote(blocks.1),
+        }
     }
 
     /// [`beacon_store_at`] on a wall clock whose slot `clock_slot` began a
@@ -2316,6 +2373,7 @@ mod tests {
 
     mod blocks {
         use super::*;
+        use ethlambda_storage::{StorageBackend as _, Table};
         use ethlambda_types::{
             primitives::{H256, HashTreeRoot as _},
             state::JustifiedSlots,
@@ -2324,12 +2382,20 @@ mod tests {
         use crate::test_utils::{insert_block_raw, make_block};
 
         /// Build a store whose head state points back at `slot=1` via
-        /// `historical_block_hashes`, with a real block stored at that slot.
+        /// `historical_block_hashes`, with a real block stored at that slot
+        /// as a finalized one is once its state is pruned: named by the
+        /// canonical index, with no live-chain or state row.
         fn store_with_historical_block() -> (Store, H256) {
             let backend = Arc::new(InMemoryBackend::new());
 
             let target_block = make_block(1, H256::ZERO);
             let target_root = insert_block_raw(backend.as_ref(), &target_block);
+            let mut batch = backend.begin_write().expect("write batch");
+            let canonical = vec![(1u64.to_be_bytes().to_vec(), target_root.0.to_vec())];
+            batch
+                .put_batch(Table::BlockRoots, canonical)
+                .expect("put canonical root");
+            batch.commit().expect("commit");
 
             let mut anchor_state = create_test_state();
             anchor_state.slot = 2;
@@ -2396,6 +2462,28 @@ mod tests {
             assert_eq!(json["slot"], 0);
             assert_eq!(json["proposer_index"], 0);
             assert!(json["body_root"].is_string());
+        }
+
+        /// A block parked for its parent has the rows an imported one has,
+        /// and nothing has checked it: neither route serves it, by a root its
+        /// sender chose.
+        #[tokio::test]
+        async fn a_block_never_imported_is_not_served() {
+            let backend = Arc::new(InMemoryBackend::new());
+            let store = Store::from_anchor_state(
+                backend.clone(),
+                create_test_state(),
+                DEFAULT_MILLISECONDS_PER_SLOT,
+            );
+            let parked = insert_block_raw(backend.as_ref(), &make_block(7, H256([0xab; 32])));
+            assert!(store.get_block(&parked).unwrap().is_some(), "the premise");
+
+            for route in ["", "/header"] {
+                let app = test_utils::test_api_router(store.clone());
+                let uri = format!("/lean/v0/blocks/0x{parked:x}{route}");
+                let response = send(app, &uri).await;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+            }
         }
 
         #[tokio::test]

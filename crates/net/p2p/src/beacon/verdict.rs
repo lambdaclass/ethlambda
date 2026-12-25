@@ -192,7 +192,9 @@ impl Validated {
             Self::PayloadAttestation(message) => {
                 gossip::payload_attestation::stateful_checks(store, message)
             }
-            Self::Operation(operation) => gossip::operations::stateful_checks(store, operation),
+            Self::Operation(operation) => {
+                gossip::operations::stateful_checks(store, operation, crate::unix_now_ms())
+            }
             Self::SyncCommitteeMessage {
                 message,
                 subnet_id,
@@ -309,8 +311,11 @@ impl Validated {
     /// real block dropped here still arrives through a child's by-root fetch
     /// or range sync. A column
     /// goes straight there only on `Accept`: the chain actor keeps a column
-    /// without checking it, so one gossip did not finish judging goes through
-    /// [`column_checks`] first. An aggregate goes on only on `Accept`, and
+    /// without checking it, so one gossip queued goes through
+    /// [`column_checks`] first. Any other is dropped, an `Overloaded` one
+    /// included, and fetched by root if its block turns out to need it: the
+    /// checks it would go to run on fewer threads than the pool that had no
+    /// room for it. An aggregate goes on only on `Accept`, and
     /// carries the attesting indices [`Self::stateful_checks`] resolved: the
     /// chain actor no longer verifies anything on this topic (see reviewer
     /// finding #1 on PR #19), so an aggregate that never got a real `Accept`
@@ -458,11 +463,13 @@ impl Validated {
                     .new_data_column_sidecars(vec![*sidecar])
                     .inspect_err(|err| warn!(%err, "Failed to forward a data column sidecar"));
             }
-            Self::Column(sidecar) => column_checks::check_and_forward(
-                server,
-                vec![*sidecar],
-                column_checks::ColumnArrival::gossip(received_at),
-            ),
+            Self::Column(sidecar) if matches!(outcome, Outcome::Queue(_)) => {
+                column_checks::check_and_forward(
+                    server,
+                    vec![*sidecar],
+                    column_checks::ColumnArrival::gossip(received_at),
+                )
+            }
             Self::Aggregate {
                 aggregate,
                 attesting_indices,
@@ -504,6 +511,7 @@ impl Validated {
                     .inspect_err(|err| warn!(%err, "Failed to report proposer preferences"));
             }
             Self::Block { .. }
+            | Self::Column(_)
             | Self::Aggregate { .. }
             | Self::Attestation { .. }
             | Self::Envelope(_)
@@ -1240,15 +1248,14 @@ fn pool_of(object: &Validated) -> &'static str {
 ///
 /// With every permit taken, the object is reported `Ignore(Overloaded)`
 /// instead of queued: queueing it would only make its verdict later than
-/// gossipsub's cache can wait for, so it never propagates unvalidated. A
-/// column still goes on, through [`column_checks`] (see
-/// [`Validated::forward`]); dropping it here would leave the actor to learn of
-/// it only through a by-root fetch, far slower than gossip. A block is
-/// dropped: its signature went unchecked, and [`Validated::forward`] keeps
-/// every such block off the chain actor. None was measured overloaded on the
-/// mainnet followers over the 24 hours before this changed. An aggregate or a
-/// subnet attestation is not forwarded on this outcome either: see
-/// [`Validated::forward`]'s own documentation for why.
+/// gossipsub's cache can wait for, so it never propagates unvalidated. It is
+/// then dropped, whatever it is, since [`Validated::forward`] would hand none
+/// of it on: nothing about it was checked. A block still arrives through a
+/// child's by-root fetch or range sync, and a column through the by-root
+/// lookup of the block that needs it. That is slower than gossip, but a column
+/// sent on to [`column_checks`] instead waits there in a queue nothing bounds,
+/// ahead of the columns this node asked for. The pool has as many permits as a
+/// block has columns, so one block's whole matrix fits in it.
 pub(crate) fn spawn_stateful_checks(
     server: &P2PServer,
     ctx: &Context<P2PServer>,
@@ -1258,10 +1265,7 @@ pub(crate) fn spawn_stateful_checks(
     let pool = pool_of(&object);
     let Ok(permit) = permits_for(server, &object).clone().try_acquire_owned() else {
         metrics::inc_validation_permit_exhausted(pool);
-        let received_at = id.received_at;
-        let outcome = Outcome::Ignore(IgnoreReason::Overloaded);
-        report(server, id, outcome);
-        object.forward(server, received_at, outcome);
+        report(server, id, Outcome::Ignore(IgnoreReason::Overloaded));
         return;
     };
     let store = server.store.clone();
@@ -1628,6 +1632,97 @@ mod tests {
         assert!(chain.aggregates.lock().unwrap().is_empty());
     }
 
+    /// A column gossip queued goes on through the chain checks, and one the
+    /// validation pool had no permit for goes nowhere: those checks have fewer
+    /// threads than the pool it did not fit in, and no deadline to drop it by.
+    #[tokio::test]
+    async fn an_overloaded_column_is_not_sent_on_to_the_chain_checks() {
+        use crate::beacon::column_checks::tests::{Forwarded, RecordingChain};
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        // Its block is unknown, so the chain checks hand it back to be parked.
+        let sidecar = |index| {
+            DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
+                index,
+                slot: 5,
+                beacon_block_root: Root::repeat_byte(9),
+                ..Default::default()
+            })
+        };
+        let forward = |server: &P2PServer, index, outcome| {
+            let object = Validated::Column(Box::new(sidecar(index)));
+            object.forward(server, Instant::now(), outcome);
+        };
+
+        let overloaded = Outcome::Ignore(IgnoreReason::Overloaded);
+        forward(&server, 0, overloaded);
+        assert_eq!(
+            server.gossip_column_checks.available_permits(),
+            crate::GOSSIP_COLUMN_CHECKS,
+            "no task holds it"
+        );
+        forward(&server, 1, Outcome::Queue(QueueReason::BlockUnknown));
+        // Every task has let go of the channel once it closes.
+        drop(server);
+        assert_eq!(
+            received.recv().await,
+            Some(Forwarded::AwaitingParent(vec![sidecar(1)]))
+        );
+        assert_eq!(received.recv().await, None);
+    }
+
+    /// With every permit taken a column is reported and dropped where it
+    /// arrives, no task spawned for it and nothing kept of it.
+    #[tokio::test]
+    async fn a_column_the_validation_pool_has_no_permit_for_is_dropped_on_arrival() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+        use spawned_concurrency::tasks::ActorStart as _;
+
+        let (mut server, mut commands) = capturing_server().await;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        // The context of another server's actor: nothing here answers to it.
+        let other = unconnected_beacon_server(Config::mainnet(), 0)
+            .await
+            .start();
+        let _taken = server
+            .gossip_validation_permits
+            .clone()
+            .acquire_many_owned(crate::GOSSIP_VALIDATION_PERMITS as u32)
+            .await
+            .expect("open");
+
+        for index in 0..8 {
+            let sidecar = DataColumnSidecar::Fulu(valid_shaped_sidecar(5, index));
+            spawn_stateful_checks(
+                &server,
+                &other.context(),
+                gossip_id(index as u8, "data_column_sidecar", Instant::now()),
+                Validated::Column(Box::new(sidecar)),
+            );
+        }
+        let ignored = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| {
+                matches!(
+                    command,
+                    crate::swarm_adapter::SwarmCommand::ReportValidation {
+                        acceptance: MessageAcceptance::Ignore,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(ignored, 8);
+        assert_eq!(
+            server.gossip_column_checks.available_permits(),
+            crate::GOSSIP_COLUMN_CHECKS
+        );
+        drop(server);
+        assert_eq!(received.recv().await, None, "nothing reached the chain");
+    }
+
     /// A block reaches the chain actor only on the outcomes that mean its
     /// signature verified: a block the validation pool had no permit for was
     /// never judged at all, so it is dropped rather than handed on.
@@ -1814,6 +1909,88 @@ mod tests {
         object.forward(&server, Instant::now(), Outcome::Accept);
 
         assert!(chain.aggregates.lock().unwrap().is_empty());
+    }
+
+    /// A subnet this node backbones is one its aggregators can be given too,
+    /// and their votes are pooled there as on any other subnet: joining for a
+    /// duty records it without subscribing again, an accepted vote on it is
+    /// pooled while the duty lasts, and the duty's end stops the pooling
+    /// without leaving the backbone's topic.
+    #[tokio::test]
+    async fn votes_on_a_backbone_subnet_are_pooled_for_its_aggregators() {
+        use crate::swarm_adapter::SwarmCommand;
+        use ethlambda_state_transition::beacon::helpers::test_state;
+
+        const BACKBONE: u64 = 5;
+        const OTHER: u64 = 9;
+
+        let (mut server, mut commands) = capturing_server().await;
+        let crate::Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.attestation_subnets = vec![BACKBONE];
+        wire.topics = crate::beacon::topics::BeaconTopics::for_fork(
+            wire.fork,
+            wire.fork_digest,
+            &[],
+            &wire.attestation_subnets,
+        );
+        let mut topic_changes = || -> Vec<(bool, u64)> {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|command| {
+                    let (joined, topic) = match command {
+                        SwarmCommand::Subscribe(topic) => (true, topic.to_string()),
+                        SwarmCommand::Unsubscribe(topic) => (false, topic.to_string()),
+                        _ => return None,
+                    };
+                    let (_, subnet) = topic
+                        .trim_end_matches("/ssz_snappy")
+                        .rsplit_once('_')
+                        .expect("a subnet topic");
+                    Some((joined, subnet.parse().expect("a subnet id")))
+                })
+                .collect()
+        };
+
+        // A vote of the first member of the first committee of a real registry.
+        let state = Arc::new(test_state::with_validators(64));
+        let slot = state.slot();
+        let mut vote = electra_attestation(slot, 0);
+        vote.data.beacon_block_root = Root::repeat_byte(0x77);
+        let committees = server
+            .store
+            .committee_cache()
+            .committees(&state, vote.data.target.epoch);
+        vote.attester_index = committees.committee(slot, 0).expect("a committee")[0];
+        server
+            .store
+            .cache_state(CacheKey::BlockState(vote.data.beacon_block_root), state);
+        let accept = |server: &P2PServer, subnet_id: u64| {
+            Validated::Attestation {
+                attestation: Box::new(vote.clone()),
+                subnet_id,
+            }
+            .forward(server, Instant::now(), Outcome::Accept);
+        };
+
+        accept(&server, BACKBONE);
+        assert!(
+            !server.store.attestation_pool().holds_vote(&vote),
+            "no aggregator needs the subnet yet"
+        );
+
+        crate::gossipsub::join_aggregator_subnets(
+            &mut server,
+            vec![(BACKBONE, 0), (OTHER, 0), (u64::MAX, 0)],
+        );
+        assert_eq!(topic_changes(), [(true, OTHER)]);
+        accept(&server, BACKBONE);
+        assert!(server.store.attestation_pool().holds_vote(&vote));
+
+        // Both duties were for slot 0, long past.
+        crate::gossipsub::leave_expired_aggregator_subnets(&mut server);
+        assert!(server.aggregator_subnets.is_empty());
+        assert_eq!(topic_changes(), [(false, OTHER)]);
     }
 
     /// A sink that keeps what p2p reported, with a switchable audience:
@@ -2163,8 +2340,9 @@ mod tests {
     /// no other operation is touched.
     #[tokio::test]
     async fn eip_8560_ignores_an_attester_slashing_accepted_after_it_applies() {
-        let config =
-            Config::mainnet().with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0);
+        let config = Config::mainnet()
+            .with_fork_epoch(ethlambda_types::beacon::fork::ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0);
         let mut server = unconnected_beacon_server(config, 0).await;
         let slashing = Validated::Operation(Box::new(BeaconOperation::AttesterSlashing(
             attester_slashing(&[3, 5]),

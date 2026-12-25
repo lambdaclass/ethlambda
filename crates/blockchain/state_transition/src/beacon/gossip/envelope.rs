@@ -2,7 +2,7 @@
 //! `SignedExecutionPayloadEnvelope`, revealing the payload its bid committed to.
 //!
 //! The rules are the specification's `validate_execution_payload_envelope_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.1, whose
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.3, whose
 //! #5821, #5770 and #5802 hold the payload to its bid, its block's post-state
 //! and its own block hash), split the way [`super::column`]'s are:
 //! [`cheap_checks`] reads only the message, the seen cache and the store's

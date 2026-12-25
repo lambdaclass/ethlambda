@@ -1,0 +1,16 @@
+# Planted bug: the restored root is let go of on the first run that finds it optimistic
+# Invariant: FC-004
+# Expect: beacon::fast_confirmation::tests::a_restored_root_is_reported_only_once_its_block_is_validated
+diff --git a/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs b/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
+--- a/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
++++ b/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
+@@ -1904,7 +1904,8 @@
+         fcr_store.confirmed_root
+     };
+     let undecided = stored && store.is_beacon_block_optimistic(root_before_restart);
+-    if root != root_before_restart && !undecided {
++    let _ = undecided;
++    if root != root_before_restart {
+         store.drop_fast_confirmation_restart_root();
+     }
+     Ok(root)

@@ -1,0 +1,15 @@
+# Planted bug: a by-root answer carries the columns of a block parked before import
+# Invariant: DA-007
+# Expect: store::tests::a_root_answer_leaves_out_the_columns_of_parked_and_refused_blocks
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -8787,7 +8787,7 @@
+             let Some(slot) = checked_block_slot_in(view.as_ref(), self.chain, &root)? else {
+                 continue;
+             };
+-            if !has_admitted_block_in(view.as_ref(), self.chain, &root)?
++            if !has_admitted_block_in(view.as_ref(), self.chain, &root)? && slot == u64::MAX
+                 || Self::read_execution_verdict(view.as_ref(), &root)?
+                     == Some(crate::beacon_api_index::ExecutionVerdict::Invalid)
+             {

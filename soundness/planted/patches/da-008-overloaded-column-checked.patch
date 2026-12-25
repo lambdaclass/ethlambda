@@ -1,0 +1,16 @@
+# Planted bug: a column gossip had no permit to judge goes on to the chain checks
+# Invariant: DA-008
+# Expect: beacon::verdict::tests::an_overloaded_column_is_not_sent_on_to_the_chain_checks
+diff --git a/crates/net/p2p/src/beacon/verdict.rs b/crates/net/p2p/src/beacon/verdict.rs
+index dac3cc3..14df717 100644
+--- a/crates/net/p2p/src/beacon/verdict.rs
++++ b/crates/net/p2p/src/beacon/verdict.rs
+@@ -461,7 +461,7 @@ impl Validated {
+                     .new_data_column_sidecars(vec![*sidecar])
+                     .inspect_err(|err| warn!(%err, "Failed to forward a data column sidecar"));
+             }
+-            Self::Column(sidecar) if matches!(outcome, Outcome::Queue(_)) => {
++            Self::Column(sidecar) => {
+                 column_checks::check_and_forward(
+                     server,
+                     vec![*sidecar],

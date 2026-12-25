@@ -1,0 +1,16 @@
+# Planted bug: a queued gloas column the full holding has no room for goes to the chain checks as any queued one
+# Invariant: DA-008
+# Expect: beacon::deferred_columns::tests::a_sidecar_the_full_holding_has_no_room_for_is_dropped
+diff --git a/crates/net/p2p/src/beacon/deferred_columns.rs b/crates/net/p2p/src/beacon/deferred_columns.rs
+index 048166b..cb27007 100644
+--- a/crates/net/p2p/src/beacon/deferred_columns.rs
++++ b/crates/net/p2p/src/beacon/deferred_columns.rs
+@@ -186,7 +186,7 @@ pub(crate) fn defer(
+     report_expired(server, now);
+     let (received_at, message_id) = (id.received_at, id.message_id.clone());
+     if let Some(id) = server.deferred_columns.hold(id, queued, &sidecar) {
+-        if server.deferred_columns.is_full() && server.deferred_columns.holds(&sidecar).is_none() {
++        if server.deferred_columns.len() > CAPACITY {
+             verdict::report(server, id, queued);
+             return None;
+         }

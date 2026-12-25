@@ -16,6 +16,9 @@
 //!   is only valid within its own slot.
 //! - The head state is read from the state cache, never rebuilt. A miss is
 //!   `IGNORE`, like the other topics' uncached states.
+//! - The signing domain comes from the fork schedule at the vote's slot, not
+//!   from the head state, which may still be in the fork before it. The slot is
+//!   the clock's own, so the fork it names has begun.
 
 use std::num::NonZeroUsize;
 
@@ -28,7 +31,7 @@ use crate::beacon::bls;
 use crate::beacon::constants::DOMAIN_PTC_ATTESTER;
 use crate::beacon::containers::gloas;
 use crate::beacon::fork_choice::Store;
-use crate::beacon::helpers::accessors::get_domain;
+use crate::beacon::helpers::accessors::get_domain_from_schedule;
 use crate::beacon::helpers::gloas::get_ptc;
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::primitives::{HashTreeRoot as _, Slot, ValidatorIndex};
@@ -142,23 +145,27 @@ fn stateful_checks_with(
     let Some(state) = store.cached_state(CacheKey::BlockState(head_root)) else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
+    // A slot the head's committee window cannot answer is not the sender's
+    // fault. Asked first: a head that far behind may not know the validator
+    // either.
+    let config = store.config();
+    let Ok(ptc) = get_ptc(&state, data.slot, &config) else {
+        return Err(Outcome::Ignore(IgnoreReason::PtcUnavailable));
+    };
     // [REJECT] The validator index is valid.
     let Ok(validator) = state.validator(validator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
     // [REJECT] The validator is a member of the payload timeliness committee.
-    // A slot the head's committee window cannot answer is not the sender's fault.
-    let Ok(ptc) = get_ptc(&state, data.slot, &store.config()) else {
-        return Err(Outcome::Ignore(IgnoreReason::PtcUnavailable));
-    };
     if !ptc.contains(&validator_index) {
         return Err(Outcome::Reject(RejectReason::NotInPtc));
     }
     // [REJECT] The signature is valid.
-    let domain = get_domain(
+    let domain = get_domain_from_schedule(
+        &config,
         &state,
         DOMAIN_PTC_ATTESTER,
-        Some(compute_epoch_at_slot(data.slot)),
+        compute_epoch_at_slot(data.slot),
     );
     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
     let validator = bls::IndexedPubkey {
@@ -197,10 +204,14 @@ mod tests {
 
     use super::*;
     use crate::beacon::config::Config;
+    use crate::beacon::containers::shared::Fork;
     use crate::beacon::containers::{SignedBeaconBlock, electra};
     use crate::beacon::fork::ForkName;
     use crate::beacon::gossip::test_support::{GENESIS_TIME, store};
-    use crate::beacon::helpers::test_state::with_validators_at;
+    use crate::beacon::helpers::misc::compute_domain;
+    use crate::beacon::helpers::test_state::{
+        sign_for, with_signing_validators_at, with_validators_at,
+    };
     use crate::beacon::preset;
     use crate::beacon::primitives::Root;
 
@@ -304,6 +315,72 @@ mod tests {
         assert_eq!(
             stateful_checks(&store, &message(slot)),
             Outcome::Ignore(IgnoreReason::PtcUnavailable)
+        );
+    }
+
+    /// A head whose committee window does not reach the vote's slot may lack
+    /// its validator too: the vote is ignored for the first, not rejected for
+    /// the second.
+    #[test]
+    fn a_vote_no_window_answers_is_ignored_even_from_an_unknown_validator() {
+        let mut store = gloas_store();
+        let slot = 10 * preset::slots_per_epoch();
+        let head = store.head().expect("head root");
+        store
+            .insert_pending_block(BLOCK_ROOT, fulu_block(slot))
+            .expect("insert the block");
+        for root in [BLOCK_ROOT, head] {
+            store
+                .insert_state(root, with_validators_at(ForkName::Gloas, 8))
+                .expect("insert the state");
+        }
+        let mut message = message(slot);
+        message.validator_index = 8;
+        assert_eq!(
+            stateful_checks(&store, &message),
+            Outcome::Ignore(IgnoreReason::PtcUnavailable)
+        );
+    }
+
+    /// A head state whose `fork` still names the version before the vote's
+    /// slot: the vote is signed under the schedule's version for its slot, and
+    /// one signed under the head's stale version is rejected.
+    #[test]
+    fn a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind() {
+        let mut store = gloas_store();
+        let config = store.config();
+        let mut state = with_signing_validators_at(ForkName::Gloas, 8);
+        *state.fork_mut() = Fork {
+            previous_version: config.electra_fork_version,
+            current_version: config.fulu_fork_version,
+            epoch: 0,
+        };
+        state.apply_pending_mutations();
+        let genesis_validators_root = state.genesis_validators_root();
+        store
+            .insert_pending_block(BLOCK_ROOT, fulu_block(5))
+            .expect("insert the block");
+        let head = store.head().expect("head root");
+        for root in [BLOCK_ROOT, head] {
+            store
+                .insert_state(root, state.clone())
+                .expect("insert the state");
+        }
+        let signed_under = |version| {
+            let mut message = message(5);
+            let domain = compute_domain(DOMAIN_PTC_ATTESTER, version, genesis_validators_root);
+            let signing_root = compute_signing_root(message.data.hash_tree_root(), domain);
+            message.signature = sign_for(0, signing_root);
+            message
+        };
+
+        assert_eq!(
+            stateful_checks(&store, &signed_under(config.gloas_fork_version)),
+            Outcome::Accept
+        );
+        assert_eq!(
+            stateful_checks(&store, &signed_under(config.fulu_fork_version)),
+            Outcome::Reject(RejectReason::BadSignature)
         );
     }
 

@@ -5,7 +5,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{Error, Store};
 use ethlambda_types::primitives::H256;
 use serde_json::json;
 
@@ -29,7 +29,7 @@ pub(crate) async fn get_block(
         Err(err) => return err.into_response(),
     };
 
-    match store.get_block(&root) {
+    match admitted(&store, &root, Store::get_block) {
         Ok(Some(block)) => json_response(block),
         Ok(None) => BlockIdError::NotFound.into_response(),
         Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -46,11 +46,25 @@ pub(crate) async fn get_block_header(
         Err(err) => return err.into_response(),
     };
 
-    match store.get_block_header(&root) {
+    match admitted(&store, &root, Store::get_block_header) {
         Ok(Some(header)) => json_response(header),
         Ok(None) => BlockIdError::NotFound.into_response(),
         Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+/// What `read` finds under `root`, or `None` for a block that was never
+/// imported: a caller chooses the root, and a block parked for its parent is
+/// stored before anything has checked it ([`Store::has_admitted_block`]).
+fn admitted<T>(
+    store: &Store,
+    root: &H256,
+    read: impl FnOnce(&Store, &H256) -> Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    if !store.has_admitted_block(root)? {
+        return Ok(None);
+    }
+    read(store, root)
 }
 
 /// Resolve a `block_id` (hex root or decimal slot) into a block root.

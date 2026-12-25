@@ -1,0 +1,16 @@
+# Planted bug: stored envelopes are read by as many blocking threads as there are answers open
+# Invariant: NET-008
+# Expect: beacon::encoding::tests::stored_envelopes_are_read_on_the_blocking_pool_a_few_at_a_time
+diff --git a/crates/net/p2p/src/beacon/encoding.rs b/crates/net/p2p/src/beacon/encoding.rs
+index 361adfb..7bfbc82 100644
+--- a/crates/net/p2p/src/beacon/encoding.rs
++++ b/crates/net/p2p/src/beacon/encoding.rs
+@@ -763,7 +763,7 @@ where
+ const MAX_STORED_ENVELOPE_READERS: usize = 8;
+ 
+ static STORED_ENVELOPE_READERS: LazyLock<Arc<Semaphore>> =
+-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_STORED_ENVELOPE_READERS)));
++    LazyLock::new(|| Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)));
+ 
+ /// The next envelope of `answer`, as `next` reads it, and the rest of the
+ /// answer: read on the blocking pool under a [`STORED_ENVELOPE_READERS`]

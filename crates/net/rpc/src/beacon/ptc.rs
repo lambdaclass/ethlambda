@@ -1032,6 +1032,9 @@ mod tests {
         let BeaconState::Gloas(inner) = &mut state else {
             unreachable!("built as gloas")
         };
+        // The fork [`gloas_config`]'s schedule gives, which votes are judged
+        // under.
+        inner.fork.current_version = gloas_config().gloas_fork_version;
         // Distinct roots per slot, so a `dependent_root` read from the wrong
         // slot shows up.
         for slot in 0..inner.block_roots.len() {

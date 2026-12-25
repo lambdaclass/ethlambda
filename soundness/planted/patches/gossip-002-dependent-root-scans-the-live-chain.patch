@@ -1,0 +1,18 @@
+# Planted bug: a dependent root is looked up by a pass over every live block
+# Invariant: GOSSIP-002
+# Expect: beacon::gossip::proposer_preferences::tests::a_dependent_root_is_judged_without_reading_the_live_blocks_before_its_slot
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs b/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/proposer_preferences.rs
+@@ -197,8 +197,9 @@
+             .cached_state(CacheKey::BlockState(head))
+             .is_some_and(|state| ancestor_at(&state, head, dependent_slot) == Some(root))
+         || store
+-            .has_live_chain_child_after(&root, dependent_slot)
+-            .unwrap_or(false)
++            .block_index()
++            .values()
++            .any(|&(slot, parent_root)| parent_root == root && slot > dependent_slot)
+ }
+ 
+ /// `ancestor_at(state, state_block_root, compute_shuffling_dependent_slot(

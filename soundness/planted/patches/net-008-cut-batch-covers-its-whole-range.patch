@@ -1,0 +1,16 @@
+# Planted bug: a block answer cut at the byte budget completes the whole range asked for, so range sync moves past the blocks left unread
+# Invariant: NET-008
+# Expect: req_resp::handlers::tests::a_beacon_batch_cut_at_the_byte_budget_ends_at_its_last_block
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index bb33687..7f41157 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1536,7 +1536,7 @@ fn last_slot_answered(end_slot: u64, blocks: impl Iterator<Item = (u64, usize)>)
+         (last.max(Some(slot)), read.saturating_add(size))
+     });
+     match last {
+-        Some(last) if read >= BLOCKS_RESPONSE_BYTE_BUDGET => last,
++        Some(last) if read >= BLOCKS_RESPONSE_BYTE_BUDGET => last.max(end_slot),
+         _ => end_slot,
+     }
+ }

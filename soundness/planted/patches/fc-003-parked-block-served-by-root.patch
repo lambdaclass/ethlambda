@@ -1,0 +1,15 @@
+# Planted bug: a by-root answer reads whatever block row a peer names, parked or refused
+# Invariant: FC-003
+# Expect: store::tests::beacon_api_index::a_by_root_answer_leaves_out_parked_and_refused_blocks
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1827,7 +1827,7 @@
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+         while let Some(root) = self.roots.pop_front() {
+-            match self.store.get_admitted_block_raw_ssz(&root) {
++            match self.store.get_signed_block_raw_ssz(&root) {
+                 Ok(Some((fork, ssz))) => return Some(Ok(StoredBlock { root, fork, ssz })),
+                 Ok(None) => continue,
+                 Err(err) => return Some(Err(err)),

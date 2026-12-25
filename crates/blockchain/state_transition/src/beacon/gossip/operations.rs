@@ -5,10 +5,11 @@
 //! (`phase0/p2p-interface.md`, modified in `deneb/p2p-interface.md` to pin the
 //! signature domain to the capella fork version), `validate_proposer_slashing_gossip`,
 //! `validate_attester_slashing_gossip` (phase0; electra changes only the
-//! `AttesterSlashing` type, and gloas ignores every one from its fork on,
-//! EIP-8560) and `validate_bls_to_execution_change_gossip`
-//! (`capella/p2p-interface.md`), as of consensus-specs v1.7.1, which is what
-//! the conformance vectors are generated from. Electra modifies the exit
+//! `AttesterSlashing` type, and fulu ignores every one from
+//! `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, EIP-8560) and
+//! `validate_bls_to_execution_change_gossip` (`capella/p2p-interface.md`), as
+//! of consensus-specs v1.7.3, which is what the conformance vectors are
+//! generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
 //! withdrawals is ignored. They apply under an electra, fulu or gloas head.
 //!
@@ -21,13 +22,22 @@
 //! rules do not run `process_*`, so they apply a block's own extra conditions
 //! only where the specification's gossip rule repeats one (an exit's pending
 //! balance); block packing filters the rest.
+//!
+//! The head can be behind the wall clock (a node catching up, or the first
+//! slots of an epoch being empty), and then two of the specification's rules
+//! would charge an honest peer for it. [`WallClock`] holds both departures: a
+//! validator the head state does not know, or not as active for long enough,
+//! is IGNOREd rather than REJECTed, and a slashing's domain is the one the
+//! head state would give once it reached the clock's epoch.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ethlambda_types::beacon::containers::capella::SignedBLSToExecutionChange;
 use ethlambda_types::beacon::containers::electra::AttesterSlashing;
-use ethlambda_types::beacon::containers::shared::{ProposerSlashing, SignedVoluntaryExit};
+use ethlambda_types::beacon::containers::shared::{
+    ProposerSlashing, SignedVoluntaryExit, Validator,
+};
 use ethlambda_types::beacon::operation::BeaconOperation;
 
 use super::{IgnoreReason, Outcome, RejectReason, is_future_epoch, slot_with_disparity};
@@ -35,21 +45,20 @@ use crate::beacon::ForkName;
 use crate::beacon::bls;
 use crate::beacon::config::Config;
 use crate::beacon::constants::{
-    BLS_WITHDRAWAL_PREFIX, DOMAIN_BEACON_PROPOSER, DOMAIN_BLS_TO_EXECUTION_CHANGE,
-    DOMAIN_VOLUNTARY_EXIT, FAR_FUTURE_EPOCH,
+    BLS_WITHDRAWAL_PREFIX, DOMAIN_BEACON_ATTESTER, DOMAIN_BEACON_PROPOSER,
+    DOMAIN_BLS_TO_EXECUTION_CHANGE, DOMAIN_VOLUNTARY_EXIT, FAR_FUTURE_EPOCH,
 };
 use crate::beacon::containers::BeaconState;
 use crate::beacon::fork_choice::Store;
 use crate::beacon::hash::hash;
-use crate::beacon::helpers::accessors::{get_current_epoch, get_domain};
-use crate::beacon::helpers::electra::{
-    get_pending_balance_to_withdraw, is_valid_indexed_attestation,
-};
+use crate::beacon::helpers::accessors::{get_current_epoch, get_domain, get_domain_from_schedule};
+use crate::beacon::helpers::attestation::attesters_signature_set;
+use crate::beacon::helpers::electra::get_pending_balance_to_withdraw;
 use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::predicates::{
     is_active_validator, is_slashable_attestation_data, is_slashable_validator,
 };
-use crate::beacon::primitives::{HashTreeRoot as _, ValidatorIndex};
+use crate::beacon::primitives::{Domain, DomainType, Epoch, HashTreeRoot as _, ValidatorIndex};
 
 /// How many threads check attester slashings' signatures.
 const ATTESTER_SLASHING_THREADS: usize = 2;
@@ -228,13 +237,13 @@ impl SeenOperations {
 
 /// Whether EIP-8560 applies to an attester slashing that arrives on its own
 /// (gossip or the Beacon API) at `now_ms`: enforcement is on and
-/// `GLOAS_FORK_EPOCH` has come ([`Store::eip_8560_applies`]).
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` has come ([`Store::eip_8560_applies`]).
 ///
-/// The clock is read as `validate_attester_slashing_gossip` reads it (gloas
-/// `p2p-interface.md`), through `not is_future_epoch(store, GLOAS_FORK_EPOCH,
-/// current_time_ms)`: with the gossip clock disparity allowance, so the rule
-/// starts that much before the fork's first slot. On a chain that is gloas from
-/// genesis that slot is genesis itself, and before it nothing is disabled.
+/// The clock is read as `validate_attester_slashing_gossip` reads it (fulu
+/// `p2p-interface.md`), through `not is_future_epoch(store,
+/// ATTESTER_SLASHINGS_DISABLED_EPOCH, current_time_ms)`: with the gossip clock disparity allowance, so the rule
+/// starts that much before the epoch's first slot. On a chain that disables them
+/// from genesis that slot is genesis itself, and before it nothing is disabled.
 ///
 /// The one reading of the clock for this rule: the topic's gossip checks
 /// ([`cheap_checks`]), the p2p actor (ahead of decompressing a message on the
@@ -292,7 +301,7 @@ pub fn cheap_checks(
         }
         BeaconOperation::AttesterSlashing(slashing) => {
             // [IGNORE] (EIP-8560) EIP-8560 does not apply at the wall clock's
-            // epoch: it is before `GLOAS_FORK_EPOCH`, or enforcement is off.
+            // epoch: it is before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or enforcement is off.
             // First, ahead of every other rule of the topic.
             if attester_slashings_disabled(store, now_ms) {
                 return Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
@@ -324,7 +333,8 @@ pub fn cheap_checks(
 }
 
 /// The remaining conditions, checked against the head state as it stands
-/// (never advanced). Runs on a blocking thread.
+/// (never advanced). Runs on a blocking thread. `now_ms` tells how far behind
+/// the clock that state is (see [`WallClock`]).
 ///
 /// `Ignore(StateUnavailable)` when there is no head state, or when it is
 /// older than electra. That is a deliberate deviation: this build serves the
@@ -336,7 +346,7 @@ pub fn cheap_checks(
 /// electra's shape (see [`BeaconOperation`]), and gloas's
 /// `is_valid_indexed_attestation` bounds the indices by
 /// `MAX_VALIDATORS_PER_SLOT` exactly as electra's container does.
-pub fn stateful_checks(store: &Store, operation: &BeaconOperation) -> Outcome {
+pub fn stateful_checks(store: &Store, operation: &BeaconOperation, now_ms: u64) -> Outcome {
     let Some((_slot, head_root)) = store.beacon_head() else {
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     };
@@ -350,25 +360,85 @@ pub fn stateful_checks(store: &Store, operation: &BeaconOperation) -> Outcome {
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     }
     let config = store.config();
+    let clock = WallClock::at(&config, now_ms);
     let verdict = match operation {
-        BeaconOperation::VoluntaryExit(op) => voluntary_exit(&state, op, &config),
-        BeaconOperation::ProposerSlashing(op) => proposer_slashing(&state, op),
+        BeaconOperation::VoluntaryExit(op) => voluntary_exit(&state, op, &config, clock),
+        BeaconOperation::ProposerSlashing(op) => proposer_slashing(&state, op, &config, clock),
         BeaconOperation::AttesterSlashing(op) => {
-            on_attester_slashing_pool(|| attester_slashing(&state, op))
+            on_attester_slashing_pool(|| attester_slashing(&state, op, &config, clock))
         }
-        BeaconOperation::BlsToExecutionChange(op) => bls_to_execution_change(&state, op, &config),
+        BeaconOperation::BlsToExecutionChange(op) => {
+            bls_to_execution_change(&state, op, &config, clock)
+        }
     };
     verdict.map_or_else(|outcome| outcome, |()| Outcome::Accept)
 }
 
 type Verdict = Result<(), Outcome>;
 
-fn voluntary_exit(state: &BeaconState, signed: &SignedVoluntaryExit, config: &Config) -> Verdict {
+/// The wall clock's epoch, with the gossip clock disparity allowance, which
+/// the head state may not have reached. Epoch 0 before genesis, which no state
+/// is behind.
+#[derive(Clone, Copy)]
+struct WallClock {
+    epoch: Epoch,
+}
+
+impl WallClock {
+    fn at(config: &Config, now_ms: u64) -> Self {
+        Self {
+            epoch: slot_with_disparity(config, now_ms).map_or(0, compute_epoch_at_slot),
+        }
+    }
+
+    /// The verdict on a rule `state` breaks only by not having come far enough:
+    /// a validator deposited or activated since is unknown, or too recently
+    /// active, to it. The specification's REJECT, for `reason`, once `state` is
+    /// at the clock's epoch. Before that, an IGNORE: the sender may be right,
+    /// and gossipsub's penalty for invalid messages grows with their square.
+    fn unless_behind(self, state: &BeaconState, reason: RejectReason) -> Outcome {
+        if get_current_epoch(state) < self.epoch {
+            return Outcome::Ignore(IgnoreReason::StateUnavailable);
+        }
+        Outcome::Reject(reason)
+    }
+
+    /// `get_domain(state, domain_type, epoch)`, with `state.fork` as it will
+    /// read once `state` reaches the clock's epoch.
+    ///
+    /// Past a fork's first slot the head is still in the fork before it until a
+    /// block of the new one is imported, and its own `fork` names the old
+    /// version for every epoch since. A message's epoch past the clock's gets
+    /// the clock's version, as `get_domain` gives the state's current one: a
+    /// slashable header may name any slot, and its signature is not bound to a
+    /// fork still to come.
+    fn domain(
+        self,
+        config: &Config,
+        state: &BeaconState,
+        domain_type: DomainType,
+        epoch: Epoch,
+    ) -> Domain {
+        let reached = epoch.min(self.epoch);
+        if reached > get_current_epoch(state) {
+            get_domain_from_schedule(config, state, domain_type, reached)
+        } else {
+            get_domain(state, domain_type, Some(epoch))
+        }
+    }
+}
+
+fn voluntary_exit(
+    state: &BeaconState,
+    signed: &SignedVoluntaryExit,
+    config: &Config,
+    clock: WallClock,
+) -> Verdict {
     let exit = &signed.message;
     // [REJECT] The validator index is valid.
     let validator = state
         .validator(exit.validator_index)
-        .map_err(|_| Outcome::Reject(RejectReason::UnknownValidator))?;
+        .map_err(|_| clock.unless_behind(state, RejectReason::UnknownValidator))?;
     let current_epoch = get_current_epoch(state);
     // [IGNORE] The validator has not already initiated its exit.
     if validator.exit_epoch != FAR_FUTURE_EPOCH {
@@ -381,7 +451,8 @@ fn voluntary_exit(state: &BeaconState, signed: &SignedVoluntaryExit, config: &Co
                 .activation_epoch
                 .saturating_add(config.shard_committee_period)
     {
-        return Err(Outcome::Reject(RejectReason::InvalidOperation));
+        // Its exit has not begun, so only the epoch can be what is missing.
+        return Err(clock.unless_behind(state, RejectReason::InvalidOperation));
     }
     // [New in Electra:EIP7251] [IGNORE] The validator has no pending partial
     // withdrawals (consensus-specs #5764): `process_voluntary_exit` would
@@ -409,15 +480,24 @@ fn voluntary_exit(state: &BeaconState, signed: &SignedVoluntaryExit, config: &Co
     Ok(())
 }
 
-fn proposer_slashing(state: &BeaconState, slashing: &ProposerSlashing) -> Verdict {
+fn proposer_slashing(
+    state: &BeaconState,
+    slashing: &ProposerSlashing,
+    config: &Config,
+    clock: WallClock,
+) -> Verdict {
     let proposer_index = slashing.signed_header_1.message.proposer_index;
     // [REJECT] The proposer index is valid.
     let proposer = state
         .validator(proposer_index)
-        .map_err(|_| Outcome::Reject(RejectReason::UnknownValidator))?;
+        .map_err(|_| clock.unless_behind(state, RejectReason::UnknownValidator))?;
     // [REJECT] The proposer is slashable.
     if !is_slashable_validator(proposer, get_current_epoch(state)) {
-        return Err(Outcome::Reject(RejectReason::InvalidOperation));
+        return Err(if not_yet_active(proposer, state) {
+            clock.unless_behind(state, RejectReason::InvalidOperation)
+        } else {
+            Outcome::Reject(RejectReason::InvalidOperation)
+        });
     }
     let proposer = bls::IndexedPubkey {
         index: proposer_index,
@@ -426,11 +506,8 @@ fn proposer_slashing(state: &BeaconState, slashing: &ProposerSlashing) -> Verdic
     // [REJECT] Both signatures are valid.
     for signed_header in [&slashing.signed_header_1, &slashing.signed_header_2] {
         let header = &signed_header.message;
-        let domain = get_domain(
-            state,
-            DOMAIN_BEACON_PROPOSER,
-            Some(compute_epoch_at_slot(header.slot)),
-        );
+        let epoch = compute_epoch_at_slot(header.slot);
+        let domain = clock.domain(config, state, DOMAIN_BEACON_PROPOSER, epoch);
         let signing_root = compute_signing_root(header.hash_tree_root(), domain);
         if !bls::verify(&proposer, signing_root, &signed_header.signature) {
             return Err(Outcome::Reject(RejectReason::BadSignature));
@@ -439,11 +516,23 @@ fn proposer_slashing(state: &BeaconState, slashing: &ProposerSlashing) -> Verdic
     Ok(())
 }
 
-fn attester_slashing(state: &BeaconState, slashing: &AttesterSlashing) -> Verdict {
+/// Whether `validator` is one `state` has not come far enough to find active,
+/// rather than one it knows to be slashed or gone.
+fn not_yet_active(validator: &Validator, state: &BeaconState) -> bool {
+    !validator.slashed && get_current_epoch(state) < validator.activation_epoch
+}
+
+fn attester_slashing(
+    state: &BeaconState,
+    slashing: &AttesterSlashing,
+    config: &Config,
+    clock: WallClock,
+) -> Verdict {
     // The order differs from the specification's, which interleaves each
     // attestation's checks with its signature check: every condition here is a
-    // REJECT, so running the cheap ones first cannot change a verdict, and a
-    // forged slashing is rejected before any pairing work.
+    // REJECT (or, on a state behind the clock, an IGNORE that holds whatever
+    // the signatures say), so running the cheap ones first cannot turn an
+    // ACCEPT, and a forged slashing is refused before any pairing work.
     let attestations = [&slashing.attestation_1, &slashing.attestation_2];
     let validator_count = state.validator_count() as u64;
     // [REJECT] Every index is a validator.
@@ -453,7 +542,7 @@ fn attester_slashing(state: &BeaconState, slashing: &AttesterSlashing) -> Verdic
             .iter()
             .any(|index| *index >= validator_count)
     }) {
-        return Err(Outcome::Reject(RejectReason::UnknownValidator));
+        return Err(clock.unless_behind(state, RejectReason::UnknownValidator));
     }
     // [REJECT] Each indexed attestation is non-empty, sorted and unique.
     if attestations.iter().any(|attestation| {
@@ -464,19 +553,33 @@ fn attester_slashing(state: &BeaconState, slashing: &AttesterSlashing) -> Verdic
     }
     // [REJECT] At least one overlapping validator is slashable.
     let current_epoch = get_current_epoch(state);
-    let any_slashable = slashed_indices(slashing).into_iter().any(|index| {
-        state
-            .validator(index)
-            .is_ok_and(|validator| is_slashable_validator(validator, current_epoch))
-    });
-    if !any_slashable {
-        return Err(Outcome::Reject(RejectReason::InvalidOperation));
+    let overlap = slashed_indices(slashing);
+    let any = |holds: &dyn Fn(&Validator) -> bool| {
+        overlap
+            .iter()
+            .any(|index| state.validator(*index).is_ok_and(holds))
+    };
+    if !any(&|validator| is_slashable_validator(validator, current_epoch)) {
+        return Err(if any(&|validator| not_yet_active(validator, state)) {
+            clock.unless_behind(state, RejectReason::InvalidOperation)
+        } else {
+            Outcome::Reject(RejectReason::InvalidOperation)
+        });
     }
-    // [REJECT] Both aggregate signatures verify.
-    if !attestations
-        .iter()
-        .all(|attestation| is_valid_indexed_attestation(state, attestation))
-    {
+    // [REJECT] Both aggregate signatures verify: `is_valid_indexed_attestation`,
+    // under the clock's domain.
+    if !attestations.iter().all(|attestation| {
+        let data = &attestation.data;
+        let domain = clock.domain(config, state, DOMAIN_BEACON_ATTESTER, data.target.epoch);
+        attesters_signature_set(
+            state,
+            &attestation.attesting_indices,
+            data,
+            &attestation.signature,
+            Some(domain),
+        )
+        .is_some_and(|set| set.verify())
+    }) {
         return Err(Outcome::Reject(RejectReason::InvalidOperation));
     }
     Ok(())
@@ -486,12 +589,13 @@ fn bls_to_execution_change(
     state: &BeaconState,
     signed: &SignedBLSToExecutionChange,
     config: &Config,
+    clock: WallClock,
 ) -> Verdict {
     let change = &signed.message;
     // [REJECT] The validator index is valid.
     let validator = state
         .validator(change.validator_index)
-        .map_err(|_| Outcome::Reject(RejectReason::UnknownValidator))?;
+        .map_err(|_| clock.unless_behind(state, RejectReason::UnknownValidator))?;
     let credentials = &validator.withdrawal_credentials.0;
     // [REJECT] The validator still has BLS withdrawal credentials, for the
     // change's pubkey.
@@ -524,7 +628,7 @@ pub fn validate(
     if let Err(outcome) = cheap_checks(seen, store, operation, now_ms) {
         return outcome;
     }
-    stateful_checks(store, operation)
+    stateful_checks(store, operation, now_ms)
 }
 
 #[cfg(test)]
@@ -565,7 +669,14 @@ mod tests {
 
     /// A store whose head is a block with `state` as its post-state.
     fn store_with_head(state: crate::beacon::containers::BeaconState) -> Store {
-        let mut store = store(0);
+        store_with_head_on(store(0), state)
+    }
+
+    /// [`store_with_head`], over a store of the caller's own.
+    fn store_with_head_on(
+        mut store: Store,
+        state: crate::beacon::containers::BeaconState,
+    ) -> Store {
         store
             .insert_pending_block(
                 Root::ZERO,
@@ -671,8 +782,9 @@ mod tests {
         }
 
         let (verdict_tx, verdict_rx) = mpsc::channel();
+        let now = slot_start_ms(&store, 0);
         std::thread::spawn(move || {
-            let _ = verdict_tx.send(stateful_checks(&store, &slashing));
+            let _ = verdict_tx.send(stateful_checks(&store, &slashing, now));
         });
         let verdict = verdict_rx
             .recv_timeout(Duration::from_secs(10))
@@ -721,33 +833,35 @@ mod tests {
         assert!(seen.new_indices(&exit_for(3)).is_empty());
     }
 
-    /// A store fulu from genesis and gloas from epoch 2, so a clock reading
-    /// can be put on either side of `GLOAS_FORK_EPOCH`.
-    fn gloas_at_epoch_2() -> Store {
+    /// A store fulu from genesis, with attester slashings disabled from epoch
+    /// 2 and gloas only later, so a clock reading can be put on either side of
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`.
+    fn disabled_at_epoch_2() -> Store {
         crate::beacon::gossip::test_support::store_with_config(
             0,
             crate::beacon::config::Config::mainnet()
                 .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 2),
+                .with_fork_epoch(ForkName::Gloas, 4)
+                .with_attester_slashings_disabled_epoch(2),
         )
     }
 
-    /// From `GLOAS_FORK_EPOCH`, EIP-8560 ignores an attester slashing ahead
+    /// From `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 ignores an attester slashing ahead
     /// of every other rule of the topic: one whose every validator was seen
     /// slashed, which `AlreadySeen` would answer, and one whose data is no
     /// double or surround vote, which `InvalidOperation` would reject.
     #[test]
     fn eip_8560_ignores_an_attester_slashing_before_every_other_rule() {
-        let store = gloas_at_epoch_2();
+        let store = disabled_at_epoch_2();
         assert!(store.enforce_eip_8560(), "on by default");
-        let at_gloas = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        let at_epoch_2 = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
         let disabled = Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
 
         let mut seen = SeenOperations::default();
         let seen_slashing = slashing_over(&[1, 2], &[1, 2]);
         assert!(seen.record(&seen_slashing));
         assert_eq!(
-            cheap_checks(&seen, &store, &seen_slashing, at_gloas),
+            cheap_checks(&seen, &store, &seen_slashing, at_epoch_2),
             disabled
         );
 
@@ -755,26 +869,29 @@ mod tests {
         let not_slashable = slashing_over(&[3], &[3]);
         let fresh = SeenOperations::default();
         assert_eq!(
-            cheap_checks(&fresh, &store, &not_slashable, at_gloas),
+            cheap_checks(&fresh, &store, &not_slashable, at_epoch_2),
             disabled
         );
-        assert!(attester_slashings_disabled(&store, at_gloas));
+        assert!(attester_slashings_disabled(&store, at_epoch_2));
         assert_eq!(
             IgnoreReason::AttesterSlashingsDisabled.label(),
             "attester_slashings_disabled"
         );
 
         // Every other operation is unchanged.
-        assert_eq!(cheap_checks(&fresh, &store, &exit_for(3), at_gloas), Ok(()));
+        assert_eq!(
+            cheap_checks(&fresh, &store, &exit_for(3), at_epoch_2),
+            Ok(())
+        );
     }
 
-    /// Before `GLOAS_FORK_EPOCH` the topic's own rules answer, as ever, up to
+    /// Before `ATTESTER_SLASHINGS_DISABLED_EPOCH` the topic's own rules answer, as ever, up to
     /// the last millisecond the gossip clock disparity allowance leaves out.
     #[test]
     fn eip_8560_leaves_an_attester_slashing_before_the_fork_to_its_rules() {
-        let store = gloas_at_epoch_2();
-        let gloas_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
-        let before = gloas_start - DISPARITY - 1;
+        let store = disabled_at_epoch_2();
+        let epoch_2_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        let before = epoch_2_start - DISPARITY - 1;
         assert!(!attester_slashings_disabled(&store, before));
 
         let mut seen = SeenOperations::default();
@@ -796,16 +913,16 @@ mod tests {
     }
 
     /// The rule starts at the first clock reading the gossip clock disparity
-    /// allowance places in `GLOAS_FORK_EPOCH`, as `is_future_epoch` does.
+    /// allowance places in `ATTESTER_SLASHINGS_DISABLED_EPOCH`, as `is_future_epoch` does.
     #[test]
     fn eip_8560_starts_a_clock_disparity_before_the_fork() {
-        let mut store = gloas_at_epoch_2();
-        let gloas_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        let mut store = disabled_at_epoch_2();
+        let epoch_2_start = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
         for (now_ms, disabled) in [
-            (gloas_start - DISPARITY - 1, false),
-            (gloas_start - DISPARITY, true),
-            (gloas_start - 1, true),
-            (gloas_start, true),
+            (epoch_2_start - DISPARITY - 1, false),
+            (epoch_2_start - DISPARITY, true),
+            (epoch_2_start - 1, true),
+            (epoch_2_start, true),
             (u64::MAX, true),
         ] {
             assert_eq!(
@@ -821,12 +938,12 @@ mod tests {
         }
 
         store.set_enforce_eip_8560(false);
-        for now_ms in [gloas_start - DISPARITY, gloas_start, u64::MAX] {
+        for now_ms in [epoch_2_start - DISPARITY, epoch_2_start, u64::MAX] {
             assert!(!attester_slashings_disabled(&store, now_ms), "{now_ms}");
         }
     }
 
-    /// On a chain that is gloas from genesis every epoch is still in the
+    /// On a chain that disables them from genesis every epoch is still in the
     /// future until the allowance reaches genesis, so the rule does not apply
     /// before that.
     #[test]
@@ -835,7 +952,8 @@ mod tests {
             0,
             crate::beacon::config::Config::mainnet()
                 .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 0),
+                .with_fork_epoch(ForkName::Gloas, 0)
+                .with_attester_slashings_disabled_epoch(0),
         );
         let genesis = slot_start_ms(&store, 0);
         assert!(!attester_slashings_disabled(&store, 0));
@@ -851,19 +969,19 @@ mod tests {
     }
 
     /// With enforcement off, the topic's own rules answer at
-    /// `GLOAS_FORK_EPOCH` too.
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` too.
     #[test]
     fn eip_8560_disabled_leaves_an_attester_slashing_to_its_rules() {
-        let mut store = gloas_at_epoch_2();
+        let mut store = disabled_at_epoch_2();
         store.set_enforce_eip_8560(false);
-        let at_gloas = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
-        assert!(!attester_slashings_disabled(&store, at_gloas));
+        let at_epoch_2 = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        assert!(!attester_slashings_disabled(&store, at_epoch_2));
         assert_eq!(
             cheap_checks(
                 &SeenOperations::default(),
                 &store,
                 &slashing_over(&[3], &[3]),
-                at_gloas
+                at_epoch_2
             ),
             Err(Outcome::Reject(RejectReason::InvalidOperation))
         );
@@ -908,17 +1026,282 @@ mod tests {
     fn no_head_state_is_ignored() {
         let store = store(0);
         assert_eq!(
-            stateful_checks(&store, &exit_for(0)),
+            stateful_checks(&store, &exit_for(0), slot_start_ms(&store, 0)),
             Outcome::Ignore(IgnoreReason::StateUnavailable)
         );
     }
 
     #[test]
     fn an_exit_for_an_unknown_validator_is_rejected() {
-        let store = store_with_head(fulu_parent(0));
+        let state = fulu_parent(0);
+        let at_head = state.slot();
+        let store = store_with_head(state);
         assert_eq!(
-            stateful_checks(&store, &exit_for(1_000)),
+            stateful_checks(&store, &exit_for(1_000), slot_start_ms(&store, at_head)),
             Outcome::Reject(RejectReason::UnknownValidator)
+        );
+    }
+
+    /// Electra from genesis and fulu from epoch 2, under a head still in
+    /// electra's last epoch, with `edit` applied to its post-state.
+    fn electra_head_before_fulu(
+        edit: impl FnOnce(&mut crate::beacon::containers::BeaconState),
+    ) -> Store {
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Electra, 0)
+            .with_fork_epoch(ForkName::Fulu, 2);
+        let mut state =
+            crate::beacon::helpers::test_state::with_signing_validators_at(ForkName::Electra, 8);
+        *state.fork_mut() = shared::Fork {
+            previous_version: config.deneb_fork_version,
+            current_version: config.electra_fork_version,
+            epoch: 0,
+        };
+        assert_eq!(get_current_epoch(&state), 1);
+        edit(&mut state);
+        state.apply_pending_mutations();
+        store_with_head_on(
+            crate::beacon::gossip::test_support::store_with_config(0, config),
+            state,
+        )
+    }
+
+    /// The first slot of `epoch`, and the clock at its start.
+    fn epoch_start(store: &Store, epoch: Epoch) -> (u64, u64) {
+        let slot = epoch * crate::beacon::preset::slots_per_epoch();
+        (slot, slot_start_ms(store, slot))
+    }
+
+    /// Validator `proposer`'s two headers for `slot`, signed under `version`.
+    fn double_proposal(proposer: ValidatorIndex, slot: u64, version: [u8; 4]) -> BeaconOperation {
+        let signed = |body_root: u8| {
+            let message = shared::BeaconBlockHeader {
+                slot,
+                proposer_index: proposer,
+                body_root: Root::repeat_byte(body_root),
+                ..Default::default()
+            };
+            let domain = compute_domain(DOMAIN_BEACON_PROPOSER, version, Root::ZERO);
+            let signing_root = compute_signing_root(message.hash_tree_root(), domain);
+            shared::SignedBeaconBlockHeader {
+                message,
+                signature: sign_for(proposer as usize, signing_root),
+            }
+        };
+        BeaconOperation::ProposerSlashing(shared::ProposerSlashing {
+            signed_header_1: signed(1),
+            signed_header_2: signed(2),
+        })
+    }
+
+    /// Validator `attester`'s two votes for the target `epoch`, signed under
+    /// `version`.
+    fn double_vote(attester: ValidatorIndex, epoch: Epoch, version: [u8; 4]) -> BeaconOperation {
+        let signed = |target_root: u8| {
+            let data = shared::AttestationData {
+                target: shared::Checkpoint {
+                    epoch,
+                    root: Root::repeat_byte(target_root),
+                },
+                ..Default::default()
+            };
+            let domain = compute_domain(DOMAIN_BEACON_ATTESTER, version, Root::ZERO);
+            let signing_root = compute_signing_root(data.hash_tree_root(), domain);
+            electra::IndexedAttestation {
+                attesting_indices: vec![attester].try_into().unwrap(),
+                data,
+                signature: sign_for(attester as usize, signing_root),
+            }
+        };
+        BeaconOperation::AttesterSlashing(electra::AttesterSlashing {
+            attestation_1: signed(1),
+            attestation_2: signed(2),
+        })
+    }
+
+    /// Fulu has begun and none of its blocks is imported, so the head state
+    /// still names electra's version as current. A slashing over fulu's first
+    /// slots is signed under fulu's, and so is what a block packs once the
+    /// head crosses: accepted. The same one signed under electra's is not.
+    #[test]
+    fn a_slashing_is_judged_under_the_new_fork_before_the_head_reaches_it() {
+        let store = electra_head_before_fulu(|_| {});
+        let config = store.config();
+        let (slot, now) = epoch_start(&store, 2);
+        let (fulu, electra) = (config.fulu_fork_version, config.electra_fork_version);
+        assert_ne!(fulu, electra);
+        let verdict = |operation| stateful_checks(&store, &operation, now);
+
+        assert_eq!(verdict(double_proposal(3, slot, fulu)), Outcome::Accept);
+        assert_eq!(
+            verdict(double_proposal(3, slot, electra)),
+            Outcome::Reject(RejectReason::BadSignature)
+        );
+        assert_eq!(verdict(double_vote(3, 2, fulu)), Outcome::Accept);
+        assert_eq!(
+            verdict(double_vote(3, 2, electra)),
+            Outcome::Reject(RejectReason::InvalidOperation)
+        );
+        // The head's own epoch is electra's either way.
+        let (at_head, _) = epoch_start(&store, 1);
+        assert_eq!(
+            verdict(double_proposal(3, at_head, electra)),
+            Outcome::Accept
+        );
+        assert_eq!(verdict(double_vote(3, 1, electra)), Outcome::Accept);
+    }
+
+    /// A slashable header or vote may name any slot, one of a fork still to
+    /// come included, and `get_domain` gives those the state's current version.
+    /// The schedule's would refuse, and charge a peer for, a slashing every
+    /// other client takes.
+    #[test]
+    fn a_slashing_over_a_fork_still_to_come_is_judged_under_the_current_one() {
+        let store = electra_head_before_fulu(|_| {});
+        let config = store.config();
+        let (at_fulu, _) = epoch_start(&store, 2);
+        let (_, now) = epoch_start(&store, 1);
+        let (fulu, electra) = (config.fulu_fork_version, config.electra_fork_version);
+        let verdict = |operation| stateful_checks(&store, &operation, now);
+
+        assert_eq!(
+            verdict(double_proposal(3, at_fulu, electra)),
+            Outcome::Accept
+        );
+        assert_eq!(verdict(double_vote(3, 2, electra)), Outcome::Accept);
+        assert_eq!(
+            verdict(double_proposal(3, at_fulu, fulu)),
+            Outcome::Reject(RejectReason::BadSignature)
+        );
+        assert_eq!(
+            verdict(double_vote(3, 2, fulu)),
+            Outcome::Reject(RejectReason::InvalidOperation)
+        );
+    }
+
+    /// What a head behind the clock cannot answer for is not held against the
+    /// sender: a validator deposited or activated since is unknown to it, or
+    /// not active yet, or not for long enough. Each is the specification's
+    /// REJECT once the head is at the clock's epoch.
+    #[test]
+    fn a_validator_newer_than_a_lagging_head_is_ignored_and_rejected_at_the_head() {
+        const NEW: ValidatorIndex = 5;
+        const UNKNOWN: ValidatorIndex = 1_000;
+        let store = electra_head_before_fulu(|state| {
+            state
+                .validator_mut(NEW)
+                .expect("in the registry")
+                .activation_epoch = 2;
+        });
+        let (head_slot, at_head) = epoch_start(&store, 1);
+        let (_, ahead) = epoch_start(&store, 2);
+        let version = [0; 4];
+        let change = BeaconOperation::BlsToExecutionChange(capella::SignedBLSToExecutionChange {
+            message: capella::BLSToExecutionChange {
+                validator_index: UNKNOWN,
+                from_bls_pubkey: Default::default(),
+                to_execution_address: Default::default(),
+            },
+            signature: BlsSignature::default(),
+        });
+
+        for (case, operation, reason) in [
+            (
+                "exit, unknown",
+                exit_for(UNKNOWN),
+                RejectReason::UnknownValidator,
+            ),
+            (
+                "exit, not active yet",
+                exit_for(NEW),
+                RejectReason::InvalidOperation,
+            ),
+            (
+                "exit, active for too short",
+                exit_for(0),
+                RejectReason::InvalidOperation,
+            ),
+            (
+                "proposer slashing, unknown",
+                double_proposal(UNKNOWN, head_slot, version),
+                RejectReason::UnknownValidator,
+            ),
+            (
+                "proposer slashing, not active yet",
+                double_proposal(NEW, head_slot, version),
+                RejectReason::InvalidOperation,
+            ),
+            (
+                "attester slashing, unknown",
+                double_vote(UNKNOWN, 1, version),
+                RejectReason::UnknownValidator,
+            ),
+            (
+                "attester slashing, not active yet",
+                double_vote(NEW, 1, version),
+                RejectReason::InvalidOperation,
+            ),
+            (
+                "credential change, unknown",
+                change,
+                RejectReason::UnknownValidator,
+            ),
+        ] {
+            assert_eq!(
+                stateful_checks(&store, &operation, ahead),
+                Outcome::Ignore(IgnoreReason::StateUnavailable),
+                "{case}: the head is an epoch behind"
+            );
+            // The last reading of the clock, disparity allowance included,
+            // that is still in the head's epoch.
+            for now in [at_head, ahead - DISPARITY - 1] {
+                assert_eq!(
+                    stateful_checks(&store, &operation, now),
+                    Outcome::Reject(reason),
+                    "{case}: the head is at the clock's epoch"
+                );
+            }
+        }
+    }
+
+    /// A lagging head still rejects what no later state could accept: a
+    /// validator already slashed, a signature by another key, and credentials
+    /// the change's key does not match.
+    #[test]
+    fn a_lagging_head_still_rejects_what_no_later_state_accepts() {
+        let store = electra_head_before_fulu(|state| {
+            state.validator_mut(4).expect("in the registry").slashed = true;
+        });
+        let electra = store.config().electra_fork_version;
+        let (head_slot, _) = epoch_start(&store, 1);
+        let (_, ahead) = epoch_start(&store, 2);
+        let verdict = |operation| stateful_checks(&store, &operation, ahead);
+
+        for slashed in [
+            double_proposal(4, head_slot, electra),
+            double_vote(4, 1, electra),
+        ] {
+            assert_eq!(
+                verdict(slashed),
+                Outcome::Reject(RejectReason::InvalidOperation)
+            );
+        }
+        let mut forged = double_proposal(3, head_slot, electra);
+        if let BeaconOperation::ProposerSlashing(slashing) = &mut forged {
+            slashing.signed_header_2.signature = slashing.signed_header_1.signature;
+        }
+        assert_eq!(verdict(forged), Outcome::Reject(RejectReason::BadSignature));
+        let change = BeaconOperation::BlsToExecutionChange(capella::SignedBLSToExecutionChange {
+            message: capella::BLSToExecutionChange {
+                validator_index: 3,
+                from_bls_pubkey: Default::default(),
+                to_execution_address: Default::default(),
+            },
+            signature: BlsSignature::default(),
+        });
+        assert_eq!(
+            verdict(change),
+            Outcome::Reject(RejectReason::InvalidOperation)
         );
     }
 
@@ -953,11 +1336,13 @@ mod tests {
         let signing_root =
             crate::beacon::helpers::misc::compute_signing_root(message.hash_tree_root(), domain);
         state.apply_pending_mutations();
+        let at_head = state.slot();
         let store = store_with_head(state);
+        let now = slot_start_ms(&store, at_head);
         let exit = BeaconOperation::VoluntaryExit(shared::SignedVoluntaryExit {
             message,
             signature: sign_for(2, signing_root),
         });
-        stateful_checks(&store, &exit)
+        stateful_checks(&store, &exit, now)
     }
 }

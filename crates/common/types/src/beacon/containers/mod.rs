@@ -2073,7 +2073,7 @@ impl SignedBeaconBlock {
     }
 
     /// Whether this block's body carries any attester slashing: what EIP-8560
-    /// forbids in a block from `GLOAS_FORK_EPOCH` on.
+    /// forbids in a block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on.
     ///
     /// Every fork's body has the list, so each arm reads it; a lean block has
     /// no beacon body to ask.
@@ -2193,6 +2193,11 @@ impl SignedBeaconBlock {
     /// so refusing here would make decoding a block and re-encoding it panic.
     pub fn to_ssz(&self) -> Vec<u8> {
         dispatch_block_including_lean!(self, |block| block.to_ssz())
+    }
+
+    /// The length of [`Self::to_ssz`]'s output, without encoding it.
+    pub fn encoded_len(&self) -> usize {
+        dispatch_block_including_lean!(self, |block| block.encoded_len())
     }
 
     /// The merkle root of the unsigned `message`, which is what the proposer's

@@ -1,0 +1,16 @@
+# Planted bug: a build id is collected though the execution client called the head SYNCING or INVALID
+# Invariant: API-010
+# Expect: a_build_id_counts_only_on_a_valid_head
+diff --git a/crates/net/engine/src/types.rs b/crates/net/engine/src/types.rs
+index f9a0ca3..b95de87 100644
+--- a/crates/net/engine/src/types.rs
++++ b/crates/net/engine/src/types.rs
+@@ -86,7 +86,7 @@ impl ForkchoiceUpdatedResponse {
+     /// (`optimistic-sync.md`).
+     pub(crate) fn started_build(self) -> (PayloadStatusV1, Option<crate::building::PayloadId>) {
+         let valid = self.payload_status.status == PayloadStatusValue::Valid;
+-        (self.payload_status, self.payload_id.filter(|_| valid))
++        (self.payload_status, self.payload_id.filter(|_| valid || true))
+     }
+ }
+ 

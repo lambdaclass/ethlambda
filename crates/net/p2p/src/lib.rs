@@ -74,6 +74,7 @@ use ethlambda_storage::{Chain, Store};
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
 use ethlambda_types::beacon::preset::{MAX_VALIDATORS_PER_COMMITTEE, slots_per_epoch};
 use ethlambda_types::beacon::primitives::ForkDigest;
+use ethlambda_types::block::SignedBlock;
 use ethlambda_types::enr::EnrForkId;
 use ethlambda_types::primitives::H256;
 use ethlambda_types::time::unix_now_ms;
@@ -287,6 +288,17 @@ const GOSSIP_VALIDATION_PERMITS: usize = 128;
 /// arriving with none free waits for one, in arrival order. Revisit with data,
 /// as for gossip.
 const COLUMN_CHECK_PERMITS: usize = 16;
+
+/// How many gossiped data column sidecars may be in their chain checks, or
+/// waiting for one of the [`COLUMN_CHECK_PERMITS`] to start them, at once.
+///
+/// Those permits are shared with the columns and envelopes this node asked
+/// for, and whatever waits for one keeps its sidecars in memory, so what
+/// strangers can put in that queue has a limit of its own: four blocks' worth
+/// of columns, as many as [`beacon::deferred_columns`] holds. Past it a
+/// gossiped sidecar is dropped, and fetched by root if its block needs it.
+pub(crate) const GOSSIP_COLUMN_CHECKS: usize =
+    4 * ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS;
 
 /// How many beacon by-root answers may be hashed on blocking threads at once
 /// (`check_beacon_by_root_answer`). Each answer is up to
@@ -1532,12 +1544,15 @@ fn build_swarm_with_filter(
     };
 
     let validate_messages = matches!(wire, WireConfig::Beacon(_));
-    let mut gossipsub = Gossipsub::new_with_subscription_filter(
+    let gossipsub = Gossipsub::new_with_subscription_filter(
         MessageAuthenticity::Anonymous,
         gossipsub_config(seen_ttl, validate_messages),
         subscription_filter.clone(),
     )
     .expect("failed to initiate behaviour");
+    let (mut gossipsub, gossip_bytes) = gossipsub::byte_metrics::instrument(gossipsub);
+    // A process has one swarm, except in tests, where the first is served.
+    let _ = ethlambda_metrics::register(Box::new(gossip_bytes));
     // Beacon only: the parameters are sized from the beacon chain's topics
     // and message rates, and lean has no set of its own. Without a verdict
     // on each message (lean's are auto-accepted) the invalid-message term
@@ -1931,6 +1946,7 @@ impl P2P {
             )),
             sync_validation_permits: Arc::new(tokio::sync::Semaphore::new(SYNC_VALIDATION_PERMITS)),
             column_check_permits: Arc::new(tokio::sync::Semaphore::new(COLUMN_CHECK_PERMITS)),
+            gossip_column_checks: Arc::new(tokio::sync::Semaphore::new(GOSSIP_COLUMN_CHECKS)),
             by_root_check_permits: Arc::new(tokio::sync::Semaphore::new(BY_ROOT_CHECK_PERMITS)),
             attestation_validation_permits: Arc::new(tokio::sync::Semaphore::new(
                 ATTESTATION_VALIDATION_PERMITS,
@@ -2216,6 +2232,9 @@ pub struct P2PServer {
     pub(crate) gossip_validation_permits: Arc<tokio::sync::Semaphore>,
     /// Permits for data column chain checks in flight on blocking threads.
     pub(crate) column_check_permits: Arc<tokio::sync::Semaphore>,
+    /// Places for gossiped sidecars in the queue for
+    /// [`Self::column_check_permits`]; see [`GOSSIP_COLUMN_CHECKS`].
+    pub(crate) gossip_column_checks: Arc<tokio::sync::Semaphore>,
     /// Permits for beacon by-root answers being hashed on blocking threads;
     /// see [`BY_ROOT_CHECK_PERMITS`].
     pub(crate) by_root_check_permits: Arc<tokio::sync::Semaphore>,
@@ -2260,8 +2279,9 @@ pub struct P2PServer {
 
     /// The attestation subnets joined for a validator client's aggregators,
     /// each with the last slot it is needed for. Short-lived by design: never
-    /// advertised in `attnets`, and left once the slot has passed. The
-    /// backbone subnets are separate and never left.
+    /// advertised in `attnets`, and left once the slot has passed. Votes on the
+    /// subnets here are pooled for those aggregators, so a backbone subnet is
+    /// here too while a duty needs it, but its topic is never left.
     pub(crate) aggregator_subnets: HashMap<u64, u64>,
 
     /// Subnet attestations and aggregates whose verdict waits for the block
@@ -2500,6 +2520,18 @@ pub(crate) trait P2PProtocol: Send + Sync {
         received: usize,
         checked: Result<(), String>,
     ) -> Result<(), ActorError>;
+    /// A lean `BlocksByRange` answer was checked off the actor; see
+    /// [`req_resp::finish_lean_blocks_by_range_response`].
+    #[allow(dead_code)] // sent by the check's blocking task
+    fn lean_range_checked(
+        &self,
+        peer: PeerId,
+        session: Option<u64>,
+        blocks: Vec<SignedBlock>,
+        start_slot: u64,
+        end_slot: u64,
+        checked: Result<H256, String>,
+    ) -> Result<(), ActorError>;
     #[allow(dead_code)] // invoked via send_after, not called directly
     fn resume_range_after_envelopes(
         &self,
@@ -2601,6 +2633,26 @@ impl P2PServer {
             msg.received,
             msg.checked,
             ctx,
+        )
+        .await;
+    }
+
+    /// A lean range answer's check, run off the actor, is back: as
+    /// [`Self::handle_beacon_range_chain_checked`].
+    #[send_handler]
+    async fn handle_lean_range_checked(
+        &mut self,
+        msg: p2p_protocol::LeanRangeChecked,
+        _ctx: &Context<Self>,
+    ) {
+        req_resp::finish_lean_blocks_by_range_response(
+            self,
+            msg.peer,
+            msg.session,
+            msg.blocks,
+            msg.start_slot,
+            msg.end_slot,
+            msg.checked,
         )
         .await;
     }
@@ -4929,6 +4981,7 @@ pub(crate) mod test_support {
                 fork_id: EnrForkId::local(),
                 next_fork_digest: None,
                 custody_group_count: None,
+                public_addresses_only: false,
             },
             0,
             None,
@@ -5030,6 +5083,9 @@ pub(crate) mod test_support {
             )),
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
+            )),
+            gossip_column_checks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::GOSSIP_COLUMN_CHECKS,
             )),
             by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BY_ROOT_CHECK_PERMITS,

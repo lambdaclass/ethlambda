@@ -1,0 +1,15 @@
+# Planted bug: a run of state deltas is followed however long it is
+# Invariant: STORE-005
+# Expect: store::tests::a_run_of_state_deltas_longer_than_an_interval_is_an_error
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -787,7 +787,7 @@
+         }
+         self.hops += 1;
+         let interval = ForkName::Phase0.snapshot_interval();
+-        if self.hops > interval {
++        if self.hops > interval.saturating_mul(1_000) {
+             return Err(format!(
+                 "more than {interval} state deltas in a row lead to no snapshot"
+             ));

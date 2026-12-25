@@ -956,6 +956,13 @@ async fn produce(
         .proposal_jobs
         .run_blocking(move || {
             let (head_root, head_state) = head(&advance_store)?;
+            // An optimistic node must not propose (`optimistic-sync.md`), and
+            // a block on a builder's bid is still a block on that head.
+            if block_is_optimistic(&advance_store, head_root) {
+                return Err(ApiError::ServiceUnavailable(
+                    "the head's execution payload has not been validated yet",
+                ));
+            }
             if slot <= head_state.slot() {
                 return Err(ApiError::BadRequest("slot is not after the head block"));
             }
@@ -1165,7 +1172,7 @@ fn build_chosen(
 /// the pool's lock.
 ///
 /// No attester slashing when EIP-8560 applies to the block, whose slot's
-/// epoch is at or after `GLOAS_FORK_EPOCH` on a node enforcing it
+/// epoch is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` on a node enforcing it
 /// ([`Store::eip_8560_applies`]): a block subject to it that carried one would
 /// be invalid. The pool keeps them; a block before the fork, or one built
 /// with `--disable-eip-8560`, still packs them.
@@ -2575,7 +2582,7 @@ mod tests {
         assert_eq!(network.blocks.lock().unwrap().len(), 1);
     }
 
-    /// While EIP-8560 applies to a published block (gloas from epoch 0
+    /// While EIP-8560 applies to a published block (disabled from epoch 0
     /// here), one carrying an attester slashing breaks gossip's `[REJECT]`
     /// rule: refused, unpublished, at every level. With enforcement off it
     /// goes out as gossip would let it.
@@ -2622,7 +2629,7 @@ mod tests {
     }
 
     /// A block subject to EIP-8560 is built without the pool's attester
-    /// slashings, which stay pooled; a block before `GLOAS_FORK_EPOCH`, or
+    /// slashings, which stay pooled; a block before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or
     /// one built with enforcement off, packs them. The other operations are
     /// offered either way. Both proposal paths (`produceBlockV3`'s fulu one
     /// and `produceBlockV4`'s gloas one) take their candidates from here.
@@ -2633,7 +2640,8 @@ mod tests {
 
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Fulu, 0)
-            .with_fork_epoch(ForkName::Gloas, 2);
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_attester_slashings_disabled_epoch(2);
         let state = with_signing_validators_at(ForkName::Fulu, 8);
         let (mut store, _root) = beacon_store_with_config(state, config);
         let indexed = || electra::IndexedAttestation {

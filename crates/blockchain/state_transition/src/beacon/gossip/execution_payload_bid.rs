@@ -3,7 +3,7 @@
 //! of building its own payload.
 //!
 //! The rules are the specification's `validate_execution_payload_bid_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.1),
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.3),
 //! split like [`super::envelope`]:
 //! [`cheap_checks`] reads only the message, the market's seen state and the
 //! clock, so the p2p actor runs it inline; [`stateful_checks`] reads cached
@@ -309,8 +309,19 @@ pub fn is_bid_compatible_with_head(
     }
 }
 
+/// How many epochs [`cached_checkpoint_state`] advances a cached state.
+///
+/// A bid never asks for more than one ([`stateful_rules`] keeps it within its
+/// parent's lookahead). Proposer preferences ask for as many as separate the
+/// dependent block from the epoch before the proposal's: one or two on a chain
+/// that makes blocks. Each more is an epoch transition and a merkleization per
+/// slot, for a message whose signature is only checked after. When no block
+/// was made for longer than this, preferences are ignored until one is.
+const MAX_GOSSIP_ADVANCE_EPOCHS: Epoch = 4;
+
 /// Cached-only: a `CheckpointState{epoch, root}` hit; else the cached
-/// `BlockState(root)` advanced to the epoch start and cached. `None` = miss.
+/// `BlockState(root)` advanced to the epoch start and cached. `None` = miss,
+/// a state more than [`MAX_GOSSIP_ADVANCE_EPOCHS`] behind `epoch` included.
 ///
 /// The rebuild-from-disk `fork_choice::checkpoint_state` does on a miss would
 /// stall a gossip verdict, so a state that is not cached is a miss here.
@@ -332,6 +343,9 @@ pub(crate) fn cached_checkpoint_state(
         return Some(state);
     }
     let state = store.cached_state(CacheKey::BlockState(root))?;
+    if epoch.saturating_sub(compute_epoch_at_slot(state.slot())) > MAX_GOSSIP_ADVANCE_EPOCHS {
+        return None;
+    }
     let advance = || {
         let target_slot = compute_start_slot_at_epoch(epoch);
         if state.slot() >= target_slot {

@@ -1,0 +1,19 @@
+# Planted bug: a lean range answer is checked on the calling thread, the p2p actor's
+# Invariant: NET-007
+# Expect: req_resp::handlers::tests::lean_block_answers_are_hashed_off_the_actor
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1528,10 +1528,9 @@
+     trace!(%peer, count = blocks.len(), "Received BlocksByRange response");
+ 
+     let back = ctx.clone();
++    let checked = check_lean_range_answer(&blocks, start_slot, end_slot);
+     tokio::task::spawn_blocking(move || {
+-        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+-            check_lean_range_answer(&blocks, start_slot, end_slot)
+-        }))
++        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checked))
+         .unwrap_or_else(|_| Err("the check panicked".to_string()));
+         let message = p2p_protocol::LeanRangeChecked {
+             peer,

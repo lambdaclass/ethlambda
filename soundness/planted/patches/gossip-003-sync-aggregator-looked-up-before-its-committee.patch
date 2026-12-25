@@ -1,0 +1,17 @@
+# Planted bug: a sync contribution of a period the head cannot answer for is rejected when the head does not know its aggregator
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::sync_committee::tests::a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs b/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs
+@@ -627,7 +627,9 @@
+     if contribution.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
+         return Err(Outcome::Reject(RejectReason::SubcommitteeIndex));
+     }
+-    // As for a message: the committee before the validator.
++    if state.validator(message.aggregator_index).is_err() {
++        return Err(Outcome::Reject(RejectReason::UnknownValidator));
++    }
+     let Ok(pubkeys) =
+         get_sync_subcommittee_pubkeys(state, contribution.slot, contribution.subcommittee_index)
+     else {

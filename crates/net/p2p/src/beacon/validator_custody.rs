@@ -676,6 +676,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: Some(count),
+            public_addresses_only: false,
         };
         spawn_discovery(config, 0, previous)
             .await

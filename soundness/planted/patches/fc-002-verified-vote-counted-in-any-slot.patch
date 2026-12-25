@@ -1,0 +1,16 @@
+# Planted bug: a verified vote is counted outside the slot it is for
+# Invariant: FC-002
+# Expect: beacon::fork_choice::tests::apply_verified_payload_attestation_skips_the_signature_but_not_the_slot
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 62a6baa17..271c8a6a1 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -6477,7 +6477,7 @@ fn apply_payload_attestation_message(
+ 
+     // Verify the signature and check that it is for the current slot if it is
+     // coming from the wire.
+-    if source != PtcMessageSource::Block {
++    if source == PtcMessageSource::Wire {
+         verify(
+             data.slot == get_current_slot(store, config),
+             "data.slot == get_current_slot(store)",

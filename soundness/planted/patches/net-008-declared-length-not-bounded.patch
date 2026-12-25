@@ -1,0 +1,16 @@
+# Planted bug: a few bytes declaring the largest payload have it allocated and zeroed before snappy refuses them
+# Invariant: NET-008
+# Expect: gossipsub::encoding::tests::a_length_the_data_cannot_hold_is_refused_before_allocating
+diff --git a/crates/net/p2p/src/gossipsub/encoding.rs b/crates/net/p2p/src/gossipsub/encoding.rs
+index 3369581..46423e4 100644
+--- a/crates/net/p2p/src/gossipsub/encoding.rs
++++ b/crates/net/p2p/src/gossipsub/encoding.rs
+@@ -122,7 +122,7 @@ fn check_length_preamble(data: &[u8]) -> Result<(), DecompressError> {
+ /// and a literal less than it takes.) 22 is that ratio rounded up, so no valid
+ /// block is over this bound, whichever encoder wrote it.
+ const fn max_decompressed_len(compressed: usize) -> usize {
+-    compressed.saturating_mul(22).saturating_add(64)
++    compressed.saturating_mul(22_000_000).saturating_add(64)
+ }
+ 
+ /// Decompress `data` if the length snappy declares is at most `max` or

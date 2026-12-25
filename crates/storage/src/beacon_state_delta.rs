@@ -36,6 +36,15 @@ use ethlambda_types::primitives::{H256, HASH_SIZE};
 /// boundary, where most of the state genuinely changed).
 const DELTA_FRAMING_MARGIN: usize = 4096;
 
+/// The longest encoded state [`try_decode`] rebuilds: 1 GiB.
+///
+/// The length comes out of the stored frame and is allocated before the delta
+/// is looked at, so a corrupt one could ask for anything up to 4 GiB. A state
+/// is about 140 bytes per validator the registry ever held, plus a few MiB: a
+/// mainnet one is some 300 MiB, and this leaves room for over seven million
+/// validators, years of deposits at the most the churn limit activates.
+const MAX_STATE_LEN: usize = 1 << 30;
+
 /// The delta taking `base` to `target`.
 ///
 /// Uses `encode_with_output_len` rather than the crate's `encode`, which sizes
@@ -75,7 +84,9 @@ pub(crate) fn decode(delta: &[u8], base: &[u8], target_len: usize) -> Vec<u8> {
 /// rather than at `(delta + base) * 2`. `Err` on a delta this build cannot
 /// apply: `from_db_state` has already rejected a directory of the wrong
 /// format version, so anything failing here is corruption rather than an old
-/// database, and the state read reports it rather than panicking.
+/// database, and the state read reports it rather than panicking. A
+/// `target_len` past [`MAX_STATE_LEN`] is refused before anything is
+/// allocated for it.
 ///
 /// A `target_len` of zero is [`encode`]'s empty-target case; the empty
 /// output stands in directly for the same reason encode short-circuits it.
@@ -84,7 +95,11 @@ pub(crate) fn try_decode(delta: &[u8], base: &[u8], target_len: usize) -> Result
         return Ok(Vec::new());
     }
     let output_buffer_len = u32::try_from(target_len)
-        .map_err(|_| format!("target length {target_len} does not fit a u32"))?;
+        .ok()
+        .filter(|_| target_len <= MAX_STATE_LEN)
+        .ok_or_else(|| {
+            format!("target length {target_len} is past the {MAX_STATE_LEN} bytes a state may take")
+        })?;
     xdelta3::decode_with_output_len(delta, base, output_buffer_len).map_err(|err| {
         format!("xdelta3 decode failed against exact target length {target_len}: {err:?}")
     })
@@ -111,20 +126,26 @@ pub(crate) fn frame(base_root: H256, slot: u64, target_len: u64, delta: &[u8]) -
     bytes
 }
 
-/// The inverse of [`frame`].
-pub(crate) fn unframe(bytes: &[u8]) -> (H256, u64, u64, &[u8]) {
-    let base_root = H256::from_slice(&bytes[0..HASH_SIZE]);
-    let slot = u64::from_be_bytes(
-        bytes[HASH_SIZE..HASH_SIZE + 8]
-            .try_into()
-            .expect("frame carries an 8-byte slot"),
-    );
-    let target_len = u64::from_be_bytes(
-        bytes[HASH_SIZE + 8..FRAME_HEADER_LEN]
-            .try_into()
-            .expect("frame carries an 8-byte target_len"),
-    );
-    (base_root, slot, target_len, &bytes[FRAME_HEADER_LEN..])
+/// The inverse of [`frame`]. `Err` for a row too short to hold the header,
+/// which no store writes.
+pub(crate) fn unframe(bytes: &[u8]) -> Result<(H256, u64, u64, &[u8]), String> {
+    let parts = || {
+        let (base_root, rest) = bytes.split_first_chunk::<HASH_SIZE>()?;
+        let (slot, rest) = rest.split_first_chunk::<8>()?;
+        let (target_len, delta) = rest.split_first_chunk::<8>()?;
+        Some((
+            H256(*base_root),
+            u64::from_be_bytes(*slot),
+            u64::from_be_bytes(*target_len),
+            delta,
+        ))
+    };
+    parts().ok_or_else(|| {
+        format!(
+            "a state delta of {} bytes is shorter than its {FRAME_HEADER_LEN}-byte header",
+            bytes.len()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -176,11 +197,39 @@ pub(crate) mod tests {
     fn a_frame_round_trips() {
         let base_root = H256::from([4u8; 32]);
         let framed = frame(base_root, 77, 4096, &[1, 2, 3]);
-        let (root, slot, target_len, delta) = unframe(&framed);
+        let (root, slot, target_len, delta) = unframe(&framed).expect("a whole frame");
         assert_eq!(
             (root, slot, target_len, delta),
             (base_root, 77, 4096, &[1, 2, 3][..])
         );
+    }
+
+    /// A row cut anywhere inside its header is an error; one that ends right
+    /// after it is a frame with an empty delta.
+    #[test]
+    fn a_frame_shorter_than_its_header_is_refused() {
+        let framed = frame(H256::from([4u8; 32]), 77, 4096, &[]);
+        assert_eq!(framed.len(), FRAME_HEADER_LEN);
+        assert!(unframe(&framed).is_ok());
+        for len in 0..FRAME_HEADER_LEN {
+            assert!(unframe(&framed[..len]).is_err(), "{len} bytes");
+        }
+    }
+
+    /// The delta is a sound one, which decodes whatever room it is given past
+    /// its own output, so only the ceiling can refuse the length.
+    #[test]
+    fn a_target_length_no_state_has_is_refused_before_it_is_allocated() {
+        let base = vec![7u8; 4096];
+        let delta = encode(&base, &base);
+        assert!(
+            try_decode(&delta, &base, 2 * base.len()).is_ok(),
+            "the premise"
+        );
+        for target_len in [MAX_STATE_LEN + 1, u32::MAX as usize, usize::MAX] {
+            let refused = try_decode(&delta, &base, target_len).expect_err("past the ceiling");
+            assert!(refused.contains("a state may take"), "{refused}");
+        }
     }
 
     proptest! {

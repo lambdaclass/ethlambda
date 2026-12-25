@@ -1,15 +1,15 @@
 //! The Fast Confirmation Rule (FCR), after consensus-specs' `phase0`,
 //! `bellatrix` and `gloas` `fast-confirmation.md`.
 //!
-//! **Spec version: consensus-specs `v1.7.1`**, the release the rest of
+//! **Spec version: consensus-specs `v1.7.3`**, the release the rest of
 //! this crate is pinned to, whose `fast_confirmation` fixtures run against this
 //! module (`tests/beacon_spec/fast_confirmation.rs`). The rule was ported from
 //! `master` at `f993cf2` before that, and `v1.7.0-beta.5` adds one change on
 //! top of it: `get_node_support_between_slots` takes a set of nodes, so the
 //! gloas empty-slot discount counts the parent's PENDING node beside its
-//! payload node (#5789). `v1.7.1` changes no rule of it (#6045 only names the
-//! lookup of a checkpoint's state). A later bump should diff the three files
-//! above against `v1.7.1`.
+//! payload node (#5789). No release since changes a rule of it
+//! (#6045 only names the lookup of a checkpoint's state). A later bump should
+//! diff the three files above against `v1.7.3`.
 //!
 //! One Rust function per specification function, named as the specification
 //! names it, so the two can be read side by side. Two deliberate shapes differ
@@ -1673,6 +1673,9 @@ pub fn get_latest_confirmed(fcr_store: &FastConfirmationStore) -> Result<Root> {
     // 2) epoch of fcr_store.current_epoch_observed_justified_checkpoint.root equals to the previous epoch,
     // 3) fcr_store.current_epoch_observed_justified_checkpoint equals to unrealized justification of the head,
     // 4) confirmed block is older than the block of fcr_store.current_epoch_observed_justified_checkpoint.
+    // And one the specification leaves out here: that block is not optimistic. FFG votes justify
+    // a block whatever this node's execution client has said of it, and `is_one_confirmed`, which
+    // refuses an optimistic block, is never asked about the one the chain restarts from.
     let observed = fcr_store.current_epoch_observed_justified_checkpoint;
     let is_epoch_start = is_start_slot_at_epoch(current_slot);
     let observed_justified_block_slot = get_block_slot(fcr_store, observed.root)?;
@@ -1685,6 +1688,7 @@ pub fn get_latest_confirmed(fcr_store: &FastConfirmationStore) -> Result<Root> {
         && is_observed_justified_block_epoch_ok
         && is_head_unrealized_justified_ok
         && is_confirmed_block_stale
+        && !store.is_beacon_block_optimistic(observed.root)
     {
         confirmed_root = observed.root;
     }
@@ -1715,6 +1719,10 @@ pub fn block_should_be_finalized(
 /// Safe as long as synchrony has held for at least three epochs since the node
 /// went offline. Call it once the node is synced and [`on_fast_confirmation`]
 /// has run.
+///
+/// One condition more than the specification has: a root that is optimistic now
+/// is not answered. The previous process confirmed it on a verdict this one may
+/// not have, and what is reported here is the execution client's safe block.
 pub fn get_restart_resilient_confirmed_root(
     fcr_store: &FastConfirmationStore,
     root_before_restart: Root,
@@ -1737,6 +1745,13 @@ pub fn get_restart_resilient_confirmed_root(
     // If a block confirmed before the restart is not canonical,
     // return the recently confirmed block
     if !is_ancestor(fcr_store, fcr_store.run.head, root_before_restart)? {
+        return Ok(fcr_store.confirmed_root);
+    }
+
+    if fcr_store
+        .store
+        .is_beacon_block_optimistic(root_before_restart)
+    {
         return Ok(fcr_store.confirmed_root);
     }
 
@@ -1873,18 +1888,23 @@ fn run_once(
 /// The held root is dropped the first time it is not the answer: the rule
 /// has overtaken it, it should be finalized by now (which stays true), it is
 /// off the head's chain, or the store no longer holds its block. Dropping can
-/// only make the report the rule's own.
+/// only make the report the rule's own. While its block is optimistic it is
+/// held instead, unreported: right after a restart that is the execution
+/// client not having answered yet, and the root is as good as before once it
+/// does.
 fn reported_root(fcr_store: &FastConfirmationStore) -> Result<Root> {
     let store = fcr_store.store;
     let Some(root_before_restart) = store.fast_confirmation_restart_root() else {
         return Ok(fcr_store.confirmed_root);
     };
-    let root = if block(fcr_store, root_before_restart).is_ok() {
+    let stored = block(fcr_store, root_before_restart).is_ok();
+    let root = if stored {
         get_restart_resilient_confirmed_root(fcr_store, root_before_restart)?
     } else {
         fcr_store.confirmed_root
     };
-    if root != root_before_restart {
+    let undecided = stored && store.is_beacon_block_optimistic(root_before_restart);
+    if root != root_before_restart && !undecided {
         store.drop_fast_confirmation_restart_root();
     }
     Ok(root)
@@ -3181,6 +3201,72 @@ mod tests {
             get_restart_resilient_confirmed_root(&behind, fork).unwrap(),
             anchor
         );
+    }
+
+    /// At an epoch's start the confirmed chain restarts from the justified
+    /// checkpoint's block, which no other rule asks about: votes justify a
+    /// block whatever this node's execution client has said of it.
+    #[test]
+    fn an_epoch_start_does_not_confirm_an_optimistic_justified_block() {
+        let mut chain = Chain::new();
+        chain.run_slots(2 * spe(), 100);
+        assert!(is_start_slot_at_epoch(chain.current_slot()), "the premise");
+        let latest_confirmed = |chain: &Chain| {
+            let mut fcr = chain.fcr();
+            // A confirmed block that has fallen behind, so the chain restarts.
+            fcr.confirmed_root = chain.store.beacon_finalized_checkpoint().root;
+            get_latest_confirmed(&fcr).unwrap()
+        };
+        let observed = chain.fcr().current_epoch_observed_justified_checkpoint.root;
+        let observed_slot = chain.slot_of(observed);
+
+        assert!(chain.slot_of(latest_confirmed(&chain)) >= observed_slot);
+
+        chain
+            .store
+            .insert_beacon_optimistic_root(observed, observed_slot);
+        let confirmed = latest_confirmed(&chain);
+        assert!(!chain.store.is_beacon_block_optimistic(confirmed));
+        assert!(chain.slot_of(confirmed) < observed_slot);
+    }
+
+    /// The root restored from before a restart is not reported while the
+    /// execution client has not vouched for its block to this process, and is
+    /// once it has: the wait does not lose it.
+    #[test]
+    fn a_restored_root_is_reported_only_once_its_block_is_validated() {
+        let mut chain = Chain::new();
+        for _ in 0..spe() / 2 {
+            chain.next_slot_with_block_on(None, 0);
+        }
+        let head = chain.head();
+        let (_, before_restart) = chain.store.block_entry(&head).unwrap();
+        let slot = chain.slot_of(before_restart);
+        let variables = FastConfirmationVariables::at_finalized(Checkpoint {
+            epoch: 0,
+            root: before_restart,
+        });
+        chain.store.set_fast_confirmation(
+            chain.current_slot() - 1,
+            variables,
+            slot,
+            before_restart,
+        );
+        chain.store.reset_fast_confirmation();
+        chain
+            .store
+            .insert_beacon_optimistic_root(before_restart, slot);
+
+        assert_eq!(chain.run_fcr().block, chain.anchor_root, "the rule's own");
+        let fcr = chain.fcr();
+        assert_eq!(
+            get_restart_resilient_confirmed_root(&fcr, before_restart).unwrap(),
+            fcr.confirmed_root
+        );
+
+        crate::beacon::fork_choice::mark_validated(&mut chain.store, before_restart);
+        chain.next_slot_with_block_on(None, 0);
+        assert_eq!(chain.run_fcr().block, before_restart);
     }
 
     #[test]

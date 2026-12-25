@@ -1,0 +1,15 @@
+# Planted bug: a block an INVALID verdict took out of fork choice is admitted by the summary and state it left
+# Invariant: FC-003
+# Expect: store::tests::beacon_api_index::a_by_root_answer_leaves_out_parked_and_refused_blocks
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -2359,7 +2359,7 @@
+         && Store::read_execution_verdict(view, root)? == Some(ExecutionVerdict::Invalid)
+         && !refused_payload_spares_block_in(view, root)?
+     {
+-        return Ok(false);
++        return Ok(true);
+     }
+     if crate::beacon_api_index::is_indexed_in(view, root)? {
+         return Ok(true);

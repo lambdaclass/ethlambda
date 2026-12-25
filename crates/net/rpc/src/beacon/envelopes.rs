@@ -6,7 +6,7 @@
 //! finalized block.
 
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
@@ -17,10 +17,13 @@ use ethlambda_types::beacon::fork::ForkName;
 use libssz::SszEncode;
 
 use crate::{
-    beacon::{ApiError, Envelope as ResponseEnvelope, accepted_encoding, blocks::is_finalized},
+    beacon::{
+        ApiError, Envelope as ResponseEnvelope, accepted_encoding, admission::RpcAdmission,
+        blocks::is_finalized, encoded_body_response, to_json_bytes,
+    },
     shared::{
         block_id::{BlockId, IdError},
-        content::{Encoding, ssz_response, with_consensus_version},
+        content::{Encoding, with_consensus_version},
         optimistic::envelope_is_optimistic,
     },
 };
@@ -38,47 +41,60 @@ pub(crate) fn routes() -> Router<Store> {
 /// store holds verified envelopes only, so a pre-gloas block, a withheld
 /// payload and a payload not yet received are indistinguishable here, and the
 /// specification names no other status for them.
+///
+/// Read and encoded on the blocking pool, and held under the medium-response
+/// gate until it has been sent (`RpcAdmission::run_medium_body`), so a `503`
+/// when that gate is full: an envelope is a whole execution payload, megabytes
+/// of it, and its JSON twice that.
 async fn get_envelope(
     Path(block_id): Path<String>,
     State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     let encoding = match accepted_encoding(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
+    let body = RpcAdmission::of(admission)
+        .run_medium_body(move || envelope_body(&store, &block_id, encoding))
+        .await;
+    match body {
+        Ok(body) => with_consensus_version(encoded_body_response(body, encoding), ForkName::Gloas),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// The body of [`get_envelope`]'s answer. Blocking: store reads and an
+/// encoding.
+fn envelope_body(store: &Store, block_id: &str, encoding: Encoding) -> Result<Vec<u8>, ApiError> {
     let not_found = ApiError::NotFound("Execution payload envelope not found");
-    let root = match BlockId::parse(&block_id).and_then(|id| id.resolve_beacon(&store)) {
+    let read_failed = ApiError::Internal("store read failed");
+    let root = match BlockId::parse(block_id).and_then(|id| id.resolve_beacon(store)) {
         Ok(root) => root,
-        Err(IdError::Malformed) => return ApiError::BadRequest("invalid block id").into_response(),
-        Err(IdError::NotFound) => return not_found.into_response(),
-        Err(IdError::Storage) => return ApiError::Internal("store read failed").into_response(),
+        Err(IdError::Malformed) => return Err(ApiError::BadRequest("invalid block id")),
+        Err(IdError::NotFound) => return Err(not_found),
+        Err(IdError::Storage) => return Err(read_failed),
     };
     let envelope = match store.get_execution_payload_envelope(&root) {
         Ok(Some(envelope)) => envelope,
-        Ok(None) => return not_found.into_response(),
-        Err(_) => return ApiError::Internal("store read failed").into_response(),
+        Ok(None) => return Err(not_found),
+        Err(_) => return Err(read_failed),
     };
-    // Verified against its block's bid, so the payload's slot is the block's.
-    let slot = envelope.message.payload.slot_number;
-
-    let response = match encoding {
-        Encoding::Ssz => ssz_response(envelope.to_ssz()),
+    match encoding {
+        Encoding::Ssz => Ok(envelope.to_ssz()),
         Encoding::Json => {
-            let finalized = match is_finalized(&store, root, slot) {
-                Ok(finalized) => finalized,
-                Err(err) => return err.into_response(),
-            };
-            crate::json_response(ResponseEnvelope {
+            // Verified against its block's bid, so the payload's slot is the
+            // block's.
+            let slot = envelope.message.payload.slot_number;
+            to_json_bytes(&ResponseEnvelope {
                 version: ForkName::Gloas.as_str(),
-                execution_optimistic: envelope_is_optimistic(&store, root),
-                finalized,
+                execution_optimistic: envelope_is_optimistic(store, root),
+                finalized: is_finalized(store, root, slot)?,
                 data: envelope,
             })
         }
-    };
-
-    with_consensus_version(response, ForkName::Gloas)
+    }
 }
 
 #[cfg(test)]

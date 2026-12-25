@@ -2,11 +2,11 @@
 # Invariant: DA-003
 # Expect: req_resp::handlers::tests::an_error_chunk_off_the_wire_is_neither_life_nor_an_empty_answer
 diff --git a/crates/net/p2p/src/req_resp/codec.rs b/crates/net/p2p/src/req_resp/codec.rs
-index 31750196..29763ce9 100644
+index 1eae076..a41eae5 100644
 --- a/crates/net/p2p/src/req_resp/codec.rs
 +++ b/crates/net/p2p/src/req_resp/codec.rs
-@@ -310,10 +310,9 @@ impl libp2p::request_response::Codec for Codec {
-                     context.genesis_validators_root,
+@@ -359,10 +359,9 @@ impl libp2p::request_response::Codec for Codec {
+                     self.asked,
                  )
                  .await?;
 -                Ok(lean_encoding::chunked_response(

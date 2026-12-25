@@ -1096,22 +1096,27 @@ async fn a_bid_wins_when_the_local_build_is_below_it_by_one_unit_of_weight() {
 }
 
 #[tokio::test]
-async fn without_an_engine_a_viable_bid_is_built_on_and_none_is_a_503() {
+async fn without_an_execution_client_a_viable_bid_is_still_a_503() {
     let world = World::proposing();
     world.prepare_proposer(address(0xcc));
-    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
-
     let bid = world.bid(5, address(0xcc));
     world.prime_bid(&bid);
-    // Even a factor of 0 takes the bid when there is nothing to prefer.
-    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    // Nothing has validated the chain the block would be built on, whoever
+    // brings the payload, and however strongly the request prefers a bid.
+    for config in [builder_config(0, 0), builder_config(0, u64::MAX)] {
+        let reply = produce(&world, None, true, &config).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            reply.json()["message"],
+            "no execution client configured to build a payload with"
+        );
+    }
+
+    // The same request on a node with one, which fails to build: the bid is
+    // built on.
+    let reply = produce(&world, Some(&dead_engine()), true, &builder_config(0, 0)).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(produced_block_bid(&reply), bid.message);
-
-    // A bid under the floor is not viable.
-    let reply = produce(&world, None, true, &builder_config(6, 100)).await;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -1124,9 +1129,14 @@ async fn a_failed_local_build_falls_back_to_a_viable_bid() {
 
     let bid = world.bid(5, address(0xcc));
     world.prime_bid(&bid);
+    // Even a factor of 0 takes the bid when there is nothing to prefer.
     let reply = produce(&world, Some(&engine), true, &builder_config(0, 0)).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(produced_block_bid(&reply), bid.message);
+
+    // A bid under the floor is not viable.
+    let reply = produce(&world, Some(&engine), true, &builder_config(6, 100)).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 /// What production answers on an optimistic head.
@@ -1150,18 +1160,18 @@ async fn an_optimistic_full_head_is_a_503_even_with_a_pooled_bid() {
         PayloadStatusEnum::Syncing,
     );
 
-    // Without an execution client the bid alone would be built on.
+    // With no local payload to be had, the bid alone would be built on.
     world
         .store
         .set_head_payload_status(world.head_root, PayloadStatus::Full);
-    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    let reply = produce(&world, Some(&dead_engine()), true, &builder_config(0, 0)).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["message"], OPTIMISTIC_HEAD);
 
     world
         .store
         .set_head_payload_status(world.head_root, PayloadStatus::Empty);
-    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    let reply = produce(&world, Some(&dead_engine()), true, &builder_config(0, 0)).await;
     assert_eq!(
         reply.status,
         StatusCode::OK,
@@ -1182,7 +1192,7 @@ async fn an_empty_head_on_an_unvalidated_parent_payload_is_a_503_even_with_a_poo
     world.prepare_proposer(address(0xcc));
     let bid = world.bid(5, address(0xcc));
     world.prime_bid(&bid);
-    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    let reply = produce(&world, Some(&dead_engine()), true, &builder_config(0, 0)).await;
     assert_eq!(
         reply.status,
         StatusCode::OK,
@@ -1194,7 +1204,7 @@ async fn an_empty_head_on_an_unvalidated_parent_payload_is_a_503_even_with_a_poo
     world
         .store
         .insert_beacon_block_payload_status(revealer, 1, PayloadStatusEnum::Syncing);
-    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    let reply = produce(&world, Some(&dead_engine()), true, &builder_config(0, 0)).await;
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply.json()["message"], OPTIMISTIC_HEAD);
 }

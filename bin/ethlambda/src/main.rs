@@ -61,6 +61,7 @@ use ethlambda_p2p::{
 };
 use ethlambda_state_transition::beacon::error::Error as BeaconError;
 use ethlambda_state_transition::beacon::fork_choice;
+use ethlambda_state_transition::beacon::kzg;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use ethlambda_types::{
     aggregator::AggregatorController,
@@ -69,6 +70,7 @@ use ethlambda_types::{
         BeaconState, SignedBeaconBlock, altair, bellatrix, capella, deneb, electra, gloas, phase0,
     },
     beacon::fork::ForkName,
+    beacon::preset::NUMBER_OF_COLUMNS,
     beacon::primitives::{Epoch, ExecutionAddress},
     beacon::signing::compute_epoch_at_slot,
     genesis::{GenesisConfig, verify_state_genesis},
@@ -307,6 +309,16 @@ struct ChainSetup {
     chain: ChainActor,
 }
 
+/// Whether every peer of this network is on the public internet, which is what
+/// discovery then holds a node record to.
+///
+/// The built-in networks are the public ones. A network loaded from a directory
+/// may be a devnet, as a lean one (`None`) is, and their nodes name loopback and
+/// private addresses.
+fn is_public_network(source: Option<&network::NetworkSource>) -> bool {
+    matches!(source, Some(network::NetworkSource::BuiltIn(_)))
+}
+
 /// Boot the node, on whichever chain [`Options::network`] names.
 ///
 /// One startup path, in the order it has to happen: validate the port, register
@@ -366,6 +378,12 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         ethlambda_crypto::init_leanvm(lean.prover_arena);
     }
 
+    // Ahead of the checkpoint download, so it is usually ready by the time the
+    // first columns arrive. Beacon-only: lean has no blobs.
+    if let Network::Mainnet { .. } = &network {
+        beacon::load_kzg_in_background(kzg::load_settings);
+    }
+
     // Initialize metrics
     ethlambda_blockchain::metrics::init();
     ethlambda_p2p::metrics::init();
@@ -379,7 +397,14 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         api_port: common.api_port,
         metrics_port: common.metrics_port,
         version: version::client_version(),
+        heap_profiling: common.enable_heap_profiling,
     };
+    if common.enable_heap_profiling {
+        warn!(
+            address = %SocketAddr::new(common.http_address, common.metrics_port),
+            "Serving jemalloc heap dumps at /debug/jemalloc/heap, unauthenticated"
+        );
+    }
 
     println!("\n{}", banner::for_locale());
 
@@ -437,6 +462,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             (Some(source), bootnodes)
         }
     };
+    let public_addresses_only = is_public_network(network_source.as_ref());
 
     // Shared, runtime-mutable aggregator flag, seeded from the CLI flag only
     // `node` takes: mainnet has no aggregation duty. Threaded into both the
@@ -733,7 +759,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             if mainnet.disable_eip_8560 {
                 warn!(
                     "EIP-8560 enforcement is disabled (--disable-eip-8560): from \
-                     GLOAS_FORK_EPOCH this node imports and relays blocks carrying \
+                     ATTESTER_SLASHINGS_DISABLED_EPOCH this node imports and relays blocks carrying \
                      attester slashings, relays attester slashings on their own and \
                      packs them into the blocks it produces"
                 );
@@ -748,6 +774,13 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             // columns the wire config uses to size custody group
             // advertisements and req/resp serving.
             let custody_columns = params.wire.custody_columns.clone();
+
+            // Only a node that custodies every column rebuilds missing ones
+            // (`BlockChainServer::is_supernode`), so only it needs the tables
+            // recovery uses, and it will need them soon.
+            if custody_columns.len() == NUMBER_OF_COLUMNS {
+                beacon::load_kzg_in_background(kzg::load_settings_with_tables);
+            }
 
             // Cloned ahead of the same move, for the ENR entry below: the
             // record has to advertise exactly the subnets the swarm subscribes
@@ -840,6 +873,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         fork_id: setup.discovery.fork_id,
         next_fork_digest: setup.discovery.next_fork_digest,
         custody_group_count: setup.discovery.custody_group_count,
+        public_addresses_only,
     });
 
     let built = build_swarm(SwarmConfig {
@@ -2165,6 +2199,9 @@ fn first_config_difference(
         min_epochs_for_blob_sidecars_requests: _,
         min_epochs_for_data_column_sidecars_requests: _,
         min_transaction_gas: _,
+        // EIP-8560: a soft fork no stored state depends on, so an operator who
+        // moves it (or gains it with an upgrade) keeps the directory.
+        attester_slashings_disabled_epoch: _,
         subnets_per_node: _,
 
         // Deposit contract: compared below. Never read by the state
@@ -3557,6 +3594,29 @@ validators:
             .beacon_head()
             .expect("an anchored directory has a head");
         assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
+    }
+
+    /// Discovery holds the records of a built-in network to public addresses. A
+    /// network loaded from a directory may be a devnet and a lean one is, whose
+    /// nodes would be left with no peers by that rule.
+    #[test]
+    fn only_a_built_in_network_is_public() {
+        let built_in = network::NetworkSource::built_in_mainnet().unwrap();
+        assert!(is_public_network(Some(&built_in)));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/networks/devnet/config.yaml"),
+            dir.path().join("config.yaml"),
+        )
+        .unwrap();
+        let state = beacon::mainnet_genesis_state().unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state.to_ssz()).unwrap();
+        let loaded = network::dir::NetworkDir::load(dir.path()).unwrap();
+        let loaded = network::NetworkSource::Loaded(Box::new(loaded));
+        assert!(!is_public_network(Some(&loaded)));
+        assert!(!is_public_network(None));
     }
 
     /// A changed fork epoch leaves genesis time and the validators root

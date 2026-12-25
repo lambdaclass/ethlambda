@@ -225,6 +225,17 @@ record this node serves moves with it: the same call republishes its `eth2`
 entry (see [The ENR](#the-enr)), so a peer running these rules keeps admitting
 the node after a boundary.
 
+A record is also held to where its network's peers can be
+(`is_dialable_address`), since anyone can sign one naming an address this node
+can reach and they cannot. On a built-in network (`mainnet`, `sepolia`, `hoodi`,
+`plataberget`) only publicly routable addresses are dialed: loopback, private,
+link-local (where cloud metadata services sit), shared (CGNAT) and reserved
+ranges are not, mapped into IPv6 or not. A network loaded from a directory and a
+lean one may be a devnet, whose peers live at just those addresses, so there only
+an address that names no single host (unspecified, multicast, broadcast) is left
+out. A record with one good address is dialed at that one, and one with none is
+rejected (`UndialableAddress`). Bootnodes bypass this as they do the rest.
+
 A differing `next_fork_version` or `next_fork_epoch` is *not* grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
 upcoming fork but compatible now.
@@ -267,6 +278,20 @@ discovery offered it from then on. A node evicted while discovery still holds it
 is filed again, from discovery's own copy of its record, the next time discovery
 offers it (`dial::refile_from_discovery`), since discovery does not run the
 filter again on a record it has already judged.
+
+Discovery offers its nodes in passes: each one once, then nothing, then all of
+them again. Its pool also keeps nodes whose contact it has dropped, those of
+other networks among them, and on a small network nearly every draw is one of
+those, with no record to be found for it. So the contact poll
+(`dial::spawn_contact_poll`) waits after each pass: 250 ms, doubled up to 2 s
+(`CONTACT_POLL_IDLE_MAX`) for each pass in a row that had next to nobody to dial.
+A pass puts the wait back to 250 ms if it offered a peer the poll had not handed
+to the dial loop in about the last minute, or if it offered enough peers
+(`DISCOVERY_CANDIDATE_BATCH`) that the dial loop's own rate paces it. The longest
+wait is also the most the poll can delay a peer the crawl has just found. For
+about a minute, too, the poll does not search discovery's contacts again for a
+node it found no record for (`dial::ContactPasses`); a record that arrives
+meanwhile is filed by the filter as usual.
 
 A peer's dial list carries every address it advertises, `quic` and `tcp` both,
 in one dial attempt, `quic` first. libp2p walks that list `dial_concurrency_factor`

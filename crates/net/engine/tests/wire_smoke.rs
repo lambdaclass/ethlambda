@@ -9,10 +9,11 @@
 
 use std::sync::Arc;
 
+use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
 use ethlambda_engine::types::{CustodyColumns, ForkchoiceStateV1, PayloadStatusValue};
 use ethlambda_engine::{EngineClient, EngineError, JwtSecret};
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::{Bytes32, ExecutionBlockHash};
+use ethlambda_types::beacon::primitives::{Bytes32, ExecutionAddress, ExecutionBlockHash};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -357,5 +358,52 @@ async fn get_payload_gives_up_after_one_attempt_at_its_own_timeout() {
         let retry_floor = ENGINE_GET_PAYLOAD_TIMEOUT * 2 + Duration::from_millis(500);
         assert!(elapsed < retry_floor, "v6 {v6}: {elapsed:?}");
         assert_eq!(connections.load(Ordering::SeqCst), 1, "v6 {v6}");
+    }
+}
+
+/// A build id counts only beside `VALID`: an execution client that names one on
+/// a head it has not validated, on either version, is taken to have started
+/// nothing.
+#[tokio::test]
+async fn a_build_id_counts_only_on_a_valid_head() {
+    let state = ForkchoiceStateV1 {
+        head_block_hash: ExecutionBlockHash::repeat_byte(1),
+        safe_block_hash: ExecutionBlockHash::repeat_byte(2),
+        finalized_block_hash: ExecutionBlockHash::repeat_byte(3),
+    };
+    let v3 = PayloadAttributesV3 {
+        timestamp: 1,
+        prev_randao: Bytes32::repeat_byte(4),
+        suggested_fee_recipient: ExecutionAddress::repeat_byte(5),
+        withdrawals: Vec::new(),
+        parent_beacon_block_root: Bytes32::repeat_byte(6),
+    };
+    let v4 = PayloadAttributesV4 {
+        v3: v3.clone(),
+        slot_number: 1,
+        target_gas_limit: 60_000_000,
+    };
+    for (status, started) in [
+        ("VALID", true),
+        ("INVALID", false),
+        ("SYNCING", false),
+        ("ACCEPTED", false),
+        ("INVALID_BLOCK_HASH", false),
+    ] {
+        let answer = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"payloadStatus":{{"status":"{status}","latestValidHash":null}},"payloadId":"0x0000000000000007"}}}}"#
+        );
+        let (endpoint, _) = serve_once(answer.clone()).await;
+        let (_, id) = client(endpoint)
+            .forkchoice_updated_with_attributes(&state, &v3)
+            .await
+            .expect("the mock answers");
+        assert_eq!(id.is_some(), started, "V3 {status}");
+        let (endpoint, _) = serve_once(answer).await;
+        let (_, id) = client(endpoint)
+            .forkchoice_updated_v4_with_attributes(&state, &v4, None)
+            .await
+            .expect("the mock answers");
+        assert_eq!(id.is_some(), started, "V4 {status}");
     }
 }

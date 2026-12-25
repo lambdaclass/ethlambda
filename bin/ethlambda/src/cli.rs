@@ -106,6 +106,13 @@ pub(crate) struct CommonOptions {
     pub(crate) api_port: u16,
     #[arg(long, default_value = "5054")]
     pub(crate) metrics_port: u16,
+    /// Serve jemalloc heap dumps at `/debug/jemalloc/heap` on the metrics port.
+    ///
+    /// Off by default: the port takes no authentication, and a dump names the
+    /// process's memory map and costs a walk of every sampled allocation.
+    /// Only for a port that untrusted hosts cannot reach.
+    #[arg(long)]
+    pub(crate) enable_heap_profiling: bool,
     /// Directory for RocksDB storage
     #[arg(long, default_value = "./data")]
     pub(crate) data_dir: PathBuf,
@@ -415,7 +422,8 @@ pub(crate) struct MainnetOptions {
     /// Turn off EIP-8560 enforcement (temporarily disable attester
     /// slashings), which is on by default.
     ///
-    /// With enforcement on, from `GLOAS_FORK_EPOCH` this node refuses a block
+    /// With enforcement on, from the network's
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` this node refuses a block
     /// carrying an attester slashing (on import, as gossip's `REJECT`, and on
     /// `POST /eth/v2/beacon/blocks`), ignores attester slashings on their own
     /// (gossip and the Beacon API pool) and packs none into the blocks it
@@ -1527,6 +1535,19 @@ mod tests {
         assert_eq!(beacon.mainnet.builder_fallback_skips, 5);
         assert_eq!(beacon.mainnet.builder_fallback_skips_per_epoch, 12);
         assert_eq!(beacon.mainnet.builder_fallback_epochs_since_finalization, 2);
+    }
+
+    #[test]
+    fn heap_dumps_are_served_only_when_asked_for() {
+        assert!(!parse_beacon(beacon_args()).common.enable_heap_profiling);
+        assert!(!parse_node(base_args()).common.enable_heap_profiling);
+
+        let mut args = beacon_args();
+        args.push("--enable-heap-profiling");
+        assert!(parse_beacon(args).common.enable_heap_profiling);
+        let mut args = base_args();
+        args.push("--enable-heap-profiling");
+        assert!(parse_node(args).common.enable_heap_profiling);
     }
 
     /// `--allow-private-builder-urls` is off unless given, needs no

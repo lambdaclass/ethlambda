@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
-use ethlambda_types::beacon::containers::electra::{Attestation, SignedAggregateAndProof};
+use ethlambda_types::beacon::containers::electra::{
+    Attestation, SignedAggregateAndProof, SingleAttestation,
+};
 use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::containers::shared::Checkpoint;
@@ -25,7 +27,7 @@ use crate::beacon_node::block_contents::{
 };
 use crate::beacon_node::dto::{
     AttesterDutyDto, CommitteeSubscriptionDto, ProposerDutyDto, ProposerPreparationDto, PtcDutyDto,
-    SingleAttestationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
+    SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::events::{EventSource, EventStream, NodeEvent, Topic};
 use crate::beacon_node::health::SyncStatus;
@@ -203,7 +205,7 @@ pub struct MockBeaconNode {
     pub envelope_fetch_panics: bool,
 
     /// What the test asserts against.
-    pub submitted: Mutex<Vec<SingleAttestationDto>>,
+    pub submitted: Mutex<Vec<SingleAttestation>>,
     /// The `fork_name` argument `submit_attestations` was called with, in
     /// call order; parallel to `submitted` batch-for-batch.
     pub submitted_fork_names: Mutex<Vec<String>>,
@@ -1126,7 +1128,7 @@ impl MockBeaconNode {
     }
 
     /// The attestations submitted so far, in submission order.
-    pub fn submitted(&self) -> Vec<SingleAttestationDto> {
+    pub fn submitted(&self) -> Vec<SingleAttestation> {
         self.submitted.lock().expect("lock").clone()
     }
 
@@ -1596,7 +1598,7 @@ impl BeaconNodeApi for MockBeaconNode {
 
     async fn submit_attestations(
         &self,
-        attestations: &[SingleAttestationDto],
+        attestations: &[SingleAttestation],
         fork_name: &str,
     ) -> Result<usize> {
         self.stall("submit_attestations").await?;

@@ -1,0 +1,16 @@
+# Planted bug: an envelope waiting for its block holds no place, so any number of them wait with their blobs
+# Invariant: API-011
+# Expect: beacon::gloas_proposal::tests::envelopes_waiting_for_their_blocks_are_bounded
+diff --git a/crates/net/rpc/src/beacon/gloas_proposal.rs b/crates/net/rpc/src/beacon/gloas_proposal.rs
+index 1d75474..55d4e37 100644
+--- a/crates/net/rpc/src/beacon/gloas_proposal.rs
++++ b/crates/net/rpc/src/beacon/gloas_proposal.rs
+@@ -2035,7 +2035,7 @@ async fn post_envelope_emitting(
+     // Held until the answer: the decoded envelope, its blobs and an event
+     // subscription wait here for the block with no publish permit, so this is
+     // what bounds how many do.
+-    let _in_progress = match admission.envelope_publishes.enter().await {
++    let _ = match admission.envelope_publishes.enter().await {
+         Ok(permit) => permit,
+         Err(err) => return err.into_response(),
+     };

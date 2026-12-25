@@ -1,0 +1,22 @@
+# Planted bug: a column's parent is advanced to the slot's epoch before it is held to the finalized chain
+# Invariant: GOSSIP-002
+# Expect: beacon::gossip::column::tests::a_parent_off_the_finalized_chain_is_never_advanced
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -817,14 +817,13 @@
+         return Err(Outcome::Reject(RejectReason::WrongProposer));
+     }
+     // [REJECT] The finalized checkpoint is an ancestor of the sidecar's block.
+-    finalized_ancestry(store, header.parent_root).verdict()?;
+     if fixed.is_none() && past_lookahead == PastLookahead::Advance {
+         let expected = advanced_proposer(store, header.parent_root, parent_state, header.slot)?;
+         if header.proposer_index != expected {
+             return Err(Outcome::Reject(RejectReason::WrongProposer));
+         }
+     }
+-    Ok(())
++    finalized_ancestry(store, header.parent_root).verdict()
+ }
+ 
+ /// How many epochs a parent other than the head is advanced to find a column's

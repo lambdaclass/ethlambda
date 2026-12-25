@@ -1,0 +1,15 @@
+# Planted bug: a block is imported on a parent whose post-state outlived its eviction
+# Invariant: FC-003
+# Expect: tests::an_evicted_block_is_not_imported_again_and_takes_no_child
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3632,7 +3632,7 @@
+         // The parent's post-state outlives a verdict that takes the parent out
+         // of fork choice, and a block built on a refused payload is refused
+         // with it, as is everything waiting on this block.
+-        if self.is_evicted_block(&parent_root) {
++        if false && self.is_evicted_block(&parent_root) {
+             warn!(
+                 %slot,
+                 proposer,

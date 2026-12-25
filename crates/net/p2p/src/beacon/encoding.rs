@@ -34,7 +34,9 @@
 use std::io;
 use std::sync::{Arc, LazyLock};
 
-use ethlambda_storage::{StoredBlock, StoredBlocks, StoredDataColumn, StoredDataColumns};
+use ethlambda_storage::{
+    StoredBlock, StoredBlocks, StoredDataColumn, StoredDataColumns, StoredEnvelope,
+};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
@@ -57,7 +59,9 @@ use super::messages::{
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
 use crate::req_resp::bounds;
 use crate::req_resp::codec::{write_error_chunk, write_success_chunk};
-use crate::req_resp::encoding::{ChunkLimits, invalid, read_bounded_chunked_response};
+use crate::req_resp::encoding::{
+    BLOCKS_RESPONSE_BYTE_BUDGET, ChunkLimits, invalid, read_bounded_chunked_response,
+};
 /// What [`decode_blocks_response`] reads to: the blocks, and the error chunk
 /// the answer stopped on, if any.
 pub use crate::req_resp::encoding::{ChunkedResponse, ErrorChunk};
@@ -327,11 +331,15 @@ fn chunk_fork(schedule: &ForkSchedule, context: &[u8]) -> Option<ForkName> {
 /// of what it sent is worth keeping. Both that and an unscheduled digest are
 /// logged at `warn`, because the one way to reach either in good faith is a blob
 /// schedule of ours that has fallen behind the network's.
+///
+/// `asked` is how many blocks the request asked for, and an answer of more is
+/// refused. Reading stops at [`BLOCKS_RESPONSE_BYTE_BUDGET`].
 pub async fn decode_blocks_response<T>(
     io: &mut T,
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
+    asked: usize,
 ) -> io::Result<ChunkedResponse<SignedBeaconBlock>>
 where
     T: AsyncRead + Unpin + Send,
@@ -340,8 +348,8 @@ where
         has_context: true,
         // The deneb ceiling rather than the phase0 one, because it bounds what
         // *this* node asks for and nothing else opens one of these streams.
-        max_chunks: MAX_REQUEST_BLOCKS_DENEB as usize,
-        max_bytes: None,
+        max_chunks: asked.min(MAX_REQUEST_BLOCKS_DENEB as usize),
+        max_bytes: Some(BLOCKS_RESPONSE_BYTE_BUDGET),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
     let bounds_for = |context: &[u8]| {
@@ -551,6 +559,21 @@ async fn read_stored_column_batch(answer: &mut StoredDataColumns) -> StoredColum
     }
 }
 
+/// The most sidecar SSZ this node reads out of one answer, to either column
+/// protocol, before it stops reading.
+///
+/// The count and each sidecar's own bound already hold an answer to what its
+/// request can weigh, which is tens of megabytes for the columns most nodes
+/// custody. A node custodying all 128 asks a peer for up to 16,384 sidecars,
+/// and those at mainnet's highest blob count are 700 MB. Half a gibibyte holds
+/// such a range at the blob target.
+///
+/// An answer past it is cut and reads as a short one, which nothing takes for
+/// more than it is: the columns it did not bring are asked for by root, like
+/// any a range answer leaves out. A by-root request of this node's asks for at
+/// most 128 sidecars, far under the budget.
+const COLUMNS_RESPONSE_BYTE_BUDGET: usize = 512 * 1024 * 1024;
+
 /// Read a data column sidecar response: one `DataColumnSidecar` per chunk,
 /// until the peer closes.
 ///
@@ -571,11 +594,39 @@ async fn read_stored_column_batch(answer: &mut StoredDataColumns) -> StoredColum
 /// [`decode_blocks_response`]: a peer that disagrees about a historical digest
 /// after having agreed about the current one during the handshake is not
 /// running our schedule, and nothing else it sent is worth keeping.
+///
+/// `asked` is how many sidecars the request asked for, and an answer of more
+/// is refused. Reading stops at [`COLUMNS_RESPONSE_BYTE_BUDGET`].
 pub async fn decode_data_column_sidecars_response<T>(
     io: &mut T,
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
+    asked: usize,
+) -> io::Result<ChunkedResponse<DataColumnSidecar>>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    decode_data_column_sidecars_response_within(
+        io,
+        protocol_label,
+        config,
+        genesis_validators_root,
+        asked,
+        COLUMNS_RESPONSE_BYTE_BUDGET,
+    )
+    .await
+}
+
+/// [`decode_data_column_sidecars_response`] under a byte budget of the
+/// caller's choosing.
+pub(crate) async fn decode_data_column_sidecars_response_within<T>(
+    io: &mut T,
+    protocol_label: &str,
+    config: &Config,
+    genesis_validators_root: Root,
+    asked: usize,
+    budget: usize,
 ) -> io::Result<ChunkedResponse<DataColumnSidecar>>
 where
     T: AsyncRead + Unpin + Send,
@@ -584,8 +635,8 @@ where
         has_context: true,
         // The widest a single request can legitimately ask for, on either
         // column protocol; see `protocols::max_request_data_column_sidecars`.
-        max_chunks: protocols::max_request_data_column_sidecars() as usize,
-        max_bytes: None,
+        max_chunks: asked.min(protocols::max_request_data_column_sidecars() as usize),
+        max_bytes: Some(budget),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
     // Neither bound is the decoder's to enforce. A gloas sidecar's lists are
@@ -706,6 +757,38 @@ where
     Ok(())
 }
 
+/// How many stored envelope answers may read an envelope from the store at
+/// once, across every peer, as [`MAX_STORED_BLOCK_READERS`] is for blocks. A
+/// read gives its permit back before its chunk is written.
+const MAX_STORED_ENVELOPE_READERS: usize = 8;
+
+static STORED_ENVELOPE_READERS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_STORED_ENVELOPE_READERS)));
+
+/// The next envelope of `answer`, as `next` reads it, and the rest of the
+/// answer: read on the blocking pool under a [`STORED_ENVELOPE_READERS`]
+/// permit. `None` once `next` gives none, or when the read panicked, which ends
+/// the answer where it is as a row that fails to read does.
+async fn read_next_stored_envelope<A: Send + 'static>(
+    mut answer: A,
+    next: fn(&mut A) -> Option<StoredEnvelope>,
+) -> Option<(A, StoredEnvelope)> {
+    // Never closed; a closed one only means no read can be made.
+    let permit = Arc::clone(&STORED_ENVELOPE_READERS)
+        .acquire_owned()
+        .await
+        .ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let envelope = next(&mut answer)?;
+        Some((answer, envelope))
+    })
+    .await
+    .inspect_err(|err| error!(%err, "The envelope read task failed; ending the answer"))
+    .ok()
+    .flatten()
+}
+
 /// Write one of this node's own envelope answers (by range or by root),
 /// reading each envelope out of the store just before its chunk goes out.
 ///
@@ -715,24 +798,32 @@ where
 /// are, and where the answer stops, is [`EnvelopeAnswer`]'s business. The
 /// rows go out as stored, decoded as a check but never re-encoded.
 ///
-/// Each read and its decode run here, on the connection's task, as every
-/// response's encoding and compression do (a block answer's blocks are
-/// encoded and compressed the same way). The next read waits on the peer
-/// taking this chunk, so the work is paced by this node's uplink, not by how
-/// much peers ask for. Moving it to the blocking pool would only pay off with
-/// the encoding and compression moved too, for every response type.
+/// Each read runs on the blocking pool, under one of
+/// [`MAX_STORED_ENVELOPE_READERS`] permits, as a block answer's do: it is a
+/// RocksDB point read that may go to disk, then a decode of up to ten
+/// megabytes, and a peer may have an answer open on every stream it is
+/// allowed. One read may pass over many blocks that have no envelope to send
+/// before it finds one that does.
 pub async fn write_stored_envelopes_response<T, I>(
     io: &mut T,
     label: &'static str,
     config: &Config,
     genesis_validators_root: Root,
-    answer: &mut EnvelopeAnswer<I>,
+    answer: &EnvelopeAnswer<I>,
 ) -> io::Result<()>
 where
     T: AsyncWrite + Unpin + Send,
-    I: Iterator<Item = Result<ethlambda_storage::StoredEnvelope, ethlambda_storage::Error>> + Send,
+    I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>> + Clone + Send + 'static,
 {
-    while let Some(envelope) = answer.next_envelope() {
+    // The plan alone, not the envelopes: each read takes it along and hands it
+    // back.
+    let mut unread = answer.clone();
+    while unread.remaining() > 0 {
+        let read = read_next_stored_envelope(unread, EnvelopeAnswer::next_envelope).await;
+        let Some((rest, envelope)) = read else {
+            break;
+        };
+        unread = rest;
         write_execution_payload_envelope_chunk(
             io,
             label,
@@ -837,6 +928,86 @@ where
         Ok(envelope)
     };
     read_bounded_chunked_response(io, protocol_label, limits, bounds_for, decode_chunk).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// What one read of the answers below saw.
+    struct Watched {
+        left: usize,
+        reading: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        task_thread: std::thread::ThreadId,
+    }
+
+    fn watched_read(answer: &mut Watched) -> Option<StoredEnvelope> {
+        assert_ne!(
+            std::thread::current().id(),
+            answer.task_thread,
+            "read on the thread the stream's task runs on"
+        );
+        let reading = answer.reading.fetch_add(1, Ordering::SeqCst) + 1;
+        answer.peak.fetch_max(reading, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2));
+        answer.reading.fetch_sub(1, Ordering::SeqCst);
+        answer.left = answer.left.checked_sub(1)?;
+        Some(StoredEnvelope {
+            slot: answer.left as u64,
+            ssz: Vec::new(),
+        })
+    }
+
+    /// Envelope answers are read off the task that writes them, however many
+    /// are open at most [`MAX_STORED_ENVELOPE_READERS`] at a time, and each
+    /// still gives its envelopes in order to the end. The runtime has the one
+    /// thread, so a read on a task would be on this one.
+    #[tokio::test]
+    async fn stored_envelopes_are_read_on_the_blocking_pool_a_few_at_a_time() {
+        let reading = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let task_thread = std::thread::current().id();
+        let answers = (0..4 * MAX_STORED_ENVELOPE_READERS).map(|_| {
+            let mut answer = Watched {
+                left: 3,
+                reading: Arc::clone(&reading),
+                peak: Arc::clone(&peak),
+                task_thread,
+            };
+            async move {
+                let mut slots = Vec::new();
+                while let Some((rest, envelope)) =
+                    read_next_stored_envelope(answer, watched_read).await
+                {
+                    slots.push(envelope.slot);
+                    answer = rest;
+                }
+                slots
+            }
+        });
+        for slots in futures::future::join_all(answers).await {
+            assert_eq!(slots, [2, 1, 0]);
+        }
+        let peak = peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_STORED_ENVELOPE_READERS).contains(&peak),
+            "{peak} at once"
+        );
+    }
+
+    /// A read that panics ends its answer and gives its permit back.
+    #[tokio::test]
+    async fn a_panicking_envelope_read_ends_its_answer_and_frees_its_permit() {
+        for _ in 0..2 * MAX_STORED_ENVELOPE_READERS {
+            let read = read_next_stored_envelope((), |()| panic!("a read that panics"));
+            let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+            assert!(read.expect("a permit is free").is_none());
+        }
+    }
 }
 
 /// Test fixtures shared by the codec and handler tests.
