@@ -1,0 +1,15 @@
+# Planted bug: batches that never import hold range sync back for good
+# Invariant: SYNC-006
+# Expect: req_resp::handlers::tests::batches_that_never_import_are_forgotten_after_a_stall_window
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 89ec75b1e..dad17c3f9 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3536,7 +3536,6 @@ impl P2PServer {
+             "Blocks handed over above the head never imported; fetching them again"
+         );
+         self.range_fetched_through = head_slot;
+-        self.batches_awaiting_import.clear();
+         // A session still running is fetching past blocks that never
+         // imported, and its batch in flight would raise the watermark again:
+         // both go, and an answer to that batch now matches no request (nor

@@ -123,7 +123,7 @@ use crate::{
         fetch_envelope_from_peer,
         handlers::{
             ColumnBatch, ColumnReport, columns_custodied_by, queue_column_lookup,
-            queue_unasked_columns, resume_range_batch_held_for_custody, send_column_batch,
+            queue_unasked_columns, resume_held_range_batch, send_column_batch,
         },
     },
     swarm_adapter::{DialDenial, SwarmHandle},
@@ -233,6 +233,20 @@ const UNKNOWN_CUSTODY_RANGE_PEERS: usize = 2;
 /// uncovered columns get the unknown-custody fallback and the by-root path, as
 /// they did before the wait existed.
 const RANGE_BATCH_CUSTODY_WAIT: Duration = Duration::from_secs(30);
+
+/// How many beacon range batches may be with the chain actor, not imported,
+/// before the next one is held back.
+///
+/// Import is slower than the wire, and the actor holds only four batches of
+/// envelopes for blocks it has not imported (`MAX_ENVELOPES_AWAITING_IMPORT`,
+/// in the blockchain crate). Past that it drops them, and each dropped one is
+/// asked for again by root when its block's child comes up, a round trip per
+/// block. One batch fewer than it holds, so gossip has room beside them.
+const MAX_RANGE_BATCHES_AWAITING_IMPORT: usize = 3;
+
+/// How often a batch held back for import is looked at again. Short beside the
+/// time a batch takes to import, so the actor never runs out of blocks.
+const RANGE_BATCH_IMPORT_POLL: Duration = Duration::from_millis(500);
 
 /// How many of one peer's addresses a dial attempt starts at once.
 ///
@@ -959,6 +973,17 @@ pub(crate) struct RangeSyncState {
     pub(crate) current_range: Range<u64>,
     /// Latest advertised head slot for each peer.
     pub(crate) peer_set: HashMap<PeerId, u64>,
+    /// The last slot each peer has answered empty through, from
+    /// `current_range.start` on, below the head it claims.
+    ///
+    /// An honest chain can skip every slot of a batch, and a peer claiming a
+    /// head it does not serve answers the same way, so an empty answer is its
+    /// sender's word and nobody else's: it moves that peer's own next request
+    /// past the slots (see [`Self::next_batch`]) and never `current_range`,
+    /// which only delivered blocks move. The word is settled by the next
+    /// batch delivered ([`Self::settle_empty_answers`]), or against the peer
+    /// once it has stood for a stall window ([`Self::overdue_empty_answers`]).
+    empty_through: HashMap<PeerId, EmptyAnswers>,
     pub(crate) in_flight: bool,
     /// Set while the envelopes of the batch just delivered are being fetched
     /// and checked, which only gloas spans have.
@@ -971,6 +996,19 @@ pub(crate) struct RangeSyncState {
     /// When the next batch was first held back for custody, while it still is.
     /// Beacon-only; see [`RANGE_BATCH_CUSTODY_WAIT`].
     pub(crate) custody_wait_since: Option<Instant>,
+    /// When the next batch, held back for import, is next looked at. Beacon
+    /// only; see [`MAX_RANGE_BATCHES_AWAITING_IMPORT`].
+    import_poll_at: Option<Instant>,
+}
+
+/// A peer's empty range answers that nothing has settled yet; see
+/// [`RangeSyncState::empty_through`].
+#[derive(Debug, Clone, Copy)]
+struct EmptyAnswers {
+    /// The last slot answered empty.
+    through: u64,
+    /// The wall-clock slot of the first of them.
+    since: u64,
 }
 
 /// Where a beacon range batch held back for custody stands, as
@@ -992,10 +1030,32 @@ impl RangeSyncState {
             id: NEXT_RANGE_SESSION.fetch_add(1, Ordering::Relaxed),
             current_range,
             peer_set: HashMap::from([(peer, peer_head)]),
+            empty_through: HashMap::new(),
             in_flight: false,
             envelopes_pending: false,
             custody_wait_since: None,
+            import_poll_at: None,
         }
+    }
+
+    /// Hold the next batch back for import. Returns whether the caller has to
+    /// schedule the next look: not while one is still due, so the other calls
+    /// that find the batch held do not each start a timer.
+    pub(crate) fn wait_for_import(&mut self, now: Instant) -> bool {
+        if self.import_poll_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.import_poll_at = Some(now + RANGE_BATCH_IMPORT_POLL);
+        true
+    }
+
+    pub(crate) fn end_import_wait(&mut self) {
+        self.import_poll_at = None;
+    }
+
+    /// Whether the next batch is currently held back, for custody or import.
+    pub(crate) fn is_held_back(&self) -> bool {
+        self.is_waiting_for_custody() || self.import_poll_at.is_some()
     }
 
     /// Hold the next batch back for custody, starting its wait on the first
@@ -1037,26 +1097,110 @@ impl RangeSyncState {
         self.drop_stale_peers();
     }
 
+    /// The next batch, and the peer to ask: of those that have answered empty
+    /// through the fewest slots, the one with the highest head.
+    ///
+    /// Fewest first, so that a peer answering empty takes one batch before
+    /// every other peer has had its turn at the same slots, not every batch
+    /// up to the head it claims.
     pub(crate) fn next_batch(&self) -> Option<(PeerId, Range<u64>)> {
         if self.in_flight || self.envelopes_pending || self.current_range.is_empty() {
             return None;
         }
 
-        let (&peer, &peer_head) = self
+        let (peer, start, peer_head) = self
             .peer_set
             .iter()
-            .filter(|(_, head)| **head >= self.current_range.start)
-            .max_by_key(|(_, head)| **head)?;
-        let peer_end = peer_head.saturating_add(1);
-        let batch_end = self
-            .current_range
-            .start
+            .map(|(peer, head)| (*peer, self.next_slot_for(peer), *head))
+            .filter(|(_, start, head)| head >= start)
+            .min_by_key(|(_, start, head)| (*start, std::cmp::Reverse(*head)))?;
+        let batch_end = start
             .saturating_add(MAX_REQUEST_BLOCKS)
             .min(self.current_range.end)
-            .min(peer_end);
+            .min(peer_head.saturating_add(1));
 
-        (batch_end > self.current_range.start)
-            .then_some((peer, self.current_range.start..batch_end))
+        (batch_end > start).then_some((peer, start..batch_end))
+    }
+
+    /// The first slot `peer` has not answered for.
+    fn next_slot_for(&self, peer: &PeerId) -> u64 {
+        self.empty_through(peer)
+            .map_or(self.current_range.start, |through| {
+                through.saturating_add(1)
+            })
+    }
+
+    /// The last slot `peer` has answered empty through, if its word for it is
+    /// not settled yet.
+    pub(crate) fn empty_through(&self, peer: &PeerId) -> Option<u64> {
+        self.empty_through.get(peer).map(|empty| empty.through)
+    }
+
+    /// Whether some peer has answered empty through `slot`, so that the batch
+    /// ending there has been asked for before.
+    pub(crate) fn answered_empty_through(&self, slot: u64) -> bool {
+        self.empty_through
+            .values()
+            .any(|empty| empty.through >= slot)
+    }
+
+    /// Take `peer`'s word that its chain has no block from its last answer
+    /// through `end_slot`, given at `wall_slot`. Returns whether it can be: a peer whose claimed
+    /// head is in those slots contradicts itself, there being a block at its
+    /// head.
+    pub(crate) fn note_empty_answer(
+        &mut self,
+        peer: &PeerId,
+        end_slot: u64,
+        wall_slot: u64,
+    ) -> bool {
+        let Some(&head) = self.peer_set.get(peer).filter(|head| **head > end_slot) else {
+            return false;
+        };
+        self.in_flight = false;
+        self.empty_through
+            .entry(*peer)
+            .and_modify(|empty| empty.through = end_slot)
+            .or_insert(EmptyAnswers {
+                through: end_slot,
+                since: wall_slot,
+            });
+        // The range is capped at `MAX_SYNC_RANGE` from where it began, and a
+        // gap may be longer: keep a batch above it to ask for.
+        let next = end_slot.saturating_add(1);
+        let end = head
+            .saturating_add(1)
+            .min(next.saturating_add(MAX_SYNC_RANGE));
+        self.current_range.end = self.current_range.end.max(end);
+        true
+    }
+
+    /// Settle every empty answer by the batch just delivered, whose first
+    /// block is at `first_slot`: from the session's cursor, or from past the
+    /// slots its own sender answered empty. Returns the peers it contradicts,
+    /// which answered `first_slot` empty, each with the last slot it did so
+    /// through; the others' answers cover slots the batch shows empty too.
+    pub(crate) fn settle_empty_answers(&mut self, first_slot: u64) -> Vec<(PeerId, u64)> {
+        self.empty_through
+            .drain()
+            .map(|(peer, empty)| (peer, empty.through))
+            .filter(|(_, through)| *through >= first_slot)
+            .collect()
+    }
+
+    /// The peers whose empty answers nothing has settled for `window` slots at
+    /// `wall_slot`, each with the last slot it answered empty.
+    pub(crate) fn overdue_empty_answers(&self, wall_slot: u64, window: u64) -> Vec<(PeerId, u64)> {
+        self.empty_through
+            .iter()
+            .filter(|(_, empty)| empty.since.saturating_add(window) < wall_slot)
+            .map(|(peer, empty)| (*peer, empty.through))
+            .collect()
+    }
+
+    pub(crate) fn remove_peer(&mut self, peer: &PeerId) {
+        self.peer_set.remove(peer);
+        self.empty_through.remove(peer);
     }
 
     pub(crate) fn complete_batch(&mut self, end_slot: u64) {
@@ -1067,13 +1211,15 @@ impl RangeSyncState {
 
     pub(crate) fn fail_peer(&mut self, peer: &PeerId) {
         self.in_flight = false;
-        self.peer_set.remove(peer);
+        self.remove_peer(peer);
         self.drop_stale_peers();
     }
 
     fn drop_stale_peers(&mut self) {
         let start_slot = self.current_range.start;
         self.peer_set.retain(|_, head| *head >= start_slot);
+        self.empty_through
+            .retain(|peer, _| self.peer_set.contains_key(peer));
     }
 }
 
@@ -1895,6 +2041,7 @@ impl P2P {
             lifecycles: PeerLifecycles::default(),
             coverage: Default::default(),
             custody_ledger: Default::default(),
+            bad_column_peers: HashMap::new(),
             peer_table: peer_table.clone(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
@@ -1902,9 +2049,12 @@ impl P2P {
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
+            unasked_columns: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through,
+            batches_awaiting_import: VecDeque::new(),
+            range_tail: None,
             beacon_status: None,
             head_watch: HeadWatch::default(),
             peer_heads: Default::default(),
@@ -2113,6 +2263,9 @@ pub struct P2PServer {
     /// What came of asking each peer for the columns it custodies. Beacon
     /// only. See [`beacon::coverage`].
     pub(crate) custody_ledger: beacon::coverage::CustodyLedger,
+    /// When each peer that served an invalid column may be asked for columns
+    /// again. Kept across a disconnect, or reconnecting would clear it.
+    pub(crate) bad_column_peers: HashMap<PeerId, Instant>,
     /// [`Self::connected_peers`] plus what the Beacon API reports about each
     /// peer, shared with the RPC layer. This actor is its only writer.
     pub(crate) peer_table: PeerTableController,
@@ -2152,6 +2305,12 @@ pub struct P2PServer {
     /// columns have all arrived, its ladder has run out, or nobody is left to
     /// ask (`queue_missing_columns` also drops a stale one to replace it).
     pub(crate) pending_column_requests: HashMap<H256, PendingColumnRequest>,
+    /// Columns nobody could be asked for when their block's lookup ended, or
+    /// before it had one, and since when. Asked for as soon as a peer says it
+    /// keeps them ([`ask_new_custodian`]), rather than at the chain actor's
+    /// next per-slot re-ask, which replaces the entry. One the chain actor
+    /// stopped asking about is dropped after [`UNASKED_COLUMNS_KEPT`].
+    pub(crate) unasked_columns: HashMap<H256, (Instant, Vec<u64>)>,
     pub(crate) outbound_requests: HashMap<ReqRespRequestId, PendingRequestKind>,
     pub(crate) range_sync_state: Option<RangeSyncState>,
 
@@ -2161,6 +2320,14 @@ pub struct P2PServer {
     /// `range_sync_target`. Dropped back to the head when the blocks above
     /// the head never import; see [`Self::expire_range_watermark`].
     pub(crate) range_fetched_through: u64,
+    /// The last block of each beacon range batch handed to the chain actor and
+    /// not seen imported yet, oldest first; see
+    /// [`MAX_RANGE_BATCHES_AWAITING_IMPORT`].
+    pub(crate) batches_awaiting_import: VecDeque<H256>,
+    /// The last block a range answer handed to the chain actor, by its own
+    /// root. A batch from above a gap links to it before it is imported; see
+    /// `req_resp::handlers::builds_below`.
+    pub(crate) range_tail: Option<BatchBlock>,
     /// This node's beacon `Status` (v2), with what it was built from; see
     /// [`Self::beacon_status_v2`].
     pub(crate) beacon_status: Option<(StatusKey, beacon::messages::StatusV2)>,
@@ -2518,7 +2685,7 @@ pub(crate) trait P2PProtocol: Send + Sync {
         start_slot: u64,
         end_slot: u64,
         received: usize,
-        checked: Result<(), String>,
+        checked: Result<H256, String>,
     ) -> Result<(), ActorError>;
     /// A lean `BlocksByRange` answer was checked off the actor; see
     /// [`req_resp::finish_lean_blocks_by_range_response`].
@@ -2716,7 +2883,7 @@ impl P2PServer {
         msg: p2p_protocol::RangeColumnsChecked,
         _ctx: &Context<Self>,
     ) {
-        req_resp::handlers::credit_range_columns(self, msg.peer, msg.stay, &msg.verdicts);
+        req_resp::handlers::settle_range_columns(self, msg.peer, msg.stay, &msg.verdicts);
     }
 
     #[send_handler]
@@ -2892,8 +3059,9 @@ impl P2PServer {
         self.refresh_due_peer_statuses().await;
     }
 
-    /// The deadline of a range batch held back for custody. Scheduled once,
-    /// when the batch starts waiting; see [`RANGE_BATCH_CUSTODY_WAIT`]. One
+    /// The deadline of a range batch held back for custody, or the next look at
+    /// one held back for import. The first is scheduled once, when the batch
+    /// starts waiting; see [`RANGE_BATCH_CUSTODY_WAIT`]. One
     /// that outlives its session only re-checks: a later session's batch
     /// waits from its own start (`RangeSyncState::wait_for_custody`).
     #[send_handler]
@@ -2902,7 +3070,7 @@ impl P2PServer {
         _msg: p2p_protocol::RetryBeaconRangeBatch,
         ctx: &Context<Self>,
     ) {
-        resume_range_batch_held_for_custody(self, ctx).await;
+        resume_held_range_batch(self, ctx).await;
     }
 
     /// Actor lifecycle hook: stop discovery, then save the served ENR one last
@@ -3126,6 +3294,7 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
     }
     let mut batch = ColumnBatch::default();
     for (block_root, columns) in missing {
+        server.unasked_columns.remove(&block_root);
         queue_missing_columns(server, block_root, columns, &mut batch);
     }
     send_column_batch(server, batch).await;
@@ -3189,7 +3358,73 @@ fn queue_missing_columns(
         debug!(%block_root, "Replacing a data column lookup that stopped asking");
         server.pending_column_requests.remove(&block_root);
     }
-    queue_column_lookup(server, block_root, columns, batch);
+    if !queue_column_lookup(server, block_root, columns.clone(), batch) {
+        remember_unasked_columns(server, block_root, columns);
+    }
+}
+
+/// How long [`P2PServer::unasked_columns`] keeps an entry: past the slot in
+/// which the chain actor asks again for a block it still holds.
+const UNASKED_COLUMNS_KEPT: Duration = Duration::from_secs(30);
+
+/// Keep `columns` of `block_root` for [`ask_new_custodian`].
+pub(crate) fn remember_unasked_columns(
+    server: &mut P2PServer,
+    block_root: H256,
+    columns: Vec<u64>,
+) {
+    let unasked = &mut server.unasked_columns;
+    unasked.retain(|_, (since, _)| since.elapsed() < UNASKED_COLUMNS_KEPT);
+    unasked.insert(block_root, (Instant::now(), columns));
+}
+
+/// Ask for the missing columns nobody was asked for, among `learned`: columns
+/// a connected peer has just said it keeps.
+///
+/// At startup the first lookup often comes before any custodian is known. It
+/// ends there, and the chain actor's re-ask is up to a slot away.
+///
+/// Each peer sets this off once per column it announces, and what is asked for
+/// is no longer unasked, so a peer cannot repeat a request by answering again.
+pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
+    let mut wanted: Vec<(H256, Vec<u64>)> = Vec::new();
+    server.unasked_columns.retain(|root, (since, columns)| {
+        let now_kept: Vec<u64> = columns
+            .extract_if(.., |column| learned.contains(column))
+            .collect();
+        let fresh = since.elapsed() < UNASKED_COLUMNS_KEPT;
+        if fresh && !now_kept.is_empty() {
+            wanted.push((*root, now_kept));
+        }
+        fresh && !columns.is_empty()
+    });
+    // A lookup still waiting on another request can have columns nobody was
+    // asked for as well.
+    let open: Vec<H256> = server
+        .pending_column_requests
+        .iter()
+        .filter(|(_, pending)| {
+            !pending.retry_due && pending.unasked().iter().any(|c| learned.contains(c))
+        })
+        .map(|(root, _)| *root)
+        .collect();
+
+    let mut batch = ColumnBatch::default();
+    for root in open {
+        queue_unasked_columns(server, root, &mut batch);
+    }
+    for (root, mut columns) in wanted {
+        // Gossip may have delivered some since.
+        if let Some(slot) = server.store.stored_block_slot(&root).ok().flatten()
+            && let Ok(stored) = server.store.data_column_indices_for(slot, &root)
+        {
+            columns.retain(|column| !stored.contains(column));
+        }
+        if !columns.is_empty() {
+            queue_missing_columns(server, root, columns, &mut batch);
+        }
+    }
+    send_column_batch(server, batch).await;
 }
 
 // --- Manual Handler for swarm events ---
@@ -3348,6 +3583,7 @@ impl P2PServer {
                 "The head moved back below the range watermark; lowering it"
             );
             self.range_fetched_through = head_slot;
+            self.batches_awaiting_import.clear();
             self.end_range_session();
             self.head_watch.forget_deliveries();
         }
@@ -3363,6 +3599,7 @@ impl P2PServer {
         if !above_head {
             self.head_watch.clear_delivery();
         }
+        peer_heads::fail_overdue_empty_answers(self, wall_slot);
         // Suspects the head has passed, or that have served their time.
         peer_heads::clear_suspects(self, head_slot, wall_slot);
         let flat_for = self.head_watch.flat_for(head_slot, wall_slot, delivering);
@@ -3377,6 +3614,7 @@ impl P2PServer {
             "Blocks handed over above the head never imported; fetching them again"
         );
         self.range_fetched_through = head_slot;
+        self.batches_awaiting_import.clear();
         // A session still running is fetching past blocks that never
         // imported, and its batch in flight would raise the watermark again:
         // both go, and an answer to that batch now matches no request (nor
@@ -5025,6 +5263,7 @@ pub(crate) mod test_support {
             lifecycles: Default::default(),
             coverage: Default::default(),
             custody_ledger: Default::default(),
+            bad_column_peers: HashMap::new(),
             peer_table: ethlambda_network_api::PeerTableController::default(),
             peer_custody: HashMap::new(),
             peer_metadata: HashMap::new(),
@@ -5032,9 +5271,12 @@ pub(crate) mod test_support {
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
+            unasked_columns: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through: 0,
+            batches_awaiting_import: Default::default(),
+            range_tail: None,
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
             peer_heads: Default::default(),
@@ -8438,6 +8680,72 @@ mod tests {
         }
         server.peer_custody.insert(holder, vec![1]);
         (server, holder, silent)
+    }
+
+    #[tokio::test]
+    async fn columns_nobody_could_be_asked_for_are_asked_of_the_first_peer_that_keeps_them() {
+        let (mut server, holder, silent) = column_server().await;
+        server.connected_peers.clear();
+        let root = H256::repeat_byte(0x71);
+        fetch_missing_columns(&mut server, root, vec![1, 2]).await;
+        assert!(server.outbound_requests.is_empty(), "nobody is connected");
+
+        server
+            .connected_peers
+            .insert(holder, ConnectionDirection::Inbound);
+        ask_new_custodian(&mut server, &[7]).await;
+        assert!(server.outbound_requests.is_empty(), "not a missing column");
+
+        ask_new_custodian(&mut server, &[1]).await;
+        assert_eq!(column_requests(&server), vec![vec![(root, vec![1])]]);
+        assert_eq!(server.unasked_columns[&root].1, vec![2], "2 still waits");
+
+        // The same news again asks nothing: 1 is no longer unasked.
+        ask_new_custodian(&mut server, &[1]).await;
+        assert_eq!(server.outbound_requests.len(), 1);
+
+        // A custodian of 2 joins the lookup that is open by now.
+        server
+            .connected_peers
+            .insert(silent, ConnectionDirection::Inbound);
+        server.peer_custody.insert(silent, vec![2]);
+        ask_new_custodian(&mut server, &[2]).await;
+        let pending = &server.pending_column_requests[&root];
+        assert_eq!(pending.asked, HashMap::from([(1, holder), (2, silent)]));
+        assert!(server.unasked_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_open_lookup_asks_a_new_custodian_for_what_nobody_covered() {
+        let (mut server, holder, silent) = column_server().await;
+        server.connected_peers.remove(&silent);
+        let root = H256::repeat_byte(0x72);
+        let mut pending = PendingColumnRequest::new(vec![1, 2], 5);
+        pending.asked.insert(1, holder);
+        server.pending_column_requests.insert(root, pending);
+
+        server
+            .connected_peers
+            .insert(silent, ConnectionDirection::Inbound);
+        server.peer_custody.insert(silent, vec![2]);
+        ask_new_custodian(&mut server, &[2]).await;
+
+        assert_eq!(column_requests(&server), vec![vec![(root, vec![2])]]);
+    }
+
+    #[tokio::test]
+    async fn unasked_columns_the_chain_actor_stopped_asking_about_are_dropped() {
+        let (mut server, _, _) = column_server().await;
+        let old = Instant::now()
+            .checked_sub(UNASKED_COLUMNS_KEPT + Duration::from_secs(1))
+            .expect("the clock is past the window");
+        let root = H256::repeat_byte(0x73);
+        server.unasked_columns.insert(root, (old, vec![1]));
+
+        ask_new_custodian(&mut server, &[1]).await;
+
+        assert!(server.unasked_columns.is_empty());
+        assert!(server.outbound_requests.is_empty());
     }
 
     #[tokio::test]

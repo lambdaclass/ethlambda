@@ -12,11 +12,9 @@
 //! Gossipsub is what can do either, for a verdict reported late. An `Accept`
 //! forwards the message gossipsub holds to the mesh, which is the
 //! re-broadcast. A `Reject` charges the invalid-message penalty (P4) to the
-//! peer the message came from and to every peer that sent a copy, but only on
-//! a topic with score parameters, and `data_column_sidecar_{subnet_id}` has
-//! none (see [`crate::beacon::scoring`]): until it does, the late `Reject`
-//! marks the message invalid and blames nobody, as an immediate one on a
-//! column topic already does. Publishing the sidecar again would send
+//! peer the message came from and to every peer that sent a copy, which is the
+//! retroactive downscore (see [`crate::beacon::scoring`] for what it costs).
+//! Publishing the sidecar again would send
 //! nothing: gossipsub keeps a received id in its duplicate cache for the whole
 //! `seen_ttl` and refuses a publish of the same bytes as `Duplicate`. And the
 //! `Ignore` every other queued message is reported with at once removes the
