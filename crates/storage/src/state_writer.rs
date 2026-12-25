@@ -1341,15 +1341,10 @@ impl StateWriter {
     /// holds that snapshot's bytes. A miss (a restart, or a fork off an older
     /// block) resolves the snapshot with [`nearest_snapshot_root`] and, if the
     /// memo is for another snapshot, reads its `States` row and replaces the
-    /// memo. `Err` when the parent's deltas do not lead to a snapshot.
-    ///
-    /// # Panics
-    ///
-    /// If the snapshot has no row. This is only reached once
-    /// [`Self::diff_base`] has found a parent block, which is only ever true
-    /// once that parent's own state has already been written, and a state's
-    /// snapshot is committed before the state itself: this thread is the only
-    /// writer and drains requests in order.
+    /// memo. `Err` when the parent's deltas do not lead to a snapshot, or lead
+    /// to a block with no `States` row. Only a corrupt delta or a lost row does
+    /// that: a state's snapshot is committed before the state itself, since this
+    /// thread is the only writer and drains requests in order.
     fn load_snapshot_base(&mut self, parent_root: H256) -> Result<H256, Error> {
         let snapshot_root = match self.last_base {
             Some((last_root, snapshot_root)) if last_root == parent_root => snapshot_root,
@@ -1370,12 +1365,17 @@ impl StateWriter {
             return Ok(snapshot_root);
         }
         let view = self.backend.begin_read().expect("read view");
-        let slot = try_block_slot_in(view.as_ref(), Chain::Beacon, &snapshot_root)?
-            .expect("the snapshot's block must exist");
-        let key = encode_slot_root_key(slot, &snapshot_root);
-        let bytes = view
-            .read_with(Table::States, &key, <[u8]>::to_vec)?
-            .expect("the parent's snapshot must be committed before the parent itself");
+        let snapshot = match try_block_slot_in(view.as_ref(), Chain::Beacon, &snapshot_root)? {
+            Some(slot) => {
+                let key = encode_slot_root_key(slot, &snapshot_root);
+                view.read_with(Table::States, &key, <[u8]>::to_vec)?
+            }
+            None => None,
+        };
+        let bytes = snapshot.ok_or_else(|| {
+            let reason = "its deltas lead to a block with no snapshot".to_owned();
+            corrupt_state(&parent_root, reason)
+        })?;
         self.snapshot_memo = Some((snapshot_root, bytes));
         Ok(snapshot_root)
     }

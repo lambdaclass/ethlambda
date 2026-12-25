@@ -1180,6 +1180,58 @@ pub(crate) mod test_utils {
         beacon_store_with_genesis(state, config, 1_606_824_023)
     }
 
+    /// Moves `store`'s `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560) to
+    /// `epoch`. Before `store` is cloned: see [`Store::replace_config`].
+    pub(crate) fn disable_attester_slashings_from(store: &mut Store, epoch: u64) {
+        let config = (*store.config()).clone();
+        store.replace_config(config.with_attester_slashings_disabled_epoch(epoch));
+    }
+
+    /// `validators` (ascending) voting together for each of the two blocks
+    /// `blocks` names, in `state`'s epoch: a valid double-vote slashing of
+    /// every one.
+    pub(crate) fn double_vote(
+        state: &BeaconState,
+        validators: &[u64],
+        blocks: (u8, u8),
+    ) -> ethlambda_types::beacon::containers::electra::AttesterSlashing {
+        use ethlambda_state_transition::beacon::helpers::accessors::get_domain;
+        use ethlambda_state_transition::beacon::helpers::test_state::sign_for;
+        use ethlambda_types::beacon::constants::DOMAIN_BEACON_ATTESTER;
+        use ethlambda_types::beacon::containers::{electra, shared};
+        use ethlambda_types::beacon::primitives::{HashTreeRoot as _, Root};
+        use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_signing_root};
+
+        let slot = state.slot();
+        let epoch = compute_epoch_at_slot(slot);
+        let domain = get_domain(state, DOMAIN_BEACON_ATTESTER, Some(epoch));
+        let vote = |block: u8| {
+            let data = shared::AttestationData {
+                slot,
+                beacon_block_root: Root::repeat_byte(block),
+                target: shared::Checkpoint {
+                    epoch,
+                    root: Root::ZERO,
+                },
+                ..Default::default()
+            };
+            let signing_root = compute_signing_root(data.hash_tree_root(), domain);
+            let signatures: Vec<_> = validators
+                .iter()
+                .map(|&validator| sign_for(validator as usize, signing_root))
+                .collect();
+            electra::IndexedAttestation {
+                attesting_indices: validators.to_vec().try_into().unwrap(),
+                data,
+                signature: ethlambda_state_transition::beacon::bls::aggregate(&signatures).unwrap(),
+            }
+        };
+        electra::AttesterSlashing {
+            attestation_1: vote(blocks.0),
+            attestation_2: vote(blocks.1),
+        }
+    }
+
     /// [`beacon_store_at`] on a wall clock whose slot `clock_slot` began a
     /// second ago, for endpoints that bound a request by the current epoch.
     pub(crate) fn beacon_store_at_clock(state: BeaconState, clock_slot: u64) -> (Store, H256) {

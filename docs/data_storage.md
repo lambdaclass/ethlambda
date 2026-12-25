@@ -999,7 +999,7 @@ deltas in a row than an interval has slots (which no build's writer leaves), and
 a target length past 1 GiB (`MAX_STATE_LEN`) are each `Error::CorruptState`,
 before anything is allocated for the state. The writer, which walks the same
 frames to find its base, writes the state as a snapshot instead when its parent's
-frames or block row are corrupt.
+frames or block row are corrupt, or lead to a block with no `States` row.
 
 A `StateDiff` stores only what cannot be recovered elsewhere: the target slot,
 justified/finalized checkpoints, and the justification fields

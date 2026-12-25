@@ -13101,6 +13101,9 @@ mod tests {
         }
     }
 
+    /// A block [`assert_written_whole_over`] stores without a state.
+    const STATELESS_ROOT: H256 = H256([0xdd; 32]);
+
     /// The writer finds its snapshot through the parent's block row and, after
     /// a restart, its delta. When either is corrupt the state is written whole,
     /// and reads back; the writer's thread neither dies nor walks for ever.
@@ -13108,6 +13111,9 @@ mod tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
         let mut store = beacon_test_store(backend.clone());
         let tip = insert_beacon_chain(&mut store, 0..=2, H256::ZERO);
+        store
+            .insert_signed_block(STATELESS_ROOT, beacon_test_block(1, H256::ZERO))
+            .expect("insert block");
         drop(store);
         let mut batch = backend.begin_write().expect("write batch");
         batch.put_batch(table, vec![(key(&tip), row)]).expect("put");
@@ -13134,7 +13140,7 @@ mod tests {
     fn a_state_over_a_corrupt_parent_delta_is_written_whole() {
         let looped = beacon_chain_root(2);
         let unknown = H256::from([0xee; 32]);
-        for base in [looped, unknown] {
+        for base in [looped, unknown, STATELESS_ROOT] {
             let row = crate::beacon_state_delta::frame(base, 2, 8, b"delta");
             let key = |tip: &H256| encode_slot_root_key(2, tip);
             assert_written_whole_over(Table::StateDiffs, key, row);
@@ -17882,14 +17888,15 @@ mod tests {
     /// A by-root answer carries no column of a block parked before import,
     /// nor of one whose payload the execution client refused, though both keep
     /// their block row and their columns. Importing the parked one brings its
-    /// columns into the next answer.
+    /// columns into the next answer. A gloas block stays admitted when its own
+    /// payload is refused, and its columns are left out all the same.
     #[test]
     fn a_root_answer_leaves_out_the_columns_of_parked_and_refused_blocks() {
         use crate::beacon_api_index::ExecutionVerdict;
 
         let mut store = beacon_test_store_with_anchor();
-        let root_of = |slot: u64, parent| {
-            let block = beacon_test_block(slot, parent);
+        let root_of = |block: SignedBeaconBlock| {
+            let slot = block.slot();
             let root = block.message_hash_tree_root();
             for index in [0, 7] {
                 store
@@ -17898,15 +17905,19 @@ mod tests {
             }
             (root, block)
         };
-        let (imported, imported_block) = root_of(9, H256::ZERO);
-        let (parked, parked_block) = root_of(10, H256::repeat_byte(0xee));
+        let (imported, imported_block) = root_of(beacon_test_block(9, H256::ZERO));
+        let (parked, parked_block) = root_of(beacon_test_block(10, H256::repeat_byte(0xee)));
+        let (gloas, gloas_block) = root_of(gloas_test_block(11, imported));
         store.insert_signed_block(imported, imported_block).unwrap();
         store
             .insert_pending_block(parked, parked_block.clone())
             .unwrap();
         let served = |store: &Store| -> Vec<(u64, H256)> {
             store
-                .data_column_sidecars_of([parked, imported].map(|root| (root, vec![0, 7])), 16)
+                .data_column_sidecars_of(
+                    [gloas, parked, imported].map(|root| (root, vec![0, 7])),
+                    16,
+                )
                 .unwrap()
                 .map(|row| row.unwrap())
                 .map(|row| (row.slot, row.root))
@@ -17930,6 +17941,21 @@ mod tests {
             assert_eq!(served(&store).len(), columns, "{verdict:?}");
         }
         assert!(store.has_admitted_block(&imported).unwrap());
+        assert_eq!(served(&store), [(9, imported); 2]);
+
+        // The admission check lets a refused gloas block through, so only the
+        // verdict on its payload keeps its columns back.
+        store.insert_signed_block(gloas, gloas_block).unwrap();
+        for verdict in [ExecutionVerdict::NotValidated, ExecutionVerdict::Valid] {
+            store.record_execution_verdict(gloas, verdict);
+            assert_eq!(
+                served(&store),
+                [(11, gloas), (11, gloas), (9, imported), (9, imported)],
+                "{verdict:?}"
+            );
+        }
+        store.record_execution_verdict(gloas, ExecutionVerdict::Invalid);
+        assert!(store.has_admitted_block(&gloas).unwrap(), "the premise");
         assert_eq!(served(&store), [(9, imported); 2]);
     }
 

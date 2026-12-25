@@ -315,7 +315,7 @@ function that updates the metric (the blockchain crate's style):
 
 ```rust
 static LEAN_STATE_TRANSITION_TIME_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
-    register_histogram!("lean_metric_name", "Description", vec![...]).unwrap()
+    register_histogram!("metric_name", "Description", vec![...]).unwrap()
 });
 
 pub fn update_head_slot(slot: u64) {
