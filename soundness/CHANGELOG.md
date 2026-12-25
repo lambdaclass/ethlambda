@@ -3,6 +3,39 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — range sync across empty spans
+
+`SYNC-004` joins S2, which makes 63 enforced invariants, 36 in S2. Its row is in
+the `S2 invariants` table under "Foundation, S0 network and Beacon API bounds, S2
+light client and rewards".
+
+- Range sync passes a run of missed slots of any length, on both chains, and the
+  honest peers that serve it keep their standing.
+- An empty answer is believed of nobody but its sender, and ends in a failure
+  unless that peer's own next blocks bear it out.
+
+13 tests, eight patches. `net-007-padded-beacon-range-answer-taken` is refreshed
+for the lines around it, its mutation unchanged.
+
+### Evidence
+
+- The 13 tests registered for `SYNC-004` pass, with every other test of
+  `ethlambda-p2p` (1073 passed, 2 ignored).
+- Each of its 8 planted patches, applied by hand, fails its expected test, and
+  so does the refreshed `NET-007` one.
+- `./soundness/verify.sh --structural` passes.
+- `./soundness/verify.sh --full` has not been recorded with `SYNC-004` in the
+  registry.
+
+### Remaining limitations
+
+- A gap is asked of each peer in the session in turn, one batch at a time.
+- A peer whose blocks above the gap build on a branch this node has none of is
+  failed, as it was before; that branch is left to the parent lookups of gossiped
+  blocks.
+- The tests drive whole sessions against a chain actor stand-in, not a network
+  with a run of missed slots.
+
 ## S2 — refused branches, gossip bounds, restart repair and corrupt rows
 
 `FC-003`, `FC-004`, `FC-005`, `GOSSIP-002`, `DA-005`, `STORE-004` and `STORE-005`
@@ -1990,6 +2023,13 @@ The Makefile's two test halves at `9e5ee06c`:
 | `GOSSIP-005` | Beacon | `join_aggregator_subnets` skipped a duty on a subnet the node already backbones, but votes are pooled only for the subnets recorded there, so an aggregator whose committee fell on one of the 2 backbone subnets of 64 found no votes of others to aggregate. | Every duty's subnet is recorded; only the topic's join, leave and move at a fork boundary skip a backbone subnet, which its digest's own topics carry. |
 | `API-010` | Beacon | `produceBlockV3` built on whatever head it found, where `produceBlockV4` refuses an optimistic one, and the build started ahead of the slot did the same. All three calls that start a build took the `payloadId` of a `forkchoiceUpdated` answer without reading its status. | Both endpoints answer `503` on a head whose payload is not `VALID`, before anything is built or bid for, and no build starts ahead on one. The engine client hands back a build id only beside `VALID`, for V3 and V4. |
 | `SYNC-003` | Shared | Checkpoint sync collected each response whole, whatever its length, with no bound but the read timeout, which every byte resets: a peer could send without end, or a byte now and then, and take startup's memory or its time. | Bodies are read chunk by chunk, up to 1 GiB for a state and `MAX_PAYLOAD_SIZE` for a block or an envelope, on both chains; a longer `Content-Length` is refused first. A request may take 30 minutes in all. Either failure moves on to the next URL. |
+| `SYNC-004` | Shared | A range answer with no block failed its peer and moved nothing, so range sync never passed a batch-long run of missed slots, and the honest peers asked for it became suspects whose claims stopped counting. | An empty answer below the head its sender claims moves that peer's own next request alone. It is settled by the peer's next blocks, which must build on a block from before the slots, or else by a failure: another peer's block in the slots, an empty answer at the claimed head, a claim taken back, or a stall window with nothing to settle it. |
+| `SYNC-005` | Beacon | The genesis block was rebuilt with an empty body at every fork, but a gloas genesis block carries the state's own payload bid, so the node refused the genesis of a network that starts at gloas, Ephemery's among them. | The body follows the header's `body_root`: the state's bid, or empty where the header commits to an empty body. |
+| `SYNC-006` | Beacon | Range sync fetched on while import fell behind. The chain actor holds 512 envelopes for blocks not yet imported and dropped the rest, and each was then asked for by root when its child came up. | The next batch waits while three handed over are not imported, judged by each batch's last block. |
+| `VC-001` | Beacon | Outside distributed mode a subscription round sent every duty held, those whose slot had passed included. Nimbus answers the first one two slots old with a 400 and drops the entries after it, so a round sent mid-epoch, to a node just let back in or after a reorg, was lost whole or in part. | A round names the duties from the first slot still to be served on, and is not sent when none is left. |
+| `GOSSIP-006` | Beacon | Gossipsub charges an invalid message only on a topic with score parameters, and the column topics had none. An invalid column, rejected at once or after its gloas block imported, cost its senders nothing, and this node has no other peer score to charge. | Every column subnet has parameters under every held digest, for invalid messages alone. An invalid column costs what an invalid message costs on any other scored topic; one block of them does not disconnect a peer, two do. |
+| `PEER-009` | Beacon | A column the chain checks refused cost the peer that served it nothing beyond that one by-root lookup, and nothing at all by range, so it was as likely as any other to be asked next. | The peer is asked for no column for 30 minutes, reconnected or not. An ignored, parked or unjudged column is held against nobody. |
+| `API-013` | Beacon | Both clients' versions were appended to the graffiti of every block, with no way to opt out. | `--disable-graffiti-client-versions` leaves the graffiti as the validator client sent it. Without the flag nothing changes. |
 
 ### Evidence
 

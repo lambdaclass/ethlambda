@@ -1,0 +1,16 @@
+# Planted bug: only the first column subnets have score parameters
+# Invariant: GOSSIP-006
+# Expect: beacon::scoring::tests::only_the_beacon_swarm_scores_peers
+diff --git a/crates/net/p2p/src/beacon/scoring.rs b/crates/net/p2p/src/beacon/scoring.rs
+index b27bbdd31..9003edad9 100644
+--- a/crates/net/p2p/src/beacon/scoring.rs
++++ b/crates/net/p2p/src/beacon/scoring.rs
+@@ -415,7 +415,7 @@ impl ScoreSettings {
+             invalid_message_deliveries_weight: -self.max_positive_score / DATA_COLUMN_WEIGHT,
+             invalid_message_deliveries_decay: self.decay(self.epoch * 50),
+         };
+-        (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT)
++        (0..DATA_COLUMN_SIDECAR_SUBNET_COUNT / 2)
+             .map(|subnet_id| {
+                 let topic = IdentTopic::new(data_column_topic_name(fork_digest, subnet_id));
+                 (topic, params.clone())

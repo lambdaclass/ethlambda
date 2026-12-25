@@ -1,0 +1,16 @@
+# Planted bug: a peer that served a forged column by root is asked by every later lookup
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 78b8e2068..fd895293e 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3182,7 +3182,7 @@ fn report_column_request(
+     let block_root = report.request.block_root;
+     note_fresh_columns(server, report);
+     if let ColumnReply::Answered(verdicts) = &report.reply {
+-        hold_bad_columns_against(server, report.request.peer, verdicts);
++        let _ = verdicts;
+     }
+     let pending = server.pending_column_requests.get_mut(&block_root)?;
+     let outcome = settle_column_report(pending, report);

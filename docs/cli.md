@@ -128,6 +128,7 @@ from a normal build.
 | `--safe-slots-to-import-optimistically` | the specification's own value | How far behind the wall clock a block must be before it may be imported optimistically on age alone |
 | `--always-prepare-payload` | off | Publish the `payload_attributes` event for every slot, not only for proposers a validator client registered through `prepare_beacon_proposer`. For an external block builder reading this node's event stream (ethereum-package's buildoor). With `--execution-endpoint` it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer's signed preferences on gloas, else `--fallback-fee-recipient`, else the zero address. Lighthouse's flag of the same name |
 | `--disable-eip-8560` | off (EIP-8560 enforced) | Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from the network's `ATTESTER_SLASHINGS_DISABLED_EPOCH` on: a block carrying an attester slashing fails import, is REJECTed on `beacon_block` gossip and refused by `POST /eth/v2/beacon/blocks`; produced blocks carry none; `attester_slashing` gossip is IGNOREd and not relayed; and `POST /eth/v2/beacon/pool/attester_slashings` answers `400`. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled) |
+| `--disable-graffiti-client-versions` | off (versions appended) | Leave the graffiti of produced blocks as the validator client sent it, instead of appending the execution client's and this client's codes and commits (see [`rpc.md`](rpc.md#validator-endpoints)). A block requested without graffiti then has an empty one. It does not change what `/eth/v1/node/version`, `/eth/v2/node/version` or the p2p agent string report. Lighthouse's `--private`, Lodestar's `--graffitiAppend=false` and Grandine's `--disable-blockprint-graffiti` are the counterparts for graffiti |
 | `--fallback-fee-recipient` | none | Execution address (20 bytes of hex, `0x` optional) a locally built payload pays when no validator client named a fee recipient for the proposer through `prepare_beacon_proposer` or a builder registration (and, on gloas, no signed proposer preferences name one). Without it such a payload pays the zero address and its fees are lost. The zero address itself is accepted but reported at error at startup, since a proposal that falls back to it logs only at debug. It does not register the proposer: `payload_attributes` events still need `prepare_beacon_proposer` or `--always-prepare-payload`. Lighthouse's beacon-node `--suggested-fee-recipient` |
 | `--builder` | none | Base URL of a builder API endpoint, normally MEV-Boost (e.g. `http://127.0.0.1:18550`). Without it every block is built locally |
 | `--builder-header-timeout` | `1000` | Milliseconds block production waits for the builder's bid; also sent to the builder as `X-Timeout-Ms`. Requires `--builder` |
@@ -736,7 +737,10 @@ for this epoch and the next, fetches this epoch's proposer duties (from fulu
 the next epoch's too, through the v2 endpoint, since the state's proposer
 lookahead fixes them an epoch ahead), subscribes
 to the committee subnets the attester duties need, and registers each
-validator's fee recipient with the beacon node. The subscription also tells the
+validator's fee recipient with the beacon node. A subscription round, sent at
+the epoch's start or again in the middle of it, leaves out the duties whose
+slot has passed: a Nimbus node refuses the request at the first one two slots
+old, and drops the rest. The subscription also tells the
 node which committees this client will aggregate for, which it has to know in
 advance so it can collect the votes.
 
@@ -1835,7 +1839,8 @@ read of it fails, takes the validator's own graffiti, else none.
 With none of them, the block request carries no `graffiti` parameter and the
 beacon node applies its own default. An ethlambda beacon node reads an absent
 graffiti as an empty one and appends both clients' codes and commits to it,
-as it does to any graffiti (see [`rpc.md`](rpc.md#validator-endpoints)).
+as it does to any graffiti unless it runs with
+`--disable-graffiti-client-versions` (see [`rpc.md`](rpc.md#validator-endpoints)).
 
 `--graffiti-file` takes Lighthouse's format, so a file written for
 Lighthouse's flag works unchanged:

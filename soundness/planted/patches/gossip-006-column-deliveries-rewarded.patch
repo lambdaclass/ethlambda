@@ -1,0 +1,20 @@
+# Planted bug: a peer earns score for columns delivered, and can pay for invalid messages with it
+# Invariant: GOSSIP-006
+# Expect: beacon::scoring::tests::a_column_topic_scores_invalid_messages_only
+diff --git a/crates/net/p2p/src/beacon/scoring.rs b/crates/net/p2p/src/beacon/scoring.rs
+index b27bbdd31..c59a03156 100644
+--- a/crates/net/p2p/src/beacon/scoring.rs
++++ b/crates/net/p2p/src/beacon/scoring.rs
+@@ -401,9 +401,9 @@ impl ScoreSettings {
+             time_in_mesh_weight: 0.0,
+             time_in_mesh_quantum: self.slot,
+             time_in_mesh_cap: 0.0,
+-            first_message_deliveries_weight: 0.0,
+-            first_message_deliveries_decay: 0.0,
+-            first_message_deliveries_cap: 0.0,
++            first_message_deliveries_weight: 1.0,
++            first_message_deliveries_decay: 0.5,
++            first_message_deliveries_cap: 40.0,
+             mesh_message_deliveries_weight: 0.0,
+             mesh_message_deliveries_decay: 0.0,
+             mesh_message_deliveries_cap: 0.0,

@@ -742,8 +742,9 @@ the chain actor writes, so no request waits on the actor.
   (`hello LA3c4d`). A request without `graffiti` is read as an empty one, so
   its block carries the suffix alone (`RH1a2bLA3c4d`). The
   suffix shrinks rather than cutting the validator's text short, in
-  Lighthouse's tiers, and is appended to every block with no opt-out; the
-  `graffiti_policy` parameter Lighthouse's validator client sends is not read.
+  Lighthouse's tiers, and is appended to every block unless the node runs with
+  `--disable-graffiti-client-versions`, which leaves the graffiti as sent and
+  does not ask the execution client for its version; the `graffiti_policy` parameter Lighthouse's validator client sends is not read.
   `LA` is ethlambda's own code: `identification.md` reserves none for it and
   lets an unlisted client pick any two letters no listed client uses.
 - **`POST beacon/blocks`** takes JSON or SSZ, by `Content-Type` as above, and

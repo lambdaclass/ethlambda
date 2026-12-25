@@ -16,7 +16,7 @@
 //! fails over on; a block whose blobs do not verify is a 400.
 //!
 //! The validator client's graffiti gets this node's and its execution client's
-//! versions appended, always; see [`super::graffiti`].
+//! versions appended, unless the operator opted out; see [`super::graffiti`].
 
 use axum::{
     Extension, Router,
@@ -36,7 +36,7 @@ use ethlambda_blockchain::{
 use ethlambda_engine::{
     EngineClient,
     building::{BuiltPayload, PayloadId},
-    types::{ClientVersionV1, uint256},
+    types::uint256,
 };
 use ethlambda_network_api::RpcToP2PRef;
 use ethlambda_state_transition::beacon::{
@@ -714,7 +714,7 @@ async fn get_block(
     Extension(engine): Extension<Option<EngineClient>>,
     Extension(sync_pool): Extension<SharedSyncCommitteePool>,
     Extension(fee_recipients): Extension<FeeRecipients>,
-    Extension(OwnVersion(own_version)): Extension<OwnVersion>,
+    Extension(own_version): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
     builder: Option<Extension<Arc<Builder>>>,
     prepared: Option<Extension<PreparedPayloads>>,
@@ -940,7 +940,7 @@ async fn produce(
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
     prepared: Option<&PreparedPayloads>,
-    own_version: &ClientVersionV1,
+    own_version: &OwnVersion,
     builder: Option<&Builder>,
     boost_factor: u64,
     slot: Slot,
@@ -1715,14 +1715,15 @@ mod tests {
             .layer(Extension(sync_status))
             .layer(Extension(SharedSyncCommitteePool::default()))
             .layer(Extension(FeeRecipients::default()))
-            .layer(Extension(OwnVersion(Arc::new(
-                ethlambda_engine::types::ClientVersionV1 {
+            .layer(Extension(OwnVersion {
+                version: Arc::new(ethlambda_engine::types::ClientVersionV1 {
                     code: "LA".to_string(),
                     name: "ethlambda".to_string(),
                     version: "ethlambda/test".to_string(),
                     commit: "0x3c4d7e8f".to_string(),
-                },
-            ))))
+                }),
+                in_graffiti: true,
+            }))
     }
 
     fn infinity_reveal() -> String {
