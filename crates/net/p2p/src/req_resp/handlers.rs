@@ -332,7 +332,8 @@ async fn handle_outbound_response(
                     kind = "beacon_metadata_response",
                     peer_count, "P2P message received"
                 );
-                handle_metadata_response(server, peer, metadata);
+                let learned = handle_metadata_response(server, peer, metadata);
+                crate::ask_new_custodian(server, &learned).await;
                 // A peer's custody usually becomes known here, so
                 // a range batch held back for it may go now.
                 resume_range_batch_held_for_custody(server, ctx).await;
@@ -3384,7 +3385,8 @@ enum Retirement {
 /// A lookup that ends short of its columns is not lost for good: the chain
 /// actor asks again on every slot tick for every block or envelope still
 /// held, and that ask starts a new lookup against whatever peers this node
-/// has by then.
+/// has by then. Columns nobody could be asked for do not wait for it if a peer
+/// that keeps them turns up first ([`crate::ask_new_custodian`]).
 fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retirement) {
     let Some(pending) = server.pending_column_requests.remove(&block_root) else {
         return;
@@ -3409,6 +3411,7 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
                 "No connected peer is left to ask for these columns; leaving them to the next re-ask"
             );
             metrics::inc_data_column_fetch_failure("no_custodian");
+            crate::remember_unasked_columns(server, block_root, missing);
         }
         // The old lookup cleared its written-off peers and asked them all
         // again; the next re-ask's fresh lookup does that now, a slot later.
@@ -3420,10 +3423,12 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
                 "Every connected peer failed this lookup; leaving its columns to the next re-ask"
             );
             metrics::inc_data_column_fetch_failure("peers_exhausted");
+            crate::remember_unasked_columns(server, block_root, missing);
         }
         // Counted as `no_peers` where the send found nobody connected.
         Retirement::NoPeers => {
             debug!(%block_root, "No connected peers to ask for this lookup's columns");
+            crate::remember_unasked_columns(server, block_root, pending.columns);
         }
         // Not counted: no peer failed it, and the send said what did.
         Retirement::NotSent => {
@@ -3882,7 +3887,15 @@ async fn handle_pong(server: &mut P2PServer, peer: PeerId, ping: Ping) {
 /// sampling and say nothing about it, so a peer answering in those versions
 /// keeps whatever its ENR seeded and is otherwise treated as unknown. That is
 /// the same graceful handling lighthouse gives a metadata/v2 peer.
-fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: BeaconMetaData) {
+///
+/// Returns the columns the peer was not known to keep while connected: all of
+/// its custody on its first answer, whatever its ENR seeded, and only what it
+/// added on a later one.
+fn handle_metadata_response(
+    server: &mut P2PServer,
+    peer: PeerId,
+    metadata: BeaconMetaData,
+) -> Vec<u64> {
     debug!(%peer, "Peer metadata received");
     let (seq_number, attnets) = match &metadata {
         BeaconMetaData::V1(v1) => (v1.seq_number, &v1.attnets),
@@ -3895,13 +3908,25 @@ fn handle_metadata_response(server: &mut P2PServer, peer: PeerId, metadata: Beac
     // themselves, and `record_peer_custody` cannot, since the dial loop also
     // seeds a candidate's custody from its ENR before it is connected.
     if !server.connected_peers.contains_key(&peer) {
-        return;
+        return Vec::new();
     }
+    let answered_before = server
+        .peer_metadata
+        .get(&peer)
+        .is_some_and(|age| age.seq_number.is_some());
+    let known = match server.peer_custody.get(&peer) {
+        Some(columns) if answered_before => columns.clone(),
+        _ => Vec::new(),
+    };
     crate::beacon::handler::record_metadata_seq(server, peer, seq_number);
     record_peer_attnets(server, peer, subnets_in(attnets));
-    if let BeaconMetaData::V3(v3) = metadata {
-        record_peer_custody(server, peer, v3.custody_group_count);
-    }
+    let BeaconMetaData::V3(v3) = metadata else {
+        return Vec::new();
+    };
+    record_peer_custody(server, peer, v3.custody_group_count);
+    let mut learned = server.peer_custody.get(&peer).cloned().unwrap_or_default();
+    learned.retain(|column| !known.contains(column));
+    learned
 }
 
 /// The subnets `attnets` sets, ascending.
@@ -5660,6 +5685,7 @@ pub(crate) mod tests {
             pending_envelope_requests: HashMap::new(),
             payload_vote_fetches: Default::default(),
             pending_column_requests: HashMap::new(),
+            unasked_columns: HashMap::new(),
             outbound_requests: HashMap::new(),
             range_sync_state: None,
             range_fetched_through: 0,
@@ -7631,6 +7657,34 @@ pub(crate) mod tests {
         // What this node samples is never less than what it custodies.
         let sampled = das::custody_columns(node_id, das::sampling_size(4)).expect("in range");
         assert!(custody_of(4).iter().all(|column| sampled.contains(column)));
+    }
+
+    /// A peer's first answer announces all its custody, even what its ENR had
+    /// seeded; a later one announces only what it added.
+    #[tokio::test]
+    async fn a_metadata_answer_announces_each_column_once() {
+        let secret = libp2p::identity::Keypair::generate_secp256k1();
+        let peer = PeerId::from_public_key(&secret.public());
+        let node_id = node_id_from_peer_id(&peer).expect("a node id");
+        let custody_of = |count| das::custody_columns(node_id, count).expect("in range");
+        let mut server = beacon_server_with(&[(peer, None)]).await;
+        let metadata = |seq_number, custody_group_count| {
+            BeaconMetaData::V3(crate::beacon::messages::MetaDataV3 {
+                seq_number,
+                attnets: Default::default(),
+                syncnets: Default::default(),
+                custody_group_count,
+            })
+        };
+        seed_peer_custody(&mut server, peer, 4);
+
+        let first = handle_metadata_response(&mut server, peer, metadata(1, 4));
+        assert_eq!(first, custody_of(4));
+        assert!(handle_metadata_response(&mut server, peer, metadata(2, 4)).is_empty());
+        let mut added = custody_of(8);
+        added.retain(|column| !first.contains(column));
+        let grown = handle_metadata_response(&mut server, peer, metadata(3, 8));
+        assert_eq!(grown, added);
     }
 
     /// A batch needs a custodian and a peer to sync from, in either order: one
