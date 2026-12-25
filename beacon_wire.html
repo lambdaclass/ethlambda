@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -270,7 +270,11 @@ stateful half on a permit pool of their own (<code>builder_validation_permits</c
 a bid burst cannot starve blocks, columns or attestations. Whatever is accepted
 goes into the node’s one shared <code>BuilderMarket</code>, which the Beacon API and block
 production read. Neither is ever queued: a message whose parent or dependent
-block is unknown is ignored. A bid is capped at 196,932 decompressed bytes
+block is unknown is ignored. Preferences are judged before their signature is
+checked, so their rules cost no more than the last few epochs’ blocks: whether a
+dependent root is possible is asked of the head’s state, then of the live blocks
+past the dependent slot (<code>Store::has_live_chain_child_after</code>), never of the whole
+index, and a dependent state is advanced at most four epochs. A bid is capped at 196,932 decompressed bytes
 (see the EIP-7688 bounds below). The node publishes both: a bid on the digest of
 its slot, preferences on the digest of the proposal slot, which in the epoch
 before gloas is the gloas digest already joined. Envelopes the node publishes
@@ -457,6 +461,14 @@ than its bound is REJECTed (<code>oversized</code>) before it is decompressed
 (<code>p2p/src/beacon/size_bounds.rs</code>). A gloas sidecar in a by-root or by-range
 answer is held to the same column bound, on the length its chunk declares and
 before its frame is read; a chunk over it ends the stream.</p>
+<p>On every topic a payload whose header declares more than its compressed bytes
+can hold is refused before its output is allocated, the message id’s own
+decompression included (<code>gossipsub/encoding.rs</code>). Raw snappy’s densest element
+gives 64 bytes for 3, so the bound is 22 times the compressed size plus 64, which
+no valid block passes. The id is computed on the swarm task for each of an RPC’s
+up to 1000 messages, so without it a few bytes a message had 10 MiB each
+allocated and zeroed there. The id does not change: a payload snappy cannot
+decompress takes the invalid-snappy domain either way.</p>
 <p>Three deliberate departures from the gloas gossip rules, each for want of state
 this node does not keep. Where the specification rejects a message whose block
 failed validation, this node (having no bad-block cache) cannot tell that from
@@ -465,9 +477,9 @@ matching <code>reject_block_failed_validation</code> vectors are in <code>SKIPPE
 <code>execution_payload</code> whose block state is not in the cache p2p reads (a parent
 imported moments ago, say) is queued and forwarded to the chain actor, which
 verifies every envelope itself, without being propagated. And a
-<code>payload_attestation_message</code> is applied to fork choice after p2p verified its
-signature, with the actor re-checking only the store-state conditions (known
-block, current slot, committee seat).</p>
+<code>payload_attestation_message</code> is applied to fork choice after p2p, or the Beacon
+API for a submitted one, verified its signature, with the actor re-checking only
+the store-state conditions (known block, current slot, committee seat).</p>
 <p>A gloas <code>data_column_sidecar</code> whose block has not been seen, or has no
 post-state yet, is queued like any other, but its gossip verdict is held rather
 than reported as <code>Ignore</code> at once (<code>p2p/src/beacon/deferred_columns.rs</code>). The
@@ -493,8 +505,10 @@ the fulu specification asks for neither.</p>
 <p><code>voluntary_exit</code>, <code>proposer_slashing</code>, <code>attester_slashing</code> and
 <code>bls_to_execution_change</code> are validated in p2p like aggregates, by
 <code>gossip::operations</code>: the specification’s <code>validate_*_gossip</code> functions
-(consensus-specs v1.7.1), run against the fork-choice head’s post-state
-as it is, with no state advance and no <code>process_*</code>. The seen records (the
+(consensus-specs v1.7.3), run against the fork-choice head’s post-state
+as it is, with no state advance and no <code>process_*</code>. A head behind the wall
+clock’s epoch is not held against the sender: see
+<a href="./spec_deviations.html">spec_deviations.md</a>. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
 <code>SeenOperations</code>, are recorded only on <code>Accept</code> and never pruned, so an
@@ -516,7 +530,7 @@ fork choice runs <code>on_attester_slashing</code> on it at once: the validators
 halves stop counting towards any block’s weight before a block includes it.
 The rules run against an electra, fulu
 or gloas head; an older head IGNOREs (<code>state_unavailable</code>). Gloas changes one
-of the four rules, ignoring attester slashings from its fork on (EIP-8560,
+of the four rules, ignoring attester slashings once they are disabled (EIP-8560,
 below), and otherwise only that operation’s container: EIP-7688 makes <code>IndexedAttestation</code> progressive, which
 changes its merkle root, but no field, no limit and no byte of the encoding. An
 <code>attester_slashing</code> payload is decoded in the container of its topic digest’s
@@ -529,11 +543,11 @@ is REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNORE
 (<code>no_consumer</code>). Publishing sends the same bytes under any digest from electra
 on.</p>
 <p>EIP-8560 (temporarily disable attester slashings) changes two topics from
-<code>GLOAS_FORK_EPOCH</code> on, and is enforced unless the node runs with
-<code>--disable-eip-8560</code> (see <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a>):</p>
+<code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> on, before gloas or after it, and is enforced unless the node runs with
+<code>--disable-eip-8560</code> (see <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled">spec_deviations.md</a>):</p>
 <ul>
 <li><code>attester_slashing</code>: from <code>MAXIMUM_GOSSIP_CLOCK_DISPARITY</code> (500 ms) before
-<code>GLOAS_FORK_EPOCH</code> starts on the wall clock, the specification’s
+<code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> starts on the wall clock, the specification’s
 <code>is_future_epoch</code>, every message is IGNOREd (<code>attester_slashings_disabled</code>)
 before anything else, under any digest. p2p answers it before the payload is
 decompressed or decoded, so an oversized or undecodable payload is ignored too,
@@ -542,11 +556,10 @@ Nothing is relayed. The clock is read again when a slashing’s checks finish,
 which can be seconds later, so one that arrived before the rule applied is
 IGNOREd too if they end after.</li>
 <li><code>beacon_block</code>: a block whose slot is in an epoch at or past
-<code>GLOAS_FORK_EPOCH</code> and whose body carries any attester slashing is REJECTed
-(<code>attester_slashings_disabled</code>), after the future-slot, finalized-slot and
-already-seen IGNOREs. It runs with the blob count, the other body rule that
-needs no state, before the parent is looked up, so such a block with an
-unknown parent is REJECTed rather than queued. A block from an earlier epoch is
+<code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> and whose body carries any attester slashing is REJECTed
+(<code>attester_slashings_disabled</code>), right after the already-seen IGNORE
+(consensus-specs #6057), so such a block is REJECTed even from a future or
+finalized slot, or with an unknown parent. A block from an earlier epoch is
 never subject, whenever it arrives.</li>
 </ul>
 <p><code>sync_committee_contribution_and_proof</code> and the <code>sync_committee_{subnet_id}</code>
@@ -1332,6 +1345,22 @@ chunk’s message is at most 256 bytes. A block, column or envelope chunk is
 bounded by the fork its context bytes name, and one whose context is no digest
 the protocol has items at is refused before its length is read. Each of these
 ends the stream.</p>
+<p>An answer as a whole is held to its request. The codec that wrote a block or
+column request reads its answer too, and refuses one chunk more than the request
+asked for (<code>Request::items_asked</code>), where the protocol’s ceiling alone would let
+a peer asked for one block send 128. It also reads at most a budget of SSZ:
+<code>BLOCKS_RESPONSE_BYTE_BUDGET</code> (128 MiB) of blocks, on both chains, and
+<code>COLUMNS_RESPONSE_BYTE_BUDGET</code> (512 MiB) of sidecars, the item that crosses it
+kept. An answer over its budget is cut, not refused, since a valid range can
+weigh more: a beacon block may be 10 MiB. Range sync takes a block answer’s
+missing slots for empty ones, so it ends a cut batch at its last block and starts
+the next one there (<code>last_slot_answered</code>). Columns a cut answer leaves out are
+fetched by root.</p>
+<p>A peer may have 8 streams open at once on each beacon fetch protocol of a
+connection, both directions together: the 2 the specification lets each side
+have, and as much again for ones that ended and are not reaped yet. One past that
+is dropped unread. Lean’s block protocols, whose specification has no such rule,
+keep 32.</p>
 <p>A range answer comes off the canonical branch in ascending slot order, with
 empty slots skipped: <code>BlockRoots</code> holds one root per slot on the branch ending
 at the current head, so a sibling block at a slot the head does not descend from
@@ -1415,9 +1444,9 @@ ask whether a block has a row: on RocksDB an existence check loads the value it
 finds. A block without an envelope is passed over when its turn comes, for one
 point read that misses. The P2P actor reads no envelope, one envelope is held
 per stream, and a peer that stops reading stops the reads. The reads run on
-the connection’s task, as every response’s encoding and compression do: each
-waits on the peer taking the chunk before it, so the work is paced by this
-node’s uplink rather than by how much peers ask for. A row that fails to
+the blocking pool, as a block answer’s do, under one of 8 permits every peer
+shares (<code>MAX_STORED_ENVELOPE_READERS</code>), given back before the chunk is written.
+A row that fails to
 read or to decode, the head’s included, ends the answer where it is rather than
 failing the stream, so the peer keeps what it was sent: every row is decoded
 before it goes out, since a requester that cannot decode one chunk drops the
@@ -1439,7 +1468,8 @@ A root named more than once is answered once, at its first place: one stored
 envelope must not be able to fill a whole answer. This node’s own by-root
 requests name a single root, so they are never cut short. A by-root row is
 decoded before it goes out, as a by-range row is, and one that does not decode
-ends the answer where it is.</p>
+ends the answer where it is. A named block whose own row does not say its slot
+fails the plan instead, and the request is answered with a server error.</p>
 <p>Reading an answer is bounded the same way. A peer may send
 <code>MAX_REQUEST_PAYLOADS</code> chunks of <code>MAX_PAYLOAD_SIZE</code> to either protocol,
 whatever was asked, and the reader holds every decoded envelope until the
@@ -1520,7 +1550,7 @@ can serve every slot it has custodied:</p>
 <tr><th>Protocol</th><th>Served from</th></tr>
 </thead>
 <tbody>
-<tr><td><code>data_column_sidecars_by_root/1</code></td><td>a point lookup per identifier: the slot is recovered from <code>BlockHeaders</code> off the named root, then each requested column is read straight out of <code>Table::DataColumns</code></td></tr>
+<tr><td><code>data_column_sidecars_by_root/1</code></td><td>a point lookup per identifier: the slot is recovered from <code>BlockHeaders</code> off the named root, then each requested column is read straight out of <code>Table::DataColumns</code>. A block parked before import, or whose payload the execution client refused, is left out (see <a href="./spec_deviations.html">spec_deviations.md</a>)</td></tr>
 <tr><td><code>data_column_sidecars_by_range/1</code></td><td>a point lookup per requested column of each slot’s canonical root (<code>BlockRoots</code>, read through one RocksDB snapshot so a reorg mid-plan cannot mix branches), every requested column inside the matrix, custodied today or not</td></tr>
 </tbody>
 </table>
@@ -1553,8 +1583,8 @@ window’s first slot.
 <code>max_request_data_column_sidecars()</code> (<code>MAX_REQUEST_BLOCKS_DENEB * NUMBER_OF_COLUMNS</code>) bounds what one request may ask for; an answer over that
 is truncated, not refused, matching how the block protocols treat a peer
 built to an older, wider ceiling.</p>
-<p><em>Checking</em> what arrives over req/resp, what gossip left unjudged (<code>Queue</code> or
-<code>Ignore(Overloaded)</code>), and the sidecars the chain actor parked, handed back once
+<p><em>Checking</em> what arrives over req/resp, what gossip queued (<code>Queue</code>), and the
+sidecars the chain actor parked, handed back once
 the block they are checked against has a post-state
 (<code>BlockChainToP2P::check_data_column_sidecars</code>), is
 <code>beacon/column_checks.rs</code>. The sidecars of one call are grouped by block (a
@@ -1564,6 +1594,14 @@ never repeats one, a faulty one’s repeats are dropped unjudged and counted as
 <code>already_seen</code>, and that bounds what one block can send to the KZG proofs at
 <code>NUMBER_OF_COLUMNS</code> sidecars. Each group is then checked in two stages, on
 <code>column_check_permits</code> permits.</p>
+<p>Work with no free permit waits for one, with no deadline, so what gossip may put
+in that queue is bounded apart: <code>GOSSIP_COLUMN_CHECKS</code> (512) sidecars, past which
+a gossiped one is dropped, while an answer to this node’s own request or a
+recheck still waits its turn. A gossiped column that found no free validation
+permit (<code>Ignore(Overloaded)</code>) is dropped where it arrived, as a block is, and so
+is a queued gloas one when 512 verdicts are already held. A dropped column is
+asked for by root when its block needs it. The validation pool has as many
+permits as a block has columns, so one block’s whole matrix fits in it.</p>
 <p>First, every rule before the KZG proofs, sidecar by sidecar on one thread, in
 the order <code>chain_checks</code> has always run them (<code>ChainPrechecks</code>). The rules that
 read only what the block’s sidecars share run once for the group, when the
@@ -1586,6 +1624,14 @@ the slot’s epoch start through <code>Store::advance_checkpoint_state</code> (o
 that, and likewise not remembered); a parent already in the slot’s epoch is
 read as it is, with no advancement. Both bounds are described in
 <a href="./data_storage.html">data_storage.md</a>.</p>
+<p>Any validator can sign a header naming any parent and slot, so what such a
+header can cost is bounded by the parent it names. One at or below finality that
+is not the finalized block is refused on its block row alone, before its state
+is read. One above it is held to the finalized ancestry before it is advanced,
+and is advanced at most <code>MAX_COLUMN_ADVANCE_EPOCHS</code> (16) epochs, past which the
+column is ignored. The head is the exception, advanced however far: after the
+chain stood still its next block is that far from it, and imports only once its
+columns pass here.</p>
 <p>Second, the proofs of every sidecar still standing, in near-equal sub-batches
 of at most 16 columns (<code>KZG_BATCH_COLUMNS</code>), each one
 <code>verify_cell_kzg_proof_batch</code> call (<code>kzg_verdicts</code>) on a permit of its own, the
@@ -1792,9 +1838,10 @@ block finality has passed meanwhile, or whose 128 columns have all arrived,
 is skipped with no work done.</li>
 <li>On the blocking pool it reads the stored columns, recovers every blob’s
 cells and proofs with <code>recover_cells_and_kzg_proofs</code> (one blob per rayon
-task, <code>state_transition::beacon::column_reconstruction</code>), and builds the
-missing sidecars in the block’s own shape (fulu: its header, commitments and
-inclusion proof; gloas: its root and slot).</li>
+task, <code>state_transition::beacon::column_reconstruction</code>; the KZG tables it
+uses are loaded at startup, see <a href="./beacon_stf.html#cryptography">beacon_stf.md</a>),
+and builds the missing sidecars in the block’s own shape (fulu: its header,
+commitments and inclusion proof; gloas: its root and slot).</li>
 <li>The rebuilt sidecars go through the chain checks a fetched column gets
 (<code>beacon_blobs::check_built</code>), KZG
 proofs included (in parallel 16-column sub-batches), before anything else
@@ -2021,6 +2068,7 @@ the set again never moves the recorded slot back either.</li>
 </thead>
 <tbody>
 <tr><td><code>lean_beacon_gossip_messages_total{topic,result}</code></td><td>Gossip received, by topic and by <code>decoded</code> / <code>decode_failed</code> / <code>decompress_failed</code> / <code>unsupported_fork</code></td></tr>
+<tr><td><code>gossipsub_topic_msg_sent_bytes_total{topic}</code>, <code>gossipsub_topic_msg_recv_bytes_total{topic}</code>, <code>gossipsub_topic_msg_recv_bytes_unfiltered_total{topic}</code></td><td>Gossip traffic in bytes, by topic kind; see <a href="./metrics.html#gossip-traffic">metrics.md</a></td></tr>
 <tr><td><code>lean_beacon_gossip_validation_total{kind,outcome,reason}</code></td><td>Gossip verdicts, now including <code>beacon_aggregate_and_proof</code> and <code>beacon_attestation</code>; see <a href="./metrics.html#beacon-gossip-validation">metrics.md</a></td></tr>
 <tr><td><code>lean_beacon_gossip_verdict_expired_total{kind}</code></td><td>Verdicts that came too late to propagate anything; should stay at zero</td></tr>
 <tr><td><code>lean_beacon_gossip_parked_votes_total{kind,result}</code></td><td>Votes whose verdict waited for their block’s post-state: <code>parked</code>, <code>full</code>, <code>rechecked</code>, <code>expired</code></td></tr>
@@ -2059,8 +2107,9 @@ column sidecar metrics (<code>lean_data_columns_stored_total</code>,
 the disk-growth gauge for
 <code>Table::DataColumns</code> (<code>lean_table_bytes{table="data_columns"}</code>) are documented
 in full in <a href="./metrics.html">metrics.md</a> rather than repeated here.</p>
-<p><code>ethlambda beacon</code> serves these on <code>--metrics-port</code>, alongside <code>/health</code> and
-the <code>/debug/jemalloc/heap</code> heap-profiling route, from the same HTTP call site in
+<p><code>ethlambda beacon</code> serves these on <code>--metrics-port</code>, alongside <code>/health</code> and,
+with <code>--enable-heap-profiling</code>, the <code>/debug/jemalloc/heap</code> route, from the same
+HTTP call site in
 <code>run_node</code> that serves <code>ethlambda node</code>. Its <code>--api-port</code> serves the Beacon API
 (<code>start_beacon_rpc_server</code>) off the node’s own DB-backed, anchored <code>Store</code>, and a
 <code>/lean/v0</code> path there is a <code>404</code>; see <a href="./rpc.html#wiring">Wiring</a>.</p>

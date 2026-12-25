@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -245,7 +245,7 @@ It also has <code>prefix_iterator(table, prefix)</code>.</li>
 <tr><th>Backend</th><th>Details</th></tr>
 </thead>
 <tbody>
-<tr><td><code>RocksDBBackend</code></td><td>One column family per table. Writes go through a native <code>WriteBatch</code> with <code>sync=false</code> (no fsync per commit). <code>States</code> and <code>StateDiffs</code> keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. <code>DataColumns</code> and <code>PendingDataColumns</code> do the same, for the reason given under <a href="#datacolumns">DataColumns</a>.</td></tr>
+<tr><td><code>RocksDBBackend</code></td><td>One column family per table. Writes go through a native <code>WriteBatch</code> with <code>sync=false</code> (no fsync per commit). <code>States</code> and <code>StateDiffs</code> keep values of 4 KiB and up in LZ4-compressed blob files, so compaction never rewrites a snapshot and a lookup miss never reads one. A column family this build has no table for, as one a newer build added, is opened with the rest and left alone: RocksDB refuses to open a database with any of its families unnamed, and going back a build would otherwise need a resync. <code>DataColumns</code> and <code>PendingDataColumns</code> do the same, for the reason given under <a href="#datacolumns">DataColumns</a>.</td></tr>
 <tr><td><code>InMemoryBackend</code></td><td>A <code>HashMap</code> per table behind an <code>RwLock</code>. Its <code>prefix_iterator</code> sorts keys lexicographically to match RocksDB’s iteration order, because pruning relies on slot-ordered early-stop scans (see <a href="#key-encoding">Key encoding</a>).</td></tr>
 </tbody>
 </table>
@@ -453,6 +453,7 @@ different checkpoints.</p>
 <tr><td><code>config</code></td><td><code>Config</code></td><td>both</td><td>The node’s runtime configuration, except the keys below that have rows of their own</td></tr>
 <tr><td><code>config_gas_limit_schedule</code></td><td><code>List[GasLimitScheduleEntry, 32]</code></td><td>both</td><td><code>GAS_LIMIT_SCHEDULE</code> (gloas, EIP-8261); absent in a directory written before it</td></tr>
 <tr><td><code>config_min_transaction_gas</code></td><td><code>u64</code></td><td>both</td><td><code>MIN_TRANSACTION_GAS</code> (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it</td></tr>
+<tr><td><code>config_attester_slashings_disabled_epoch</code></td><td><code>u64</code></td><td>both</td><td><code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> (fulu, EIP-8560); absent in a directory written before it</td></tr>
 <tr><td><code>head</code></td><td><code>H256</code></td><td>both</td><td>Current fork choice head</td></tr>
 <tr><td><code>anchor_slot</code></td><td><code>u64</code></td><td>both</td><td>The slot this directory’s chain begins at</td></tr>
 <tr><td><code>states_pruned_below</code></td><td><code>u64</code></td><td>both</td><td>Exclusive upper bound of the <code>States</code>/<code>StateDiffs</code> slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0</td></tr>
@@ -679,7 +680,9 @@ entry and state finality pruned before the index existed; a block imported
 since is indexed by its import’s own batch. A reader of a block summary falls back to
 decoding the block row when the summary is missing and the block passes that
 same test (<code>Store::has_admitted_block</code>), so an unindexed block is
-never reported absent and a parked one is never served. <code>Store::block_entry</code> and
+never reported absent and a parked one is never served. That test also refuses
+a block an <code>INVALID</code> verdict took out of fork choice, whatever rows it left
+(<a href="./beacon_engine.html#what-an-evicted-block-leaves-behind">beacon_engine.md</a>). <code>Store::block_entry</code> and
 <code>Store::block_slot_and_state_root</code>, which fork choice and block import read,
 never use the summary: they decode the block row, so a summary row that
 disagrees with its block cannot reach consensus. Only the head’s own fields
@@ -1000,6 +1003,14 @@ longer than that replay. A gloas copy carries no signature and is parked before
 its proofs are checked, so any cell or proof of it can differ; copies are told
 apart by their hash tree root instead (<code>CopyIdentity::Content</code>), and a second,
 different one marks the key contested the same way.</p>
+<p>A gloas sidecar’s slot is not vouched for either, and a root is parked at one
+slot. Once the block is stored, held or not, its own slot is the only one taken,
+and sidecars parked under another are dropped, rows included. Before that the
+first slot to arrive keeps the root, and the columns that came under another are
+remembered (<code>ColumnParking::turned_away</code>): those not parked at the block’s own
+slot when it imports are asked for by root in the same request as the contested
+keys. A forged slot therefore costs the honest columns that lost to it one
+request, never their place.</p>
 <p>The chain actor keeps one key per parked row in memory
 (<code>sidecars_awaiting_parent</code>, keyed by the parent root it waits on) and the
 bytes here, because a sidecar carries a cell per blob and the queue’s size is
@@ -1098,6 +1109,13 @@ one hop, so a directory whose diffs were written parent-linked by an earlier
 build still reads correctly (no <code>DB_VERSION</code> bump was needed), and a diff after
 a restart or on a fork finds its snapshot by walking <code>StateDiffs</code> frames until
 a root with no diff row.</p>
+<p>What a frame says is not trusted, since a row can be corrupt at rest. One too
+short for its header, a base not earlier than the block it is the base of, more
+deltas in a row than an interval has slots (which no build’s writer leaves), and
+a target length past 1 GiB (<code>MAX_STATE_LEN</code>) are each <code>Error::CorruptState</code>,
+before anything is allocated for the state. The writer, which walks the same
+frames to find its base, writes the state as a snapshot instead when its parent’s
+frames or block row are corrupt, or lead to a block with no <code>States</code> row.</p>
 <p>A <code>StateDiff</code> stores only what cannot be recovered elsewhere: the target slot,
 justified/finalized checkpoints, and the justification fields
 (<code>justified_slots</code>, <code>justifications_roots</code>, <code>justifications_validators</code>,
@@ -1286,7 +1304,16 @@ moved off the importer’s thread.</p>
 <a href="#startup-and-restore">Startup and Restore</a> below), is what restores that
 property for the head: it walks back to the newest ancestor with a persisted
 state and rewinds there, dropping the <code>LiveChain</code> rows of whatever it hops
-over so fork choice does not walk straight back to the stateless tip.
+over so fork choice does not walk straight back to the stateless tip. The same
+shutdown leaves the last blocks of any other branch without their states, and
+the head, healthy or not, says nothing of those: one such leaf fails every head
+computation that reaches it. So the repair looks at every live block above the
+finalized one and removes each that has no state and no descendant with one,
+its <code>LiveChain</code> row and its Beacon API summary, slot and parent rows, in one
+batch with the head’s move. Which blocks have a state is read off the state
+tables’ keys. A stateless block that leads to one with a state is left alone:
+the writer commits in import order and never leaves that gap, and removing it
+would strand the blocks built on it, which read as imported already.
 Justified and finalized are never rewound the same way — they are consensus
 statements, not a pointer a repair may quietly move to an earlier one — so
 <code>Store::verify_anchor_states</code> checks them instead, and a directory that fails

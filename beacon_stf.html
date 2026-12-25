@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -752,7 +752,7 @@ sidecars of the same fork.</p>
 <tbody>
 <tr><td><code>awaiting_import</code></td><td>an envelope whose block is stored but has no post-state (pending on a parent, held for columns or for its parent’s payload), checked against the stored block’s bid</td><td>the block imports; evicted with the block when it is discarded and at finality; bounded by the stored blocks, not by arrival slot</td></tr>
 <tr><td><code>awaiting_block</code></td><td>an envelope whose block is not stored at all</td><td>the block imports; evicted after <code>ENVELOPE_AWAITING_BLOCK_TTL_SLOTS</code>, capped per slot and per root</td></tr>
-<tr><td><code>awaiting_columns</code></td><td>a consensus-checked envelope whose bid has commitments and whose sampled columns are not all stored</td><td>the last column is stored</td></tr>
+<tr><td><code>awaiting_columns</code></td><td>an envelope only its columns can still refuse: its bid has commitments and the sampled columns are not all stored, and it passed <code>verify_execution_payload_envelope</code>, hashes to its block hash and breaks no gossip rule. One per block, so a builder signing a second envelope over the same block hash cannot shut the real one out</td><td>the last column is stored</td></tr>
 <tr><td><code>awaiting_engine</code></td><td>a consensus-valid envelope the execution client gave no answer for</td><td>the per-slot redrive gets an answer (see <a href="./beacon_engine.html#gloas">beacon_engine.md</a>)</td></tr>
 <tr><td><code>blocks_awaiting_parent_payload</code></td><td>a block whose parent is FULL with a payload not yet verified, capped per parent</td><td>that parent’s envelope verifies</td></tr>
 </tbody>
@@ -779,10 +779,11 @@ Everything is swept at finality, except the finalized block’s own envelope.</p
 <p>Fork-choice events are timed at their arrival: the store clock is advanced to
 the moment an envelope, block or payload vote reached the node before its
 handler runs, because the tick fires once per slot and the timeliness deadlines
-would otherwise be judged at the slot’s start. Payload votes already verified
-in p2p are applied without a second signature check
-(<code>apply_verified_payload_attestation</code>). The PTC vote vectors are not persisted
-and are reseeded empty on resume; see <a href="./data_storage.html">data_storage.md</a>.</p>
+would otherwise be judged at the slot’s start. Payload votes, whose signatures
+p2p (gossip) or the Beacon API (submissions) already verified, are applied
+without a second signature check (<code>apply_verified_payload_attestation</code>). The PTC
+vote vectors are not persisted and are reseeded empty on resume; see
+<a href="./data_storage.html">data_storage.md</a>.</p>
 <h3 id="the-deferred-payload"><a class="header" href="#the-deferred-payload">The deferred payload</a></h3>
 <p>A gloas block has no execution payload. Its body commits to a builder’s bid
 (<code>process_execution_payload_bid</code>), and the builder reveals the payload later in
@@ -934,7 +935,7 @@ the pinned release. Its <code>fast_confirmation</code> fixtures (minimal only, a
 through gloas) are collected by <code>tests/beacon_spec/fast_confirmation.rs</code>, which
 would replay them with the fork-choice runner and, at each <code>checks</code> step
 naming a <code>confirmed_root</code>, run <code>on_fast_confirmation</code> and compare every FCR
-variable and <code>safe_execution_block_hash</code>. Every v1.7.1 vector is
+variable and <code>safe_execution_block_hash</code>. Every v1.7.3 vector is
 generated with BLS ignored (<code>bls_setting: 2</code>), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1028,6 +1029,16 @@ never written into the rule’s own <code>confirmed_root</code>, so the rule ext
 own confirmation chain with the observed checkpoints it actually has.</p>
 </li>
 <li>
+<p><strong>Optimistic blocks.</strong> <code>is_one_confirmed</code> is false for a block whose payload
+the execution client has not vouched for, as the specification has it. Two
+roots reach the report without that check: the justified checkpoint’s block the
+chain restarts from at an epoch’s first slot, and the one restored after a
+restart. Both are held to it here too
+(<a href="./spec_deviations.html#fast-confirmation-never-reports-an-optimistic-block">spec_deviations.md</a>).
+A restored root that is only waiting for its verdict is kept, unreported, and
+reported once the verdict is in.</p>
+</li>
+<li>
 <p><strong>Tests.</strong> The release’s vectors are collected but ignored (see above), so
 what checks the rule is the pyspec scenarios ported as unit tests in the
 module, on a store built directly (see the comment above them for what they
@@ -1063,8 +1074,17 @@ that needs signatures off is reported as ignored by name (see <a href="#status">
 The one reveal the state transition mixes in unchecked is block production’s
 under the Beacon API’s <code>skip_randao_verification</code> (<code>RandaoVerification::Skip</code>),
 whose reveal is the point at infinity and verifies against no key.</p>
-<p>Two details worth knowing:</p>
+<p>Three details worth knowing:</p>
 <ul>
+<li><code>kzg</code> holds the trusted setup twice. <code>KZG_SETTINGS</code>, without c-kzg’s
+precomputed tables, serves all verification, the commitments and
+<code>compute_cells</code>; <code>ethlambda beacon</code> starts loading it in the background before
+the checkpoint download, so the seconds that takes do not fall on the first
+columns to verify. <code>KZG_SETTINGS_WITH_TABLES</code> adds about 96 MiB of tables that
+only <code>compute_cells_and_kzg_proofs</code> and <code>recover_cells_and_kzg_proofs</code> use. A
+supernode, which rebuilds missing columns, loads it at startup too; any other
+node loads it only if it ever recovers a blob (the Beacon API’s blob routes).
+<code>ethlambda node</code> loads neither.</li>
 <li>Every BLS function re-validates its inputs on each call rather than trusting a
 wrapper validated once. <code>BlsPubkey</code> is deliberately unvalidated on construction,
 because deposit processing has to be able to hold a key that never validates, so
@@ -1230,12 +1250,12 @@ that is not ignored passes on both presets:</p>
 <tr><th>Preset</th><th>Fixture cases passed</th><th>Ignored</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>7928</td><td>752</td></tr>
-<tr><td>minimal</td><td>54238</td><td>2046</td></tr>
+<tr><td>mainnet</td><td>7945</td><td>753</td></tr>
+<tr><td>minimal</td><td>54255</td><td>2047</td></tr>
 </tbody>
 </table>
 </div>
-<p>These are the counts at <code>v1.7.1</code>, each the spec binary’s own run
+<p>These are the counts at <code>v1.7.3</code>, each the spec binary’s own run
 (<code>make test-beacon-mainnet</code> also runs the lib tests, which are not counted
 here).</p>
 <p>Minimal runs more cases because the release ships more fixtures for it, and it
@@ -1260,10 +1280,10 @@ forks a validated topic’s rules do not cover (<code>validated_forks</code>: fu
 gloas for every validated topic except the four gloas-only ones, and
 electra too for the four operation topics, whose rules take an electra
 head), and the vectors in <code>SKIPPED</code>, which assume a bad-block cache.</li>
-<li>The <code>heze</code> fixture tree, one ignored entry. See “Accounting for every fork
+<li>The <code>heze</code> and <code>izar</code> fixture trees, one ignored entry each. See “Accounting for every fork
 directory” below.</li>
 <li>Cases generated with BLS ignored (<code>bls_setting: 2</code>), whose stub signatures
-are not curve points: every <code>fast_confirmation</code> case at v1.7.1.
+are not curve points: every <code>fast_confirmation</code> case at v1.7.3.
 Signature checks are never switched off to run them, since a switch like
 that could easily skip checks in a production build (see
 <a href="#cryptography">Cryptography</a>).</li>
@@ -1277,8 +1297,8 @@ not counted as ignored either, and nothing in the output says they exist.</p>
 its cases become ordinary tests, individually named and run. <code>heze</code> and <code>izar</code>,
 the forks after gloas, are still unparseable and would be silently skipped
 without this section’s own accounting.</p>
-<p>So <code>UNMODELED_FORKS</code> names both. <code>v1.7.1</code> ships a <code>heze</code> directory, which
-reports as one ignored test, and none for <code>izar</code>, and
+<p>So <code>UNMODELED_FORKS</code> names both. <code>v1.7.3</code> ships a directory for each,
+reported as one ignored test apiece, and
 <code>fixture_forks/every_directory_is_accounted_for</code> fails if the tree holds a fork
 directory that is neither parseable nor listed. A release that adds a fork
 forces a decision instead of quietly widening the gap.</p>

@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -241,6 +241,7 @@ one <code>CommonOptions</code> struct flattened into each.</p>
 <tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address for both HTTP servers</td></tr>
 <tr><td><code>--api-port</code></td><td><code>5052</code></td><td>API server port. <code>beacon</code> binds it too, off its own anchored store rather than an empty one; the lean-shaped <code>/lean/v0</code> routes still don’t answer for it (see <a href="#beacon-flags"><code>beacon</code> flags</a> below)</td></tr>
 <tr><td><code>--metrics-port</code></td><td><code>5054</code></td><td>Metrics and debug server port. Equal to <code>--api-port</code> merges the routers onto one listener</td></tr>
+<tr><td><code>--enable-heap-profiling</code></td><td>off</td><td>Serve jemalloc heap dumps at <code>/debug/jemalloc/heap</code> on the metrics port, <code>404</code> otherwise. The port takes no authentication and a dump names the process’s memory map, so turn it on only where untrusted hosts cannot reach the port; warned of at startup. See <a href="./rpc.html#metrics--debug-server-5054">Metrics &amp; Debug Server</a></td></tr>
 <tr><td><code>--node-key</code></td><td><code>&lt;data-dir&gt;/node.key</code></td><td>Hex file holding the secp256k1 key that is this node’s libp2p and discv5 identity. When omitted, the key stored in <code>--data-dir</code> as <code>node.key</code> is used, generated and stored there (mode <code>0600</code>) on the directory’s first start, so the PeerId and the discv5 node id stay the same across restarts until the directory is wiped. The ENR’s text does not: the record is signed anew at every start, at a higher <code>seq</code> (see <a href="./discovery.html">Peer discovery</a>)</td></tr>
 <tr><td><code>--checkpoint-sync-url</code></td><td>see below</td><td>API base URLs, tried in order until one answers. Supplies <code>node</code>’s starting state on the lean API, and <code>beacon</code>’s anchor on a standard Beacon API; required on a fresh <code>beacon</code> data directory only for a built-in network, since a loaded network anchors at its own <code>genesis.ssz</code> instead. See <a href="checkpoint_sync.html"><code>checkpoint_sync.md</code></a></td></tr>
 <tr><td><code>--discovery.port</code></td><td><code>9000</code></td><td>discv5 UDP port; must differ from <code>--gossipsub-port</code>. See <a href="./discovery.html">Peer discovery</a></td></tr>
@@ -317,7 +318,7 @@ from a normal build.</p>
 <tr><td><code>--execution-jwt-secret</code></td><td>none</td><td>File holding the 32-byte hex JWT secret shared with the execution client</td></tr>
 <tr><td><code>--safe-slots-to-import-optimistically</code></td><td>the specification’s own value</td><td>How far behind the wall clock a block must be before it may be imported optimistically on age alone</td></tr>
 <tr><td><code>--always-prepare-payload</code></td><td>off</td><td>Publish the <code>payload_attributes</code> event for every slot, not only for proposers a validator client registered through <code>prepare_beacon_proposer</code>. For an external block builder reading this node’s event stream (ethereum-package’s buildoor). With <code>--execution-endpoint</code> it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer’s signed preferences on gloas, else <code>--fallback-fee-recipient</code>, else the zero address. Lighthouse’s flag of the same name</td></tr>
-<tr><td><code>--disable-eip-8560</code></td><td>off (EIP-8560 enforced)</td><td>Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from <code>GLOAS_FORK_EPOCH</code> on: a block carrying an attester slashing fails import, is REJECTed on <code>beacon_block</code> gossip and refused by <code>POST /eth/v2/beacon/blocks</code>; produced blocks carry none; <code>attester_slashing</code> gossip is IGNOREd and not relayed; and <code>POST /eth/v2/beacon/pool/attester_slashings</code> answers <code>400</code>. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a></td></tr>
+<tr><td><code>--disable-eip-8560</code></td><td>off (EIP-8560 enforced)</td><td>Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from the network’s <code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> on: a block carrying an attester slashing fails import, is REJECTed on <code>beacon_block</code> gossip and refused by <code>POST /eth/v2/beacon/blocks</code>; produced blocks carry none; <code>attester_slashing</code> gossip is IGNOREd and not relayed; and <code>POST /eth/v2/beacon/pool/attester_slashings</code> answers <code>400</code>. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled">spec_deviations.md</a></td></tr>
 <tr><td><code>--fallback-fee-recipient</code></td><td>none</td><td>Execution address (20 bytes of hex, <code>0x</code> optional) a locally built payload pays when no validator client named a fee recipient for the proposer through <code>prepare_beacon_proposer</code> or a builder registration (and, on gloas, no signed proposer preferences name one). Without it such a payload pays the zero address and its fees are lost. The zero address itself is accepted but reported at error at startup, since a proposal that falls back to it logs only at debug. It does not register the proposer: <code>payload_attributes</code> events still need <code>prepare_beacon_proposer</code> or <code>--always-prepare-payload</code>. Lighthouse’s beacon-node <code>--suggested-fee-recipient</code></td></tr>
 <tr><td><code>--builder</code></td><td>none</td><td>Base URL of a builder API endpoint, normally MEV-Boost (e.g. <code>http://127.0.0.1:18550</code>). Without it every block is built locally</td></tr>
 <tr><td><code>--builder-header-timeout</code></td><td><code>1000</code></td><td>Milliseconds block production waits for the builder’s bid; also sent to the builder as <code>X-Timeout-Ms</code>. Requires <code>--builder</code></td></tr>
@@ -414,8 +415,9 @@ of being separate operator input, and <code>beacon</code>’s <code>--bootnodes<
 to the network’s list (see <a href="#bootnodes-on-beacon">Bootnodes on <code>beacon</code></a>). A
 <code>config.yaml</code> (a directory’s, or a built-in network’s embedded one) is read
 permissively: absent keys fall back to mainnet’s values, except
-<code>GLOAS_FORK_EPOCH</code> and <code>GAS_LIMIT_SCHEDULE</code>, which fall back to unscheduled
-and empty (a file that names no gloas has not scheduled it, whatever mainnet
+<code>GLOAS_FORK_EPOCH</code>, <code>GAS_LIMIT_SCHEDULE</code> and
+<code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code>, which fall back to unscheduled, empty and
+never (a file that names no gloas has not scheduled it, whatever mainnet
 has), numbers are accepted quoted or bare, and unrecognised keys (on a current
 config, the keys of forks this build does not model: heze’s and izar’s
 schedules, and EIP-7805’s inclusion-list keys, such as
@@ -533,8 +535,8 @@ with <code>UnsupportedFork</code> (see
 <a href="checkpoint_sync.html#verification-checks">Verification Checks</a>). A fork the
 build does not model at all, such as heze, never reaches either: its keys are
 dropped by the ignored-keys warning instead.</p>
-<p>Two <code>Config</code> keys, <code>GAS_LIMIT_SCHEDULE</code> (EIP-8261) and <code>MIN_TRANSACTION_GAS</code>,
-are stored in <code>Metadata</code> rows of their own (<code>CONFIG_ROWS</code> in
+<p>Three <code>Config</code> keys, <code>GAS_LIMIT_SCHEDULE</code> (EIP-8261), <code>MIN_TRANSACTION_GAS</code> and
+<code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> (EIP-8560), are stored in <code>Metadata</code> rows of their own (<code>CONFIG_ROWS</code> in
 <code>crates/storage/src/store.rs</code>), the pattern for every <code>Config</code> key added since
 <code>DB_VERSION</code> 7: no version bump, and a beacon directory that predates the key
 resumes, taking the config file’s value (<code>Store::fill_missing_config_keys</code>)
@@ -1014,7 +1016,18 @@ decoded into the same containers through their serde support in
 That is for ethereum-package’s blobber, which sits between the client and its
 node, rewrites <code>Accept</code> to <code>application/json</code> on block production, and relays
 the node’s answer unchanged. Gloas’s <code>produceBlockV4</code>, which blobber does not
-intercept, stays SSZ-only.</p>
+intercept, stays SSZ-only in its answer.</p>
+<p>The other calls prefer SSZ wherever the Beacon API allows it. Attestation data,
+payload attestation data and aggregates are asked for with that same <code>Accept</code>
+and read in whichever encoding <code>Content-Type</code> names. Attestations, aggregates,
+payload votes, builder registrations, proposer preferences and
+<code>produceBlockV4</code>’s builder configuration are sent as SSZ, and once more as JSON
+when the node answers <code>415</code>, or a <code>400</code> that lists no failed entries (nimbus
+answers that, not a <code>415</code>, to SSZ attestations and aggregates). The client
+remembers for an hour, per node and endpoint, that JSON was what the node took,
+so the refused request is not repeated ahead of every duty. Duties,
+subscriptions, sync committee messages and contributions, liveness and voluntary
+exits are JSON, the only encoding the Beacon API gives them.</p>
 <p>From gloas on a proposal is two messages. The client asks for the block with
 <code>include_payload=true</code> (<code>produceBlockV4</code>), publishes the block bare, then signs
 the envelope with the proposer’s own key under the builder domain and publishes

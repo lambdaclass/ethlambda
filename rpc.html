@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -292,10 +292,10 @@ past their last mention, however many a caller names.</li>
 build a payload.</li>
 <li><strong>On a lean node, who aggregates.</strong> <code>POST /lean/v0/admin/aggregator</code> switches
 the aggregator role on or off.</li>
-<li><strong>On the metrics server, heap profiles.</strong> <code>/debug/jemalloc/heap</code> writes a
-jemalloc heap dump on request, one at a time: a request while one is being
-written is a <code>503</code>. A default Linux build has profiling on from startup;
-other platforms answer <code>501</code>.</li>
+<li><strong>On the metrics server, heap profiles, when asked for.</strong> With
+<code>--enable-heap-profiling</code>, <code>/debug/jemalloc/heap</code> writes a jemalloc heap dump
+on request, one at a time: a request while one is being written or sent is a
+<code>503</code>. Without the flag the route is not there (<code>404</code>).</li>
 </ul>
 <h2 id="api-server-5052"><a class="header" href="#api-server-5052">API Server (<code>:5052</code>)</a></h2>
 <div class="table-wrapper">
@@ -410,10 +410,11 @@ data: {"slot":128,"block":"0x1a2b…","state":"0x3c4d…"}
 <tbody>
 <tr><td><code>200</code></td><td>Block (or header) found, returned as JSON</td></tr>
 <tr><td><code>400</code></td><td><code>block_id</code> is neither a valid <code>0x</code> root nor a decimal slot</td></tr>
-<tr><td><code>404</code></td><td>No block at that root, or the slot is empty / out of range</td></tr>
+<tr><td><code>404</code></td><td>No block at that root, the slot is empty / out of range, or the block was never imported</td></tr>
 </tbody>
 </table>
 </div>
+<p>A block held until its parent arrives is stored before anything has checked it, so it is a <code>404</code> until it imports (<code>Store::has_admitted_block</code>).</p>
 <p>Error bodies are JSON: <code>{ "error": "invalid block_id" }</code> / <code>{ "error": "block not found" }</code>.</p>
 <h3 id="get-leanv0fork_choice"><a class="header" href="#get-leanv0fork_choice"><code>GET /lean/v0/fork_choice</code></a></h3>
 <p>The fork-choice tree from the finalized root, with LMD-GHOST weights computed over the live chain and currently known attestations.</p>
@@ -715,6 +716,8 @@ committee’s votes from other validators reach the pool too: every
 attestation this node relays has passed the <code>beacon_attestation_{subnet_id}</code>
 checks first, and the ones accepted on a joined subnet are pooled. Joined
 subnets are left once their slot has passed, and never appear in <code>attnets</code>.
+A duty on a subnet the node backbones pools its votes the same way, without
+joining or leaving the topic, which is the node’s for good.
 Every entry’s validator, aggregator or not, is also recorded as attached to
 this node, as <code>prepare_beacon_proposer</code>‘s are: the p2p layer sizes its
 custody by the attached validators’ effective balance once an epoch, and
@@ -857,7 +860,9 @@ gossip’s <code>is_future_slot</code>, is refused before any state is advanced 
 Every block endpoint here applies the same bound, since advancing to a
 far-future slot would run every epoch transition up to it. A validator client
 asks once its slot has started, and a block further ahead would be ignored on
-gossip anyway.</p>
+gossip anyway. A head whose execution payload is not <code>VALID</code> yet is a <code>503</code>,
+before a payload or a bid is asked for, as <code>produceBlockV4</code> answers it: an
+optimistic node must not propose.</p>
 <p><strong>The builder path</strong> (<code>beacon/builder_flow/</code>: bid checks, circuit breaker,
 boost-factor choice; registrations are forwarded by <code>beacon/registrations.rs</code>
 through the client in <code>beacon/builder_client/</code>) is taken only when <code>--builder</code> is set, the proposer
@@ -1018,7 +1023,7 @@ state has made pointless are pruned.</p>
 <p><strong><code>pool/proposer_slashings</code>, <code>pool/attester_slashings</code>, <code>pool/voluntary_exits</code>
 and <code>pool/bls_to_execution_changes</code></strong>: <code>GET</code> lists the pool. <code>POST</code> runs the
 specification’s <code>validate_*_gossip</code> rule for the topic against the head’s
-post-state as it is (consensus-specs v1.7.1; no <code>process_*</code> and no
+post-state as it is (consensus-specs v1.7.3; no <code>process_*</code> and no
 state advance, and an attester slashing’s range and slashability checks run
 before its BLS checks), pools the operation and gossips it on the topic. The
 rules apply under an electra, fulu or gloas head. An attester slashing’s JSON
@@ -1031,19 +1036,20 @@ the valid entries are still pooled and published.</p>
 <li>
 <p><strong>EIP-8560</strong> (temporarily disable attester slashings; on unless the node runs
 with <code>--disable-eip-8560</code>, see
-<a href="./spec_deviations.html#eip-8560-attester-slashings-disabled-from-gloas">spec_deviations.md</a>)
-changes three routes from <code>GLOAS_FORK_EPOCH</code> on:</p>
+<a href="./spec_deviations.html#eip-8560-attester-slashings-disabled">spec_deviations.md</a>)
+changes four routes from <code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> on:</p>
 <ul>
 <li><code>POST pool/attester_slashings</code>, from the moment gossip ignores one (500 ms
-before the fork on the wall clock), answers <code>400</code> with <code>attester slashing refused: ignore: attester_slashings_disabled</code> before anything else: an attester
+before that epoch on the wall clock), answers <code>400</code> with <code>attester slashing refused: ignore: attester_slashings_disabled</code> before anything else: an attester
 slashing already pooled is refused too, rather than answered <code>200</code>, and nothing is
 pooled, gossiped, emitted or given to fork choice. <code>GET</code> still lists what
-the pool held before the fork.</li>
+the pool held before it.</li>
 <li>Block production (<code>produceBlockV3</code> and <code>V4</code>) packs no attester slashing
-into a block whose slot is at or past the fork, whatever the pool holds.</li>
-<li><code>POST beacon/blocks</code> refuses a block at or past the fork that carries an
-attester slashing at every <code>broadcast_validation</code> level, with <code>400</code> (<code>the block fails gossip validation: reject: attester_slashings_disabled</code>), and
-broadcasts nothing.</li>
+into a block whose slot is at or past that epoch, whatever the pool holds.</li>
+<li><code>POST beacon/blocks</code> and <code>POST beacon/blinded_blocks</code> refuse a block at or
+past it that carries an attester slashing at every <code>broadcast_validation</code>
+level, with <code>400</code> (<code>the block fails gossip validation: reject: attester_slashings_disabled</code>), and send nothing, to peers or to the
+builder.</li>
 </ul>
 </li>
 </ul>
@@ -1072,7 +1078,7 @@ configuration (see the keymanager’s <code>builder_config</code> in <a href="./
 <tr><td><code>200</code> JSON</td><td><code>{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}</code>, where <code>data</code> is the same container as the SSZ body</td></tr>
 <tr><td>Response headers</td><td><code>Eth-Consensus-Version: gloas</code>, <code>Eth-Execution-Payload-Included</code> (<code>true</code> or <code>false</code>; always <code>false</code> for a bid-won block), <code>Eth-Execution-Payload-Value</code> (wei, decimal; a bid’s value times <code>10^9</code> when it won), <code>Eth-Consensus-Block-Value</code> (always <code>0</code>: the comparison is of execution payload values only). No <code>Eth-Builder-Url</code>: that is for builder-API bids</td></tr>
 <tr><td><code>400</code></td><td>A slot the schedule does not place at gloas or that has not started yet (more than 500 ms ahead of this node’s clock, as for <code>produceBlockV3</code>), a missing or malformed query, a wrong <code>Eth-Consensus-Version</code>, a bad body, a slot not after the head block, or a <code>randao_reveal</code> that does not verify against the slot’s proposer. The slot check precedes the execution-client check, so it is a <code>400</code> on any node</td></tr>
-<tr><td><code>503</code></td><td>The node is syncing (checked before the head is read), no execution client and no viable pooled bid for the slot, the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on</td></tr>
+<tr><td><code>503</code></td><td>The node is syncing (checked before the head is read), it has no execution client, whatever bids it holds (nothing has validated the chain it would propose on), the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on</td></tr>
 </tbody>
 </table>
 </div>
@@ -1123,7 +1129,7 @@ whose <code>value + execution_payment</code> is at least the config’s <code>mi
 specification’s weighting of the local value by 100, in integers), and the local
 payload wins a tie, so a factor of <code>0</code> prefers it and <code>2^64 - 1</code> prefers the bid.
 An engine that sets <code>shouldOverrideBuilder</code> keeps the local payload. Without a
-local payload (no engine, or the build failed) the best bid is taken whatever its
+local payload (the build failed) the best bid is taken whatever its
 weight. A bid-won block caches nothing, so the envelope <code>GET</code> below answers
 <code>404</code> for it, and <code>POST /eth/v1/beacon/execution_payload_envelopes</code> refuses a
 proposer-signed (self-build) envelope for it because the builder index differs
@@ -1353,11 +1359,11 @@ answers <code>{data: SyncCommitteeContribution}</code> (no <code>version</code>)
 contribution for the key, extended by every pooled direct message at a
 position it does not cover. <code>404</code> when the pool holds nothing for it, <code>400</code>
 when <code>subcommittee_index</code> is not below <code>SYNC_COMMITTEE_SUBNET_COUNT</code>, and
-<code>503</code> while the node is syncing or when the block is optimistic or unknown
-(an aggregator must not sign over a root this node cannot vouch for), and
-when the duty gate is full: the pool’s lock is held only to copy the
-subcommittee’s signatures out, and they are aggregated after it is
-released, on the blocking pool under that gate.</li>
+<code>503</code> while the node is syncing, when it has no execution client, or when the
+block is optimistic or unknown (an aggregator must not sign over a root this
+node cannot vouch for), and when the duty gate is full: the pool’s lock is
+held only to copy the subcommittee’s signatures out, and they are aggregated
+after it is released, on the blocking pool under that gate.</li>
 <li><strong><code>POST /eth/v1/validator/contribution_and_proofs</code></strong> takes a JSON array of
 <code>SignedContributionAndProof</code>s. Each passes the checks
 <code>sync_committee_contribution_and_proof</code> gossip applies (current slot,
@@ -2038,11 +2044,13 @@ both full at once can use every core:</p>
 <tr><td>Validator duties (proposer v1 and v2, attester, sync committee, <code>liveness</code>, <code>aggregate_attestation</code>, <code>sync_committee_contribution</code>)</td><td>half the cores, rounded up, 1 to 6</td></tr>
 <tr><td>Block production (<code>produceBlockV3</code>/<code>V4</code>) and the execution payload envelope <code>GET</code> (<code>proposal_jobs</code>)</td><td>2</td></tr>
 <tr><td>Block, blinded block and execution payload envelope publishes</td><td>2</td></tr>
-<tr><td>Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids</td><td><code>min(4, cores)</code></td></tr>
+<tr><td>Execution payload envelope publishes in progress, the wait for the block included</td><td>8</td></tr>
+<tr><td>Builder registrations (<code>register_validator</code>), taken before the body is read</td><td>2</td></tr>
+<tr><td>Submission checks, signatures included: attestations, aggregates, sync committee messages and contributions, payload attestations, pool operations, execution payload bids, proposer preferences</td><td><code>min(4, cores)</code></td></tr>
 <tr><td><code>/eth/v1/events</code> subscribers, held for the stream’s life</td><td>64</td></tr>
 <tr><td>Blob reconstructions (<code>/eth/v1/beacon/blobs</code>)</td><td>1</td></tr>
 <tr><td>Registry-sized response bodies in memory (<code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> with no ids or more than 4096; <code>rewards/attestations</code> with no ids or more than 4096; <code>light_client/updates</code> past 4 MiB; <code>beacon/blobs</code> with any blob to serve; <code>debug/beacon/heads</code> and both <code>debug/fork_choice</code> routes), held until the body is sent</td><td>2</td></tr>
-<tr><td>Medium response bodies in memory, many records but usually a few megabytes (a block past 512 KiB; <code>light_client/updates</code> past 512 KiB; <code>rewards/attestations</code> naming 1025 to 4096 ids; <code>committees</code> unless both <code>slot</code> and <code>index</code> pin one committee; <code>pending_deposits</code>, <code>pending_partial_withdrawals</code>, <code>pending_consolidations</code>; <code>GET pool/attestations</code>; <code>GET headers</code> listing more than 16 blocks; <code>debug/beacon/data_column_sidecars</code>; <code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> naming 1025 to 4096 ids), held until the body is sent</td><td>half the cores, rounded up, 1 to 6</td></tr>
+<tr><td>Medium response bodies in memory, many records but usually a few megabytes (a block past 512 KiB; <code>light_client/updates</code> past 512 KiB; <code>rewards/attestations</code> naming 1025 to 4096 ids; <code>committees</code> unless both <code>slot</code> and <code>index</code> pin one committee; <code>pending_deposits</code>, <code>pending_partial_withdrawals</code>, <code>pending_consolidations</code>; <code>builder_pending_payments</code>, <code>builder_pending_withdrawals</code>, <code>builders</code>; <code>GET execution_payload_envelopes/{block_id}</code>; <code>GET pool/attestations</code> and the pool’s slashings, exits and BLS changes; <code>GET headers</code> listing more than 16 blocks; <code>debug/beacon/data_column_sidecars</code>; <code>validators</code>, <code>validator_balances</code>, <code>validator_identities</code> naming 1025 to 4096 ids), held until the body is sent</td><td>half the cores, rounded up, 1 to 6</td></tr>
 </tbody>
 </table>
 </div>
@@ -2051,7 +2059,11 @@ every check and the envelope’s wait for its block) runs on the blocking pool
 under its own publish gate, never the job gate, so registry scans, attestation
 batches and block reads saturating the job gate can neither delay a proposal
 nor answer it <code>503</code>; the publish gate has the same queue and deadline, so a
-flood of publishes is still refused. Validator duty and pool submissions
+flood of publishes is still refused. An envelope waiting for its block gives its
+publish permit back meanwhile, for up to 4 s, still holding the envelope, its
+blobs and an event subscription, so its whole publish also takes one of 8 places
+of its own. A builder registration takes its permit before its body is read, and
+the body then has 10 s to arrive. Validator duty and pool submissions
 (attestation batches, aggregates, payload attestations, operations and
 execution payload bids) run their checks, signatures included, under a
 submission gate of their own, so heavy reads saturating the job gate cannot
@@ -2425,7 +2437,9 @@ of the pending transactions (lambdaclass/ethlambda#894). The update carries
 the same safe and finalized hashes as the head’s own <code>forkchoiceUpdated</code>
 (the finalized block as safe too when the head moved since the build’s head
 was read), and one the execution client has not answered by the proposal
-slot’s start, or by the time its inputs change, is abandoned.</li>
+slot’s start, or by the time its inputs change, is abandoned. No build starts
+on a head whose payload is not <code>VALID</code> yet, and a <code>payloadId</code> counts only in an
+answer that calls the head <code>VALID</code>, here and in block production.</li>
 </ul>
 <p>Event payloads are built only while at least one client is connected, whatever
 topics that client asked for; with none, the stream costs nothing. A proposal
@@ -2444,12 +2458,12 @@ is sent once.</p>
 <tbody>
 <tr><td><code>GET</code></td><td><code>/metrics</code></td><td>text</td><td>Prometheus-format metrics</td></tr>
 <tr><td><code>GET</code></td><td><code>/health</code></td><td>JSON</td><td>Liveness check (same payload as the API health endpoint)</td></tr>
-<tr><td><code>GET</code></td><td><code>/debug/jemalloc/heap</code></td><td>bytes</td><td>Raw jemalloc heap dump (<code>heap_v2</code>)</td></tr>
+<tr><td><code>GET</code></td><td><code>/debug/jemalloc/heap</code></td><td>bytes</td><td>Raw jemalloc heap dump (<code>heap_v2</code>); only with <code>--enable-heap-profiling</code>, <code>404</code> otherwise</td></tr>
 </tbody>
 </table>
 </div>
 <p>The metrics endpoint reads from the global Prometheus registry and needs no store access. See <a href="./metrics.html">Metrics</a> for the full list of exposed series.</p>
-<p>The heap-profiling endpoint is backed by jemalloc’s built-in profiler and is <strong>only functional on Linux</strong>; other platforms return <code>501 Not Implemented</code>. On Linux it returns <code>500</code> if profiling was not enabled at startup, and <code>503</code> at once while another dump is being written. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects.</p>
+<p>The heap-profiling endpoint is mounted only when the node is started with <code>--enable-heap-profiling</code>: the port takes no authentication, and a dump names the process’s memory map. It is backed by jemalloc’s built-in profiler and is <strong>only functional on Linux</strong>; other platforms return <code>501 Not Implemented</code>. On Linux it returns <code>500</code> if profiling was not enabled at startup (or if the dump failed, whose cause is logged and not answered), and <code>503</code> at once while another dump is being written or sent. One dump runs at a time, and it keeps that slot until it finishes, even if its client disconnects, and then until its client has read it.</p>
 <p>The dump is jemalloc’s own format: sampled stacks of raw return addresses followed by the process’s memory map. It is served as <code>application/octet-stream</code>, not text, since the map’s file paths need not be UTF-8. It names no build, so the response carries the running binary’s GNU build ID, in hex, as an <code>X-Ethlambda-Build-Id</code> header when the binary has one. The node does not symbolize or convert the dump. <code>tooling/heap-profile</code> turns it into a pprof profile or a flamegraph offline, given the same <code>ethlambda</code> binary (<code>jeprof</code> reads it too):</p>
 <pre><code class="language-bash">curl -D headers.txt -o heap.txt http://&lt;node&gt;:5054/debug/jemalloc/heap
 grep -i '^x-ethlambda-build-id' headers.txt    # the build that wrote the dump

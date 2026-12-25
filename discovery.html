@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -399,6 +399,16 @@ it at each fork-digest boundary, so one admission policy serves both chains. The
 record this node serves moves with it: the same call republishes its <code>eth2</code>
 entry (see <a href="#the-enr">The ENR</a>), so a peer running these rules keeps admitting
 the node after a boundary.</p>
+<p>A record is also held to where its network’s peers can be
+(<code>is_dialable_address</code>), since anyone can sign one naming an address this node
+can reach and they cannot. On a built-in network (<code>mainnet</code>, <code>sepolia</code>, <code>hoodi</code>,
+<code>plataberget</code>) only publicly routable addresses are dialed: loopback, private,
+link-local (where cloud metadata services sit), shared (CGNAT) and reserved
+ranges are not, mapped into IPv6 or not. A network loaded from a directory and a
+lean one may be a devnet, whose peers live at just those addresses, so there only
+an address that names no single host (unspecified, multicast, broadcast) is left
+out. A record with one good address is dialed at that one, and one with none is
+rejected (<code>UndialableAddress</code>). Bootnodes bypass this as they do the rest.</p>
 <p>A differing <code>next_fork_version</code> or <code>next_fork_epoch</code> is <em>not</em> grounds for
 rejection: the spec permits connecting to a peer that is incompatible with an
 upcoming fork but compatible now.</p>
@@ -437,6 +447,19 @@ discovery offered it from then on. A node evicted while discovery still holds it
 is filed again, from discovery’s own copy of its record, the next time discovery
 offers it (<code>dial::refile_from_discovery</code>), since discovery does not run the
 filter again on a record it has already judged.</p>
+<p>Discovery offers its nodes in passes: each one once, then nothing, then all of
+them again. Its pool also keeps nodes whose contact it has dropped, those of
+other networks among them, and on a small network nearly every draw is one of
+those, with no record to be found for it. So the contact poll
+(<code>dial::spawn_contact_poll</code>) waits after each pass: 250 ms, doubled up to 2 s
+(<code>CONTACT_POLL_IDLE_MAX</code>) for each pass in a row that had next to nobody to dial.
+A pass puts the wait back to 250 ms if it offered a peer the poll had not handed
+to the dial loop in about the last minute, or if it offered enough peers
+(<code>DISCOVERY_CANDIDATE_BATCH</code>) that the dial loop’s own rate paces it. The longest
+wait is also the most the poll can delay a peer the crawl has just found. For
+about a minute, too, the poll does not search discovery’s contacts again for a
+node it found no record for (<code>dial::ContactPasses</code>); a record that arrives
+meanwhile is filed by the filter as usual.</p>
 <p>A peer’s dial list carries every address it advertises, <code>quic</code> and <code>tcp</code> both,
 in one dial attempt, <code>quic</code> first. libp2p walks that list <code>dial_concurrency_factor</code>
 addresses at a time, and ethlambda pins the factor to one

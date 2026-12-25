@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -256,7 +256,7 @@ requests, so the state transition never needs the payload envelopes.</p>
 <tr><td><code>--network</code></td><td>Resolved like <code>beacon</code>’s: a built-in name or a directory of published files. Its <code>CONFIG_NAME</code> names the era files and the host</td></tr>
 <tr><td><code>--era-dir</code></td><td>Where <code>&lt;config-name&gt;-&lt;NNNNN&gt;-&lt;8 hex&gt;.era</code> files are read from and downloaded to</td></tr>
 <tr><td><code>--era</code></td><td>Repeatable. A number, or <code>latest</code> (newest era the host lists; needs <code>--download</code>)</td></tr>
-<tr><td><code>--download</code></td><td>Fetch missing files from <code>https://&lt;network&gt;.era.nimbus.team/</code>, matching the <code>&lt;network&gt;-&lt;NNNNN&gt;-</code> prefix in the index page. Written to <code>.part</code>, renamed on success</td></tr>
+<tr><td><code>--download</code></td><td>Fetch missing files from <code>https://&lt;network&gt;.era.nimbus.team/</code>, matching the <code>&lt;network&gt;-&lt;NNNNN&gt;-</code> prefix in the index page. Written to <code>.part</code>, renamed on success. A stalled or dropped transfer is retried up to 10 times, resuming where it stopped; a reply that is not the rest of the file is an error</td></tr>
 <tr><td><code>--max-blocks</code></td><td>Smoke mode: stop the era after K applied blocks. Per-block checks still run; the end-of-era checks are skipped and reported as <code>skipped</code>. Takes a single <code>--era</code>; combining it with several is a CLI error, since a smoke run stops mid-era and cannot chain</td></tr>
 <tr><td><code>--report</code></td><td>JSON array with one entry per era: network, era, <code>blocks_applied</code>, <code>blocks_already_in_state</code>, <code>skipped_empty_slots</code>, <code>elapsed_secs</code>, <code>apply_secs</code>, <code>mean_ms_per_block</code>, the oracle checks with their outcome, and <code>error</code></td></tr>
 </tbody>

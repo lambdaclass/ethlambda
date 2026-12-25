@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-c9ddfdec.js";
+            window.path_to_searchindex_js = "searchindex-618832fe.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -471,7 +471,7 @@ function that updates the metric (the blockchain crate’s style):</p>
 <pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>static LEAN_STATE_TRANSITION_TIME_SECONDS: LazyLock&lt;Histogram&gt; = LazyLock::new(|| {
-    register_histogram!("lean_metric_name", "Description", vec![...]).unwrap()
+    register_histogram!("metric_name", "Description", vec![...]).unwrap()
 });
 
 pub fn update_head_slot(slot: u64) {
@@ -486,10 +486,15 @@ pub fn update_head_slot(slot: u64) {
 </span><span class="boring">fn main() {
 </span>let _timing = metrics::time_state_transition();
 <span class="boring">}</span></code></pre>
-<p>Node metrics use the <code>lean_</code> prefix (<code>lean_head_slot</code>,
-<code>lean_state_transition_time_seconds</code>); the validator client’s use
-<code>ethlambda_validator_</code> (<code>ethlambda_validator_validators_slashed</code>). The full list
-is in <a href="./metrics.html">Metrics</a>.</p>
+<p>Most node metrics start with <code>lean_</code> (<code>lean_head_slot</code>,
+<code>lean_state_transition_time_seconds</code>), Beacon Chain ones included. The prefix is
+historical: ethlambda began as a Lean consensus client. Don’t add it to new
+metrics. If other clients already export the same figure, use their name, as the
+<code>gossipsub_topic_msg_*</code> counters do. Existing metrics keep the prefix, since
+dashboards and alerts query them by name.</p>
+<p>The validator client’s metrics use <code>ethlambda_validator_</code>
+(<code>ethlambda_validator_validators_slashed</code>). The full list is in
+<a href="./metrics.html">Metrics</a>.</p>
 <h3 id="logging"><a class="header" href="#logging">Logging</a></h3>
 <p>Use tracing’s shorthand for fields named after a variable, and a named
 expression otherwise:</p>
@@ -595,7 +600,7 @@ on the state transition crate, whose <code>beacon</code> module is not feature-g
 is the cost of one crate holding both chains’ rules.</p>
 <h3 id="heap-profiling-stays-out-of-the-nodes-graph"><a class="header" href="#heap-profiling-stays-out-of-the-nodes-graph">Heap profiling stays out of the node’s graph</a></h3>
 <p>The node only dumps jemalloc’s raw heap profile (<code>tikv-jemalloc-ctl</code>, served on
-<code>/debug/jemalloc/heap</code>); <code>tooling/heap-profile</code>, a workspace of its own like
+<code>/debug/jemalloc/heap</code> with <code>--enable-heap-profiling</code>); <code>tooling/heap-profile</code>, a workspace of its own like
 <code>tooling/event-monitor</code>, converts dumps to pprof or a flamegraph offline. The
 converter cannot live in the node: <code>jemalloc_pprof</code>’s <code>pprof_util</code> enables
 prost’s <code>no-recursion-limit</code>, and Cargo unifies features, so it would lift the
