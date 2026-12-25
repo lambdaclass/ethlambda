@@ -7,7 +7,8 @@
 # $SOUNDNESS_PLANTED_REV), never in the developer's tree, and removes it on
 # exit. Uncommitted changes are therefore not what gets tested: commit first.
 #
-#   1. Baseline: every test the registry names for an enforced invariant runs
+#   1. Baseline: every test the registry names for an enforced invariant (of
+#      the named patches' invariants only, when patches are named) runs
 #      by exact name and passes, each group running exactly as many tests as
 #      it names (so a renamed or filtered-out test cannot pass by not running),
 #      and each invariant at least its `min_executed`.
@@ -18,6 +19,18 @@
 #      pass for a kill), and that the patch's `# Expect:` test is among those
 #      that FAILED. Then reset the worktree, and stop the whole run if it does
 #      not come back clean.
+#
+# Patches are shared out between SOUNDNESS_PLANTED_JOBS workers (default: a
+# third of the CPUs, from 1 to 4), each with a worktree and a target directory
+# of its own: a copy-on-write clone of the baseline's, made anew for each patch
+# and removed on exit. So every patch is built from the baseline's builds, not
+# from what the patch before it left (rustc's incremental cache aside, see
+# `fresh_clone`), and no crate is rebuilt only to undo one.
+# Where the filesystem cannot clone, there is one worker, in the baseline's own
+# directory. With more than one, every worker first runs the whole baseline
+# again, all at the same time: a test that fails merely because the machine is
+# busy would otherwise pass for a kill. Together the workers use about as many
+# build threads as there are CPUs.
 #
 # Prints the kill matrix and exits non-zero unless every patch was KILLED.
 # Results other than KILLED: SURVIVED (every test passed), WRONG-TEST (tests
@@ -31,12 +44,21 @@
 # next `cargo test` while its sources are older. That directory is
 # SOUNDNESS_PLANTED_TARGET_DIR, or else the checkout's target directory
 # (CARGO_TARGET_DIR, or `<root>/target`) with `-planted` appended. It is kept
-# between runs, so dependencies are built once.
+# between runs. Patches are built in the clones only, so what it holds was
+# built from commits this script recorded in it (`planted/sources`), and a run
+# rebuilds just the crates whose files differ from those. Its worktree has a
+# fixed path, since some tests hold the path of their fixtures; a lock keeps a
+# second run out of it. Builds use the `planted`
+# profile defined below: `release-fast` without ThinLTO, and with the workspace's
+# own crates at opt-level 1 and split into 256 codegen units rather than 16, so
+# that a one-line patch recompiles less of its crate, and faster.
 #
-# Each patch's files are touched after it is applied and again after the
-# worktree is reset, a second after the previous write, so the next build
-# sees them as changed even where file times have one-second resolution
-# (cargo takes a source no newer than its last build as unchanged).
+# cargo takes a source no newer than its last build as unchanged. Beside a
+# clone, every source is given a time older than any build and a patch writes
+# its files at least a second after the baseline's last one. Without clones,
+# each patch's files are touched after it is applied and again after the
+# worktree is reset, a second after the previous write. Both hold even where
+# file times have one-second resolution.
 #
 # SOUNDNESS_TEST_TIMEOUT (seconds, default 1800) bounds each cargo run where
 # `timeout` exists. SOUNDNESS_LOG_DIR, when set, receives every run's log.
@@ -48,11 +70,42 @@ root=$(git rev-parse --show-toplevel) || exit 2
 
 rev=${SOUNDNESS_PLANTED_REV:-HEAD}
 work=$(mktemp -d "${TMPDIR:-/tmp}/ethlambda-planted.XXXXXX") || exit 2
-tree="$work/tree"
+tree=""
+tree_lock=""
+worker_pids=""
+clones=""
 # Only this run's own worktree is removed: pruning every stale worktree of the
 # repository is not this script's call to make.
+# Every process below process $1, itself first.
+process_tree() {
+    local child
+    echo "$1"
+    for child in $(pgrep -P "$1"); do
+        process_tree "$child"
+    done
+}
 cleanup() {
-    git -C "$root" worktree remove --force "$tree" > /dev/null 2>&1
+    local pid extra running="" tries=0
+    # Whatever still runs, workers, cargo and its compilers, would write into
+    # what is deleted below. Found through their parents: `timeout` puts cargo
+    # in a process group of its own, so a signal to the worker's misses it.
+    for pid in $(pgrep -P $$); do
+        running="$running $(process_tree "$pid")"
+    done
+    # shellcheck disable=SC2086  # a list of process ids
+    kill -TERM $running 2> /dev/null
+    for pid in $running; do
+        while kill -0 "$pid" 2> /dev/null && [ "$tries" -lt 100 ]; do
+            tries=$((tries + 1))
+            sleep 0.1
+        done
+    done
+    for extra in "$tree" "$work"/tree.*; do
+        [ -n "$extra" ] && [ -d "$extra" ] || continue
+        git -C "$root" worktree remove --force "$extra" > /dev/null 2>&1
+    done
+    [ -z "$clones" ] || rm -rf "$clones"
+    [ -z "$tree_lock" ] || rm -rf "$tree_lock"
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -77,8 +130,49 @@ fi
 export CARGO_TARGET_DIR="$planted_target"
 export SOUNDNESS_TEST_TIMEOUT="${SOUNDNESS_TEST_TIMEOUT:-1800}"
 
+# Given on the command line, not in Cargo.toml, so any SOUNDNESS_PLANTED_REV
+# can be built with it. Everything not named is release-fast's: debug
+# assertions, overflow checks. `package."*"` is every crate outside the
+# workspace: built once, so finer units or a lower opt-level would gain them
+# little.
+# SOUNDNESS_PLANTED_CARGO_ARGS replaces them, for bench_planted.py; whatever
+# it says has to build the `planted` profile.
+SOUNDNESS_CARGO_ARGS=${SOUNDNESS_PLANTED_CARGO_ARGS:-'--config profile.planted.inherits="release-fast" --config profile.planted.lto="off" --config profile.planted.codegen-units=256 --config profile.planted.opt-level=1 --config profile.planted.package."*".codegen-units=16 --config profile.planted.package."*".opt-level=3 --profile planted'}
+
+cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null) || cpus=1
+jobs=${SOUNDNESS_PLANTED_JOBS:-}
+if [ -z "$jobs" ]; then
+    jobs=$((cpus / 3))
+    [ "$jobs" -ge 1 ] || jobs=1
+    [ "$jobs" -le 4 ] || jobs=4
+fi
+case "$jobs" in
+    *[!0-9]* | 0*)
+        echo "ERROR: SOUNDNESS_PLANTED_JOBS must be a positive number, not '$jobs'" >&2
+        exit 2
+        ;;
+esac
+
 if [ "$rev" = HEAD ] && [ -n "$(git -C "$root" status --porcelain --untracked-files=no)" ]; then
     echo "note: the working tree has uncommitted changes; testing HEAD ($(git -C "$root" rev-parse --short HEAD)) without them"
+fi
+
+# The baseline's worktree: one path per target directory, held under a lock. A
+# lock whose process is gone was left by a run that was killed, as was its tree.
+fixed_tree="${TMPDIR:-/tmp}/ethlambda-planted-tree.$(printf '%s' "$planted_target" | cksum | cut -d ' ' -f 1)"
+if ! mkdir "$fixed_tree.lock" 2> /dev/null; then
+    holder=$(cat "$fixed_tree.lock/pid" 2> /dev/null)
+    if [ -z "$holder" ] || kill -0 "$holder" 2> /dev/null; then
+        echo "ERROR: another run (process ${holder:-unknown}) is using $planted_target; wait for it, or set SOUNDNESS_PLANTED_TARGET_DIR (lock: $fixed_tree.lock)" >&2
+        exit 2
+    fi
+    echo "note: taking over from process $holder, which is gone"
+fi
+tree_lock="$fixed_tree.lock"
+echo $$ > "$tree_lock/pid" || exit 2
+tree=$fixed_tree
+if [ -d "$tree" ]; then
+    git -C "$root" worktree remove --force "$tree" || exit 2
 fi
 git -C "$root" worktree add --quiet --detach "$tree" "$rev" || exit 2
 echo "Planted-bug run on $(git -C "$tree" rev-parse --short HEAD) in $tree"
@@ -105,77 +199,6 @@ keep_log() {
     fi
 }
 
-# --- 1. Baseline -------------------------------------------------------------
-echo
-echo "=== Baseline: every registered test passes, by exact name ==="
-baseline_ok=1
-baseline_total=0
-last_id=""
-id_executed=0
-id_min=0
-check_id_floor() {
-    if [ -n "$last_id" ] && [ "$id_executed" -lt "$id_min" ]; then
-        echo "  FAIL $last_id: executed $id_executed, min_executed $id_min"
-        baseline_ok=0
-    fi
-}
-group=0
-while IFS="$(printf '\t')" read -r id krate target min names; do
-    group=$((group + 1))
-    if [ "$id" != "$last_id" ]; then
-        check_id_floor
-        last_id=$id
-        id_executed=0
-        id_min=$min
-    fi
-    log="$work/baseline.$group.log"
-    # shellcheck disable=SC2086  # names is a space-separated list on purpose
-    soundness_run_group "$tree" "$log" "$krate" "$target" $names
-    status=$?
-    keep_log "$log" "baseline.$id.$group.log"
-    # shellcheck disable=SC2086
-    expected=$(soundness_count_words $names)
-    read -r passed failed summaries <<EOF
-$(soundness_test_counts "$log")
-EOF
-    if [ "$status" -ne 0 ] || [ "$failed" -ne 0 ] || [ "$passed" -ne "$expected" ]; then
-        echo "  FAIL $id $krate $target: exit $status, $passed passed, $failed failed, $expected named"
-        tail -n 30 "$log" | sed 's/^/    /'
-        baseline_ok=0
-    else
-        echo "  ok   $id $krate $target: $passed/$expected passed"
-    fi
-    id_executed=$((id_executed + passed))
-    baseline_total=$((baseline_total + passed))
-done < "$plan"
-check_id_floor
-if [ "$baseline_ok" -ne 1 ]; then
-    echo "ERROR: the baseline is not green; no patch can be judged against it" >&2
-    exit 1
-fi
-echo "Baseline: $baseline_total registered tests passed"
-
-# --- 2. Patches --------------------------------------------------------------
-# Give every file patch $1 changes a modification time newer than any build
-# that started before this call: `git apply` and `git reset` rewrite those
-# files, but a rewrite in the same second as a build's start, on a filesystem
-# with one-second file times, looks no newer than that build to cargo. Hence
-# the wait. `-c` creates nothing, so a file the patch adds stays gone after
-# the reset. Fails when the patch's file list cannot be read or a file cannot
-# be touched: a build that may not see the patch, or its reset, judges nothing.
-touch_patched_files() {
-    local paths path
-    sleep 1 || return 1
-    paths=$(git -C "$tree" apply --numstat "soundness/planted/patches/$1" | cut -f 3) ||
-        return 1
-    while IFS= read -r path; do
-        [ -n "$path" ] || continue
-        touch -c -- "$tree/$path" || return 1
-    done <<PATHS
-$paths
-PATHS
-}
-
 # Whether patch file $1 is to be run: every patch when no others are named.
 wanted() {
     local file=$1
@@ -187,39 +210,179 @@ wanted() {
     return 1
 }
 
-matrix="$work/matrix.tsv"
-: > "$matrix"
-killed=0
-total=0
+selected="$work/selected.tsv"
 while IFS="$(printf '\t')" read -r file id expect; do
     wanted "$file" "$@" || continue
-    total=$((total + 1))
+    printf '%s\t%s\t%s\n' "$file" "$id" "$expect"
+done < "$patches" > "$selected"
+total=$(wc -l < "$selected" | tr -d ' ')
+if [ "$total" -eq 0 ]; then
+    echo "ERROR: no planted patch was run" >&2
+    exit 1
+fi
+# The baseline covers every group of the plan, or with patches named, the
+# groups that judge them: the others would only prove what this run never uses.
+baseline_plan=$plan
+if [ "$#" -gt 0 ]; then
+    baseline_plan="$work/baseline.tsv"
+    awk -F '\t' 'NR == FNR { ids[$2]; next } $1 in ids' "$selected" "$plan" > "$baseline_plan"
+fi
+
+# Give every tracked file of worktree $1 a time older than any build. A fresh
+# checkout is all new files, which cargo would take as all changed.
+age_sources() {
+    git -C "$1" ls-files -z | (cd "$1" && xargs -0 touch -h -t 200001010000)
+}
+
+# `planted/sources` holds a key for the compiler and every setting cargo reads
+# from the environment, then each commit the directory's builds may come from.
+# With the same key, files that are the same in all of those commits and in
+# this one need no rebuild. Anything else (another key, a commit git no longer
+# has, no record) leaves the checkout's new times, so everything is rebuilt.
+sources="$planted_target/planted/sources"
+head_commit=$(git -C "$tree" rev-parse HEAD) || exit 2
+sources_key=$( (
+    cd "$tree" && rustc -vV
+    printf '%s\n' "$SOUNDNESS_CARGO_ARGS"
+    env | grep -E '^(CARGO|RUST|CC|CXX|CFLAGS|CXXFLAGS)' | grep -v '^CARGO_BUILD_JOBS=' | sort
+) | cksum)
+reuse_builds() {
+    local commit changed="$work/changed"
+    [ -s "$sources" ] && [ "$(head -n 1 "$sources")" = "$sources_key" ] || return 1
+    : > "$changed"
+    while IFS= read -r commit; do
+        git -C "$tree" diff --no-renames --name-only --diff-filter=d -z \
+            "$commit" "$head_commit" >> "$changed" 2> /dev/null || return 1
+    done < <(tail -n +2 "$sources")
+    age_sources "$tree" || return 1
+    if [ -s "$changed" ]; then
+        (cd "$tree" && xargs -0 touch -h < "$changed") || exit 2
+    fi
+}
+mkdir -p "$planted_target/planted" || exit 2
+if reuse_builds; then
+    echo "Reusing builds of $(($(wc -l < "$sources") - 1)) earlier commit(s)"
+else
+    find "$tree" -path "$tree/.git" -prune -o -type f -exec touch {} + || exit 2
+    printf '%s\n' "$sources_key" > "$sources" || exit 2
+fi
+# Recorded before building, so an interrupted build is accounted for too.
+grep -qx "$head_commit" "$sources" || printf '%s\n' "$head_commit" >> "$sources" || exit 2
+
+# --- 1. Baseline -------------------------------------------------------------
+# Run every registered test by exact name in the worktree at $1, with log names
+# starting with $2, and print a line per group. Fails unless each group ran
+# exactly the tests it names, all passing, and each invariant its floor.
+run_baseline() {
+    local checkout=$1 label=$2
+    local ok=1 total=0 group=0 last_id="" id_executed=0 id_min=0
+    local id krate target min names log status expected passed failed summaries
+    while IFS="$(printf '\t')" read -r id krate target min names; do
+        group=$((group + 1))
+        if [ "$id" != "$last_id" ]; then
+            check_id_floor "$last_id" "$id_executed" "$id_min" || ok=0
+            last_id=$id
+            id_executed=0
+            id_min=$min
+        fi
+        log="$work/$label.$group.log"
+        # shellcheck disable=SC2086  # names is a space-separated list on purpose
+        soundness_run_group "$checkout" "$log" "$krate" "$target" $names
+        status=$?
+        keep_log "$log" "$label.$id.$group.log"
+        # shellcheck disable=SC2086
+        expected=$(soundness_count_words $names)
+        read -r passed failed summaries <<EOF
+$(soundness_test_counts "$log")
+EOF
+        if [ "$status" -ne 0 ] || [ "$failed" -ne 0 ] || [ "$passed" -ne "$expected" ]; then
+            echo "  FAIL $id $krate $target: exit $status, $passed passed, $failed failed, $expected named"
+            tail -n 30 "$log" | sed 's/^/    /'
+            ok=0
+        else
+            echo "  ok   $id $krate $target: $passed/$expected passed"
+        fi
+        id_executed=$((id_executed + passed))
+        total=$((total + passed))
+    done < "$baseline_plan"
+    check_id_floor "$last_id" "$id_executed" "$id_min" || ok=0
+    [ "$ok" -eq 1 ] || return 1
+    echo "Baseline: $total registered tests passed"
+}
+
+# Fail, saying so, when invariant $1 executed $2 tests, fewer than its floor $3.
+check_id_floor() {
+    if [ -n "$1" ] && [ "$2" -lt "$3" ]; then
+        echo "  FAIL $1: executed $2, min_executed $3"
+        return 1
+    fi
+}
+
+echo
+echo "=== Baseline: every registered test passes, by exact name ==="
+if ! run_baseline "$tree" baseline; then
+    echo "ERROR: the baseline is not green; no patch can be judged against it" >&2
+    exit 1
+fi
+# Every group is now built from this commit, so the earlier ones do not matter.
+if [ "$#" -eq 0 ]; then
+    printf '%s\n%s\n' "$sources_key" "$head_commit" > "$sources" || exit 2
+fi
+
+# --- 2. Patches --------------------------------------------------------------
+# Give every file patch $1 changes a modification time newer than any build
+# that started before this call: `git apply` and `git reset` rewrite those
+# files, but a rewrite in the same second as a build's start, on a filesystem
+# with one-second file times, looks no newer than that build to cargo. Hence
+# the wait. `-c` creates nothing, so a file the patch adds stays gone after
+# the reset. Fails when the patch's file list cannot be read or a file cannot
+# be touched: a build that may not see the patch, or its reset, judges nothing.
+# Works in $worker_tree, like everything a worker runs. With a clone per patch
+# there is nothing to do: see `fresh_clone`.
+touch_patched_files() {
+    local paths path
+    [ -z "$worker_clone" ] || return 0
+    sleep 1 || return 1
+    paths=$(git -C "$worker_tree" apply --numstat "soundness/planted/patches/$1" | cut -f 3) ||
+        return 1
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        touch -c -- "$worker_tree/$path" || return 1
+    done <<PATHS
+$paths
+PATHS
+}
+
+# Judge patch $2 of invariant $3, expecting test $4 to fail, in $worker_tree.
+# $1 numbers it: its matrix row goes to row.$1. Prints its result. Fails, for
+# the whole run to stop, when the worktree cannot be trusted any more.
+run_patch() {
+    local number=$1 file=$2 id=$3 expect=$4
+    local result="" ran=0 planned=0 failed_total=0 combined="$work/patch.$number.log"
+    local group=0 built=1 timed_out=0 log status passed failed summaries
+    local plan_id krate target min names
     echo
     echo "=== $file ($id), expecting $expect to fail ==="
-    result=""
-    ran=0
-    planned=0
-    failed_total=0
-    combined="$work/patch.$total.log"
     : > "$combined"
-    if ! git -C "$tree" apply "soundness/planted/patches/$file" 2> "$combined"; then
+    if [ -n "$worker_clone" ] && ! fresh_clone; then
+        echo "ERROR: could not clone the baseline's builds for $file; stopping"
+        return 1
+    fi
+    if ! git -C "$worker_tree" apply "soundness/planted/patches/$file" 2> "$combined"; then
         result="APPLY-FAILED"
     else
         if ! touch_patched_files "$file"; then
-            echo "ERROR: could not touch the files $file changes after applying it; stopping" >&2
-            exit 1
+            echo "ERROR: could not touch the files $file changes after applying it; stopping"
+            return 1
         fi
-        group=0
-        built=1
-        timed_out=0
         while IFS="$(printf '\t')" read -r plan_id krate target min names; do
             [ "$plan_id" = "$id" ] || continue
             group=$((group + 1))
             # shellcheck disable=SC2086
             planned=$((planned + $(soundness_count_words $names)))
-            log="$work/patch.$total.$group.log"
+            log="$work/patch.$number.$group.log"
             # shellcheck disable=SC2086
-            soundness_run_group "$tree" "$log" "$krate" "$target" $names
+            soundness_run_group "$worker_tree" "$log" "$krate" "$target" $names
             status=$?
             cat "$log" >> "$combined"
             read -r passed failed summaries <<EOF
@@ -245,7 +408,6 @@ EOF
             result="SURVIVED"
         elif grep -qF "test $expect ... FAILED" "$combined"; then
             result="KILLED"
-            killed=$((killed + 1))
         else
             result="WRONG-TEST"
         fi
@@ -255,18 +417,180 @@ EOF
     if [ "$result" != "KILLED" ]; then
         tail -n 40 "$combined" | sed 's/^/    /'
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$file" "$id" "$result" "$ran" "$failed_total" "$expect" >> "$matrix"
-    if ! git -C "$tree" reset --quiet --hard HEAD || ! git -C "$tree" clean --quiet -fd ||
-        [ -n "$(git -C "$tree" status --porcelain)" ]; then
-        echo "ERROR: the disposable worktree did not reset cleanly after $file; stopping" >&2
-        git -C "$tree" status --short >&2
-        exit 1
+    if ! git -C "$worker_tree" reset --quiet --hard HEAD ||
+        ! git -C "$worker_tree" clean --quiet -fd ||
+        [ -n "$(git -C "$worker_tree" status --porcelain)" ]; then
+        echo "ERROR: the disposable worktree did not reset cleanly after $file; stopping"
+        git -C "$worker_tree" status --short
+        return 1
     fi
     if ! touch_patched_files "$file"; then
-        echo "ERROR: could not touch the files $file changes after the reset; stopping" >&2
+        echo "ERROR: could not touch the files $file changes after the reset; stopping"
+        return 1
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$file" "$id" "$result" "$ran" "$failed_total" "$expect" \
+        > "$work/row.$number"
+}
+
+# Replace this worker's builds by the baseline's, and make its sources, which
+# are the baseline's again, older than them. The old clone is deleted beside
+# the next patch: with its tens of thousands of files that takes seconds.
+# Nothing to do before a worker's first patch.
+#
+# Only the worker's incremental cache is kept from patch to patch. rustc
+# discards one made in another directory, so with the baseline's every patch
+# would recompile its crate whole; and it checks what it reuses by content, as
+# in any edit and rebuild.
+fresh_clone() {
+    if [ "$worker_clone_used" -eq 0 ]; then
+        worker_clone_used=1
+        return 0
+    fi
+    wait
+    mv "$worker_clone/planted" "$worker_clone/old" || return 1
+    clone_dir "$planted_target/planted" "$worker_clone/planted" || return 1
+    if [ -d "$worker_clone/old/incremental" ]; then
+        mv "$worker_clone/planted/incremental" "$worker_clone/old/unused" &&
+            mv "$worker_clone/old/incremental" "$worker_clone/planted/incremental" || return 1
+    fi
+    rm -rf "$worker_clone/old" &
+    age_sources "$worker_tree"
+}
+
+# Worker $1, in $worker_tree with $CARGO_TARGET_DIR: with several workers, the
+# baseline under load, then every patch no other worker has claimed (`mkdir`
+# fails for all but one). Output is printed a patch at a time, so workers do
+# not interleave. A failure leaves $work/stop, at which the others stop too.
+run_worker() {
+    local worker=$1 number=0 file id expect out="$work/worker.$1.out" waited
+    if [ "$jobs" -gt 1 ]; then
+        if ! run_baseline "$worker_tree" "worker$worker" > "$out" 2>&1; then
+            cat "$out"
+            echo "ERROR: the baseline is not green in worker $worker with $jobs workers running" >&2
+            : > "$work/stop"
+            return 1
+        fi
+        echo "Worker $worker: $(tail -n 1 "$out")"
+        # No patch starts before every worker is green, so that all of them
+        # ran their baseline beside the others.
+        : > "$work/ready.$worker"
+        waited=1
+        while [ "$waited" -le "$jobs" ]; do
+            [ ! -e "$work/stop" ] || return 1
+            if [ -e "$work/ready.$waited" ]; then waited=$((waited + 1)); else sleep 1; fi
+        done
+    fi
+    while IFS="$(printf '\t')" read -r file id expect; do
+        number=$((number + 1))
+        [ ! -e "$work/stop" ] || return 1
+        mkdir "$work/claim.$number" 2> /dev/null || continue
+        if ! run_patch "$number" "$file" "$id" "$expect" > "$out" 2>&1; then
+            cat "$out" >&2
+            : > "$work/stop"
+            return 1
+        fi
+        cat "$out"
+    done < "$selected"
+    # The last old clone is still being deleted.
+    wait
+}
+
+# Copy directory $1 to $2 sharing its blocks, or fail: a full copy per patch
+# would cost gigabytes. APFS clones a whole directory in one call, which takes
+# half a second where `cp -c`, going file by file, takes over ten.
+clone_dir() {
+    python3 - "$1" "$2" 2> /dev/null <<'PYTHON' && return 0
+import ctypes, os, sys
+clonefile = ctypes.CDLL(None).clonefile
+sys.exit(clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0) != 0)
+PYTHON
+    rm -rf "$2"
+    cp -Rpc "$1" "$2" 2> /dev/null && return 0
+    rm -rf "$2"
+    cp -Rp --reflink=always "$1" "$2" 2> /dev/null && return 0
+    rm -rf "$2"
+    return 1
+}
+
+[ "$jobs" -le "$total" ] || jobs=$total
+
+# Clones sit beside the target directory: only one filesystem can share blocks.
+# Only the profile's own directory is cloned, not what else is kept there.
+clones=$(mktemp -d "$planted_target.XXXXXX") || exit 2
+worker=1
+while [ "$worker" -le "$jobs" ]; do
+    if ! mkdir "$clones/$worker" ||
+        ! clone_dir "$planted_target/planted" "$clones/$worker/planted"; then
+        rm -rf "${clones:?}/$worker"
+        jobs=$((worker - 1))
+        break
+    fi
+    # The first worker takes over the baseline's own worktree: rustc discards
+    # an incremental cache made in another directory, and there it can use the
+    # baseline's from its first patch on.
+    worker_tree="$work/tree.$worker"
+    if [ "$worker" -eq 1 ]; then
+        worker_tree=$tree
+    elif ! git -C "$root" worktree add --quiet --detach "$worker_tree" "$head_commit"; then
+        exit 2
+    fi
+    # Built from this very commit, so nothing needs rebuilding until a patch
+    # touches it.
+    age_sources "$worker_tree" || exit 2
+    worker=$((worker + 1))
+done
+cloned=$jobs
+if [ "$jobs" -eq 0 ]; then
+    echo "note: $planted_target cannot be cloned copy-on-write; using one worker"
+    jobs=1
+    # Patched builds are about to go in it, so no later run may reuse it.
+    rm -f "$sources" || exit 2
+fi
+echo
+echo "=== $total patches, $jobs worker(s) ==="
+if [ "$jobs" -gt 1 ]; then
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$((cpus / jobs + 1))}"
+fi
+
+# So that no patch is applied within the second the last build started in.
+sleep 1
+
+worker=1
+while [ "$worker" -le "$jobs" ]; do
+    (
+        worker_tree=$tree
+        worker_clone=""
+        worker_clone_used=0
+        [ "$worker" -eq 1 ] || worker_tree="$work/tree.$worker"
+        if [ "$worker" -le "$cloned" ]; then
+            worker_clone="$clones/$worker"
+            export CARGO_TARGET_DIR="$worker_clone"
+        fi
+        run_worker "$worker"
+    ) < /dev/null &
+    worker_pids="$worker_pids $!"
+    worker=$((worker + 1))
+done
+workers_ok=1
+for pid in $worker_pids; do
+    wait "$pid" || workers_ok=0
+done
+worker_pids=""
+if [ "$workers_ok" -ne 1 ]; then
+    echo "ERROR: a worker stopped; the matrix is incomplete" >&2
+    exit 1
+fi
+
+matrix="$work/matrix.tsv"
+number=1
+while [ "$number" -le "$total" ]; do
+    if ! cat "$work/row.$number"; then
+        echo "ERROR: patch $number of $total has no result" >&2
         exit 1
     fi
-done < "$patches"
+    number=$((number + 1))
+done > "$matrix"
+killed=$(cut -f 3 "$matrix" | grep -cx KILLED)
 
 echo
 echo "=== Kill matrix ($(git -C "$tree" rev-parse --short HEAD)) ==="
@@ -275,9 +599,5 @@ while IFS="$(printf '\t')" read -r file id result ran failed expect; do
     printf '%-52s %-10s %-13s %4s %6s  %s\n' "$file" "$id" "$result" "$ran" "$failed" "$expect"
 done < "$matrix"
 echo
-if [ "$total" -eq 0 ]; then
-    echo "ERROR: no planted patch was run" >&2
-    exit 1
-fi
 echo "Killed $killed of $total planted patches"
 [ "$killed" -eq "$total" ]

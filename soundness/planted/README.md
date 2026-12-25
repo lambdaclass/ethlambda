@@ -14,12 +14,12 @@ soundness/planted/run.sh api-004-*.patch      # only the ones named (file names)
 The run works in a disposable `git worktree` of HEAD (or
 `$SOUNDNESS_PLANTED_REV`) under `$TMPDIR`, removed on exit; the developer's
 tree is never touched, so commit before running. It first runs every
-registered test of every enforced invariant by exact name and requires all of
-them to pass, each group running exactly the tests it names. Then, per patch:
+registered test of every enforced invariant (of the named patches' invariants
+only, when patches are named) by exact name and requires all of them to pass,
+each group running exactly the tests it names. Then, per patch:
 apply it, run the tests of the invariant it names, classify, and reset the
-worktree; a worktree that does not reset clean stops the run. Only that
-worktree is removed at the end; other worktrees of the repository are left
-alone.
+worktree; a worktree that does not reset clean stops the run. Only the run's
+own worktrees are removed at the end; others of the repository are left alone.
 
 | Result | Meaning |
 |---|---|
@@ -43,13 +43,51 @@ directory (through a symlink, `.` or `..`) is refused. Cargo keys a workspace
 crate by its path inside the workspace, not by the checkout it was built from.
 A patched build left in the checkout's own `target/` would therefore be taken
 as fresh by its next `cargo test` there, whose sources are older, and that
-test would run the planted bug. The planted directory is kept between runs, so
-dependencies are built once; the worktree's own crates are rebuilt per patch.
+test would run the planted bug. The planted directory is kept between runs and
+holds builds of unpatched commits only, which it records in `planted/sources`:
+the next run rebuilds just the crates whose files changed since. A lock lets
+one run at a time use it.
 
-Each patch's files are touched after the patch is applied and again after
-the worktree is reset, a second after the write before, so their next build
-sees them as changed even on a filesystem with one-second file times: cargo
-takes a source no newer than its last build as unchanged.
+Builds use a `planted` profile that `run.sh` defines on cargo's command line:
+`release-fast` without ThinLTO (`lto = "off"`; `lto = false` still runs it
+within a crate) and with the workspace's crates at opt-level 1 and split into
+256 codegen units rather than 16. Rebuilding the patched crate is nearly all of
+a run, and these make a one-line change recompile less, and faster.
+Dependencies keep opt-level 3. The debug assertions and the overflow checks are
+`release-fast`'s. `verify.sh --invariants` runs the same tests under
+`release-fast` itself.
+
+## Workers
+
+`SOUNDNESS_PLANTED_JOBS` workers share the patches out, by default a third of
+the CPUs, from 1 to 4. Each has its own worktree and target directory. The
+target directory is a copy-on-write clone of the baseline's, beside it
+(`target-planted.XXXXXX`, removed on exit) and made anew for each patch, so no
+patched build reaches the next patch, and no crate is rebuilt only to undo one.
+Only rustc's incremental cache, which it checks by content, is carried over:
+each worker's first patch in a crate is slower than the rest. Where the filesystem cannot clone (neither APFS nor a
+Linux filesystem with reflinks), one worker runs in the planted directory
+itself, whose builds the next run then does not reuse. `CARGO_BUILD_JOBS`,
+unless set, divides the CPUs among the workers.
+
+A test can fail only because the machine is busy, and in this run a failing
+test counts as a kill. So with more than one worker, each first runs the
+baseline again while the others do the same, and no patch is judged unless all
+of them are green. The opposite can happen too: a test that catches its bug
+only when threads overlap may miss it on a busy machine, which fails the run
+(`SURVIVED` or `WRONG-TEST`). In either case, or when memory is short, run with
+`SOUNDNESS_PLANTED_JOBS=1`.
+
+## Timing a change to the runner
+
+```bash
+soundness/scripts/bench_planted.py --prepare   # once: builds each baseline
+soundness/scripts/bench_planted.py --seed 1    # under 5 minutes
+```
+
+It times `run.sh` under the original settings (`before`) and the current ones
+(`after`) on a sample of patches that `--seed` picks, the same for the same
+seed. See its `--help`.
 
 ## Writing a patch
 

@@ -1,6 +1,6 @@
 # Planted bug: concurrent callers for one checkpoint state each run their own process_slots instead of sharing one
 # Invariant: STATE-001
-# Expect: store::tests::a_checkpoint_state_is_advanced_once_however_many_ask
+# Expect: store::tests::a_shared_checkpoint_advance_is_one_flight_with_gossip_and_shared_callers
 diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
 index 850a9f01..980c5eec 100644
 --- a/crates/storage/src/store.rs
