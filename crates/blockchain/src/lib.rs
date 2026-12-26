@@ -3,7 +3,7 @@ use ethlambda_engine::{
 };
 use ethlambda_network_api::{
     AggregateArrival, BlockAnnouncement, BlockArrival, BlockChainToP2PRef, BlockSource,
-    DeferredFrom, FetchRequest, InitP2P, P2PToBlockChainRef, ToP2PToBlockChainRef,
+    DeferredFrom, FetchRequest, InitP2P, P2PToBlockChainRef, ToP2PToBlockChainRef, block_span,
 };
 use ethlambda_state_transition::beacon::error::Error as BeaconError;
 use ethlambda_state_transition::beacon::fast_confirmation;
@@ -50,7 +50,7 @@ use spawned_concurrency::tasks::{
 };
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{Instrument as _, Span, debug, error, info, info_span, instrument, trace, warn};
 
 use crate::beacon_columns::{ColumnParking, ParkedColumn};
 use crate::beacon_envelope::EnvelopeQueues;
@@ -1955,11 +1955,11 @@ impl BlockChainServer {
                     da_check_required_for_slot(beacon_block.slot(), current_slot, &config);
                 let evidence = if within_da_window {
                     timings.da_check_start = Some(Instant::now());
-                    let evidence = data_availability_for(
-                        &beacon_block,
-                        &self.custody_columns,
-                        |slot, root| self.column_masks.get_or_load(&self.store, slot, root),
-                    );
+                    let evidence = info_span!("data_availability").in_scope(|| {
+                        data_availability_for(&beacon_block, &self.custody_columns, |slot, root| {
+                            self.column_masks.get_or_load(&self.store, slot, root)
+                        })
+                    });
                     timings.da_check_end = Some(Instant::now());
                     match evidence {
                         Some(evidence) => evidence,
@@ -1973,7 +1973,11 @@ impl BlockChainServer {
                             }
                             timings.columns_wait_start =
                                 timings.columns_wait_start.or(timings.da_check_end);
-                            self.hold_block_for_columns(beacon_block, current_slot, timings);
+                            self.hold_block_for_columns(
+                                beacon_block,
+                                current_slot,
+                                timings.clone(),
+                            );
                             return (timings, Ok(ImportOutcome::Held));
                         }
                     }
@@ -2040,11 +2044,12 @@ impl BlockChainServer {
                 // request running for the rest of its retry ladder with
                 // nobody to read the answer.
                 let task = request.map(|(client, request)| {
-                    AbortOnDropHandle::new(tokio::spawn(async move {
+                    let ask = async move {
                         let sent = Instant::now();
                         let answer = beacon_engine::ask_request(&client, request).await;
                         (answer, sent, Instant::now())
-                    }))
+                    };
+                    AbortOnDropHandle::new(tokio::spawn(ask.in_current_span()))
                 });
                 // Whether the execution client was asked: only then is the
                 // transition a speculation on its verdict, which is what the
@@ -2052,12 +2057,14 @@ impl BlockChainServer {
                 // `lean_engine_speculation_total` count.
                 let asked = task.is_some();
                 let transition_start = Instant::now();
-                let speculation = fork_choice::speculate_transition(
-                    &self.store,
-                    &beacon_block,
-                    &config,
-                    &committees,
-                );
+                let speculation = info_span!("state_transition").in_scope(|| {
+                    fork_choice::speculate_transition(
+                        &self.store,
+                        &beacon_block,
+                        &config,
+                        &committees,
+                    )
+                });
                 let transition_end = Instant::now();
                 // Reported as `cl` whether or not the import ends up using
                 // it: it is state-transition work either way. `None` for a
@@ -2190,15 +2197,17 @@ impl BlockChainServer {
                 // so the one taken below is this block's alone.
                 let _ = self.store.take_state_handoff();
                 timings.store_start = Some(Instant::now());
-                let imported = fork_choice::on_block_speculative(
-                    &mut self.store,
-                    beacon_block,
-                    &config,
-                    &evidence,
-                    &validity,
-                    &committees,
-                    speculation,
-                );
+                let imported = info_span!("fork_choice").in_scope(|| {
+                    fork_choice::on_block_speculative(
+                        &mut self.store,
+                        beacon_block,
+                        &config,
+                        &evidence,
+                        &validity,
+                        &committees,
+                        speculation,
+                    )
+                });
                 timings.store_end = Some(Instant::now());
                 (timings.writer_wait_start, timings.writer_wait_end) =
                     match self.store.take_state_handoff() {
@@ -2230,6 +2239,7 @@ impl BlockChainServer {
                 // why the two name the same committees, and for what asking
                 // the checkpoint instead costs.
                 timings.block_atts_start = Some(Instant::now());
+                let attestations_span = info_span!("block_attestations").entered();
                 let block_state = self
                     .store
                     .get_state(&block_root)
@@ -2278,6 +2288,7 @@ impl BlockChainServer {
                             |err| trace!(%slot, ?err, "Ignoring an unusable slashing from a block"),
                         );
                 }
+                drop(attestations_span);
                 timings.block_atts_end = Some(Instant::now());
 
                 ImportOutcome::Imported
@@ -2425,8 +2436,14 @@ impl BlockChainServer {
     async fn on_block(
         &mut self,
         signed_block: SignedBeaconBlock,
-        timings: ImportTimings,
+        mut timings: ImportTimings,
     ) -> Option<ImportOutcome> {
+        // Kept past the import, for the head recompute below to land in the
+        // trace of the block that caused it.
+        let trace = timings
+            .span
+            .get_or_insert_with(|| block_span(&signed_block))
+            .clone();
         let mut cascade = CascadeTimings {
             source: timings.source,
             ..CascadeTimings::starting_now()
@@ -2446,7 +2463,7 @@ impl BlockChainServer {
             // advance.
             metrics::update_current_slot(self.wall_clock_slot());
             // Judges the sync gate too.
-            let head = self.recompute_beacon_head().await;
+            let head = self.recompute_beacon_head().instrument(trace).await;
             cascade.absorb_head(head);
         } else {
             // Lean duties read the gate in the tick that judges it, but the
@@ -2519,6 +2536,7 @@ impl BlockChainServer {
                 timings.cascade_wait_end = Some(Instant::now());
             }
             blocks += 1;
+            timings.span.get_or_insert_with(|| block_span(&block));
             let outcome = self.process_or_pend_block(block, timings, &mut queue).await;
             // The last block's judgment is `on_block`'s, right after this.
             if outcome == Some(ImportOutcome::Imported) && !queue.is_empty() {
@@ -2633,6 +2651,7 @@ impl BlockChainServer {
                     at: now,
                     source: timings.source.unwrap_or(BlockSource::Gossip),
                 }),
+                span: timings.span,
             },
             // The first delivery already announced it, if anything did.
             announcement: BlockAnnouncement::Silent,
@@ -2653,15 +2672,21 @@ impl BlockChainServer {
         outcome: &Result<ImportOutcome, ImportError>,
         timings: ImportTimings,
     ) {
+        let label = match outcome {
+            Ok(ImportOutcome::Imported) => "imported",
+            Ok(ImportOutcome::Held) => "held",
+            Err(_) => "failed",
+        };
+        // On the span of `process_or_pend_block`, which calls this inline.
+        Span::current().record("outcome", label);
+        if outcome.is_err() {
+            Span::current().record("otel.status_code", "ERROR");
+        }
         let report = BlockImportReport {
             slot,
             block_root,
             attestations,
-            outcome: match outcome {
-                Ok(ImportOutcome::Imported) => "imported",
-                Ok(ImportOutcome::Held) => "held",
-                Err(_) => "failed",
-            },
+            outcome: label,
             slot_offset_ms: Some(self.ms_into_slot(slot)),
             timings,
         };
@@ -2784,6 +2809,7 @@ impl BlockChainServer {
     /// `forkchoiceUpdated` that carries its confirmed block as the safe one.
     /// Only the per-slot tick passes `true`: the rule must run exactly once per
     /// slot, and imports recompute the head many times a slot.
+    #[instrument(name = "recompute_head", skip_all)]
     async fn recompute_beacon_head_with(&mut self, run_fast_confirmation: bool) -> HeadTimings {
         let (mut timings, index) = self.update_head_keeping_index();
         if run_fast_confirmation && !timings.head_failed {
@@ -3368,6 +3394,12 @@ impl BlockChainServer {
     /// nothing upstream should put it back. `Some` is `process_block`'s own
     /// verdict, which is the only case that distinguishes "imported" from
     /// "dropped with nothing left holding it".
+    #[instrument(
+        name = "import_block",
+        parent = timings.span.as_ref().and_then(Span::id),
+        skip_all,
+        fields(slot = signed_block.slot(), block_root, outcome, otel.status_code)
+    )]
     async fn process_or_pend_block(
         &mut self,
         signed_block: SignedBeaconBlock,
@@ -3377,6 +3409,7 @@ impl BlockChainServer {
         let slot = signed_block.slot();
         let block_root = signed_block.message_hash_tree_root();
         // The first block a cascade processes is the one that arrived.
+        Span::current().record("block_root", tracing::field::display(block_root));
         self.cascade_telemetry
             .arrival
             .get_or_insert((slot, block_root));
@@ -3522,7 +3555,7 @@ impl BlockChainServer {
             info!(%slot, %parent_root, %block_root, "Block parent missing, storing as pending");
             timings.guards_end = Some(Instant::now());
             timings.parent_wait_start = timings.parent_wait_start.or(timings.guards_end);
-            self.hold_timings(block_root, timings);
+            self.hold_timings(block_root, timings.clone());
 
             // Resolve the actual missing ancestor by walking the chain. A stale entry
             // can occur when a cached ancestor was itself received and became pending
@@ -5205,6 +5238,7 @@ impl Handler<NewBlock> for BlockChainServer {
         // every section it has left to cross.
         let deferred = msg.arrival.deferred_from;
         let mut timings = ImportTimings {
+            span: msg.arrival.span.clone(),
             source: Some(deferred.map_or(msg.source, |from| from.source)),
             // Gossip decodes the block itself and reports both ends; the
             // req/resp codec has already decoded by the time a handler sees a
@@ -8478,6 +8512,61 @@ mod tests {
         assert!(
             engine_start <= start && end <= engine_end,
             "the engine pair must span the speculative transition"
+        );
+    }
+
+    /// Every step of a block's import lands in that block's trace, the engine
+    /// call made from a task of its own and the head recompute after the
+    /// import included.
+    #[tokio::test]
+    async fn a_blocks_import_is_one_trace() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+        use tracing_subscriber::{Layer, layer::SubscriberExt as _, registry::LookupSpan};
+
+        /// A span's name, and that of the span it was opened under.
+        type Opened = (&'static str, Option<&'static str>);
+
+        #[derive(Clone, Default)]
+        struct Spans(Arc<std::sync::Mutex<Vec<Opened>>>);
+
+        impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Spans {
+            fn on_new_span(
+                &self,
+                attributes: &tracing::span::Attributes<'_>,
+                id: &tracing::Id,
+                ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if attributes.metadata().target().starts_with("ethlambda") {
+                    let span = ctx.span(id).expect("just opened");
+                    let parent = span.parent().map(|parent| parent.name());
+                    self.0.lock().unwrap().push((span.name(), parent));
+                }
+            }
+        }
+
+        let (client, _mock) =
+            mock_engine(status_json("VALID", None), status_json("VALID", None)).await;
+        let (mut server, block) = server_asking(client, GENESIS_TIME);
+        let spans = Spans::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(spans.clone()));
+
+        server.on_block(block, ImportTimings::default()).await;
+
+        // The data availability check has no span here: the block is far
+        // behind the window it is owed in.
+        let mut recorded = spans.0.lock().unwrap().clone();
+        recorded.sort();
+        assert_eq!(
+            recorded,
+            [
+                ("block", None),
+                ("engine_call", Some("import_block")),
+                ("fork_choice", Some("import_block")),
+                ("import_block", Some("block")),
+                ("recompute_head", Some("block")),
+                ("state_transition", Some("import_block")),
+            ]
         );
     }
 

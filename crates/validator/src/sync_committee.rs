@@ -48,7 +48,7 @@ use ethlambda_types::beacon::containers::altair::{
 };
 use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, Root, Slot, ValidatorIndex};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{error, info, instrument, warn};
 
 use crate::aggregation_selection::selection_proof_hash;
 
@@ -183,6 +183,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
     /// Returns the root signed over, so the aggregation that follows asks for
     /// contributions on the same one. `None` when there is nothing to do: no
     /// pending duty, or a head that is optimistic.
+    #[instrument(name = "sync_committee_messages", skip_all, fields(slot = slot))]
     pub async fn publish_messages(
         &self,
         slot: Slot,
@@ -226,6 +227,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
 
     /// [`Self::publish_messages`] over `root`, a head root already fetched
     /// with [`Self::head_block_root`], instead of fetching it here.
+    #[instrument(name = "sync_committee_messages", skip_all, fields(slot = slot))]
     pub async fn publish_messages_over(
         &self,
         slot: Slot,
@@ -333,6 +335,7 @@ impl<B: BeaconNodeApi> SyncCommitteeService<B> {
     /// subnet whose request fails is skipped with a warning so the others still
     /// go out. Every selected validator of a subnet signs, but one proof per
     /// distinct contribution is published ([`one_per_contribution`]).
+    #[instrument(name = "sync_committee_aggregate", skip_all, fields(slot = slot))]
     pub async fn aggregate(
         &self,
         slot: Slot,

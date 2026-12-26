@@ -128,7 +128,7 @@ use ethlambda_types::{
 use libssz::SszEncode as _;
 use libssz_derive::{SszDecode, SszEncode};
 use serde::Deserialize;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::beacon::publication::{import_status, proposer_equivocates};
 use crate::beacon::{
@@ -781,6 +781,7 @@ struct Prepared {
 /// answer encoded. No permit is held across the engine's build or the bids'
 /// wait.
 #[allow(clippy::too_many_arguments)]
+#[instrument(name = "produceBlockV4", skip_all, fields(slot = slot))]
 async fn produce(
     store: &Store,
     admission: &RpcAdmission,
@@ -889,6 +890,7 @@ async fn produce(
 /// out under its pool's lock, the attestation buckets' BLS aggregation and
 /// the sync aggregate's run after the attestation pool's lock is released.
 /// Blocking.
+#[instrument(skip_all)]
 fn gather_candidates(
     store: &Store,
     ptc_pool: &SharedPayloadAttestationPool,
@@ -925,6 +927,7 @@ fn gather_candidates(
 /// falling back to the local payload when that block fails to build, or on
 /// the local payload. Blocking: packing and the block's state transition.
 #[allow(clippy::too_many_arguments)]
+#[instrument(skip_all)]
 fn assemble_production(
     config: &Config,
     prepared: &Prepared,
@@ -1228,6 +1231,7 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
 /// block on an external bid is still a block on that head. From gloas on the
 /// head is the node fork choice picked
 /// ([`crate::shared::optimistic::head_at_is_optimistic`]).
+#[instrument(skip_all)]
 fn prepare(
     store: &Store,
     market: &SharedBuilderMarket,
@@ -1393,6 +1397,7 @@ fn fee_recipient_for(
 /// execution client having filled it since, unless it started less than
 /// [`PAYLOAD_BUILD_WINDOW`] ago). Otherwise the build starts here and is
 /// collected after [`PAYLOAD_BUILD_WINDOW`], as on fulu.
+#[instrument(skip_all)]
 async fn build_payload(
     store: &Store,
     engine: &EngineClient,

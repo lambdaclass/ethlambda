@@ -20,6 +20,7 @@ use ethlambda_types::{
 pub use spawned_concurrency::error::ActorError;
 use spawned_concurrency::message::Message;
 use spawned_concurrency::{Response, protocol};
+use tracing::{Span, info_span};
 
 pub mod sync;
 
@@ -226,7 +227,7 @@ pub enum BlockAnnouncement {
 ///
 /// Instants rather than wall-clock milliseconds: these exist to be subtracted
 /// from one another, and a monotonic clock is the only one that may be.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct BlockArrival {
     /// The payload came off the wire, before decompression.
     ///
@@ -255,6 +256,25 @@ pub struct BlockArrival {
     /// held block's end-to-end timing still start where it really started,
     /// rather than at the re-delivery.
     pub deferred_from: Option<DeferredFrom>,
+    /// The root span of the block's trace ([`block_span`]), where the producer
+    /// already opened one. The chain actor opens it otherwise.
+    pub span: Option<Span>,
+}
+
+/// The root span of one block's trace.
+///
+/// Every step the block takes on this node hangs from it, from gossip
+/// validation to the head recompute, across whatever it was held for in
+/// between: it lasts until its last clone is dropped.
+pub fn block_span(block: &SignedBeaconBlock) -> Span {
+    info_span!(
+        // Not whichever span the caller happens to be in: one block's import
+        // can release another, whose trace is its own.
+        parent: None,
+        "block",
+        slot = block.slot(),
+        proposer = block.proposer_index(),
+    )
 }
 
 /// Where a re-delivered block was before it was re-delivered.
@@ -296,6 +316,7 @@ impl BlockArrival {
             decode_start: None,
             handed_off: Instant::now(),
             deferred_from: None,
+            span: None,
         }
     }
 }

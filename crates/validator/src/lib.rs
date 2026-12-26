@@ -111,7 +111,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, instrument, warn};
 
 use crate::aggregation::AggregationService;
 use crate::attestation::AttestationService;
@@ -1709,6 +1709,7 @@ async fn aggregate<B: BeaconNodeApi>(
 /// Failures are logged and counted rather than propagated. A proposal is one
 /// slot's work; losing it must not stop the client attesting for the rest of
 /// the epoch.
+#[instrument(skip_all, fields(slot = slot))]
 async fn propose<B: BeaconNodeApi + 'static>(
     proposal: &ProposalService<B>,
     clock: &SlotClock,

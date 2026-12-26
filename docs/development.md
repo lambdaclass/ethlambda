@@ -22,6 +22,7 @@ bin/ethlambda/              # Entry point, CLI, orchestration
   ├─ src/main.rs            # run_node: one entry point for both chains
   ├─ src/cli.rs             # Options { common, network: Lean | Mainnet }
   ├─ src/command.rs         # Sub-command dispatch + default-subcommand injection
+  ├─ src/otel.rs            # OpenTelemetry trace export (opt-in)
   ├─ src/beacon.rs          # Beacon wire params derived from a resolved network: epoch, fork digest
   ├─ src/checkpoint_sync.rs # Checkpoint sync for both chains (lean's /lean/v0/..., beacon's Beacon API)
   ├─ src/network/           # --network resolution: built-in name vs. directory of published files

@@ -67,7 +67,7 @@ Full layout: `docs/development.md#codebase-structure`. Non-obvious:
 | CLI, networks, validator client, `keygen` | `cli.md`, `keygen.md` |
 | HTTP APIs, fork choice visualization | `rpc.md`, `fork_choice_visualization.md` |
 | Storage, pruning, `DB_VERSION` | `data_storage.md` |
-| Checkpoint sync, metrics, telemetry, benchmarks, era replay | `checkpoint_sync.md`, `metrics.md`, `telemetry.md`, `benchmarking.md`, `era_replay.md` |
+| Checkpoint sync, metrics, telemetry, traces, benchmarks, era replay | `checkpoint_sync.md`, `metrics.md`, `telemetry.md`, `tracing.md`, `benchmarking.md`, `era_replay.md` |
 | Build, tests, dependency rules | `development.md` |
 | Spec departures | `spec_deviations.md` |
 | PRs, commits, releases | `CONTRIBUTING.md`, `RELEASE.md` |

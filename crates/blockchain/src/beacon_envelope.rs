@@ -65,7 +65,7 @@ use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
 use ethlambda_types::beacon::primitives::KzgCommitment;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, instrument, trace, warn};
 
 use crate::beacon_reconstruction::missing_from;
 use crate::import_timing::ImportTimings;
@@ -337,6 +337,11 @@ impl BlockChainServer {
 
     /// Verify `held` against its block, or put it back in the queue for what it
     /// is waiting on. `true` when the envelope was verified and recorded.
+    #[instrument(
+        name = "import_envelope",
+        skip_all,
+        fields(block_root = %held.envelope.message.beacon_block_root)
+    )]
     async fn apply_or_hold_envelope(&mut self, held: HeldEnvelope) -> bool {
         let root = held.envelope.message.beacon_block_root;
         // The persisted record answers with the scratch one: a block that went
