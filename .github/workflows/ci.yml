@@ -94,11 +94,12 @@ jobs:
 
       # Each lockfile against its own manifest, writing nothing: the root one
       # and the standalone fuzz/, soundness/, tooling/event-monitor/,
-      # tooling/heap-profile/ and tooling/rpc_bench/ workspaces'. A version
-      # bump that left one lockfile's `ethlambda-*` entries behind fails here,
+      # tooling/heap-profile/, tooling/live-dashboard/ and tooling/rpc_bench/
+      # workspaces'. A version bump that left one lockfile's `ethlambda-*` entries
+      # behind fails here,
       # before anything compiles, rather than in whichever later `--locked`
-      # build first reaches that workspace. The Makefile target lists the six. Lint skips only a
-      # change that is all documentation (see detect-changes), so any
+      # build first reaches that workspace. The Makefile target lists the seven.
+      # Lint skips only a change that is all documentation (see detect-changes), so any
       # `Cargo.toml` or `Cargo.lock` change runs this check.
       - name: Check Cargo.lock files
         run: make check-cargo-lock
@@ -201,11 +202,11 @@ jobs:
           cargo test -p ethlambda-types --lib --features preset-minimal
           cargo test -p ethlambda-state-transition --lib --features preset-minimal
 
-  # tooling/event-monitor and tooling/heap-profile each declare their own
-  # [workspace] table, so both jobs above stop at the root members and never
-  # reach them. Hence their own job, and the `workspaces` input below pointing
-  # the cache at their target dirs. heap-profile must stay out of the root
-  # workspace: see its README.
+  # tooling/event-monitor, tooling/heap-profile and tooling/live-dashboard each
+  # declare their own [workspace] table, so both jobs above stop at the root
+  # members and never reach them. Hence their own job, and the `workspaces` input
+  # below pointing the cache at their target dirs. heap-profile must stay out of
+  # the root workspace: see its README.
   #
   # `--locked` so the committed Cargo.lock is actually enforced: without it
   # cargo silently resolves and rewrites the lockfile in CI, and a stale or
@@ -226,6 +227,7 @@ jobs:
           workspaces: |
             tooling/event-monitor
             tooling/heap-profile
+            tooling/live-dashboard
 
       - name: Lint event-monitor
         working-directory: tooling/event-monitor
@@ -236,6 +238,35 @@ jobs:
       - name: Test event-monitor
         working-directory: tooling/event-monitor
         run: cargo test --locked
+
+      - name: Lint live-dashboard
+        working-directory: tooling/live-dashboard
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test live-dashboard
+        working-directory: tooling/live-dashboard
+        run: cargo test --locked
+
+      - name: Setup Node
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+
+      # The page has no build step, so nothing else would notice a syntax error
+      # or an import of a name that is gone. `app.js` needs a browser to run and
+      # is only parsed; loading the rest checks their imports too.
+      - name: Check live-dashboard's page
+        working-directory: tooling/live-dashboard
+        run: |
+          cp -r web "$RUNNER_TEMP/web"
+          cd "$RUNNER_TEMP/web"
+          echo '{"type":"module"}' > package.json
+          node --check app.js
+          for file in *.js; do
+            [ "$file" = app.js ] || node -e 'import(process.argv[1])' "./$file"
+          done
 
       - name: Lint heap-profile
         working-directory: tooling/heap-profile

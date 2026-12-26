@@ -152,6 +152,11 @@ The kurtosis + assertoor battery, which runs `ethlambda beacon` and
 `tooling/kurtosis-assertoor/README.md`. [Era Replay](./era_replay.md) replays real
 mainnet, Sepolia and Hoodi blocks through the beacon state transition.
 
+`tooling/live-dashboard` serves a public live view of a running beacon node, with a
+comparison against another client. It reads the metrics and Beacon API events
+described in [Metrics](./metrics.md) and [HTTP API](./rpc.md), so renaming one of
+those means updating it too; its README lists what each pane reads.
+
 ## Docs-only changes skip CI
 
 `ci.yml`'s `detect-changes` job skips every CI job for a pull request or merge

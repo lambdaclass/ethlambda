@@ -1,9 +1,10 @@
 name: Security & Supply-Chain Audit
 
 # Enforces `deny.toml` (RustSec advisories, allowed OSI licenses, and approved
-# git/registry sources) across all four Cargo workspaces (the root,
-# `tooling/event-monitor`, `tooling/heap-profile` and `fuzz`) using a pinned
-# `cargo-deny` release binary verified against its SHA-256 digest.
+# git/registry sources) across five Cargo workspaces (the root,
+# `tooling/event-monitor`, `tooling/heap-profile`, `tooling/live-dashboard` and
+# `fuzz`) using a pinned `cargo-deny` release binary verified against its
+# SHA-256 digest.
 
 on:
   schedule:
@@ -77,6 +78,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo-deny --locked --manifest-path tooling/heap-profile/Cargo.toml check -c deny.toml --hide-inclusion-graph
+
+      - name: Check tooling/live-dashboard workspace
+        run: |
+          set -euo pipefail
+          cargo-deny --locked --manifest-path tooling/live-dashboard/Cargo.toml check -c deny.toml --hide-inclusion-graph
 
       - name: Check fuzz workspace
         run: |
