@@ -41,7 +41,7 @@ use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, HashTreeRoot as _, Slot};
 use tokio::sync::RwLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, instrument, warn};
 
 use crate::aggregation_selection::selection_for;
 use crate::beacon_node::dto::{AttesterDutyDto, parse_pubkey};
@@ -79,6 +79,7 @@ impl<B: BeaconNodeApi> AggregationService<B> {
     /// Returns how many aggregates were published, which is zero whenever none
     /// of this client's validators was selected. That is the ordinary case: a
     /// validator aggregates a few times a day.
+    #[instrument(name = "aggregate", skip_all, fields(slot = slot))]
     pub async fn aggregate(
         &self,
         slot: Slot,

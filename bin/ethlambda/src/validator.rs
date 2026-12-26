@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tracing::info;
 
 use crate::network::{NetworkSource, NetworkSpec};
+use crate::otel::TraceExport;
 use crate::shutdown::ShutdownSignals;
 
 /// An execution address is exactly this wide.
@@ -417,8 +418,12 @@ impl ValidatorOptions {
 /// Only a slashed key under `--shut-down-when-slashed` has one (see
 /// [`exit_code`]). Any other failure is returned, for `main` to report and
 /// exit with 1, as every sub-command's is.
-pub(crate) fn run(options: ValidatorOptions) -> eyre::Result<()> {
+///
+/// `traces` is held until the client has stopped, and dropped before `exit`
+/// skips every destructor, so its last spans are sent either way.
+pub(crate) fn run(options: ValidatorOptions, traces: Option<TraceExport>) -> eyre::Result<()> {
     let stopped = run_on_own_runtime(options);
+    drop(traces);
     if let Err(err) = &stopped
         && let Some(code) = exit_code(err)
     {

@@ -94,6 +94,9 @@ its data directory. Without discovery neither that check nor the ban on
 `--gossipsub-port 0` applies, since nothing binds the discovery port and no ENR
 is published.
 
+OpenTelemetry traces have no flag: `beacon`, `node` and `validator` export them
+when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. See [Traces](./tracing.md).
+
 ## `node` flags
 
 On top of the common flags above.
@@ -1569,7 +1572,8 @@ The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system's trust store plus the Mozilla root store bundled into the
 binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
 (checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry).
+preferences are forwarded to, the beacon node API, ClickHouse telemetry, an
+OpenTelemetry collector).
 A signer behind an internal CA is therefore reached once that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under `/usr/local/share/ca-certificates/` and a run of
 `update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
@@ -1923,7 +1927,8 @@ finish:
 It then logs `Shutdown complete` and exits 0. Three more signals end it at
 once, with exit code 1. Anything still running on the client's threads by
 then, such as an import the keymanager wait gave up on, gets up to 2 s more
-before the process exits; signals do nothing in those 2 s.
+before the process exits; signals do nothing in those 2 s. With
+[traces](./tracing.md) exported, the last of them get up to 5 s after that.
 
 Both signals are listened for from the moment the client starts. One sent
 during startup, while the keystores are decrypted and the beacon node is

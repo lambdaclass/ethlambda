@@ -55,6 +55,8 @@ snap = "1.1.1"
 # The `light_client/data_collection` vectors: their steps, and a test per case.
 libtest-mimic = "0.8.2"
 serde_yaml_ng.workspace = true
+# Reads back the spans a block's import opens.
+tracing-subscriber = "0.3"
 
 [features]
 # Run the fork choice fixture cases the actor tests read from

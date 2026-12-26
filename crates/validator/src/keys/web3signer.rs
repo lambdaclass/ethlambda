@@ -29,6 +29,7 @@ use ethlambda_types::beacon::containers::{electra, gloas};
 use ethlambda_types::beacon::primitives::{BLS_SIGNATURE_SIZE, BlsPubkey, BlsSignature, Root};
 use serde::Serialize;
 use tokio::sync::Semaphore;
+use tracing::{Span, instrument};
 
 use crate::beacon_node::dto::{encode_hex, parse_signature};
 use crate::error::{Error, Result};
@@ -151,7 +152,29 @@ impl Web3Signer {
     /// slashing protection, a key the signer does not hold, and a transport
     /// failure all cost this one signature and nothing else, and none of them
     /// is something retrying within the slot would change.
+    #[instrument(
+        name = "remote_sign",
+        skip_all,
+        fields(
+            otel.kind = "client",
+            otel.status_code,
+            kind = request.kind,
+            pubkey = encode_hex(&pubkey.0)
+        )
+    )]
     pub async fn sign(
+        &self,
+        pubkey: &BlsPubkey,
+        request: &SigningRequest<'_>,
+    ) -> Result<BlsSignature> {
+        self.request_signature(pubkey, request)
+            .await
+            .inspect_err(|_| {
+                Span::current().record("otel.status_code", "ERROR");
+            })
+    }
+
+    async fn request_signature(
         &self,
         pubkey: &BlsPubkey,
         request: &SigningRequest<'_>,

@@ -8,7 +8,7 @@ use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Slot};
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{error, info, instrument, warn};
 
 use crate::beacon_node::dto::{AttesterDutyDto, parse_pubkey};
 use crate::beacon_node::{BeaconNodeApi, validate_attestation_data};
@@ -107,6 +107,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     /// caller-supplied fork name could be stale across a fork boundary with
     /// nothing to catch it, whereas the target epoch is what the signing
     /// domain is already keyed on for this same message.
+    #[instrument(name = "attest", skip_all, fields(slot = slot))]
     pub async fn attest(
         &self,
         slot: Slot,
@@ -151,6 +152,7 @@ impl<B: BeaconNodeApi> AttestationService<B> {
     /// [`Self::attestation_data`] instead of fetching it here.
     ///
     /// The same rule holds: one call of this or [`Self::attest`] per slot.
+    #[instrument(name = "attest", skip_all, fields(slot = slot))]
     pub async fn attest_with(
         &self,
         slot: Slot,

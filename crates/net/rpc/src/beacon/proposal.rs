@@ -83,7 +83,7 @@ use libssz_types::SszList;
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, info_span, instrument, warn};
 
 use crate::beacon::admission::RpcAdmission;
 use crate::beacon::bid_selection::wei_u128;
@@ -933,6 +933,7 @@ struct BuilderRequest<'a> {
 /// built (a state transition), and the answer encoded. No permit is held
 /// across the execution client's build or the builder's bid.
 #[allow(clippy::too_many_arguments)]
+#[instrument(name = "produceBlockV3", skip_all, fields(slot = slot))]
 async fn produce(
     store: &Store,
     admission: &RpcAdmission,
@@ -966,17 +967,20 @@ async fn produce(
             if slot <= head_state.slot() {
                 return Err(ApiError::BadRequest("slot is not after the head block"));
             }
-            let state = advance_for_proposal(
-                &advance_store,
-                head_root,
-                &head_state,
-                slot,
-                &advance_config,
-            )
-            .map_err(|err| {
-                warn!(%slot, %err, "Advancing the head state to the proposal slot failed");
-                ApiError::Internal("advancing the head state failed")
-            })?;
+            let state = info_span!("advance_state")
+                .in_scope(|| {
+                    advance_for_proposal(
+                        &advance_store,
+                        head_root,
+                        &head_state,
+                        slot,
+                        &advance_config,
+                    )
+                })
+                .map_err(|err| {
+                    warn!(%slot, %err, "Advancing the head state to the proposal slot failed");
+                    ApiError::Internal("advancing the head state failed")
+                })?;
             Ok((head_root, state))
         })
         .await??;
@@ -1055,6 +1059,7 @@ async fn produce(
 /// back to the other payload when it fails to build, and its payload's value
 /// in wei as a decimal string. Blocking: a state transition per block built.
 #[allow(clippy::too_many_arguments)]
+#[instrument(skip_all)]
 fn build_chosen(
     store: &Store,
     state: &BeaconState,
@@ -1193,6 +1198,7 @@ pub(crate) fn operation_candidates(store: &Store, slot: Slot) -> Operations {
 
 /// The block's consensus contents for `state`: attestations, operations and
 /// the sync aggregate, each checked against `state`.
+#[instrument(skip_all)]
 fn pack(
     store: &Store,
     sync_pool: &SharedSyncCommitteePool,
@@ -1438,6 +1444,7 @@ async fn local_and_bid(
 }
 
 /// The builder's bid, or `None` when it had none or failed.
+#[instrument(skip_all)]
 async fn fetch_bid(request: &BuilderRequest<'_>, slot: Slot) -> Option<VersionedBid> {
     request
         .builder
@@ -1584,6 +1591,7 @@ pub(crate) async fn prepared_build(
 /// execution client having filled it since, unless it started less than
 /// [`PAYLOAD_BUILD_WINDOW`] ago). Otherwise the build starts here and is
 /// collected after [`PAYLOAD_BUILD_WINDOW`].
+#[instrument(skip_all)]
 async fn build_payload(
     store: &Store,
     engine: &EngineClient,

@@ -7,7 +7,9 @@
 
 use std::time::Instant;
 
-use ethlambda_network_api::{AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource};
+use ethlambda_network_api::{
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, block_span,
+};
 use ethlambda_state_transition::beacon::das;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome, RejectReason};
 use ethlambda_types::{
@@ -243,6 +245,7 @@ async fn handle_lean_block(
             decode_start: Some(wire_at),
             handed_off: Instant::now(),
             deferred_from: None,
+            span: None,
         };
         let _ = blockchain
             .new_block(
@@ -464,6 +467,7 @@ fn triage_block(
     // the p2p actor: the root is computed on the validation worker instead,
     // once, and only for a block these checks let through.
     Dispatch::Validate(Validated::Block {
+        span: block_span(&block),
         block: Box::new(block),
         block_root: None,
     })

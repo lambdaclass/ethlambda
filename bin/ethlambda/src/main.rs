@@ -8,6 +8,7 @@ mod era;
 mod fd_limit;
 mod keygen;
 mod network;
+mod otel;
 mod shutdown;
 mod slashing_protection;
 mod validator;
@@ -44,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use cli::{Network, Options};
 use command::Command;
+use otel::TraceExport;
 use shutdown::ShutdownSignals;
 
 use ethlambda_blockchain::block_builder::ProposerConfig;
@@ -78,8 +80,12 @@ use ethlambda_types::{
 };
 use eyre::WrapErr;
 use serde::Deserialize;
-use tracing::{error, info, warn};
-use tracing_subscriber::{EnvFilter, Layer, Registry, layer::SubscriberExt};
+use tracing::{error, info, level_filters::LevelFilter, warn};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry,
+    filter::{FilterExt as _, filter_fn},
+    layer::{Filter, SubscriberExt},
+};
 
 use ethlambda_blockchain::{BlockChain, BlockChainConfig, EventBus, SyncStatusController};
 use ethlambda_rpc::RpcConfig;
@@ -93,11 +99,11 @@ fn main() -> eyre::Result<()> {
         // `Network`. The sub-command is only how the choice is spelled on the
         // command line.
         Command::Node(options) => {
-            init_node_logging()?;
+            let _traces = init_node_logging()?;
             run_node(options.into())
         }
         Command::Beacon(options) => {
-            init_node_logging()?;
+            let _traces = init_node_logging()?;
             run_node(options.into())
         }
         // The benchmark is synchronous, CPU-bound work, so it runs on this
@@ -114,8 +120,8 @@ fn main() -> eyre::Result<()> {
             era::run(options)
         }
         Command::Validator(options) => {
-            init_node_logging()?;
-            validator::run(options)
+            let traces = init_node_logging()?;
+            validator::run(options, traces)
         }
         // A one-shot command whose stdout may carry a pre-signed exit, so its
         // logs go to stderr like keygen's.
@@ -151,13 +157,40 @@ const NODE_LOG_LEVEL: &str = "info";
 const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=error";
 
 /// Node logging: [`NODE_LOG_LEVEL`] and [`GOSSIPSUB_LOG_CAP`], amended by
-/// `RUST_LOG`, on stdout.
-fn init_node_logging() -> eyre::Result<()> {
+/// `RUST_LOG`, on stdout. With an OTLP endpoint in the environment, traces are
+/// exported to it as well, for as long as the returned value lives.
+///
+/// An exporter that cannot be set up is a warning rather than an error: a node
+/// does not need its traces to follow the chain.
+fn init_node_logging() -> eyre::Result<Option<TraceExport>> {
     let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let (traces, failure) = match TraceExport::from_env() {
+        Ok(traces) => (traces, None),
+        Err(err) => (None, Some(err)),
+    };
     let subscriber = Registry::default()
-        .with(tracing_subscriber::fmt::layer().with_filter(node_log_filter(rust_log.as_deref())));
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_filter(node_log_layer_filter(rust_log.as_deref())),
+        )
+        .with(traces.as_ref().map(TraceExport::layer));
     tracing::subscriber::set_global_default(subscriber)
-        .wrap_err("failed to set global tracing subscriber")
+        .wrap_err("failed to set global tracing subscriber")?;
+    // Only now is there anything to log it to.
+    if let Some(err) = failure {
+        warn!(err = %format!("{err:#}"), "Not exporting traces");
+    }
+    Ok(traces)
+}
+
+/// [`node_log_filter`], without the spans that exist only for the traces
+/// ([`otel::is_own_span`]).
+fn node_log_layer_filter<S>(rust_log: Option<&str>) -> impl Filter<S> + use<S> {
+    node_log_filter(rust_log).and(
+        // The hint is what lets the `EnvFilter`'s own keep disabling the
+        // levels nothing asked for.
+        filter_fn(|metadata| !otel::is_own_span(metadata)).with_max_level_hint(LevelFilter::TRACE),
+    )
 }
 
 /// The node's log filter: [`GOSSIPSUB_LOG_CAP`], then the `RUST_LOG`
@@ -2881,9 +2914,11 @@ mod tests {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
-                .with_filter(node_log_filter(rust_log)),
+                .with_filter(node_log_layer_filter(rust_log)),
         );
         tracing::subscriber::with_default(subscriber, || {
+            // A span of this workspace's own, which must not show on a line.
+            let _span = tracing::error_span!(target: "ethlambda_p2p", "own-span").entered();
             tracing::warn!(target: "libp2p_gossipsub::behaviour", "gossipsub-warn");
             tracing::error!(target: "libp2p_gossipsub::behaviour", "gossipsub-error");
             tracing::info!(target: "ethlambda_p2p", "p2p-info");
@@ -2911,6 +2946,17 @@ mod tests {
             !out.contains("p2p-debug"),
             "DEBUG leaked at the INFO floor: {out}"
         );
+    }
+
+    /// The spans exported as traces add nothing to a log line, whether or not
+    /// `RUST_LOG` names their crate.
+    #[test]
+    fn node_logging_leaves_the_traces_spans_out() {
+        for rust_log in [None, Some("ethlambda_p2p=trace")] {
+            let out = logged_with(rust_log);
+            assert!(out.contains("p2p-info"), "{out}");
+            assert!(!out.contains("own-span"), "span on a log line: {out}");
+        }
     }
 
     /// A `RUST_LOG` directive on the capped target replaces the cap, while

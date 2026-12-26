@@ -125,7 +125,7 @@ use futures_util::FutureExt as _;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument as _, debug, error, info, info_span, warn};
 
 use crate::beacon_node::block_contents::{GloasPayload, Producer, signed_envelope_ssz};
 use crate::beacon_node::dto::{ProposerDutyDto, encode_hex, parse_pubkey};
@@ -1064,6 +1064,8 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             .clock
             .as_ref()
             .map(|clock| Instant::now() + clock.until_payload_attestation(slot, SystemTime::now()));
+        // Opened here because the task starts outside the proposal's own span.
+        let span = info_span!("reveal_envelope");
         let publish = self.tasks.spawn(async move {
             let reveal = async {
                 let (body, included) = sign_envelope(
@@ -1080,7 +1082,8 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                     .publish_execution_payload_envelope_produced_by(producer, &body, included)
                     .await?;
                 Ok::<_, Error>((body.len(), included))
-            };
+            }
+            .instrument(span);
             // A panic is caught and reported here: once the proposal stops
             // waiting, this task is the only place it could be seen.
             let reveal = std::panic::AssertUnwindSafe(reveal)
@@ -1172,10 +1175,13 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         // check of its own.
         let check = self.later_check(slot, validator, block_root);
         let (handoff, mut outcome) = tokio::sync::oneshot::channel();
+        // Opened here because the task starts outside the proposal's own span.
+        let span = info_span!("publish_blinded_block");
         self.tasks.spawn(async move {
             let bytes = body.len();
             let answer = beacon_node
                 .publish_blinded_block(producer, fork, &body)
+                .instrument(span)
                 .await;
             let outcome = blinded_outcome(slot, validator, bytes, answer, performance.as_deref());
             // Taken at the answer, whoever ends up holding the outcome.
