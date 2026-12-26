@@ -256,6 +256,7 @@ mod tests {
             custody_since_slot: 0,
             attached_validators: Default::default(),
             attestation_subnets: Vec::new(),
+            partial_columns: true,
         }
     }
 

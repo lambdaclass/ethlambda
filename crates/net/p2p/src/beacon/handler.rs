@@ -526,6 +526,7 @@ mod tests {
                 ),
             ),
             attestation_subnets: Vec::new(),
+            partial_columns: true,
             sync_committee_subnets: Default::default(),
         }
     }

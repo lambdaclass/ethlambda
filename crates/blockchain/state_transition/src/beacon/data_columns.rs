@@ -105,6 +105,18 @@ fn inclusion_proof_and_body_root(
     (branch, layer[0])
 }
 
+/// The header partial column messages about `block` start from: its
+/// commitments, its signed header, and the proof that ties the two.
+pub fn partial_data_column_header(
+    block: &electra::SignedBeaconBlock,
+) -> fulu::PartialDataColumnHeader {
+    fulu::PartialDataColumnHeader {
+        kzg_commitments: block.message.body.blob_kzg_commitments.clone(),
+        signed_block_header: signed_block_header(block),
+        kzg_commitments_inclusion_proof: blob_kzg_commitments_inclusion_proof(&block.message.body),
+    }
+}
+
 /// `compute_signed_block_header`: the block's header with its body replaced by
 /// the body's root, under the block's own signature.
 pub fn signed_block_header(block: &electra::SignedBeaconBlock) -> SignedBeaconBlockHeader {

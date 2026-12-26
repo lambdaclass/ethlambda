@@ -4884,12 +4884,40 @@ pub const BLOB_KZG_COMMITMENTS_SUBTREE_INDEX: u64 = 11;
 /// `(kzg_commitments, kzg_commitments_inclusion_proof, signed_block_header)`;
 /// the specification says as much. Nothing caches it yet.
 pub fn verify_data_column_sidecar_inclusion_proof(sidecar: &fulu::DataColumnSidecar) -> bool {
-    is_valid_merkle_branch(
-        sidecar.kzg_commitments.hash_tree_root(),
+    commitments_are_in_body(
+        &sidecar.kzg_commitments,
         &sidecar.kzg_commitments_inclusion_proof,
+        sidecar.signed_block_header.message.body_root,
+    )
+}
+
+/// The specification's `verify_partial_data_column_header_inclusion_proof`
+/// (`specs/fulu/partial-columns/p2p-interface.md`): the same proof as
+/// [`verify_data_column_sidecar_inclusion_proof`]'s, off a partial column's
+/// header.
+pub fn verify_partial_data_column_header_inclusion_proof(
+    header: &fulu::PartialDataColumnHeader,
+) -> bool {
+    commitments_are_in_body(
+        &header.kzg_commitments,
+        &header.kzg_commitments_inclusion_proof,
+        header.signed_block_header.message.body_root,
+    )
+}
+
+/// Whether `branch` proves `commitments` to be the `blob_kzg_commitments` of
+/// the body whose root is `body_root`.
+fn commitments_are_in_body(
+    commitments: &deneb::KzgCommitments,
+    branch: &fulu::KzgCommitmentsInclusionProof,
+    body_root: Root,
+) -> bool {
+    is_valid_merkle_branch(
+        commitments.hash_tree_root(),
+        branch,
         preset::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH as u64,
         BLOB_KZG_COMMITMENTS_SUBTREE_INDEX,
-        sidecar.signed_block_header.message.body_root,
+        body_root,
     )
 }
 

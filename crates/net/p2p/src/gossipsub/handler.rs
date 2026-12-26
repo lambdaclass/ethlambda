@@ -39,7 +39,8 @@ use crate::beacon::constants::ATTESTATION_SUBNET_COUNT;
 use crate::beacon::decode::{BeaconGossip, TopicKind};
 use crate::beacon::verdict::{self, Dispatch, GossipId, Validated};
 use crate::beacon::{
-    BeaconWire, builder_market, decode as beacon_decode, size_bounds, topics as beacon_topics,
+    BeaconWire, builder_market, decode as beacon_decode, partial_columns, size_bounds,
+    topics as beacon_topics,
 };
 use crate::swarm_adapter::PublishOutcome;
 use crate::{P2PServer, metrics};
@@ -1223,7 +1224,8 @@ pub async fn publish_beacon_block(
             "Published data columns to gossipsub"
         );
     }
-    if let Some(ref blockchain) = server.blockchain {
+    partial_columns::on_full_columns(server, &sidecars);
+    if let Some((blockchain, beacon)) = server.blockchain.as_ref().zip(server.wire.beacon()) {
         let custody: Vec<DataColumnSidecar> = sidecars
             .into_iter()
             .filter(|sidecar| beacon.custody_columns.contains(&sidecar.index()))
@@ -1336,6 +1338,7 @@ pub async fn publish_execution_payload_envelope(
             "Published data column sidecars to gossipsub"
         );
     }
+    partial_columns::on_full_columns(server, &sidecars);
 
     if let Some(blockchain) = server.blockchain.clone() {
         let _ = blockchain

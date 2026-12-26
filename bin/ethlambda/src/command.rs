@@ -334,6 +334,19 @@ mod tests {
     }
 
     #[test]
+    fn partial_data_columns_are_exchanged_unless_turned_off() {
+        let flag = |extra: &[&str]| {
+            let args = ["ethlambda", BEACON].iter().chain(extra);
+            match try_parse_from(args.map(OsString::from)).expect("a valid invocation") {
+                Command::Beacon(options) => options.mainnet.partial_data_columns,
+                other => panic!("`beacon` must parse as Command::Beacon, got {other:?}"),
+            }
+        };
+        assert!(flag(&[]));
+        assert!(!flag(&["--partial-data-columns", "false"]));
+    }
+
+    #[test]
     fn the_custody_group_count_defaults_to_the_specifications_floor() {
         // The default is what every node must custody anyway, so an operator
         // who passes nothing advertises exactly what this node did before the

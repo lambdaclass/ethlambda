@@ -549,7 +549,7 @@ pub fn observe_beacon_gossip_verdict(
 /// `column_check` is [`P2PServer::column_check_permits`](crate::P2PServer),
 /// shared by the fetched-column and fetched-envelope checks; `recheck` is
 /// [`P2PServer::recheck_permits`](crate::P2PServer), for parked votes checked
-/// again; the rest are the five gossip pools.
+/// again; `partial_column` is `beacon::partial_columns`' own; the rest are the five gossip pools.
 pub(crate) const VALIDATION_POOLS: &[&str] = &[
     "gossip",
     "attestation",
@@ -558,6 +558,7 @@ pub(crate) const VALIDATION_POOLS: &[&str] = &[
     "sync",
     "column_check",
     "recheck",
+    "partial_column",
 ];
 
 static LEAN_BEACON_VALIDATION_PERMITS_IN_USE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
@@ -871,6 +872,23 @@ static LEAN_DATA_COLUMNS_FROM_RECONSTRUCTION_TOTAL: LazyLock<IntCounterVec> = La
 /// [`inc_data_columns_from_execution_layer`].
 pub fn inc_data_columns_from_reconstruction(result: &str, count: u64) {
     LEAN_DATA_COLUMNS_FROM_RECONSTRUCTION_TOTAL
+        .with_label_values(&[result])
+        .inc_by(count);
+}
+
+static DATA_COLUMNS_FROM_PARTIAL_MESSAGES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "ethlambda_data_columns_from_partial_messages_total",
+        "Data column sidecars completed from the cells of partial messages, by outcome",
+        &["result"]
+    )
+    .unwrap()
+});
+
+/// Data column sidecars completed from partial messages, by `result`: the same
+/// outcomes as [`inc_data_columns_from_execution_layer`].
+pub fn inc_data_columns_from_partial_messages(result: &str, count: u64) {
+    DATA_COLUMNS_FROM_PARTIAL_MESSAGES_TOTAL
         .with_label_values(&[result])
         .inc_by(count);
 }

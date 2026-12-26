@@ -25,6 +25,7 @@ pub mod fork_schedule;
 pub mod handler;
 pub mod messages;
 pub mod parked_votes;
+pub mod partial_columns;
 pub mod protocols;
 pub mod scoring;
 pub mod size_bounds;
@@ -109,6 +110,10 @@ pub struct BeaconWire {
     /// Read by `build_metadata` for the `attnets` bitfield it advertises, so
     /// what this node claims to serve is what it actually subscribed to.
     pub attestation_subnets: Vec<u64>,
+    /// Whether this node exchanges the cells of data columns in partial
+    /// messages, with the peers that support it (`--partial-data-columns`). See
+    /// [`partial_columns`].
+    pub partial_columns: bool,
     /// The sync committee subnets joined on a validator client's request, each
     /// with the epoch (exclusive) it is needed until.
     ///

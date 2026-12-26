@@ -418,8 +418,10 @@ all-or-nothing: `null` means the execution client lacks at least one blob (or is
 syncing), and counts as a miss.
 
 **V2, not V3.** V3 answers partially, but a column holds one cell from every
-blob, so a partial blob set builds no complete column, and this node has no
-partial-column assembly.
+blob, so a partial blob set builds no complete column. Its cells could go to
+the partial column exchange (see
+[beacon_wire.md](./beacon_wire.md#partial-data-columns)), which would then ask
+peers for the missing ones only; that hand-over is not built.
 
 **The build.** On a full answer, a blocking task first re-checks that the block
 was not imported meanwhile and which custody columns are still missing from the
@@ -497,7 +499,7 @@ recheck would otherwise lose to `AlreadyStored`, for the reason above.
 - No ask when a sidecar arrives, only on a block's first hold or an envelope's.
 - A gloas block is not asked about before its envelope arrives, although its
   bid already names the commitments.
-- Partial columns (see V3 above).
+- Partial answers (see V3 above).
 
 **Metrics.**
 
