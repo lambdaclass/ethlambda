@@ -1,0 +1,221 @@
+# Inputs to pure protocol functions, with what EthLib's definitions answer for
+# them at the commit `ethlib_manifest.toml` pins. Read by both sides:
+#
+# - ethlambda's tests hold its Rust functions to the recorded answers
+#   (`ethlambda_state_transition::beacon::ethlib_vectors` parses this file):
+#   `beacon::das::tests::custody_matches_the_pinned_ethlib_vectors`,
+#   `beacon::light_client::tests::update_ranking_matches_the_pinned_ethlib_vectors`,
+#   `beacon::light_client::tests::gindices_match_the_pinned_ethlib_vectors` and,
+#   in ethlambda-p2p, `discovery::admission::tests::fork_entries_match_the_pinned_ethlib_vectors`
+#   and `beacon::fork_schedule::tests::enr_fork_entries_match_the_pinned_ethlib_vectors`.
+# - `scripts/check_ethlib_diff.py` holds EthLib's definitions to them: it
+#   evaluates a transliteration of each, written from its Lean text, and with
+#   an EthLib checkout fingerprints that text and replays EthLib's own anchor
+#   vectors (see its header). It does not run Lean.
+#
+# A vector both accept is one on which ethlambda and EthLib agree; a change to
+# either side that breaks agreement fails one of the two. A row where the two
+# differ records both answers and why: `refinement` where EthLib's answer is a
+# permission ethlambda declines, `divergence` where ethlambda computes another
+# value. Each reason is defined below with the inputs it covers. Both sides
+# refuse a reason not defined here or not fitting its row, an `ethlambda_`
+# answer equal to EthLib's, and any `ethlambda_` field but `enr_fork_id`'s two.
+#
+# One vector a line: a component, then `key=value` fields with no space in a
+# value. Numbers are decimal u64s with no sign or leading zero, digests and
+# node ids `0x` hex of their exact width (4 and 32 bytes), lists
+# comma-separated (`-` for an empty one). `error=<kind>` stands for an answer
+# that is an error: `too_many_groups` or `group_out_of_range`; a custody row
+# gives either its answer or `error`, never both. `case` names a vector and is
+# read by nothing but the anchor check, where a consensus-specs case is pinned
+# once. Both sides hold every line to this format, each component to the
+# fields its section below lists (any other field, a repeated one or an
+# unknown component is refused) and an update's participants to its preset's
+# sync committee seats, and require every component, each light client fork's
+# state gindices and each execution gindex constant once, and update rankings
+# under both presets.
+
+# --- DA-003: custody groups (getCustodyGroups), columns
+# (computeColumnsForCustodyGroup) and sampled columns (samplingSize,
+# getSamplingColumns). The `consensus-specs/` cases are the fulu networking
+# vectors EthLib's own suite holds EthLib to (its tests/consensus/networking),
+# mainnet's copy; the rest are boundaries: no group, the full count and one past
+# it, and the all-ones node id, whose walk wraps to zero.
+custody_groups node_id=0x727b3ca85d37c2542453757ba46abbc5c3f109f4582955f23295be4837b4af2a count=47 groups=3,6,7,8,9,12,25,26,29,30,32,40,42,47,52,53,54,55,56,57,69,70,71,72,74,77,80,81,83,88,93,94,95,98,101,105,106,112,114,116,118,120,121,123,124,125,127 case=consensus-specs/get_custody_groups_1
+custody_groups node_id=0xb9db31aafb6e06e821a0d24c11740f3ce0224842475211abf50aad6736a86541 count=6 groups=27,29,58,67,96,117 case=consensus-specs/get_custody_groups_2
+custody_groups node_id=0x8a3be431f87ea0a1cb1e1d037de534d5cb91df958c76dc02bb5eb6e3898126c6 count=93 groups=0,1,2,4,5,6,7,9,10,13,14,16,19,20,21,22,23,24,25,26,29,30,31,34,36,37,38,39,40,41,42,44,45,46,49,50,53,54,55,56,57,58,60,62,66,67,68,70,71,72,74,75,76,77,78,79,80,81,82,83,84,86,87,88,89,90,91,92,93,95,96,98,99,100,101,103,104,105,107,108,109,111,112,113,114,115,117,118,120,122,123,126,127 case=consensus-specs/get_custody_groups_3
+custody_groups node_id=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff count=4 groups=1,47,87,102 case=consensus-specs/get_custody_groups_max_node_id_custody_group_count_is_4
+custody_groups node_id=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff count=128 groups=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127 case=consensus-specs/get_custody_groups_max_node_id_max_custody_group_count
+custody_groups node_id=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff count=0 groups=- case=consensus-specs/get_custody_groups_max_node_id_min_custody_group_count
+custody_groups node_id=0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe count=4 groups=1,47,87,102 case=consensus-specs/get_custody_groups_max_node_id_minus_1_custody_group_count_is_4
+custody_groups node_id=0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe count=128 groups=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127 case=consensus-specs/get_custody_groups_max_node_id_minus_1_max_custody_group_count
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=128 groups=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127 case=consensus-specs/get_custody_groups_min_node_id_max_custody_group_count
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=0 groups=- case=consensus-specs/get_custody_groups_min_node_id_min_custody_group_count
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000100000 count=1 groups=65 case=consensus-specs/get_custody_groups_short_node_id
+custody_columns group=55 columns=55 case=consensus-specs/compute_columns_for_custody_group__1
+custody_columns group=54 columns=54 case=consensus-specs/compute_columns_for_custody_group__2
+custody_columns group=33 columns=33 case=consensus-specs/compute_columns_for_custody_group__3
+custody_columns group=127 columns=127 case=consensus-specs/compute_columns_for_custody_group__max_custody_group
+custody_columns group=0 columns=0 case=consensus-specs/compute_columns_for_custody_group__min_custody_group
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=0 groups=-
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=1 groups=102
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=8 groups=1,17,19,42,75,87,102,117
+custody_groups node_id=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff count=1 groups=47
+custody_groups node_id=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff count=127 groups=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+custody_groups node_id=0x8000000000000000000000000000000000000000000000000000000000000000 count=127 groups=0,1,2,3,4,5,6,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000001 count=128 groups=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=129 error=too_many_groups
+custody_groups node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=18446744073709551615 error=too_many_groups
+custody_columns group=1 columns=1
+custody_columns group=64 columns=64
+custody_columns group=128 error=group_out_of_range
+custody_columns group=18446744073709551615 error=group_out_of_range
+# getSamplingColumns of node 0 below the floor is EthLib's own
+# test_sampling_minimum (bindings/python/tests/consensus/test_custody.py).
+sampling node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=0 size=8 columns=1,17,19,42,75,87,102,117
+sampling node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=4 size=8 columns=1,17,19,42,75,87,102,117
+sampling node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=8 size=8 columns=1,17,19,42,75,87,102,117
+sampling node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=9 size=9 columns=1,6,17,19,42,75,87,102,117
+sampling node_id=0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff count=16 size=16 columns=1,6,17,19,23,26,27,42,44,47,52,75,87,93,102,117
+sampling node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=128 size=128 columns=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+sampling node_id=0x0000000000000000000000000000000000000000000000000000000000000000 count=129 error=too_many_groups
+
+# --- LC-002: update ranking (isBetterUpdate). Each side is
+# <participants>/<sync>/<finality>/<attested slot>/<finalized slot>/<signature slot>,
+# `sync` and `finality` being whether the update proves a next sync committee
+# and a finalized header. One pair per rule of precedence, in both orders,
+# under each preset (mainnet: 512 seats, 8192 slots a period; minimal: 32
+# seats, 64 slots a period).
+update_ranking preset=mainnet new=342/false/false/10/0/11 old=341/true/true/10/0/11 better=true case=supermajority_at_two_thirds
+update_ranking preset=mainnet new=341/true/true/10/0/11 old=342/false/false/10/0/11 better=false case=supermajority_at_two_thirds_reversed
+update_ranking preset=mainnet new=340/false/false/10/0/11 old=339/true/true/10/0/11 better=true case=more_signers_below_supermajority
+update_ranking preset=mainnet new=339/true/true/10/0/11 old=340/false/false/10/0/11 better=false case=more_signers_below_supermajority_reversed
+update_ranking preset=mainnet new=1/false/false/10/0/11 old=0/false/false/10/0/11 better=true case=no_signers
+update_ranking preset=mainnet new=0/false/false/10/0/11 old=1/false/false/10/0/11 better=false case=no_signers_reversed
+update_ranking preset=mainnet new=342/true/false/8191/0/8191 old=512/true/true/8191/0/8192 better=true case=relevant_sync_committee
+update_ranking preset=mainnet new=512/true/true/8191/0/8192 old=342/true/false/8191/0/8191 better=false case=relevant_sync_committee_reversed
+update_ranking preset=mainnet new=342/false/false/8191/0/8191 old=342/true/false/8191/0/8191 better=false case=sync_committee_needs_the_branch
+update_ranking preset=mainnet new=342/true/false/8191/0/8191 old=342/false/false/8191/0/8191 better=true case=sync_committee_needs_the_branch_reversed
+update_ranking preset=mainnet new=342/true/true/8197/8193/8198 old=512/true/false/8197/0/8198 better=true case=finality
+update_ranking preset=mainnet new=512/true/false/8197/0/8198 old=342/true/true/8197/8193/8198 better=false case=finality_reversed
+update_ranking preset=mainnet new=342/true/true/8197/8192/8198 old=512/true/true/8197/8191/8198 better=true case=sync_committee_finality
+update_ranking preset=mainnet new=512/true/true/8197/8191/8198 old=342/true/true/8197/8192/8198 better=false case=sync_committee_finality_reversed
+update_ranking preset=mainnet new=343/true/true/10/5/11 old=342/true/true/10/5/11 better=true case=signers_above_supermajority
+update_ranking preset=mainnet new=342/true/true/10/5/11 old=343/true/true/10/5/11 better=false case=signers_above_supermajority_reversed
+update_ranking preset=mainnet new=512/true/true/10/5/12 old=512/true/true/11/5/12 better=true case=older_attested_slot
+update_ranking preset=mainnet new=512/true/true/11/5/12 old=512/true/true/10/5/12 better=false case=older_attested_slot_reversed
+update_ranking preset=mainnet new=512/true/true/10/5/11 old=512/true/true/10/5/12 better=true case=older_signature_slot
+update_ranking preset=mainnet new=512/true/true/10/5/12 old=512/true/true/10/5/11 better=false case=older_signature_slot_reversed
+update_ranking preset=mainnet new=512/false/false/18446744073709551614/0/18446744073709551614 old=512/false/false/18446744073709551615/0/18446744073709551615 better=true case=largest_slots
+update_ranking preset=mainnet new=512/false/false/18446744073709551615/0/18446744073709551615 old=512/false/false/18446744073709551614/0/18446744073709551614 better=false case=largest_slots_reversed
+update_ranking preset=mainnet new=342/true/true/10/5/11 old=342/true/true/10/5/11 better=false case=equal
+update_ranking preset=minimal new=22/false/false/10/0/11 old=21/true/true/10/0/11 better=true case=supermajority_at_two_thirds
+update_ranking preset=minimal new=21/true/true/10/0/11 old=22/false/false/10/0/11 better=false case=supermajority_at_two_thirds_reversed
+update_ranking preset=minimal new=20/false/false/10/0/11 old=19/true/true/10/0/11 better=true case=more_signers_below_supermajority
+update_ranking preset=minimal new=19/true/true/10/0/11 old=20/false/false/10/0/11 better=false case=more_signers_below_supermajority_reversed
+update_ranking preset=minimal new=1/false/false/10/0/11 old=0/false/false/10/0/11 better=true case=no_signers
+update_ranking preset=minimal new=0/false/false/10/0/11 old=1/false/false/10/0/11 better=false case=no_signers_reversed
+update_ranking preset=minimal new=22/true/false/63/0/63 old=32/true/true/63/0/64 better=true case=relevant_sync_committee
+update_ranking preset=minimal new=32/true/true/63/0/64 old=22/true/false/63/0/63 better=false case=relevant_sync_committee_reversed
+update_ranking preset=minimal new=22/false/false/63/0/63 old=22/true/false/63/0/63 better=false case=sync_committee_needs_the_branch
+update_ranking preset=minimal new=22/true/false/63/0/63 old=22/false/false/63/0/63 better=true case=sync_committee_needs_the_branch_reversed
+update_ranking preset=minimal new=22/true/true/69/65/70 old=32/true/false/69/0/70 better=true case=finality
+update_ranking preset=minimal new=32/true/false/69/0/70 old=22/true/true/69/65/70 better=false case=finality_reversed
+update_ranking preset=minimal new=22/true/true/69/64/70 old=32/true/true/69/63/70 better=true case=sync_committee_finality
+update_ranking preset=minimal new=32/true/true/69/63/70 old=22/true/true/69/64/70 better=false case=sync_committee_finality_reversed
+update_ranking preset=minimal new=23/true/true/10/5/11 old=22/true/true/10/5/11 better=true case=signers_above_supermajority
+update_ranking preset=minimal new=22/true/true/10/5/11 old=23/true/true/10/5/11 better=false case=signers_above_supermajority_reversed
+update_ranking preset=minimal new=32/true/true/10/5/12 old=32/true/true/11/5/12 better=true case=older_attested_slot
+update_ranking preset=minimal new=32/true/true/11/5/12 old=32/true/true/10/5/12 better=false case=older_attested_slot_reversed
+update_ranking preset=minimal new=32/true/true/10/5/11 old=32/true/true/10/5/12 better=true case=older_signature_slot
+update_ranking preset=minimal new=32/true/true/10/5/12 old=32/true/true/10/5/11 better=false case=older_signature_slot_reversed
+update_ranking preset=minimal new=32/false/false/18446744073709551614/0/18446744073709551614 old=32/false/false/18446744073709551615/0/18446744073709551615 better=true case=largest_slots
+update_ranking preset=minimal new=32/false/false/18446744073709551615/0/18446744073709551615 old=32/false/false/18446744073709551614/0/18446744073709551614 better=false case=largest_slots_reversed
+update_ranking preset=minimal new=22/true/true/10/5/11 old=22/true/true/10/5/11 better=false case=equal
+
+# --- LC-001: generalized indices (finalizedRootGindex, currentSyncCommitteeGindex,
+# nextSyncCommitteeGindex) per light client fork, and the execution branch's.
+state_gindices fork=altair finalized_root=105 current_sync_committee=54 next_sync_committee=55
+state_gindices fork=bellatrix finalized_root=105 current_sync_committee=54 next_sync_committee=55
+state_gindices fork=capella finalized_root=105 current_sync_committee=54 next_sync_committee=55
+state_gindices fork=deneb finalized_root=105 current_sync_committee=54 next_sync_committee=55
+state_gindices fork=electra finalized_root=169 current_sync_committee=86 next_sync_committee=87
+state_gindices fork=fulu finalized_root=169 current_sync_committee=86 next_sync_committee=87
+state_gindices fork=gloas finalized_root=735 current_sync_committee=2945 next_sync_committee=2946
+gindex_constant name=EXECUTION_PAYLOAD_GINDEX value=25
+gindex_constant name=EXECUTION_BLOCK_HASH_GINDEX value=412
+gindex_constant name=EXECUTION_BLOCK_HASH_GINDEX_DENEB value=812
+gindex_constant name=EXECUTION_BLOCK_HASH_GINDEX_GLOAS value=2856
+
+# --- PEER-002: when a peer may be dropped for its fork entries (mayDisconnect).
+# A fork id is <digest>/<next fork version>/<next fork epoch>; an `nfd` of
+# `none` is one the record does not carry. `also_admitted` is a digest this
+# node admits beside its own (its neighbour across a fork boundary). `ethlib`
+# is mayDisconnect; `ethlambda` is what ethlambda's admission filter decides by
+# that epoch: it refuses the record, or the recheck it schedules is due. That
+# is the decision, not a closed connection. mayDisconnect is a permission, so
+# ethlambda may keep a peer EthLib lets go, never the reverse. Each row where
+# the two differ names one of these in `refinement`:
+# - `also_admitted`: the peer's digest is not this node's but the one it admits
+#   beside its own. phase0 `p2p-interface.md`: "Clients SHOULD connect to peers
+#   with `fork_digest` ... that match local values", a SHOULD, which ethlambda
+#   departs from around a fork boundary.
+# - `no_fork_ahead`: both sides are on one digest, their next entries differ
+#   (`eth2` or `nfd`, which is all that makes mayDisconnect allow it), and
+#   neither has a fork ahead (both next fork epochs are FAR_FUTURE_EPOCH).
+#   fulu `p2p-interface.md` says that on an `nfd` mismatch
+#   "the node MUST NOT disconnect before the fork boundary, but it MAY
+#   disconnect at/after the fork boundary"; there is no boundary to reach.
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/500 remote_nfd=0x0a0b0c0d epoch=0 also_admitted=none ethlib=false ethlambda=false case=same_entries
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/500 remote_nfd=0x0a0b0c0d epoch=18446744073709551615 also_admitted=none ethlib=false ethlambda=false case=same_entries_at_the_last_epoch
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=none remote=0x01020304/0x09000001/500 remote_nfd=none epoch=600 also_admitted=none ethlib=false ethlambda=false case=same_entries_no_nfd
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x05060708/0x09000001/500 remote_nfd=0x0a0b0c0d epoch=0 also_admitted=none ethlib=true ethlambda=true case=other_digest
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x05060708/0x09000001/500 remote_nfd=0x0a0b0c0d epoch=0 also_admitted=0x05060708 ethlib=true ethlambda=false refinement=also_admitted case=other_digest_admitted_beside_this_one
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000002/500 remote_nfd=0x0a0b0c0d epoch=499 also_admitted=none ethlib=false ethlambda=false case=other_next_version_before_the_boundary
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000002/500 remote_nfd=0x0a0b0c0d epoch=500 also_admitted=none ethlib=true ethlambda=true case=other_next_version_at_the_boundary
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/400 remote_nfd=0x0a0b0c0d epoch=399 also_admitted=none ethlib=false ethlambda=false case=earlier_next_epoch_before_it
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/400 remote_nfd=0x0a0b0c0d epoch=400 also_admitted=none ethlib=true ethlambda=true case=earlier_next_epoch_at_it
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/18446744073709551615 remote_nfd=0x0a0b0c0d epoch=499 also_admitted=none ethlib=false ethlambda=false case=no_next_fork_before_ours
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/18446744073709551615 remote_nfd=0x0a0b0c0d epoch=500 also_admitted=none ethlib=true ethlambda=true case=no_next_fork_at_ours
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/500 remote_nfd=0x0a0b0c0e epoch=499 also_admitted=none ethlib=false ethlambda=false case=other_nfd_before_the_boundary
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/500 remote_nfd=0x0a0b0c0e epoch=500 also_admitted=none ethlib=true ethlambda=true case=other_nfd_at_the_boundary
+may_disconnect local=0x01020304/0x09000001/500 local_nfd=0x0a0b0c0d remote=0x01020304/0x09000001/500 remote_nfd=none epoch=500 also_admitted=none ethlib=true ethlambda=true case=nfd_missing_at_the_boundary
+may_disconnect local=0x01020304/0x09000001/18446744073709551615 local_nfd=none remote=0x01020304/0x09000001/18446744073709551615 remote_nfd=0x00000000 epoch=1000000 also_admitted=none ethlib=false ethlambda=false case=neither_side_has_a_fork_ahead
+may_disconnect local=0x01020304/0x09000001/18446744073709551615 local_nfd=none remote=0x01020304/0x09000001/18446744073709551615 remote_nfd=0x00000000 epoch=18446744073709551615 also_admitted=none ethlib=true ethlambda=false refinement=no_fork_ahead case=neither_side_has_a_fork_ahead_at_the_last_epoch
+
+# --- PEER-002: the `eth2` and `nfd` entries a node writes at an epoch (enrForkId,
+# nextForkDigest, gated by writesFuluEntries). `forks` are the altair to gloas
+# fork epochs, `blobs` the blob schedule epochs (`-`: none). `next_fork` names
+# the fork whose version the `eth2` entry gives as next; `nfd` is `none` (not
+# written), `zero`, or `at:<e>`, the fork digest of epoch `e` (which epoch, not
+# the digest bytes, is compared). Where ethlambda answers otherwise the row
+# gives its answer as `ethlambda_<field>`, and names one of these in
+# `divergence`:
+# - `unreachable_epoch`: the epoch is 2^64 - 1, which no clock reaches. EthLib
+#   follows `compute_fork_version(FAR_FUTURE_EPOCH)` literally, which names
+#   the last fork the configuration lists even when it is unscheduled;
+#   ethlambda names the fork in force. Covers `next_fork` and `nfd`.
+# - `fulu_unscheduled`: Fulu is unscheduled and Gloas is not, a schedule out
+#   of fork order. fulu `p2p-interface.md` makes `nfd` mandatory once
+#   `FULU_FORK_EPOCH` is assigned any value other than FAR_FUTURE_EPOCH, and
+#   forbids it nowhere before. EthLib's writesFuluEntries also writes it from
+#   Fulu's version on; ethlambda writes it only once Fulu is scheduled. Both
+#   conform: an implementation difference. Covers `nfd` only.
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=0 next_fork=altair next_epoch=1 nfd=at:1 case=genesis
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=5 next_fork=fulu next_epoch=10 nfd=at:10 case=pre_fulu_blob_entry_is_no_boundary
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=9 next_fork=fulu next_epoch=10 nfd=at:10 case=before_fulu
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=10 next_fork=fulu next_epoch=12 nfd=at:12 case=at_fulu
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=12 next_fork=fulu next_epoch=15 nfd=at:15 case=at_a_bpo
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=15 next_fork=gloas next_epoch=20 nfd=at:20 case=last_bpo_before_gloas
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=19 next_fork=gloas next_epoch=20 nfd=at:20 case=before_gloas
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=20 next_fork=gloas next_epoch=18446744073709551615 nfd=zero case=at_gloas_nothing_ahead
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=1000000 next_fork=gloas next_epoch=18446744073709551615 nfd=zero case=long_after_gloas
+enr_fork_id forks=1,2,3,4,5,10,20 blobs=4,5,7,12,15 epoch=18446744073709551615 next_fork=gloas next_epoch=18446744073709551615 nfd=zero case=gloas_at_the_last_epoch
+enr_fork_id forks=1,2,3,4,5,10,18446744073709551615 blobs=12 epoch=11 next_fork=fulu next_epoch=12 nfd=at:12 case=fulu_then_one_bpo
+enr_fork_id forks=1,2,3,4,5,10,18446744073709551615 blobs=12 epoch=12 next_fork=fulu next_epoch=18446744073709551615 nfd=zero case=no_fork_after_the_bpo
+enr_fork_id forks=1,2,3,4,5,10,18446744073709551615 blobs=12 epoch=18446744073709551615 next_fork=gloas next_epoch=18446744073709551615 nfd=zero ethlambda_next_fork=fulu divergence=unreachable_epoch case=gloas_unscheduled_at_the_last_epoch
+enr_fork_id forks=1,2,3,4,5,18446744073709551615,18446744073709551615 blobs=- epoch=4 next_fork=electra next_epoch=5 nfd=none case=fulu_unscheduled_before_electra
+enr_fork_id forks=1,2,3,4,5,18446744073709551615,18446744073709551615 blobs=- epoch=6 next_fork=electra next_epoch=18446744073709551615 nfd=none case=fulu_unscheduled_after_electra
+enr_fork_id forks=1,2,3,4,5,18446744073709551615,18446744073709551615 blobs=- epoch=18446744073709551615 next_fork=gloas next_epoch=18446744073709551615 nfd=zero ethlambda_next_fork=electra ethlambda_nfd=none divergence=unreachable_epoch case=fulu_unscheduled_at_the_last_epoch
+enr_fork_id forks=1,2,3,4,5,18446744073709551615,20 blobs=- epoch=6 next_fork=gloas next_epoch=20 nfd=none case=gloas_without_fulu_before_gloas
+enr_fork_id forks=1,2,3,4,5,18446744073709551615,20 blobs=- epoch=25 next_fork=gloas next_epoch=18446744073709551615 nfd=zero ethlambda_nfd=none divergence=fulu_unscheduled case=gloas_without_fulu_after_gloas

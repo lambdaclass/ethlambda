@@ -528,4 +528,110 @@ mod tests {
         // Three digests are live at once around 2_001; none is dropped early.
         assert_eq!(schedule.held_at(2_001).len(), 3);
     }
+
+    /// The `eth2` and `nfd` vectors `soundness/ethlib_vectors.txt` pins with
+    /// EthLib's answers (`enrForkId`, `nextForkDigest`, `writesFuluEntries`):
+    /// this schedule gives the next fork and epoch each names, and an `nfd`
+    /// that is absent, zero, or the digest of the epoch named. Where a vector
+    /// records this node answering otherwise (`ethlambda_*`), that answer
+    /// differs from EthLib's and the vector names a `divergence` the file
+    /// defines, one that fits its inputs and covers the field.
+    #[test]
+    fn enr_fork_entries_match_the_pinned_ethlib_vectors() {
+        use ethlambda_state_transition::beacon::ethlib_vectors::vectors;
+
+        for vector in vectors("enr_fork_id") {
+            let line = vector.line;
+            let [altair, bellatrix, capella, deneb, electra, fulu, gloas] =
+                vector.u64s("forks")[..]
+            else {
+                panic!("line {line}: `forks` is not seven epochs");
+            };
+            let mut config = Config::mainnet()
+                .with_fork_epoch(ForkName::Altair, altair)
+                .with_fork_epoch(ForkName::Bellatrix, bellatrix)
+                .with_fork_epoch(ForkName::Capella, capella)
+                .with_fork_epoch(ForkName::Deneb, deneb)
+                .with_fork_epoch(ForkName::Electra, electra)
+                .with_fork_epoch(ForkName::Fulu, fulu)
+                .with_fork_epoch(ForkName::Gloas, gloas);
+            let blobs: Vec<BlobScheduleEntry> = vector
+                .u64s("blobs")
+                .into_iter()
+                .zip(6..)
+                .map(|(epoch, max_blobs_per_block)| BlobScheduleEntry {
+                    epoch,
+                    max_blobs_per_block,
+                })
+                .collect();
+            config.blob_schedule = SszList::try_from(blobs).expect("within capacity");
+            let schedule = ForkSchedule::new(&config, gvr());
+            let epoch = vector.u64("epoch");
+            let answer = |key: &str| {
+                vector
+                    .optional(&format!("ethlambda_{key}"))
+                    .unwrap_or_else(|| vector.get(key))
+            };
+
+            let fork_id = schedule.enr_fork_id(epoch);
+            let next_fork = ForkName::parse(answer("next_fork")).expect("a fork name");
+            assert_eq!(
+                (fork_id.next_fork_version, fork_id.next_fork_epoch),
+                (config.fork_version(next_fork), vector.u64("next_epoch")),
+                "line {line}: next fork {next_fork}"
+            );
+            let nfd = match answer("nfd") {
+                "none" => None,
+                "zero" => Some(ForkDigest::default()),
+                at => {
+                    let at = at.strip_prefix("at:").expect("none, zero or at:<epoch>");
+                    Some(schedule.digest_at(at.parse().expect("an epoch")))
+                }
+            };
+            assert_eq!(schedule.enr_next_fork_digest(epoch), nfd, "line {line}");
+
+            let overridden: Vec<&str> = ["next_fork", "nfd"]
+                .into_iter()
+                .filter(|key| vector.optional(&format!("ethlambda_{key}")).is_some())
+                .collect();
+            for key in &overridden {
+                assert_ne!(
+                    vector.get(&format!("ethlambda_{key}")),
+                    vector.get(key),
+                    "line {line}: `ethlambda_{key}` repeats EthLib's answer"
+                );
+            }
+            let Some(divergence) = vector.optional("divergence") else {
+                assert!(
+                    overridden.is_empty(),
+                    "line {line}: a difference with EthLib names no divergence"
+                );
+                continue;
+            };
+            assert!(
+                !overridden.is_empty(),
+                "line {line}: a divergence with no `ethlambda_` answer"
+            );
+            // The reasons `ethlib_vectors.txt` defines: the inputs each fits,
+            // and the fields it lets this node answer otherwise.
+            let (fits, may_differ): (bool, &[&str]) = match divergence {
+                "unreachable_epoch" => (epoch == u64::MAX, &["next_fork", "nfd"]),
+                "fulu_unscheduled" => (
+                    fulu == FAR_FUTURE_EPOCH && gloas != FAR_FUTURE_EPOCH,
+                    &["nfd"],
+                ),
+                other => panic!("line {line}: the file defines no `divergence={other}`"),
+            };
+            assert!(
+                fits,
+                "line {line}: `divergence={divergence}` does not fit the inputs"
+            );
+            for key in &overridden {
+                assert!(
+                    may_differ.contains(key),
+                    "line {line}: `divergence={divergence}` covers no other `{key}`"
+                );
+            }
+        }
+    }
 }

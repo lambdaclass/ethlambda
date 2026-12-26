@@ -3,6 +3,488 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## EthLib references and differential vectors
+
+`ethlib_refs` are checked against EthLib itself now, not only for their shape,
+and four invariants hold ethlambda's pure functions to EthLib's definitions on
+pinned vectors. No invariant changed status, milestone or chain, so the
+milestone tables below stand as they are. See the README's "EthLib" section.
+
+- `ethlib_manifest.toml` lists the 75 references 17 invariants make, 48
+  definitions and 27 theorems, pinned to EthLib `762332b7`, with each one's
+  kind, role, invariants and statement. `LC-001`, `LC-002`, `REW-001`,
+  `DA-001`, `DA-002`, `API-001` and `API-002` name references for the first
+  time; `PEER-002` names three more. `DA-004` and `SYNC-002`, new in the
+  registry, already named theirs. The drift guard holds the manifest and
+  the registry to each other in both directions, and refuses a reference path
+  that is absolute, has an empty, `.` or `..` component, or holds a control
+  character or a backslash.
+- `soundness-registry check-ethlib --ethlib-root <path>` is a source-level
+  check of declarations, visibility and `sorry`/`axiom`, not a Lean
+  elaboration. A manifest that disagrees with the registry, a malformed
+  reference or a malformed pinned commit stops it before anything in the
+  checkout is read. The checkout's `HEAD` has to be the pinned commit, and
+  every referenced file has to be held by that commit as a regular file (not
+  a symbolic link, submodule or tree), and be on disk a regular file reached
+  through no symbolic link below the root, of the blob's size, read no further
+  than one byte past it, and byte for byte the blob, compared directly and
+  read past any `git replace`. So neither an edit hidden by git's index flags,
+  a replaced commit, an untracked file, a link to a copy of the right bytes,
+  nor a FIFO (refused without being waited on) gets past. Each component
+  below the root is opened from its parent's descriptor (`openat` with
+  `O_NOFOLLOW`, the one `unsafe` in the soundness crate), so a directory
+  swapped for a link is refused by the open itself. Each symbol has to
+  name one declaration of its kind not marked private, with a `private` or an
+  attribute list on the lines before the keyword, or behind a `set_option ...
+  in` or `open ... in` prefix, counted, and scopes closed one per component
+  (`end A.B` closes two), and no referenced file may hold a word by which Lean
+  4.36 takes what its kernel did not check outside its comments and literal
+  text: `sorry`, `sorryAx`, `admit`, `stop` (`repeat sorry`), `axiom`,
+  `native_decide`, `native` (`decide +native`), `bv_decide`, `bv_decide?`,
+  `bv_check` and the options `debug.skipKernelTC`, `debug.byAsSorry`,
+  `debug.proofAsSorry` and `debug.terminalTacticsAsSorry`, and the axioms
+  `ofReduceBool`, `ofReduceNat` and `trustCompiler` of earlier versions, which
+  4.36 does not define; an interpolated
+  string's `{...}` after `s!`, `m!` or `f!` is code, with whitespace or
+  comments between the prefix and its string or a range's `..` or `...` before
+  it too, while `panic!`'s and
+  `logInfo`'s strings, and a string after a name literal (`` `s! ``), are
+  plain ones, as in Lean. Syntax the scan does not
+  read as Lean does refuses the file, with or without a `sorry` in it,
+  rather than being parsed: an escaped identifier (any `«` or `»` in code),
+  and every other form Lean 4.36, its `Lean` library and Lake read an
+  interpolated string after (`dbg_trace`, `println!`, `throwError`,
+  `throwErrorAt`, `throwNamedError`, `throwNamedErrorAt`, `logNamedError`,
+  `logNamedErrorAt`, `logNamedWarning`, `logNamedWarningAt`,
+  `reportIssue!`, `reportDbgIssue!`, `reportEMatchIssue!` and `v!` as whole
+  identifiers, and `trace[`, `Macro.trace[` and `trace_goal[` glued to their
+  `[`, with `logNamedInfo`, which Lean 4.36 does not define, refused all the
+  same), a `--`, `/-`, character literal or raw string right after anything
+  but whitespace, a comment or a literal, which Lean may read as the end of
+  the token before it (`{x : Int //-1 < x}`, `\/-1`, `x <--1`, `xs[i]'h'`),
+  a name glued to a number, two tokens to Lean (`iterate 0x1sorry`), an
+  exponent right after a number's point, which Lean takes with the number, so
+  that `1.e5axiom` is `1.e5` and `axiom`, a name right after a `#`, which Lean
+  may end sooner (`#eval1axiom` is `#eval`, `1` and `axiom`), but in `#v[`, a
+  doc comment whose text starts with `--` or `/-` (`/-- -- /-`), which may end
+  elsewhere in Lean 4.35 than in 4.36, `#exit`, after which Lean reads nothing more, and an interpolating
+  form right after a number's point (`1.s!"{x}"`); no file the checks read at
+  the pin uses any. A comment takes the character
+  after its `/-`, so `/-/-/` is a whole one, a character literal is one of
+  Lean's, and no identifier reaches back into a literal (`'a's!"{x}"`).
+  Identifiers follow Lean 4.36's `isIdFirst` and
+  `isIdRest`, so `℘dbg_trace`, `xtrace[a]` and `a.dbg_trace` are other
+  names, `trace [x] "{"` is `trace` applied to a list and a plain string,
+  and `!sorry` holds `sorry`. Git
+  runs with the caller's repository and configuration overrides (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_CONFIG_*`, `GIT_TEMPLATE_DIR`, `GIT_DEFAULT_HASH` and
+  the rest) removed, and `verify.sh` and `planted/run.sh` unset the same
+  list before their first git command.
+  `--allow-commit-mismatch` turns the `HEAD` check alone into a warning.
+- `ethlib_vectors.txt` pins 127 vectors with EthLib's answers. Five new tests
+  hold ethlambda to them: one under `DA-003` (which now covers
+  `beacon/das.rs`), `LC-001` and `LC-002` each, two under `PEER-002` (which now
+  covers `beacon/fork_schedule.rs`); each invariant's `min_executed` rises by
+  as many (`PEER-002` 14 to 16, `DA-003` 25 to 26, `LC-001` and `LC-002` 1
+  to 2). A planted patch in `beacon/fork_schedule.rs` (the `eth2` entry skips
+  blob-parameter forks) and one in `beacon/das.rs` (the custody walk hashes a
+  big-endian node id) each fail that file's vector test, so there are 445
+  patches in all: 75 of S0, 119 of S1 (`PEER-002` 11, `DA-003` 18) and 251 of
+  S2. The Rust parser they share and the script read the file alike
+  (lines broken at `\n` alone, a `\r` before it dropped, words separated by
+  spaces and tabs alone, any other control character refused, the script
+  decoding the bytes with no newline translation) and hold every
+  line of it to one schema (each component's fields and which are required; an
+  unknown component, an unknown or repeated field, an `ethlambda_` field the
+  file does not define among them, refused; exactly one whole answer; each
+  value's form; no more update participants than the row's preset has sync
+  committee seats) and require its coverage (every component, each light
+  client fork's state gindices and each execution gindex constant once,
+  update rankings under both presets). `verify.sh --invariants` runs the
+  update ranking test under the minimal preset too; only `--structural` and
+  `--full` read `ETHLIB_ROOT`, and those two check for Python 3.11 or later
+  before any gate. `scripts/check_ethlib_diff.py` holds a transliteration of
+  the EthLib definitions to the same vectors; it does not run Lean. Given a
+  checkout, it validates the manifest (as TOML, every field of every
+  reference checked for its type and value, no reference listed twice) and
+  every path it reads first, fingerprints the 36 declarations
+  transliterated (`FAR_FUTURE_EPOCH`, `Fork.consensus` and `Fork` among them)
+  and `Fork`'s `LT` and `LE` instances, reads back the 15 configuration,
+  preset and constant values the transliteration hardcodes, failing on one it
+  cannot evaluate, or on a field a declaration names other than as
+  `FIELD := VALUE` at the start of an entry with the whole value on one
+  line, rather than taking mainnet's (entries split as Lean's `sepByIndent`
+  splits them, a left-hand side read across line breaks, so `nested.` above
+  `X := 9` refuses the declaration rather than setting `X`), and replays the
+  consensus-specs custody vectors EthLib's own suite holds EthLib to, each
+  case's `meta.yaml` read as a strict block mapping (a blank after each
+  key's colon, continuations indented with spaces, values trimmed of spaces
+  and tabs alone, lines broken only at `\r\n`, `\n` or `\r`, and any other control
+  character but a tab, or a line or paragraph separator, refused), every
+  file and directory bound to the pinned commit as `check-ethlib`'s are. A
+  pinned row that breaks the vectors file's schema is reported as such, never
+  read for the anchor match. A value is the rest of its entry, up to the
+  declaration's separator or the next entry, a bracket group included, so one
+  continued on the next line, or followed by `(1)`, is refused rather than
+  read as its first part, and is evaluated only as a
+  bounded literal (256 characters, 64 tokens, no exponent above 128 on a base
+  above 1, no step at or above 2^128, a 64-bit value below 2^64, no
+  subtraction below zero). A declaration runs to the next code in column 0
+  outside the brackets it opened, so a comment or a field in column 0 inside
+  `{ mainnet with ... }` hides none of the overrides after it, and that code
+  has to start a Lean command: a column-0 continuation (`|> f`, `+ 1`,
+  `termination_by`, a bare `deriving`) refuses the declaration rather than
+  cutting it short. A configuration or preset is read only when it is a
+  `where` structure or a record whose closing brace ends it, checked before
+  any field is, so a record passed through a function (`|> f` after it, or `f`
+  before it) is refused for the fields it sets as much as for those it takes
+  from mainnet, and only a record that is `{ mainnet with ... }` takes
+  mainnet's values, read under the same rule. A field is read at the record's
+  own level only: a record nested in one of its values sets nothing for it,
+  and the field has to start an entry there, so a `let` binding it inside
+  another value is refused. A field left out is taken from mainnet only when
+  the record's base is `mainnet` alone; any other base is refused. Every
+  entry at the record's own level has to be `NAME := VALUE`, its text before
+  the `:=` one plain field name and something after it, checked before any
+  field is read or taken from mainnet: a field named alone (`{ mainnet with
+  X }`, Lean's `X := X`), `1 := 9` (by position), `nested[0] := 9`, `Y :=`
+  with no value, or a bracket group standing alone as an entry (`{ mainnet
+  with (0) }`, an entry from its first character to its last, bracket groups
+  included) refuses the declaration, and so does an entry whose left-hand
+  side Lean reads across a line break (`nested.` above `X := 9`, or a name on
+  a line indented further, a binder), a line indented less than the first
+  entry, or an empty entry (a separator right after the `with` or another
+  separator, `{ mainnet with , Y := 1 }`; one trailing separator is Lean's
+  and is read). An entry holding the other form's separator at its own level refuses
+  the declaration too: in a record, any `;` outside a bracket group
+  (`{ mainnet with X := 9, Y := 1; }`, one in its base and, fail-closed, a
+  value's `by exact 1; done`), while `(by exact 1; done)` is accepted, and in a
+  `where` structure, any `,`. Brackets are paired by kind, so one closed by another kind's
+  (`{ mainnet with Y := 1 ]`) refuses the declaration. A file holding an escaped identifier or an interpolating form
+  `check-ethlib` refuses is refused before any declaration in it is looked
+  for, so no fingerprint or value is read from it, and so is one holding any
+  other syntax or word `check-ethlib` refuses: seven of the 14 files the
+  script reads are named by no reference, so `check-ethlib` does not look for
+  a `sorry` in them. A string
+  or character literal is read as text where it stands, only its contents
+  blanked: a brace, comma
+  or field inside one is not code, and one before or after the record or after
+  a value, on its line or alone on the next (in column 0 too), is refused, not
+  read as nothing. `scripts/test_check_ethlib_diff.py` holds the script to
+  what it refuses, and `verify.sh` fails unless all 91 of its tests ran, none
+  skipped.
+
+### Differential results
+
+On 122 of the 127 vectors ethlambda and EthLib give one answer, the one the
+row records. The five others record each side's own answer and a reason
+`ethlib_vectors.txt` defines together with the inputs it covers, and each side
+is held to its own recorded answer. The script and the Rust tests refuse a
+reason the file does not define, one that does not fit its row's inputs
+(`also_admitted` for a peer on this node's own digest, and `no_fork_ahead` for
+peers on two digests or with identical entries, among them), an `ethlambda_`
+answer equal to EthLib's, and an `ethlambda_` field the file does not define
+for the row's component.
+
+| Row | Inputs | EthLib | ethlambda | Why |
+|---|---|---|---|---|
+| `may_disconnect` `other_digest_admitted_beside_this_one` | the peer's record is on digest `0x05060708`, which this node admits beside its own `0x01020304`, as it does for its neighbour across a fork boundary | may disconnect | admits the peer | `refinement=also_admitted`. phase0 `p2p-interface.md`: "Clients SHOULD connect to peers with `fork_digest`, `next_fork_version`, and `next_fork_epoch` that match local values". ethlambda departs from that SHOULD around a boundary on purpose; once connected, a `Status` on another digest still sends the peer away (`PEER-002`) |
+| `may_disconnect` `neither_side_has_a_fork_ahead_at_the_last_epoch` | both on digest `0x01020304`, both next fork epochs `FAR_FUTURE_EPOCH`, `nfd` absent here and `0x00000000` there, at epoch `2^64 - 1` | may disconnect | schedules no recheck at `FAR_FUTURE_EPOCH` | `refinement=no_fork_ahead`. fulu `p2p-interface.md`: on an `nfd` mismatch "the node MUST NOT disconnect before the fork boundary, but it MAY disconnect at/after the fork boundary"; there is no boundary to reach |
+| `enr_fork_id` `gloas_unscheduled_at_the_last_epoch` | forks at 1 to 5 and Fulu at 10, Gloas unscheduled, a BPO at 12, epoch `2^64 - 1` | next fork Gloas | next fork Fulu | `divergence=unreachable_epoch`. EthLib follows `compute_fork_version(FAR_FUTURE_EPOCH)` literally, which names an unscheduled Gloas; ethlambda names the fork in force. An epoch no clock reaches |
+| `enr_fork_id` `fulu_unscheduled_at_the_last_epoch` | forks at 1 to 5, Fulu and Gloas unscheduled, epoch `2^64 - 1` | next fork Gloas, `nfd` zero | next fork Electra, no `nfd` | `divergence=unreachable_epoch`, the same |
+| `enr_fork_id` `gloas_without_fulu_after_gloas` | forks at 1 to 5, Fulu unscheduled, Gloas at 20, epoch 25 | `nfd` zero | no `nfd` | `divergence=fulu_unscheduled`. fulu `p2p-interface.md` makes `nfd` mandatory "once `FULU_FORK_EPOCH` is assigned any value other than `FAR_FUTURE_EPOCH`" and forbids it nowhere before. EthLib's `writesFuluEntries` writes it from Fulu's version on, ethlambda once Fulu is scheduled; on this schedule out of fork order both conform, an implementation difference |
+
+None of the five is an ethlambda bug: two are permissions ethlambda declines,
+two lie at an epoch no clock reaches, and one is an implementation difference
+the specification leaves open, on a schedule out of fork order.
+
+A `may_disconnect` row's `ethlambda` is the admission filter's decision by the
+epoch: it refuses the record, or the fork recheck it schedules is due. The
+test checks that decision; it does not show a connected peer's transport
+being closed.
+
+### Evidence
+
+The last full run is of the clean commit
+`197fd1878bb63ff44d5fbf483ac94e9fdfefe561`, whose tree is
+`cb36f89b02b3ef81375edfc185b0ab18ab5d9efb` and parent is `24437336`. The working
+tree was clean before and after the run. It does not cover the two patches
+planted for the vector tests of `PEER-002` and `DA-003`, nor the glued text and
+further words the scan of Lean text refuses now: "Checks since the full run"
+has what was run for those. That commit's change now sits on `33c93fdc`, which
+adds nine commits the run did not include, counted here against the 34
+invariants it ran:
+
+- #1169 (the era replay, its docs, two workflows and one built-in network
+  file), #1168 (the release workflow and `RELEASE.md`) and #878 (`ssz-tree`'s
+  write buffers, inner-node hashes and leaves, the epoch write-back that uses
+  them, and the era replay's report) change no file they cover.
+- #1161 (EIP-8560 and consensus-specs v1.7.1) adds `FC-001` with its twelve
+  patches and changes 21 files that 18 of them cover.
+- #1171 (the removal of the embedded ethrex execution client) changes no file
+  they cover. It drops a clippy pass from `make lint` and moves `soundness/`
+  from `toml` `0.8.23` to `1.1.3`, the parser that reads the registry, the
+  EthLib manifest, the `unsafe` baseline and each crate's `Cargo.toml`.
+- #1175 (the batch for v3.0.0) adds `DA-004`, `EVENT-001`, `STORE-003` and
+  `SYNC-002` with their 50 patches, changes 20 files that 28 of them cover,
+  rewrites six patches of `FC-001`, `NET-004` and `PEER-006` to plant the same
+  bugs in the changed code, and has the drift guard find a registered test by
+  its module.
+- #1170 changes no file: its tree is the one #1175 left. #1196 (`libssz` at
+  `70102bd6`) changes no file they cover, though that crate decides every
+  `hash_tree_root`.
+- #1199 (consensus-specs v1.7.3, dependency updates and the hardening the
+  sections below describe) adds 23 invariants with their 101 patches, takes
+  `FC-001` to 27 tests and 15 patches, changes 40 files that 26 of them cover,
+  and rewrites ten patches of `API-007`, `CFG-001`, `CPU-001`, `DA-003`,
+  `FC-001`, `GOSSIP-001`, `PEER-002` and `STATE-001` to plant the same bugs in
+  the changed code.
+
+#1175 names three EthLib references. `DA-004` rests on
+`isValidDataColumnSidecarsByRootResponse`, which `DA-003` and `NET-004` already
+named, and `SYNC-002` on `processSlot` and `processBlockHeader`; the manifest
+lists all three. It changes no vector, fingerprint or pinned value, and none of
+the seven files outside `soundness/` that this change edits. Near the functions
+the vector tests call, it makes `fork_at_slot` in `light_client.rs` visible to
+the crate, and in `ethlambda-types` it changes `Config::genesis_time_ms`, which
+saturates now, how three sizes in `preset.rs` are written, with the same values,
+and the SSZ code of the shared types.
+
+#1199 names no EthLib reference, so the manifest stays at 75, and it changes no
+vector, fingerprint or pinned value. It changes one of those seven files,
+`discovery/admission.rs`, where a record is refused now when it names no address
+to dial on the kind of network the filter is for. The fork-entry test's filter
+is a private network's and its records name a loopback address, which such a
+network dials, so its answers still turn on the fork entries alone. In
+`ethlambda-types` it adds `ATTESTER_SLASHINGS_DISABLED_EPOCH` to `Config`, which
+none of the functions the vector tests call reads.
+
+`ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --full` exited 0 in
+`7371` s: 13 of 13 gates passed, none skipped or not run. It is the first full
+run recorded with all 34 invariants before `FC-001`, the seven the sections from
+"S2 — outbound request cap" to "S2 — Sync contribution submissions" add among
+them.
+
+| Gate | Result |
+|---|---|
+| `make lint` | pass: inert paths, decoder nesting limits, the four clippy passes |
+| `soundness/` fmt and clippy | pass |
+| `soundness/` tests | 38 of 38 passed (30 unit, 8 drift guard) |
+| Lockfile parity | pass: `soundness/` shares 18 crates with the root, `fuzz/` 634, all identical; path packages only the 17 workspace members and each workspace's own |
+| Feature graph | pass: no `prost/no-recursion-limit`, no `serde_json/unbounded_depth` |
+| Roadmap sync | pass: 34 invariants, on id, milestone, chain and status |
+| Changelog sync | pass: the S0, S1 and S2 tables match the registry's 14, 8 and 12 enforced invariants |
+| EthLib references and vectors | pass: the reference and vector checks below, and 81 of 81 tests in `test_check_ethlib_diff.py` |
+| Spec refs | 35 `spec-ref:` annotations resolve in consensus-specs v1.7.0-beta.5 |
+| Invariant tests | 338 passed, by exact name, in 51 groups: 79 of S0 in 23, 126 of S1 in 10, 133 of S2 in 18 |
+| Update ranking vectors, minimal preset | 1 of 1 passed |
+| Fuzz corpus replay | 10 of 10 listed tests passed |
+| Planted bugs | 277 of 277 killed, 57 of S0, 90 of S1, 130 of S2, every test of each invariant run for each patch (baseline: the same 338 tests passed in the disposable worktree first) |
+
+`soundness-registry check-ethlib` checked 73 references (46 definitions, 27
+theorems) of 15 invariants in 30 files, each byte for byte its blob at the
+pinned commit.
+
+`check_ethlib_diff.py` checked 127 vectors: 9 `custody_columns`, 20
+`custody_groups`, 18 `enr_fork_id`, 4 `gindex_constant`, 16 `may_disconnect`, 7
+`sampling`, 7 `state_gindices` and 46 `update_ranking`. 38 of 38 fingerprints
+matched (36 declarations and `Fork`'s `LT` and `LE` instances), as did 15 of 15
+constants, and 32 consensus-specs custody vectors were replayed.
+
+The four invariants the vectors are registered under (Tests: the invariant's
+registered tests, all of them run for each of its patches):
+
+| Invariant | Milestone | Tests | Patches | Killed |
+|---|---|---:|---:|---:|
+| `PEER-002` | S1 | 16 | 10 | 10 |
+| `DA-003` | S1 | 26 | 17 | 17 |
+| `LC-001` | S2 | 2 | 1 | 1 |
+| `LC-002` | S2 | 2 | 1 | 1 |
+
+#### Checks since the full run
+
+No full run with all 62 invariants and 445 patches is recorded yet.
+
+On the clean commit `2a67d72c8325d96d481ffe8a882baf61d7fb035c`, parent
+`5d285785`, on `b79007b0` with 34 invariants and 279 patches:
+
+- `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --structural` exited
+  0: 9 of 9 gates passed, none skipped or not run. 42 of 42 `soundness/` tests
+  passed (34 unit, 8 drift guard) and 85 of 85 in
+  `test_check_ethlib_diff.py`; `check-ethlib` and `check_ethlib_diff.py`
+  printed the counts above, so no file they read at the pin holds anything the
+  scan now refuses.
+- `soundness/planted/run.sh` with the two new patches named: the baseline's
+  338 registered tests passed, then 2 of 2 patches were killed (Ran: the
+  invariant's registered tests; Failed: those the patch fails).
+
+| Patch | Invariant | Result | Ran | Failed | Expected failure |
+|---|---|---|---:|---:|---|
+| `da-003-custody-walk-hashes-a-big-endian-id.patch` | DA-003 | KILLED | 26 | 1 | `beacon::das::tests::custody_matches_the_pinned_ethlib_vectors` |
+| `peer-002-eth2-entry-skips-blob-parameter-forks.patch` | PEER-002 | KILLED | 16 | 1 | `beacon::fork_schedule::tests::enr_fork_entries_match_the_pinned_ethlib_vectors` |
+
+- Lean 4.36.0 compiles each of these with a `sorry` in it, and the scan as it
+  was before reported none: `def t : {x : Int //-1 < x} := by sorry`,
+  `theorem t : 1 = 2 := /-/-/ sorry`, `#[5][0]'"' + " + sorry + "".length`
+  (given a `Coe` from `String` to the bound's proof) and `theorem t : 1 = 2 :=
+  by iterate 0x1sorry`.
+- Both scans were compared with Lean 4.36.0's own lexer (`tokenFn`,
+  `whitespace`, `finishCommentBlock` and `interpolatedStrFn`, with the tokens
+  of `Lean` and `Std`) on 150,000 texts put together at random from operators,
+  delimiters and these words. Of those, Lean read 74,027. The scans agreed
+  with each other on all 74,027 and refused 19,188 of them; the remaining
+  54,839 were compared against Lean, with 0 misreads: on each the scans blanked
+  exactly Lean's comments and literals, and they found the forbidden word in
+  each of the 6,774 that hold one. The comparison is not in the repository.
+
+On the clean commit `3e87e60bc820435648262bd30ce833056fe62da3`, the same change
+on `61feea24` with 35 invariants and 291 patches:
+
+- `ETHLIB_ROOT=<EthLib at 762332b7> ./soundness/verify.sh --structural` exited
+  0: 9 of 9 gates passed, none skipped or not run, with the same test,
+  reference, vector and fingerprint counts. The roadmap matches 35 invariants
+  and the milestone tables 14, 8 and 13 enforced ones.
+- The five EthLib vector tests pass, mainnet preset, and so do the 11 tests of
+  the vectors' parser and the 13 others of `beacon::light_client`, which #1161
+  changes.
+- The two patches were not run again: #1161 changes no file that `PEER-002` or
+  `DA-003` covers.
+
+For the refusals added after that commit (a doc comment that starts with a
+comment marker, `#exit`, an interpolating form after a number's point,
+`ofReduceBool`, `ofReduceNat` and `trustCompiler`, and every forbidden word in
+the files the script reads):
+
+- `cargo test --manifest-path soundness/Cargo.toml` passed 45 of 45 tests (37
+  unit, 8 drift guard), and `test_check_ethlib_diff.py` 89 of 89. Against
+  EthLib at `762332b7`, `check-ethlib` and `check_ethlib_diff.py` printed the
+  counts above.
+- Lean 4.35.0 compiles `/-- -- /-`, `-/`, `theorem t : 1 = 2 := sorry` and
+  `-- -/`, each on its own line, with the `sorry`, and so it does with `/-!`
+  or with the `-- /-` on the next line; so do 4.31.0 and 4.32.2. Lean 4.36.0,
+  EthLib's version, reads all of it as one comment, as the scans do, so there
+  the refusal closes no gap.
+- Lean 4.36.0 exits 0 on a file whose text after an `#exit` is no Lean at all,
+  so a reference could have named a declaration there. It refuses
+  `1.s!"{x}"` and `1.dbg_trace "{x}"`, as 4.31.0, 4.32.2 and 4.35.0 do.
+
+For the refusal of an exponent right after a number's point, added next, with
+#878 below it:
+
+- `cargo test --manifest-path soundness/Cargo.toml` passed 46 of 46 tests (38
+  unit, 8 drift guard), and `test_check_ethlib_diff.py` 90 of 90. With the new
+  check disabled, in the crate and then in the script, the new test alone
+  fails. Against EthLib at `762332b7`, `check-ethlib` and
+  `check_ethlib_diff.py` printed the counts above.
+- Lean 4.36.0 exits 0 on `def x : Float := 1.e5axiom bad : 1 = 2`, and with
+  `1.E5`, `1.e5_0`, `1_0.e5` or `0.e5` for the number, and the scan as it was
+  before reported none of them. It compiles the `sorry` in
+  `1.e5s!"{(sorry : Nat)}"` where a macro takes two terms in a row, and refuses
+  it as an argument, which needs a space before it. It refuses `1.e_5axiom`
+  and `1.axiom`, and reads `0x1.e5axiom`, `1.5.e5axiom` and `a.2.e5axiom` as
+  fields.
+- Both scans were compared with Lean 4.36.0's own lexer (`whitespace` and
+  `tokenFn`, with the tokens of `Lean`) on `sorry` and `axiom` after every text
+  of one to five of the characters `01xboeE._+-!`, 542,904 texts. The scans
+  agreed with each other on all of them, and refused the text or found the word
+  in each of the 133,098 where Lean reads it as a token. The scan as it was
+  before missed 160, all with an exponent right after a number's point. The
+  comparison is not in the repository.
+
+For the refusal of a name right after a `#`, added last, on `44fe639b`:
+
+- `cargo test --manifest-path soundness/Cargo.toml` passed 47 of 47 tests (39
+  unit, 8 drift guard), and `test_check_ethlib_diff.py` 91 of 91. With the new
+  check disabled, or without its exception for `#v[`, in the crate and then in
+  the script, the new test alone fails. Against EthLib at `762332b7`,
+  `check-ethlib` and `check_ethlib_diff.py` printed the counts above, and no
+  file of the 30 and 14 they read is refused.
+- Lean 4.36.0 exits 0 on `#eval1.e5axiom bad : 1 = 2`,
+  `#eval1axiom bad : 1 = 2`, `#whereaxiom bad : 1 = 2` and
+  `#versionaxiom bad : 1 = 2`, and the scan as it was before reported none of
+  them. Of the 503 tokens of `Lean` and `Lake`, only those that start with `#`
+  end in a name after a character no name holds.
+- Both scans were compared with Lean 4.36.0's own lexer (`whitespace` and
+  `tokenFn`, and `hexnumFn` after a `#`) on `sorry` and `axiom` after each of
+  the 503 tokens, with 5 texts before and 17 between, and after a `#` and every
+  text of one to four of the characters `evab10x_.[`, 107,514 texts. The scans agreed
+  with each other on all of them, and refused the text or found the word in each
+  of the 43,830 where Lean reads it as a token, not counting texts that open a
+  doc comment, whose body the comparison does not read as one. The scan as it
+  was before missed 2,806, all with a name after a `#`. The comparison is not in
+  the repository.
+
+On `33c93fdc`, with 62 invariants, 572 registered tests and 445 patches, on
+macOS, on a clean tree that differs from the tree
+`7adf079789ffa652607569a74d0510357fab8c7d` in this file alone:
+
+- 65 of 65 `soundness/` tests passed (57 unit, 8 drift guard, which finds each
+  of the 445 patches registered once and applying), and 91 of 91 in
+  `test_check_ethlib_diff.py`. `soundness/` fmt and clippy, lockfile parity
+  (`soundness/` shares 14 crates with the root, `fuzz/` 641), the feature
+  graph, roadmap sync (62 invariants), changelog sync (17, 10 and 35 enforced
+  invariants) and the spec refs (35 `spec-ref:` annotations resolve in
+  consensus-specs v1.7.3) pass.
+- Against EthLib at `762332b7`, `check-ethlib` checked 75 references (48
+  definitions, 27 theorems) of 17 invariants in 32 files, and
+  `check_ethlib_diff.py` 127 vectors, with 38 of 38 fingerprints and 15 of 15
+  constants matched and 32 custody vectors replayed.
+- The five EthLib vector tests pass, and the update ranking one under the
+  minimal preset too. So do the 245 registered tests of `ethlambda-p2p` and the
+  84 of `ethlambda-state-transition`, by exact name, and every other test of
+  those two libraries that is not ignored: 1,063 and 951 in all.
+- With the two patches planted for the vector tests applied together by hand,
+  `custody_matches_the_pinned_ethlib_vectors` and
+  `enr_fork_entries_match_the_pinned_ethlib_vectors` fail, and the three other
+  vector tests pass. With both taken out again, all five pass.
+- Of `make lint`, its three checks that are not clippy passes were run, and
+  clippy on those two crates alone. The registered tests of the other crates,
+  the fuzz corpus replay and `planted/run.sh` were not run.
+
+### Remaining limitations
+
+- The vectors' EthLib side is a transliteration, not a Lean evaluation. Its
+  fingerprints and constant checks fail when EthLib changes what it was
+  written from, and the anchor replay ties its custody functions to EthLib's
+  own vectors; the ranking and fork-entry rules have no such anchor and rest
+  on the transliteration being read right.
+- The update ranking vectors start at what the ranking reads of an update
+  (`RankedFacts`), not at an update: `RankedFacts::of` is outside them. The
+  `nfd` vectors compare which epoch's digest is named, not the digest bytes.
+- `check-ethlib` and the script read Lean as text, by EthLib's layout (each
+  command starting its own line, and for the script a declaration ending at
+  the next command in column 0 outside its brackets), not by elaborating it:
+  they say nothing about what Lean's kernel accepts, and `check-ethlib` scans
+  the referenced files, not what they import, for `sorry` and `axiom`. A
+  `set_option`, `open` or other prefix split over lines before its `in` is
+  not followed as one. Only `s!`, `m!` and `f!` strings are read as
+  interpolated; the other forms Lean 4.36 defines one for, and escaped
+  identifiers, refuse the file rather than being parsed, so a file that
+  starts using one fails the checks until the scan learns it. A form defined
+  outside Lean 4.36's own sources (a `syntax` or `macro` taking
+  `interpolatedStr`, in the file itself or in a library it imports, such as
+  Mathlib or Batteries) is not known to the scan: its string is read as a
+  plain one. Nor is a token declared there that holds a `"` or ends in a
+  letter: after `infixl " →r " => f`, the `sorry` of `→rsorry` is not found.
+  Nor is syntax declared there that takes a `hexnum`, whose digits have no
+  `0x`, not glued to a `#`: after `syntax "t " hexnum term : term`, Lean 4.36.0
+  reads `t ab12sorry` as `t`, `ab12` and `sorry`, and the scan as `t` and
+  `ab12sorry`. Lean's own syntax takes one only in a `grind` anchor, glued to
+  its `#`, which refuses the file.
+- The scan refuses more than Lean does: `x--y`, `(/- c -/ x)`, `('a')`, `1e5`,
+  `1.e5`, `a.1.e5`, `0#w`, every `#` command (`#eval 1`, `#check x`), a doc
+  comment that starts with a row of dashes
+  (`/------ a ------/`) and a variable named `stop` or `native` refuse a file,
+  though none of them leaves anything unproved.
+- A `partial def` refuses nothing. Lean checks no termination for it and keeps
+  its value opaque, so nothing false follows from it, but no theorem can rest
+  on what it computes. No referenced file declares one at the pin.
+- `check-ethlib` reads the checkout only on Unix, where `openat` and
+  `O_NOFOLLOW` let it refuse a symbolic link; on any other target it reads no
+  file.
+- `--allow-commit-mismatch` needs the pinned commit's objects in the
+  checkout, since every file is compared with its blob there.
+
 ## S2 — refused branches, gossip bounds, restart repair and corrupt rows
 
 `FC-003`, `FC-004`, `FC-005`, `GOSSIP-002`, `DA-005`, `STORE-004` and `STORE-005`
@@ -91,7 +573,7 @@ At `9db0e05d` (tree `e8c4624e`):
   Its test needs the `rocksdb` feature, which this runner does not build with, so
   it is run by `make test-node` and not registered here.
 - `./soundness/verify.sh --full` has not been recorded with all 62 in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ## S2 — envelopes, lagging heads, block answers and nodes without an engine
 
@@ -242,7 +724,7 @@ invariants` and `S2 invariants` tables below.
   `ethlambda-rpc`, `ethlambda-blockchain`, `ethlambda-engine`,
   `ethlambda-types` and `ethlambda` passes too.
 - `./soundness/verify.sh --full` has not been recorded with all 62 in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ### Remaining limitations
 
@@ -290,7 +772,7 @@ all of them: 39 enforced invariants, 14 in S0, 9 in S1 and 16 in S2.
   invariants, and the changelog's tables match the 14, 9 and 16 of S0, S1 and
   S2.
 - `./soundness/verify.sh --full` has not been recorded with all 39 in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ## S1 — combined column requests
 
@@ -608,7 +1090,7 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 - The v1.7.1 beacon spec vectors with enforcement on: 7,928 mainnet and 54,238
   minimal cases passed, 0 failed.
 - `./soundness/verify.sh --full` has not been recorded with `FC-001` in the
-  registry; the last full run is the one at `1b39b5cf` below.
+  registry; the last full run is the one at `197fd187` above.
 
 ### Remaining limitations
 
@@ -643,8 +1125,8 @@ S0 network and Beacon API bounds, S2 light client and rewards".
   `# Expect:` line names, and so does each of the 5 rewritten ones.
 - The `soundness/` tests pass, 13 of 13: every one of the 277 planted patches
   is registered once and still applies.
-- `./soundness/verify.sh --full` has not been recorded with `NET-005` in the
-  registry; the last full run is the one at `1b39b5cf` below.
+- `./soundness/verify.sh --full` with `NET-005` in the registry is the run at
+  `197fd187` above.
 
 ### Remaining limitations
 

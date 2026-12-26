@@ -31,8 +31,9 @@ beacon-spec-tests = []
 # state with a real validator registry), and
 # `beacon::helpers::participation_reference` to the fuzz harness's
 # differential target, which must build without debug assertions too
-# (`cargo fuzz build -O`). Never enabled outside `[dev-dependencies]` and
-# `fuzz/`.
+# (`cargo fuzz build -O`), and `beacon::ethlib_vectors`, the pinned EthLib
+# vectors, to `ethlambda-p2p`'s tests. Never enabled outside
+# `[dev-dependencies]` and `fuzz/`.
 test-utils = []
 
 [dependencies]

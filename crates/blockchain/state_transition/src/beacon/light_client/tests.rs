@@ -1205,3 +1205,111 @@ fn an_empty_header_stays_empty_in_every_schema() {
         assert!(upgraded.is_empty(), "{later}");
     }
 }
+
+/// The update rankings `soundness/ethlib_vectors.txt` pins with EthLib's
+/// `isBetterUpdate` answer, under this process's preset: the ranking answers
+/// each the same. A vector gives what the ranking reads of each update
+/// ([`RankedFacts`]), so the comparison starts there, not at the update. The
+/// file has to hold vectors for both presets; this run checks its own
+/// preset's, and a run under the other preset (`preset-minimal`) the rest.
+#[test]
+fn update_ranking_matches_the_pinned_ethlib_vectors() {
+    use crate::beacon::ethlib_vectors::{Vector, vectors};
+
+    let facts = |vector: &Vector, side: &str| {
+        let fields: Vec<&str> = vector.get(side).split('/').collect();
+        let [participants, sync, finality, attested, finalized, signature] = fields[..] else {
+            panic!("line {}: `{side}` is not six fields", vector.line);
+        };
+        let number = |text: &str| text.parse::<u64>().expect("a u64");
+        RankedFacts {
+            participants: number(participants),
+            committee_size: preset::sync_committee_size() as u64,
+            has_next_sync_committee: sync == "true",
+            has_finality: finality == "true",
+            attested_slot: number(attested),
+            finalized_slot: number(finalized),
+            signature_slot: number(signature),
+        }
+    };
+    let preset = preset::Preset::active().name();
+    let all = vectors("update_ranking");
+    for name in ["mainnet", "minimal"] {
+        assert!(
+            all.iter().any(|vector| vector.get("preset") == name),
+            "no {name} vector"
+        );
+    }
+    let mut checked = 0;
+    for vector in all {
+        if vector.get("preset") != preset {
+            continue;
+        }
+        let (new, old) = (facts(&vector, "new"), facts(&vector, "old"));
+        assert_eq!(
+            is_better(&new, &old),
+            vector.bool("better"),
+            "line {}: {new:?} against {old:?}",
+            vector.line
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no {preset} vector");
+}
+
+/// The generalized indices `soundness/ethlib_vectors.txt` pins with EthLib's
+/// (`finalizedRootGindex` and its two siblings, for each light client fork,
+/// and the execution branch's constants): this crate uses the same. Every
+/// light client fork and every constant has exactly one vector.
+#[test]
+fn gindices_match_the_pinned_ethlib_vectors() {
+    use crate::beacon::ethlib_vectors::{GINDEX_NAMES, LIGHT_CLIENT_FORKS, vectors};
+
+    let mut forks: Vec<&str> = vectors("state_gindices")
+        .iter()
+        .map(|vector| vector.get("fork"))
+        .collect();
+    forks.sort_unstable();
+    let mut expected = LIGHT_CLIENT_FORKS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        forks, expected,
+        "one state_gindices vector per light client fork"
+    );
+    let mut names: Vec<&str> = vectors("gindex_constant")
+        .iter()
+        .map(|vector| vector.get("name"))
+        .collect();
+    names.sort_unstable();
+    let mut expected = GINDEX_NAMES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(names, expected, "one gindex_constant vector per constant");
+    for vector in vectors("state_gindices") {
+        let fork = ForkName::parse(vector.get("fork")).expect("a fork name");
+        let gindices = StateGindices::of(fork);
+        assert_eq!(
+            (
+                gindices.finalized_root,
+                gindices.current_sync_committee,
+                gindices.next_sync_committee
+            ),
+            (
+                vector.u64("finalized_root"),
+                vector.u64("current_sync_committee"),
+                vector.u64("next_sync_committee")
+            ),
+            "line {}: {fork}",
+            vector.line
+        );
+    }
+    for vector in vectors("gindex_constant") {
+        let value = match vector.get("name") {
+            "EXECUTION_PAYLOAD_GINDEX" => EXECUTION_PAYLOAD_GINDEX,
+            "EXECUTION_BLOCK_HASH_GINDEX" => EXECUTION_BLOCK_HASH_GINDEX,
+            "EXECUTION_BLOCK_HASH_GINDEX_DENEB" => EXECUTION_BLOCK_HASH_GINDEX_DENEB,
+            "EXECUTION_BLOCK_HASH_GINDEX_GLOAS" => EXECUTION_BLOCK_HASH_GINDEX_GLOAS,
+            other => panic!("line {}: no constant {other}", vector.line),
+        };
+        assert_eq!(value, vector.u64("value"), "line {}", vector.line);
+    }
+}
