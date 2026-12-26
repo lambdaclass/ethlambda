@@ -34,6 +34,7 @@ pub(crate) mod debug;
 pub(crate) mod envelopes;
 pub(crate) mod events;
 pub(crate) mod genesis;
+pub(crate) mod gloas_builder;
 pub(crate) mod gloas_proposal;
 pub(crate) mod gloas_states;
 pub(crate) mod graffiti;

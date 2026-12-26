@@ -44,6 +44,10 @@
 //!   [`MAX_ERROR_BODY_BYTES`] and reported in at most
 //!   [`MAX_DIAGNOSTIC_CHARS`] characters. Neither the auth data nor the URL
 //!   is logged or echoed.
+//!
+//! The "where" half ([`builder_endpoint`], [`BuilderEgress`],
+//! [`BuilderClients`]) also guards the other calls a request's builder URL
+//! triggers, bid requests and signed blocks (`gloas_builder`).
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -231,9 +235,9 @@ where
         .map_err(|_| std::io::Error::other("the lookup did not run to its end"))?
 }
 
-/// Where and how this endpoint may connect: whether private addresses are
-/// allowed (`--allow-private-builder-urls`), how host names are resolved, and
-/// the time limits.
+/// Where and how requests to a caller's builder URLs may connect: whether
+/// private addresses are allowed (`--allow-private-builder-urls`), how host
+/// names are resolved, and the time limits.
 ///
 /// Layered by `start_beacon_rpc_server`. A router built without one (a
 /// test's) gets [`BuilderEgress::default`], which refuses private addresses.
@@ -576,30 +580,37 @@ enum AuthorityHost {
 
 /// Which builder an entry goes to: what one HTTP client serves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Authority {
+pub(super) struct Authority {
     scheme: String,
     host: AuthorityHost,
     port: u16,
 }
 
-/// Where one entry is submitted, once its URL passed every check.
+/// Where one request goes, once the builder's URL passed every check.
 #[derive(Debug)]
-struct Target {
-    endpoint: Url,
-    authority: Authority,
+pub(super) struct Target {
+    pub(super) endpoint: Url,
+    pub(super) authority: Authority,
 }
 
 /// The `submitBuilderPreferences` URL of `entry`'s builder, or why the entry
 /// cannot be submitted. Neither the URL nor the auth data appear in the
 /// reason.
 fn target_of(entry: &BuilderPreferencesEntry) -> Result<Target, Cow<'static, str>> {
-    if entry.url.is_empty() {
-        return Err("url is empty".into());
-    }
     if entry.auth.message.data.is_empty() {
         return Err("auth.message.data is empty, which no builder accepts".into());
     }
-    let text = std::str::from_utf8(&entry.url).map_err(|_| "url is not UTF-8")?;
+    let pubkey = format!("0x{}", hex::encode(entry.proposer_pubkey.0));
+    builder_endpoint(&entry.url, &["builder_preferences", &pubkey])
+}
+
+/// `url`'s builder API endpoint `/eth/v1/builder/{path}`, or why no request
+/// may go there. The URL does not appear in the reason.
+pub(super) fn builder_endpoint(url: &[u8], path: &[&str]) -> Result<Target, Cow<'static, str>> {
+    if url.is_empty() {
+        return Err("url is empty".into());
+    }
+    let text = std::str::from_utf8(url).map_err(|_| "url is not UTF-8")?;
     let url = Url::parse(text).map_err(|_| "url is not a valid absolute URL")?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
@@ -617,13 +628,13 @@ fn target_of(entry: &BuilderPreferencesEntry) -> Result<Target, Cow<'static, str
     };
     let port = url.port_or_known_default().ok_or("url has no port")?;
 
-    let pubkey = format!("0x{}", hex::encode(entry.proposer_pubkey.0));
     let mut endpoint = url.clone();
     endpoint
         .path_segments_mut()
         .map_err(|_| "url cannot carry a path")?
         .pop_if_empty()
-        .extend(["eth", "v1", "builder", "builder_preferences", &pubkey]);
+        .extend(["eth", "v1", "builder"])
+        .extend(path);
     Ok(Target {
         endpoint,
         authority: Authority {
@@ -650,9 +661,10 @@ fn host_of(host: &str) -> AuthorityHost {
     }
 }
 
-/// One batch's HTTP client per builder, each built once, on first use: its
-/// host resolved and checked by [`check_addresses`], then the client pinned
-/// to the addresses that passed ([`client_for`]). Every other entry for the
+/// One batch's (or one block production's) HTTP client per builder, each built
+/// once, on first use: its host resolved and checked by [`check_addresses`],
+/// then the client pinned to the addresses that passed ([`client_for`]). Every
+/// other entry for the
 /// same builder shares it, rather than building a client of its own. A
 /// failure is kept too, so a builder whose name does not resolve is not
 /// asked about again for every entry.
@@ -660,7 +672,7 @@ fn host_of(host: &str) -> AuthorityHost {
 /// Lives no longer than its batch: at most one entry per distinct builder in
 /// it, and its clients, which keep no idle connection, are dropped with it.
 #[derive(Default)]
-struct BuilderClients(Mutex<HashMap<Authority, Arc<OnceCell<ClientOf>>>>);
+pub(super) struct BuilderClients(Mutex<HashMap<Authority, Arc<OnceCell<ClientOf>>>>);
 
 /// The addresses a builder may be connected to (empty for an IP literal,
 /// which is connected to as it is), or why it may not be.
@@ -673,7 +685,7 @@ impl BuilderClients {
     /// `authority`'s client. The first entry for a builder does the lookup
     /// and builds the client, and the others for it wait on that one;
     /// entries for other builders do not.
-    async fn of(&self, egress: &BuilderEgress, authority: &Authority) -> ClientOf {
+    pub(super) async fn of(&self, egress: &BuilderEgress, authority: &Authority) -> ClientOf {
         let cell = {
             let mut cells = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             cells.entry(authority.clone()).or_default().clone()
@@ -812,17 +824,22 @@ async fn submit(
     if status == reqwest::StatusCode::ACCEPTED {
         return Ok(());
     }
+    Err(refusal(response).await)
+}
+
+/// What a builder's answer other than success says, with its status.
+pub(super) async fn refusal(response: reqwest::Response) -> Cow<'static, str> {
+    let status = response.status().as_u16();
     let detail = diagnostic(response).await;
-    let message = if detail.is_empty() {
-        format!("the builder answered {}", status.as_u16())
+    if detail.is_empty() {
+        format!("the builder answered {status}").into()
     } else {
-        format!("the builder answered {}: {detail}", status.as_u16())
-    };
-    Err(message.into())
+        format!("the builder answered {status}: {detail}").into()
+    }
 }
 
 /// A failed request's reason, without the URL `reqwest` would print.
-fn transport_failure(err: &reqwest::Error) -> Cow<'static, str> {
+pub(super) fn transport_failure(err: &reqwest::Error) -> Cow<'static, str> {
     if err.is_timeout() {
         "the builder did not answer in time".into()
     } else if err.is_connect() {

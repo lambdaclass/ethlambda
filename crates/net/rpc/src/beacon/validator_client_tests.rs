@@ -316,7 +316,7 @@ async fn the_validator_clients_builder_config_is_what_the_node_decodes() {
     assert_eq!(decoded.builder_boost_factor, 100);
     assert_eq!(decoded.builders.to_vec(), builders);
     assert_eq!(
-        crate::beacon::builder_config::usable_entries(&decoded, slot),
+        crate::beacon::builder_config::usable_entries(&decoded, slot).count(),
         2
     );
     assert_eq!(
@@ -1116,7 +1116,10 @@ struct Proposal {
 async fn the_validator_client_can_propose_through_this_node() {
     let p = produce_for_proposer(0).await;
     let body = p.produced.into_signed_ssz(p.signature);
-    p.client.publish_block(ForkName::Fulu, &body).await.unwrap();
+    p.client
+        .publish_block(ForkName::Fulu, &body, None)
+        .await
+        .unwrap();
     assert_eq!(p.network.blocks.lock().unwrap().len(), 1);
     assert!(p.network.sidecars.lock().unwrap().is_empty());
 }
@@ -1215,7 +1218,7 @@ async fn the_validator_client_can_propose_through_blobber() {
 
     let body = produced.into_signed_ssz(p.signature);
     through_blobber
-        .publish_block(ForkName::Fulu, &body)
+        .publish_block(ForkName::Fulu, &body, None)
         .await
         .unwrap();
     assert_eq!(p.network.blocks.lock().unwrap().len(), 1);
@@ -1309,7 +1312,10 @@ async fn the_validator_client_can_propose_a_blob_block_through_this_node() {
     let p = produce_for_proposer(2).await;
     assert_eq!(p.produced.blob_count(), 2);
     let body = p.produced.into_signed_ssz(p.signature);
-    p.client.publish_block(ForkName::Fulu, &body).await.unwrap();
+    p.client
+        .publish_block(ForkName::Fulu, &body, None)
+        .await
+        .unwrap();
     assert_eq!(p.network.blocks.lock().unwrap().len(), 1);
     let sidecars = p.network.sidecars.lock().unwrap();
     assert_eq!(sidecars.len(), preset::NUMBER_OF_COLUMNS);
@@ -1324,7 +1330,7 @@ async fn the_validator_client_can_propose_a_blob_block_through_this_node() {
 
 /// Publishes `body` and asserts a 400 with nothing handed to the network.
 async fn assert_publish_refused(p: &Proposal, body: &[u8]) {
-    let result = p.client.publish_block(ForkName::Fulu, body).await;
+    let result = p.client.publish_block(ForkName::Fulu, body, None).await;
     assert!(
         matches!(result, Err(Error::BeaconNodeStatus { status: 400, .. })),
         "{result:?}"
@@ -1692,7 +1698,10 @@ async fn the_validator_client_can_serve_on_the_sync_committee() {
         compute_signing_root(produced.block_root(), block_domain),
     );
     let body = produced.into_signed_ssz(signature);
-    client.publish_block(ForkName::Fulu, &body).await.unwrap();
+    client
+        .publish_block(ForkName::Fulu, &body, None)
+        .await
+        .unwrap();
 
     let blocks = network.blocks.lock().unwrap().clone();
     let SignedBeaconBlock::Fulu(signed) = &blocks[0] else {
@@ -2523,7 +2532,7 @@ mod builder_flow {
         let full = h.sign(full).await;
         let err = h
             .client
-            .publish_block(ForkName::Fulu, &full)
+            .publish_block(ForkName::Fulu, &full, None)
             .await
             .expect_err("the slot is claimed by the blinded block");
         assert!(

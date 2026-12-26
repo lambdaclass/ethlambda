@@ -214,7 +214,6 @@ For full CLI flags (`node`, `beacon`, `validator`, `slashing-protection`, `volun
 
 **Known boundaries & current limitations:**
 - **Slashing protection history:** `ethlambda validator` stores EIP-3076 minimal watermarks rather than full signing history ([`docs/spec_deviations.md`](./docs/spec_deviations.md#the-validator-client-keeps-eip-3076s-minimal-watermarks-not-full-history)).
-- **Gloas builder bids:** Bids arrive over p2p gossip and API only — no external HTTP Builder API is queried for Gloas bids ([`docs/spec_deviations.md`](./docs/spec_deviations.md#builder-bids-gossip-and-api-only-no-builder-api)).
 - **Lean spec-test targets:** The four Lean consensus fixture targets are currently disabled (`test = false`) while upstream `leanSpec` fixtures fail to decode ([`docs/development.md`](./docs/development.md)).
 - **Era replay limits:** Phase0 epoch reward processing is quadratic in validator count (Mainnet era 290 is excluded from CI; Altair onward is unaffected), and Sepolia's pre-spec-fix Gloas boundary (`1379+1380` chained) does not replay together ([`docs/era_replay.md`](./docs/era_replay.md#known-limits)).
 - **Planned soundness milestones:** Lean-chain invariants, TLA+ trace-refinement models (S3), and PR CI gating + scheduled soak burn-in (S4) are planned, not yet enforced ([`soundness/ROADMAP.md`](./soundness/ROADMAP.md)).

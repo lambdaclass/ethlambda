@@ -51,7 +51,7 @@ mod tests;
 
 pub use error::BuilderError;
 
-const JSON_CONTENT_TYPE: &str = "application/json";
+pub(super) const JSON_CONTENT_TYPE: &str = "application/json";
 
 /// The most a builder answer may hold. A fulu bid at its list limits is
 /// under 2 MiB in SSZ and about twice that in JSON.
@@ -63,7 +63,7 @@ const MAX_ERROR_TEXT: usize = 1024;
 
 /// `getHeader`'s `Accept` while the URL still takes SSZ: SSZ preferred and
 /// JSON acceptable, so a JSON-only builder answers instead of refusing.
-const ACCEPT_SSZ_FIRST: &str = "application/octet-stream;q=1.0,application/json;q=0.9";
+pub(super) const ACCEPT_SSZ_FIRST: &str = "application/octet-stream;q=1.0,application/json;q=0.9";
 
 /// builder-specs gives `registerValidator` no deadline. Ten seconds covers a
 /// batch of a few thousand registrations.
@@ -501,7 +501,7 @@ struct Data {
     data: SignedBuilderBid,
 }
 
-fn is_ssz(headers: &HeaderMap) -> bool {
+pub(super) fn is_ssz(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -525,7 +525,7 @@ async fn submission_result(response: reqwest::Response) -> Result<(), BuilderErr
     }
 }
 
-fn unix_millis() -> u128 {
+pub(super) fn unix_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis())

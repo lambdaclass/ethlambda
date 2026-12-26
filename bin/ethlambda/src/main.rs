@@ -510,8 +510,8 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     };
     if allow_private_builder_urls {
         warn!(
-            "--allow-private-builder-urls: builder_preferences may forward to loopback, private \
-             and link-local addresses; meant for devnets only"
+            "--allow-private-builder-urls: builder URLs in Beacon API requests may lead to \
+             loopback, private and link-local addresses; meant for devnets only"
         );
     }
     let builder_fallback = match &network {
@@ -521,6 +521,12 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             skips_per_epoch: mainnet.builder_fallback_skips_per_epoch,
             epochs_since_finalization: mainnet.builder_fallback_epochs_since_finalization,
         },
+    };
+    let builder_bid_timeout = match &network {
+        Network::Lean(_) => ethlambda_rpc::DEFAULT_BID_TIMEOUT,
+        Network::Mainnet { mainnet, .. } => {
+            std::time::Duration::from_millis(mainnet.builder_bid_timeout)
+        }
     };
     // A one-off probe, for the log only: nothing waits on it or reads its
     // answer, and every later call to the builder is tried on its own.
@@ -1026,6 +1032,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     identity: rpc_identity,
                     builder,
                     builder_fallback,
+                    builder_bid_timeout,
                     allow_private_builder_urls,
                 },
                 local_peer_id,
