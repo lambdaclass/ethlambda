@@ -12626,6 +12626,45 @@ mod tests {
         );
     }
 
+    /// Time the whole block filter, including the child index, over a chain
+    /// with a one-block side branch every 32 slots. Setup is outside the timer.
+    #[test]
+    #[ignore = "benchmark"]
+    fn filtered_block_tree_timing() {
+        use std::time::Instant;
+
+        let config = Config::active();
+        for depth in [64, 1_024, 14_400] {
+            let mut rng = TestRng(811);
+            let mut tip = rng.root();
+            let mut store = store_anchored_at(tip);
+            let mut index = HashMap::new();
+            index.insert(tip, (0, Root::ZERO));
+            for slot in 1..=depth {
+                if slot % 32 == 0 {
+                    index.insert(rng.root(), (slot, tip));
+                }
+                let parent = tip;
+                tip = rng.root();
+                index.insert(tip, (slot, parent));
+            }
+            // Past every leaf's epoch, so the vote reads no block state.
+            store
+                .set_time_ms((depth + 2 * preset::slots_per_epoch()) * config.slot_duration_ms)
+                .unwrap();
+            let run = || get_filtered_block_tree(&store, &index, &config).unwrap();
+            assert_eq!(run().len(), index.len());
+            let mut samples = [std::time::Duration::ZERO; 21];
+            for sample in &mut samples {
+                let start = Instant::now();
+                std::hint::black_box(run());
+                *sample = start.elapsed();
+            }
+            samples.sort_unstable();
+            eprintln!("depth {depth}, median {:?}", samples[samples.len() / 2]);
+        }
+    }
+
     /// The specification's `filter_block_tree`, recursing once per child and
     /// finding a block's children by scanning every block in the store. The
     /// node's version walks an explicit stack and looks the children up in a
