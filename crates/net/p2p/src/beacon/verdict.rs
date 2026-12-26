@@ -53,7 +53,7 @@ use tracing::{debug, error, warn};
 
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
 use crate::beacon::sync_committee::{scheduled_contribution_id, scheduled_message_id};
-use crate::beacon::{column_checks, deferred_columns, topics};
+use crate::beacon::{column_checks, deferred_columns, partial_columns, topics};
 use crate::gossipsub::operation_kind;
 use crate::swarm_adapter::OwedRelay;
 use crate::{P2PServer, metrics, p2p_protocol};
@@ -787,7 +787,17 @@ pub(crate) fn settle_message(
         return Outcome::Accept;
     }
     match settle_in_sync_pool(server, message_id, outcome, object) {
-        None => settle(server, outcome, object),
+        None => {
+            let outcome = settle(server, outcome, object);
+            // Gossipsub relays the accepted message, but to no peer that
+            // takes partial ones.
+            if outcome == Outcome::Accept
+                && let Validated::Column(sidecar) = object
+            {
+                partial_columns::on_full_columns(server, std::slice::from_ref(&**sidecar));
+            }
+            outcome
+        }
         Some(GossipSettlement::Claimed) => {
             object.record_seen(server);
             Outcome::Accept
@@ -868,10 +878,14 @@ impl Handler<GossipVerdict> for P2PServer {
             == Outcome::Ignore(IgnoreReason::PayloadEnvelopeUnseen))
         .then(|| msg.object.voted_block_root())
         .flatten();
+        let block_to_open = partial_columns::block_to_open(self, msg.outcome, &msg.object);
         match receive_verdict(self, msg) {
             AfterVerdict::Done => {}
             AfterVerdict::ScheduleSweep => schedule_parked_vote_sweep(ctx),
             AfterVerdict::Recheck(vote) => spawn_rechecks(self, ctx, vec![*vote]),
+        }
+        if let Some((root, block)) = block_to_open {
+            partial_columns::open_fulu_block(ctx, root, block);
         }
         if let Some(block_root) = unverified_payload {
             crate::req_resp::fetch_envelope_for_payload_vote(self, block_root).await;

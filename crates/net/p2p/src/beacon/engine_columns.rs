@@ -3,7 +3,10 @@
 //! `SidecarOrigin::ExecutionLayer`, or rebuilt from half of a block's columns
 //! by a supernode, handed over with `SidecarOrigin::Reconstruction`. Both are
 //! exposed "as if received over the network", so both take the path below;
-//! only their counters and log lines differ ([`BuiltHere`]).
+//! only their counters and log lines differ ([`BuiltHere`]). So does a column
+//! put together from partial messages (`beacon::partial_columns`), whose cells
+//! were verified one message at a time: the fulu spec has it forwarded whole to
+//! the peers that do not support those.
 //!
 //! The fulu p2p spec says a client that takes blobs from its local execution
 //! layer MUST behave as if the sidecar had arrived by gossip. In particular it
@@ -49,7 +52,7 @@ use libp2p::gossipsub::{IdentTopic, MessageId};
 use lru::LruCache;
 use tracing::{error, info, warn};
 
-use crate::beacon::topics as beacon_topics;
+use crate::beacon::{partial_columns, topics as beacon_topics};
 use crate::gossipsub::compress_message;
 use crate::{P2PServer, metrics, published_message_id};
 
@@ -88,6 +91,9 @@ pub(crate) enum BuiltHere {
     ExecutionLayer,
     /// Rebuilt from at least half of the block's stored columns.
     Reconstruction,
+    /// Put together from the cells of partial messages
+    /// ([`crate::beacon::partial_columns`]).
+    PartialMessages,
 }
 
 impl BuiltHere {
@@ -95,6 +101,7 @@ impl BuiltHere {
         match self {
             Self::ExecutionLayer => metrics::inc_data_columns_from_execution_layer(result, count),
             Self::Reconstruction => metrics::inc_data_columns_from_reconstruction(result, count),
+            Self::PartialMessages => metrics::inc_data_columns_from_partial_messages(result, count),
         }
     }
 
@@ -102,6 +109,7 @@ impl BuiltHere {
         match self {
             Self::ExecutionLayer => "Execution-layer",
             Self::Reconstruction => "Reconstructed",
+            Self::PartialMessages => "Partial-message",
         }
     }
 }
@@ -189,6 +197,8 @@ pub(crate) fn publish_and_forward(
         forwarded.push(sidecar);
     }
     let unpublished = forwarded.len() as u64 - published - already_seen;
+    // Those already seen too: their cells may be another block's news.
+    partial_columns::on_full_columns(server, &forwarded);
 
     if let Some((slot, block_root)) = batch_header {
         if missing_digest {

@@ -393,6 +393,17 @@ pub(crate) struct MainnetOptions {
     #[arg(long, conflicts_with = "custody_group_count")]
     pub(crate) supernode: bool,
 
+    /// Exchange the cells of data columns in partial messages, gossipsub's
+    /// Partial Message Extension, with the peers that support it.
+    ///
+    /// Only the cells one side asks for go over the wire, so a column whose
+    /// cells are partly here already costs only the missing ones. Peers
+    /// without the extension are unaffected either way: they are sent whole
+    /// sidecars, as they are with this off. Lighthouse's
+    /// `--enable-partial-columns`, which also defaults to on.
+    #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
+    pub(crate) partial_data_columns: bool,
+
     /// How far behind the wall clock a block must be before it may be imported
     /// optimistically on age alone.
     ///

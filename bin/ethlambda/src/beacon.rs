@@ -407,6 +407,7 @@ pub fn wire_params(
             custody_since_slot: custody.since_slot,
             attached_validators,
             attestation_subnets,
+            partial_columns: true,
         },
         fork_id,
         next_fork_digest,

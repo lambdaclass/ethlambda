@@ -1780,6 +1780,73 @@ not hold is left out. The range floor is the anchor, raised by the custody
 record and by retention pruning (see
 [data_storage.md](./data_storage.md#datacolumns)).
 
+### Partial data columns
+
+Two peers that both support gossipsub's Partial Message Extension (v1.3)
+exchange the *cells* of a column, on the same `data_column_sidecar_{subnet}`
+topics as the whole sidecars: each says which cells it holds and which it
+wants, and sends only the ones the other asked for. A column most of whose
+cells are here already then costs only the missing ones. The wire format is
+`{fulu,gloas}/partial-columns/p2p-interface.md`, the rules are in
+`state_transition::beacon::gossip::partial_column`, and
+`p2p/src/beacon/partial_columns.rs` does the rest. On by default;
+`--partial-data-columns false` turns it off, which a peer sees as a node
+without the extension. Lighthouse supports it, and has it on by default too.
+
+**Negotiation.** `libp2p-gossipsub` offers `/meshsub/1.3.0` beside the older
+versions, and a subscription to a topic says whether the node takes partial
+messages on it. This node enables them on every column topic of a digest, not
+only the custodied ones, since a proposer publishes all 128. That must happen
+before the topic is joined: at startup, and in `transition::apply` for a digest
+joined ahead of its fork.
+
+**Groups.** All messages about one block share a group id: a version byte, then
+the block root (fulu, version 0) or the block root and slot (gloas, version 1).
+The topic names the column. A version the topic's fork does not use is ignored.
+
+**Open blocks.** The last 4 blocks (`OPEN_BLOCKS`) are kept *open*: their
+commitments, and the cells held of each column. Opening a block publishes, per
+custodied column, what is held and a request for the rest.
+
+- *Fulu* cells need the block's `PartialDataColumnHeader` (its commitments,
+  signed header and inclusion proof). A block opens once such a header is
+  validated: one a peer pushed, or one built from an accepted gossip block, a
+  whole sidecar or this node's own block. The header goes once to each peer not
+  known to have it, on its own, whichever column it is sent on. Cells
+  for a block whose header is unknown are ignored (`header_unseen`).
+- *Gloas* takes the commitments from the block's bid, so a block opens when it
+  imports (`on_block_ready`), if at most 2 slots behind the clock. A message
+  that arrives sooner is parked, the last one per peer and column, 128 in all,
+  and read again then.
+
+**Cells.** A message is bounded in size before it is decoded
+(`max_partial_data_column_sidecar_size`). Cells already held, or being verified
+in another peer's message, are dropped, as every mesh peer answers the same
+request. The rest go through one KZG batch on the blocking pool: 16 messages at
+once, and 512 running or waiting, past which a message is ignored
+(`overloaded`). Verified cells are merged and published again for peers still
+without them. A column they complete becomes a whole sidecar and takes the path
+of a column built here
+(`engine_columns::publish_and_forward`): recorded as seen, published whole
+for the peers without the extension, and forwarded to the chain actor.
+
+**Whole columns go out in parts too.** Gossipsub sends no whole message, and no
+`IHAVE`, to a peer that asked for partial ones on the topic. So everything that
+publishes or relays a whole column (a gossip `Accept`, the execution client's
+and reconstruction's columns, this node's own blocks and envelopes) also calls
+`partial_columns::on_full_columns`. **A new way to publish a whole sidecar must
+call it as well**, or those peers never hear of the column from this node.
+
+**Not done.** `engine_getBlobsV3` and `V4`, which answer with the blobs the
+execution client does have, are not used: a partial answer would fill in cells
+here and leave only the rest to ask peers for. See
+[beacon_engine.md](./beacon_engine.md). Departures from the specification are in
+[spec_deviations.md](./spec_deviations.md#partial-data-columns).
+
+Verdicts count under `kind="partial_data_column_sidecar"` in the gossip
+validation metrics, and completed columns in
+`ethlambda_data_columns_from_partial_messages_total{result}`.
+
 ### What is not wired yet
 
 Serving both protocols is live, off the checkpoint-anchored store, and so is

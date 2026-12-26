@@ -19,9 +19,9 @@
 //! Osaka's `engine_getPayloadV5`) is in [`building`], for the Beacon API's
 //! block production. `engine_getBlobsV2` is called for held fulu blocks, to
 //! rebuild data columns from the execution client's blob pool. `V3` is not:
-//! it answers partially, a column needs one cell from every blob, and without
-//! partial-column assembly a partial blob set yields no complete column. One
-//! method family a full client would have is deliberately absent:
+//! it answers partially, a column needs one cell from every blob, and nothing
+//! yet hands the cells of a partial blob set to p2p's partial column exchange.
+//! One method family a full client would have is deliberately absent:
 //! `engine_getPayloadBodies*`, because nothing consumes them.
 
 pub mod auth;

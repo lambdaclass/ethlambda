@@ -476,7 +476,9 @@ own section. These are ethlambda-specific, not part of the leanMetrics spec.
 `kind` is the topic kind, with every `data_column_sidecar_{subnet}` sharing the
 label `data_column_sidecar`, every `beacon_attestation_{subnet_id}` sharing
 `beacon_attestation` and every `sync_committee_{subnet_id}` sharing
-`sync_committee`. The gloas topics `execution_payload`,
+`sync_committee`. Partial messages on the column topics are labelled
+`partial_data_column_sidecar`; one that carries only metadata is not counted.
+The gloas topics `execution_payload`,
 `payload_attestation_message`, `execution_payload_bid` and
 `proposer_preferences` are labelled by their own name. `queue` means
 IGNORE to gossipsub while the chain actor still receives the object and parks
@@ -573,7 +575,9 @@ keys is validated the first time it is seen, so a burst of them gets a small
 pool of its own rather than the attestation pool's permits.
 `sync_validation_permits` (sync committee messages and contributions) is a
 fifth, and `column_check_permits` bounds the checks on fetched columns and
-envelopes, which await a permit instead of failing. A permit exhausted on a
+envelopes, which await a permit instead of failing. So do partial column
+messages, on a pool of their own (`pool="partial_column"`), up to 512 of them;
+the next is `overloaded`. A permit exhausted on a
 gossip pool shows up as `outcome="ignore",reason="overloaded"` on
 `lean_beacon_gossip_validation_total` and, per pool, on
 `lean_beacon_validation_permit_exhausted_total` below.
@@ -586,7 +590,7 @@ ethlambda-specific, not part of the leanMetrics spec.
 
 | Name | Type | Usage | Sample collection event | Labels | Buckets |
 |------|------|-------|-------------------------|--------|---------|
-| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck | |
+| `lean_beacon_validation_permits_in_use` | Gauge | Permits held per pool: blocking tasks queued or running | A permit is acquired / released | pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck,partial_column | |
 | `lean_beacon_validation_permit_exhausted_total` | Counter | Objects reported `Ignore(Overloaded)` because their pool had no free permit | On each failed `try_acquire` | pool=gossip,attestation,attester_slashing,builder,sync | |
 | `lean_beacon_validation_queue_seconds` | Histogram | Time from `spawn_blocking` being called to the closure starting (tokio blocking-pool queueing) | When the closure starts | kind | 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4 |
 | `lean_beacon_validation_run_seconds` | Histogram | Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under `beacon_attestation_recheck` or `beacon_aggregate_and_proof_recheck` | When the closure ends (panic included) | kind | same as above |
@@ -864,6 +868,7 @@ spec.
 | `lean_data_column_reconstruction_seconds` | Histogram | Time to read a block's stored columns, rebuild the missing ones and check them | On each reconstruction that ran | | 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8 |
 | `lean_reconstructed_columns_refused_total` | Counter | Rebuilt data columns the chain checks refused, so neither published nor stored | On each rebuilt column refused; one stored meanwhile is not counted | reason=kzg,... (the refusing rule's label) | |
 | `lean_data_columns_from_reconstruction_total` | Counter | Rebuilt data column sidecars of a block above the finalized checkpoint, by what p2p did with them | On each hand-over, once per result, incremented by the column count | result=published,no_digest,already_seen,not_custody | |
+| `ethlambda_data_columns_from_partial_messages_total` | Counter | Data column sidecars completed from the cells of partial messages, by what p2p did with them | On each column completed | result=published,no_digest,already_seen,not_custody | |
 
 `lean_engine_get_blobs_total` and its siblings cover the execution-client path
 (`docs/beacon_engine.md`, "Blobs from the execution client"). A high `miss`

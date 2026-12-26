@@ -1642,6 +1642,7 @@ mod tests {
             custody_since_slot: 0,
             attached_validators: Default::default(),
             attestation_subnets: Vec::new(),
+            partial_columns: true,
         }));
         let filter = crate::subscription_filter::Allowlist::for_wire(&wire);
         let built = crate::build_swarm(crate::SwarmConfig {
