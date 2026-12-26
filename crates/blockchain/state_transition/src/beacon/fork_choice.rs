@@ -2135,6 +2135,7 @@ pub fn filter_block_tree(
     }
 
     let mut path = vec![enter(index, children_of, block_root)?];
+    let mut shared = None;
     loop {
         let top = path
             .last_mut()
@@ -2142,7 +2143,9 @@ pub fn filter_block_tree(
         // A block with children is viable if any child branch contains the
         // expected finalized/justified checkpoints; a leaf, if its own do.
         let viable = if top.children.is_empty() {
-            is_viable_leaf(store, index, top.root, config)?
+            is_viable_leaf(store, index, top.root, config, |epoch| {
+                checkpoint_on_path(index, epoch, &path, |frame| frame.root, &mut shared)
+            })?
         } else if let Some(&child) = top.children.get(top.next_child) {
             top.next_child += 1;
             path.push(enter(index, children_of, child)?);
@@ -2164,6 +2167,33 @@ pub fn filter_block_tree(
     }
 }
 
+/// The checkpoint is the last block at or before the epoch boundary.
+/// If the justified block is already at or past it, all leaves share the
+/// same ancestor. Cache that walk only for this traversal. Otherwise the
+/// answer is on the current path, whose slots are nondecreasing (a payload
+/// node repeats its block's slot and root). Both walks enter indexed roots.
+fn checkpoint_on_path<T>(
+    index: &HashMap<Root, (Slot, Root)>,
+    epoch: Epoch,
+    path: &[T],
+    root: impl Fn(&T) -> Root,
+    shared: &mut Option<Root>,
+) -> Result<Root> {
+    if let Some(ancestor) = *shared {
+        return Ok(ancestor);
+    }
+    let boundary = compute_start_slot_at_epoch(epoch);
+    let base = root(&path[0]);
+    if index[&base].0 >= boundary {
+        let ancestor = get_ancestor(index, base, boundary)?;
+        *shared = Some(ancestor);
+        return Ok(ancestor);
+    }
+    // The base precedes the boundary, so at least one frame qualifies.
+    let end = path.partition_point(|frame| index[&root(frame)].0 <= boundary);
+    Ok(root(&path[end - 1]))
+}
+
 /// Whether the leaf `block_root` is viable: its voting source is the store's
 /// justified checkpoint or recent enough, and it descends from the store's
 /// finalized checkpoint. The leaf case of [`filter_block_tree`].
@@ -2172,6 +2202,7 @@ fn is_viable_leaf(
     index: &HashMap<Root, (Slot, Root)>,
     block_root: Root,
     config: &Config,
+    checkpoint_block: impl FnOnce(Epoch) -> Result<Root>,
 ) -> Result<bool> {
     let current_epoch = get_current_store_epoch(store, config);
     let voting_source = get_voting_source(store, index, block_root, config)?;
@@ -2184,8 +2215,7 @@ fn is_viable_leaf(
         || voting_source.epoch.saturating_add(2) >= current_epoch;
 
     let finalized_checkpoint = store.beacon_finalized_checkpoint();
-    let finalized_checkpoint_block =
-        get_checkpoint_block(index, block_root, finalized_checkpoint.epoch)?;
+    let finalized_checkpoint_block = checkpoint_block(finalized_checkpoint.epoch)?;
 
     let correct_finalized = finalized_checkpoint.epoch == constants::GENESIS_EPOCH
         || finalized_checkpoint.root == finalized_checkpoint_block;
@@ -2228,13 +2258,15 @@ pub fn get_filtered_block_tree(
 ///
 /// `children` supplies [`get_node_children`]'s answer (the head walk answers
 /// it from the payload links, the spec-literal reference by decoding), and
-/// `leaf_viable` the leaf rule, [`is_viable_leaf`]. Iterative for the reason
+/// [`is_viable_leaf`] applies the leaf rule. Iterative for the reason
 /// [`filter_block_tree`] is: the path is as long as the chain below the
 /// justified block.
 fn filter_node_tree_with(
     base: ForkChoiceNode,
     mut children: impl FnMut(ForkChoiceNode) -> Result<Vec<ForkChoiceNode>>,
-    mut leaf_viable: impl FnMut(Root) -> Result<bool>,
+    store: &Store,
+    index: &HashMap<Root, (Slot, Root)>,
+    config: &Config,
 ) -> Result<HashSet<ForkChoiceNode>> {
     /// A node on the path from `base` to the node in hand: its children, which
     /// of them is next, and whether any visited so far is viable.
@@ -2254,6 +2286,7 @@ fn filter_node_tree_with(
     }];
     // The leaf rule reads only the root, and a block's EMPTY and FULL
     // variants can both be leaves.
+    let mut shared = None;
     let mut leaf_verdicts: HashMap<Root, bool> = HashMap::new();
     loop {
         let top = path
@@ -2264,7 +2297,15 @@ fn filter_node_tree_with(
             match leaf_verdicts.get(&root) {
                 Some(&verdict) => verdict,
                 None => {
-                    let verdict = leaf_viable(root)?;
+                    let verdict = is_viable_leaf(store, index, root, config, |epoch| {
+                        checkpoint_on_path(
+                            index,
+                            epoch,
+                            &path,
+                            |frame| frame.node.root,
+                            &mut shared,
+                        )
+                    })?;
                     leaf_verdicts.insert(root, verdict);
                     verdict
                 }
@@ -2318,7 +2359,9 @@ pub fn get_filtered_node_tree(
             payload_status: PayloadStatus::Pending,
         },
         |node| get_node_children(store, index, node),
-        |root| is_viable_leaf(store, index, root, config),
+        store,
+        index,
+        config,
     )
 }
 
@@ -3030,7 +3073,9 @@ fn walk_head(
     let viable = filter_node_tree_with(
         head,
         |node| walk_children(tree, &children_of, node),
-        |root| is_viable_leaf(store, index, root, config),
+        store,
+        index,
+        config,
     )?;
     if viable.is_empty() {
         return head_without_viable_nodes(tree, justified_root);
@@ -7774,10 +7819,8 @@ mod tests {
     /// block for, so the finalized block itself sits at the slot before. Once
     /// finalization advances (a real `update_checkpoints` call, which prunes
     /// `LiveChain` as a side effect), the leaf check's (`is_viable_leaf`)
-    /// `get_checkpoint_block(index, ..., 1)` must still resolve to that block
-    /// rather than fail: `on_block` and `get_head` both call it on every
-    /// leaf, and either one erroring here is `get_head` freezing on a live
-    /// follower.
+    /// finalized ancestor must still resolve to that block. Otherwise a
+    /// live follower cannot compute its head.
     ///
     /// Reproduces the bug this fixes: pruning to the epoch's start slot
     /// instead of the finalized block's own slot (the one before it) would
@@ -12626,6 +12669,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_skipped_finalized_boundary_is_branch_specific() {
+        let config = Config::active();
+        let boundary = compute_start_slot_at_epoch(1);
+        let base = Root::repeat_byte(1);
+        let skipped = Root::repeat_byte(2);
+        let competing = Root::repeat_byte(3);
+        let mut store = store_anchored_at(base);
+        // One branch skips the boundary, the other builds exactly on it.
+        for (root, slot, parent) in [
+            (base, boundary - 1, Root::ZERO),
+            (skipped, boundary + 1, base),
+            (competing, boundary, base),
+        ] {
+            store
+                .insert_signed_block(root, fulu_block(slot, parent))
+                .unwrap();
+        }
+        let checkpoint = Checkpoint {
+            epoch: 1,
+            root: base,
+        };
+        update_checkpoints(&mut store, checkpoint, checkpoint);
+        store
+            .set_time_ms(2 * boundary * config.slot_duration_ms)
+            .unwrap();
+        let index = store.block_index();
+        assert!(index.contains_key(&competing));
+
+        let blocks = get_filtered_block_tree(&store, &index, &config).unwrap();
+        assert_eq!(
+            blocks.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([base, skipped])
+        );
+        let nodes = get_filtered_node_tree(&store, &index, &config).unwrap();
+        assert_eq!(
+            nodes
+                .into_iter()
+                .map(|node| node.root)
+                .collect::<HashSet<_>>(),
+            HashSet::from([base, skipped])
+        );
+    }
+
     /// Time the whole block filter, including the child index, over a chain
     /// with a one-block side branch every 32 slots. Setup is outside the timer.
     #[test]
@@ -12690,7 +12777,9 @@ mod tests {
             .map(|(&root, _)| root)
             .collect();
         let viable = if children.is_empty() {
-            is_viable_leaf(store, index, block_root, config)?
+            is_viable_leaf(store, index, block_root, config, |epoch| {
+                get_checkpoint_block(index, block_root, epoch)
+            })?
         } else {
             let mut any_viable = false;
             for child in children {
