@@ -6,11 +6,11 @@
 //! builds and signs them. Each has the SSZ form the specification gives and
 //! the JSON form with quoted integers and hex byte strings.
 //!
-//! Only the top-level `min_bid` and `builder_boost_factor` are used today: they
-//! govern the bids this node sees over p2p. The `builders` entries (bid
-//! requests to a builder's URL, each with the proposer's signed
-//! `BuilderRequestAuth`) are decoded and left alone: this node does not yet ask
-//! builders for bids over HTTP (`docs/spec_deviations.md`).
+//! The top-level `min_bid` and `builder_boost_factor` govern the bids this node
+//! sees over p2p. Each `builders` entry is a bid request to its `url`
+//! (`gloas_builder`), and governs the bid that request returns.
+
+use std::collections::HashSet;
 
 use axum::http::HeaderMap;
 
@@ -28,14 +28,24 @@ pub(crate) fn is_usable_for(entry: &BuilderEntry, slot: u64) -> bool {
     !entry.url.is_empty() && !entry.auth.message.data.is_empty() && entry.auth.message.slot == slot
 }
 
-/// How many of `config`'s entries a builder request could be made for at
-/// `slot`.
-pub(crate) fn usable_entries(config: &BuilderConfig, slot: u64) -> usize {
+/// The entries of `config` to request a bid from at `slot`, each with its
+/// position in the list.
+///
+/// beacon-APIs allows no two entries with the same `url` and `auth.data`, and
+/// one request per entry, so a repeated pair is asked once, as its first entry.
+pub(crate) fn usable_entries(
+    config: &BuilderConfig,
+    slot: u64,
+) -> impl Iterator<Item = (usize, &BuilderEntry)> {
+    let mut seen = HashSet::new();
     config
         .builders
         .iter()
-        .filter(|entry| is_usable_for(entry, slot))
-        .count()
+        .enumerate()
+        .filter(move |(_, entry)| {
+            is_usable_for(entry, slot)
+                && seen.insert((entry.url.to_vec(), entry.auth.message.data.to_vec()))
+        })
 }
 
 /// Decodes the request body as a `BuilderConfig`, by its `Content-Type` as
@@ -154,9 +164,23 @@ mod tests {
         let json = serde_json::to_vec(&original).unwrap();
         let decoded = decode_builder_config(&HeaderMap::new(), &json).unwrap();
         assert_eq!(decoded, original);
-        assert_eq!(usable_entries(&decoded, slot), 1);
+        let usable: Vec<usize> = usable_entries(&decoded, slot).map(|(i, _)| i).collect();
+        assert_eq!(usable, [3]);
         let ssz = decode_builder_config(&ssz_headers(), &original.to_ssz()).unwrap();
         assert_eq!(ssz, original);
+    }
+
+    /// One URL may be asked with several auth data, but a repeated pair once.
+    #[test]
+    fn a_repeated_url_and_auth_data_is_asked_once() {
+        let config = config(vec![
+            entry("https://b.example", b"one", 9),
+            entry("https://b.example", b"two", 9),
+            entry("https://b.example", b"one", 9),
+            entry("https://c.example", b"one", 9),
+        ]);
+        let asked: Vec<usize> = usable_entries(&config, 9).map(|(i, _)| i).collect();
+        assert_eq!(asked, [0, 1, 3]);
     }
 
     #[test]

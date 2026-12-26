@@ -2902,3 +2902,7 @@ async fn accepted_preferences_are_announced() {
         serde_json::to_value(&signed).unwrap()
     );
 }
+
+/// The bids `produceBlockV4` asks the request's builders for.
+#[path = "gloas_builder_tests.rs"]
+mod gloas_builder_tests;

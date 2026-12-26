@@ -192,6 +192,8 @@ struct SignedBlock {
     /// signed into its body (gloas only).
     payload: Option<GloasPayload>,
     builder_index: Option<u64>,
+    /// See [`ProducedBlock::builder_url`](crate::beacon_node::block_contents::ProducedBlock::builder_url).
+    builder_url: Option<String>,
     body: Vec<u8>,
 }
 
@@ -936,6 +938,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         let payload = produced.take_gloas_payload();
         let builder_index = produced.builder_index();
         let producer = produced.producer;
+        let builder_url = produced.builder_url.take();
         Ok(SignedBlock {
             pubkey,
             fork,
@@ -944,6 +947,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             producer,
             payload,
             builder_index,
+            builder_url,
             body: produced.into_signed_ssz(signature),
         })
     }
@@ -979,10 +983,11 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             producer,
             payload,
             builder_index,
+            builder_url,
             body,
             ..
         } = signed;
-        let publish = self.publish(fork, &body, slot, validator);
+        let publish = self.publish(fork, &body, builder_url.as_deref(), slot, validator);
         let published = before(deadline, slot, publish).await.inspect_err(|err| {
             // Cut while the request was in flight: the node may still import
             // the block, so it is checked like one that is out. A refusal is
@@ -1230,10 +1235,14 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         &self,
         fork: ForkName,
         body: &[u8],
+        builder_url: Option<&str>,
         slot: Slot,
         validator: u64,
     ) -> Result<Published> {
-        let published = self.beacon_node.publish_block(fork, body).await?;
+        let published = self
+            .beacon_node
+            .publish_block(fork, body, builder_url)
+            .await?;
         match published {
             Published::Imported => {
                 info!(%slot, validator, bytes = body.len(), "Block published");
@@ -1918,6 +1927,7 @@ mod tests {
                 block: BlindedBeaconBlock::from(empty_block_for(slot(), 7)),
             },
             producer: Default::default(),
+            builder_url: None,
         };
         assert!(!ProposalService::<MockBeaconNode>::compares_fee_recipient(
             &blinded
@@ -2915,6 +2925,29 @@ mod gloas_tests {
         assert_eq!(node.published_blocks().len(), 1);
         assert!(node.published_envelopes().is_empty());
         assert!(node.envelope_requests().is_empty());
+    }
+
+    /// The builder a node names with a block goes back with it, so whichever
+    /// node publishes the block can hand it over. A block that names none is
+    /// published without one.
+    #[tokio::test]
+    async fn the_builder_a_block_names_is_sent_back_with_it() {
+        let url = "https://builder.example.com";
+        for (node, expected) in [
+            (
+                MockBeaconNode::new().with_builder_url(url),
+                Some(url.to_string()),
+            ),
+            (MockBeaconNode::new(), None),
+        ] {
+            let (store, pubkey) = store();
+            let node = Arc::new(node.with_gloas_block(slot(), 7, 3, false));
+            service(node.clone())
+                .propose(slot(), &duty(&pubkey), &store)
+                .await
+                .expect("proposes");
+            assert_eq!(node.published_builder_urls(), vec![expected]);
+        }
     }
 
     /// An envelope for another block must never be signed. The block is out

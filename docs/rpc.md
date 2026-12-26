@@ -404,7 +404,7 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v1/validator/contribution_and_proofs` | *(status only)* | Validate, pool and gossip `SignedContributionAndProof`s |
 | `POST` | `/eth/v1/validator/sync_committee_subscriptions` | *(status only)* | Join sync committee subnets until an epoch |
 | `GET` | `/eth/v3/validator/blocks/{slot}` | SSZ or JSON | An unsigned fulu block built on the head, or, with `--builder`, the blinded block around a winning bid (`produceBlockV3`) |
-| `POST` | `/eth/v4/validator/blocks/{slot}` | SSZ or JSON | An unsigned gloas block: self-built, with its envelope and blobs when asked, or on a pooled builder bid (`produceBlockV4`) |
+| `POST` | `/eth/v4/validator/blocks/{slot}` | SSZ or JSON | An unsigned gloas block: self-built, with its envelope and blobs when asked, or on a builder's bid, pooled or requested (`produceBlockV4`) |
 | `GET` | `/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}` | SSZ or JSON | The unsigned envelope `produceBlockV4` built (gloas) |
 | `POST` | `/eth/v2/beacon/blocks` | *(status only)* | Gossip and import a signed fulu or gloas block (`publishBlockV2`; JSON or SSZ body) |
 | `POST` | `/eth/v2/beacon/blinded_blocks` | *(status only)* | Hand a signed fulu blinded block to the builder to reveal (`publishBlindedBlockV2`; JSON or SSZ body) |
@@ -773,7 +773,9 @@ the chain actor writes, so no request waits on the actor.
   slot, the parent must be held and pass the same finality check, the slot must be
   after the parent's, and the proposer and signature are checked against the
   parent's state advanced to the slot (all `400` otherwise), before the block is
-  gossiped and handed to the chain actor. This node publishes one block per
+  gossiped and handed to the chain actor. A gloas block sent with
+  `Eth-Builder-Url` then also goes to that builder
+  ([Requesting bids](#requesting-bids-from-builders)). This node publishes one block per
   slot: a block for a slot whose root differs from one published (or being
   published) through this endpoint or `blinded_blocks` is a `400`, since a
   validator that signed two would be slashed. The same block again is a retry
@@ -872,14 +874,12 @@ the chain actor writes, so no request waits on the actor.
 
 A gloas proposer signs two things on their own, the block and the envelope that
 reveals its payload, and this node serves both halves for a block it builds
-itself (`beacon/gloas_proposal.rs`: `produceBlockV4` and the envelope endpoints). It may instead build on a builder's bid it holds in the shared builder
-market (see [Builder market](#builder-market)); then the builder, not this node,
-reveals the payload. The builder-API path (a bid requested from a builder's URL
-through the `BuilderConfig`'s `builders` entries) is not implemented yet
-(tracked in issue #929): those entries are decoded and not consulted.
-`ethlambda validator` already sends them, each with the proposer's
-`SignedBuilderRequestAuth` for the slot, from the key's resolved builder
-configuration (see the keymanager's `builder_config` in [CLI](./cli.md)).
+itself (`beacon/gloas_proposal.rs`: `produceBlockV4` and the envelope
+endpoints). It may instead build on a builder's bid: one it holds in the shared
+builder market (see [Builder market](#builder-market)), or one it requests from
+the builders the validator client names (see
+[Requesting bids](#requesting-bids-from-builders)). Then the builder, not this
+node, reveals the payload.
 
 **`POST /eth/v4/validator/blocks/{slot}`** (`produceBlockV4`):
 
@@ -887,10 +887,10 @@ configuration (see the keymanager's `builder_config` in [CLI](./cli.md)).
 |---|---|
 | Query | `randao_reveal` (required), `include_payload` (required, `true` or `false`), `graffiti` (optional, 32-byte hex), `skip_randao_verification` (optional, a flag without a value: `randao_reveal` must then be the point at infinity, and is not verified; a value, or a real reveal with the flag, is a `400`) |
 | Request headers | `Eth-Consensus-Version` is optional, but when present must be `gloas`: another fork, or a value naming none, is a `400`. `Content-Type` is `application/json` (also the reading of none) or `application/octet-stream`, in any letter case; anything else is a `415`. `Accept: application/octet-stream` for SSZ, JSON otherwise |
-| Body | A `BuilderConfig`, JSON or SSZ: `min_bid` and `builder_boost_factor` (govern the bids seen over p2p) and `builders` (up to 64 entries, each with its `SignedBuilderRequestAuth`; decoded and not consulted, see above). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a `400` |
+| Body | A `BuilderConfig`, JSON or SSZ: `min_bid` and `builder_boost_factor` (govern the bids seen over p2p) and `builders` (up to 64 entries, each asked for a bid with its `SignedBuilderRequestAuth`; its own terms govern that bid, see below). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a `400` |
 | `200` SSZ | Self-built with `include_payload=true`: `BlockContents` (`block`, `execution_payload_envelope`, `kzg_proofs`, `blobs`). Otherwise, and for every bid-won block, the bare `gloas::BeaconBlock` |
 | `200` JSON | `{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}`, where `data` is the same container as the SSZ body |
-| Response headers | `Eth-Consensus-Version: gloas`, `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a bid's value times `10^9` when it won), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). No `Eth-Builder-Url`: that is for builder-API bids |
+| Response headers | `Eth-Consensus-Version: gloas`, `Eth-Execution-Payload-Included` (`true` or `false`; always `false` for a bid-won block), `Eth-Execution-Payload-Value` (wei, decimal; a winning bid's total, as counted below, times `10^9`), `Eth-Consensus-Block-Value` (always `0`: the comparison is of execution payload values only). `Eth-Builder-Url` when the winning bid was requested from a builder: that entry's `url` as it was sent. Absent for a self-built block and for a p2p bid |
 | `400` | A slot the schedule does not place at gloas or that has not started yet (more than 500 ms ahead of this node's clock, as for `produceBlockV3`), a missing or malformed query, a wrong `Eth-Consensus-Version`, a bad body, a slot not after the head block, or a `randao_reveal` that does not verify against the slot's proposer. The slot check precedes the execution-client check, so it is a `400` on any node |
 | `503` | The node is syncing (checked before the head is read), it has no execution client, whatever bids it holds (nothing has validated the chain it would propose on), the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on |
 
@@ -917,8 +917,9 @@ self-build bid read off the built payload. What was built is cached by `(slot,
 block root)`, for the current and previous slot only.
 
 **Choosing between the local payload and a bid.** The bids considered are the
-market's for `(slot, head root, parent payload hash)` with this build's
-`prev_randao`, packable into a block on the advanced state, paying the
+market's for `(slot, head root, parent payload hash)` and the ones the request's
+builders answered with, each with this build's parent payload and
+`prev_randao`, within the epoch's blob limit, packable into a block on the advanced state, paying the
 proposer's fee recipient, and at a gas limit compatible with the proposer's
 target (`is_gas_limit_target_compatible` from the parent payload's gas limit;
 consensus-specs #5916). Both values are the ones the local build uses: the
@@ -937,9 +938,22 @@ limit unknown: the payload may still be on the chain, so the market's entry is
 not used either. No external bid is taken then, and the local build goes ahead
 (a read error is logged as a warning). No bid is considered when no
 recipient is known for the proposer, or when the node does not know the parent
-payload's gas limit. The best bid is the highest
-whose `value + execution_payment` is at least the config's `min_bid`. It wins iff
-`builder_boost_factor * bid_gwei > floor(local_value_wei / 10^7)` (the
+payload's gas limit.
+
+A requested bid must also be signed by its builder (gossip has checked a pooled
+one's signature) and, when its entry lists `builder_pubkeys`, by one of those.
+A requested bid that breaks a rule is logged at `warn!` and counted in
+`lean_beacon_builder_bid_rejections_total`; it is never pooled or gossiped.
+
+Each bid competes under its own terms: its entry's `min_bid`,
+`builder_boost_factor` and `max_execution_payment` when it was requested, the
+config's top-level `min_bid` and `builder_boost_factor` when it was seen over
+p2p. Its total is `value + min(execution_payment, max_execution_payment)`,
+saturating at `2^64 - 1` (gossip takes no bid with an `execution_payment`). A bid
+whose total is below its `min_bid` is out. The best of the rest has the highest
+`builder_boost_factor * total`, then the highest total, then comes first:
+requested bids in the order of their entries, then pooled ones. It wins iff
+`builder_boost_factor * total > floor(local_value_wei / 10^7)` (the
 specification's weighting of the local value by 100, in integers), and the local
 payload wins a tie, so a factor of `0` prefers it and `2^64 - 1` prefers the bid.
 An engine that sets `shouldOverrideBuilder` keeps the local payload. Without a
@@ -949,6 +963,47 @@ weight. A bid-won block caches nothing, so the envelope `GET` below answers
 proposer-signed (self-build) envelope for it because the builder index differs
 from the bid's. The builder's own envelope goes through that endpoint as for any
 block.
+
+#### Requesting bids from builders
+
+`produceBlockV4` asks every usable entry of `builders` for a bid
+(`beacon/gloas_builder.rs`), all at once and beside the local build:
+builder-specs' `getExecutionPayloadBid`, `POST
+{url}/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey}`,
+with the entry's `auth` as the body, exactly as received, and
+`Eth-Consensus-Version: gloas`, `Date-Milliseconds` and `X-Timeout-Ms`. The bid
+is read as SSZ or JSON. No `--builder` is needed: that one is asked before gloas
+only.
+
+An entry is left out when its `auth` is empty or for another slot, or when an
+earlier entry has the same `url` and auth data. None is asked when no bid could
+be used (the proposer's fee recipient or the parent payload's gas limit is
+unknown) or when the circuit breaker trips (the `--builder-fallback-*` flags;
+counted in `lean_beacon_builder_fallback_total`). The breaker keeps out only
+requested bids: pooled ones still compete.
+
+A builder that refuses, fails, answers `204` (no bid) or does not answer in time
+costs the block nothing but its bid. A request gets `--builder-bid-timeout`
+(500 ms by default, builder-specs' `BUILDER_PROPOSAL_DELAY_TOLERANCE`), and
+resolving the builder's host name gets the same again, so the builders hold up a
+block by at most twice that. The URLs come from the request, so they are held to
+the same egress policy as [builder preferences](#builder-preferences)
+(`--allow-private-builder-urls` included), an answer may hold at most 512 KiB,
+and at most 256 bid requests are in flight across every production; an entry past
+that gives no bid. Neither URLs nor auth data are logged: an entry is named by
+its position.
+
+**Handing the block back.** A validator client returns `Eth-Builder-Url` with the
+signed block to `POST /eth/v2/beacon/blocks` (`ethlambda validator` does, to
+whichever node publishes the block). Once the block has passed every check of
+that endpoint and gone out to the network, this node also posts it as JSON to
+that builder's `/eth/v1/builder/beacon_blocks` (`submitSignedBeaconBlock`), so the
+builder need not wait for gossip to reveal the payload. This runs in the
+background within 5 s, at most 16 at once, under the same egress policy. It is
+best effort: a URL that cannot be used, or a builder that does not answer `202`,
+is logged at `warn!` and never changes the endpoint's answer, and the signed
+block is never replaced with a local one. The header is ignored on a self-built
+block and before gloas.
 
 **`GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}`**
 serves the cached unsigned envelope, for a client that asked for the block with

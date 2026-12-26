@@ -169,6 +169,8 @@ struct SszResponse {
     blinded: Option<bool>,
     /// `Eth-Execution-Payload-Included`, sent by `produceBlockV4` only.
     payload_included: Option<bool>,
+    /// `Eth-Builder-Url`, sent by `produceBlockV4` only.
+    builder_url: Option<String>,
     body: Vec<u8>,
 }
 
@@ -678,19 +680,21 @@ impl HttpBeaconNode {
         path: &str,
         fork: ForkName,
         body: &[u8],
+        builder_url: Option<&str>,
     ) -> (
         String,
         std::result::Result<reqwest::Response, reqwest::Error>,
     ) {
         let url = format!("{}{path}", self.base_url);
-        let sent = self
+        let mut request = self
             .client
             .post(&url)
             .header("Eth-Consensus-Version", fork.as_str())
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(body.to_vec())
-            .send()
-            .await;
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(builder_url) = builder_url {
+            request = request.header("Eth-Builder-Url", builder_url);
+        }
+        let sent = request.body(body.to_vec()).send().await;
         (url, sent)
     }
 
@@ -794,12 +798,14 @@ impl HttpBeaconNode {
         let blinded = Self::bool_header(header("eth-execution-payload-blinded"), "Blinded")?;
         let payload_included =
             Self::bool_header(header("eth-execution-payload-included"), "Included")?;
+        let builder_url = header("eth-builder-url");
 
         let body = Self::answer_bytes(url, response).await?;
         Ok(SszResponse {
             fork,
             blinded,
             payload_included,
+            builder_url,
             body,
         })
     }
@@ -1151,7 +1157,8 @@ impl HttpBeaconNode {
                     .to_string(),
             )
         })?;
-        let block = ProducedBlock::from_gloas_ssz(included, &response.body)?;
+        let mut block = ProducedBlock::from_gloas_ssz(included, &response.body)?;
+        block.builder_url = response.builder_url;
         // Enforced here rather than at the call site so failover works: see the
         // contract on `BeaconNodeApi::produce_block`.
         validate_produced_block(request, &block)?;
@@ -1514,9 +1521,14 @@ impl BeaconNodeApi for HttpBeaconNode {
 
     /// 202 is not an error and not a clean success, so it is neither mapped to
     /// `Err` nor flattened into `Ok(())`. See [`Published`].
-    async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
+    async fn publish_block(
+        &self,
+        fork: ForkName,
+        body: &[u8],
+        builder_url: Option<&str>,
+    ) -> Result<Published> {
         let (url, sent) = self
-            .post_ssz_body("/eth/v2/beacon/blocks", fork, body)
+            .post_ssz_body("/eth/v2/beacon/blocks", fork, body, builder_url)
             .await;
         let response = sent.map_err(|err| Error::BeaconNode {
             url: without_credentials(&url),
@@ -1566,7 +1578,7 @@ impl BeaconNodeApi for HttpBeaconNode {
         body: &[u8],
     ) -> Result<Published> {
         let (url, sent) = self
-            .post_ssz_body("/eth/v2/beacon/blinded_blocks", fork, body)
+            .post_ssz_body("/eth/v2/beacon/blinded_blocks", fork, body, None)
             .await;
         let response = sent.map_err(|err| {
             if err.is_connect() {
@@ -2398,6 +2410,39 @@ mod tests {
             let config = BuilderConfig::from_ssz_bytes(&seen[0].1).expect("an SSZ body");
             assert_eq!(config.builder_boost_factor, expected_factor);
             assert_eq!(config.min_bid, expected_min_bid);
+        }
+    }
+
+    /// `Eth-Builder-Url` is read off the produced block's answer and written
+    /// on the publish, each only when there is one.
+    #[tokio::test]
+    async fn the_builder_url_is_read_from_the_answer_and_sent_with_the_block() {
+        const URL: &str = "https://builder.example.com/path";
+        let block = crate::beacon_node::block_contents::empty_gloas_block_for(5, 7, 3);
+        for url in [Some(URL), None] {
+            let mut headers = vec![
+                ("content-type", "application/octet-stream"),
+                ("eth-consensus-version", "gloas"),
+                ("eth-execution-payload-included", "false"),
+            ];
+            headers.extend(url.map(|url| ("eth-builder-url", url)));
+            let served = serve(200, headers, block.to_ssz()).await;
+            let request = BlockRequest {
+                fork: ForkName::Gloas,
+                ..block_request(Some(100))
+            };
+
+            let produced = served.node.produce_block(&request).await.expect("produced");
+            assert_eq!(produced.builder_url.as_deref(), url);
+
+            served
+                .node
+                .publish_block(ForkName::Gloas, b"body", produced.builder_url.as_deref())
+                .await
+                .expect("published");
+            let seen = served.seen.lock().expect("lock");
+            let sent = seen[1].2.get("eth-builder-url");
+            assert_eq!(sent.map(|sent| sent.to_str().unwrap()), url);
         }
     }
 

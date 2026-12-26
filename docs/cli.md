@@ -132,10 +132,11 @@ from a normal build.
 | `--builder` | none | Base URL of a builder API endpoint, normally MEV-Boost (e.g. `http://127.0.0.1:18550`). Without it every block is built locally |
 | `--builder-header-timeout` | `1000` | Milliseconds block production waits for the builder's bid; also sent to the builder as `X-Timeout-Ms`. Requires `--builder` |
 | `--builder-follow-redirects` | off | Follow the builder's 307 and 308 redirects, up to ten per call, never from https to http. A 301, 302 or 303 is not followed even then, since following one resends a POST as a GET without its body. Off, every redirect fails the call with an error naming its target, so registrations and signed blocks go only where `--builder` points; on, so does any redirect it does not follow. Requires `--builder` |
-| `--builder-fallback-skips` | `3` | Build locally when more than this many consecutive slots right before the proposal had no block (the circuit breaker). Requires `--builder` |
-| `--builder-fallback-skips-per-epoch` | `8` | Build locally when more than this many of the slots in the epoch's worth before the proposal had no block. Requires `--builder` |
-| `--builder-fallback-epochs-since-finalization` | `3` | Build locally when the proposal is more than this many epochs past the finalized checkpoint. Requires `--builder` |
-| `--allow-private-builder-urls` | off | Let `POST /eth/v1/validator/builder_preferences` forward to builders whose addresses are not publicly routable: loopback, private (RFC 1918, IPv6 unique-local), link-local (where cloud metadata services sit), shared (CGNAT), documentation and other reserved ranges. Off, a builder URL resolving to any such address fails that entry, since the URLs come from the request and the node would otherwise open connections into its own network. For devnets whose builders sit on private addresses; warned of at startup. The other guards (http or https only, no credentials, query or fragment, no redirects or proxy, DNS pinned to the checked addresses, the time and size limits) hold either way. See [Builder preferences](./rpc.md#builder-preferences) |
+| `--builder-bid-timeout` | `500` | Milliseconds gloas block production waits for a bid from the builders the validator client's request names, all asked at once; also sent to them as `X-Timeout-Ms`. Resolving a builder's host name gets the same again. Needs no `--builder`. See [Requesting bids](./rpc.md#requesting-bids-from-builders) |
+| `--builder-fallback-skips` | `3` | Ask no builder for a bid when more than this many consecutive slots right before the proposal had no block (the circuit breaker). Holds for `--builder` and, from gloas, for the builders a validator client names |
+| `--builder-fallback-skips-per-epoch` | `8` | Ask no builder for a bid when more than this many of the slots in the epoch's worth before the proposal had no block. Holds for `--builder` and, from gloas, for the builders a validator client names |
+| `--builder-fallback-epochs-since-finalization` | `3` | Ask no builder for a bid when the proposal is more than this many epochs past the finalized checkpoint. Holds for `--builder` and, from gloas, for the builders a validator client names |
+| `--allow-private-builder-urls` | off | Let the builder URLs in Beacon API requests (`builder_preferences`, the `builders` of `produceBlockV4`, `Eth-Builder-Url` on a published block) lead to addresses that are not publicly routable: loopback, private (RFC 1918, IPv6 unique-local), link-local (where cloud metadata services sit), shared (CGNAT), documentation and other reserved ranges. Off, a builder URL resolving to any such address is not contacted, since the URLs come from the request and the node would otherwise open connections into its own network. For devnets whose builders sit on private addresses; warned of at startup. The other guards (http or https only, no credentials, query or fragment, no redirects or proxy, DNS pinned to the checked addresses, the time and size limits) hold either way. See [Builder preferences](./rpc.md#builder-preferences) |
 
 Accepted range is `CUSTODY_REQUIREMENT` to `NUMBER_OF_CUSTODY_GROUPS` (4 to
 128), enforced at parse time rather than clamped: serving a different set than
@@ -1568,8 +1569,8 @@ stray space in a definitions file does not end up inside every request URL.
 The signer is reached over HTTP or HTTPS. HTTPS is verified against the
 operating system's trust store plus the Mozilla root store bundled into the
 binary (`webpki-roots`), as is every HTTPS request ethlambda itself makes
-(checkpoint sync, the Engine API, a builder relay, the builders that builder
-preferences are forwarded to, the beacon node API, ClickHouse telemetry).
+(checkpoint sync, the Engine API, a builder relay, the builders a validator
+client names, the beacon node API, ClickHouse telemetry).
 A signer behind an internal CA is therefore reached once that CA is in the system store: on Debian or Ubuntu (the image included), a
 certificate under `/usr/local/share/ca-certificates/` and a run of
 `update-ca-certificates`. `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` (a
@@ -1795,8 +1796,11 @@ From gloas, each block request carries the key's resolved configuration in
 `produceBlockV4`'s `BuilderConfig`, every builder with the proposer's
 `BuilderRequestAuth` signed for the slot (see
 [Remote signing](#remote-signing-web3signer) for a key in a remote signer). An
-ethlambda beacon node does not ask builders for bids over HTTP yet, so today
-the top-level `min_bid` and `builder_boost_factor` are what take effect there.
+ethlambda beacon node asks each of them for a bid, under that entry's terms
+([Requesting bids](./rpc.md#requesting-bids-from-builders)); the top-level
+`min_bid` and `builder_boost_factor` govern p2p bids. When a requested bid wins,
+the node names its builder in `Eth-Builder-Url`, and this client sends that
+header back with the signed block so the node can hand the block to the builder.
 
 #### Default auth data
 

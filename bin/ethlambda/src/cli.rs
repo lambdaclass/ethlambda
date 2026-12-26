@@ -511,23 +511,37 @@ pub(crate) struct MainnetOptions {
     )]
     pub(crate) builder_header_timeout: u64,
 
-    /// Build locally, skipping the builder, after more than this many
-    /// consecutive empty slots right before the proposal (the circuit breaker).
-    #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.skips, requires = "builder")]
+    /// How long gloas block production waits for a bid from the builders the
+    /// validator client's request names, in milliseconds, all asked at once.
+    /// Also sent to them as `X-Timeout-Ms`. Needs no `--builder`, whose
+    /// builder is asked before gloas only.
+    #[arg(
+        long,
+        default_value_t = ethlambda_rpc::DEFAULT_BID_TIMEOUT.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub(crate) builder_bid_timeout: u64,
+
+    /// Ask no builder for a bid after more than this many consecutive empty
+    /// slots right before the proposal (the circuit breaker). Holds for
+    /// `--builder`'s builder and, on gloas, for those the validator client's
+    /// request names, which is why it needs no `--builder`.
+    #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.skips)]
     pub(crate) builder_fallback_skips: u64,
 
-    /// Build locally after more than this many empty slots in the epoch's
-    /// worth of slots before the proposal.
-    #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.skips_per_epoch, requires = "builder")]
+    /// The same after more than this many empty slots in the epoch's worth of
+    /// slots before the proposal.
+    #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.skips_per_epoch)]
     pub(crate) builder_fallback_skips_per_epoch: u64,
 
-    /// Build locally when the proposal is more than this many epochs past the
+    /// The same when the proposal is more than this many epochs past the
     /// finalized checkpoint.
-    #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.epochs_since_finalization, requires = "builder")]
+    #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.epochs_since_finalization)]
     pub(crate) builder_fallback_epochs_since_finalization: u64,
 
-    /// Let `POST /eth/v1/validator/builder_preferences` forward to builders
-    /// whose addresses are not publicly routable: loopback, private (RFC 1918,
+    /// Let the builder URLs in Beacon API requests (`builder_preferences`,
+    /// `produceBlockV4`'s builders, `Eth-Builder-Url` on a published block)
+    /// lead to addresses that are not publicly routable: loopback, private (RFC 1918,
     /// IPv6 unique-local), link-local (where cloud metadata services sit),
     /// shared (CGNAT), documentation and other reserved ranges.
     ///
@@ -1574,17 +1588,28 @@ mod tests {
         );
     }
 
+    /// On gloas the builders come from the validator client's requests, so
+    /// what bounds them needs no `--builder`.
     #[test]
-    fn each_fallback_flag_needs_a_builder() {
+    fn the_flags_gloas_shares_need_no_builder() {
         for flag in [
             "--builder-fallback-skips",
             "--builder-fallback-skips-per-epoch",
             "--builder-fallback-epochs-since-finalization",
+            "--builder-bid-timeout",
         ] {
             let mut args = beacon_args();
             args.extend([flag, "5"]);
-            try_parse_from(args).expect_err(flag);
+            parse_beacon(args);
         }
+    }
+
+    #[test]
+    fn the_bid_timeout_defaults_to_the_specifications_and_is_never_zero() {
+        assert_eq!(parse_beacon(beacon_args()).mainnet.builder_bid_timeout, 500);
+        let mut args = beacon_args();
+        args.extend(["--builder-bid-timeout", "0"]);
+        try_parse_from(args).expect_err("a zero timeout must not parse");
     }
 
     #[test]

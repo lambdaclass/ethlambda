@@ -77,6 +77,7 @@ use ethlambda_types::{
     },
     primitives::H256,
 };
+use futures_util::future::BoxFuture;
 use libssz::SszEncode as _;
 use libssz_derive::{SszDecode, SszEncode};
 use libssz_types::SszList;
@@ -95,6 +96,7 @@ use crate::beacon::builder_flow::{
     breaker,
     choice::{self, DEFAULT_BOOST_FACTOR, LocalOffer, Source},
 };
+use crate::beacon::gloas_builder::GloasBuilders;
 use crate::beacon::graffiti::{self, OwnVersion};
 use crate::beacon::publication::{
     BroadcastQuery, BroadcastValidation, block_imported, import_status, proposer_equivocates,
@@ -180,10 +182,16 @@ pub(crate) fn routes() -> Router<Store> {
 /// back) before anything expensive: the body is decoded, the parent's state
 /// loaded and advanced, and every check run on the blocking pool under one
 /// permit, which the work keeps until it returns even if the caller hangs up.
+///
+/// `Eth-Builder-Url` on a gloas block names the builder whose requested bid it
+/// commits to. Once the block has gone out it is handed to that builder too,
+/// in the background ([`GloasBuilders::handover`]).
+#[allow(clippy::too_many_arguments)]
 async fn post_block(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(published): Extension<PublishedProposals>,
+    builders: Option<Extension<GloasBuilders>>,
     admission: Option<Extension<RpcAdmission>>,
     query: Result<Query<BroadcastQuery>, QueryRejection>,
     headers: HeaderMap,
@@ -209,8 +217,17 @@ async fn post_block(
     };
     let admission = RpcAdmission::of(admission);
     if fork == Some(ForkName::Gloas) {
+        let builders = builders.map(|Extension(b)| b).unwrap_or_default();
+        let builder_url = headers.get("eth-builder-url").map(|url| (&builders, url));
         return post_gloas_block(
-            &store, &p2p, &published, &admission, encoding, body, validation,
+            &store,
+            &p2p,
+            &published,
+            &admission,
+            encoding,
+            body,
+            validation,
+            builder_url,
         )
         .await;
     }
@@ -242,7 +259,7 @@ async fn post_block(
         .into_iter()
         .map(containers::DataColumnSidecar::Fulu)
         .collect();
-    broadcast(&store, &p2p, claim, block, sidecars, validation).await
+    broadcast(&store, &p2p, claim, block, sidecars, validation, None).await
 }
 
 /// A fulu block's checks, on the blocking pool: the body decodes as
@@ -357,7 +374,8 @@ fn check_fulu_block(
 /// `claim` holds the slot for the block from before those last checks; it is
 /// committed once the network actor took the block, with no `.await` in
 /// between, and given back (dropped) on a refusal or a failed publish, so a
-/// block that never went out leaves the slot free for another.
+/// block that never went out leaves the slot free for another. `handover`
+/// runs in the background once the block is out, and never otherwise.
 async fn broadcast(
     store: &Store,
     p2p: &RpcToP2PRef,
@@ -365,6 +383,7 @@ async fn broadcast(
     block: containers::SignedBeaconBlock,
     sidecars: Vec<containers::DataColumnSidecar>,
     validation: BroadcastValidation,
+    handover: Option<BoxFuture<'static, ()>>,
 ) -> Response {
     let root = block.message_hash_tree_root();
     if validation >= BroadcastValidation::ConsensusAndEquivocation {
@@ -380,6 +399,9 @@ async fn broadcast(
         return ApiError::Internal("the network actor is not running").into_response();
     }
     claim.commit();
+    if let Some(handover) = handover {
+        tokio::spawn(handover);
+    }
     import_status(|| block_imported(store, root))
         .await
         .into_response()
@@ -425,6 +447,7 @@ fn passes_consensus(
 /// slot's, and the proposer's signature verifies against the parent's state
 /// advanced to the slot. Everything from the decode on runs on the blocking
 /// pool under the publish gate ([`check_gloas_block`]).
+#[allow(clippy::too_many_arguments)]
 async fn post_gloas_block(
     store: &Store,
     p2p: &RpcToP2PRef,
@@ -433,6 +456,7 @@ async fn post_gloas_block(
     encoding: BodyEncoding,
     body: Bytes,
     validation: BroadcastValidation,
+    builder_url: Option<(&GloasBuilders, &HeaderValue)>,
 ) -> Response {
     let checking = store.clone();
     let checked = admission
@@ -455,7 +479,8 @@ async fn post_gloas_block(
     // A gloas block carries no blobs of its own: its data columns travel with
     // the execution payload envelope, published separately, so there are no
     // sidecars to gossip with the block.
-    broadcast(store, p2p, claim, block, Vec::new(), validation).await
+    let handover = builder_url.and_then(|(builders, url)| builders.handover(url, &block));
+    broadcast(store, p2p, claim, block, Vec::new(), validation, handover).await
 }
 
 /// A gloas block's checks, on the blocking pool: the body decodes, the slot
@@ -2806,6 +2831,126 @@ mod tests {
             *network.blocks.lock().unwrap(),
             vec![containers::SignedBeaconBlock::Gloas(other)]
         );
+    }
+
+    /// [`gloas_poster`]'s request with `Eth-Builder-Url: url`, to a router
+    /// that may reach private builders.
+    async fn post_naming_builder(
+        store: Store,
+        network: &Arc<RecordingNetwork>,
+        signed: &containers::gloas::SignedBeaconBlock,
+        url: &str,
+    ) -> StatusCode {
+        use crate::beacon::gloas_builder::fake_builder::reaching_private_builders;
+
+        let p2p: RpcToP2PRef = network.clone();
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(p2p))
+            .layer(Extension(reaching_private_builders()));
+        let request = Request::post("/eth/v2/beacon/blocks")
+            .header("eth-consensus-version", "gloas")
+            .header("eth-builder-url", url)
+            .header(header::CONTENT_TYPE, crate::SSZ_CONTENT_TYPE)
+            .body(Body::from(signed.to_ssz()))
+            .unwrap();
+        respond(app, request).await.0
+    }
+
+    /// [`gloas_publish_world`]'s block with a bid that names builder 0, whose
+    /// bid it is to import, not to the gossip rules this route runs.
+    fn on_a_builders_bid(
+        valid: containers::gloas::SignedBeaconBlock,
+    ) -> containers::gloas::SignedBeaconBlock {
+        use ethlambda_state_transition::beacon::gloas_block_production::test_support::{
+            sign_block, state_to_build_on,
+        };
+        let mut message = valid.message;
+        message
+            .body
+            .signed_execution_payload_bid
+            .message
+            .builder_index = 0;
+        containers::gloas::SignedBeaconBlock {
+            signature: sign_block(&state_to_build_on(), &message),
+            message,
+        }
+    }
+
+    /// A published block on a requested bid is handed to the builder
+    /// `Eth-Builder-Url` names, as it was signed. What the builder answers, or
+    /// whether it can be reached at all, changes nothing for the publish.
+    #[tokio::test]
+    async fn a_published_block_is_handed_to_the_builder_its_url_names() {
+        use crate::beacon::gloas_builder::fake_builder::FakeBuilder;
+
+        let (store, valid, _) = gloas_publish_world();
+        let signed = on_a_builders_bid(valid);
+        for status in [StatusCode::ACCEPTED, StatusCode::INTERNAL_SERVER_ERROR] {
+            let builder =
+                FakeBuilder::start(std::time::Duration::ZERO, move || status.into_response()).await;
+            let network = Arc::new(RecordingNetwork::default());
+
+            let answer = post_naming_builder(store.clone(), &network, &signed, &builder.url).await;
+
+            assert_eq!(answer, StatusCode::ACCEPTED);
+            assert_eq!(network.blocks.lock().unwrap().len(), 1);
+            let handed = async {
+                while builder.seen().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), handed)
+                .await
+                .expect("the builder receives the block");
+            let seen = builder.seen();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].path, "/eth/v1/builder/beacon_blocks");
+            assert_eq!(seen[0].headers["eth-consensus-version"], "gloas");
+            assert_eq!(seen[0].body, serde_json::to_value(&signed).unwrap());
+        }
+
+        for url in ["http://127.0.0.1:1", "file:///etc/passwd", "not a url"] {
+            let network = Arc::new(RecordingNetwork::default());
+            let answer = post_naming_builder(store.clone(), &network, &signed, url).await;
+            assert_eq!(answer, StatusCode::ACCEPTED, "{url}");
+            assert_eq!(network.blocks.lock().unwrap().len(), 1, "{url}");
+        }
+    }
+
+    /// Only a builder's own block, and only once it is out.
+    #[tokio::test]
+    async fn a_self_built_refused_or_unpublished_block_is_handed_to_no_builder() {
+        use crate::beacon::gloas_builder::fake_builder::FakeBuilder;
+
+        let (store, self_built, _) = gloas_publish_world();
+        let builder = FakeBuilder::start(std::time::Duration::ZERO, || {
+            StatusCode::ACCEPTED.into_response()
+        })
+        .await;
+        let network = Arc::new(RecordingNetwork::default());
+
+        let post = |signed, network| {
+            let (store, url) = (store.clone(), builder.url.clone());
+            async move { post_naming_builder(store, network, signed, &url).await }
+        };
+        assert_eq!(post(&self_built, &network).await, StatusCode::ACCEPTED);
+
+        let on_bid = on_a_builders_bid(self_built.clone());
+        let mut forged = on_bid.clone();
+        forged.message.body.graffiti = Bytes32::repeat_byte(0x77);
+        assert_eq!(post(&forged, &network).await, StatusCode::BAD_REQUEST);
+
+        network
+            .fail_blocks
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            post(&on_bid, &network).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(builder.seen().is_empty());
     }
 
     /// A block the network actor did not take never went out, so it leaves

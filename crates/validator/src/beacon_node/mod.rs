@@ -636,7 +636,16 @@ pub trait BeaconNodeApi: Send + Sync {
     /// next node without copying it. A block with blobs runs to megabytes, and
     /// a `Vec` here would be cloned once per configured node on every
     /// proposal, whether or not the first one succeeded.
-    async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published>;
+    ///
+    /// `builder_url` is the produced block's [`ProducedBlock::builder_url`],
+    /// sent as `Eth-Builder-Url`. It goes to whichever node publishes the
+    /// block, since it holds all that node needs to reach the builder.
+    async fn publish_block(
+        &self,
+        fork: ForkName,
+        body: &[u8],
+        builder_url: Option<&str>,
+    ) -> Result<Published>;
 
     /// Publish a signed blinded block, produced under `fork` by `producer`
     /// (the [`ProducedBlock::producer`] of the block it was signed from), to

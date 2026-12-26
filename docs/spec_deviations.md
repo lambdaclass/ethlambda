@@ -262,36 +262,30 @@ anything that does not advance past them.
   the shared `eth-clients/slashing-protection-interchange-tests` v5.3.0 vectors
   under their `should_succeed` (minimal) expectations.
 
-## Builder bids: gossip and API only (no builder API)
+## Gloas builder bids: when the builders are not asked
 
-A gloas proposer served by this node can take a builder's bid from gossip or
-from the Beacon API, and no other way.
+A gloas proposer served by this node can take a builder's bid from gossip, from
+the Beacon API, or by asking the builders its validator client names
+([rpc.md](./rpc.md#requesting-bids-from-builders)).
 
-- **The specification:** a gloas proposer may take a builder's signed bid
-  (`SignedExecutionPayloadBid`, from gossip or a builder API) instead of building
-  its own payload. `produceBlockV4` takes a `BuilderConfig` (`min_bid`,
-  `builder_boost_factor`, `builders`) to steer that choice.
-- **ethlambda:** bids seen on `execution_payload_bid` or posted to
-  `POST /eth/v1/beacon/execution_payload_bids` are pooled, and `produceBlockV4`
-  compares the best one with the local build under the top-level `min_bid` and
-  `builder_boost_factor`: the bid must reach `min_bid`, and wins when
-  `builder_boost_factor * bid_value > local_value / 10^7` (in Gwei against Wei,
-  so a factor of 100 is parity). The local build wins a tie, and
-  `shouldOverrideBuilder` from the execution client is honored. With no
-  execution client, or a failed local build, the best viable bid is taken.
-- **What it does not do:** the `builders` entries are decoded and not
-  consulted, so no builder is asked for a bid over HTTP and no
-  `Eth-Builder-Url` is returned (tracked in issue #929). The validator client
-  side is done: `ethlambda validator` resolves each key's builder configuration
-  (keymanager `builder_config`) and sends every builder in it with the
-  proposer's `SignedBuilderRequestAuth` for the slot, so a beacon node that does
-  ask builders gets what it needs, and this one will once #929 lands. Its
-  `builder_preferences` forwarding is served (`POST
-  /eth/v1/validator/builder_preferences`).
-  Gossip bids are not filtered by `builder_pubkeys` either, since the Beacon API
-  puts that list on each entry and it governs only that entry's own bid.
-  `Eth-Consensus-Block-Value` stays `0`, because the consensus reward is not
-  computed.
+- **The specification:** `produceBlockV4` has the beacon node request a bid from
+  each entry of `BuilderConfig.builders`, and weigh it with the p2p bids and the
+  local build under the entry's own terms. A signed block that commits to a
+  requested bid is also submitted to that builder, named by `Eth-Builder-Url`.
+- **ethlambda:** the same, except that some entries are never asked:
+  - none, when the circuit breaker trips (too many empty slots, or finality too
+    far behind; the `--builder-fallback-*` flags). builder-specs asks for such a
+    breaker and leaves its conditions to the client. It also says to build
+    exclusively locally once it fires, in text older than p2p bids; here the
+    pooled p2p bids still compete, and an operator turns those away with a
+    factor of `0` or a `min_bid`;
+  - none, when no bid could be checked: the proposer's fee recipient or the
+    parent payload's gas limit is unknown;
+  - one whose URL the egress policy refuses (next section).
+- **Only the head is built on**, so no bid is requested for the head's parent (a
+  proposer reorg).
+- **`Eth-Consensus-Block-Value` stays `0`**, because the consensus reward is not
+  computed. The choice compares execution payload values only.
 - **A bid win returns no envelope.** The block commits to the builder's bid, the
   builder reveals the payload, and nothing is cached for
   `GET .../execution_payload_envelopes`, so that endpoint answers `404` and
@@ -299,20 +293,19 @@ from the Beacon API, and no other way.
   publishes an envelope for such a block, and the proposer-signed
   self-build envelope is refused for it, since its `builder_index` differs from
   the bid's.
-- **Why:** gossip and API bids need only a pool and the gossip rules. A builder
-  API client is a separate crate with its own failure modes and timeouts, and
-  is left for a later phase for gloas. Fulu's builder API (MEV-Boost) is now
-  served (`produceBlockV3` and `blinded_blocks`); gloas's is not.
 
-## `builder_preferences`: only publicly routable builders by default
+## Builder URLs in requests: only publicly routable builders by default
 
 - **The specification:** `POST /eth/v1/validator/builder_preferences` has the
   beacon node submit each entry to the builder its `url` names, and answer
-  `200` when every one was accepted.
+  `200` when every one was accepted. `produceBlockV4` has it request a bid from
+  each builder's `url`, and `POST /eth/v2/beacon/blocks` submit the block to the
+  one in `Eth-Builder-Url`.
 - **ethlambda:** the same, within an egress policy: a builder whose host
   resolves to any address that is not publicly routable (loopback, private,
   link-local, shared, documentation and other reserved ranges, IPv6 forms
-  embedding one) fails that entry, unless the node runs with
+  embedding one) fails that entry (or gives no bid, or is not sent the block),
+  unless the node runs with
   `--allow-private-builder-urls`. A URL with credentials, a query or a
   fragment fails too, redirects are not followed, and a submission is bounded
   in concurrency and time (see [rpc.md](./rpc.md#builder-preferences)).
