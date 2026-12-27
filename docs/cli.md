@@ -947,13 +947,14 @@ At the PQ fork (consensus-specs `specs/izar`, `izar` on the Beacon API) a
 validator signs with a 160-bit leanXMSS key and reveals RANDAO with its leanVRF
 proof for the slot. The client signs those duties for every key whose
 definitions entry names a 40-byte public key, on a loop of its own beside the
-BLS duties, which serve no PQ slot. On a network that schedules PQ after
-genesis (orb-devnet-1), the BLS duties stop at the fork and the leanXMSS loop
-takes over at the upgrade epoch's first slot: the node resolves a leanXMSS key
-across the upgrade (the key the validator registered in heze, once finalized),
-so the keys are found while the head is still the last heze block, and that
-slot fetches the upgrade epoch's duties. Load both sets of keys, the BLS ones
-for the epochs before the fork.
+BLS duties, which serve no PQ slot. With PQ at genesis (orb-devnet-1) only that
+loop has duties, and the leanXMSS keys are the only ones to load. On a network
+that schedules PQ after genesis, the BLS duties stop at the fork and the
+leanXMSS loop takes over at the upgrade epoch's first slot: the node resolves a
+leanXMSS key across the upgrade (the key the validator registered in heze, once
+finalized), so the keys are found while the head is still the last heze block,
+and that slot fetches the upgrade epoch's duties. Load both sets of keys there,
+the BLS ones for the epochs before the fork.
 
 **Running one.** Point `--validators-dir` at the `keys` directory eth2-val-tools'
 `pq-keys` writes and `--secrets-dir` at its `secrets` directory; the key files
@@ -997,7 +998,7 @@ arguments.
 | File | What it holds | Checked against |
 |---|---|---|
 | `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the ERC-8517 path `m/5326/3600/<chain>/0/<account>`, the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, as raw bytes |
-| `<fp>-<chain>-validator.json` | `leanvm` (`0.26`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
+| `<fp>-<chain>-validator.json` | `leanvm` (`0.25`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
 | `<fp>-<chain>-validator.bin` | 80 bytes per account: the key, then the VRF root | The keystore's key; the VRF tree's root |
 | `<fp>-<chain>-validator.xmss` | Each account's leanXMSS tree cache: level 10 of the tree | The key's root, which it must hash to; the seed, from which its first and last node are rebuilt |
 | `<fp>-<chain>-validator.vrf` | Each account's VRF root and tree cache | The root, which it must hash to; the seed, whose first and last slot must open under it |
@@ -1018,9 +1019,9 @@ passes it, under a public key that is then not the seed's. Such a key has no
 duties, since the client signs only for a validator the registry holds under
 exactly that key, and each signature is verified under the public key before it
 is sent. Key
-files of an earlier leanVM (another `leanvm` in the parameters file, or none, or
-no parameters file at all) and keystores with 32-byte keys are refused by name: make the keys
-again with a current `pq-keys`.
+files of another leanVM, earlier or later (another `leanvm` in the parameters
+file, or none, or no parameters file at all), and keystores with 32-byte keys
+are refused by name: make the keys again with a `pq-keys` of leanVM 0.25.
 
 **The leaves a key used.** A leanXMSS leaf must never sign two messages. The
 [slashing-protection database](#validator-flags) keeps each key's next unused

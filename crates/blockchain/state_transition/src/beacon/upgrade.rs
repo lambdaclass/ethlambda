@@ -2693,7 +2693,7 @@ mod tests {
         }
     }
 
-    // -- Izar's part of the upgrade, case by case (orb-devnet-1's table) -----
+    // -- Izar's part of the upgrade, case by case ----------------------------
 
     const ETH: u64 = preset::EFFECTIVE_BALANCE_INCREMENT;
 
