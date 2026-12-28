@@ -86,8 +86,6 @@ tree=""
 tree_lock=""
 worker_pids=""
 clones=""
-# Only this run's own worktree is removed: pruning every stale worktree of the
-# repository is not this script's call to make.
 # Every process below process $1, itself first.
 process_tree() {
     local child
@@ -96,6 +94,8 @@ process_tree() {
         process_tree "$child"
     done
 }
+# Only this run's own worktrees are removed: pruning every stale worktree of the
+# repository is not this script's call to make.
 cleanup() {
     local pid extra running="" tries=0
     # Whatever still runs, workers, cargo and its compilers, would write into

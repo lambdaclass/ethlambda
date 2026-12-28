@@ -6,6 +6,9 @@
 # The test profile the Makefile's `test` targets use: release-grade opt-level,
 # which signature verification needs, without LTO.
 SOUNDNESS_PROFILE="release-fast"
+# Only planted/run.sh sets this, after sourcing this file: one inherited from the
+# caller would change what every registered test is built with.
+SOUNDNESS_CARGO_ARGS=""
 
 # Run the registry tool of the checkout at $1 with the remaining arguments.
 # Built from that checkout's own sources, so a disposable worktree reads its
