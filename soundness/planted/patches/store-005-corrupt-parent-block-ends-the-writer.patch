@@ -1,0 +1,16 @@
+# Planted bug: the state writer panics on a parent block row that names no slot
+# Invariant: STORE-005
+# Expect: store::tests::a_state_over_a_corrupt_parent_block_row_is_written_whole
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -1326,7 +1326,8 @@
+         parent_root: H256,
+         interval: u64,
+     ) -> Result<Option<H256>, Error> {
+-        let parent_slot = try_block_slot(self.backend.as_ref(), Chain::Beacon, &parent_root)?;
++        let parent_slot =
++            try_block_slot(self.backend.as_ref(), Chain::Beacon, &parent_root).expect("read");
+         if is_anchor(slot, parent_slot, interval) {
+             return Ok(None);
+         }

@@ -421,10 +421,9 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// Fixture fork directories this crate deliberately does not model.
 ///
 /// `heze` and `izar` are the forks after gloas the specification defines and
-/// [`ForkName::parse`] does not know. At `v1.7.1` the release ships a `heze`
-/// directory under both preset trees and none for `izar`, whose specification
-/// is in the same release (it is where EIP-8560 ends, so its vectors would
-/// expect attester slashings to be accepted again). No other directory is one
+/// [`ForkName::parse`] does not know. At `v1.7.3` the release ships a
+/// directory for each under both preset trees. `izar` is where EIP-8560 ends, so
+/// its vectors expect attester slashings to be accepted again. No other directory is one
 /// `ForkName::parse` does not know: no in-flight-EIP directory (`eipNNNN`)
 /// remains, unlike at `v1.6.1`, where `eip7805` was one.
 ///

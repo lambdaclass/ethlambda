@@ -1,0 +1,17 @@
+# Planted bug: a topic of no known kind gets a label of its own
+# Invariant: NET-006
+# Expect: gossipsub::byte_metrics::tests::a_topic_is_labelled_by_its_kind_on_either_wire
+diff --git a/crates/net/p2p/src/gossipsub/byte_metrics.rs b/crates/net/p2p/src/gossipsub/byte_metrics.rs
+index ea1029170..7ff453032 100644
+--- a/crates/net/p2p/src/gossipsub/byte_metrics.rs
++++ b/crates/net/p2p/src/gossipsub/byte_metrics.rs
+@@ -82,7 +82,8 @@ fn topic_label(topic: &str) -> Option<&'static str> {
+         AGGREGATION_TOPIC_KIND => Some(AGGREGATION_TOPIC_KIND),
+         _ => kind
+             .starts_with(ATTESTATION_SUBNET_TOPIC_PREFIX)
+-            .then_some(ATTESTATION_SUBNET_TOPIC_PREFIX),
++            .then_some(ATTESTATION_SUBNET_TOPIC_PREFIX)
++            .or(Some("other")),
+     })
+ }
+ 

@@ -1,0 +1,18 @@
+# Planted bug: an envelope of an evicted gloas block is judged against the post-state it left
+# Invariant: FC-003
+# Expect: beacon_envelope::tests::an_evicted_gloas_blocks_envelope_is_dropped
+diff --git a/crates/blockchain/src/beacon_envelope.rs b/crates/blockchain/src/beacon_envelope.rs
+--- a/crates/blockchain/src/beacon_envelope.rs
++++ b/crates/blockchain/src/beacon_envelope.rs
+@@ -346,11 +346,6 @@
+             .store
+             .beacon_block_payload_status(root)
+             .is_invalidated()
+-            || matches!(
+-                self.store.api_execution_verdict(&root),
+-                Ok(Some(ExecutionVerdict::Invalid))
+-            )
+-            || self.is_evicted_block(&root)
+         {
+             trace!(
+                 block_root = %ShortRoot(&root.0),

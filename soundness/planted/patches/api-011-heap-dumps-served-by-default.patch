@@ -1,0 +1,16 @@
+# Planted bug: the heap dump route is mounted whether or not the operator asked for it
+# Invariant: API-011
+# Expect: with_no_api_router_metrics_alone_are_served_on_the_metrics_port
+diff --git a/crates/net/rpc/src/lib.rs b/crates/net/rpc/src/lib.rs
+index 71f7449..f0f94e2 100644
+--- a/crates/net/rpc/src/lib.rs
++++ b/crates/net/rpc/src/lib.rs
+@@ -120,7 +120,7 @@ pub async fn start_http_servers(
+     shutdown: CancellationToken,
+ ) -> Result<(), std::io::Error> {
+     let mut metrics_app = metrics::start_prometheus_metrics_api();
+-    if config.heap_profiling {
++    if config.metrics_port != 0 {
+         metrics_app = metrics_app.merge(build_debug_router());
+     }
+ 

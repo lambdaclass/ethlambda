@@ -1,0 +1,18 @@
+# Planted bug: a latestValidHash naming a payload below finality answers the finalized block above it
+# Invariant: FC-005
+# Expect: beacon::fork_choice::tests::a_latest_valid_hash_below_finality_condemns_only_what_is_above_it
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -814,9 +814,8 @@
+         };
+         if is_at_or_below_finality(store, cursor, slot) {
+             passed_finality = true;
+-        } else {
+-            child = cursor;
+-        }
++        }
++        child = cursor;
+         cursor = parent;
+     }
+ }

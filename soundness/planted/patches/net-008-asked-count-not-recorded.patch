@@ -1,0 +1,15 @@
+# Planted bug: an answer may carry as many items as its protocol's ceiling, whatever its request asked for
+# Invariant: NET-008
+# Expect: req_resp::codec::tests::an_answer_of_more_items_than_its_request_asked_for_is_refused
+diff --git a/crates/net/p2p/src/req_resp/codec.rs b/crates/net/p2p/src/req_resp/codec.rs
+index 1eae076..ca8eee4 100644
+--- a/crates/net/p2p/src/req_resp/codec.rs
++++ b/crates/net/p2p/src/req_resp/codec.rs
+@@ -393,7 +393,6 @@ impl libp2p::request_response::Codec for Codec {
+         T: AsyncWrite + Unpin + Send,
+     {
+         trace!(?req, "Writing request");
+-        self.asked = req.items_asked();
+ 
+         // MetaData has no request body at all by spec, unlike, say, an empty
+         // BlocksByRoot root list, which is still a real, if zero-length, SSZ

@@ -503,9 +503,11 @@ async fn post_produce_block(
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
-    // Without an execution client a block can only be built on a bid, so a node
-    // holding none for the slot has nothing to offer.
-    if engine.is_none() && !market.has_bids_for_slot(slot) {
+    // Whatever bids it holds for the slot: a node without an execution client
+    // has validated no payload of the chain it would propose on, and imports
+    // its blocks as if there were nothing to validate, so nothing later in the
+    // production tells the two apart.
+    if engine.is_none() {
         return ApiError::ServiceUnavailable(
             "no execution client configured to build a payload with",
         )
@@ -2032,6 +2034,13 @@ async fn post_envelope_emitting(
                 .into_response();
         }
     };
+    // Held until the answer: the decoded envelope, its blobs and an event
+    // subscription wait here for the block with no publish permit, so this is
+    // what bounds how many do.
+    let _in_progress = match admission.envelope_publishes.enter().await {
+        Ok(permit) => permit,
+        Err(err) => return err.into_response(),
+    };
     // Admitted before the decode: a body with blobs runs to megabytes.
     let decoded = admission
         .publish_jobs
@@ -2344,16 +2353,34 @@ mod tests {
         assert_eq!(json["message"], "this endpoint serves gloas slots only");
     }
 
+    /// Whatever the market holds for the slot: a bid brings a payload, not a
+    /// verdict on the chain the block would be built on.
     #[tokio::test]
     async fn producing_without_an_execution_client_is_a_503() {
         let (store, head_slot) = gloas_scheduled_store();
-        let app = produce_app(store, None);
-        let (status, _) = respond(
-            app,
-            produce_request(head_slot + 1, "&include_payload=true", EMPTY_CONFIG),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let slot = head_slot + 1;
+        let market = SharedBuilderMarket::default();
+        for holds_a_bid in [false, true] {
+            if holds_a_bid {
+                let mut bid = SignedExecutionPayloadBid::default();
+                bid.message.slot = slot;
+                assert!(market.record_bid(bid));
+            }
+            assert_eq!(market.has_bids_for_slot(slot), holds_a_bid);
+            let app = routes()
+                .with_state(store.clone())
+                .layer(Extension(market.clone()));
+            let (status, json) = respond(
+                with_node_extensions(app, None, SyncStatus::Synced),
+                produce_request(slot, "&include_payload=true", EMPTY_CONFIG),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                json["message"],
+                "no execution client configured to build a payload with"
+            );
+        }
     }
 
     /// The syncing refusal precedes the execution-client one, so the message
@@ -4449,6 +4476,67 @@ mod tests {
         importer.await.unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(network.envelopes.lock().unwrap().len(), 1);
+    }
+
+    /// An envelope waiting for its block holds its place until it is answered,
+    /// so with every place taken one more is a `503`, before its body is
+    /// decoded, while the publish gate the wait gave back is still free.
+    #[tokio::test]
+    async fn envelopes_waiting_for_their_blocks_are_bounded() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+
+        let state = state_to_build_on();
+        let produced = produced_without_blobs(&state);
+        let post = post_state(&state, &produced.block);
+        let signed = signed_envelope(&post, &produced);
+        let (store, _anchor) = beacon_store_with_config(state, config());
+        let p2p: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+        let admission = RpcAdmission {
+            envelope_publishes: Gate::new("envelopes", 1, 0, Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let events = EventBus::default();
+        let submit = |body: Vec<u8>, wait: Duration| {
+            let (headers, body) = envelope_request(Some("false"), body);
+            let (store, p2p) = (store.clone(), p2p.clone());
+            let (admission, events) = (admission.clone(), events.clone());
+            async move {
+                post_envelope_emitting(
+                    &store,
+                    &p2p,
+                    &PayloadCache::default(),
+                    Some(&events),
+                    &admission,
+                    &headers,
+                    Bytes::from(body),
+                    wait,
+                    EnvelopeValidation::Gossip,
+                )
+                .await
+                .status()
+            }
+        };
+
+        // Its block never comes.
+        let waiting = tokio::spawn(submit(signed.to_ssz(), Duration::from_secs(60)));
+        let placed = async {
+            while admission.envelope_publishes.available() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), placed)
+            .await
+            .expect("the waiting envelope holds a place");
+        let refused = submit(b"not an envelope".to_vec(), Duration::ZERO).await;
+        assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!waiting.is_finished());
+
+        // One that gives up gives its place back, and the next is read.
+        waiting.abort();
+        let _ = waiting.await;
+        let read = submit(b"not an envelope".to_vec(), Duration::ZERO).await;
+        assert_eq!(read, StatusCode::BAD_REQUEST);
+        assert_eq!(admission.envelope_publishes.available(), 1);
     }
 
     #[tokio::test]

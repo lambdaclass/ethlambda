@@ -118,6 +118,14 @@ pub struct Codec {
     beacon: Option<Arc<BeaconContext>>,
     /// The wall clock, in Unix milliseconds, that [`Self::fork_now`] reads.
     now_ms: fn() -> u64,
+    /// The most items the request this codec wrote asks for, which is the most
+    /// its answer may carry; `usize::MAX` until it writes one, which leaves an
+    /// answer to its protocol's own ceiling.
+    ///
+    /// libp2p clones the behaviour's codec for each outbound stream and has
+    /// that clone both write the request and read its answer, so what the one
+    /// records is the other's own request.
+    asked: usize,
 }
 
 impl Codec {
@@ -127,6 +135,7 @@ impl Codec {
         Self {
             beacon: None,
             now_ms: unix_now_ms,
+            asked: usize::MAX,
         }
     }
 
@@ -135,6 +144,7 @@ impl Codec {
         Self {
             beacon: Some(Arc::new(context)),
             now_ms: unix_now_ms,
+            asked: usize::MAX,
         }
     }
 
@@ -291,7 +301,7 @@ impl libp2p::request_response::Codec for Codec {
                 .await
             }
             lean_protocols::BLOCKS_BY_ROOT_V1 | lean_protocols::BLOCKS_BY_RANGE_V1 => {
-                lean_encoding::decode_blocks_response(io, label).await
+                lean_encoding::decode_blocks_response(io, label, self.asked).await
             }
             protocols::STATUS_V1 | protocols::STATUS_V2 => {
                 decode_single_chunk(io, protocol.as_ref(), label, |protocol, payload| {
@@ -333,6 +343,7 @@ impl libp2p::request_response::Codec for Codec {
                     label,
                     &context.config,
                     context.genesis_validators_root,
+                    self.asked,
                 )
                 .await?;
                 Ok(lean_encoding::blocks_response(answer))
@@ -345,6 +356,7 @@ impl libp2p::request_response::Codec for Codec {
                     label,
                     &context.config,
                     context.genesis_validators_root,
+                    self.asked,
                 )
                 .await?;
                 Ok(lean_encoding::chunked_response(
@@ -381,6 +393,7 @@ impl libp2p::request_response::Codec for Codec {
         T: AsyncWrite + Unpin + Send,
     {
         trace!(?req, "Writing request");
+        self.asked = req.items_asked();
 
         // MetaData has no request body at all by spec, unlike, say, an empty
         // BlocksByRoot root list, which is still a real, if zero-length, SSZ
@@ -1128,10 +1141,10 @@ mod tests {
             signature: Default::default(),
         });
         store
-            .insert_pending_block(fulu_root, fulu_block)
+            .insert_signed_block(fulu_root, fulu_block)
             .expect("block row");
         store
-            .insert_pending_block(gloas_root, gloas_block)
+            .insert_signed_block(gloas_root, gloas_block)
             .expect("block row");
         let fulu = DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), 5));
         let mut gloas_sidecar = gloas_data_column_sidecar(gloas_slot(), 2);
@@ -1804,6 +1817,7 @@ mod tests {
                 "test",
                 &config,
                 mainnet_gvr(),
+                usize::MAX,
             )
             .await
             .expect("decodes");
@@ -1849,6 +1863,7 @@ mod tests {
             "test",
             &config,
             mainnet_gvr(),
+            usize::MAX,
         )
         .await
         .expect("decodes");
@@ -1966,10 +1981,13 @@ mod tests {
                 .expect("written");
             let written = written.into_inner();
             assert_eq!(written, expected);
-            let read_back =
-                lean_encoding::decode_blocks_response(&mut Cursor::new(written), "test")
-                    .await
-                    .expect("decodes");
+            let read_back = lean_encoding::decode_blocks_response(
+                &mut Cursor::new(written),
+                "test",
+                usize::MAX,
+            )
+            .await
+            .expect("decodes");
             let Response::Success {
                 payload: ResponsePayload::Blocks(read_back),
             } = read_back
@@ -2061,6 +2079,214 @@ mod tests {
                     Response::Success { .. } => panic!("{what}: read as a successful answer"),
                 }
             }
+        }
+    }
+
+    /// The most items an answer may carry is what its request asked for: the
+    /// codec that wrote the request refuses one more, on every protocol that
+    /// answers in many chunks, where the protocol's own ceiling would have a
+    /// peer asked for one block send 128.
+    #[tokio::test]
+    async fn an_answer_of_more_items_than_its_request_asked_for_is_refused() {
+        use crate::req_resp::messages::BlocksByRangeRequest;
+
+        let config = Config::mainnet();
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let (_, lean_blocks) = lean_store_with_chain(backend, &[1, 2, 3]);
+        let beacon_blocks: Vec<_> = (0..3)
+            .map(|offset| fulu_block(fulu_slot() + offset, 1))
+            .collect();
+        let sidecars: Vec<_> = (0..3)
+            .map(|index| DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), index)))
+            .collect();
+        let by_range = Request::BlocksByRange(BlocksByRangeRequest::new(fulu_slot(), 2));
+        let by_root = Request::BlocksByRoot(BlocksByRootRequest {
+            roots: vec![Root::ZERO, Root::repeat_byte(1)]
+                .try_into()
+                .expect("two roots"),
+        });
+        let columns_by_range = Request::DataColumnsByRange(DataColumnsByRangeRequest {
+            start_slot: fulu_slot(),
+            count: 1,
+            columns: vec![0, 1].try_into().expect("two columns"),
+        });
+        let columns_by_root = Request::DataColumnsByRoot(vec![
+            DataColumnsByRootIdentifier {
+                block_root: Root::ZERO,
+                columns: vec![0].try_into().expect("one column"),
+            },
+            DataColumnsByRootIdentifier {
+                block_root: Root::repeat_byte(1),
+                columns: vec![1].try_into().expect("one column"),
+            },
+        ]);
+
+        let blocks = |count: usize| ResponsePayload::Blocks(beacon_blocks[..count].to_vec());
+        let lean = |count: usize| ResponsePayload::Blocks(lean_blocks[..count].to_vec());
+        let columns =
+            |count: usize| ResponsePayload::DataColumnSidecars(sidecars[..count].to_vec());
+        type Answer<'a> = &'a dyn Fn(usize) -> ResponsePayload;
+        let cases: [(&str, &Request, Codec, Answer); 6] = [
+            (protocols::BLOCKS_BY_RANGE_V2, &by_range, codec(), &blocks),
+            (protocols::BLOCKS_BY_ROOT_V2, &by_root, codec(), &blocks),
+            (
+                lean_protocols::BLOCKS_BY_RANGE_V1,
+                &by_range,
+                Codec::lean(),
+                &lean,
+            ),
+            (
+                lean_protocols::BLOCKS_BY_ROOT_V1,
+                &by_root,
+                Codec::lean(),
+                &lean,
+            ),
+            (
+                protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1,
+                &columns_by_range,
+                codec_for(config.clone()),
+                &columns,
+            ),
+            (
+                protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1,
+                &columns_by_root,
+                codec_for(config.clone()),
+                &columns,
+            ),
+        ];
+        for (protocol, request, codec, answer) in cases {
+            let protocol = StreamProtocol::new(protocol);
+            for (count, taken) in [(2, true), (3, false)] {
+                let mut wire = Cursor::new(Vec::new());
+                codec
+                    .clone()
+                    .write_response(&protocol, &mut wire, Response::success(answer(count)))
+                    .await
+                    .expect("written");
+                let mut wire = Cursor::new(wire.into_inner());
+                let mut asking = codec.clone();
+                asking
+                    .write_request(&protocol, &mut Cursor::new(Vec::new()), request.clone())
+                    .await
+                    .expect("asked");
+                let read = asking.read_response(&protocol, &mut wire).await;
+                assert_eq!(read.is_ok(), taken, "{protocol}: {count} items for two");
+            }
+        }
+    }
+
+    /// Reading stops at a byte budget, whatever number of items the request
+    /// allows: a peer sending a full range of the largest blocks has only the
+    /// ones up to the budget read, and the rest of its stream left where it is.
+    #[tokio::test]
+    async fn a_block_answer_is_read_up_to_its_byte_budget() {
+        use crate::req_resp::encoding::{BLOCKS_RESPONSE_BYTE_BUDGET, MAX_PAYLOAD_SIZE};
+        use ethlambda_types::block::SignedBlock;
+
+        let config = Config::mainnet();
+        let asked = protocols::MAX_REQUEST_BLOCKS_DENEB as usize;
+        let mut block = fulu_block(fulu_slot(), 1);
+        let SignedBeaconBlock::Fulu(inner) = &mut block else {
+            panic!("a fulu block");
+        };
+        inner.message.body.execution_payload.transactions = vec![
+            vec![0_u8; MAX_PAYLOAD_SIZE - 4096]
+                .try_into()
+                .expect("within the limit"),
+        ]
+        .try_into()
+        .expect("one transaction");
+        let mut chunk = Cursor::new(Vec::new());
+        beacon_encoding::write_blocks_response(
+            &mut chunk,
+            "test",
+            &config,
+            mainnet_gvr(),
+            std::slice::from_ref(&block),
+        )
+        .await
+        .expect("written");
+        let chunk = chunk.into_inner();
+        let taken = BLOCKS_RESPONSE_BYTE_BUDGET.div_ceil(block.encoded_len());
+        assert!(taken < asked);
+
+        let mut wire = Cursor::new(chunk.repeat(asked));
+        let read = beacon_encoding::decode_blocks_response(
+            &mut wire,
+            "test",
+            &config,
+            mainnet_gvr(),
+            asked,
+        )
+        .await
+        .expect("cut, not refused");
+        assert_eq!(read.error, None);
+        assert_eq!(read.items.len(), taken);
+        assert_eq!(wire.position() as usize, taken * chunk.len());
+        drop(read);
+
+        let asked = lean_protocols::MAX_REQUEST_BLOCKS as usize;
+        let backend: std::sync::Arc<dyn ethlambda_storage::StorageBackend> =
+            std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let (_, mut blocks) = lean_store_with_chain(backend, &[1]);
+        let Some(SignedBeaconBlock::Lean(SignedBlock { proof, .. })) = blocks.first_mut() else {
+            panic!("a lean block");
+        };
+        proof.proof = vec![0_u8; 512 * 1024].try_into().expect("at the limit");
+        let mut chunk = Cursor::new(Vec::new());
+        lean_encoding::write_blocks_response(&mut chunk, "test", &blocks)
+            .await
+            .expect("written");
+        let chunk = chunk.into_inner();
+        let taken = BLOCKS_RESPONSE_BYTE_BUDGET.div_ceil(blocks[0].encoded_len());
+        assert!(taken < asked);
+
+        let mut wire = Cursor::new(chunk.repeat(asked));
+        let read = lean_encoding::decode_blocks_response(&mut wire, "test", asked)
+            .await
+            .expect("cut, not refused");
+        let Response::Success {
+            payload: ResponsePayload::Blocks(read),
+        } = read
+        else {
+            panic!("a cut answer is an answer");
+        };
+        assert_eq!(read.len(), taken);
+        assert_eq!(wire.position() as usize, taken * chunk.len());
+    }
+
+    /// The same for a column answer, under a budget of two sidecars.
+    #[tokio::test]
+    async fn a_column_answer_is_read_up_to_its_byte_budget() {
+        let config = Config::mainnet();
+        let sidecars: Vec<_> = (0..4)
+            .map(|index| DataColumnSidecar::Fulu(data_column_sidecar(fulu_slot(), index)))
+            .collect();
+        let size = sidecars[0].to_ssz().len();
+        let mut wire = Cursor::new(Vec::new());
+        beacon_encoding::write_data_column_sidecars_response(
+            &mut wire,
+            "test",
+            &config,
+            mainnet_gvr(),
+            &sidecars,
+        )
+        .await
+        .expect("written");
+        let wire = wire.into_inner();
+        for (budget, taken) in [(2 * size, 2), (2 * size + 1, 3), (usize::MAX, 4)] {
+            let read = beacon_encoding::decode_data_column_sidecars_response_within(
+                &mut Cursor::new(wire.clone()),
+                "test",
+                &config,
+                mainnet_gvr(),
+                usize::MAX,
+                budget,
+            )
+            .await
+            .expect("cut, not refused");
+            assert_eq!(read.items, sidecars[..taken], "budget {budget}");
         }
     }
 

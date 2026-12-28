@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -38,9 +38,10 @@ use ethlambda_types::beacon::containers::BeaconState;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Epoch, ValidatorIndex};
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use libssz::SszDecode as _;
-use tokio::sync::Semaphore;
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::warn;
 
+use super::admission::{Gate, MAX_WAIT, MAX_WAITING, read_admitted_body};
 use super::builder_client::BuilderError;
 use super::builder_flow::Builder;
 use super::validator::{FeeRecipients, head};
@@ -50,24 +51,31 @@ use crate::metrics::inc_builder_registrations;
 /// How many registration checks (`active_or_pending`) may run at once.
 const CONCURRENT_REGISTRY_SCANS: usize = 2;
 
-/// The permits a registration check takes, shared by every request this
+/// The gate a registration request goes through, shared by every request this
 /// router serves.
 ///
-/// Each non-empty request is checked on the blocking pool, which the duty
-/// endpoints share: one pubkey-table lookup per key, and a walk of the whole
-/// registry when a key is one the table cannot place (a validator the
-/// registry does not hold, which a client may send as often as it likes).
-/// Unbounded, a burst of such requests (every validator client of a large
-/// operator re-registering at once, or a client that retries hard) would
-/// take every blocking thread for as long as the checks last. With the
-/// bound, a request beyond it waits for a permit as a suspended task,
-/// holding no thread.
+/// Each request is decoded and checked on the blocking pool, which the duty
+/// endpoints share: a body of up to
+/// [`MAX_PUBLISH_BODY_BYTES`](super::MAX_PUBLISH_BODY_BYTES), one pubkey-table
+/// lookup per key, and a walk of the whole registry when a key is one the
+/// table cannot place (a validator the registry does not hold, which a client
+/// may send as often as it likes). Unbounded, a burst of such requests (every
+/// validator client of a large operator re-registering at once, or a client
+/// that retries hard) would take every blocking thread for as long as the
+/// checks last. A request takes its permit before its body is read, so one
+/// waiting for a permit holds neither a thread nor a body, and one past the
+/// queue is a `503`.
 #[derive(Clone)]
-struct RegistryScans(Arc<Semaphore>);
+struct RegistryScans(Gate);
 
 impl Default for RegistryScans {
     fn default() -> Self {
-        Self(Arc::new(Semaphore::new(CONCURRENT_REGISTRY_SCANS)))
+        Self(Gate::new(
+            "registry_scans",
+            CONCURRENT_REGISTRY_SCANS,
+            MAX_WAITING,
+            MAX_WAIT,
+        ))
     }
 }
 
@@ -93,10 +101,18 @@ async fn post_register_validator(
     Extension(fee_recipients): Extension<FeeRecipients>,
     Extension(scans): Extension<RegistryScans>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let builder = builder.map(|Extension(builder)| builder);
-    register(store, builder, fee_recipients, scans, &headers, &body)
+    let permit = match scans.0.enter().await {
+        Ok(permit) => permit,
+        Err(err) => return err.into_response(),
+    };
+    let body = match read_admitted_body(request).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
+    register(store, builder, fee_recipients, scans, permit, headers, body)
         .await
         .map_or_else(IntoResponse::into_response, |()| {
             axum::http::StatusCode::OK.into_response()
@@ -111,38 +127,29 @@ async fn register(
     builder: Option<Arc<Builder>>,
     fee_recipients: FeeRecipients,
     scans: RegistryScans,
-    headers: &HeaderMap,
-    body: &[u8],
+    permit: OwnedSemaphorePermit,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<(), ApiError> {
-    // Decoded first, so a malformed body is a 400 whether or not a builder is
-    // configured.
-    let registrations = decode(headers, body)?;
-    // Nothing to record or forward, so no registry walk: a stream of empty
-    // bodies would otherwise tie up the blocking pool the duty endpoints
-    // share. Still a 500 without a builder, as any other body is.
-    if registrations.is_empty() {
-        builder.ok_or(ApiError::Internal(NO_BUILDER))?;
-        return Ok(());
-    }
-
-    let submitted = registrations.len();
-    let registrations = newest_per_validator(registrations);
-    inc_builder_registrations("duplicate", (submitted - registrations.len()) as u64);
-
-    // The head-state read and the lookups (a walk over the whole registry
-    // for a key the pubkey table cannot place) are blocking work, as the duty
-    // endpoints' walks are, and take a permit first (see `RegistryScans`).
-    // The permit moves into the check, so it is released when the check
-    // ends: a validator client that hangs up drops this handler, not the
-    // check already running for it.
-    let permit = scans
-        .0
-        .acquire_owned()
-        .await
-        .map_err(|_| ApiError::Internal("checking the registrations failed"))?;
-    let candidates = registrations.len();
-    let (kept, epoch) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    // The decode, the head-state read and the lookups (a walk over the whole
+    // registry for a key the pubkey table cannot place) are blocking work, as
+    // the duty endpoints' walks are, under the permit the request took before
+    // its body was read (see `RegistryScans`). The permit moves into the
+    // check, so it is released when the check ends: a validator client that
+    // hangs up drops this handler, not the check already running for it.
+    let check = move || {
+        // Decoded first, so a malformed body is a 400 whether or not a builder
+        // is configured.
+        let registrations = decode(&headers, &body)?;
+        drop(body);
+        // Nothing to record or forward, so no head-state read.
+        if registrations.is_empty() {
+            return Ok(None);
+        }
+        let submitted = registrations.len();
+        let registrations = newest_per_validator(registrations);
+        inc_builder_registrations("duplicate", (submitted - registrations.len()) as u64);
+        let candidates = registrations.len();
         let (_, state) = head(&store)?;
         // Judged at the later of the head's epoch and the wall clock's, so a
         // lagging head cannot let an exited validator through.
@@ -150,11 +157,14 @@ async fn register(
         let epoch = compute_epoch_at_slot(state.slot()).max(wall_epoch);
         let pubkeys = store.pubkey_index_cache();
         let kept = active_or_pending(&state, &pubkeys, registrations, epoch);
-        Ok::<_, ApiError>((kept, epoch))
-    })
-    .await
-    .map_err(|_| ApiError::Internal("checking the registrations failed"))??;
-    inc_builder_registrations("dropped", (candidates - kept.len()) as u64);
+        inc_builder_registrations("dropped", (candidates - kept.len()) as u64);
+        Ok::<_, ApiError>(Some((kept, epoch)))
+    };
+    let Some((kept, epoch)) = scans.0.run_admitted(permit, check).await?? else {
+        // Still a 500 without a builder, as any other body is.
+        builder.ok_or(ApiError::Internal(NO_BUILDER))?;
+        return Ok(());
+    };
 
     // Recorded before the builder is even looked for, as Lighthouse records
     // them: they hold with no builder configured and whatever the builder
@@ -912,17 +922,9 @@ mod tests {
             .with_state(store)
             .layer(Extension(client_for(&relay).unwrap()))
             .layer(Extension(FeeRecipients::default()));
-        let every_permit = CONCURRENT_REGISTRY_SCANS as u32;
-        let held = scans
-            .0
-            .clone()
-            .acquire_many_owned(every_permit)
-            .await
-            .unwrap();
-
-        // An empty request walks nothing, so it needs no permit.
-        let response = app.clone().oneshot(json_request(&[])).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let held: Vec<_> = (0..CONCURRENT_REGISTRY_SCANS)
+            .map(|_| scans.0.try_enter().unwrap())
+            .collect();
 
         let request = json_request(std::slice::from_ref(&registration));
         let waiting = tokio::spawn(app.oneshot(request));
@@ -934,6 +936,49 @@ mod tests {
         let response = waiting.await.unwrap().unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(relay.registrations(), [registration]);
+    }
+
+    /// With every permit taken and the queue full, one more request is a
+    /// `503`, its body never read.
+    #[tokio::test]
+    async fn a_request_past_the_queue_is_refused_with_its_body_unread() {
+        let store = store_with_exited(&[]);
+        let scans = RegistryScans::default();
+        let app = routes_with(scans.clone())
+            .with_state(store)
+            .layer(Extension(FeeRecipients::default()));
+        let _held: Vec<_> = (0..CONCURRENT_REGISTRY_SCANS)
+            .map(|_| scans.0.try_enter().unwrap())
+            .collect();
+        // A body that is never to be asked for: polling it panics.
+        let request = || {
+            let body = futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+                    panic!("the body of a request with no permit was read")
+                },
+            );
+            Request::post("/eth/v1/validator/register_validator")
+                .header("content-type", "application/json")
+                .body(Body::from_stream(body))
+                .unwrap()
+        };
+        let queued: Vec<_> = (0..MAX_WAITING)
+            .map(|_| tokio::spawn(app.clone().oneshot(request())))
+            .collect();
+        while scans.0.waiting() < MAX_WAITING {
+            assert!(
+                !queued.iter().any(|waiting| waiting.is_finished()),
+                "a request was not held for its permit"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let response = app.oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for waiting in queued {
+            assert!(!waiting.is_finished());
+            waiting.abort();
+        }
     }
 
     #[tokio::test]

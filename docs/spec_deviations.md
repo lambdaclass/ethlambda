@@ -445,9 +445,27 @@ from the Beacon API, and no other way.
 - **ethlambda:** the cached head state is used when it shares the dependent root
   and is in the epoch before the proposal's or the proposal's own (the whole
   canonical case), else the cached `CheckpointState` of the epoch before the
-  proposal's, else IGNORE. Nothing is rebuilt from disk.
+  proposal's, else IGNORE. Nothing is rebuilt from disk, and a cached state is
+  advanced at most `MAX_GOSSIP_ADVANCE_EPOCHS` (4) epochs to become that
+  checkpoint state, IGNORE past it.
 - **Why:** a dependent block about an epoch old is usually out of the 32-state
-  cache, so reading it would IGNORE most honest preferences.
+  cache, so reading it would IGNORE most honest preferences. The advance is paid
+  before the signature is checked, and on a chain that makes blocks it is one or
+  two epochs.
+- **Consequence:** after a halt of more than four epochs preferences are ignored
+  until a block lands, so the first proposer builds its own payload.
+
+## A column's parent is advanced a bounded number of epochs
+
+- **The specification:** a fulu column is proposed by the expected proposer for
+  its slot, read from its parent's state, however far behind the slot that is.
+- **ethlambda:** past the parent's proposer lookahead the state is advanced to
+  the slot's epoch, at most `MAX_COLUMN_ADVANCE_EPOCHS` (16) epochs; past that
+  the column is IGNORE. A parent that is this node's head has no bound.
+- **Why:** each epoch is a transition and a merkleization per slot, for a parent
+  and slot the header's signer picks, and any validator can sign one.
+- **Consequence:** a branch other than the head's that got no block for over 16
+  epochs is not taken up from its columns.
 
 ## The fulu-to-gloas boundary for bids and preferences
 
@@ -616,41 +634,46 @@ processing here even where the specification never reaches the failing check.
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
 
-## EIP-8560: attester slashings disabled from gloas
+## EIP-8560: attester slashings disabled
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
-gloas's fork choice, gossip and validator rules in the pinned consensus-specs
-release (v1.7.1, #6043). ethlambda enforces it by default. It departs from the
-specification in the order of two checks, in having no Izar bound yet, and in
+fulu's and gloas's fork choice, gossip and validator rules in the pinned
+consensus-specs release (v1.7.3, #6043 and #6072). ethlambda enforces it by default. It departs from the
+specification in the order of one check, in having no Izar bound yet, and in
 the opt-out the EIP asks for.
 
-- **When it applies:** from `GLOAS_FORK_EPOCH` up to, but not including,
-  `IZAR_FORK_EPOCH`. Izar is not scheduled here, so today the end is open. The
+- **When it applies:** from `ATTESTER_SLASHINGS_DISABLED_EPOCH`, a `Config`
+  key, up to, but not including, `IZAR_FORK_EPOCH`. Mainnet, Sepolia and Hoodi
+  all reach it on January 7, 2027; on mainnet that is before gloas. A
+  `config.yaml` without the key never disables attester slashings, whatever
+  mainnet's value. No fork before fulu has the
+  rule, whatever the key says. Izar is not scheduled here, so today the end is open. The
   bound lives in one place, `Store::eip_8560_applies(epoch)`, where the Izar
   bound will go. A block is subject when its own slot's epoch is at or past
-  `GLOAS_FORK_EPOCH`, whenever it is processed, so a fulu block carrying a
-  slashing still imports after the fork. No clock is read for a block.
+  the key's, whenever it is processed, so an earlier block carrying a
+  slashing still imports afterwards. No clock is read for a block.
 - **A standalone attester slashing** is subject once `is_future_epoch(store,
-  GLOAS_FORK_EPOCH, current_time_ms)` is false, as in the specification's
+  ATTESTER_SLASHINGS_DISABLED_EPOCH, current_time_ms)` is false, as in the specification's
   `validate_attester_slashing_gossip`: the wall clock plus
-  `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) has reached the fork's first slot,
-  so the rule starts 500 ms before it. On a chain that is gloas from genesis
+  `MAXIMUM_GOSSIP_CLOCK_DISPARITY` (500 ms) has reached the epoch's first
+  slot, so the rule starts 500 ms before it. On a chain that disables them from genesis
   that is 500 ms before genesis, and nothing is disabled earlier. One function
   reads it, `gossip::operations::attester_slashings_disabled`, for gossip and
   the Beacon API's pool alike, when a slashing arrives and again when its
   checks finish. The chain actor's last guard reads the store's
   own clock through `get_current_store_epoch`, with no disparity, as the rest
   of fork choice does: it covers a slashing validated before the rule started
-  and delivered after the fork.
+  and delivered after it.
 - **What it changes:**
   - `on_block` fails for a subject block whose body carries an attester
     slashing, before the parent lookup and before the state transition, so
     `on_attester_slashing` never runs for its slashings. The speculative
     transition that warms the next block's state skips such a block too.
-  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless an
-    IGNORE condition applies.
+  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless its slot
+    and proposer were already seen.
   - Block production packs no attester slashing into a subject block, and
-    `POST /eth/v2/beacon/blocks` refuses one.
+    `POST /eth/v2/beacon/blocks` and `POST /eth/v2/beacon/blinded_blocks`
+    refuse a subject block that carries one.
   - `attester_slashing` gossip is IGNOREd before every other rule, decode and
     the seen records included, is not relayed, and never reaches the pool or
     fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the
@@ -674,16 +697,11 @@ the opt-out the EIP asks for.
   (`tests/beacon_spec/{gossip,fork_choice,sync}.rs`) run with enforcement on,
   as the node does by default.
 - **Order of the block checks:** the specification checks a block's attester
-  slashings after everything it asks about the parent, in both places.
-  - `beacon_block` gossip: ethlambda runs the rule with the blob count, the
-    other body rule that needs no state, before the parent is looked up. A
-    subject block carrying an attester slashing whose parent is unknown, or
-    whose parent's payload is not verified yet, is therefore REJECTed where
-    the specification IGNOREs it: its body is invalid whatever its parent
-    turns out to be, so there is nothing to queue it for.
-  - `on_block`: ethlambda checks before it reads the parent's state. Both
-    orders fail the block, on a different assertion.
-- **Pool:** attester slashings pooled before the fork are not purged; block
+  slashings after everything it asks about the parent in `on_block`, and
+  ethlambda before it reads the parent's state. Both orders fail the block, on
+  a different assertion. `beacon_block` gossip follows the specification's
+  order, right after the seen check (#6057).
+- **Pool:** attester slashings pooled before the epoch are not purged; block
   production just stops packing them, and `GET pool/attester_slashings` still
   lists them. The pool drops a slashing only once no validator it names is
   slashable any more, and with no block able to include it that means once
@@ -969,7 +987,9 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   chain defined by its head, each of which builds on the one before it.
 - **ethlambda, as a client:** a range answer over its request's count, out of
   order, carrying a repeated or unrequested item, or naming one block at two
-  slots is refused whole, as the specification allows it none of these. One
+  slots is refused whole, as the specification allows it none of these. Block
+  answers are held to the same on both chains, and to each block building on the
+  one before it (`check_block_range_answer`, `check_range_chain`). One
   that leaves out some of a block's requested columns is taken, and so is one
   whose neighbouring envelopes do not build on one another, which is only
   logged (`req_resp/envelope_client.rs`, `unlinked_neighbours`).
@@ -980,6 +1000,41 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   answer was planned, which this node's own server passes over.
 - **Consequence:** a peer that withholds part of a range costs by-root
   lookups, not the rest of its answer.
+
+## Fast confirmation never reports an optimistic block
+
+- **The specification:** `is_one_confirmed` is false for an optimistic block,
+  and the other two ways a root is confirmed say nothing of it: at the start of
+  an epoch `get_latest_confirmed` restarts from
+  `current_epoch_observed_justified_checkpoint.root`, and
+  `get_restart_resilient_confirmed_root` returns the root confirmed before a
+  restart.
+- **ethlambda:** neither does so while that block is optimistic. The first
+  leaves the confirmed root where it was, the second returns the rule's own. A
+  restored root held back this way is asked about again on every run, not
+  dropped.
+- **Why:** the confirmed root is sent to the execution client as its safe block
+  and published as confirmed. Votes justify a block whatever this node's
+  execution client said of it, and the verdicts a previous process confirmed on
+  may not be ones this process has.
+- **Consequence:** behind a syncing execution client the confirmed root lags at
+  an epoch's start where the specification's would not.
+
+## Data columns are served by root only once their block is imported
+
+- **The specification:** fulu `p2p-interface.md`, "DataColumnSidecarsByRoot": a
+  client SHOULD include a sidecar in the response as soon as it passes the
+  gossip validation rules, and SHOULD NOT respond with sidecars related to
+  blocks that fail those rules or the state transition.
+- **ethlambda:** `Store::data_column_sidecars_of` leaves out every column of a
+  block that is parked before import, and of one whose payload the execution
+  client found `INVALID`.
+- **Why:** a parked block's state transition has not run, so this node cannot
+  yet tell whether it is one of the blocks the second rule names.
+- **Consequence:** a block held here for some of its own sampled columns has the
+  ones already stored withheld too, until the rest arrive and it is imported. A
+  peer missing one of them has to get it from gossip or from a node that has
+  imported the block.
 
 ## `forkchoiceUpdated` for a gloas head
 
@@ -1035,6 +1090,34 @@ message's slot and the signing domain from the config's fork schedule.
   `IGNORE` (`state_unavailable`), like every other topic, and a period the head
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
   since neither is the sender's fault.
+
+## Operation gossip allows for a head behind the clock
+
+`voluntary_exit`, `proposer_slashing`, `attester_slashing` and
+`bls_to_execution_change` are checked against the head's post-state, which is
+behind the wall clock while the node catches up and at the start of an epoch
+whose first slots are empty (`WallClock` in `gossip::operations`).
+
+- **Specification:** a validator index the head state does not hold is a
+  REJECT, and so are an exit of a validator not active for
+  `SHARD_COMMITTEE_PERIOD` epochs and a slashing of one not active yet. A
+  slashing's domain is `get_domain(state, ..)`, from `state.fork`.
+- **ethlambda:** while the head state's epoch is before the clock's, those are
+  `IGNORE state_unavailable`. At the clock's epoch they are the
+  specification's REJECT, and what no later state could accept (a bad
+  signature, a validator already slashed, credentials that do not match) is a
+  REJECT either way. A slashing's domain is the one `get_domain` will give once
+  the head reaches the clock's epoch: the schedule's for an epoch past the
+  head's, and never that of a fork still to come, since a slashable header may
+  name any slot.
+- **Why:** a validator deposited or activated since the head, and a slashing
+  over a new fork's first slots, are both valid, and gossipsub's penalty for
+  invalid messages grows with their square.
+
+`payload_attestation_message` takes its domain from the schedule at the vote's
+slot too, and it and the sync committee topics look for the committee before
+the validator, so a head that cannot answer for the slot is an IGNORE whether
+or not it knows the validator.
 
 ## Sync committee subnets are joined on request, immediately
 

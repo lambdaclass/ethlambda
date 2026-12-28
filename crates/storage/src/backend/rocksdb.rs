@@ -85,9 +85,28 @@ pub struct RocksDBBackend {
     db: Arc<DBWithThreadMode<MultiThreaded>>,
 }
 
+/// The column families of the database at `path` that belong to no
+/// [`Table`] of this build: RocksDB's own `default`, and any a newer build
+/// added. None when there is no database there yet, which RocksDB's `CURRENT`
+/// file tells: listing the families of one that does not exist is an error.
+fn foreign_column_families(opts: &Options, path: &Path) -> Result<Vec<String>, Error> {
+    if !path.join("CURRENT").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut names = DBWithThreadMode::<MultiThreaded>::list_cf(opts, path)?;
+    names.retain(|name| ALL_TABLES.iter().all(|table| cf_name(*table) != name));
+    Ok(names)
+}
+
 impl RocksDBBackend {
     /// Open a RocksDB database at the given path.
+    ///
+    /// RocksDB refuses to open a database unless every column family in it is
+    /// named, so the ones this build has no table for are opened too, and
+    /// left as they are. Otherwise a table added without a `DB_VERSION` bump
+    /// would keep an operator from going back to the build before it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.create_missing_column_families(true);
@@ -108,6 +127,9 @@ impl RocksDBBackend {
         let mut block_opts = BlockBasedOptions::default();
         block_opts.set_block_cache(&block_cache);
 
+        let foreign = foreign_column_families(&opts, path)?
+            .into_iter()
+            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
         let cf_descriptors: Vec<_> = ALL_TABLES
             .iter()
             .map(|t| {
@@ -118,6 +140,7 @@ impl RocksDBBackend {
                 }
                 ColumnFamilyDescriptor::new(cf_name(*t), cf_opts)
             })
+            .chain(foreign)
             .collect();
 
         let db =
@@ -607,6 +630,45 @@ mod tests {
             Some(value.clone())
         );
         assert_eq!(view.get(Table::States, b"new").unwrap(), Some(value));
+    }
+
+    /// A directory a newer build added a table to opens, with this build's
+    /// tables readable and the other's left as it was.
+    #[test]
+    fn a_directory_with_a_newer_builds_table_opens_and_keeps_it() {
+        const NEWER: &str = "a_table_of_a_newer_build";
+        let dir = tempdir().unwrap();
+        let open_as_newer = || {
+            let mut opts = Options::default();
+            opts.create_if_missing(true);
+            opts.create_missing_column_families(true);
+            let cfs = ALL_TABLES.iter().map(|t| cf_name(*t)).chain([NEWER]);
+            DBWithThreadMode::<MultiThreaded>::open_cf(&opts, dir.path(), cfs).unwrap()
+        };
+        {
+            let db = open_as_newer();
+            for name in [cf_name(Table::BlockHeaders), NEWER] {
+                let cf = db.cf_handle(name).unwrap();
+                db.put_cf(&cf, b"key", name).unwrap();
+            }
+        }
+
+        // Twice: the first run must not leave the directory worse off.
+        for _ in 0..2 {
+            let backend = RocksDBBackend::open(dir.path()).unwrap();
+            let view = backend.begin_read().unwrap();
+            assert_eq!(
+                view.get(Table::BlockHeaders, b"key").unwrap(),
+                Some(cf_name(Table::BlockHeaders).as_bytes().to_vec())
+            );
+        }
+
+        let db = open_as_newer();
+        let cf = db.cf_handle(NEWER).unwrap();
+        assert_eq!(
+            db.get_cf(&cf, b"key").unwrap(),
+            Some(NEWER.as_bytes().to_vec())
+        );
     }
 
     #[test]
