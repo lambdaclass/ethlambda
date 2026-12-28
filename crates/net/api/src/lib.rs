@@ -174,6 +174,11 @@ pub enum BlockSource {
     /// under `gossip` or `sync` they would pass for arrivals that crossed a
     /// wire.
     Replay,
+    /// Published through this node's Beacon API, by a validator client.
+    ///
+    /// It crossed no wire, so it is no gossip arrival: its near-zero latency
+    /// would pass for a peer's.
+    Local,
 }
 
 /// Whether data column sidecars handed over to be parked

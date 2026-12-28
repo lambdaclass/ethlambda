@@ -1245,7 +1245,7 @@ pub async fn publish_beacon_block(
         let _ = blockchain
             .new_block(
                 block,
-                BlockSource::Gossip,
+                BlockSource::Local,
                 BlockArrival::now(),
                 BlockAnnouncement::Announce,
             )
@@ -1772,6 +1772,40 @@ mod tests {
             message_roots_computed::on_this_thread(),
             before,
             "triage computed a block root on the actor"
+        );
+    }
+
+    /// A validator client's own block crossed no wire: handed over as gossip,
+    /// it would count as a peer's near-instant arrival.
+    #[tokio::test]
+    async fn a_published_beacon_block_is_handed_over_as_local() {
+        let mut server = crate::test_support::scheduled_beacon_server().await;
+        let crate::Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        // Subscribed under the digest it publishes to.
+        wire.topics.fork_digest = wire.fork_digest;
+        let slot = wire.wall_slot();
+        let chain = std::sync::Arc::new(RecordingChain::default());
+        server.blockchain = Some(chain.clone());
+        let block = SignedBeaconBlock::Fulu(electra::SignedBeaconBlock {
+            message: electra::BeaconBlock {
+                slot,
+                proposer_index: 0,
+                parent_root: Default::default(),
+                state_root: Default::default(),
+                body: electra::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        });
+
+        publish_beacon_block(&mut server, block, Vec::new()).await;
+
+        assert_eq!(*chain.sources.lock().unwrap(), [BlockSource::Local]);
+        assert_eq!(
+            *chain.announcements.lock().unwrap(),
+            [BlockAnnouncement::Announce],
+            "still announced on the event stream"
         );
     }
 
