@@ -130,12 +130,7 @@ jobs:
           # runs in our own closing process_slots. The `F+F+1` entries add the
           # first post-fork blocks.
           #
-          # Mainnet era 290 (the last phase0 file, closing in altair) is left
-          # out: phase0 epoch processing is quadratic in the registry
-          # (get_base_reward recomputes get_total_active_balance per
-          # validator, stf/epoch/rewards.rs), and ~280k validators did not get
-          # through one epoch boundary in 30 minutes. Re-add `290` once that is
-          # fixed; the `eras` dispatch override can still request it.
+          # Mainnet era 290 is the last phase0 file, closing in altair.
           #
           # Hoodi: era 8 holds the last deneb blocks (electra epoch 2048) and
           # the electra upgrade runs in our closing process_slots; 198+199 is
@@ -150,6 +145,7 @@ jobs:
           # consensus-specs #5808 changed `upgrade_to_gloas`, so our upgrade
           # does not reproduce its state. Hoodi's fork came after it.
           default='[
+            {"network":"mainnet","eras":"290"},
             {"network":"mainnet","eras":"566"},
             {"network":"mainnet","eras":"758"},
             {"network":"mainnet","eras":"1053"},

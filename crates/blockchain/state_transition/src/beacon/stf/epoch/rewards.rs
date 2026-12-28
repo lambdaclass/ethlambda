@@ -68,12 +68,33 @@ use super::{
 /// square root of the total active balance rather than the total itself: the
 /// aggregate reward budget is meant to grow with the square root of stake, not
 /// linearly with it, so adding validators dilutes each one's reward rate.
+///
+/// Scans the whole registry for that total on every call. The passes below,
+/// which need every validator's, take them from [`base_rewards`] instead.
 pub fn get_base_reward(state: &BeaconState, index: ValidatorIndex) -> Result<Gwei> {
     let total_balance = get_total_active_balance(state)?;
     let effective_balance = state.validator(index)?.effective_balance;
-    Ok(effective_balance * preset::BASE_REWARD_FACTOR
-        / integer_squareroot(total_balance)
-        / constants::BASE_REWARDS_PER_EPOCH)
+    Ok(base_reward(
+        effective_balance,
+        integer_squareroot(total_balance),
+    ))
+}
+
+fn base_reward(effective_balance: Gwei, total_balance_sqrt: Gwei) -> Gwei {
+    effective_balance * preset::BASE_REWARD_FACTOR
+        / total_balance_sqrt
+        / constants::BASE_REWARDS_PER_EPOCH
+}
+
+/// [`get_base_reward`] of every validator, by index, for two passes over the
+/// registry in all: one per validator would make an epoch transition quadratic
+/// in the registry.
+fn base_rewards(state: &BeaconState) -> Result<Vec<Gwei>> {
+    let total_balance_sqrt = integer_squareroot(get_total_active_balance(state)?);
+    Ok(state
+        .iter_validators()
+        .map(|validator| base_reward(validator.effective_balance, total_balance_sqrt))
+        .collect())
 }
 
 /// The proposer's cut of an attester's base reward for including its
@@ -107,6 +128,8 @@ pub fn get_attestation_component_deltas(
     let total_balance = get_total_active_balance(state)?;
     let unslashed_attesting_indices = get_unslashed_attesting_indices(state, attestations)?;
     let attesting_balance = get_total_balance(state, &unslashed_attesting_indices)?;
+    let base_rewards = base_rewards(state)?;
+    let in_leak = is_in_inactivity_leak(state)?;
 
     for index in get_eligible_validator_indices(state) {
         if unslashed_attesting_indices.binary_search(&index).is_ok() {
@@ -114,15 +137,15 @@ pub fn get_attestation_component_deltas(
             // the numerator and denominator well clear of `u64::MAX` on a
             // large validator set.
             let increment = preset::EFFECTIVE_BALANCE_INCREMENT;
-            if is_in_inactivity_leak(state)? {
-                rewards[index as usize] += get_base_reward(state, index)?;
+            if in_leak {
+                rewards[index as usize] += base_rewards[index as usize];
             } else {
                 let reward_numerator =
-                    get_base_reward(state, index)? * (attesting_balance / increment);
+                    base_rewards[index as usize] * (attesting_balance / increment);
                 rewards[index as usize] += reward_numerator / (total_balance / increment);
             }
         } else {
-            penalties[index as usize] += get_base_reward(state, index)?;
+            penalties[index as usize] += base_rewards[index as usize];
         }
     }
     Ok((rewards, penalties))
@@ -175,42 +198,32 @@ pub fn get_inclusion_delay_deltas(
     let matching_source_attestations =
         get_matching_source_attestations(state, get_previous_epoch(state))?;
 
-    // `PendingAttestation` shares `Attestation`'s `data`/`aggregation_bits`
-    // shape but is a distinct container type, so membership is checked by
-    // asking for the unslashed attesters of a single-attestation slice rather
-    // than by re-deriving the committee lookup directly. Every `index` below
-    // is already known unslashed (it comes from the union over the same
-    // attestations), so this agrees with the specification's plain "index in
-    // get_attesting_indices(state, a)" check.
-    //
-    // Computed once per attestation up front rather than once per (attester,
-    // attestation) pair inside the loop, where the specification writes it:
-    // the answer does not depend on `index`, and every attestation here
-    // belongs to the previous epoch, so one cache serves all of them one
-    // shuffling.
+    // The earliest inclusion of each attester, found in one walk over the
+    // attestations rather than one per attester, where the specification
+    // writes it. Of several with the same delay the first in the list wins, as
+    // it does in the specification's `min`. Every attestation here belongs to
+    // the previous epoch, so one cache serves them all one shuffling.
     let committees = CommitteeCache::default();
-    let attesters_per_attestation = matching_source_attestations
-        .iter()
-        .map(|attestation| {
-            unslashed_attesting_indices(state, std::slice::from_ref(attestation), &committees)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut earliest: Vec<Option<&PendingAttestation>> = vec![None; state.validator_count()];
+    for attestation in &matching_source_attestations {
+        let attesters =
+            unslashed_attesting_indices(state, std::slice::from_ref(attestation), &committees)?;
+        for index in attesters {
+            let earliest = &mut earliest[index as usize];
+            if earliest.is_none_or(|other| attestation.inclusion_delay < other.inclusion_delay) {
+                *earliest = Some(attestation);
+            }
+        }
+    }
 
-    for index in unslashed_attesting_indices(state, &matching_source_attestations, &committees)? {
-        let attestation = matching_source_attestations
-            .iter()
-            .zip(&attesters_per_attestation)
-            .filter(|(_, attesters)| attesters.binary_search(&index).is_ok())
-            .map(|(attestation, _)| attestation)
-            .min_by_key(|attestation| attestation.inclusion_delay)
-            .ok_or(Error::SpecAssert(
-                "an unslashed source attester attests in at least one matching source attestation",
-            ))?;
-
-        let proposer_reward = get_proposer_reward(state, index)?;
+    for (index, base_reward) in base_rewards(state)?.into_iter().enumerate() {
+        let Some(attestation) = earliest[index] else {
+            continue;
+        };
+        let proposer_reward = base_reward / preset::PROPOSER_REWARD_QUOTIENT;
         rewards[attestation.proposer_index as usize] += proposer_reward;
-        let max_attester_reward = get_base_reward(state, index)? - proposer_reward;
-        rewards[index as usize] += max_attester_reward / attestation.inclusion_delay;
+        let max_attester_reward = base_reward - proposer_reward;
+        rewards[index] += max_attester_reward / attestation.inclusion_delay;
     }
 
     // No penalties are associated with inclusion delay.
@@ -241,10 +254,11 @@ pub fn get_inactivity_penalty_deltas(
             get_matching_target_attestations(state, get_previous_epoch(state))?;
         let matching_target_attesting_indices =
             get_unslashed_attesting_indices(state, &matching_target_attestations)?;
+        let base_rewards = base_rewards(state)?;
 
         for index in get_eligible_validator_indices(state) {
-            let base_reward = get_base_reward(state, index)?;
-            let proposer_reward = get_proposer_reward(state, index)?;
+            let base_reward = base_rewards[index as usize];
+            let proposer_reward = base_reward / preset::PROPOSER_REWARD_QUOTIENT;
             penalties[index as usize] +=
                 constants::BASE_REWARDS_PER_EPOCH * base_reward - proposer_reward;
 
@@ -324,6 +338,9 @@ pub fn process_rewards_and_penalties(state: &mut BeaconState, config: &Config) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::beacon::containers::AttestationData;
+    use crate::beacon::containers::phase0::AggregationBits;
+    use crate::beacon::helpers::accessors::CommitteeCacheExt;
 
     #[test]
     fn finality_delay_is_zero_on_a_fresh_state() {
@@ -387,5 +404,88 @@ mod tests {
             balances_before,
             "the genesis epoch has no previous epoch to reward"
         );
+    }
+
+    /// [`get_inclusion_delay_deltas`]'s rewards as the specification writes
+    /// them: every attester looks through every attestation.
+    fn inclusion_delay_rewards_as_specified(state: &BeaconState) -> Vec<Gwei> {
+        let attestations =
+            get_matching_source_attestations(state, get_previous_epoch(state)).unwrap();
+        let attesters: Vec<_> = attestations
+            .iter()
+            .map(|one| get_unslashed_attesting_indices(state, std::slice::from_ref(one)).unwrap())
+            .collect();
+        let mut rewards = vec![0; state.validator_count()];
+        for index in get_unslashed_attesting_indices(state, &attestations).unwrap() {
+            let (attestation, _) = attestations
+                .iter()
+                .zip(&attesters)
+                .filter(|(_, attesters)| attesters.contains(&index))
+                .min_by_key(|(attestation, _)| attestation.inclusion_delay)
+                .unwrap();
+            let proposer_reward = get_proposer_reward(state, index).unwrap();
+            rewards[attestation.proposer_index as usize] += proposer_reward;
+            let own = get_base_reward(state, index).unwrap() - proposer_reward;
+            rewards[index as usize] += own / attestation.inclusion_delay;
+        }
+        rewards
+    }
+
+    /// 256 validators of uneven balances, one in seven slashed, whose previous
+    /// epoch is attested to by overlapping halves of each committee, included
+    /// at equal and at different delays by different proposers.
+    fn state_with_overlapping_attestations() -> BeaconState {
+        let mut state = crate::beacon::helpers::test_state::with_validators(256);
+        for index in 0..256u64 {
+            let validator = state.validator_mut(index).unwrap();
+            validator.effective_balance -= (index % 5) * preset::EFFECTIVE_BALANCE_INCREMENT;
+            validator.slashed = index % 7 == 0;
+        }
+        let committees = CommitteeCache::default();
+        let mut attestations = Vec::new();
+        for slot in 0..preset::slots_per_epoch() {
+            let epoch_committees = committees.committees(&state, 0);
+            let size = epoch_committees.committee(slot, 0).unwrap().len();
+            // The same delay twice, then a shorter one, then a longer one.
+            for (n, delay) in [3, 3, 1, 5].into_iter().enumerate() {
+                let mut bits = AggregationBits::with_length(size).unwrap();
+                for position in (0..size).filter(|position| (position + n) % 3 != 0) {
+                    bits.set(position, true).unwrap();
+                }
+                attestations.push(PendingAttestation {
+                    aggregation_bits: bits,
+                    data: AttestationData {
+                        slot,
+                        ..Default::default()
+                    },
+                    inclusion_delay: delay,
+                    proposer_index: slot * 4 + n as u64,
+                });
+            }
+        }
+        let BeaconState::Phase0(phase0) = &mut state else {
+            unreachable!("with_validators builds a phase0 state")
+        };
+        phase0.previous_epoch_attestations = attestations.try_into().unwrap();
+        state
+    }
+
+    #[test]
+    fn inclusion_delay_rewards_are_the_specifications() {
+        let state = state_with_overlapping_attestations();
+        let (rewards, penalties) = get_inclusion_delay_deltas(&state, &Config::mainnet()).unwrap();
+        assert_eq!(rewards, inclusion_delay_rewards_as_specified(&state));
+        assert!(rewards.iter().any(|reward| *reward > 0));
+        assert!(penalties.iter().all(|penalty| *penalty == 0));
+    }
+
+    #[test]
+    fn base_rewards_are_each_validators_own() {
+        let state = state_with_overlapping_attestations();
+        let one_by_one: Vec<Gwei> = (0..256)
+            .map(|index| get_base_reward(&state, index).unwrap())
+            .collect();
+        assert_eq!(base_rewards(&state).unwrap(), one_by_one);
+        assert_ne!(one_by_one[0], one_by_one[1], "balances differ");
     }
 }
