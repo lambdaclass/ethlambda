@@ -2503,6 +2503,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `REW-002` | Beacon | Phase0 epoch processing read the total active balance once per validator and looked for each attester's inclusion in every attestation, so an epoch of a mainnet-sized registry did not finish in half an hour. | One pass over the registry and one over the attestations; the tests compare both with the specification's per-validator form. |
 | `MET-002` | Beacon | A block published through the Beacon API was labelled `gossip`, with near-zero latency, among the arrivals from peers. | Labelled `local`. |
 | `API-015` | Beacon | Block production combined the sync committee signatures while holding the pool's lock, and a clock behind the head cut sync committee subscriptions short. | The signatures are copied out under the lock and combined after it, and the subscription limit takes the later of the clock and the head. |
+| `GOSSIP-007` | Beacon | A parent state that could not be read was read again, and failed again, once for every data column of a block: up to 128 times on one validation permit. | The first read that fails, whatever the error, drops the whole group; the next group reads again. |
 
 ### Evidence
 

@@ -4081,3 +4081,31 @@ target = "lib"
 names = [
     "beacon::sync_committee::tests::a_clock_behind_the_head_does_not_cut_a_subscription_short",
 ]
+
+[[invariant]]
+id = "GOSSIP-007"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "An unreadable parent state is read once per group of data columns"
+summary = """
+The sidecars of one signed header are checked as a group. A parent state that
+cannot be read, whether its row is corrupt or the read itself failed, drops all
+of them after one read, since each further read can be a full rebuild that fails
+the same way. The next group reads the state again.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+]
+min_executed = 1
+planted_patches = [
+    "gossip-007-unreadable-parent-read-per-column.patch",
+    "gossip-007-only-corrupt-state-remembered.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::column::tests::a_group_reads_an_unreadable_parent_state_once",
+]
