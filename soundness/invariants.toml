@@ -4162,3 +4162,32 @@ target = "lib"
 names = [
     "beacon::gossip::column::tests::a_group_reads_an_unreadable_parent_state_once",
 ]
+
+[[invariant]]
+id = "SYNC-008"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A peer's head past the clock counts only while the report is fresh"
+summary = """
+A `Status` head past the wall clock counts towards
+`lean_sync_peers_held_back{reason="future"}` and the slow-clock warning's
+majority for the lifetime of a report, as a head within the clock counts towards
+the network head. A peer that reported one once and then stopped answering
+leaves both counts though it stays connected; one that repeats it stays in them.
+"""
+covers = [
+    "crates/net/p2p/src/peer_heads.rs",
+]
+min_executed = 1
+planted_patches = [
+    "sync-008-future-heads-never-age-out.patch",
+    "sync-008-repeated-future-head-keeps-its-first-slot.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "peer_heads::tests::a_head_past_the_clock_is_forgotten_after_a_reports_lifetime",
+]

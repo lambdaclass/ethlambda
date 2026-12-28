@@ -78,6 +78,10 @@ pub struct SyncThresholds {
     /// legitimately hold a catching-up head still: the range batch custody
     /// wait (30 s), an execution client's retry ladder (about 26 s), lean
     /// proof verification of a whole batch.
+    ///
+    /// Given up on once *more* than this many slots are counted, the first one
+    /// behind counting as zero: a head flat throughout reads as syncing on
+    /// `stall_window + 1` distinct slots.
     pub stall_window: u64,
     /// How often the p2p layer re-asks each connected peer for its `Status`.
     ///

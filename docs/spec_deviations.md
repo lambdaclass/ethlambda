@@ -66,8 +66,10 @@ head trails the wall clock **and** its peers report a head ahead of it.
   start, a restart after an outage), and a network where nobody proposes stays
   stalled.
 - **Stall window:** a lead that does not turn into progress is given up on. A
-  node that has read as syncing on its peers' word for 16 slots in all
-  (`SyncThresholds::stall_window`) with its head flat throughout treats the
+  node that has read as syncing on its peers' word for more than
+  `SyncThresholds::stall_window` slots in all (16 on lean, an epoch on beacon;
+  the slot it fell behind in counts as zero, so duties resume on the 18th or
+  34th slot) with its head flat throughout treats the
   network as stalled and does its duties, until its head next advances. The
   slots are added up rather than counted from when the node last fell behind:
   each slot spent behind counts once, and a lead that lapses for less than the
@@ -140,6 +142,7 @@ duties on a stale head, and its votes are penalized as wrong or missed, never
 slashed. Without the window, a peer claiming a head it does not serve keeps
 such a node from doing any duty for as long as it keeps claiming, which costs
 those votes and the proposals with them.
+
 consensus-specs has no sync gate, and the Beacon API leaves `is_syncing` to the
 client.
 

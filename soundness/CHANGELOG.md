@@ -2537,6 +2537,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-014` | Beacon | Only `prepare_beacon_proposer` and builder registrations had the node prepare for a proposer. The Beacon API deprecates the first from gloas on, so a validator client that sends signed preferences alone had every payload build started at its slot. | Preferences submitted to this node are marked in the builder market and register their proposer for that slot. |
 | `CFG-002` | Shared | Both HTTP servers bound `--http-address`, so letting a Prometheus on another host scrape a node exposed the API, which trusts its callers, as well. | `--metrics-address` moves the metrics server alone. |
 | `GOSSIP-007` | Beacon | A parent state that could not be read was read again, and failed again, once for every data column of a block: up to 128 times on one validation permit. | The first read that fails, whatever the error, drops the whole group; the next group reads again. |
+| `SYNC-008` | Shared | A connected peer that once reported a head past the wall clock and then stopped answering stayed in the `future` count and the slow-clock majority for good. | Such a report ages out with the others. |
 
 ### Evidence
 

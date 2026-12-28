@@ -1,0 +1,15 @@
+# Planted bug: a repeated head past the clock ages out as if reported once.
+# Invariant: SYNC-008
+# Expect: peer_heads::tests::a_head_past_the_clock_is_forgotten_after_a_reports_lifetime
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -225,7 +225,7 @@ impl PeerHeads {
+         self.last_exchange.insert(peer, wall_slot);
+         if head_slot > wall_slot.saturating_add(FUTURE_HEAD_TOLERANCE) {
+             self.heads.remove(&peer);
+-            self.future.insert(peer, wall_slot);
++            self.future.entry(peer).or_insert(wall_slot);
+             return Report::Future;
+         }
+         self.future.remove(&peer);

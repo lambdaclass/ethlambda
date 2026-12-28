@@ -196,12 +196,14 @@ pub(crate) struct PeerHeads {
     /// `status/1` instead. A peer that merely asked in `status/1` is not one:
     /// it may speak both, and only `status/2` says where its history starts.
     without_status_v2: HashSet<PeerId>,
-    /// Connected peers whose latest `Status` head sat past the wall clock. A
+    /// Connected peers whose latest `Status` head sat past the wall clock, with
+    /// the wall-clock slot it arrived at: like a claim, it stops counting once
+    /// older than `SyncThresholds::report_lifetime`. A
     /// few are liars; most of them at once points at this node's own clock
     /// running slow, which drops every honest claim and leaves the node
     /// reading as synced however far behind it is (see
     /// [`Self::slow_clock_warning_due`]).
-    future: HashSet<PeerId>,
+    future: HashMap<PeerId, u64>,
     /// The wall-clock slot of the last warning that most peers report a head
     /// past the clock.
     slow_clock_warned_at: Option<u64>,
@@ -225,7 +227,7 @@ impl PeerHeads {
         self.last_exchange.insert(peer, wall_slot);
         if head_slot > wall_slot.saturating_add(FUTURE_HEAD_TOLERANCE) {
             self.heads.remove(&peer);
-            self.future.insert(peer);
+            self.future.insert(peer, wall_slot);
             return Report::Future;
         }
         self.future.remove(&peer);
@@ -255,12 +257,15 @@ impl PeerHeads {
             .retain(|_, failures| failures.last.saturating_add(longest) > wall_slot);
     }
 
-    /// Drop every report older than `lifetime` slots at `wall_slot`. Returns
-    /// whether any was dropped.
+    /// Drop every report older than `lifetime` slots at `wall_slot`, one past
+    /// the clock included: a peer that sent one and then stopped answering says
+    /// nothing about this node's clock any more. Returns whether any claim that
+    /// counted was dropped.
     pub(crate) fn expire(&mut self, wall_slot: u64, lifetime: u64) -> bool {
+        let fresh = |reported_at: u64| reported_at.saturating_add(lifetime) >= wall_slot;
+        self.future.retain(|_, reported_at| fresh(*reported_at));
         let before = self.heads.len();
-        self.heads
-            .retain(|_, claim| claim.reported_at.saturating_add(lifetime) >= wall_slot);
+        self.heads.retain(|_, claim| fresh(claim.reported_at));
         self.heads.len() != before
     }
 
@@ -347,7 +352,7 @@ impl PeerHeads {
             .count();
         let future = self
             .future
-            .iter()
+            .keys()
             .filter(|peer| !self.suspects.contains_key(*peer) && !cooling(peer))
             .count();
         HeldBack {
@@ -811,6 +816,39 @@ mod tests {
         // A head back within the clock counts again.
         heads.record(ahead, 11, H256::ZERO, 10, false);
         assert_eq!(heads.held_back(14, 4), held_back(1, 0, 1));
+    }
+
+    /// A head past the clock ages out with the claims: a peer that reported one
+    /// and then stopped answering, still connected, leaves both the held-back
+    /// count and the slow-clock majority after a report's lifetime. One that
+    /// keeps reporting it stays.
+    #[test]
+    fn a_head_past_the_clock_is_forgotten_after_a_reports_lifetime() {
+        let lifetime = SyncThresholds::LEAN.report_lifetime();
+        let interval = SyncThresholds::LEAN.status_refresh_slots;
+        let mut heads = PeerHeads::default();
+        let (silent, repeating) = (PeerId::random(), PeerId::random());
+        for peer in [silent, repeating] {
+            assert_eq!(
+                heads.record(peer, 1_000, H256::ZERO, 100, false),
+                Report::Future
+            );
+        }
+        heads.record(repeating, 1_000, H256::ZERO, 101, false);
+
+        let last = 100 + lifetime;
+        assert!(!heads.expire(last, lifetime));
+        assert_eq!(heads.held_back(last, interval).future, 2);
+        assert_eq!(heads.slow_clock_warning_due(last, 3, 1), Some(2));
+
+        assert!(
+            !heads.expire(last + 1, lifetime),
+            "it never counted as a claim"
+        );
+        assert_eq!(heads.held_back(last + 1, interval).future, 1);
+        assert_eq!(heads.slow_clock_warning_due(last + 1, 3, 1), None);
+        heads.expire(last + 2, lifetime);
+        assert_eq!(heads.held_back(last + 2, interval).future, 0);
     }
 
     #[test]
