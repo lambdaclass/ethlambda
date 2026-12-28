@@ -40,8 +40,12 @@ pub(crate) use base::json_response;
 
 #[derive(Debug, Clone)]
 pub struct RpcConfig {
+    /// The API server's bind address.
     pub http_address: IpAddr,
     pub api_port: u16,
+    /// The metrics server's bind address, its own so that a scraper on another
+    /// host does not need the API, which trusts its callers, off loopback too.
+    pub metrics_address: IpAddr,
     pub metrics_port: u16,
     /// Full client version string, as printed by `ethlambda --version`.
     ///
@@ -72,7 +76,8 @@ pub async fn start_test_driver_rpc_server(
     shutdown: CancellationToken,
 ) -> Result<(), std::io::Error> {
     let app = test_driver::build_router(driver);
-    serve(config.http_address, config.api_port, app, shutdown).await
+    let address = SocketAddr::new(config.http_address, config.api_port);
+    serve(address, app, shutdown).await
 }
 
 pub async fn start_rpc_server(
@@ -101,8 +106,8 @@ pub async fn start_rpc_server(
 /// the Beacon API, each built from its own chain's store.
 ///
 /// `Some(router)` serves it alongside them: merged onto one listener when
-/// `api_port == metrics_port`, otherwise on two independent servers, so
-/// pointing both flags at one port is supported rather than a
+/// both have one address and port, otherwise on two independent servers, so
+/// pointing both port flags at one port is supported rather than a
 /// misconfiguration. `None` serves only metrics and debug, on `metrics_port`;
 /// `api_port` is then unused. No caller in the binary passes `None`, since
 /// both chains now have an API of their own; `tests/http_servers.rs` pins that
@@ -124,32 +129,27 @@ pub async fn start_http_servers(
         metrics_app = metrics_app.merge(build_debug_router());
     }
 
-    let Some(api_router) = api_router else {
-        return serve(
-            config.http_address,
-            config.metrics_port,
-            metrics_app,
-            shutdown,
-        )
-        .await;
-    };
-
-    if config.api_port == config.metrics_port {
-        let app = Router::new().merge(api_router).merge(metrics_app);
-        return serve(config.http_address, config.api_port, app, shutdown).await;
-    }
-
-    let metrics_shutdown = shutdown.clone();
-    tokio::try_join!(
-        serve(config.http_address, config.api_port, api_router, shutdown),
-        serve(
-            config.http_address,
-            config.metrics_port,
-            metrics_app,
-            metrics_shutdown
-        ),
-    )?;
+    let servers = listeners(&config, api_router, metrics_app)
+        .into_iter()
+        .map(|(address, app)| serve(address, app, shutdown.clone()));
+    futures_util::future::try_join_all(servers).await?;
     Ok(())
+}
+
+/// What [`start_http_servers`] serves, and where: each listener's address and
+/// its router.
+fn listeners(
+    config: &RpcConfig,
+    api_router: Option<Router>,
+    metrics_app: Router,
+) -> Vec<(SocketAddr, Router)> {
+    let api = SocketAddr::new(config.http_address, config.api_port);
+    let metrics = SocketAddr::new(config.metrics_address, config.metrics_port);
+    match api_router {
+        None => vec![(metrics, metrics_app)],
+        Some(api_router) if api == metrics => vec![(api, api_router.merge(metrics_app))],
+        Some(api_router) => vec![(api, api_router), (metrics, metrics_app)],
+    }
 }
 
 /// How long [`serve`] waits, once shutdown starts, for responses still in
@@ -184,12 +184,11 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// of `app`, and any state `app` captured, until it finishes or the runtime it
 /// was spawned on shuts down.
 async fn serve(
-    address: IpAddr,
-    port: u16,
+    address: SocketAddr,
     app: Router,
     shutdown: CancellationToken,
 ) -> Result<(), std::io::Error> {
-    let listener = tokio::net::TcpListener::bind(SocketAddr::new(address, port)).await?;
+    let listener = tokio::net::TcpListener::bind(address).await?;
     serve_listener(listener, app, shutdown).await
 }
 
@@ -1591,6 +1590,73 @@ mod tests {
     /// done: this server starts before the chain actor, so the first thing it
     /// reads can be the last run's "complete", which the collector takes back
     /// once it finds a gap behind the head.
+    /// The metrics server binds its own address, the API keeps the other, and
+    /// the two share a listener only when address and port both match: a
+    /// scraper let in through `--metrics-address` reaches metrics alone.
+    #[tokio::test]
+    async fn only_metrics_are_served_on_an_address_given_to_metrics_alone() {
+        use tower::ServiceExt as _;
+
+        let routes =
+            |path: &'static str| Router::new().route(path, axum::routing::get(|| async {}));
+        let bound = |metrics_address: &str, metrics_port| {
+            let config = RpcConfig {
+                http_address: "127.0.0.1".parse().expect("an address"),
+                api_port: 5052,
+                metrics_address: metrics_address.parse().expect("an address"),
+                metrics_port,
+                version: "ethlambda/test",
+                heap_profiling: false,
+            };
+            listeners(&config, Some(routes("/api")), routes("/metrics"))
+        };
+        for (address, port, expected) in [
+            ("127.0.0.1", 5052, vec![("127.0.0.1:5052", true, true)]),
+            (
+                "127.0.0.1",
+                5054,
+                vec![
+                    ("127.0.0.1:5052", true, false),
+                    ("127.0.0.1:5054", false, true),
+                ],
+            ),
+            (
+                "0.0.0.0",
+                5054,
+                vec![
+                    ("127.0.0.1:5052", true, false),
+                    ("0.0.0.0:5054", false, true),
+                ],
+            ),
+            (
+                "10.0.0.1",
+                5052,
+                vec![
+                    ("127.0.0.1:5052", true, false),
+                    ("10.0.0.1:5052", false, true),
+                ],
+            ),
+        ] {
+            let mut served = Vec::new();
+            for (socket, app) in bound(address, port) {
+                let mut answers = Vec::new();
+                for path in ["/api", "/metrics"] {
+                    let request = axum::http::Request::get(path)
+                        .body(axum::body::Body::empty())
+                        .expect("a request");
+                    let response = app.clone().oneshot(request).await.expect("answered");
+                    answers.push(response.status().is_success());
+                }
+                served.push((socket.to_string(), answers[0], answers[1]));
+            }
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(socket, api, metrics)| (socket.to_owned(), api, metrics))
+                .collect();
+            assert_eq!(served, expected, "metrics on {address}:{port}");
+        }
+    }
+
     #[tokio::test]
     async fn the_light_client_backfill_outlives_the_last_runs_complete() {
         use ethlambda_storage::{

@@ -1,0 +1,16 @@
+# Planted bug: a wildcard and an address under it are accepted on one port.
+# Invariant: CFG-002
+# Expect: cli::tests::one_http_port_under_a_wildcard_and_another_address_is_rejected
+diff --git a/bin/ethlambda/src/cli.rs b/bin/ethlambda/src/cli.rs
+--- a/bin/ethlambda/src/cli.rs
++++ b/bin/ethlambda/src/cli.rs
+@@ -789,7 +789,8 @@ pub(crate) const DEFAULT_DISCOVERY_PORT: u16 = 9000;
+ fn wildcard_covers(a: IpAddr, b: IpAddr) -> bool {
+     let covers =
+         |wide: IpAddr, other: IpAddr| wide.is_unspecified() && (wide.is_ipv6() || other.is_ipv4());
+-    a != b && (covers(a, b) || covers(b, a))
++    let _ = (covers(a, b), covers(b, a));
++    false
+ }
+ 
+ impl CommonOptions {
