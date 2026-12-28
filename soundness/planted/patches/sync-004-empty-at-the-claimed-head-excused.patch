@@ -2,9 +2,10 @@
 # Invariant: SYNC-004
 # Expect: req_resp::handlers::tests::a_peer_empty_at_its_own_head_is_failed
 diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..676787853 100644
 --- a/crates/net/p2p/src/lib.rs
 +++ b/crates/net/p2p/src/lib.rs
-@@ -1116,7 +1116,7 @@ impl RangeSyncState {
+@@ -1239,7 +1239,7 @@ impl RangeSyncState {
          end_slot: u64,
          wall_slot: u64,
      ) -> bool {
@@ -12,4 +13,4 @@ diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
 +        let Some(&head) = self.peer_set.get(peer) else {
              return false;
          };
-         self.in_flight = false;
+         self.end_batch();

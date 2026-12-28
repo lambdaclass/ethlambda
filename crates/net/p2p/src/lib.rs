@@ -982,9 +982,15 @@ pub(crate) struct RangeSyncState {
     /// past the slots (see [`Self::next_batch`]) and never `current_range`,
     /// which only delivered blocks move. The word is settled by the next
     /// batch delivered ([`Self::settle_empty_answers`]), or against the peer
-    /// once it has stood for a stall window ([`Self::overdue_empty_answers`]).
+    /// once it has stood for a stall window ([`Self::overdue_empty_answers`])
+    /// or when the peer leaves before that.
     empty_through: HashMap<PeerId, EmptyAnswers>,
     pub(crate) in_flight: bool,
+    /// Whom the session is waiting on, and since when: the peer asked for the
+    /// batch in flight, or `None` while the next batch is held back for
+    /// import. The wait is held against no other peer's empty answers; see
+    /// [`EmptyAnswers::excused`].
+    waiting_on: Option<(Option<PeerId>, Instant)>,
     /// Set while the envelopes of the batch just delivered are being fetched
     /// and checked, which only gloas spans have.
     ///
@@ -1009,7 +1015,31 @@ struct EmptyAnswers {
     through: u64,
     /// The wall-clock slot of the first of them.
     since: u64,
+    /// How long since then the session waited on another peer's answer, or on
+    /// this node's own import. Peers are asked for a gap in turn, so without
+    /// this a slow one would run out the window of every other.
+    excused: Duration,
 }
+
+/// A peer's empty range answers that a block another peer delivered from the
+/// same slots contradicts, until that block is seen imported.
+///
+/// Handed over, a block is only its sender's word: its signature is checked at
+/// import. Taken for proof before that, one forged block in a run of missed
+/// slots would fail every honest peer that reported the run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Contradiction {
+    pub(crate) peer: PeerId,
+    /// The last slot the peer answered empty.
+    pub(crate) through: u64,
+    /// The batch's first block, the one block of it certain to lie in the
+    /// slots of every peer it contradicts.
+    pub(crate) block: H256,
+}
+
+/// Most [`Contradiction`]s kept at once; past it the oldest are forgotten,
+/// held against nobody.
+const MAX_CONTRADICTIONS: usize = 1_024;
 
 /// Where a beacon range batch held back for custody stands, as
 /// [`RangeSyncState::wait_for_custody`] reports it.
@@ -1032,6 +1062,7 @@ impl RangeSyncState {
             peer_set: HashMap::from([(peer, peer_head)]),
             empty_through: HashMap::new(),
             in_flight: false,
+            waiting_on: None,
             envelopes_pending: false,
             custody_wait_since: None,
             import_poll_at: None,
@@ -1046,11 +1077,49 @@ impl RangeSyncState {
             return false;
         }
         self.import_poll_at = Some(now + RANGE_BATCH_IMPORT_POLL);
+        self.wait_on(None, now);
         true
     }
 
-    pub(crate) fn end_import_wait(&mut self) {
-        self.import_poll_at = None;
+    pub(crate) fn end_import_wait(&mut self, now: Instant) {
+        if self.import_poll_at.take().is_some() {
+            self.end_wait(now);
+        }
+    }
+
+    /// Note that `peer` was asked at `now` for the session's next batch.
+    pub(crate) fn batch_sent(&mut self, peer: PeerId, now: Instant) {
+        self.in_flight = true;
+        self.wait_on(Some(peer), now);
+    }
+
+    /// Wait on `whom` from `now`: a peer's answer, or `None`, this node's own
+    /// import, which runs out: no more blocks are handed over while empty
+    /// answers stand. A custody wait is not noted here. Every batch can have
+    /// one, so excusing them would let a lone peer answer empty for hours.
+    fn wait_on(&mut self, whom: Option<PeerId>, now: Instant) {
+        self.end_wait(now);
+        self.waiting_on = Some((whom, now));
+    }
+
+    /// End the wait running at `now`, excusing every peer but the one waited
+    /// on.
+    fn end_wait(&mut self, now: Instant) {
+        let Some((whom, since)) = self.waiting_on.take() else {
+            return;
+        };
+        let waited = now.saturating_duration_since(since);
+        for (peer, empty) in &mut self.empty_through {
+            if Some(*peer) != whom {
+                empty.excused = empty.excused.saturating_add(waited);
+            }
+        }
+    }
+
+    /// Note that the batch in flight is over: answered, failed or dropped.
+    pub(crate) fn end_batch(&mut self) {
+        self.in_flight = false;
+        self.end_wait(Instant::now());
     }
 
     /// Whether the next batch is currently held back, for custody or import.
@@ -1103,7 +1172,15 @@ impl RangeSyncState {
     /// Fewest first, so that a peer answering empty takes one batch before
     /// every other peer has had its turn at the same slots, not every batch
     /// up to the head it claims.
-    pub(crate) fn next_batch(&self) -> Option<(PeerId, Range<u64>)> {
+    ///
+    /// Among peers at the same slot, those `contradictions` names go last:
+    /// either they or the block's sender lied, and which is not known before
+    /// the block imports. Last, not left out, or one forged block would keep
+    /// every honest peer that answered a gap from being asked again.
+    pub(crate) fn next_batch(
+        &self,
+        contradictions: &[Contradiction],
+    ) -> Option<(PeerId, Range<u64>)> {
         if self.in_flight || self.envelopes_pending || self.current_range.is_empty() {
             return None;
         }
@@ -1113,7 +1190,10 @@ impl RangeSyncState {
             .iter()
             .map(|(peer, head)| (*peer, self.next_slot_for(peer), *head))
             .filter(|(_, start, head)| head >= start)
-            .min_by_key(|(_, start, head)| (*start, std::cmp::Reverse(*head)))?;
+            .min_by_key(|(peer, start, head)| {
+                let contradicted = contradictions.iter().any(|c| c.peer == *peer);
+                (*start, contradicted, std::cmp::Reverse(*head))
+            })?;
         let batch_end = start
             .saturating_add(MAX_REQUEST_BLOCKS)
             .min(self.current_range.end)
@@ -1134,6 +1214,11 @@ impl RangeSyncState {
     /// not settled yet.
     pub(crate) fn empty_through(&self, peer: &PeerId) -> Option<u64> {
         self.empty_through.get(peer).map(|empty| empty.through)
+    }
+
+    /// The peers whose empty answers nothing has settled yet.
+    pub(crate) fn unsettled_peers(&self) -> Vec<PeerId> {
+        self.empty_through.keys().copied().collect()
     }
 
     /// Whether some peer has answered empty through `slot`, so that the batch
@@ -1157,13 +1242,14 @@ impl RangeSyncState {
         let Some(&head) = self.peer_set.get(peer).filter(|head| **head > end_slot) else {
             return false;
         };
-        self.in_flight = false;
+        self.end_batch();
         self.empty_through
             .entry(*peer)
             .and_modify(|empty| empty.through = end_slot)
             .or_insert(EmptyAnswers {
                 through: end_slot,
                 since: wall_slot,
+                excused: Duration::ZERO,
             });
         // The range is capped at `MAX_SYNC_RANGE` from where it began, and a
         // gap may be longer: keep a batch above it to ask for.
@@ -1180,6 +1266,8 @@ impl RangeSyncState {
     /// slots its own sender answered empty. Returns the peers it contradicts,
     /// which answered `first_slot` empty, each with the last slot it did so
     /// through; the others' answers cover slots the batch shows empty too.
+    /// The block is not verified yet, so contradicted is not failed: see
+    /// [`Contradiction`].
     pub(crate) fn settle_empty_answers(&mut self, first_slot: u64) -> Vec<(PeerId, u64)> {
         self.empty_through
             .drain()
@@ -1189,12 +1277,38 @@ impl RangeSyncState {
     }
 
     /// The peers whose empty answers nothing has settled for `window` slots at
-    /// `wall_slot`, each with the last slot it answered empty.
-    pub(crate) fn overdue_empty_answers(&self, wall_slot: u64, window: u64) -> Vec<(PeerId, u64)> {
+    /// `wall_slot`, which is `now`, less the time they are excused
+    /// ([`EmptyAnswers::excused`]), rounded up to a slot of `slot_ms`.
+    ///
+    /// A peer's own answers and the time nobody is asked anything are never
+    /// excused, so a peer that answers slowly runs out its own window, and all
+    /// of them together keep a session going for a window each, not for good.
+    pub(crate) fn overdue_empty_answers(
+        &self,
+        wall_slot: u64,
+        window: u64,
+        now: Instant,
+        slot_ms: u64,
+    ) -> Vec<PeerId> {
+        let overdue = |peer: &PeerId, empty: &EmptyAnswers| {
+            let running = self
+                .waiting_on
+                .filter(|(whom, _)| *whom != Some(*peer))
+                .map_or(Duration::ZERO, |(_, since)| {
+                    now.saturating_duration_since(since)
+                });
+            let excused_ms = empty.excused.saturating_add(running).as_millis();
+            let excused = excused_ms.div_ceil(u128::from(slot_ms.max(1)));
+            empty
+                .since
+                .saturating_add(window)
+                .saturating_add(u64::try_from(excused).unwrap_or(u64::MAX))
+                < wall_slot
+        };
         self.empty_through
             .iter()
-            .filter(|(_, empty)| empty.since.saturating_add(window) < wall_slot)
-            .map(|(peer, empty)| (*peer, empty.through))
+            .filter(|(peer, empty)| overdue(peer, empty))
+            .map(|(peer, _)| *peer)
             .collect()
     }
 
@@ -1204,13 +1318,13 @@ impl RangeSyncState {
     }
 
     pub(crate) fn complete_batch(&mut self, end_slot: u64) {
-        self.in_flight = false;
+        self.end_batch();
         self.current_range.start = self.current_range.start.max(end_slot.saturating_add(1));
         self.drop_stale_peers();
     }
 
     pub(crate) fn fail_peer(&mut self, peer: &PeerId) {
-        self.in_flight = false;
+        self.end_batch();
         self.remove_peer(peer);
         self.drop_stale_peers();
     }
@@ -2054,6 +2168,7 @@ impl P2P {
             range_sync_state: None,
             range_fetched_through,
             batches_awaiting_import: VecDeque::new(),
+            contradictions: Vec::new(),
             range_tail: None,
             beacon_status: None,
             head_watch: HeadWatch::default(),
@@ -2324,6 +2439,10 @@ pub struct P2PServer {
     /// not seen imported yet, oldest first; see
     /// [`MAX_RANGE_BATCHES_AWAITING_IMPORT`].
     pub(crate) batches_awaiting_import: VecDeque<H256>,
+    /// Empty range answers contradicted by a block not seen imported yet,
+    /// oldest first, on either chain. Kept here rather than in the session,
+    /// which can end before its last blocks import.
+    pub(crate) contradictions: Vec<Contradiction>,
     /// The last block a range answer handed to the chain actor, by its own
     /// root. A batch from above a gap links to it before it is imported; see
     /// `req_resp::handlers::builds_below`.
@@ -3579,6 +3698,9 @@ impl P2PServer {
         for peer in self.head_watch.reached(head_slot) {
             self.peer_heads.note_range_success(&peer);
         }
+        // Before anything below forgets the contradictions still waiting: one
+        // whose block has imported is settled whatever became of the rest.
+        peer_heads::fail_contradicted_peers(self);
         // A head that moved back below the watermark (an `INVALID` cut, a
         // reorg onto a shorter branch) leaves what was handed over above it
         // off the chain being followed: the watermark is no floor there any
@@ -3600,6 +3722,7 @@ impl P2PServer {
             );
             self.range_fetched_through = head_slot;
             self.batches_awaiting_import.clear();
+            self.contradictions.clear();
             self.end_range_session();
             self.head_watch.forget_deliveries();
         }
@@ -3614,6 +3737,9 @@ impl P2PServer {
         let delivering = above_head && (self.range_sync_state.is_some() || watermark_moved);
         if !above_head {
             self.head_watch.clear_delivery();
+            // The head passed everything handed over, and these blocks are
+            // still not imported: they were on no chain it follows.
+            self.contradictions.clear();
         }
         peer_heads::fail_overdue_empty_answers(self, wall_slot);
         // Suspects the head has passed, or that have served their time.
@@ -3631,6 +3757,9 @@ impl P2PServer {
         );
         self.range_fetched_through = head_slot;
         self.batches_awaiting_import.clear();
+        // Nor did the blocks that contradicted empty answers, which leaves
+        // those answers unrefuted.
+        self.contradictions.clear();
         // A session still running is fetching past blocks that never
         // imported, and its batch in flight would raise the watermark again:
         // both go, and an answer to that batch now matches no request (nor
@@ -3665,6 +3794,20 @@ impl P2PServer {
                 } | PendingRequestKind::EnvelopeRange { .. }
             )
         });
+    }
+
+    /// Hold `peers`, each with the last slot it answered empty, to `block`,
+    /// handed over from those slots, once it imports; see [`Contradiction`].
+    pub(crate) fn note_contradictions(&mut self, peers: Vec<(PeerId, u64)>, block: H256) {
+        let contradiction = |(peer, through)| Contradiction {
+            peer,
+            through,
+            block,
+        };
+        self.contradictions
+            .extend(peers.into_iter().map(contradiction));
+        let over = self.contradictions.len().saturating_sub(MAX_CONTRADICTIONS);
+        self.contradictions.drain(..over);
     }
 
     /// Act on what each connected peer is due at `now`; see
@@ -5294,6 +5437,7 @@ pub(crate) mod test_support {
             range_sync_state: None,
             range_fetched_through: 0,
             batches_awaiting_import: Default::default(),
+            contradictions: Default::default(),
             range_tail: None,
             beacon_status: None,
             head_watch: crate::HeadWatch::default(),
@@ -7801,12 +7945,12 @@ mod tests {
         let mut state = RangeSyncState::new(10..3000, first_peer, 500);
         state.merge_peer(second_peer, 2000, 3000);
 
-        let (selected_peer, batch) = state.next_batch().expect("batch available");
+        let (selected_peer, batch) = state.next_batch(&[]).expect("batch available");
         assert_eq!(selected_peer, second_peer);
         assert_eq!(batch, 10..(10 + MAX_REQUEST_BLOCKS));
 
         state.in_flight = true;
-        assert!(state.next_batch().is_none());
+        assert!(state.next_batch(&[]).is_none());
     }
 
     #[test]

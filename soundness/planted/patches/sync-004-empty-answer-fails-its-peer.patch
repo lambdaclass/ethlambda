@@ -2,9 +2,10 @@
 # Invariant: SYNC-004
 # Expect: req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_batch
 diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..a0bf7da7d 100644
 --- a/crates/net/p2p/src/lib.rs
 +++ b/crates/net/p2p/src/lib.rs
-@@ -1116,7 +1116,7 @@ impl RangeSyncState {
+@@ -1239,7 +1239,7 @@ impl RangeSyncState {
          end_slot: u64,
          wall_slot: u64,
      ) -> bool {
@@ -12,4 +13,4 @@ diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
 +        let Some(&head) = self.peer_set.get(peer).filter(|_| end_slot == u64::MAX) else {
              return false;
          };
-         self.in_flight = false;
+         self.end_batch();

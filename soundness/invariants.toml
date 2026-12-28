@@ -3769,37 +3769,69 @@ that serve it.
 
 The word is always settled. The peer's next blocks must build on a block from
 before the slots it answered empty, or none of them is forwarded and it is
-failed. It is failed too when another peer delivers a block in those slots,
-when it answers empty at the very head it claims, when it takes its claim back,
-and when nothing has settled its word for a stall window. A head whose block
-this node has is at that block's slot, not the one claimed for it: naming a
-block from the gap or below it takes the claim back, and so does importing the
-one it named. The peer that has answered for the fewest slots is asked first,
-so one that answers empty cannot take every batch.
+failed. That holds for every batch asked for from above the session's cursor,
+whatever is on record for its sender, and a batch whose sender has left the
+session is dropped and asked for again. An answer or a failure from a session
+that has ended moves no later one.
+
+The peer is failed when it answers empty at the very head it claims, when it
+takes its claim back, when it disconnects or turns up on another fork digest with
+its word unsettled, and when nothing has settled it for a stall window, not
+counting the time the session waited on other peers or on this node's import. A
+head whose block this node has is at that block's slot, not the one claimed for
+it: naming a block from the gap or below it takes the claim back, and so does
+importing the one it named, whether or not a higher claim stands.
+
+A block another peer delivers in those slots fails it only once the block is
+imported: until then the block is its sender's word too. If it never is, nobody
+is failed for it, and meanwhile the peers it contradicts are asked after the
+others, not left out. The peer that has answered for the fewest slots is asked
+first, so one that answers empty cannot take every batch.
 """
 covers = [
     "crates/net/p2p/src/lib.rs",
     "crates/net/p2p/src/peer_heads.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 15
+min_executed = 25
 planted_patches = [
     "sync-004-any-peer-walks-first.patch",
     "sync-004-claim-imported-in-the-gap-unpunished.patch",
     "sync-004-claim-taken-back-unpunished.patch",
+    "sync-004-contradicted-peer-not-asked-again.patch",
     "sync-004-contradicted-peer-not-failed.patch",
+    "sync-004-disconnect-sheds-empty-answers.patch",
+    "sync-004-dropped-blocks-still-contradict.patch",
     "sync-004-empty-answer-fails-its-peer.patch",
     "sync-004-empty-at-the-claimed-head-excused.patch",
+    "sync-004-ended-sessions-empty-answer-taken.patch",
+    "sync-004-ended-sessions-failure-counted.patch",
+    "sync-004-foreign-digest-sheds-empty-answers.patch",
     "sync-004-held-head-at-the-claimed-slot.patch",
+    "sync-004-import-hold-charged.patch",
+    "sync-004-late-batch-after-leaving-accepted.patch",
+    "sync-004-link-asked-only-of-answers-on-record.patch",
+    "sync-004-only-the-top-claim-looked-at.patch",
+    "sync-004-own-answer-excused.patch",
     "sync-004-parent-inside-the-gap-accepted.patch",
+    "sync-004-parked-block-contradicts.patch",
+    "sync-004-unimported-block-contradicts.patch",
     "sync-004-unlinked-blocks-forwarded.patch",
     "sync-004-unsettled-answers-never-expire.patch",
+    "sync-004-waiting-in-line-charged.patch",
 ]
 
 [[invariant.tests]]
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "req_resp::handlers::tests::a_batch_from_a_peer_that_left_the_session_is_dropped",
+    "req_resp::handlers::tests::a_batch_from_above_the_cursor_links_below_it_whoever_sent_it",
+    "req_resp::handlers::tests::a_beacon_answer_from_an_ended_session_moves_no_later_one",
+    "req_resp::handlers::tests::a_beacon_batch_is_dropped_with_its_peer_and_links_below_the_cursor",
+    "req_resp::handlers::tests::a_beacon_block_in_a_gap_contradicts_only_once_it_imports",
+    "req_resp::handlers::tests::a_block_imported_in_a_gap_fails_the_peers_that_answered_it_empty",
+    "req_resp::handlers::tests::a_block_that_never_imports_fails_no_peer_that_answered_it_empty",
     "req_resp::handlers::tests::a_claim_imported_inside_the_gap_takes_the_empty_answers_back",
     "req_resp::handlers::tests::a_gap_asked_of_several_peers_asks_for_its_columns_once",
     "req_resp::handlers::tests::a_gap_costs_no_honest_peer_its_standing",
@@ -3807,7 +3839,9 @@ names = [
     "req_resp::handlers::tests::a_parent_inside_the_gap_does_not_prove_it_empty",
     "req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one",
     "req_resp::handlers::tests::a_peer_empty_at_its_own_head_is_failed",
+    "req_resp::handlers::tests::a_peer_that_leaves_with_its_empty_answers_unsettled_cools_down",
     "req_resp::handlers::tests::a_status_does_not_reset_what_a_peer_answered_empty",
+    "req_resp::handlers::tests::an_import_hold_is_not_held_against_empty_answers",
     "req_resp::handlers::tests::beacon_blocks_that_do_not_link_below_the_gap_are_refused",
     "req_resp::handlers::tests::beacon_range_sync_passes_a_gap_longer_than_a_batch",
     "req_resp::handlers::tests::blocks_that_do_not_link_below_the_gap_are_refused",
@@ -3815,6 +3849,7 @@ names = [
     "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_batch",
     "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_sessions_range",
     "req_resp::handlers::tests::range_sync_passes_a_gap_right_above_the_head",
+    "req_resp::handlers::tests::time_spent_waiting_on_another_peer_is_not_held_against_empty_answers",
 ]
 
 [[invariant]]

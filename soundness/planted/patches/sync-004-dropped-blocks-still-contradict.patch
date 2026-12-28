@@ -1,0 +1,15 @@
+# Planted bug: contradictions by blocks given up on are kept
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_block_that_never_imports_fails_no_peer_that_answered_it_empty
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..f13152494 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3759,7 +3759,6 @@ impl P2PServer {
+         self.batches_awaiting_import.clear();
+         // Nor did the blocks that contradicted empty answers, which leaves
+         // those answers unrefuted.
+-        self.contradictions.clear();
+         // A session still running is fetching past blocks that never
+         // imported, and its batch in flight would raise the watermark again:
+         // both go, and an answer to that batch now matches no request (nor

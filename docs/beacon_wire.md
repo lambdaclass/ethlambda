@@ -1861,16 +1861,45 @@ has to build on one from before the slots it answered empty: the last block
 range sync handed to the actor (`P2PServer::range_tail`), or any this node has
 imported (`builds_below`). If it does, the batch is taken and the cursor moves
 past the gap. If not, none of it is forwarded, the peer is failed, and the gap
-is asked of the next peer from its start. Another peer's block inside the gap
-fails every peer that answered it empty, and so does an empty answer at the
-head a peer claims, a `Status` that lowers the claim into the gap, or a stall
-window with nothing to settle the word. A claimed head whose block this node has
-is at that block's slot, whatever slot the `Status` gives it
-(`peer_heads::empty_answers_taken_back`), so naming an old block at a slot above
-the gap lowers the claim too, and so does a claim whose block is imported later
-from inside the gap. The peer
-that has answered for the fewest slots is asked first (`next_batch`), so one
-answering empty takes one batch per turn of the others. The gap's columns are
+is asked of the next peer from its start. The rule goes by where the batch
+starts, above the cursor, not by what is on record for its sender
+(`links_below_the_gap`): a peer that left the session and joined it again before
+its batch arrived has nothing on record. A batch whose sender is not in the
+session when it arrives is dropped and asked for again
+(`drop_departed_peers_batch`), and whatever comes back for a session that has
+ended is dropped too, an empty answer or a failure included.
+
+The word fails the peer when its answer is empty at the very head it claims,
+when a `Status` lowers the claim into the gap, and when the peer leaves the
+session with it unsettled, by disconnecting or on another fork digest: the
+failure outlives the connection, so reconnecting does not put the peer first in
+line again. A claimed head whose block this node has is at that block's slot,
+whatever slot the `Status` gives it (`peer_heads::takes_empty_answers_back`), so
+naming an old block at a slot above the gap lowers the claim too, and so does a
+claim whose block is imported later from inside the gap. `publish` looks for the
+latter among all peers with empty answers to settle, not only at the highest
+claim.
+
+Another peer's block inside the gap fails the peers that answered it empty, but
+only once it imports (`P2PServer::contradictions`,
+`peer_heads::fail_contradicted_peers`). Handed over, it is as much its sender's
+word as the empty answer was, and one forged block would otherwise fail every
+honest peer that reported a real gap. Each is held to the batch's first block,
+the one certain to lie in all of their gaps, and looked up once a slot with
+`Store::has_admitted_block`. Until then those peers are asked after the others at
+the same slot, and still asked: left out, they would leave the session with
+nobody but the block's sender. If the watermark drops back to the head, or the
+head passes everything handed over, the block is given up on and nobody is
+failed.
+
+A word nothing settles for a stall window fails its peer as well, less the time
+the session was waiting on another peer's answer or holding a batch back for its
+own import (`RangeSyncState::overdue_empty_answers`). Peers are asked for a gap
+in turn, so a slow one would otherwise run out the window of all the honest ones
+behind it. Its own answers count, so it runs out its own.
+
+The peer that has answered for the fewest slots is asked first (`next_batch`), so
+one answering empty takes one batch per turn of the others. The gap's columns are
 asked for once, with the first request for its blocks. Lean does the same,
 less the columns; see also the stall window in
 [spec_deviations.md](./spec_deviations.md).

@@ -95,16 +95,20 @@ head trails the wall clock **and** its peers report a head ahead of it.
   that peer's own word: the peer is asked for the slots above, range sync's
   cursor stays where it is, and the word ends in a failure unless the peer then
   delivers a block that builds on one from before the slots it answered empty
-  (`RangeSyncState::empty_through`). It fails too when another peer delivers a
-  block in those slots, when it is empty at the very head it claims, and when
-  it lowers its claim into them (a head whose block this node has counts at that
-  block's slot, not at the claimed one), or when nothing settles it within a stall
-  window. Peers that have answered for the fewest slots
+  (`RangeSyncState::empty_through`). It fails too when a block another peer
+  delivered from those slots imports, when it is empty at the very head it claims,
+  when it lowers its claim into them (a head whose block this node has counts at
+  that block's slot, not at the claimed one), when the peer leaves the session
+  first, or when nothing settles it within a stall window, not counting the time
+  spent waiting on other peers. Peers that have answered for the fewest slots
   are asked first, so one that answers empty takes one batch before every other
-  peer has been asked for the same slots. Two costs: a gap is asked of each
-  peer in the session in turn, and a peer whose blocks above the gap build on a
+  peer has been asked for the same slots. Four costs: a gap is asked of each
+  peer in the session in turn; a peer whose blocks above the gap build on a
   branch this node has none of is failed, leaving that branch to the parent
-  lookups of gossiped blocks. The cost: if the node's own
+  lookups of gossiped blocks; an honest peer that disconnects while its empty
+  answers stand sits out a refresh interval when it returns; and a valid block
+  of a branch the chain left, delivered by another peer from inside the gap,
+  counts against the peers that follow the chain. The cost: if the node's own
   import stalls for a window (an execution client down), the honest peers
   that delivered the lowest batch stop counting too, and the node reads as synced on its stale head
   until the head passes what they handed over, or for 4 stall windows at

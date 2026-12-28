@@ -1,0 +1,16 @@
+# Planted bug: an empty beacon answer from a session that has ended counts for the one running
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_beacon_answer_from_an_ended_session_moves_no_later_one
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index bda3801e8..e0d4b343c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -5518,7 +5518,7 @@ async fn handle_beacon_blocks_by_range_response(
+     let received = blocks.len();
+     // As on lean, and before anything is made of the answer: an empty one
+     // would be taken for the running session's own.
+-    if session_has_ended(server, session) {
++    if session_has_ended(server, session) && received > 0 {
+         debug!(
+             %peer,
+             start_slot,
