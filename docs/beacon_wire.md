@@ -1692,14 +1692,18 @@ A column with nobody left to ask for it, as for the first lookups after a start,
 is remembered (`P2PServer::unasked_columns`) for 30 s or until the chain actor's
 next per-slot re-ask. A `metadata/3` answer that shows a peer to keep it has it
 asked for at once (`ask_new_custodian`), so the wait is for a custodian and not
-for the next slot. A peer sets this off once per column it announces.
+for the next slot. A peer sets this off once per column it announces. An ask for
+some of a block's columns that reaches nobody puts them back beside the others
+(`remember_unasked_columns`), and the 30 s go on from where they were.
 
 A peer whose answer, by root or by range, carried a column the chain checks
 refused is not asked for any column for 30 minutes (`BAD_COLUMN_COOLDOWN`), as a
 custodian or otherwise (`may_ask_for_columns`): every forged column costs this
 node its proof checks. Only a refusal counts (`ColumnVerdict::is_rejected`), not
 a column ignored, parked or never judged, whose reasons are this node's.
-Reconnecting does not clear it. A column parked for its block and refused only
+Reconnecting does not clear it, and the `metadata/3` answer such a peer then
+gives sets off no `ask_new_custodian`: the lookup would go to the other peers
+again. A column parked for its block and refused only
 when it is checked again is held against nobody, since its sender is not kept.
 The peer stays connected and is still asked for blocks.
 
@@ -1855,7 +1859,11 @@ past the gap. If not, none of it is forwarded, the peer is failed, and the gap
 is asked of the next peer from its start. Another peer's block inside the gap
 fails every peer that answered it empty, and so does an empty answer at the
 head a peer claims, a `Status` that lowers the claim into the gap, or a stall
-window with nothing to settle the word. The peer
+window with nothing to settle the word. A claimed head whose block this node has
+is at that block's slot, whatever slot the `Status` gives it
+(`peer_heads::empty_answers_taken_back`), so naming an old block at a slot above
+the gap lowers the claim too, and so does a claim whose block is imported later
+from inside the gap. The peer
 that has answered for the fewest slots is asked first (`next_batch`), so one
 answering empty takes one batch per turn of the others. The gap's columns are
 asked for once, with the first request for its blocks. Lean does the same,

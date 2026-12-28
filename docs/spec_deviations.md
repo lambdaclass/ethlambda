@@ -97,7 +97,8 @@ head trails the wall clock **and** its peers report a head ahead of it.
   delivers a block that builds on one from before the slots it answered empty
   (`RangeSyncState::empty_through`). It fails too when another peer delivers a
   block in those slots, when it is empty at the very head it claims, and when
-  it lowers its claim into them, or when nothing settles it within a stall
+  it lowers its claim into them (a head whose block this node has counts at that
+  block's slot, not at the claimed one), or when nothing settles it within a stall
   window. Peers that have answered for the fewest slots
   are asked first, so one that answers empty takes one batch before every other
   peer has been asked for the same slots. Two costs: a gap is asked of each

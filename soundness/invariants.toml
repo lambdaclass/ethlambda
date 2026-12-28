@@ -1347,7 +1347,9 @@ ones that ended or were replaced.
 A request that never went out leaves nothing behind: its columns can be asked
 for again, an ask beyond a peer's custody is not spent, a peer sent nothing
 keeps its turn, and a lookup with nothing on the wire ends. A lookup that
-replaced the one that asked is not touched.
+replaced the one that asked is not touched. An ask that reaches nobody for some
+of a block's columns keeps the others that wait for a custodian, and does not
+start their wait over.
 """
 covers = [
     "crates/blockchain/src/beacon_columns.rs",
@@ -1357,10 +1359,12 @@ covers = [
     "crates/net/p2p/src/lib.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 29
+min_executed = 30
 planted_patches = [
     "da-004-answer-not-split-by-block.patch",
     "da-004-block-named-twice-across-lookups.patch",
+    "da-004-failed-ask-forgets-the-other-columns.patch",
+    "da-004-failed-ask-restarts-the-wait.patch",
     "da-004-failure-settles-the-first-block-only.patch",
     "da-004-left-out-block-not-held-against-its-custodian.patch",
     "da-004-lookup-with-nothing-sent-kept.patch",
@@ -1413,6 +1417,7 @@ names = [
     "req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone",
     "req_resp::handlers::tests::retries_due_together_are_asked_in_one_request_per_peer",
     "req_resp::handlers::tests::two_asks_of_one_peer_about_one_block_are_one_identifier",
+    "tests::a_failed_ask_for_one_column_keeps_the_others_waiting",
     "tests::a_lone_ask_goes_out_at_once_in_a_request_of_its_own",
     "tests::held_roots_re_asked_together_cost_each_peer_one_request",
     "tests::one_root_twice_in_one_batch_is_one_lookup_asked_once",
@@ -3764,21 +3769,26 @@ The word is always settled. The peer's next blocks must build on a block from
 before the slots it answered empty, or none of them is forwarded and it is
 failed. It is failed too when another peer delivers a block in those slots,
 when it answers empty at the very head it claims, when it takes its claim back,
-and when nothing has settled its word for a stall window. The peer that has answered for the fewest slots is asked first, so one
-that answers empty cannot take every batch.
+and when nothing has settled its word for a stall window. A head whose block
+this node has is at that block's slot, not the one claimed for it: naming a
+block from the gap or below it takes the claim back, and so does importing the
+one it named. The peer that has answered for the fewest slots is asked first,
+so one that answers empty cannot take every batch.
 """
 covers = [
     "crates/net/p2p/src/lib.rs",
     "crates/net/p2p/src/peer_heads.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 13
+min_executed = 15
 planted_patches = [
     "sync-004-any-peer-walks-first.patch",
+    "sync-004-claim-imported-in-the-gap-unpunished.patch",
     "sync-004-claim-taken-back-unpunished.patch",
     "sync-004-contradicted-peer-not-failed.patch",
     "sync-004-empty-answer-fails-its-peer.patch",
     "sync-004-empty-at-the-claimed-head-excused.patch",
+    "sync-004-held-head-at-the-claimed-slot.patch",
     "sync-004-parent-inside-the-gap-accepted.patch",
     "sync-004-unlinked-blocks-forwarded.patch",
     "sync-004-unsettled-answers-never-expire.patch",
@@ -3788,8 +3798,10 @@ planted_patches = [
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "req_resp::handlers::tests::a_claim_imported_inside_the_gap_takes_the_empty_answers_back",
     "req_resp::handlers::tests::a_gap_asked_of_several_peers_asks_for_its_columns_once",
     "req_resp::handlers::tests::a_gap_costs_no_honest_peer_its_standing",
+    "req_resp::handlers::tests::a_held_head_is_judged_by_its_blocks_slot_not_the_claimed_one",
     "req_resp::handlers::tests::a_parent_inside_the_gap_does_not_prove_it_empty",
     "req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one",
     "req_resp::handlers::tests::a_peer_empty_at_its_own_head_is_failed",
@@ -3946,15 +3958,17 @@ summary = """
 A peer whose by-root or by-range answer carried a column the chain checks
 refused is chosen for no column request until a cooldown ends, whether as a
 custodian, as a peer of unknown custody or beyond its custody, and across a
-reconnect. A column ignored, parked or never judged is held against nobody.
+reconnect. Nor does what it says it keeps set off a lookup from the other
+peers. A column ignored, parked or never judged is held against nobody.
 """
 covers = [
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 3
+min_executed = 4
 planted_patches = [
     "peer-009-by-range-refusal-forgotten.patch",
     "peer-009-by-root-refusal-forgotten.patch",
+    "peer-009-excluded-peer-sets-off-a-lookup.patch",
     "peer-009-ignored-columns-punished.patch",
     "peer-009-unknown-custody-still-asked.patch",
 ]
@@ -3965,6 +3979,7 @@ target = "lib"
 names = [
     "req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect",
     "req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again",
+    "req_resp::handlers::tests::a_peer_not_asked_for_columns_sets_off_no_lookup_by_reconnecting",
     "req_resp::handlers::tests::only_a_refused_column_is_held_against_its_sender",
 ]
 

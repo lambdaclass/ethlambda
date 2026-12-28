@@ -1,0 +1,19 @@
+# Planted bug: an ask that reaches nobody starts the wait of a block's unasked columns over
+# Invariant: DA-004
+# Expect: tests::a_failed_ask_for_one_column_keeps_the_others_waiting
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4a4d65a03..7cd0c954d 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3378,9 +3378,10 @@ pub(crate) fn remember_unasked_columns(
+ ) {
+     let unasked = &mut server.unasked_columns;
+     unasked.retain(|_, (since, _)| since.elapsed() < UNASKED_COLUMNS_KEPT);
+-    let (_, kept) = unasked
++    let (since, kept) = unasked
+         .entry(block_root)
+         .or_insert_with(|| (Instant::now(), Vec::new()));
++    *since = Instant::now();
+     for column in columns {
+         if !kept.contains(&column) {
+             kept.push(column);

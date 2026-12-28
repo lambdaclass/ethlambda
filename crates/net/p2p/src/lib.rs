@@ -3367,7 +3367,10 @@ fn queue_missing_columns(
 /// which the chain actor asks again for a block it still holds.
 const UNASKED_COLUMNS_KEPT: Duration = Duration::from_secs(30);
 
-/// Keep `columns` of `block_root` for [`ask_new_custodian`].
+/// Keep `columns` of `block_root` for [`ask_new_custodian`], beside the ones
+/// already kept: an ask for some of a block's columns that reached nobody leaves
+/// the others waiting. An entry still counts from when it was first made, so
+/// asks that keep failing do not keep it past [`UNASKED_COLUMNS_KEPT`].
 pub(crate) fn remember_unasked_columns(
     server: &mut P2PServer,
     block_root: H256,
@@ -3375,7 +3378,14 @@ pub(crate) fn remember_unasked_columns(
 ) {
     let unasked = &mut server.unasked_columns;
     unasked.retain(|_, (since, _)| since.elapsed() < UNASKED_COLUMNS_KEPT);
-    unasked.insert(block_root, (Instant::now(), columns));
+    let (_, kept) = unasked
+        .entry(block_root)
+        .or_insert_with(|| (Instant::now(), Vec::new()));
+    for column in columns {
+        if !kept.contains(&column) {
+            kept.push(column);
+        }
+    }
 }
 
 /// Ask for the missing columns nobody was asked for, among `learned`: columns
@@ -8733,6 +8743,37 @@ mod tests {
         ask_new_custodian(&mut server, &[2]).await;
 
         assert_eq!(column_requests(&server), vec![vec![(root, vec![2])]]);
+    }
+
+    /// An ask for one of a block's columns that reaches nobody puts it back
+    /// beside the ones that were not asked for, each once. The wait goes on from
+    /// where it was, and one that has run out leaves nothing behind.
+    #[tokio::test]
+    async fn a_failed_ask_for_one_column_keeps_the_others_waiting() {
+        let (mut server, _, _) = column_server().await;
+        server.connected_peers.clear();
+        let root = H256::repeat_byte(0x75);
+        let since = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock is past a second");
+        server.unasked_columns.insert(root, (since, vec![1, 2]));
+
+        for _ in 0..2 {
+            ask_new_custodian(&mut server, &[1]).await;
+            assert!(server.outbound_requests.is_empty(), "nobody is connected");
+            let (kept_since, mut kept) = server.unasked_columns[&root].clone();
+            kept.sort_unstable();
+            assert_eq!((kept_since, kept), (since, vec![1, 2]));
+        }
+
+        let old = Instant::now()
+            .checked_sub(UNASKED_COLUMNS_KEPT + Duration::from_secs(1))
+            .expect("the clock is past the window");
+        server.unasked_columns.insert(root, (old, vec![2]));
+        remember_unasked_columns(&mut server, root, vec![1, 1]);
+        let (kept_since, kept) = &server.unasked_columns[&root];
+        assert!(*kept_since > old);
+        assert_eq!(*kept, vec![1]);
     }
 
     #[tokio::test]

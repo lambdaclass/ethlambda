@@ -334,7 +334,11 @@ async fn handle_outbound_response(
                     peer_count, "P2P message received"
                 );
                 let learned = handle_metadata_response(server, peer, metadata);
-                crate::ask_new_custodian(server, &learned).await;
+                // A peer that may not be asked is no new custodian: the lookup
+                // would go to the others again, and start the columns' wait over.
+                if may_ask_for_columns(server, &peer) {
+                    crate::ask_new_custodian(server, &learned).await;
+                }
                 // A peer's custody usually becomes known here, so
                 // a range batch held back for it may go now.
                 resume_held_range_batch(server, ctx).await;
@@ -9884,6 +9888,58 @@ pub(crate) mod tests {
         assert!(could_be_asked(&mut server, peer, 1), "for a while only");
     }
 
+    /// A peer held back for a forged column that comes back and says what it
+    /// keeps is no new custodian: the columns nobody was asked for go on
+    /// waiting as they were, and no other peer is asked again on its account.
+    /// Any other peer that says the same has them asked for.
+    #[tokio::test]
+    async fn a_peer_not_asked_for_columns_sets_off_no_lookup_by_reconnecting() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let root = H256::repeat_byte(0x74);
+        for excluded in [true, false] {
+            let peer =
+                PeerId::from_public_key(&libp2p::identity::Keypair::generate_secp256k1().public());
+            // Known not to keep column 1, but it may be asked beyond its custody.
+            let other = PeerId::random();
+            let mut server = beacon_server_with(&[(peer, None), (other, Some(vec![5]))]).await;
+            if excluded {
+                let refused =
+                    ColumnVerdict::Dropped(GossipOutcome::Reject(GossipRejectReason::Kzg));
+                settle_range_columns(&mut server, peer, None, &[(1, refused)]);
+            }
+            let (first, second) = (connection(CONNECTION), connection(2));
+            server.lifecycles.disconnected(&peer, &first);
+            let inbound = ConnectionDirection::Inbound;
+            server
+                .lifecycles
+                .connected(peer, second, inbound, Instant::now());
+            let since = Instant::now();
+            server.unasked_columns.insert(root, (since, vec![1]));
+
+            let metadata = BeaconMetaData::V3(crate::beacon::messages::MetaDataV3 {
+                seq_number: 1,
+                attnets: Default::default(),
+                syncnets: Default::default(),
+                custody_group_count: 128,
+            });
+            let answer = Response::success(ResponsePayload::MetaData(metadata));
+            let id = request_id(&server, ReqRespProtocol::BeaconMetadataV3).await;
+            deliver(&mut server, &ctx, (peer, second), id, answer).await;
+
+            assert_eq!(server.peer_custody[&peer].len(), NUMBER_OF_COLUMNS);
+            if excluded {
+                assert!(server.outbound_requests.is_empty());
+                assert!(server.pending_column_requests.is_empty());
+                assert_eq!(server.unasked_columns[&root], (since, vec![1]));
+            } else {
+                let asked = &server.pending_column_requests[&root].asked;
+                assert_eq!(*asked, HashMap::from([(1, peer)]));
+                assert!(server.unasked_columns.is_empty());
+            }
+        }
+    }
+
     /// What is this node's own doing, or not judged, costs a peer nothing.
     #[tokio::test]
     async fn only_a_refused_column_is_held_against_its_sender() {
@@ -11322,6 +11378,79 @@ pub(crate) mod tests {
             // Its next `Status` starts no session towards it.
             on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 5_002)).await;
             assert!(server.range_sync_state.is_none(), "{taken_back}");
+        }
+    }
+
+    /// Import a block at `slot`, on the head, and return its root.
+    fn import_lean_block(server: &mut P2PServer, slot: u64) -> H256 {
+        let block = signed_block(slot, server.store.head().expect("a head"));
+        let root = block.message.hash_tree_root();
+        server
+            .store
+            .insert_signed_block(root, SignedBeaconBlock::Lean(block))
+            .expect("insert");
+        let head = ForkCheckpoints::head_only(root);
+        server.store.update_checkpoints(head).expect("advance head");
+        root
+    }
+
+    /// A `Status` naming a block this node holds, at a slot above the empty
+    /// answers, once let its sender leave the session with them unsettled. The
+    /// block's own slot decides: in the gap or below it, the word is taken
+    /// back, and above it the peer has nothing left to give and goes unpunished.
+    #[tokio::test]
+    async fn a_held_head_is_judged_by_its_blocks_slot_not_the_claimed_one() {
+        let unknown = H256::repeat_byte(0x11);
+        for (held_slot, claimed_slot, failures) in
+            [(1, 5_000, 1), (1_024, 1_025, 1), (1_025, 1_025, 0)]
+        {
+            let mut server = unconnected_server().await;
+            let peer = connected_peer(&mut server);
+            on_lean_status_request(&mut server, peer, &lean_status_at(unknown, 5_000)).await;
+            take_lean_range_answer(&mut server, Vec::new(), peer, 1, 1_024).await;
+            let state = server.range_sync_state.as_ref().expect("still running");
+            assert_eq!(state.empty_through(&peer), Some(1_024));
+
+            let held = import_lean_block(&mut server, held_slot);
+            on_lean_status_request(&mut server, peer, &lean_status_at(held, claimed_slot)).await;
+            assert!(server.range_sync_state.is_none(), "{held_slot}");
+            let streak = server.peer_heads.failure_streak(&peer);
+            assert_eq!(streak, failures, "{held_slot}, claimed at {claimed_slot}");
+        }
+    }
+
+    /// The same for a claim whose block is imported only after the peer
+    /// answered empty, which the next publish finds with no `Status` sent. Every
+    /// such peer is failed once, and the honest one stays in the session.
+    #[tokio::test]
+    async fn a_claim_imported_inside_the_gap_takes_the_empty_answers_back() {
+        let unknown = H256::repeat_byte(0x11);
+        for (imported_slot, failures) in [(1_024, 1), (1_025, 0)] {
+            let mut server = unconnected_server().await;
+            let peers = [connected_peer(&mut server), connected_peer(&mut server)];
+            let honest = connected_peer(&mut server);
+            let block = signed_block(imported_slot, server.store.head().expect("a head"));
+            let claimed = block.message.hash_tree_root();
+            for peer in peers {
+                on_lean_status_request(&mut server, peer, &lean_status_at(claimed, 5_000)).await;
+            }
+            on_lean_status_request(&mut server, honest, &lean_status_at(unknown, 4_000)).await;
+            let state = server.range_sync_state.as_mut().expect("running");
+            for peer in peers {
+                assert!(state.note_empty_answer(&peer, 1_024, 0));
+            }
+            assert_eq!(server.store.network_head(), Some(5_000));
+
+            assert_eq!(import_lean_block(&mut server, imported_slot), claimed);
+            peer_heads::publish(&mut server);
+            assert_eq!(server.store.network_head(), Some(4_000));
+            let state = server.range_sync_state.as_ref().expect("still running");
+            assert_eq!(state.peer_set.keys().collect::<Vec<_>>(), vec![&honest]);
+            for peer in peers {
+                let streak = server.peer_heads.failure_streak(&peer);
+                assert_eq!(streak, failures, "{imported_slot}");
+            }
+            assert_eq!(server.peer_heads.failure_streak(&honest), 0);
         }
     }
 

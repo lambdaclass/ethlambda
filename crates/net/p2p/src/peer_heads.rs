@@ -608,11 +608,12 @@ pub(crate) fn observe(
     // A head at or below slots the peer answered empty takes its word back,
     // and so does one past the clock. Counted as a failure, or a peer could
     // answer empty, lower its claim, raise it, and take batch after batch.
-    let taken_back = server
-        .range_sync_state
-        .as_ref()
-        .and_then(|state| state.empty_through(&peer))
-        .filter(|through| report == Report::Future || head_slot <= *through);
+    let taken_back = if report == Report::Future {
+        let state = server.range_sync_state.as_ref();
+        state.and_then(|state| state.empty_through(&peer))
+    } else {
+        empty_answers_taken_back(server, &peer, head_slot, &head_root)
+    };
     if let Some(through) = taken_back {
         fail_empty_answers(server, &peer, through);
     }
@@ -624,6 +625,29 @@ pub(crate) fn observe(
     }
     publish(server);
     report
+}
+
+/// The last slot `peer` answered empty through, if a head at `head_slot` with
+/// root `head_root` takes that word back by being at or below it.
+///
+/// A head whose block this node has on record is at that block's own slot,
+/// whatever slot the `Status` gave it. Judged by the claimed one alone, a peer
+/// could name a block from below the gap at a slot above it, and leave the
+/// session as one whose head is held, with its empty answers never settled.
+fn empty_answers_taken_back(
+    server: &P2PServer,
+    peer: &PeerId,
+    head_slot: u64,
+    head_root: &H256,
+) -> Option<u64> {
+    let through = server.range_sync_state.as_ref()?.empty_through(peer)?;
+    let stored_slot = server
+        .store
+        .stored_block_slot(head_root)
+        .inspect_err(|err| warn!(%err, "Block slot lookup failed; judging a peer's head by the slot it claims"))
+        .ok()
+        .flatten();
+    (head_slot <= through || stored_slot.is_some_and(|slot| slot <= through)).then_some(through)
 }
 
 /// Fail the peers whose empty range answers nothing has settled for a stall
@@ -760,7 +784,8 @@ pub(crate) fn note_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot
 /// A claim whose head this node has imported since it arrived (a block
 /// fetched by root, a lighter branch imported later) is no lead any more, and
 /// is dropped here rather than counting until the peer's next `Status`; its
-/// peer leaves the range session, as on a `Status` showing that head.
+/// peer leaves the range session, as on a `Status` showing that head, and is
+/// failed if the head takes its empty answers back.
 /// Checked from the top, so a publish normally costs one lookup.
 pub(crate) fn publish(server: &mut P2PServer) {
     let wall_slot = crate::wall_clock_slot(&server.store);
@@ -770,12 +795,16 @@ pub(crate) fn publish(server: &mut P2PServer) {
         .peer_heads
         .expire(wall_slot, thresholds.report_lifetime());
     server.peer_heads.prune_range_failures(wall_slot, interval);
+    let mut taken_back = Vec::new();
     let network_head = loop {
         match server.peer_heads.top_claim(wall_slot, interval) {
-            Some((peer, _, root)) if holds_block(&server.store, &root) => {
+            Some((peer, head_slot, root)) if holds_block(&server.store, &root) => {
                 server.peer_heads.drop_claim(&peer);
-                // As on a `Status` showing a held head: nothing left to give.
-                leave_range_session(server, &peer);
+                match empty_answers_taken_back(server, &peer, head_slot, &root) {
+                    Some(through) => taken_back.push((peer, through)),
+                    // As on a `Status` showing a held head: nothing left to give.
+                    None => leave_range_session(server, &peer),
+                }
             }
             top => break top.map(|(_, head_slot, _)| head_slot),
         }
@@ -783,6 +812,11 @@ pub(crate) fn publish(server: &mut P2PServer) {
     server.store.set_network_head(network_head);
     let held_back = server.peer_heads.held_back(wall_slot, interval);
     crate::metrics::set_sync_peers_held_back(held_back);
+    // Last, since each failure publishes again. That finds none of these
+    // peers: their claims are gone.
+    for (peer, through) in taken_back {
+        fail_empty_answers(server, &peer, through);
+    }
 }
 
 #[cfg(test)]
