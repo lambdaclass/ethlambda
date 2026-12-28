@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-618832fe.js";
+            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -580,8 +580,8 @@ level, one call per level across all of them (<code>Tree::hash</code>); above th
 changed subtrees hash in parallel. Each call goes to libssz’s SHA-256
 kernels, several pairs at a time (<code>batch.rs</code>).</li>
 <li><strong>Writes are buffered.</strong> <code>get_mut</code>, <code>IndexMut</code> and <code>push</code> record the new
-value (balances and participation in a <code>SparseMap</code>, a hash table sorted when
-it is applied, so the cost follows the writes and not the list);
+value (balances in a <code>SparseMap</code>, a hash table sorted when it is applied, so
+the cost follows the writes and not the list);
 <code>BeaconState::apply_pending_mutations</code> folds everything buffered into
 the trees in one pass. The state transition calls it at the top of
 <code>process_slot</code>, after <code>process_block</code>, and at the end of <code>process_slots</code> (epoch
@@ -696,25 +696,37 @@ draw behind it, the proposer lookahead and the sync committee
 (<code>compute_balance_weighted_selection</code>) reads the effective balance of only the
 candidates it visits, after checking that every candidate is in the registry.</p>
 <h3 id="participation-lists-and-pending-deposits"><a class="header" href="#participation-lists-and-pending-deposits">Participation lists and pending deposits</a></h3>
-<p>The two participation lists (<code>EpochParticipation</code>, one byte per validator,
-2.4 MB each on mainnet) and <code>pending_deposits</code> (<code>PendingDeposits</code>) are
-tree-backed too: <code>ethlambda_ssz_tree::List</code>s, and <code>ProgressiveList</code>s from gloas
-on. As flat <code>SszList</code>s they were
-re-merkleized from scratch for every state root, which profiled at most of
-<code>BeaconState::hash_tree_root</code>; a block only flips flags for the validators it
-attests for, so the tree rehashes the leaves holding those. Writes to the
-participation lists go into a <code>SparseMap</code>, unlike the registry’s <code>BTreeMap</code>: a
-block writes tens of thousands of scattered entries, whose inserts cost several
-times the hashing they save in a <code>BTreeMap</code>, while a dense <code>VecMap</code> allocates,
-fills and scans a slot for every validator. The epoch
-rotation does not buffer: it moves <code>current</code> into <code>previous</code> and builds a fresh
-zeroed list. <code>pending_deposits</code> only grows at the end during a block and is
-rebuilt from a <code>Vec</code> once per epoch, so a <code>BTreeMap</code> buffer fits it too.</p>
+<p><code>pending_deposits</code> (<code>PendingDeposits</code>) is tree-backed too: an
+<code>ethlambda_ssz_tree::List</code>, and a <code>ProgressiveList</code> from gloas on. It only grows
+at the end during a block and is rebuilt from a <code>Vec</code> once per epoch, so a
+<code>BTreeMap</code> buffer fits it.</p>
+<p>The two participation lists (<code>EpochParticipation</code>, one byte per validator) are
+<code>ethlambda_ssz_tree::FlatList</code>s, and <code>ProgressiveFlatList</code>s from gloas on. A
+block writes tens of thousands of scattered flags, which land in nearly every
+4 KiB of the current epoch’s list. A tree of nodes would buffer and sort those
+writes, rebuild nearly every leaf, and rehash each one whole. A flat list keeps
+4 KiB pages of flags, each next to a block of the 127 Merkle nodes above it:</p>
+<ul>
+<li><strong>A write goes straight to its page</strong> and marks its 32-byte chunk dirty. There
+is no buffer, so <code>has_pending_updates</code> is always false.</li>
+<li><strong>A root rehashes only the dirty chunks’ paths.</strong> Pages are copied and hashed in
+parallel, 16 to a task, a level at a time across the task’s pages so that the
+SHA-256 kernel gets several pairs per call. The levels above the pages are
+folded again every time. <code>apply_pending_mutations</code> does all this in place. A
+root taken through a shared state keeps its nodes too (in a <code>OnceLock</code>), but
+next to the ones they replace.</li>
+<li><strong>A clone shares every page,</strong> and a write copies only the page it lands in.
+Each version a block wrote all over therefore holds its own flags and hashes,
+about two bytes per validator.</li>
+<li><strong>A decoded list takes its base’s pages and nodes</strong> in <code>rebase_on</code>, so its first
+root rehashes only the pages that differ.</li>
+</ul>
+<p>The epoch rotation moves <code>current</code> into <code>previous</code> and builds the new list with
+<code>zeros</code>, which shares one page and its nodes and is hashed already.</p>
 <p>Reads go through <code>BeaconState::altair_validator_lists</code>, which returns
 <code>ParticipationRef</code>s (there is no slice to hand out); a full scan walks
-<code>ParticipationRef::iter</code> in lockstep with <code>iter_validators</code>, since each <code>get</code> is
-a tree descent. Element writes go through <code>epoch_participation_mut</code>, which
-returns a <code>ParticipationMut</code>. The SSZ encoding is unchanged, so <code>DB_VERSION</code> is
+<code>ParticipationRef::iter</code> in lockstep with <code>iter_validators</code>. Element writes go
+through <code>epoch_participation_mut</code>, which returns a <code>ParticipationMut</code>. The SSZ encoding is unchanged, so <code>DB_VERSION</code> is
 too.</p>
 <h2 id="gloas"><a class="header" href="#gloas">Gloas</a></h2>
 <p>Five of gloas’s EIPs shape this module: ePBS (EIP-7732), progressive lists and
@@ -843,8 +855,9 @@ libssz’s <code>ProgressiveList</code>. The exceptions stay tree-backed, throug
 <code>ethlambda_ssz_tree::ProgressiveList</code>, which has the same persistent nodes,
 update buffer and rebase as the bounded <code>List</code> and the same method set, so a
 gloas state shares subtrees with its parent the way earlier ones do:
-<code>validators</code> and <code>balances</code>, the two participation lists, the inactivity scores
-and <code>pending_deposits</code>.</p>
+<code>validators</code> and <code>balances</code>, the inactivity scores and <code>pending_deposits</code>. The
+two participation lists are <code>ProgressiveFlatList</code>s, to the bounded <code>FlatList</code>
+what <code>ProgressiveList</code> is to <code>List</code>.</p>
 <p>The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
 element-level ones on <code>BeaconState</code>: <code>validator_count</code>, <code>validator</code>,

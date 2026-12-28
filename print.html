@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-618832fe.js";
+            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -2303,8 +2303,8 @@ level, one call per level across all of them (<code>Tree::hash</code>); above th
 changed subtrees hash in parallel. Each call goes to libssz’s SHA-256
 kernels, several pairs at a time (<code>batch.rs</code>).</li>
 <li><strong>Writes are buffered.</strong> <code>get_mut</code>, <code>IndexMut</code> and <code>push</code> record the new
-value (balances and participation in a <code>SparseMap</code>, a hash table sorted when
-it is applied, so the cost follows the writes and not the list);
+value (balances in a <code>SparseMap</code>, a hash table sorted when it is applied, so
+the cost follows the writes and not the list);
 <code>BeaconState::apply_pending_mutations</code> folds everything buffered into
 the trees in one pass. The state transition calls it at the top of
 <code>process_slot</code>, after <code>process_block</code>, and at the end of <code>process_slots</code> (epoch
@@ -2419,25 +2419,37 @@ draw behind it, the proposer lookahead and the sync committee
 (<code>compute_balance_weighted_selection</code>) reads the effective balance of only the
 candidates it visits, after checking that every candidate is in the registry.</p>
 <h3 id="participation-lists-and-pending-deposits"><a class="header" href="#participation-lists-and-pending-deposits">Participation lists and pending deposits</a></h3>
-<p>The two participation lists (<code>EpochParticipation</code>, one byte per validator,
-2.4 MB each on mainnet) and <code>pending_deposits</code> (<code>PendingDeposits</code>) are
-tree-backed too: <code>ethlambda_ssz_tree::List</code>s, and <code>ProgressiveList</code>s from gloas
-on. As flat <code>SszList</code>s they were
-re-merkleized from scratch for every state root, which profiled at most of
-<code>BeaconState::hash_tree_root</code>; a block only flips flags for the validators it
-attests for, so the tree rehashes the leaves holding those. Writes to the
-participation lists go into a <code>SparseMap</code>, unlike the registry’s <code>BTreeMap</code>: a
-block writes tens of thousands of scattered entries, whose inserts cost several
-times the hashing they save in a <code>BTreeMap</code>, while a dense <code>VecMap</code> allocates,
-fills and scans a slot for every validator. The epoch
-rotation does not buffer: it moves <code>current</code> into <code>previous</code> and builds a fresh
-zeroed list. <code>pending_deposits</code> only grows at the end during a block and is
-rebuilt from a <code>Vec</code> once per epoch, so a <code>BTreeMap</code> buffer fits it too.</p>
+<p><code>pending_deposits</code> (<code>PendingDeposits</code>) is tree-backed too: an
+<code>ethlambda_ssz_tree::List</code>, and a <code>ProgressiveList</code> from gloas on. It only grows
+at the end during a block and is rebuilt from a <code>Vec</code> once per epoch, so a
+<code>BTreeMap</code> buffer fits it.</p>
+<p>The two participation lists (<code>EpochParticipation</code>, one byte per validator) are
+<code>ethlambda_ssz_tree::FlatList</code>s, and <code>ProgressiveFlatList</code>s from gloas on. A
+block writes tens of thousands of scattered flags, which land in nearly every
+4 KiB of the current epoch’s list. A tree of nodes would buffer and sort those
+writes, rebuild nearly every leaf, and rehash each one whole. A flat list keeps
+4 KiB pages of flags, each next to a block of the 127 Merkle nodes above it:</p>
+<ul>
+<li><strong>A write goes straight to its page</strong> and marks its 32-byte chunk dirty. There
+is no buffer, so <code>has_pending_updates</code> is always false.</li>
+<li><strong>A root rehashes only the dirty chunks’ paths.</strong> Pages are copied and hashed in
+parallel, 16 to a task, a level at a time across the task’s pages so that the
+SHA-256 kernel gets several pairs per call. The levels above the pages are
+folded again every time. <code>apply_pending_mutations</code> does all this in place. A
+root taken through a shared state keeps its nodes too (in a <code>OnceLock</code>), but
+next to the ones they replace.</li>
+<li><strong>A clone shares every page,</strong> and a write copies only the page it lands in.
+Each version a block wrote all over therefore holds its own flags and hashes,
+about two bytes per validator.</li>
+<li><strong>A decoded list takes its base’s pages and nodes</strong> in <code>rebase_on</code>, so its first
+root rehashes only the pages that differ.</li>
+</ul>
+<p>The epoch rotation moves <code>current</code> into <code>previous</code> and builds the new list with
+<code>zeros</code>, which shares one page and its nodes and is hashed already.</p>
 <p>Reads go through <code>BeaconState::altair_validator_lists</code>, which returns
 <code>ParticipationRef</code>s (there is no slice to hand out); a full scan walks
-<code>ParticipationRef::iter</code> in lockstep with <code>iter_validators</code>, since each <code>get</code> is
-a tree descent. Element writes go through <code>epoch_participation_mut</code>, which
-returns a <code>ParticipationMut</code>. The SSZ encoding is unchanged, so <code>DB_VERSION</code> is
+<code>ParticipationRef::iter</code> in lockstep with <code>iter_validators</code>. Element writes go
+through <code>epoch_participation_mut</code>, which returns a <code>ParticipationMut</code>. The SSZ encoding is unchanged, so <code>DB_VERSION</code> is
 too.</p>
 <h2 id="gloas"><a class="header" href="#gloas">Gloas</a></h2>
 <p>Five of gloas’s EIPs shape this module: ePBS (EIP-7732), progressive lists and
@@ -2566,8 +2578,9 @@ libssz’s <code>ProgressiveList</code>. The exceptions stay tree-backed, throug
 <code>ethlambda_ssz_tree::ProgressiveList</code>, which has the same persistent nodes,
 update buffer and rebase as the bounded <code>List</code> and the same method set, so a
 gloas state shares subtrees with its parent the way earlier ones do:
-<code>validators</code> and <code>balances</code>, the two participation lists, the inactivity scores
-and <code>pending_deposits</code>.</p>
+<code>validators</code> and <code>balances</code>, the inactivity scores and <code>pending_deposits</code>. The
+two participation lists are <code>ProgressiveFlatList</code>s, to the bounded <code>FlatList</code>
+what <code>ProgressiveList</code> is to <code>List</code>.</p>
 <p>The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by
 element-level ones on <code>BeaconState</code>: <code>validator_count</code>, <code>validator</code>,
@@ -14890,7 +14903,7 @@ requests, so the state transition never needs the payload envelopes.</p>
 <tr><td><code>--network</code></td><td>Resolved like <code>beacon</code>’s: a built-in name or a directory of published files. Its <code>CONFIG_NAME</code> names the era files and the host</td></tr>
 <tr><td><code>--era-dir</code></td><td>Where <code>&lt;config-name&gt;-&lt;NNNNN&gt;-&lt;8 hex&gt;.era</code> files are read from and downloaded to</td></tr>
 <tr><td><code>--era</code></td><td>Repeatable. A number, or <code>latest</code> (newest era the host lists; needs <code>--download</code>)</td></tr>
-<tr><td><code>--download</code></td><td>Fetch missing files from <code>https://&lt;network&gt;.era.nimbus.team/</code>, matching the <code>&lt;network&gt;-&lt;NNNNN&gt;-</code> prefix in the index page. Written to <code>.part</code>, renamed on success. A stalled or dropped transfer is retried up to 10 times, resuming where it stopped; a reply that is not the rest of the file is an error</td></tr>
+<tr><td><code>--download</code></td><td>Fetch missing files from <code>https://&lt;network&gt;.era.nimbus.team/</code>, matching the <code>&lt;network&gt;-&lt;NNNNN&gt;-</code> prefix in the index page. Written to <code>.part</code>, renamed on success. A stalled or dropped transfer gets up to 10 attempts in all, each resuming where the last stopped; a reply that is not the rest of the file is an error</td></tr>
 <tr><td><code>--max-blocks</code></td><td>Smoke mode: stop the era after K applied blocks. Per-block checks still run; the end-of-era checks are skipped and reported as <code>skipped</code>. Takes a single <code>--era</code>; combining it with several is a CLI error, since a smoke run stops mid-era and cannot chain</td></tr>
 <tr><td><code>--report</code></td><td>JSON array with one entry per era: network, era, <code>blocks_applied</code>, <code>blocks_already_in_state</code>, <code>skipped_empty_slots</code>, <code>elapsed_secs</code>, <code>apply_secs</code>, <code>mean_ms_per_block</code>, the oracle checks with their outcome, and <code>error</code></td></tr>
 </tbody>
@@ -14904,12 +14917,13 @@ writing the report. A mismatch names the era, slot, expected and actual roots.</
 indices first and then seeks to single records, so a file is never held in memory
 whole; only the one state being decoded is.</p>
 <h2 id="ci"><a class="header" href="#ci">CI</a></h2>
-<p><code>.github/workflows/era_replay.yml</code> runs on pushes to <code>main</code> that touch the
-state transition, the types, the ssz-tree or the era module, and on manual
-dispatch. It builds nothing: it waits for <code>release.yaml</code>’s
+<p><code>.github/workflows/era_replay.yml</code> runs every four hours on the latest <code>main</code>
+commit, and on manual dispatch. It does not run per push, since a full replay
+takes hours; a scheduled run still in progress finishes before the next starts.
+It builds nothing: it waits for <code>release.yaml</code>’s
 <code>ghcr.io/lambdaclass/ethlambda:sha-&lt;7&gt;</code> tag and runs <code>replay-era</code> in it, one job
 per entry. A commit whose release run was replaced while queued never gets an
-image, so a push run falls back to the first later commit on <code>main</code> that has one:</p>
+image, so a scheduled run falls back to the first later commit on <code>main</code> that has one:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -14926,8 +14940,8 @@ image, so a push run falls back to the first later commit on <code>main</code> t
 our closing <code>process_slots</code>; <code>198+199</code> is the fulu upgrade (epoch 50688) plus
 the first fulu era, and <code>561+562</code> is the same for gloas (epoch 143616). Sepolia
 1379 and 1380 are not chained, see Known limits.</p>
-<p>Each job uploads its <code>report.json</code>. A push run’s result goes to Slack through
-<code>ci_slack_notifications.yml</code>: a failure lists the commit, each failing entry
+<p>Each job uploads its <code>report.json</code>. A scheduled run’s result goes to Slack through
+<code>ci_slack_notifications.yml</code>: a failure lists the commit that was replayed, each failing entry
 with the step it failed at, and the run URL. Manual dispatch takes an <code>image</code> and
 an <code>eras</code> override of space-separated <code>network:era[+era...][@K]</code> entries, where
 <code>@K</code> adds <code>--max-blocks K</code> (single era only), e.g.
