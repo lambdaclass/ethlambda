@@ -1,0 +1,14 @@
+# Planted bug: a resumed node reports current slot 0 beside its real head, a negative head lag.
+# Invariant: MET-001
+# Expect: a_resumed_store_seeds_the_slot_gauges
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -499,7 +499,6 @@ impl BlockChain {
+ /// then a node resuming a data directory would report slot 0 for all of them.
+ /// The current slot is among them because dashboards subtract the head from it.
+ pub fn seed_chain_metrics(store: &Store) {
+-    metrics::update_current_slot(wall_clock_slot(store));
+     publish_chain_slots(store);
+     // Lean-only: a beacon store keeps no safe target.
+     if store.chain() == Chain::Lean {

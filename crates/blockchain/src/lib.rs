@@ -492,6 +492,52 @@ impl BlockChain {
     }
 }
 
+/// Give the slot gauges `store`'s values, for a node about to serve its metrics.
+///
+/// The chain actor sets them at the end of its first tick, which comes after
+/// the metrics server is up, and at genesis when that is still ahead. Until
+/// then a node resuming a data directory would report slot 0 for all of them.
+/// The current slot is among them because dashboards subtract the head from it.
+pub fn seed_chain_metrics(store: &Store) {
+    metrics::update_current_slot(wall_clock_slot(store));
+    publish_chain_slots(store);
+    // Lean-only: a beacon store keeps no safe target.
+    if store.chain() == Chain::Lean {
+        metrics::update_safe_target_slot(store.safe_target_slot());
+    }
+}
+
+/// Push `store`'s head, justified and finalized slots to their gauges.
+fn publish_chain_slots(store: &Store) {
+    metrics::update_head_slot(head_slot(store).unwrap_or(0));
+    let latest_justified_slot = store
+        .latest_justified()
+        .expect("Error: Latest justified checkpoint does not exist")
+        .slot;
+    metrics::update_latest_justified_slot(latest_justified_slot);
+    let latest_finalized_slot = store
+        .latest_finalized()
+        .expect("Error: Latest finalized checkpoint does not exist")
+        .slot;
+    metrics::update_latest_finalized_slot(latest_finalized_slot);
+}
+
+/// `store`'s head slot: `Store::head_slot` on lean, `Store::beacon_head` on
+/// beacon, which decode different tables. `None` on a beacon store with no
+/// head recorded yet.
+fn head_slot(store: &Store) -> Option<u64> {
+    match store.chain() {
+        Chain::Lean => Some(store.head_slot()),
+        Chain::Beacon => store.beacon_head().map(|(slot, _)| slot),
+    }
+}
+
+/// The slot the wall clock is in on `store`'s grid, zero before genesis.
+fn wall_clock_slot(store: &Store) -> u64 {
+    let time_config = store.config().time_grid();
+    unix_now_ms().saturating_sub(time_config.genesis_time_ms()) / time_config.milliseconds_per_slot
+}
+
 /// GenServer that sequences all blockchain updates.
 ///
 /// Any head or finalization updates are done by this server.
@@ -1279,23 +1325,9 @@ impl BlockChainServer {
     /// Push the head, justified and finalized slots to their gauges.
     ///
     /// The two places a tick or an import can move any of the three
-    /// ([`Self::on_tick`] and [`Self::process_block`]) refresh all three, so
-    /// they read the chain the same way: head through [`Self::head_slot`],
-    /// which is the only spelling of that dispatch.
+    /// ([`Self::on_tick`] and [`Self::process_block`]) refresh all three.
     fn refresh_chain_metrics(&self) {
-        metrics::update_head_slot(self.head_slot());
-        let latest_justified_slot = self
-            .store
-            .latest_justified()
-            .expect("Error: Latest justified checkpoint does not exist")
-            .slot;
-        metrics::update_latest_justified_slot(latest_justified_slot);
-        let latest_finalized_slot = self
-            .store
-            .latest_finalized()
-            .expect("Error: Latest finalized checkpoint does not exist")
-            .slot;
-        metrics::update_latest_finalized_slot(latest_finalized_slot);
+        publish_chain_slots(&self.store);
     }
 
     /// Run this tick's validator duties, the interval grid `on_tick` sits on.
@@ -1432,22 +1464,6 @@ impl BlockChainServer {
                     self.propose_block(next_slot, validator_id).await;
                 }
             }
-        }
-    }
-
-    /// This chain's head slot: [`Self::known_head_slot`], zero on a beacon
-    /// store with no head recorded yet.
-    fn head_slot(&self) -> u64 {
-        self.known_head_slot().unwrap_or(0)
-    }
-
-    /// This chain's head slot: `Store::head_slot` on lean,
-    /// `Store::beacon_head` on beacon, which decode different tables. `None`
-    /// on a beacon store with no head recorded yet.
-    fn known_head_slot(&self) -> Option<u64> {
-        match self.store.chain() {
-            Chain::Lean => Some(self.store.head_slot()),
-            Chain::Beacon => self.store.beacon_head().map(|(slot, _)| slot),
         }
     }
 
@@ -2720,9 +2736,7 @@ impl BlockChainServer {
     /// either, since `Config::lean` takes it from the network config file
     /// rather than leaving it a placeholder beside a compile-time constant.
     fn wall_clock_slot(&self) -> u64 {
-        let time_config = self.store.config().time_grid();
-        unix_now_ms().saturating_sub(time_config.genesis_time_ms())
-            / time_config.milliseconds_per_slot
+        wall_clock_slot(&self.store)
     }
 
     /// Bring the light client data in line with the head just computed and
@@ -3063,7 +3077,7 @@ impl BlockChainServer {
             let head_slot = self
                 .store
                 .judged_head_slot()
-                .or_else(|| self.known_head_slot());
+                .or_else(|| head_slot(&self.store));
             self.judge_sync_status(self.wall_clock_slot(), head_slot);
             return (timings, index);
         }
@@ -4925,11 +4939,11 @@ impl BlockChainServer {
     }
 
     /// [`Self::judge_sync_status`] off the head read through
-    /// [`Self::known_head_slot`], which is where the per-chain part of that lives
+    /// [`head_slot`], which is where the per-chain part of that lives
     /// (lean's `Store::head_slot` and beacon's `Store::beacon_head` decode
     /// different tables). For a caller that has not just read the head.
     fn update_sync_status(&mut self, current_slot: u64) {
-        let head_slot = self.known_head_slot();
+        let head_slot = head_slot(&self.store);
         self.judge_sync_status(current_slot, head_slot);
     }
 

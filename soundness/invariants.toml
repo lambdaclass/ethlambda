@@ -4191,3 +4191,32 @@ target = "lib"
 names = [
     "peer_heads::tests::a_head_past_the_clock_is_forgotten_after_a_reports_lifetime",
 ]
+
+[[invariant]]
+id = "MET-001"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A resumed node's slot gauges start at its store's slots"
+summary = """
+The head, justified, finalized, current and (on lean) safe target slot gauges
+take the store's values before the metrics server starts. The chain actor sets
+them only at the end of its first tick, so a scrape before that would read 0.
+"""
+covers = [
+    "crates/blockchain/src/lib.rs",
+    "bin/ethlambda/src/main.rs",
+]
+min_executed = 1
+planted_patches = [
+    "met-001-chain-slots-not-seeded.patch",
+    "met-001-current-slot-not-seeded.patch",
+    "met-001-safe-target-not-seeded.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "test:chain_metrics"
+names = [
+    "a_resumed_store_seeds_the_slot_gauges",
+]
