@@ -72,7 +72,7 @@ use ethlambda_network_api::P2PToBlockChainRef;
 use ethlambda_state_transition::beacon::gossip::column::{
     self, ChainPrechecks, ChainVerdict, HeaderSignature, PendingKzg,
 };
-use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome};
+use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
 use ethlambda_storage::Store;
 use ethlambda_telemetry::BlockEvent;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
@@ -257,6 +257,16 @@ impl ColumnVerdict {
     /// something it should not have.
     pub(crate) fn is_rejected(&self) -> bool {
         matches!(self, Self::Dropped(Outcome::Reject(_)))
+    }
+
+    /// Whether the checks refused the sidecar for what it is, which no honest
+    /// peer serves: every refusal but [`RejectReason::FinalizedNotAncestor`].
+    /// That one is about the chain this node finalized. The column may be a
+    /// valid one of a branch its sender still follows, and is refused before
+    /// its signature and proofs are looked at.
+    pub(crate) fn is_forged(&self) -> bool {
+        self.is_rejected()
+            && *self != Self::Dropped(Outcome::Reject(RejectReason::FinalizedNotAncestor))
     }
 
     /// How good a verdict is for the column, so the better of two copies'

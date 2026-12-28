@@ -1700,8 +1700,12 @@ it was for the last of them.
 A peer whose answer, by root or by range, carried a column the chain checks
 refused is not asked for any column for 30 minutes (`BAD_COLUMN_COOLDOWN`), as a
 custodian or otherwise (`may_ask_for_columns`): every forged column costs this
-node its proof checks. Only a refusal counts (`ColumnVerdict::is_rejected`), not
-a column ignored, parked or never judged, whose reasons are this node's.
+node its proof checks. Only a refusal of the column itself counts
+(`ColumnVerdict::is_forged`), not a column ignored, parked or never judged, whose
+reasons are this node's, nor one of a branch that conflicts with this node's
+finalized checkpoint (`FinalizedNotAncestor`): it may be valid, and its sender on
+the other branch. That refusal still ends the peer's part in the block's lookup,
+and is still a `REJECT` on gossip, as the specification has it.
 Reconnecting does not clear it, and the `metadata/3` answer such a peer then
 gives sets off no `ask_new_custodian`: the lookup would go to the other peers
 again. A column parked for its block and refused only

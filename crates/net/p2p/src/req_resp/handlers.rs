@@ -2004,10 +2004,11 @@ fn may_ask_for_columns(server: &P2PServer, peer: &PeerId) -> bool {
 /// Stop asking `peer` for columns for [`BAD_COLUMN_COOLDOWN`] if the checks
 /// refused any it answered a request with, by root or by range.
 ///
-/// Only a refusal counts, not an ignored or unjudged column: the reasons for
-/// those are this node's. Held against the peer whatever became of its
-/// connection meanwhile, unlike the credit for a delivery: an identity that
-/// served a forged column served it.
+/// Only a refusal of the column itself counts ([`ColumnVerdict::is_forged`]),
+/// not an ignored or unjudged column, nor one of a branch this node finalized
+/// away from: the reasons for those are this node's. Held against the peer
+/// whatever became of its connection meanwhile, unlike the credit for a
+/// delivery: an identity that served a forged column served it.
 fn hold_bad_columns_against(
     server: &mut P2PServer,
     peer: PeerId,
@@ -2015,7 +2016,7 @@ fn hold_bad_columns_against(
 ) {
     let refused = verdicts
         .iter()
-        .filter(|(_, verdict)| verdict.is_rejected())
+        .filter(|(_, verdict)| verdict.is_forged())
         .count();
     if refused == 0 {
         return;
@@ -9959,6 +9960,46 @@ pub(crate) mod tests {
             &innocent.map(|verdict| (1, verdict)),
         );
         assert!(could_be_asked(&mut server, peer, 1));
+    }
+
+    /// A column of a branch this node finalized away from is refused, but may be
+    /// a valid one its sender follows: that costs the peer no column request, by
+    /// range or by root, and a column refused for what it is does.
+    #[tokio::test]
+    async fn a_finality_disagreement_is_not_held_against_a_columns_sender() {
+        for (reason, held) in [
+            (GossipRejectReason::FinalizedNotAncestor, false),
+            (GossipRejectReason::Kzg, true),
+            (GossipRejectReason::InclusionProof, true),
+            (GossipRejectReason::BadSignature, true),
+            (GossipRejectReason::WrongProposer, true),
+            (GossipRejectReason::Malformed, true),
+        ] {
+            let verdicts = vec![(1, ColumnVerdict::Dropped(GossipOutcome::Reject(reason)))];
+            for by_root in [false, true] {
+                let peer = PeerId::random();
+                let mut server = beacon_server_with(&[(peer, Some(vec![1]))]).await;
+                if by_root {
+                    let request = ask(H256::repeat_byte(6), &[1]);
+                    let report = ColumnReport {
+                        request: ColumnRequest {
+                            block_root: request.block_root,
+                            lookup: request.lookup,
+                            peer,
+                            columns: request.columns,
+                        },
+                        reply: ColumnReply::Answered(verdicts.clone()),
+                        stay: None,
+                    };
+                    report_column_request(&mut server, &report);
+                } else {
+                    settle_range_columns(&mut server, peer, None, &verdicts);
+                }
+                let what = format!("{reason:?}, by root: {by_root}");
+                assert_eq!(server.bad_column_peers.contains_key(&peer), held, "{what}");
+                assert_eq!(could_be_asked(&mut server, peer, 1), !held, "{what}");
+            }
+        }
     }
 
     /// A combined answer is refused whole, whichever block the fault is

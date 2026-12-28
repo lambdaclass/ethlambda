@@ -3961,16 +3961,20 @@ A peer whose by-root or by-range answer carried a column the chain checks
 refused is chosen for no column request until a cooldown ends, whether as a
 custodian, as a peer of unknown custody or beyond its custody, and across a
 reconnect. Nor does what it says it keeps set off a lookup from the other
-peers. A column ignored, parked or never judged is held against nobody.
+peers. A column ignored, parked or never judged is held against nobody, and nor is
+one refused only because its branch conflicts with this node's finalized
+checkpoint: it may be a valid one that its sender follows.
 """
 covers = [
+    "crates/net/p2p/src/beacon/column_checks.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 4
+min_executed = 5
 planted_patches = [
     "peer-009-by-range-refusal-forgotten.patch",
     "peer-009-by-root-refusal-forgotten.patch",
     "peer-009-excluded-peer-sets-off-a-lookup.patch",
+    "peer-009-finality-disagreement-punished.patch",
     "peer-009-ignored-columns-punished.patch",
     "peer-009-unknown-custody-still-asked.patch",
 ]
@@ -3979,6 +3983,7 @@ planted_patches = [
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "req_resp::handlers::tests::a_finality_disagreement_is_not_held_against_a_columns_sender",
     "req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect",
     "req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again",
     "req_resp::handlers::tests::a_peer_not_asked_for_columns_sets_off_no_lookup_by_reconnecting",
