@@ -1066,7 +1066,10 @@ message accepted from either side is seen by both.
   wall clock's fork. Each entry runs the gossip rules in order; an entry already
   cached, identical, succeeds without a republish, including one gossip cached
   while this copy was being validated. Accepted entries are cached
-  (the first per `(proposal slot, dependent root)` wins) and gossiped; an
+  (the first per `(proposal slot, dependent root)` wins) and gossiped, and the
+  node prepares a payload for their proposer ahead of the slot, as
+  `prepare_beacon_proposer` has it do (see `payload_attributes` under
+  [`GET /eth/v1/events`](#get-ethv1events)); an
   entry whose publish the network actor does not take is taken back out of
   the cache (only if the cache still holds that very message) and fails, so
   a retry is published rather than answered as cached. Requests submitting
@@ -2308,7 +2311,11 @@ How `payload_attributes` behaves:
   computed only while a client is subscribed to `payload_attributes` itself
   (or to every event); one following other topics alone does not start it.
 - **For whom**: proposers some validator client named through
-  `prepare_beacon_proposer` or a builder registration, or every proposer with
+  `prepare_beacon_proposer` or a builder registration; on gloas also the
+  proposer of a slot whose signed preferences were submitted to this node
+  through `POST /eth/v1/validator/proposer_preferences`, which the Beacon API
+  has replace `prepare_beacon_proposer` (preferences only heard on gossip do not
+  count, since every proposer sends them); or every proposer with
   `beacon --always-prepare-payload`, which an external builder reading this
   stream (ethereum-package's buildoor) needs.
 - **The build starts here too.** With an execution client, the same

@@ -1,0 +1,14 @@
+# Planted bug: a node with only submitted preferences never looks at the next slot.
+# Invariant: API-014
+# Expect: payload_attributes::tests::submitted_preferences_have_the_node_prepare_for_their_proposer
+diff --git a/crates/blockchain/src/payload_attributes.rs b/crates/blockchain/src/payload_attributes.rs
+--- a/crates/blockchain/src/payload_attributes.rs
++++ b/crates/blockchain/src/payload_attributes.rs
+@@ -166,7 +166,6 @@ impl PayloadPreparation {
+     fn prepares_for_some(&self, proposal_slot: Slot) -> bool {
+         self.always_prepare
+             || self.fee_recipients.any_prepared()
+-            || self.builder_market.any_preferences_submitted(proposal_slot)
+     }
+ 
+     /// Whether `key`'s proposer is one to run a worker for. When the head
