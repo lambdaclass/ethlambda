@@ -1007,6 +1007,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     // beacon directory never carries, so calling one panicked that request.
     let serves_beacon_api = setup.store.chain() == ethlambda_storage::Chain::Beacon;
 
+    // Before the metrics server starts, so no scrape sees a slot 0 that the
+    // chain actor's first tick would then replace.
+    ethlambda_blockchain::seed_chain_metrics(&setup.store);
+
     let http = tokio::spawn(async move {
         let served = if serves_beacon_api {
             ethlambda_rpc::start_beacon_rpc_server(

@@ -2499,6 +2499,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `NET-009` | Beacon | `beacon_blocks_by_head/1`, which fulu requires clients to serve, was not registered, so a peer asking for the ancestors of a head was refused at stream negotiation. | The protocol is answered from the store by following parent links, within the count cap and the served epochs. |
 | `CFG-002` | Shared | Both HTTP servers bound `--http-address`, so letting a Prometheus on another host scrape a node exposed the API, which trusts its callers, as well. | `--metrics-address` moves the metrics server alone. |
 | `SYNC-008` | Shared | A connected peer that once reported a head past the wall clock and then stopped answering stayed in the `future` count and the slow-clock majority for good. | Such a report ages out with the others. |
+| `MET-001` | Shared | A node resuming a data directory reported head, justified and finalized slot 0 until its first tick ended. | The slot gauges are read from the store before the metrics server starts. |
 
 ### Evidence
 
