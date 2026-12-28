@@ -20,14 +20,21 @@
 //! block production. `engine_getBlobsV2` is called for held fulu blocks, to
 //! rebuild data columns from the execution client's blob pool. `V3` is not:
 //! it answers partially, a column needs one cell from every blob, and without
-//! partial-column assembly a partial blob set yields no complete column. One
-//! method family a full client would have is deliberately absent:
-//! `engine_getPayloadBodies*`, because nothing consumes them.
+//! partial-column assembly a partial blob set yields no complete column.
+//!
+//! `engine_getPayloadBodiesByHashV2` ([`bodies`]) gives back the payload bodies
+//! of finalized gloas envelopes, which this node stops storing. `V1` and the
+//! by-range methods are not called: a blinded envelope names its payload by
+//! hash, and none exists before gloas.
 
 pub mod auth;
+pub mod bodies;
 pub mod building;
 pub mod client;
 pub mod error;
+mod metrics;
+#[cfg(feature = "test-utils")]
+pub mod mock;
 pub mod types;
 
 pub use auth::JwtSecret;
@@ -50,5 +57,6 @@ pub const ETHLAMBDA_ENGINE_CAPABILITIES: &[&str] = &[
     "engine_getPayloadV5",
     "engine_getPayloadV6",
     "engine_getBlobsV2",
+    bodies::GET_PAYLOAD_BODIES_BY_HASH_V2,
     "engine_getClientVersionV1",
 ];

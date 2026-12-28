@@ -202,7 +202,7 @@ struct ExecutionPayloadJson {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WithdrawalJson {
+pub(crate) struct WithdrawalJson {
     index: String,
     validator_index: String,
     address: String,
@@ -327,7 +327,7 @@ impl TryFrom<GetPayloadV6Response> for BuiltGloasPayload {
     }
 }
 
-fn decode_withdrawals(
+pub(crate) fn decode_withdrawals(
     withdrawals: &[WithdrawalJson],
 ) -> Result<Vec<capella::Withdrawal>, EngineError> {
     withdrawals

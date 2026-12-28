@@ -7,13 +7,19 @@
 
 use axum::{
     Extension, Router,
+    body::Body,
     extract::{Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
     routing::get,
 };
-use ethlambda_storage::Store;
-use ethlambda_types::beacon::fork::ForkName;
+use ethlambda_engine::EngineClient;
+use ethlambda_storage::{HeldEnvelope, Store};
+use ethlambda_types::beacon::{
+    blinded_envelope::BlindedEnvelope, containers::gloas::SignedExecutionPayloadEnvelope,
+    fork::ForkName,
+};
+use ethlambda_types::primitives::H256;
 use libssz::SszEncode;
 
 use crate::{
@@ -43,12 +49,18 @@ pub(crate) fn routes() -> Router<Store> {
 /// specification names no other status for them.
 ///
 /// Read and encoded on the blocking pool, and held under the medium-response
-/// gate until it has been sent (`RpcAdmission::run_medium_body`), so a `503`
+/// gate until it has been sent (`RpcAdmission::run_held_body_with`), so a `503`
 /// when that gate is full: an envelope is a whole execution payload, megabytes
 /// of it, and its JSON twice that.
+///
+/// An envelope stored without its payload body is completed by the execution
+/// client, between the read and the encoding, so that the wait holds no `jobs`
+/// permit. When that fails the answer is a 503: the payload exists, and this
+/// node cannot give it now.
 async fn get_envelope(
     Path(block_id): Path<String>,
     State(store): State<Store>,
+    engine: Option<Extension<Option<EngineClient>>>,
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
@@ -56,18 +68,51 @@ async fn get_envelope(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    let body = RpcAdmission::of(admission)
-        .run_medium_body(move || envelope_body(&store, &block_id, encoding))
-        .await;
-    match body {
+    let engine = engine.and_then(|Extension(engine)| engine);
+    match envelope_body(
+        RpcAdmission::of(admission),
+        store,
+        engine,
+        block_id,
+        encoding,
+    )
+    .await
+    {
         Ok(body) => with_consensus_version(encoded_body_response(body, encoding), ForkName::Gloas),
         Err(err) => err.into_response(),
     }
 }
 
-/// The body of [`get_envelope`]'s answer. Blocking: store reads and an
-/// encoding.
-fn envelope_body(store: &Store, block_id: &str, encoding: Encoding) -> Result<Vec<u8>, ApiError> {
+/// The body of [`get_envelope`]'s answer.
+async fn envelope_body(
+    admission: RpcAdmission,
+    store: Store,
+    engine: Option<EngineClient>,
+    block_id: String,
+    encoding: Encoding,
+) -> Result<Body, ApiError> {
+    // Taken before anything is read, so it bounds the envelopes in memory too.
+    let held_memory = admission.medium_responses.enter().await?;
+    let reader = store.clone();
+    let (root, held) = admission
+        .jobs
+        .run_blocking(move || held_envelope(&reader, &block_id))
+        .await??;
+    let envelope = match held {
+        HeldEnvelope::Full(envelope) => envelope,
+        HeldEnvelope::Blinded(blinded) => rebuild(engine, blinded).await?,
+    };
+    let (body, ()) = admission
+        .run_held_body_with(held_memory, move || {
+            encode_envelope(&store, root, envelope, encoding).map(|bytes| (bytes, ()))
+        })
+        .await?;
+    Ok(body)
+}
+
+/// The envelope for `block_id` as the store holds it, and its block's root.
+/// Blocking: store reads.
+fn held_envelope(store: &Store, block_id: &str) -> Result<(H256, HeldEnvelope), ApiError> {
     let not_found = ApiError::NotFound("Execution payload envelope not found");
     let read_failed = ApiError::Internal("store read failed");
     let root = match BlockId::parse(block_id).and_then(|id| id.resolve_beacon(store)) {
@@ -76,11 +121,20 @@ fn envelope_body(store: &Store, block_id: &str, encoding: Encoding) -> Result<Ve
         Err(IdError::NotFound) => return Err(not_found),
         Err(IdError::Storage) => return Err(read_failed),
     };
-    let envelope = match store.get_execution_payload_envelope(&root) {
-        Ok(Some(envelope)) => envelope,
-        Ok(None) => return Err(not_found),
-        Err(_) => return Err(read_failed),
-    };
+    match store.get_execution_payload_envelope(&root) {
+        Ok(Some(held)) => Ok((root, held)),
+        Ok(None) => Err(not_found),
+        Err(_) => Err(read_failed),
+    }
+}
+
+/// Blocking: an encoding, and a store read for JSON's flags.
+fn encode_envelope(
+    store: &Store,
+    root: H256,
+    envelope: SignedExecutionPayloadEnvelope,
+    encoding: Encoding,
+) -> Result<Vec<u8>, ApiError> {
     match encoding {
         Encoding::Ssz => Ok(envelope.to_ssz()),
         Encoding::Json => {
@@ -95,6 +149,27 @@ fn envelope_body(store: &Store, block_id: &str, encoding: Encoding) -> Result<Ve
             })
         }
     }
+}
+
+/// The original of an envelope stored without its payload body.
+async fn rebuild(
+    engine: Option<EngineClient>,
+    blinded: BlindedEnvelope,
+) -> Result<SignedExecutionPayloadEnvelope, ApiError> {
+    let Some(engine) = engine else {
+        return Err(ApiError::ServiceUnavailable(
+            "this payload's body is kept by the execution client, and none is configured",
+        ));
+    };
+    let mut rebuilt = engine
+        .rebuild_envelopes_to_serve(vec![blinded])
+        .await
+        .map_err(|_| {
+            ApiError::ServiceUnavailable("the execution client did not return this payload's body")
+        })?;
+    rebuilt.pop().flatten().ok_or(ApiError::ServiceUnavailable(
+        "the execution client no longer has this payload's body",
+    ))
 }
 
 #[cfg(test)]
@@ -213,6 +288,45 @@ mod tests {
             response.headers().get("eth-consensus-version").unwrap(),
             "gloas"
         );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), envelope.to_ssz().as_slice());
+    }
+
+    /// An envelope stored without its payload body is served as the original
+    /// once the execution client gives the body back, and is a 503 when it
+    /// does not: a 404 would say the payload does not exist.
+    #[tokio::test]
+    async fn a_blinded_envelope_is_completed_or_a_503() {
+        use ethlambda_engine::mock::MockBodies;
+        let mut fixture = gloas_fixture();
+        let (root, slot) = fixture.g1;
+        let mut envelope = gloas_envelope(root, slot);
+        envelope.message.payload.transactions = vec![vec![2u8; 40].into()].try_into().unwrap();
+        fixture.store.insert_verified_payload(slot, &envelope);
+        let blinded = BlindedEnvelope::from(envelope.clone());
+        let blinded = fixture.store.blind_envelopes(vec![(slot, root, blinded)]);
+        assert_eq!(blinded.unwrap(), 1);
+        let (engine, mock) = MockBodies::start().await;
+
+        let get = |engine: Option<EngineClient>| {
+            let request = Request::builder()
+                .uri(url(root))
+                .header("accept", "application/octet-stream")
+                .body(Body::empty())
+                .unwrap();
+            routes()
+                .layer(Extension(engine))
+                .with_state(fixture.store.clone())
+                .oneshot(request)
+        };
+        for engine in [None, Some(engine.clone())] {
+            let response = get(engine).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        mock.hold(&envelope);
+        let response = get(Some(engine)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), envelope.to_ssz().as_slice());
     }

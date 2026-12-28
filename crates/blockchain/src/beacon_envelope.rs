@@ -2038,7 +2038,7 @@ pub(crate) mod tests {
             assert!(server.apply_or_hold_envelope(held).await);
             assert_eq!(
                 server.store.get_execution_payload_envelope(&root).unwrap(),
-                Some(honest),
+                Some(ethlambda_storage::HeldEnvelope::Full(honest)),
                 "late: {late}"
             );
         }

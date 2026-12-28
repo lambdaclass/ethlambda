@@ -65,7 +65,9 @@ use crate::req_resp::encoding::{
 /// What [`decode_blocks_response`] reads to: the blocks, and the error chunk
 /// the answer stopped on, if any.
 pub use crate::req_resp::encoding::{ChunkedResponse, ErrorChunk};
-use crate::req_resp::envelopes::{ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer};
+use crate::req_resp::envelopes::{
+    BodiesUnavailable, ENVELOPE_RESPONSE_BYTE_BUDGET, EnvelopeAnswer,
+};
 use crate::req_resp::messages::{BlocksByRangeRequest, ResponseCode, error_message};
 
 /// This chain's wire body for a slot window. Every field is shared, since this
@@ -769,10 +771,10 @@ static STORED_ENVELOPE_READERS: LazyLock<Arc<Semaphore>> =
 /// answer: read on the blocking pool under a [`STORED_ENVELOPE_READERS`]
 /// permit. `None` once `next` gives none, or when the read panicked, which ends
 /// the answer where it is as a row that fails to read does.
-async fn read_next_stored_envelope<A: Send + 'static>(
+pub(crate) async fn read_next_stored_envelope<A: Send + 'static, E: Send + 'static>(
     mut answer: A,
-    next: fn(&mut A) -> Option<StoredEnvelope>,
-) -> Option<(A, StoredEnvelope)> {
+    next: impl FnOnce(&mut A) -> Option<E> + Send + 'static,
+) -> Option<(A, E)> {
     // Never closed; a closed one only means no read can be made.
     let permit = Arc::clone(&STORED_ENVELOPE_READERS)
         .acquire_owned()
@@ -804,6 +806,10 @@ async fn read_next_stored_envelope<A: Send + 'static>(
 /// megabytes, and a peer may have an answer open on every stream it is
 /// allowed. One read may pass over many blocks that have no envelope to send
 /// before it finds one that does.
+///
+/// An envelope stored without its payload body also waits here, holding no
+/// permit, for the execution client, in batches; a range whose first envelope
+/// it cannot complete is answered `RESOURCE_UNAVAILABLE`.
 pub async fn write_stored_envelopes_response<T, I>(
     io: &mut T,
     label: &'static str,
@@ -815,15 +821,18 @@ where
     T: AsyncWrite + Unpin + Send,
     I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>> + Clone + Send + 'static,
 {
-    // The plan alone, not the envelopes: each read takes it along and hands it
-    // back.
-    let mut unread = answer.clone();
-    while unread.remaining() > 0 {
-        let read = read_next_stored_envelope(unread, EnvelopeAnswer::next_envelope).await;
-        let Some((rest, envelope)) = read else {
-            break;
+    // The plan alone, not the envelopes.
+    let mut answer = answer.clone();
+    loop {
+        let envelope = match answer.next_envelope().await {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => return Ok(()),
+            Err(BodiesUnavailable) => {
+                let message = error_message("payload bodies are not available");
+                return write_error_chunk(io, label, ResponseCode::RESOURCE_UNAVAILABLE, &message)
+                    .await;
+            }
         };
-        unread = rest;
         write_execution_payload_envelope_chunk(
             io,
             label,
@@ -834,7 +843,6 @@ where
         )
         .await?;
     }
-    Ok(())
 }
 
 /// Whether `fork` has execution payload envelopes: gloas and every beacon fork
@@ -945,7 +953,7 @@ mod tests {
         task_thread: std::thread::ThreadId,
     }
 
-    fn watched_read(answer: &mut Watched) -> Option<StoredEnvelope> {
+    fn watched_read(answer: &mut Watched) -> Option<usize> {
         assert_ne!(
             std::thread::current().id(),
             answer.task_thread,
@@ -956,10 +964,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         answer.reading.fetch_sub(1, Ordering::SeqCst);
         answer.left = answer.left.checked_sub(1)?;
-        Some(StoredEnvelope {
-            slot: answer.left as u64,
-            ssz: Vec::new(),
-        })
+        Some(answer.left)
     }
 
     /// Envelope answers are read off the task that writes them, however many
@@ -979,18 +984,17 @@ mod tests {
                 task_thread,
             };
             async move {
-                let mut slots = Vec::new();
-                while let Some((rest, envelope)) =
-                    read_next_stored_envelope(answer, watched_read).await
+                let mut read = Vec::new();
+                while let Some((rest, left)) = read_next_stored_envelope(answer, watched_read).await
                 {
-                    slots.push(envelope.slot);
+                    read.push(left);
                     answer = rest;
                 }
-                slots
+                read
             }
         });
-        for slots in futures::future::join_all(answers).await {
-            assert_eq!(slots, [2, 1, 0]);
+        for read in futures::future::join_all(answers).await {
+            assert_eq!(read, [2, 1, 0]);
         }
         let peak = peak.load(Ordering::SeqCst);
         assert!(
@@ -1003,7 +1007,8 @@ mod tests {
     #[tokio::test]
     async fn a_panicking_envelope_read_ends_its_answer_and_frees_its_permit() {
         for _ in 0..2 * MAX_STORED_ENVELOPE_READERS {
-            let read = read_next_stored_envelope((), |()| panic!("a read that panics"));
+            let read =
+                read_next_stored_envelope((), |()| -> Option<()> { panic!("a read that panics") });
             let read = tokio::time::timeout(Duration::from_secs(10), read).await;
             assert!(read.expect("a permit is free").is_none());
         }

@@ -41,6 +41,8 @@ tracing.workspace = true
 hex.workspace = true
 
 [dev-dependencies]
+# `test-utils` for `mock::MockBodies`.
+ethlambda-engine = { workspace = true, features = ["test-utils"] }
 # `test_state`'s validator keys, so a test can sign a block that has to pass
 # the proposer-signature precheck before it may wait or have its blobs asked
 # for.
@@ -49,7 +51,8 @@ hex = { workspace = true }
 libssz.workspace = true
 libssz-types.workspace = true
 # The mock execution client the payload-validity tests talk to over a socket.
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+# `test-util` pauses the clock where one of its timeouts is waited out.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
 datatest-stable = "0.3.3"
 snap = "1.1.1"
 # The `light_client/data_collection` vectors: their steps, and a test per case.

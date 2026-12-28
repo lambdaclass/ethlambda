@@ -154,7 +154,7 @@ fn parent_payload_gas_limit(
                 .get_execution_payload_envelope(&parent_root)
                 .map_err(internal)?
                 .ok_or(Outcome::Ignore(IgnoreReason::Internal))?;
-            return Ok(Some(envelope.message.payload.gas_limit));
+            return Ok(Some(envelope.gas_limit()));
         }
         root = parent_root;
         parent_root = match store.block_entry(&parent_root) {

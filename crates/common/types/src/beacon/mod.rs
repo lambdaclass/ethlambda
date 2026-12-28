@@ -7,6 +7,7 @@
 //! under this module so both sets can coexist.
 
 pub mod blinded;
+pub mod blinded_envelope;
 pub mod builder;
 pub mod committees;
 pub mod config;

@@ -508,8 +508,8 @@ fn prepare_gloas_proposal_on(
             .get_execution_payload_envelope(&head_root)
             .map_err(|_| ProposalError::Internal("store read failed"))?
             .ok_or(ProposalError::ParentEnvelopeMissing)?
-            .message
-            .execution_requests
+            .execution_requests()
+            .clone()
     } else {
         ExecutionRequests::default()
     };
