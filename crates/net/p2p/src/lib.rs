@@ -103,9 +103,9 @@ use crate::{
     discovery::{
         DIAL_INTERVAL_AT_ZERO_PEERS, DiscoveryError, DiscoverySpawnConfig,
         dial::{
-            BootnodeDials, DialPacer, DiscoveryState, PEER_REDIAL_INTERVAL, dial_bootnode,
-            dial_ended, dial_tick, forget_discovered_peer, lookup_target, next_dial_tick,
-            on_dial_denied, report_connection_closed, report_peer_connected,
+            BootnodeDials, DialPacer, DiscoveryState, PEER_REDIAL_INTERVAL, RedialHolds,
+            dial_bootnode, dial_ended, dial_tick, forget_discovered_peer, lookup_target,
+            next_dial_tick, on_dial_denied, report_connection_closed, report_peer_connected,
             report_peer_disconnected, save_served_enr, save_served_enr_on_tick,
         },
         enr::{EnrEndpoints, dialable_port, read_public_key},
@@ -1983,6 +1983,7 @@ impl P2P {
             bootnode_addrs: built.bootnode_addrs,
             bootnode_forks: built.bootnode_forks,
             bootnode_dials: BootnodeDials::default(),
+            redial_holds: RedialHolds::default(),
             dial_pacer: DialPacer::default(),
             node_names,
             discovery: discovery.map(|handle| DiscoveryState::new(handle, built.local_peer_id)),
@@ -2255,6 +2256,8 @@ pub struct P2PServer {
     pub(crate) bootnode_forks: HashMap<PeerId, (EnrForkId, Option<ForkDigest>)>,
     /// The bootnodes waiting to be dialed, or dialed again.
     pub(crate) bootnode_dials: BootnodeDials,
+    /// The peers not to dial for now, going by the `Goodbye` each sent.
+    pub(crate) redial_holds: RedialHolds,
     /// Spaces the dials this node starts, whatever each is for.
     pub(crate) dial_pacer: DialPacer,
     node_names: HashMap<PeerId, String>,
@@ -5120,6 +5123,7 @@ pub(crate) mod test_support {
             bootnode_addrs: HashMap::new(),
             bootnode_forks: HashMap::new(),
             bootnode_dials: Default::default(),
+            redial_holds: Default::default(),
             dial_pacer: Default::default(),
             node_names: HashMap::new(),
             discovery: Some(crate::discovery::dial::DiscoveryState::new(
@@ -5830,6 +5834,9 @@ mod tests {
                 .await
                 .expect("the exchange ends within the timeout");
             assert_eq!(exchanged, beacon.then_some((2, 2)));
+            // And the peer that said it is not dialed for a while.
+            let (holds, dialer_id) = (&server.redial_holds, dialer.local_peer_id);
+            assert_eq!(holds.is_held(&dialer_id, false, Instant::now()), beacon);
         }
     }
 

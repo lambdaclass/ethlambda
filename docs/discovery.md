@@ -414,6 +414,29 @@ is held and tried again after 1 s, doubling, up to six times; a bootnode's is
 retried for as long as it takes, at most 12 s apart. Dials start at least 20 ms
 apart, bootnodes' included, and however late their timers fire.
 
+A peer that said `Goodbye` is not dialed again at once (`RedialHolds`). Neither
+the crawl nor a bootnode's timer dials it before its hold is over. The holds are
+Prysm's:
+
+| Reason | Hold |
+| --- | --- |
+| 2, 128 (other network) | 24 h |
+| 250, 251, 252 (bad score, banned) | 2 h |
+| 1 (shutting down) | 1 h |
+| 129 (too many peers) | 5 min |
+| 3 (fault) | 2 min |
+| any other | none |
+
+Without them a network smaller than `--discovery.target-peers` has discovery go
+round all its nodes in seconds, and offer the ones that turned this node away
+each time. Holds do not count while this node has no peer at all, so that a
+restart of the whole network does not leave its nodes waiting for one another.
+They are kept in memory for the latest 4096 peers, and do not turn away a peer
+that dials in.
+
+A ban by Prysm may outlast its hold: go-libp2p-pubsub freezes a disconnected
+peer's score and drops it 100 epochs (10 h 40 min) after its last connection.
+
 The loop opens one dial per tick and varies the tick instead of the batch, on
 ethrex's own easeInOutCubic curve, so this node's dialing, its discv5 lookups and
 ethrex's RLPx dialing all ramp the same way. A node with no peers dials at
@@ -578,7 +601,8 @@ handshake to a lighthouse node succeeds: the peer occupies a
 `--discovery.target-peers` slot, contributes no attestation subnets, and is
 eventually dropped by the remote for sharing no protocols, or by this node after
 25 s without a `Status`. Each drop re-arms the redial timer, which runs at a flat
-interval with no cap for the life of the process.
+interval with no cap for the life of the process, unless the peer said `Goodbye`
+for a reason that holds it back ([above](#which-peers-get-dialed)).
 
 Accepted rather than fixed. Bootnodes are operator-supplied, so a list naming
 another network's infrastructure is a configuration mistake, and the unbounded

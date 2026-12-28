@@ -918,7 +918,7 @@ verifications per slot, so nothing is joined without a request.
 | `status/1`, `status/2` | both |
 | `ping/1` | both |
 | `metadata/1`, `metadata/2`, `metadata/3` | both |
-| `goodbye/1` | both; a peer's reason code is logged and sent back, the one `uint64` chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest |
+| `goodbye/1` | both; a peer's reason code is logged, sent back and holds back the next dial to it (`RedialHolds`, [discovery](discovery.md)), the one `uint64` chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest |
 | `beacon_blocks_by_range/2` | both |
 | `beacon_blocks_by_root/2` | both |
 | `data_column_sidecars_by_root/1` | both |

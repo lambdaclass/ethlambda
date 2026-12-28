@@ -3682,6 +3682,9 @@ fn handle_goodbye(
     let label = goodbye.reason_label();
     metrics::inc_peer_goodbye(label);
     debug!(%peer, reason = goodbye.reason, label, "Peer said goodbye");
+    server
+        .redial_holds
+        .note_goodbye(peer, goodbye, Instant::now());
     respond(server, channel, ResponsePayload::Goodbye(goodbye));
 }
 
@@ -5606,6 +5609,7 @@ pub(crate) mod tests {
             bootnode_addrs: HashMap::new(),
             bootnode_forks: HashMap::new(),
             bootnode_dials: Default::default(),
+            redial_holds: Default::default(),
             dial_pacer: Default::default(),
             node_names: HashMap::new(),
             discovery: Some(crate::discovery::dial::DiscoveryState::new(
