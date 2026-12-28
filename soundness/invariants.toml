@@ -3682,3 +3682,32 @@ names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
 ]
+
+[[invariant]]
+id = "GOSSIP-007"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A corrupt parent state is read once per group of data columns"
+summary = """
+The sidecars of one signed header are checked as a group. A parent state that is
+stored but does not decode drops all of them after one read, since each further
+read is a full rebuild that fails the same way. A read that failed is not an
+answer about the state, so the group's next sidecar reads again.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+    "crates/storage/src/error.rs",
+]
+min_executed = 1
+planted_patches = [
+    "gossip-007-corrupt-parent-read-per-column.patch",
+    "gossip-007-failed-read-remembered.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::column::tests::a_group_reads_a_corrupt_parent_state_once_but_retries_a_failed_read",
+]

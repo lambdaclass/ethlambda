@@ -1,0 +1,15 @@
+# Planted bug: one failed read of the parent state drops the whole group.
+# Invariant: GOSSIP-007
+# Expect: beacon::gossip::column::tests::a_group_reads_a_corrupt_parent_state_once_but_retries_a_failed_read
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -418,7 +418,7 @@ impl<'a> ChainPrechecks<'a> {
+                         "Could not read a data column's parent state; dropping the column"
+                     );
+                     let dropped = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
+-                    if err.is_corrupt_state() {
++                    if err.is_corrupt_state() || true {
+                         self.headers.insert(key, Err(dropped));
+                     }
+                     return Err(dropped);

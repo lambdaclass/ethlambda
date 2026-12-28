@@ -387,7 +387,7 @@ impl<'a> ChainPrechecks<'a> {
         // once per signed header. Inserted only once `judge_header` returns an
         // answer, so a panic inside it leaves nothing behind for the next
         // sidecar to read, and neither does a failed read of the parent's
-        // post-state.
+        // post-state. A corrupt one is an answer: every read of it fails.
         let key = (header_root, signed_header.signature);
         let shared = match self.headers.get(&key) {
             Some(shared) => *shared,
@@ -399,9 +399,12 @@ impl<'a> ChainPrechecks<'a> {
                 // A failed read or a corrupt row is not a parent still to
                 // come, so parking would wait for an import that need never
                 // happen. Dropped instead, as a panic in this read used to
-                // drop it. Not remembered: the store hands a failed read only
-                // to the caller that ran it, so the group's next sidecar reads
-                // again, as a later miss would. The store has already logged
+                // drop it. A failed read is not remembered: the store hands it
+                // only to the caller that ran it, so the group's next sidecar
+                // reads again, as a later miss would. A corrupt state is: it
+                // fails the same way every time, after about a second of
+                // rebuilding, so a block's columns would cost up to 128 of
+                // those one after another. The store has already logged
                 // the failure at `error`, once per read however many callers
                 // shared it, so this only notes which column it cost.
                 Err(Unjudged::ReadFailed(err)) => {
@@ -414,7 +417,11 @@ impl<'a> ChainPrechecks<'a> {
                         %err,
                         "Could not read a data column's parent state; dropping the column"
                     );
-                    return Err(ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal)));
+                    let dropped = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
+                    if err.is_corrupt_state() {
+                        self.headers.insert(key, Err(dropped));
+                    }
+                    return Err(dropped);
                 }
                 // The parent's state is not cached and the store is already
                 // rebuilding as many others for column checks as it allows,
@@ -1264,6 +1271,7 @@ fn header_signature_is_valid(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
 
     use ethlambda_storage::backend::InMemoryBackend;
     use ethlambda_storage::{StorageBackend, Table};
@@ -1979,6 +1987,23 @@ mod tests {
     #[test]
     fn chain_checks_drop_a_sidecar_whose_parent_state_does_not_read_back() {
         let backend = Arc::new(InMemoryBackend::new());
+        let parent_slot = 4;
+        let card = sidecar(parent_slot + 1, 1, 0);
+        let store = store_with_a_corrupt_parent_state(backend, parent_slot, &card);
+
+        assert_eq!(
+            chain_checks(&store, &card, slot_start_ms(&store, parent_slot + 1)),
+            ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal))
+        );
+    }
+
+    /// A store holding `card`'s parent block at `parent_slot`, with a state
+    /// row that does not decode.
+    fn store_with_a_corrupt_parent_state(
+        backend: Arc<dyn StorageBackend>,
+        parent_slot: Slot,
+        card: &DataColumnSidecar,
+    ) -> Store {
         let mut store = Store::init_beacon(
             backend.clone(),
             GENESIS_TIME,
@@ -1990,8 +2015,6 @@ mod tests {
             },
             0,
         );
-        let parent_slot = 4;
-        let card = sidecar(parent_slot + 1, 1, 0);
         let parent_root = card.signed_block_header.message.parent_root;
         store
             .insert_pending_block(parent_root, parent_block(parent_slot))
@@ -2003,21 +2026,46 @@ mod tests {
         let mut batch = backend.begin_write().expect("write batch");
         batch.put_batch(Table::States, corrupt).expect("put state");
         batch.commit().expect("commit");
+        store
+    }
 
-        assert_eq!(
-            chain_checks(&store, &card, slot_start_ms(&store, parent_slot + 1)),
-            ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal))
-        );
+    /// A corrupt parent state is read once for a block's whole group of
+    /// sidecars, since every read of it fails the same way. A read that failed
+    /// is not remembered: the group's next sidecar reads again.
+    #[test]
+    fn a_group_reads_a_corrupt_parent_state_once_but_retries_a_failed_read() {
+        let backend = Arc::new(StateTableCounter::default());
+        let parent_slot = 4;
+        let card = sidecar(parent_slot + 1, 1, 0);
+        let store = store_with_a_corrupt_parent_state(backend.clone(), parent_slot, &card);
+        let mut group = ChainPrechecks::new(&store, slot_start_ms(&store, parent_slot + 1));
+        let dropped = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
+        let mut looks = || {
+            backend.reset();
+            assert_eq!(group.check_fulu(&card).err(), Some(dropped));
+            backend.looks()
+        };
+
+        backend.failing.store(true, SeqCst);
+        assert!(looks() > 0);
+        assert!(looks() > 0, "a failed read is tried again");
+        backend.failing.store(false, SeqCst);
+        assert!(looks() > 0, "and now finds the corrupt row");
+        for _ in 0..3 {
+            assert_eq!(looks(), 0, "which the rest of the group does not read");
+        }
     }
 
     type StorageError = Box<dyn std::error::Error + Send + Sync>;
 
     /// An in-memory backend that counts every look at the `States` and
-    /// `StateDiffs` tables, value reads and existence checks alike.
+    /// `StateDiffs` tables, value reads and existence checks alike, and fails
+    /// each one while `failing`.
     #[derive(Default)]
     struct StateTableCounter {
         inner: InMemoryBackend,
         looks: std::sync::atomic::AtomicUsize,
+        failing: std::sync::atomic::AtomicBool,
     }
 
     impl StateTableCounter {
@@ -2029,10 +2077,14 @@ mod tests {
             self.looks.store(0, std::sync::atomic::Ordering::SeqCst);
         }
 
-        fn count(&self, table: Table) {
+        fn count(&self, table: Table) -> std::result::Result<(), StorageError> {
             if matches!(table, Table::States | Table::StateDiffs) {
-                self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.looks.fetch_add(1, SeqCst);
+                if self.failing.load(SeqCst) {
+                    return Err("the read failed".into());
+                }
             }
+            Ok(())
         }
     }
 
@@ -2069,12 +2121,12 @@ mod tests {
             key: &[u8],
             read_fn: &mut dyn FnMut(&[u8]) -> std::result::Result<(), StorageError>,
         ) -> std::result::Result<bool, StorageError> {
-            self.backend.count(table);
+            self.backend.count(table)?;
             self.inner.read(table, key, read_fn)
         }
 
         fn contains(&self, table: Table, key: &[u8]) -> std::result::Result<bool, StorageError> {
-            self.backend.count(table);
+            self.backend.count(table)?;
             self.inner.contains(table, key)
         }
 
@@ -2088,7 +2140,7 @@ mod tests {
             >,
             StorageError,
         > {
-            self.backend.count(table);
+            self.backend.count(table)?;
             self.inner.prefix_iterator(table, prefix)
         }
 
@@ -2097,7 +2149,7 @@ mod tests {
             table: Table,
             key: &[u8],
         ) -> std::result::Result<Option<ethlambda_storage::StorageEntry>, StorageError> {
-            self.backend.count(table);
+            self.backend.count(table)?;
             self.inner.first_at_or_after(table, key)
         }
     }
