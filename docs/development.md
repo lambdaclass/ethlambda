@@ -323,7 +323,7 @@ function that updates the metric (the blockchain crate's style):
 
 ```rust
 static LEAN_STATE_TRANSITION_TIME_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
-    register_histogram!("lean_metric_name", "Description", vec![...]).unwrap()
+    register_histogram!("metric_name", "Description", vec![...]).unwrap()
 });
 
 pub fn update_head_slot(slot: u64) {
@@ -340,10 +340,16 @@ Time a section with the RAII guard, which observes the duration when it drops:
 let _timing = metrics::time_state_transition();
 ```
 
-Node metrics use the `lean_` prefix (`lean_head_slot`,
-`lean_state_transition_time_seconds`); the validator client's use
-`ethlambda_validator_` (`ethlambda_validator_validators_slashed`). The full list
-is in [Metrics](./metrics.md).
+Most node metrics start with `lean_` (`lean_head_slot`,
+`lean_state_transition_time_seconds`), Beacon Chain ones included. The prefix is
+historical: ethlambda began as a Lean consensus client. Don't add it to new
+metrics. If other clients already export the same figure, use their name, as the
+`gossipsub_topic_msg_*` counters do. Existing metrics keep the prefix, since
+dashboards and alerts query them by name.
+
+The validator client's metrics use `ethlambda_validator_`
+(`ethlambda_validator_validators_slashed`). The full list is in
+[Metrics](./metrics.md).
 
 ### Logging
 
@@ -429,15 +435,17 @@ The validator keys themselves come from [`ethlambda keygen`](./keygen.md).
   no published release has: `DerefMut`/`IndexMut` on `SszList`
   (lambdaclass/libssz#33), the same on `ProgressiveList` for gloas's progressive
   state lists (#37). The pinned revision also has libssz's own SHA-256 kernels
-  (#43), which hash up to four pairs of nodes at a time and which
-  `ethlambda-ssz-tree` hashes the state's lists with. A
+  (#43, #94), which hash several pairs of nodes at a time (four with the CPU's
+  SHA-256 instructions, sixteen with AVX-512) and which `ethlambda-ssz-tree`
+  hashes the state's lists with. It must also carry #93: without it, hashing a
+  single pair is about 90 times slower in our `x86-64-v3` builds on Zen 2. A
   routine `cargo update` must not be able to move the code that decides every
   state root, hence the `rev`. They are git dependencies rather than a
   `[patch.crates-io]` override because nothing outside this workspace depends
   on libssz, so there is no second copy to unify, and because the Shadow build
   appends its own `[patch.crates-io]` table (`shadow/cargo-patch.toml`) to the
   workspace manifest, which a second table would collide with. Return them to a
-  crates.io version once a release carries #33, #37 and #43.
+  crates.io version once a release carries #33, #37, #43, #93 and #94.
 - **`ethrex`**: one pin for its three crates, which p2p's discovery runs on; see
   [Peer discovery](./discovery.md).
 - **`rusqlite`**: the validator client's slashing-protection record
@@ -462,7 +470,7 @@ is the cost of one crate holding both chains' rules.
 ### Heap profiling stays out of the node's graph
 
 The node only dumps jemalloc's raw heap profile (`tikv-jemalloc-ctl`, served on
-`/debug/jemalloc/heap`); `tooling/heap-profile`, a workspace of its own like
+`/debug/jemalloc/heap` with `--enable-heap-profiling`); `tooling/heap-profile`, a workspace of its own like
 `tooling/event-monitor`, converts dumps to pprof or a flamegraph offline. The
 converter cannot live in the node: `jemalloc_pprof`'s `pprof_util` enables
 prost's `no-recursion-limit`, and Cargo unifies features, so it would lift the

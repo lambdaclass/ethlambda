@@ -76,6 +76,20 @@ pub struct ForkchoiceUpdatedResponse {
     pub payload_id: Option<crate::building::PayloadId>,
 }
 
+impl ForkchoiceUpdatedResponse {
+    /// The head's status, and the build process the call started.
+    ///
+    /// An id beside any status but `VALID` is no build to collect. The Engine
+    /// API starts one only on a head it has validated and answers
+    /// `payloadId: null` otherwise, and a block on a head its execution client
+    /// has not validated is one this node must not propose
+    /// (`optimistic-sync.md`).
+    pub(crate) fn started_build(self) -> (PayloadStatusV1, Option<crate::building::PayloadId>) {
+        let valid = self.payload_status.status == PayloadStatusValue::Valid;
+        (self.payload_status, self.payload_id.filter(|_| valid))
+    }
+}
+
 /// `engine_getClientVersionV1`'s element type, in both directions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

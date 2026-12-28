@@ -54,6 +54,7 @@ use async_trait::async_trait;
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
+use ethlambda_types::beacon::containers::electra::SingleAttestation;
 use ethlambda_types::beacon::containers::gloas;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
@@ -62,8 +63,7 @@ use tracing::{debug, info, warn};
 
 use crate::beacon_node::block_contents::{ProducedBlock, Producer};
 use crate::beacon_node::dto::{
-    CommitteeSubscriptionDto, ProposerPreparationDto, SingleAttestationDto,
-    SyncCommitteeSubscriptionDto, SyncDutyDto,
+    CommitteeSubscriptionDto, ProposerPreparationDto, SyncCommitteeSubscriptionDto, SyncDutyDto,
 };
 use crate::beacon_node::health::{
     NodeHealth, Probe, Reply, Standing, SyncStatus, SyncVerdict, Tier,
@@ -1770,7 +1770,7 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// To every node with `--broadcast attestations`, the most any accepted.
     async fn submit_attestations(
         &self,
-        attestations: &[SingleAttestationDto],
+        attestations: &[SingleAttestation],
         fork_name: &str,
     ) -> Result<usize> {
         self.send_counted("submit_attestations", self.broadcast.attestations, |node| {
@@ -3584,16 +3584,16 @@ mod tests {
         assert!(matches!(err, Error::AllBeaconNodesFailed(_)), "got {err:?}");
     }
 
-    fn single_attestation(attester_index: ValidatorIndex) -> SingleAttestationDto {
+    fn single_attestation(attester_index: ValidatorIndex) -> SingleAttestation {
         let data = MockBeaconNode::new()
             .with_attestation_data(96)
             .attestation_data
             .expect("set");
-        SingleAttestationDto {
+        SingleAttestation {
             committee_index: 0,
             attester_index,
-            data: crate::beacon_node::dto::AttestationDataOutDto::from(&data),
-            signature: crate::beacon_node::dto::encode_hex(&[7u8; 96]),
+            data,
+            signature: ethlambda_types::beacon::primitives::BlsSignature([7; 96]),
         }
     }
 

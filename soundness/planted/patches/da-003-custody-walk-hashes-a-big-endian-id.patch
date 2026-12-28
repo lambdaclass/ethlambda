@@ -1,0 +1,18 @@
+# Planted bug: the custody walk hashes the node id's big-endian bytes, which gives a set no other client computes
+# Invariant: DA-003
+# Expect: beacon::das::tests::custody_matches_the_pinned_ethlib_vectors
+diff --git a/crates/blockchain/state_transition/src/beacon/das.rs b/crates/blockchain/state_transition/src/beacon/das.rs
+index 526edbf6..1b3df68e 100644
+--- a/crates/blockchain/state_transition/src/beacon/das.rs
++++ b/crates/blockchain/state_transition/src/beacon/das.rs
+@@ -141,9 +141,7 @@ pub fn get_custody_groups(
+     let mut current_id = node_id;
+     let mut groups: Vec<CustodyIndex> = Vec::with_capacity(custody_group_count as usize);
+     while (groups.len() as u64) < custody_group_count {
+-        let mut little_endian = current_id;
+-        little_endian.reverse();
+-        let digest = hash(&little_endian);
++        let digest = hash(&current_id);
+         let group = bytes_to_uint64(&digest.0[0..8]) % constants::NUMBER_OF_CUSTODY_GROUPS;
+         if !groups.contains(&group) {
+             groups.push(group);

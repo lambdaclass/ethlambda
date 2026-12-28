@@ -413,6 +413,88 @@ impl libssz::SszDecode for MinTransactionGas {
     }
 }
 
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` (fulu, EIP-8560, consensus-specs
+/// #6072): the epoch attester slashings are temporarily disabled from.
+///
+/// Stored as [`MinTransactionGas`] is, and for its reason: zero bytes in
+/// `Metadata["config"]`, with a `Metadata` row of its own
+/// ([`Self::to_row_ssz`]).
+///
+/// [`Default`] is [`constants::FAR_FUTURE_EPOCH`], which never comes. It is
+/// what a `config.yaml` without the key means: a network that does not set it
+/// never disables attester slashings, so the key is never filled in from
+/// mainnet's value the way a missing one otherwise is.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub struct AttesterSlashingsDisabledEpoch(
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")] pub Epoch,
+);
+
+impl AttesterSlashingsDisabledEpoch {
+    /// The stored row: the value as an SSZ `uint64`.
+    pub fn to_row_ssz(self) -> Vec<u8> {
+        libssz::SszEncode::to_ssz(&self.0)
+    }
+
+    /// Decode a stored row.
+    pub fn from_row_ssz(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        <u64 as libssz::SszDecode>::from_ssz_bytes(bytes).map(Self)
+    }
+}
+
+impl Default for AttesterSlashingsDisabledEpoch {
+    fn default() -> Self {
+        Self(constants::FAR_FUTURE_EPOCH)
+    }
+}
+
+/// Prints the number alone, so a mismatch report reads like any other key's.
+impl std::fmt::Debug for AttesterSlashingsDisabledEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Zero bytes inside [`Config`]'s encoding: see
+/// [`AttesterSlashingsDisabledEpoch`].
+impl libssz::SszEncode for AttesterSlashingsDisabledEpoch {
+    fn is_fixed_size() -> bool {
+        true
+    }
+
+    fn fixed_size() -> usize {
+        0
+    }
+
+    fn encoded_len(&self) -> usize {
+        0
+    }
+
+    fn ssz_append(&self, _buf: &mut Vec<u8>) {}
+}
+
+/// Zero bytes inside [`Config`]'s encoding, decoded as "never", which the
+/// storage crate then replaces with the row's value.
+impl libssz::SszDecode for AttesterSlashingsDisabledEpoch {
+    fn is_fixed_size() -> bool {
+        true
+    }
+
+    fn fixed_size() -> usize {
+        0
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, libssz::DecodeError> {
+        if !bytes.is_empty() {
+            return Err(libssz::DecodeError::InvalidFixedLength {
+                expected: 0,
+                got: bytes.len(),
+            });
+        }
+        Ok(Self::default())
+    }
+}
+
 /// How many bytes a [`ConfigName`] can hold.
 ///
 /// A storage bound, not a consensus one, for the same reason as
@@ -917,6 +999,11 @@ pub struct Config {
     /// transaction count on gossip (consensus-specs #5802). Zero bytes in
     /// `Metadata["config"]`, with a row of its own: see [`MinTransactionGas`].
     pub min_transaction_gas: MinTransactionGas,
+    /// Fulu (EIP-8560): the epoch attester slashings are disabled from. When
+    /// the file leaves it out it is not mainnet's value but "never": see
+    /// [`AttesterSlashingsDisabledEpoch`].
+    #[serde(default)]
+    pub attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub subnets_per_node: u64,
 
@@ -986,14 +1073,16 @@ fn unscheduled() -> Epoch {
 }
 
 /// Mainnet's values, which is what an absent key in a `config.yaml` falls back
-/// to, except `GLOAS_FORK_EPOCH` and `GAS_LIMIT_SCHEDULE`, which fall back to
-/// unscheduled and empty.
+/// to, except `GLOAS_FORK_EPOCH`, `GAS_LIMIT_SCHEDULE` and
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH`, which fall back to unscheduled, empty
+/// and never.
 ///
 /// Deserialization is deliberately permissive: no client surveyed rejects a
 /// configuration for a missing key, and a network that predates a field should
 /// still load. Mainnet is the right fallback because every other network is
-/// described as a deviation from it. The two exceptions are mainnet's own
-/// fork date: a file that does not name gloas has not scheduled it.
+/// described as a deviation from it. The three exceptions are mainnet's own
+/// dates: a file that does not name gloas has not scheduled it, and one that
+/// does not name EIP-8560's epoch does not activate it.
 impl Default for Config {
     fn default() -> Self {
         Self::mainnet()
@@ -1167,6 +1256,8 @@ impl Config {
             min_epochs_for_blob_sidecars_requests: 4_096,
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
+            // January 7, 2027, 06:27:35am UTC.
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch(501_248),
             subnets_per_node: 2,
 
             deposit_chain_id: 1,
@@ -1294,6 +1385,9 @@ impl Config {
             min_epochs_for_blob_sidecars_requests: 4_096,
             min_epochs_for_data_column_sidecars_requests: 4_096,
             min_transaction_gas: MinTransactionGas(4_096),
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch(
+                constants::FAR_FUTURE_EPOCH,
+            ),
             subnets_per_node: 2,
 
             // configs/minimal.yaml: Ethereum Goerli testnet's chain and
@@ -1359,6 +1453,7 @@ impl Config {
             // Mainnet's entry is at its gloas epoch, which this config never
             // reaches.
             gas_limit_schedule: GasLimitSchedule::default(),
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch::default(),
             ..Config::mainnet()
         }
     }
@@ -1495,6 +1590,12 @@ impl Config {
             ForkName::Gloas => self.gloas_fork_epoch = epoch,
             ForkName::Lean => lean_fork_unreachable("Config::with_fork_epoch"),
         }
+        self
+    }
+
+    /// Override the epoch EIP-8560 disables attester slashings from.
+    pub fn with_attester_slashings_disabled_epoch(mut self, epoch: Epoch) -> Self {
+        self.attester_slashings_disabled_epoch = AttesterSlashingsDisabledEpoch(epoch);
         self
     }
 
@@ -1682,6 +1783,7 @@ mod tests {
     fn mainnet_as_its_config_row() -> Config {
         Config {
             gas_limit_schedule: GasLimitSchedule::default(),
+            attester_slashings_disabled_epoch: AttesterSlashingsDisabledEpoch::default(),
             ..Config::mainnet()
         }
     }
@@ -2265,6 +2367,51 @@ mod tests {
             Ok(value)
         );
         assert!(MinTransactionGas::from_row_ssz(&[0]).is_err());
+    }
+
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` came after `DB_VERSION` 7 too: it
+    /// leaves `Metadata["config"]`'s encoding alone, decodes from it as
+    /// "never", which `Config::lean` also carries, and has a row of its own.
+    #[test]
+    fn the_config_row_leaves_the_attester_slashings_epoch_to_its_own_row() {
+        let never = AttesterSlashingsDisabledEpoch(constants::FAR_FUTURE_EPOCH);
+        let changed = Config::mainnet().with_attester_slashings_disabled_epoch(7);
+        let bytes = changed.to_ssz();
+        assert_eq!(bytes, Config::mainnet().to_ssz());
+        let decoded = Config::from_ssz_bytes(&bytes).expect("valid config");
+        assert_eq!(decoded.attester_slashings_disabled_epoch, never);
+        assert_eq!(
+            Config::lean(0, 4_000).attester_slashings_disabled_epoch,
+            never
+        );
+        assert!(AttesterSlashingsDisabledEpoch::from_ssz_bytes(&[0]).is_err());
+
+        let value = changed.attester_slashings_disabled_epoch;
+        assert_eq!(value.to_row_ssz(), 7u64.to_le_bytes());
+        assert_eq!(
+            AttesterSlashingsDisabledEpoch::from_row_ssz(&value.to_row_ssz()),
+            Ok(value)
+        );
+        assert!(AttesterSlashingsDisabledEpoch::from_row_ssz(&[0]).is_err());
+    }
+
+    /// A network that leaves the key out never disables attester slashings
+    /// (consensus-specs #6072), where every other key left out is mainnet's.
+    #[test]
+    fn an_absent_attester_slashings_epoch_is_never_and_a_set_one_is_read() {
+        let absent: Config = serde_yaml_ng::from_str("CONFIG_NAME: devnet\n").expect("parses");
+        assert_eq!(
+            absent.attester_slashings_disabled_epoch.0,
+            constants::FAR_FUTURE_EPOCH
+        );
+        let set: Config =
+            serde_yaml_ng::from_str("ATTESTER_SLASHINGS_DISABLED_EPOCH: 12\n").expect("parses");
+        assert_eq!(set.attester_slashings_disabled_epoch.0, 12);
+        let json = serde_json::to_value(Config::mainnet()).expect("serializes");
+        assert_eq!(
+            json["ATTESTER_SLASHINGS_DISABLED_EPOCH"],
+            serde_json::json!("501248")
+        );
     }
 
     /// Quoted on the way out, as the Beacon API writes integers. On the way

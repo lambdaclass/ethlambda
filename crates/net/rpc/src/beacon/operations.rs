@@ -45,7 +45,7 @@
 //! `on_attester_slashing` on it, as it does for one accepted from gossip.
 //! Nothing here touches fork choice itself.
 //!
-//! While EIP-8560 applies (from `GLOAS_FORK_EPOCH` at the wall clock, unless
+//! While EIP-8560 applies (from `ATTESTER_SLASHINGS_DISABLED_EPOCH` at the wall clock, unless
 //! the node runs with `--disable-eip-8560`), a POSTed attester slashing is a
 //! `400`, `ignore: attester_slashings_disabled`, before any other check: it
 //! is neither pooled, published, reported on the event stream nor handed to
@@ -79,16 +79,17 @@ use ethlambda_types::beacon::{
     operation::BeaconOperation,
     signing::compute_epoch_at_slot,
 };
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use tracing::{debug, warn};
 
 use crate::beacon::{
     ApiError,
     admission::RpcAdmission,
     bids::require_consensus_version,
-    copy_if_listened, emit_accepted,
+    body_response, copy_if_listened, emit_accepted,
     pool::{Failure, batch_response},
     submissions::{OperationClaim, Reservation, SubmissionLedger},
+    to_json_bytes,
 };
 use crate::shared::content::with_consensus_version;
 
@@ -113,9 +114,47 @@ pub(crate) fn routes() -> Router<Store> {
         .route_layer(axum::middleware::from_fn(super::json_only))
 }
 
-async fn get_proposer_slashings(State(store): State<Store>) -> Response {
-    let data = store.operation_pool().proposer_slashings();
-    crate::json_response(serde_json::json!({ "data": data }))
+/// A pool list's JSON body. `version` only where the Beacon API has one.
+#[derive(Serialize)]
+struct PoolBody<T> {
+    data: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'static str>,
+}
+
+/// The operations `read` takes out of the pool, as `version`'s containers when
+/// the route names one.
+///
+/// Copied out of the pool and encoded on the blocking pool, and held under the
+/// medium-response gate until sent (`RpcAdmission::run_medium_body`), as the
+/// attestation pool's list is, so a `503` when that gate is full.
+async fn pool_response<T: Serialize>(
+    admission: Option<Extension<RpcAdmission>>,
+    version: Option<ForkName>,
+    read: impl FnOnce() -> Vec<T> + Send + 'static,
+) -> Response {
+    let encode = move || {
+        to_json_bytes(&PoolBody {
+            data: read(),
+            version: version.map(ForkName::as_str),
+        })
+    };
+    let response = match RpcAdmission::of(admission).run_medium_body(encode).await {
+        Ok(body) => body_response(body, crate::JSON_CONTENT_TYPE),
+        Err(err) => return err.into_response(),
+    };
+    match version {
+        Some(fork) => with_consensus_version(response, fork),
+        None => response,
+    }
+}
+
+async fn get_proposer_slashings(
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    let read = move || store.operation_pool().proposer_slashings();
+    pool_response(admission, None, read).await
 }
 
 /// The pool's attester slashings, versioned by the fork of the wall clock's
@@ -127,28 +166,33 @@ async fn get_proposer_slashings(State(store): State<Store>) -> Response {
 /// The pool holds electra-shaped slashings. Their JSON is the same for every
 /// fork (the containers differ only in the SSZ list bound of the attesting
 /// indices), so no conversion is needed for the version to be honest.
-async fn get_attester_slashings(State(store): State<Store>) -> Response {
+async fn get_attester_slashings(
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
     let fork = store
         .config()
         .fork_at_epoch(compute_epoch_at_slot(crate::beacon::node::wall_slot(
             &store,
         )));
-    let data = store.operation_pool().attester_slashings();
-    let response = crate::json_response(serde_json::json!({
-        "version": fork.as_str(),
-        "data": data,
-    }));
-    with_consensus_version(response, fork)
+    let read = move || store.operation_pool().attester_slashings();
+    pool_response(admission, Some(fork), read).await
 }
 
-async fn get_voluntary_exits(State(store): State<Store>) -> Response {
-    let data = store.operation_pool().voluntary_exits();
-    crate::json_response(serde_json::json!({ "data": data }))
+async fn get_voluntary_exits(
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    let read = move || store.operation_pool().voluntary_exits();
+    pool_response(admission, None, read).await
 }
 
-async fn get_bls_to_execution_changes(State(store): State<Store>) -> Response {
-    let data = store.operation_pool().bls_to_execution_changes();
-    crate::json_response(serde_json::json!({ "data": data }))
+async fn get_bls_to_execution_changes(
+    State(store): State<Store>,
+    admission: Option<Extension<RpcAdmission>>,
+) -> Response {
+    let read = move || store.operation_pool().bls_to_execution_changes();
+    pool_response(admission, None, read).await
 }
 
 /// What every submission handler hands [`accept`] beside the operation.
@@ -576,7 +620,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::test_utils::{RecordingNetwork, beacon_store_at};
+    use crate::test_utils::{RecordingNetwork, beacon_store_at, double_vote};
     use axum::{body::Body, http::Request};
     use ethlambda_state_transition::beacon::{
         hash::hash,
@@ -616,9 +660,16 @@ mod tests {
         fixture_at(ForkName::Fulu)
     }
 
-    /// [`fixture`] with a head state of `fork`.
+    /// [`fixture`] with a head state of `fork`, on a network that never
+    /// disables attester slashings: the clock here is mainnet's real one, so
+    /// under mainnet's own epoch every test that submits one would fail once
+    /// that epoch has come.
     fn fixture_at(fork: ForkName) -> Fixture {
-        fixture_under(fork, ethlambda_types::beacon::config::Config::mainnet())
+        let config = ethlambda_types::beacon::config::Config::mainnet();
+        fixture_under(
+            fork,
+            config.with_attester_slashings_disabled_epoch(u64::MAX),
+        )
     }
 
     /// [`fixture_at`] under the schedule `config`.
@@ -936,47 +987,7 @@ mod tests {
 
     /// Validator 3 voting for the blocks `blocks` names, in one epoch.
     fn double_vote_slashing_on(fixture: &Fixture, blocks: (u8, u8)) -> electra::AttesterSlashing {
-        double_vote_slashing_by(fixture, &[3], blocks)
-    }
-
-    /// `validators` (ascending) voting together for the blocks `blocks`
-    /// names, in one epoch: a valid double-vote slashing of every one.
-    fn double_vote_slashing_by(
-        fixture: &Fixture,
-        validators: &[u64],
-        blocks: (u8, u8),
-    ) -> electra::AttesterSlashing {
-        use ethlambda_types::beacon::{
-            constants::DOMAIN_BEACON_ATTESTER, containers::shared::Checkpoint, primitives::Root,
-        };
-        let slot = fixture.state.slot();
-        let epoch = compute_epoch_at_slot(slot);
-        let domain = get_domain(&fixture.state, DOMAIN_BEACON_ATTESTER, Some(epoch));
-        let vote = |block: u8| {
-            let data = shared::AttestationData {
-                slot,
-                beacon_block_root: Root::repeat_byte(block),
-                target: Checkpoint {
-                    epoch,
-                    root: Root::ZERO,
-                },
-                ..Default::default()
-            };
-            let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-            let signatures: Vec<_> = validators
-                .iter()
-                .map(|&validator| sign_for(validator as usize, signing_root))
-                .collect();
-            electra::IndexedAttestation {
-                attesting_indices: validators.to_vec().try_into().unwrap(),
-                data,
-                signature: ethlambda_state_transition::beacon::bls::aggregate(&signatures).unwrap(),
-            }
-        };
-        electra::AttesterSlashing {
-            attestation_1: vote(blocks.0),
-            attestation_2: vote(blocks.1),
-        }
+        double_vote(&fixture.state, &[3], blocks)
     }
 
     /// One router, with one ledger, over `fixture`, and a poster of
@@ -1006,11 +1017,12 @@ mod tests {
     }
 
     /// A gloas head under a schedule that puts the wall clock past
-    /// `GLOAS_FORK_EPOCH`, where EIP-8560 applies to an attester slashing
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`, where EIP-8560 applies to an attester slashing
     /// submitted on its own.
     fn eip_8560_fixture() -> Fixture {
-        let config =
-            ethlambda_types::beacon::config::Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
+        let config = ethlambda_types::beacon::config::Config::mainnet()
+            .with_fork_epoch(ForkName::Gloas, 0)
+            .with_attester_slashings_disabled_epoch(0);
         fixture_under(ForkName::Gloas, config)
     }
 
@@ -1023,7 +1035,7 @@ mod tests {
     async fn eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check() {
         let fixture = eip_8560_fixture();
         let fresh = double_vote_slashing_on(&fixture, (1, 2));
-        let pooled = double_vote_slashing_by(&fixture, &[4], (1, 2));
+        let pooled = double_vote(&fixture.state, &[4], (1, 2));
         assert!(
             fixture
                 .store
@@ -1069,7 +1081,8 @@ mod tests {
         use crate::beacon::admission::AdmissionLimits;
         const GLOAS_EPOCH: u64 = 420_000;
         let config = ethlambda_types::beacon::config::Config::mainnet()
-            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH);
+            .with_fork_epoch(ForkName::Gloas, GLOAS_EPOCH)
+            .with_attester_slashings_disabled_epoch(GLOAS_EPOCH);
         let mut state = with_signing_validators_at(ForkName::Fulu, 64);
         *state.slot_mut() = compute_start_slot_at_epoch(GLOAS_EPOCH - 1);
         // The fork starts between three and four seconds from now.
@@ -1606,7 +1619,7 @@ mod tests {
         let network: RpcToP2PRef = fixture.network.clone();
         let submission = gated_submission(&fixture, &network, &events);
         let slashing = |validators: &[u64], blocks| {
-            BeaconOperation::AttesterSlashing(double_vote_slashing_by(&fixture, validators, blocks))
+            BeaconOperation::AttesterSlashing(double_vote(&fixture.state, validators, blocks))
         };
 
         let by_api = slashing(&[3], (1, 2));

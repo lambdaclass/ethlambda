@@ -1,0 +1,16 @@
+# Planted bug: an aggregator duty on a backbone subnet is skipped, so its votes are never pooled
+# Invariant: GOSSIP-005
+# Expect: beacon::verdict::tests::votes_on_a_backbone_subnet_are_pooled_for_its_aggregators
+diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
+index dbcada3..faaa553 100644
+--- a/crates/net/p2p/src/gossipsub/handler.rs
++++ b/crates/net/p2p/src/gossipsub/handler.rs
+@@ -1464,7 +1464,7 @@ pub fn join_aggregator_subnets(server: &mut P2PServer, subnets: Vec<(u64, u64)>)
+     };
+     let mut joined = Vec::new();
+     for (subnet_id, slot) in subnets {
+-        if subnet_id >= ATTESTATION_SUBNET_COUNT {
++        if subnet_id >= ATTESTATION_SUBNET_COUNT || wire.is_backbone_subnet(subnet_id) {
+             continue;
+         }
+         let until = server

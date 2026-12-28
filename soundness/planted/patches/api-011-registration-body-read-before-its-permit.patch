@@ -1,0 +1,26 @@
+# Planted bug: a registration's body is read into memory before it has a permit
+# Invariant: API-011
+# Expect: beacon::registrations::tests::a_request_past_the_queue_is_refused_with_its_body_unread
+diff --git a/crates/net/rpc/src/beacon/registrations.rs b/crates/net/rpc/src/beacon/registrations.rs
+index e1dc983..c4eb51e 100644
+--- a/crates/net/rpc/src/beacon/registrations.rs
++++ b/crates/net/rpc/src/beacon/registrations.rs
+@@ -104,14 +104,14 @@ async fn post_register_validator(
+     request: Request,
+ ) -> Response {
+     let builder = builder.map(|Extension(builder)| builder);
+-    let permit = match scans.0.enter().await {
+-        Ok(permit) => permit,
+-        Err(err) => return err.into_response(),
+-    };
+     let body = match read_admitted_body(request).await {
+         Ok(body) => body,
+         Err(refusal) => return refusal,
+     };
++    let permit = match scans.0.enter().await {
++        Ok(permit) => permit,
++        Err(err) => return err.into_response(),
++    };
+     register(store, builder, fee_recipients, scans, permit, headers, body)
+         .await
+         .map_or_else(IntoResponse::into_response, |()| {

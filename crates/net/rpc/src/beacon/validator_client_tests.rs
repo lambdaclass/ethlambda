@@ -23,7 +23,7 @@ use ethlambda_state_transition::beacon::{bls, helpers::test_state::secret_key_fo
 use ethlambda_types::{
     beacon::{
         constants::DOMAIN_BEACON_ATTESTER,
-        containers::BeaconState,
+        containers::{BeaconState, electra::SingleAttestation},
         fork::ForkName,
         preset,
         primitives::{BlsPubkey, BlsSignature},
@@ -36,8 +36,8 @@ use ethlambda_validator::{
     beacon_node::{
         AggregateKind, BeaconNodeApi, BlockRequest, SignedAggregates,
         dto::{
-            AttestationDataOutDto, CommitteeSubscriptionDto, ProposerPreparationDto,
-            SingleAttestationDto, SyncCommitteeSubscriptionDto, encode_hex,
+            CommitteeSubscriptionDto, ProposerPreparationDto, SyncCommitteeSubscriptionDto,
+            encode_hex,
         },
         http::HttpBeaconNode,
     },
@@ -569,16 +569,15 @@ async fn the_validator_client_can_attest_through_this_node() {
     let data = client.attestation_data(slot, ForkName::Fulu).await.unwrap();
     let domain = scheduled_domain(&state, DOMAIN_BEACON_ATTESTER, data.target.epoch);
     let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-    let data_dto = AttestationDataOutDto::from(&data);
-    let attestations: Vec<SingleAttestationDto> = attesters
+    let attestations: Vec<SingleAttestation> = attesters
         .duties
         .iter()
         .filter(|duty| duty.slot == slot)
-        .map(|duty| SingleAttestationDto {
+        .map(|duty| SingleAttestation {
             committee_index: duty.committee_index,
             attester_index: duty.validator_index,
-            data: data_dto.clone(),
-            signature: encode_hex(&sign_for(duty.validator_index as usize, signing_root).0),
+            data,
+            signature: sign_for(duty.validator_index as usize, signing_root),
         })
         .collect();
     assert!(!attestations.is_empty(), "someone attests at the head slot");
@@ -724,6 +723,27 @@ async fn block_production_without_an_execution_client_is_retryable() {
     let err = client.produce_block(&request).await.unwrap_err();
     assert!(matches!(err, Error::BeaconNodeSyncing), "got {err:?}");
     assert!(err.is_retryable());
+}
+
+/// On a head its execution client has not validated the node refuses to build
+/// a block, though that client answers a build request, and builds one again
+/// once the head is validated.
+#[tokio::test]
+async fn no_fulu_block_is_produced_on_an_optimistic_head() {
+    let mut node_store = None;
+    let p = produce_with_pool(0, |store, _state| node_store = Some(store.clone())).await;
+    let mut store = node_store.expect("the node's store");
+    let (head_slot, head_root) = store.beacon_head().expect("a head");
+
+    store.insert_beacon_optimistic_root(head_root, head_slot);
+    let err = p.client.produce_block(&p.request).await.unwrap_err();
+    assert!(matches!(err, Error::BeaconNodeSyncing), "got {err:?}");
+
+    store.remove_beacon_optimistic_root(head_root);
+    p.client
+        .produce_block(&p.request)
+        .await
+        .expect("a block on a validated head");
 }
 
 /// A blob whose every field element is below the BLS modulus: the first byte
@@ -1859,16 +1879,15 @@ mod gloas {
         assert_eq!(later.index, 1);
         let domain = get_domain(&state, DOMAIN_BEACON_ATTESTER, Some(data.target.epoch));
         let signing_root = compute_signing_root(data.hash_tree_root(), domain);
-        let data_dto = AttestationDataOutDto::from(&data);
-        let attestations: Vec<SingleAttestationDto> = attesters
+        let attestations: Vec<SingleAttestation> = attesters
             .duties
             .iter()
             .filter(|duty| duty.slot == slot)
-            .map(|duty| SingleAttestationDto {
+            .map(|duty| SingleAttestation {
                 committee_index: duty.committee_index,
                 attester_index: duty.validator_index,
-                data: data_dto.clone(),
-                signature: encode_hex(&sign_for(duty.validator_index as usize, signing_root).0),
+                data,
+                signature: sign_for(duty.validator_index as usize, signing_root),
             })
             .collect();
         assert!(!attestations.is_empty(), "someone attests at the head slot");

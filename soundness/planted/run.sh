@@ -40,7 +40,19 @@
 #
 # SOUNDNESS_TEST_TIMEOUT (seconds, default 1800) bounds each cargo run where
 # `timeout` exists. SOUNDNESS_LOG_DIR, when set, receives every run's log.
+# The caller's GIT_DIR, GIT_WORK_TREE and the other git variables that select
+# another repository, configuration or template are unset first.
 set -uo pipefail
+
+# Before any git command: an exported GIT_WORK_TREE or GIT_DIR would make
+# `git rev-parse --show-toplevel` below, and the worktree made from it, another
+# checkout than this one. The list is GIT_ENVIRONMENT_OVERRIDES in
+# soundness/src/lib.rs and scripts/check_ethlib_diff.py.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_REPLACE_REF_BASE \
+    GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM \
+    GIT_TEMPLATE_DIR GIT_DEFAULT_HASH GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS \
+    GIT_ICASE_PATHSPECS GIT_LITERAL_PATHSPECS
 
 root=$(git rev-parse --show-toplevel) || exit 2
 # shellcheck source=../scripts/lib.sh

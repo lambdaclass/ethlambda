@@ -1,0 +1,15 @@
+# Planted bug: a download with all its bytes keeps asking for the rest, which does not exist, until its attempts run out
+# Invariant: ERA-001
+# Expect: era::download::tests::a_download_cut_off_after_its_last_byte_starts_over
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+index afd05523b..e01f0449f 100644
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -192,7 +192,6 @@ impl Download {
+         if let Ok(response) = &response
+             && response.status() == StatusCode::RANGE_NOT_SATISFIABLE
+         {
+-            self.etag = None;
+         }
+         let mut response = response
+             .and_then(|response| response.error_for_status())

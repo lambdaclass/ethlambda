@@ -408,6 +408,9 @@ pub trait P2PToBlockChain: Send + Sync {
     /// A gloas payload attestation message that passed gossip validation, for
     /// the chain actor to apply to fork choice. Not queued when its block is
     /// not imported yet: a vote is only valid within its own slot.
+    ///
+    /// The caller must have verified the message's signature: the chain actor
+    /// does not check it again, so an unverified one would be counted.
     fn new_payload_attestation_message(
         &self,
         message: PayloadAttestationMessage,
@@ -651,7 +654,8 @@ pub trait RpcToP2P: Send + Sync {
     ) -> Result<(), ActorError>;
     /// Gossip a payload timeliness committee member's vote on
     /// `payload_attestation_message` and hand it to the chain actor. Checked by
-    /// the caller as above.
+    /// the caller as above, its signature included: neither p2p nor the chain
+    /// actor verifies it again.
     fn publish_payload_attestation_message(
         &self,
         message: PayloadAttestationMessage,

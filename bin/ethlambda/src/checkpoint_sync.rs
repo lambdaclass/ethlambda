@@ -12,8 +12,10 @@
 //!
 //! The HTTP client is built here for a reason that outlived that split: a
 //! finalized `State` is large enough to need a connect timeout plus an
-//! inactivity read timeout, where a plain total timeout would kill a healthy
-//! slow transfer.
+//! inactivity read timeout, where a total timeout short enough to notice a
+//! stall would kill a healthy slow transfer. The total one there is only ends a
+//! transfer no healthy link needs. Every body is read up to a cap of its own
+//! ([`read_body`]).
 //!
 //! The lean path fetches the state and then the block, from endpoints that each
 //! mean "whatever is finalized right now", so the peer can advance
@@ -26,6 +28,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use ethlambda_p2p::MAX_PAYLOAD_SIZE;
 use ethlambda_p2p::beacon::decode;
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_types::beacon::config::Config;
@@ -47,6 +50,19 @@ const CHECKPOINT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for reading data during body download.
 /// This is an inactivity timeout - it resets on each successful read.
 const CHECKPOINT_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Timeout for one whole request, its body included.
+///
+/// The read timeout resets on every byte, so on its own it lets a peer that
+/// sends one now and then hold startup for good, instead of losing its turn to
+/// the next URL. Half an hour downloads a 350 MB mainnet state at 1.6 Mbit/s,
+/// and one at [`MAX_STATE_SIZE`] at 5.
+const CHECKPOINT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// The most bytes read as a state, on either chain: about three times a mainnet
+/// `BeaconState`. No message bound covers one, since states never travel over
+/// libp2p. Blocks and envelopes do, so they are held to `MAX_PAYLOAD_SIZE`.
+const MAX_STATE_SIZE: usize = 1024 * 1024 * 1024;
 
 /// Path of the finalized-state endpoint (relative to the peer's API base URL).
 const FINALIZED_STATE_PATH: &str = "/lean/v0/states/finalized";
@@ -142,6 +158,8 @@ where
 pub enum CheckpointSyncError {
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error(transparent)]
+    Body(#[from] BodyError),
     #[error("SSZ deserialization failed: {0:?}")]
     SszDecode(DecodeError),
     #[error("checkpoint state slot cannot be 0")]
@@ -273,27 +291,61 @@ pub enum CheckpointSyncError {
 
 /// Build the HTTP client used for checkpoint sync fetches.
 ///
-/// Uses two-phase timeout strategy:
+/// Three timeouts:
 /// - Connect timeout (15s): Fails quickly if peer is unreachable
 /// - Read timeout (15s): Inactivity timeout that resets on each read
+/// - Total timeout (30min): Ends a transfer kept alive without getting anywhere
 ///
-/// Note: We use a read timeout (via `.read_timeout()`) instead of a total download
-/// timeout to automatically detect stalled downloads. This allows large states
-/// to be downloaded successfully as long as data keeps flowing, while still
-/// failing fast if the connection stalls. A plain total timeout would
-/// disconnect even for valid downloads if the state is simply too large to
-/// transfer within the time limit.
+/// Note: The read timeout (via `.read_timeout()`) is what detects a stalled
+/// download. This allows large states to be downloaded successfully as long as
+/// data keeps flowing, while still failing fast if the connection stalls. The
+/// total timeout is sized not to disconnect a valid download over a slow link
+/// (see [`CHECKPOINT_TOTAL_TIMEOUT`]).
 pub(crate) fn build_client() -> Result<Client, CheckpointSyncError> {
     Ok(Client::builder()
         // rustls, not whatever backend reqwest's unified features pick (#944).
         .use_rustls_tls()
         .connect_timeout(CHECKPOINT_CONNECT_TIMEOUT)
         .read_timeout(CHECKPOINT_READ_TIMEOUT)
+        .timeout(CHECKPOINT_TOTAL_TIMEOUT)
         .build()?)
 }
 
-/// Fetch an `application/octet-stream` body from `url` and decode it with
-/// `decode`.
+/// Why a response body was not read to its end.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyError {
+    #[error("reading the response failed: {0}")]
+    Read(#[from] reqwest::Error),
+    #[error("the response is larger than the {max} bytes allowed")]
+    TooLarge { max: usize },
+}
+
+/// Read `response`'s body, refusing one of more than `max` bytes.
+///
+/// A checkpoint peer is named by the operator but answers over a network, so
+/// neither its `Content-Length` nor the stream behind it is taken on trust: a
+/// longer declared length is refused before anything is read, and a longer
+/// stream as soon as the chunk that crosses `max` arrives, without being kept.
+async fn read_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, BodyError> {
+    let declared = response.content_length().unwrap_or(0);
+    let declared = usize::try_from(declared)
+        .ok()
+        .filter(|&declared| declared <= max)
+        .ok_or(BodyError::TooLarge { max })?;
+    // At most `max`, and only an address range until bytes arrive to fill it:
+    // growing by doubling would copy a state several times over instead.
+    let mut body = Vec::with_capacity(declared);
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > max - body.len() {
+            return Err(BodyError::TooLarge { max });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Fetch an `application/octet-stream` body of at most `max` bytes from `url`
+/// and decode it with `decode`.
 ///
 /// Takes a closure rather than returning the bytes so the body is never
 /// copied: a mainnet `BeaconState` is hundreds of megabytes, and handing it
@@ -301,24 +353,28 @@ pub(crate) fn build_client() -> Result<Client, CheckpointSyncError> {
 async fn fetch_decoded<T>(
     client: &Client,
     url: &str,
+    max: usize,
     decode: impl FnOnce(&[u8]) -> Result<T, CheckpointSyncError>,
 ) -> Result<T, CheckpointSyncError> {
-    let bytes = client
+    let response = client
         .get(url)
         .header("Accept", "application/octet-stream")
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .error_for_status()?;
+    let bytes = read_body(response, max).await?;
 
     decode(&bytes)
 }
 
-/// Fetch and SSZ-decode an `application/octet-stream` body from `url`, for a
-/// container whose shape does not depend on a fork.
-async fn fetch_ssz<T: SszDecode>(client: &Client, url: &str) -> Result<T, CheckpointSyncError> {
-    fetch_decoded(client, url, |bytes| {
+/// Fetch and SSZ-decode an `application/octet-stream` body of at most `max`
+/// bytes from `url`, for a container whose shape does not depend on a fork.
+async fn fetch_ssz<T: SszDecode>(
+    client: &Client,
+    url: &str,
+    max: usize,
+) -> Result<T, CheckpointSyncError> {
+    fetch_decoded(client, url, max, |bytes| {
         T::from_ssz_bytes(bytes).map_err(CheckpointSyncError::SszDecode)
     })
     .await
@@ -352,7 +408,7 @@ async fn fetch_finalized_state(
     expected_genesis_validators_root: Root,
 ) -> Result<State, CheckpointSyncError> {
     let url = format!("{base_url}{FINALIZED_STATE_PATH}");
-    let state: State = fetch_ssz(client, &url).await?;
+    let state: State = fetch_ssz(client, &url, MAX_STATE_SIZE).await?;
 
     verify_checkpoint_state(&state)?;
 
@@ -380,7 +436,7 @@ async fn fetch_finalized_block(
     base_url: &str,
 ) -> Result<SignedBlock, CheckpointSyncError> {
     let url = format!("{base_url}{FINALIZED_BLOCK_PATH}");
-    fetch_ssz(client, &url).await
+    fetch_ssz(client, &url, MAX_PAYLOAD_SIZE).await
 }
 
 /// Fetch the finalized state, then the finalized block, and verify they pair.
@@ -583,7 +639,7 @@ async fn fetch_beacon_finalized_state(
     config: &Config,
 ) -> Result<BeaconState, CheckpointSyncError> {
     let url = format!("{base_url}{BEACON_FINALIZED_STATE_PATH}");
-    fetch_decoded(client, &url, |bytes| {
+    fetch_decoded(client, &url, MAX_STATE_SIZE, |bytes| {
         let slot = BeaconState::slot_from_ssz(bytes)
             .map_err(CheckpointSyncError::BeaconStateSlotDecode)?;
         let fork = decode::fork_at_slot(config, slot);
@@ -613,7 +669,7 @@ async fn fetch_beacon_block(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(CheckpointSyncError::AnchorBlockMissing { slot });
     }
-    let bytes = response.error_for_status()?.bytes().await?;
+    let bytes = read_body(response.error_for_status()?, MAX_PAYLOAD_SIZE).await?;
 
     decode::decode_block(config, &bytes)
         .map_err(|err| CheckpointSyncError::BeaconBlockDecode { slot, err })
@@ -758,6 +814,8 @@ enum EnvelopeFetchError {
     Unknown,
     #[error("request failed: {0}")]
     Request(#[from] reqwest::Error),
+    #[error(transparent)]
+    Body(#[from] BodyError),
     #[error("SSZ deserialization failed: {0:?}")]
     Decode(DecodeError),
     #[error("the envelope is for another block")]
@@ -780,7 +838,7 @@ async fn fetch_envelope(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(EnvelopeFetchError::Unknown);
     }
-    let bytes = response.error_for_status()?.bytes().await?;
+    let bytes = read_body(response.error_for_status()?, MAX_PAYLOAD_SIZE).await?;
     let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
         .map_err(EnvelopeFetchError::Decode)?;
     if envelope.message.beacon_block_root != anchor_root {
@@ -1658,6 +1716,84 @@ mod anchor_envelope_tests {
             fetch_anchor_envelope(&[unknown, knows], root).await,
             Some(envelope)
         );
+    }
+
+    /// Serves one response with `head` for its headers and then zeros for as
+    /// long as they are read, and returns the base URL and how many bytes of
+    /// body were sent.
+    async fn serve_without_end(
+        head: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = sent.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let _ = socket.read(&mut buffer).await;
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let zeros = vec![0u8; 64 * 1024];
+            while socket.write_all(&zeros).await.is_ok() {
+                counter.fetch_add(zeros.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        (url, sent)
+    }
+
+    /// A body past its cap ends the fetch, whether its length says so first or
+    /// the stream just goes on, so a peer that never stops sending is dropped
+    /// soon after the cap and not once memory runs out. A body exactly at the
+    /// cap is read.
+    #[tokio::test]
+    async fn a_body_past_its_cap_is_refused_and_not_buffered() {
+        let client = build_client().unwrap();
+        const MAX: usize = 1024 * 1024;
+
+        let (url, sent) = serve_without_end("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").await;
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.content_length(), None);
+        let read = tokio::time::timeout(Duration::from_secs(30), read_body(response, MAX));
+        let read = read.await.expect("ends at the cap");
+        assert!(matches!(read, Err(BodyError::TooLarge { max: MAX })));
+        // What the socket buffers of both ends hold on top.
+        let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(sent < MAX + 32 * 1024 * 1024, "{sent} bytes sent");
+
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 1048577\r\n\r\n";
+        let (url, _) = serve_without_end(head).await;
+        let response = client.get(&url).send().await.unwrap();
+        let read = read_body(response, MAX).await;
+        assert!(matches!(read, Err(BodyError::TooLarge { max: MAX })));
+
+        let (url, _) = serve("200 OK", vec![7; MAX]).await;
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(read_body(response, MAX).await.unwrap(), vec![7; MAX]);
+    }
+
+    /// The caps the fetches read under: an envelope or a block larger than a
+    /// peer could have gossiped is refused.
+    #[tokio::test]
+    async fn blocks_and_envelopes_are_capped_at_the_payload_size() {
+        let client = build_client().unwrap();
+        let root = Root::repeat_byte(7);
+        let (url, _) = serve("200 OK", vec![0; MAX_PAYLOAD_SIZE + 1]).await;
+
+        let envelope = fetch_envelope(&client, &url, root).await;
+        assert!(matches!(
+            envelope,
+            Err(EnvelopeFetchError::Body(BodyError::TooLarge { max })) if max == MAX_PAYLOAD_SIZE
+        ));
+        let too_large = |err: CheckpointSyncError| {
+            matches!(
+                err,
+                CheckpointSyncError::Body(BodyError::TooLarge { max }) if max == MAX_PAYLOAD_SIZE
+            )
+        };
+        let block = fetch_beacon_block(&client, &url, &Config::mainnet(), 1).await;
+        assert!(too_large(block.unwrap_err()));
+        let block = fetch_finalized_block(&client, &url).await;
+        assert!(too_large(block.unwrap_err()));
     }
 
     #[tokio::test]

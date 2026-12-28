@@ -1,0 +1,17 @@
+# Planted bug: planning an envelope answer panics on a block row that names no slot
+# Invariant: STORE-005
+# Expect: req_resp::envelopes::tests::by_root_naming_a_corrupt_block_row_is_refused_not_a_panic
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -7053,9 +7053,7 @@
+         let blocks = roots
+             .into_iter()
+             .filter_map(|root| {
+-                checked_block_slot_in(view.as_ref(), Chain::Beacon, &root)
+-                    .map(|slot| slot.map(|slot| (slot, root)))
+-                    .transpose()
++                block_slot_in(view.as_ref(), Chain::Beacon, &root).map(|slot| Ok::<_, Error>((slot, root)))
+             })
+             .collect::<Result<_, _>>()?;
+         Ok(EnvelopesOfBlocks {
