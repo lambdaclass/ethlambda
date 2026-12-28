@@ -788,6 +788,13 @@ no block in the ordinary case; the two exceptions are in
 `gloas_get_head` are kept as the references it is tested against; the cost
 argument is in the same page. The spec never describes a tree that
 crosses the boundary, so that page also records the rule this module chose.
+
+Both tree filters resolve the finalized checkpoint once per traversal when
+the justified block is at or after the finalized epoch boundary. Otherwise
+branches can disagree at the boundary. Each leaf then uses binary search
+on the current path for the last slot at or before the boundary. Slots never
+decrease along that path, and payload variants repeat the same block root.
+
 Two new handlers, `on_execution_payload_envelope` and
 `on_payload_attestation_message`, join the spec's list of ways to change the
 store.
