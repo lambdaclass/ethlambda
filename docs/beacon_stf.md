@@ -430,8 +430,8 @@ below): persistent Merkle trees in the shape of the SSZ one, modeled on the
   changed subtrees hash in parallel. Each call goes to libssz's SHA-256
   kernels, several pairs at a time (`batch.rs`).
 - **Writes are buffered.** `get_mut`, `IndexMut` and `push` record the new
-  value (balances and participation in a `SparseMap`, a hash table sorted when
-  it is applied, so the cost follows the writes and not the list);
+  value (balances in a `SparseMap`, a hash table sorted when it is applied, so
+  the cost follows the writes and not the list);
   `BeaconState::apply_pending_mutations` folds everything buffered into
   the trees in one pass. The state transition calls it at the top of
   `process_slot`, after `process_block`, and at the end of `process_slots` (epoch
@@ -554,26 +554,39 @@ candidates it visits, after checking that every candidate is in the registry.
 
 ### Participation lists and pending deposits
 
-The two participation lists (`EpochParticipation`, one byte per validator,
-2.4 MB each on mainnet) and `pending_deposits` (`PendingDeposits`) are
-tree-backed too: `ethlambda_ssz_tree::List`s, and `ProgressiveList`s from gloas
-on. As flat `SszList`s they were
-re-merkleized from scratch for every state root, which profiled at most of
-`BeaconState::hash_tree_root`; a block only flips flags for the validators it
-attests for, so the tree rehashes the leaves holding those. Writes to the
-participation lists go into a `SparseMap`, unlike the registry's `BTreeMap`: a
-block writes tens of thousands of scattered entries, whose inserts cost several
-times the hashing they save in a `BTreeMap`, while a dense `VecMap` allocates,
-fills and scans a slot for every validator. The epoch
-rotation does not buffer: it moves `current` into `previous` and builds a fresh
-zeroed list. `pending_deposits` only grows at the end during a block and is
-rebuilt from a `Vec` once per epoch, so a `BTreeMap` buffer fits it too.
+`pending_deposits` (`PendingDeposits`) is tree-backed too: an
+`ethlambda_ssz_tree::List`, and a `ProgressiveList` from gloas on. It only grows
+at the end during a block and is rebuilt from a `Vec` once per epoch, so a
+`BTreeMap` buffer fits it.
+
+The two participation lists (`EpochParticipation`, one byte per validator) are
+`ethlambda_ssz_tree::FlatList`s, and `ProgressiveFlatList`s from gloas on. A
+block writes tens of thousands of scattered flags, which land in nearly every
+4 KiB of the current epoch's list. A tree of nodes would buffer and sort those
+writes, rebuild nearly every leaf, and rehash each one whole. A flat list keeps
+4 KiB pages of flags, each next to a block of the 127 Merkle nodes above it:
+
+- **A write goes straight to its page** and marks its 32-byte chunk dirty. There
+  is no buffer, so `has_pending_updates` is always false.
+- **A root rehashes only the dirty chunks' paths.** Pages are copied and hashed in
+  parallel, 16 to a task, a level at a time across the task's pages so that the
+  SHA-256 kernel gets several pairs per call. The levels above the pages are
+  folded again every time. `apply_pending_mutations` does all this in place. A
+  root taken through a shared state keeps its nodes too (in a `OnceLock`), but
+  next to the ones they replace.
+- **A clone shares every page,** and a write copies only the page it lands in.
+  Each version a block wrote all over therefore holds its own flags and hashes,
+  about two bytes per validator.
+- **A decoded list takes its base's pages and nodes** in `rebase_on`, so its first
+  root rehashes only the pages that differ.
+
+The epoch rotation moves `current` into `previous` and builds the new list with
+`zeros`, which shares one page and its nodes and is hashed already.
 
 Reads go through `BeaconState::altair_validator_lists`, which returns
 `ParticipationRef`s (there is no slice to hand out); a full scan walks
-`ParticipationRef::iter` in lockstep with `iter_validators`, since each `get` is
-a tree descent. Element writes go through `epoch_participation_mut`, which
-returns a `ParticipationMut`. The SSZ encoding is unchanged, so `DB_VERSION` is
+`ParticipationRef::iter` in lockstep with `iter_validators`. Element writes go
+through `epoch_participation_mut`, which returns a `ParticipationMut`. The SSZ encoding is unchanged, so `DB_VERSION` is
 too.
 
 ## Gloas
@@ -712,8 +725,9 @@ libssz's `ProgressiveList`. The exceptions stay tree-backed, through
 `ethlambda_ssz_tree::ProgressiveList`, which has the same persistent nodes,
 update buffer and rebase as the bounded `List` and the same method set, so a
 gloas state shares subtrees with its parent the way earlier ones do:
-`validators` and `balances`, the two participation lists, the inactivity scores
-and `pending_deposits`.
+`validators` and `balances`, the inactivity scores and `pending_deposits`. The
+two participation lists are `ProgressiveFlatList`s, to the bounded `FlatList`
+what `ProgressiveList` is to `List`.
 
 The registry therefore has two list types across the forks, and an accessor
 cannot return either one. The whole-registry accessors were replaced by

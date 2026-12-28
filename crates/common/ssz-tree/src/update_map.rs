@@ -9,9 +9,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 ///
 /// Three implementations with different costs: [`BTreeMap`] is sparse and
 /// ordered, suited to rare, scattered writes of large elements (the validator
-/// registry); [`SparseMap`] is sparse and hashed, suited to a few hundred to
-/// a few tens of thousands of scattered writes per block into a list of
-/// millions (balances, participation); [`VecMap`] is dense, suited to writing
+/// registry); [`SparseMap`] is sparse and hashed, suited to a few hundred
+/// scattered writes per block into a list of millions (balances); [`VecMap`] is dense, suited to writing
 /// most of a list at once. The map is a type parameter of each list, so the
 /// choice can be benchmarked per field.
 pub trait UpdateMap<T>: Default + Clone + Send + Sync {
@@ -161,9 +160,9 @@ impl<T: Clone + Send + Sync> UpdateMap<T> for VecMap<T> {
 /// What it costs follows the writes, not the list: no slot per element, nothing
 /// to scan, and draining it sorts only what was written. That suits a list of
 /// millions that a block writes a few hundred times (balances: rewards to the
-/// sync committee and the proposer) or a few tens of thousands of times
-/// (participation flags), where a [`VecMap`] allocates, fills and scans a slot
-/// for every element. A pass that writes most of a list should go through the
+/// sync committee and the proposer), where a [`VecMap`] allocates, fills and
+/// scans a slot for every element. A list written tens of thousands of times a
+/// block belongs in a [`FlatList`](crate::FlatList). A pass that writes most of a list should go through the
 /// write cursor (`iter_cow`) instead, which buffers nothing.
 #[derive(Debug, Clone)]
 pub struct SparseMap<T> {

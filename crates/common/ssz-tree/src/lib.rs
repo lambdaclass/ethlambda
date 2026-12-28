@@ -77,9 +77,18 @@
 //! 1, 4, 16, ... chunks, each an ordinary [`List`]-style tree in its own
 //! right, so writes, hash caching and rebasing all work per subtree exactly
 //! as they do for [`List`].
+//!
+//! # Flat lists
+//!
+//! [`FlatList`] and [`ProgressiveFlatList`] hold a packed type (the
+//! participation flags) that a block writes all over. They keep 4 KiB pages of
+//! values, each with the Merkle nodes above it, write in place instead of
+//! through a buffer, and rehash only the paths of the chunks written.
 
 mod batch;
 mod cursor;
+mod flat;
+mod flat_list;
 mod interface;
 mod iter;
 mod list;
@@ -90,12 +99,10 @@ mod update_map;
 mod vector;
 
 pub use cursor::{ElemCow, IterCow};
-pub use interface::SortedReader;
+pub use flat_list::{FlatIter, FlatList, FlatListOf, ProgressiveFlatList};
 pub use iter::Iter;
 pub use list::{List, ListOf};
-pub use progressive_list::{
-    ProgressiveIter, ProgressiveIterCow, ProgressiveList, ProgressiveSortedReader,
-};
+pub use progressive_list::{ProgressiveIter, ProgressiveIterCow, ProgressiveList};
 pub use update_map::{SparseMap, UpdateMap, VecMap};
 pub use vector::{Vector, VectorOf};
 
@@ -213,8 +220,7 @@ pub(crate) const LEAF_BYTES: usize = 4096;
 /// changed paths, see `tree::Base`). Smaller still saves fewer hashes than it
 /// costs: an epoch rewrites most balances, and every leaf adds its own node,
 /// so 512 and 256 bytes were slower per epoch than they were faster per block,
-/// and held more memory. Participation flags keep [`LEAF_BYTES`]: a block's
-/// ~27k writes dirty nearly every leaf at any size.
+/// and held more memory.
 pub(crate) const WIDE_PACKED_LEAF_BYTES: usize = 1024;
 
 /// The height of `T`'s leaves in a tree tall enough to hold them: the largest
