@@ -517,6 +517,7 @@ mod tests {
                 ethlambda_state_transition::beacon::das::sampling_size(
                     constants::CUSTODY_REQUIREMENT,
                 ),
+                None,
             ),
             attestation_subnets: Vec::new(),
             sync_committee_subnets: Default::default(),

@@ -175,13 +175,13 @@ must not raise it), and records the highest one in the data directory. The count
 record, so the flag is the operator's own floor: raising it, or lowering it to
 no less than the record, takes effect at the next start.
 
-A running node changes only what it *advertises*, and only within what it
-already holds: `MetaData`'s `custody_group_count` rises (under a new sequence
-number) as far as the startup count's sampling size, which at the default is
-the 8 groups one attached validator requires. A requirement past that is
-recorded and logged as a warning, and the next start custodies and advertises
-it. The ENR's `cgc` follows `MetaData`'s count as soon as it rises, in a
-record re-signed once per raise and saved in the data directory.
+A running node follows the requirement up without a restart. `MetaData`'s
+`custody_group_count` rises under a new sequence number, and the ENR's `cgc`
+with it. At the default the node already holds the 8 groups one attached
+validator requires. Past those it joins the new columns' subnets at once, needs
+them of blocks from an epoch later, and
+[backfills](./beacon_wire.md#growing-the-custody-set) the older ones. Bandwidth
+and storage grow in proportion: 4,096 ETH attached makes the node a supernode.
 
 With neither execution flag, the follower contacts no execution client and
 imports blocks without validating their payloads, which it logs as a warning at

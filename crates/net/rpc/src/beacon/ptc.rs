@@ -25,7 +25,7 @@ use axum::{
 use ethlambda_blockchain::metrics::SyncStatus;
 use ethlambda_blockchain::{EventBus, SyncStatusController};
 use ethlambda_engine::EngineClient;
-use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
+use ethlambda_network_api::{CustodyController, GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     fork_choice::payload_due_ms_since_genesis,
     gloas_block_production::aggregate_payload_attestations,
@@ -58,7 +58,6 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use crate::{
-    CustodyColumns,
     beacon::{
         ApiError,
         admission::RpcAdmission,
@@ -365,7 +364,7 @@ async fn get_payload_attestation_data(
     Query(pairs): Query<Vec<(String, String)>>,
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
-    Extension(custody): Extension<CustodyColumns>,
+    Extension(custody): Extension<CustodyController>,
     Extension(sync_status): Extension<SyncStatusController>,
     headers: HeaderMap,
 ) -> Response {
@@ -385,7 +384,7 @@ async fn get_payload_attestation_data(
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("node is syncing").into_response();
     }
-    let data = match payload_attestation_data(&store, &custody.0, slot) {
+    let data = match payload_attestation_data(&store, custody.get().at(slot), slot) {
         Ok(Some(data)) => data,
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(err) => return err.into_response(),
@@ -1131,7 +1130,7 @@ mod tests {
             .with_state(store)
             .layer(Extension(p2p))
             .layer(Extension(pool))
-            .layer(Extension(CustodyColumns(custody)))
+            .layer(Extension(CustodyController::new(custody.into())))
             .layer(Extension(crate::test_utils::idle_engine()))
             .layer(Extension(sync))
             .layer(Extension(RpcAdmission::default()))
@@ -2031,7 +2030,7 @@ mod tests {
             .with_state(store)
             .layer(Extension(RpcAdmission::default()))
             .layer(Extension(p2p))
-            .layer(Extension(CustodyColumns(Vec::new())))
+            .layer(Extension(CustodyController::default()))
             .layer(Extension(None::<EngineClient>))
             .layer(Extension(SyncStatusController::default()))
             .oneshot(data_request(slot, None))

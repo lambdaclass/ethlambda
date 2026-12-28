@@ -27,7 +27,7 @@
 //! it had been received over the network. Gloas keeps the rule.
 //!
 //! Only a supernode does it: a node whose custody set is every column
-//! (`custody_columns.len() == NUMBER_OF_COLUMNS`, which `--supernode`, a
+//! (`custody.newest().len() == NUMBER_OF_COLUMNS`, which `--supernode`, a
 //! `--custody-group-count` of `NUMBER_OF_CUSTODY_GROUPS`, or validators that
 //! raised it there give). A node custodying 64 to 127 columns holds enough to
 //! rebuild too, but it is not subscribed to every column subnet, so it could
@@ -606,7 +606,7 @@ impl BlockChainServer {
     /// Whether this node custodies every column: the only node that
     /// reconstructs (see the module documentation).
     pub(crate) fn is_supernode(&self) -> bool {
-        self.custody_columns.len() == NUMBER_OF_COLUMNS
+        self.custody.newest().len() == NUMBER_OF_COLUMNS
     }
 
     /// Schedule the reconstruction of `(slot, root)`'s missing columns, if
@@ -991,6 +991,9 @@ pub(crate) mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
+        fn grow_custody(&self, _: ethlambda_network_api::GrownCustody) -> Result<(), ActorError> {
+            Ok(())
+        }
     }
 
     /// A blob whose every field element is below the BLS modulus.
@@ -1108,7 +1111,7 @@ pub(crate) mod tests {
     async fn half_a_recent_blocks_columns_rebuild_the_rest_through_p2p() {
         let (store, columns) = gloas_block_and_columns(&[blob(1), blob(2)]);
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = supernode();
+        server.custody = supernode().into();
 
         server.store_checked_columns(odd(&columns)).await;
         assert!(server.reconstructions.was_tried(&ROOT));
@@ -1146,7 +1149,7 @@ pub(crate) mod tests {
             .set_time_ms(100 * config.slot_duration_ms)
             .expect("clock");
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = supernode();
+        server.custody = supernode().into();
         let chain = Arc::new(RecordingChain::default());
         server.own = Some(chain.clone());
 
@@ -1173,7 +1176,7 @@ pub(crate) mod tests {
             .set_time_ms(100 * config.slot_duration_ms)
             .expect("clock");
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = supernode();
+        server.custody = supernode().into();
         let chain = Arc::new(RecordingChain::default());
         server.own = Some(chain.clone());
 
@@ -1199,13 +1202,13 @@ pub(crate) mod tests {
     async fn fewer_than_half_or_a_partial_custody_schedules_nothing() {
         let (store, columns) = gloas_block_and_columns(&[blob(4)]);
         let (mut server, _p2p) = beacon_server_recording(store);
-        server.custody_columns = supernode();
+        server.custody = supernode().into();
         server.store_checked_columns(columns[..63].to_vec()).await;
         assert!(!server.reconstructions.was_tried(&ROOT));
 
         let (store, columns) = gloas_block_and_columns(&[blob(4)]);
         let (mut server, _p2p) = beacon_server_recording(store);
-        server.custody_columns = (0..8).collect();
+        server.custody = Vec::from_iter(0..8).into();
         server.store_checked_columns(odd(&columns)).await;
         assert!(!server.reconstructions.was_tried(&ROOT));
     }
@@ -1368,7 +1371,7 @@ pub(crate) mod tests {
     async fn checked_columns_are_stored_once_and_the_mask_follows() {
         let (store, columns) = gloas_block_and_columns(&[blob(8)]);
         let (mut server, _p2p) = beacon_server_recording(store);
-        server.custody_columns = vec![1, 2, 3];
+        server.custody = vec![1, 2, 3].into();
 
         let first = vec![columns[1].clone(), columns[2].clone(), columns[1].clone()];
         server.store_checked_columns(first).await;

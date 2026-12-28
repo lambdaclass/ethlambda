@@ -3,8 +3,8 @@
 //!
 //! It fills the columns this node custodies, downwards, over blocks already
 //! held: first the ones below the checkpoint, which come right behind the
-//! block backfill, and after a start with more custody groups the new groups'
-//! older ones. What is missing is read off the store ([`plan`]), so a column
+//! block backfill, and once the node custodies more groups, from a start or
+//! while it runs, the new groups' older ones. What is missing is read off the store ([`plan`]), so a column
 //! already held is never fetched or built again, whichever way it got here.
 //!
 //! No old state is needed. The block is held and its signature was verified,
@@ -107,6 +107,10 @@ enum How {
 /// The blocks between two slots with columns missing.
 #[derive(Debug, Clone)]
 pub(crate) struct ColumnBatch {
+    /// The custody the batch was planned for. The set may grow while its
+    /// columns are on their way, and they say nothing of the new ones.
+    custody: Vec<u64>,
+    joined_at: u64,
     /// Once `blocks` is empty, every custodied column is held from here on.
     from_slot: u64,
     blocks: Vec<BlockColumns>,
@@ -115,6 +119,10 @@ pub(crate) struct ColumnBatch {
 impl ColumnBatch {
     pub(crate) fn is_whole(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    pub(crate) fn is_for(&self, custody: &[u64], joined_at: u64) -> bool {
+        self.custody == custody && self.joined_at == joined_at
     }
 }
 
@@ -258,25 +266,25 @@ pub(crate) fn plan(
             blocks.push(block);
         }
     }
-    let batch = ColumnBatch { from_slot, blocks };
+    let batch = ColumnBatch {
+        custody: custody.to_vec(),
+        joined_at,
+        from_slot,
+        blocks,
+    };
     if batch.blocks.is_empty() {
-        record(store, custody, joined_at, &batch)?;
+        record(store, &batch)?;
         return Ok(None);
     }
     Ok(Some(batch))
 }
 
-/// Record that every custodied column is held from the start of `batch` on.
-fn record(
-    store: &Store,
-    custody: &[u64],
-    joined_at: u64,
-    batch: &ColumnBatch,
-) -> Result<(), String> {
+/// Record that every column `batch` was planned for is held from its start on.
+fn record(store: &Store, batch: &ColumnBatch) -> Result<(), String> {
     store
         .set_columns_backfilled(ColumnsBackfilled {
-            group_count: custody.len() as u64,
-            joined_at,
+            group_count: batch.custody.len() as u64,
+            joined_at: batch.joined_at,
             from_slot: batch.from_slot,
         })
         .map_err(|err| err.to_string())
@@ -388,8 +396,6 @@ pub(crate) struct Taken {
 /// which nothing for that block is kept; the batch is then to be planned again.
 pub(crate) fn take(
     store: &Store,
-    custody: &[u64],
-    joined_at: u64,
     batch: &mut ColumnBatch,
     sidecars: Vec<DataColumnSidecar>,
 ) -> Result<Taken, String> {
@@ -414,7 +420,7 @@ pub(crate) fn take(
     }
     batch.blocks.retain(|block| !block.missing.is_empty());
     if batch.blocks.is_empty() {
-        record(store, custody, joined_at, batch)?;
+        record(store, batch)?;
     }
     Ok(taken)
 }
@@ -486,6 +492,16 @@ fn rebuild(store: &Store, block: &mut BlockColumns) -> Result<u64, String> {
     );
     keep(store, block, built)?;
     Ok(count)
+}
+
+/// The custody set grew: the new columns are missing all the way down, even if
+/// the old ones no longer were. A batch in hand is planned again
+/// ([`ColumnBatch::is_for`]).
+pub(crate) fn custody_grew(server: &mut P2PServer) {
+    let state = &mut server.column_backfill;
+    state.done = false;
+    state.fruitless = 0;
+    state.paused_until = None;
 }
 
 /// `batch` is whole and recorded: the next one starts afresh.
@@ -605,7 +621,7 @@ mod tests {
         assert_eq!(slots, WITH_BLOBS, "only blocks with blobs have columns");
 
         let answer = [pick(&columns[0], 0..4), pick(&columns[1], 0..2)].concat();
-        let taken = take(&store, &custody, ANCHOR, &mut batch, answer).unwrap();
+        let taken = take(&store, &mut batch, answer).unwrap();
         assert_eq!(taken.fetched, 6);
         assert_eq!(backfilled(&store, &custody), None);
 
@@ -614,7 +630,7 @@ mod tests {
         assert_eq!(batch.blocks[0].wanted(How::Fetch), (vec![2, 3], 2));
         // One already held is passed over.
         let answer = pick(&columns[1], 1..4);
-        let taken = take(&store, &custody, ANCHOR, &mut batch, answer).unwrap();
+        let taken = take(&store, &mut batch, answer).unwrap();
         assert_eq!(taken.fetched, 2);
         assert!(batch.is_whole());
         assert_eq!(backfilled(&store, &custody), Some(1));
@@ -646,7 +662,7 @@ mod tests {
         assert_eq!((batch.from_slot, batch.blocks.len()), (3, 1));
         assert_eq!(batch.blocks[0].wanted(How::Rebuild).1, HALF - 10);
         let answer = pick(&columns[1], 0..HALF - 10);
-        let taken = take(&store, &custody, ANCHOR, &mut batch, answer).unwrap();
+        let taken = take(&store, &mut batch, answer).unwrap();
         assert_eq!(taken.fetched, HALF as u64 - 10);
         assert_eq!(taken.rebuilt, HALF as u64);
         assert!(batch.is_whole());
@@ -655,7 +671,7 @@ mod tests {
         let mut batch = plan(&store, &custody, ANCHOR, 1, 3).unwrap().unwrap();
         assert_eq!(batch.blocks[0].wanted(How::Rebuild).1, HALF);
         let answer = pick(&columns[0], HALF..NUMBER_OF_COLUMNS);
-        let taken = take(&store, &custody, ANCHOR, &mut batch, answer).unwrap();
+        let taken = take(&store, &mut batch, answer).unwrap();
         assert_eq!((taken.fetched, taken.rebuilt), (HALF as u64, HALF as u64));
         assert_eq!(backfilled(&store, &custody), Some(1));
 
@@ -684,6 +700,36 @@ mod tests {
         }
     }
 
+    /// An answer to a batch planned before the set grew claims the old set's
+    /// columns alone. The grown one starts over from its own floor, fetches
+    /// only what it adds, and reads what is held off the store.
+    #[test]
+    fn a_batch_from_before_a_growth_claims_nothing_for_the_grown_set() {
+        let (store, columns) = chain();
+        let (old, grown) = ([0, 1], [0, 1, 2]);
+        let grown_from = ANCHOR + 1;
+        let mut batch = planned(&store, &old);
+        assert!(batch.is_for(&old, ANCHOR));
+        assert!(!batch.is_for(&grown, grown_from));
+
+        let answer = [pick(&columns[0], 0..2), pick(&columns[1], 0..2)].concat();
+        take(&store, &mut batch, answer).unwrap();
+        assert!(batch.is_whole());
+        let row = store.columns_backfilled().unwrap().unwrap();
+        assert_eq!(row.reaches(2, ANCHOR), Some(1));
+        assert_eq!(row.reaches(3, grown_from), None);
+
+        let plan = |below| plan(&store, &grown, grown_from, 1, below).unwrap();
+        let mut batch = plan(grown_from + 1).expect("the new column is missing");
+        for block in &batch.blocks {
+            assert_eq!(block.wanted(How::Fetch), (vec![2], 1));
+        }
+        let answer = [pick(&columns[0], 2..3), pick(&columns[1], 2..3)].concat();
+        assert_eq!(take(&store, &mut batch, answer).unwrap().fetched, 2);
+        let row = store.columns_backfilled().unwrap().unwrap();
+        assert_eq!(row.reaches(3, grown_from), Some(1));
+    }
+
     /// With a custodied column nobody sends, any other half of the matrix
     /// gives it. The others are not kept.
     #[test]
@@ -698,15 +744,15 @@ mod tests {
         let mut batch = planned(&store, &custody);
         let mut answer = pick(&columns[0], 0..2);
         answer.extend(pick(&columns[1], 0..1));
-        take(&store, &custody, ANCHOR, &mut batch, answer).unwrap();
+        take(&store, &mut batch, answer).unwrap();
 
         let (wanted, enough) = batch.blocks[0].wanted(How::Widened);
         assert_eq!((wanted.len(), enough), (NUMBER_OF_COLUMNS - 1, HALF - 1));
         let first = pick(&columns[1], 60..100);
-        take(&store, &custody, ANCHOR, &mut batch, first).unwrap();
+        take(&store, &mut batch, first).unwrap();
         assert_eq!(batch.blocks[0].wanted(How::Widened).1, HALF - 41);
         let rest = pick(&columns[1], 100..NUMBER_OF_COLUMNS);
-        let taken = take(&store, &custody, ANCHOR, &mut batch, rest).unwrap();
+        let taken = take(&store, &mut batch, rest).unwrap();
         assert_eq!(taken.rebuilt, 1);
         assert!(batch.is_whole());
         let root = columns[1][0].block_root();
@@ -742,7 +788,7 @@ mod tests {
             change(&mut sidecar);
             let mut batch = planned(&store, &custody);
             let answer = vec![DataColumnSidecar::Fulu(sidecar)];
-            let taken = take(&store, &custody, ANCHOR, &mut batch, answer);
+            let taken = take(&store, &mut batch, answer);
             assert!(taken.is_err(), "{what}");
             let root = columns[0][0].block_root();
             assert!(!store.has_data_column(2, &root, 0), "{what}");
@@ -758,7 +804,7 @@ mod tests {
         let mut batch = planned(&store, &custody);
         store.prune_data_columns_before(4).unwrap();
         let answer = [pick(&columns[0], 0..1), pick(&columns[1], 0..1)].concat();
-        take(&store, &custody, ANCHOR, &mut batch, answer).unwrap();
+        take(&store, &mut batch, answer).unwrap();
         assert!(batch.is_whole());
         assert!(!store.has_data_column(2, &columns[0][0].block_root(), 0));
         assert!(store.has_data_column(5, &columns[1][0].block_root(), 0));
@@ -794,6 +840,8 @@ mod tests {
             };
             wire.custody_columns = (0..count).collect();
             server.column_backfill.batch = Some(ColumnBatch {
+                custody: (0..count).collect(),
+                joined_at: ANCHOR,
                 from_slot: 1,
                 blocks: vec![block(2, 0..count), block(5, 0..count)],
             });

@@ -14,7 +14,7 @@ use ethlambda_types::{
         },
     },
     beacon::operation::BeaconOperation,
-    beacon::primitives::{Epoch, ExecutionBlockHash, Root, ValidatorIndex},
+    beacon::primitives::{Epoch, ExecutionBlockHash, Root, Slot, ValidatorIndex},
     block::SignedBlock,
 };
 pub use spawned_concurrency::error::ActorError;
@@ -63,6 +63,19 @@ pub trait BlockChainToP2P: Send + Sync {
     /// before it got there, since their checks read that state, and checks
     /// them again now.
     fn block_state_ready(&self, block_root: Root) -> Result<(), ActorError>;
+    /// The chain actor's answer to [`P2PToBlockChain::grow_custody`]: it now
+    /// requires `custody`'s columns of every block from `since_slot` on, and
+    /// the data directory says so.
+    fn custody_grown(&self, custody: GrownCustody, since_slot: Slot) -> Result<(), ActorError>;
+}
+
+/// A custody set larger than the one the node holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrownCustody {
+    /// How many custody groups `columns` is made of.
+    pub group_count: u64,
+    /// Every column of those groups, the ones already held included.
+    pub columns: Vec<u64>,
 }
 
 /// Where the sidecars handed to [`BlockChainToP2P::check_data_column_sidecars`]
@@ -442,6 +455,15 @@ pub trait P2PToBlockChain: Send + Sync {
     /// under hands over (see [`BeaconOperation`]). Boxed for the reason
     /// [`Self::new_beacon_aggregate`] is.
     fn new_attester_slashing(&self, slashing: Box<AttesterSlashing>) -> Result<(), ActorError>;
+    /// The attached validators require more custody groups than the node
+    /// holds: hold `custody` from a slot of the chain actor's choosing on, and
+    /// answer with [`BlockChainToP2P::custody_grown`].
+    ///
+    /// The chain actor chooses because it is the only importer of blocks: no
+    /// block of that slot or a later one may have been imported on the smaller
+    /// set. A set no larger than the one it holds is ignored, so asking again
+    /// before the answer came is harmless.
+    fn grow_custody(&self, custody: GrownCustody) -> Result<(), ActorError>;
 }
 
 /// When an aggregate reached this node, for the one metric that cannot be
@@ -721,6 +743,83 @@ pub struct AdvertisedRecord {
     pub p2p_addresses: Vec<String>,
     /// The record's discv5 multiaddr, likewise.
     pub discovery_addresses: Vec<String>,
+}
+
+// --- Shared state: BlockChain -> RPC ---
+
+/// The data columns this node custodies, and from which slot on.
+///
+/// Validator custody can grow the set on a running node. A block from before
+/// the growth was imported on the smaller set, so what is required of a block
+/// depends on its slot ([`Self::at`]). Empty on a node with nothing to custody.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustodySet {
+    newest: Vec<u64>,
+    /// The set before the last growth, and the first slot it no longer
+    /// applies to.
+    before: Option<(Slot, Vec<u64>)>,
+}
+
+impl CustodySet {
+    /// Every column custodied from now on.
+    pub fn newest(&self) -> &[u64] {
+        &self.newest
+    }
+
+    /// The columns required of a block at `slot`.
+    pub fn at(&self, slot: Slot) -> &[u64] {
+        match &self.before {
+            Some((until, columns)) if slot < *until => columns,
+            _ => &self.newest,
+        }
+    }
+
+    /// Require `columns` from `since_slot` on, and what was the newest set
+    /// below it.
+    ///
+    /// Only one earlier set is kept. If the set grows again before the last
+    /// growth's slot, the slots below that one are held to the set in between,
+    /// which is more than they were and never less.
+    pub fn grow(&mut self, columns: Vec<u64>, since_slot: Slot) {
+        let before = std::mem::replace(&mut self.newest, columns);
+        self.before = Some((since_slot, before));
+    }
+}
+
+impl From<Vec<u64>> for CustodySet {
+    fn from(columns: Vec<u64>) -> Self {
+        Self {
+            newest: columns,
+            before: None,
+        }
+    }
+}
+
+/// Shared, runtime-readable copy of the node's [`CustodySet`].
+///
+/// The chain actor is the sole writer. The Beacon API reads it per request, so
+/// it judges a block's columns by the set the import did.
+#[derive(Clone, Debug, Default)]
+pub struct CustodyController {
+    custody: Arc<RwLock<CustodySet>>,
+}
+
+impl CustodyController {
+    pub fn new(custody: CustodySet) -> Self {
+        Self {
+            custody: Arc::new(RwLock::new(custody)),
+        }
+    }
+
+    /// Publish the current set.
+    pub fn set(&self, custody: CustodySet) {
+        *self.custody.write().expect("custody lock poisoned") = custody;
+    }
+
+    /// Read the current set.
+    pub fn get(&self) -> CustodySet {
+        self.custody.read().expect("custody lock poisoned").clone()
+    }
 }
 
 // --- Shared state: RPC -> P2P ---

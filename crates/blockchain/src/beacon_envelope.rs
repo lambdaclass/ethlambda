@@ -428,7 +428,7 @@ impl BlockChainServer {
 
         let present = self.column_masks.get_or_load(&self.store, slot, &root);
         if let Some(missing) =
-            missing_columns_for_envelope(commitment_count, &self.custody_columns, present)
+            missing_columns_for_envelope(commitment_count, self.custody.at(slot), present)
         {
             let first_hold = !self.envelopes.awaiting_columns.contains_key(&root);
             let commitments = bid.blob_kzg_commitments.to_vec();
@@ -895,7 +895,7 @@ impl BlockChainServer {
             commitments,
             slot,
             root,
-            self.custody_columns.clone(),
+            self.custody.at(slot).to_vec(),
             permit,
         );
     }
@@ -955,7 +955,7 @@ impl BlockChainServer {
             .collect();
         for (root, slot) in held {
             let present = self.column_masks.get_or_load(&self.store, slot, &root);
-            let missing = missing_from(present, &self.custody_columns);
+            let missing = missing_from(present, self.custody.at(slot));
             // As for a held block: a supernode rebuilds what half the columns
             // determine rather than waiting on peers.
             self.maybe_schedule_reconstruction(slot, root, present);
@@ -1428,7 +1428,7 @@ pub(crate) mod tests {
 
         let store = beacon_store(GENESIS_TIME, 0);
         let (mut server, p2p) = crate::tests::beacon_server_recording(store);
-        server.custody_columns = vec![0, 1];
+        server.custody = vec![0, 1].into();
         let block = crate::tests::fulu_block(H256::ZERO, 1, 1);
         let held = block.message_hash_tree_root();
         server.hold_block_for_columns(block, 1, ImportTimings::default());
@@ -1463,7 +1463,7 @@ pub(crate) mod tests {
     async fn a_gloas_block_imports_without_columns_and_is_not_held() {
         let case = Case::new("get_head", TIEBREAK);
         let mut server = case.server(12);
-        server.custody_columns = (0..8).collect();
+        server.custody = Vec::from_iter(0..8).into();
 
         server
             .on_block(case.block(PARENT), ImportTimings::default())
@@ -1677,7 +1677,7 @@ pub(crate) mod tests {
 
         // Columns still missing: the look finds nothing ready, and the
         // envelope stays where it is.
-        server.custody_columns = vec![3];
+        server.custody = vec![3].into();
         server.settle_envelopes().await;
         assert!(
             server
@@ -1779,7 +1779,7 @@ pub(crate) mod tests {
     async fn an_envelope_parked_for_columns_is_seen_from_its_arrival() {
         let case = Case::new("get_head", TIEBREAK);
         let mut server = case.server(12);
-        server.custody_columns = vec![3];
+        server.custody = vec![3].into();
         server
             .on_block(case.block(PARENT), ImportTimings::default())
             .await;
@@ -1809,7 +1809,7 @@ pub(crate) mod tests {
 
         // The columns come in after the deadline: the envelope verifies
         // then, and is still seen from when it arrived.
-        server.custody_columns.clear();
+        server.custody = Default::default();
         server.note_column_stored_for_envelope(root(PARENT));
         server.settle_envelopes().await;
         assert!(server.store.has_verified_payload(&root(PARENT)));
@@ -3278,7 +3278,7 @@ pub(crate) mod tests {
     )]
     async fn a_gloas_head_sends_forkchoice_v4_with_the_custody_columns() {
         let (mut server, mock, hash) = full_head_server("VALID", "SYNCING").await;
-        server.custody_columns = vec![0, 9];
+        server.custody = vec![0, 9].into();
 
         server.notify_forkchoice_updated().await;
 

@@ -44,7 +44,7 @@ use ethlambda_network_api::{
     ConnectedPeer, FetchRequest, GossipEventSink, InitBlockChain, MetaDataController,
     P2PToBlockChainRef, PeerDirection, PeerTableController, PublishOutcome, SidecarOrigin,
     block_chain_to_p2p::{
-        BlockStateReady, CheckDataColumnSidecars, FetchBlock, FetchBlocks,
+        BlockStateReady, CheckDataColumnSidecars, CustodyGrown, FetchBlock, FetchBlocks,
         PublishAggregatedAttestation, PublishAttestation, PublishBlock,
     },
     rpc_to_p2p::{
@@ -1741,13 +1741,14 @@ fn build_swarm_with_filter(
                 custody_group_count: beacon.custody_group_count,
                 custody_since_slot: beacon.custody_since_slot,
                 // The startup count's sampling size: the same computation
-                // `custody_columns` came from, so the ceiling a runtime raise
-                // respects is exactly the set this node holds.
+                // `custody_columns` came from, so a requirement up to it is
+                // only advertised, and one past it grows the set.
                 validator_custody: beacon::validator_custody::ValidatorCustody::new(
                     beacon.attached_validators,
                     ethlambda_state_transition::beacon::das::sampling_size(
                         beacon.custody_group_count,
                     ),
+                    discovery::enr::node_id_from_peer_id(&local_peer_id),
                 ),
                 attestation_subnets: beacon.attestation_subnets,
                 sync_committee_subnets: std::collections::BTreeMap::new(),
@@ -2431,8 +2432,8 @@ impl P2PServer {
     /// a stall waiting to happen, and it is invisible in a total peer count.
     ///
     /// Only the columns this node samples get a series. Publishing all 128
-    /// would bury the eight that can actually block an import, and the custody
-    /// set is fixed for the life of the node, so the label set is stable.
+    /// would bury the ones that can actually block an import. The custody set
+    /// only grows while the node runs, so no series goes stale.
     ///
     /// Counted through [`columns_custodied_by`], the same answer the fetch path
     /// picks its peers with, so the gauge cannot say a column has custodians
@@ -2842,6 +2843,7 @@ impl P2PServer {
             beacon::validator_custody::finish(wire, &self.store, msg.epoch, msg.run);
         }
         beacon::validator_custody::publish_enr_custody(self);
+        beacon::validator_custody::ask_to_grow(self);
     }
 
     /// Re-ask the connected peers whose `Status` is an interval old, so the
@@ -3069,6 +3071,12 @@ impl Handler<CheckDataColumnSidecars> for P2PServer {
 impl Handler<BlockStateReady> for P2PServer {
     async fn handle(&mut self, msg: BlockStateReady, ctx: &Context<Self>) {
         beacon::verdict::release_parked_votes(self, ctx, msg.block_root);
+    }
+}
+
+impl Handler<CustodyGrown> for P2PServer {
+    async fn handle(&mut self, msg: CustodyGrown, ctx: &Context<Self>) {
+        beacon::validator_custody::on_grown(self, ctx, msg.custody, msg.since_slot);
     }
 }
 
@@ -4764,6 +4772,8 @@ pub(crate) mod test_support {
         /// Each `new_attester_slashing`, in arrival order.
         pub(crate) attester_slashings:
             std::sync::Mutex<Vec<ethlambda_types::beacon::containers::electra::AttesterSlashing>>,
+        /// Each `grow_custody` set, in arrival order.
+        pub(crate) custody_asked: std::sync::Mutex<Vec<ethlambda_network_api::GrownCustody>>,
     }
 
     impl ethlambda_network_api::P2PToBlockChain for RecordingChain {
@@ -4843,6 +4853,13 @@ pub(crate) mod test_support {
             slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.attester_slashings.lock().unwrap().push(*slashing);
+            Ok(())
+        }
+        fn grow_custody(
+            &self,
+            custody: ethlambda_network_api::GrownCustody,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.custody_asked.lock().unwrap().push(custody);
             Ok(())
         }
     }

@@ -94,13 +94,14 @@ pub struct BeaconWire {
     pub custody_columns: Vec<u64>,
     /// The custody group count `MetaData` v3 advertises. Starts at the ENR's
     /// `cgc`, the count startup custodied for; [`validator_custody`] may
-    /// raise it at runtime, never past what `custody_columns` covers, and
-    /// bumps the sequence number when it does.
+    /// raise it at runtime, growing `custody_columns` with it where they fall
+    /// short, and bumps the sequence number when it does.
     pub custody_group_count: u64,
     /// The first slot from which this node holds every column in
-    /// `custody_columns`: the anchor's, unless startup raised the custody
-    /// set past what the data directory held before (see
-    /// `ethlambda_storage::CustodyRecord`). `Status` v2 reports the later of
+    /// `custody_columns`: the anchor's, unless startup or validator custody
+    /// raised the custody set past what the data directory held before (see
+    /// `ethlambda_storage::CustodyRecord`). Up to an epoch ahead of the clock
+    /// just after a runtime growth. `Status` v2 reports the later of
     /// this and the anchor as `earliest_available_slot`.
     pub custody_since_slot: Slot,
     /// The attached validators and what the once-an-epoch run keeps between

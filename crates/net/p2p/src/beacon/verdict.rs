@@ -1998,6 +1998,9 @@ mod tests {
             let _ = self.0.send(Sent::AttesterSlashing(slashing));
             Ok(())
         }
+        fn grow_custody(&self, _: ethlambda_network_api::GrownCustody) -> Result<(), ActorError> {
+            Ok(())
+        }
     }
 
     pub(crate) fn payload_attestation(slot: u64, validator: u64) -> PayloadAttestationMessage {

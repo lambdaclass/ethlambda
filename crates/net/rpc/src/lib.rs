@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::{Extension, Router};
 use ethlambda_blockchain::{EventBus, SyncStatusController};
-use ethlambda_network_api::{AdvertisedRecord, RpcToP2PRef};
+use ethlambda_network_api::{AdvertisedRecord, CustodyController, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     builder_market::SharedBuilderMarket, payload_attestation_pool::SharedPayloadAttestationPool,
     sync_committee_pool::SharedSyncCommitteePool,
@@ -379,11 +379,6 @@ fn spawn_light_client_backfill(
     });
 }
 
-/// The data columns this node custodies, as the chain actor's availability
-/// gate reads them. Empty on a node with nothing to custody.
-#[derive(Clone, Debug, Default)]
-pub struct CustodyColumns(pub Vec<u64>);
-
 /// How peers reach this node, as `/eth/v1/node/identity` reports it.
 #[derive(Debug, Clone, Default)]
 pub struct BeaconIdentity {
@@ -469,7 +464,7 @@ pub struct BeaconApiHandles {
     /// a block's blob availability against, and what block production tells
     /// the execution client it samples for when asking it to build a gloas
     /// payload.
-    pub custody_columns: CustodyColumns,
+    pub custody: CustodyController,
     /// The execution client block production builds payloads with. `None`
     /// makes block production, attestation data and aggregation answer 503:
     /// with nothing validating payloads, none has a block it may vouch for.
@@ -543,7 +538,7 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(handles.payload_attestation_pool))
         .layer(Extension(handles.builder_market))
         .layer(Extension(handles.sync_committee_pool))
-        .layer(Extension(handles.custody_columns))
+        .layer(Extension(handles.custody))
         .layer(Extension(handles.fee_recipients))
         .layer(Extension(handles.attached_validators))
         .layer(Extension(handles.prepared_payloads))

@@ -162,7 +162,7 @@ impl BlockChainServer {
         let mut ready = Vec::new();
         for sidecar in sidecars {
             if let DataColumnSidecar::Gloas(gloas) = &sidecar
-                && !is_parkable_gloas(&config, &self.custody_columns, gloas)
+                && !is_parkable_gloas(&config, self.custody.newest(), gloas)
             {
                 trace!(
                     slot = gloas.slot,
@@ -882,7 +882,7 @@ mod tests {
     /// A gloas-active server with a recording p2p ref, sampling columns 0..8.
     fn gloas_server() -> (BlockChainServer, std::sync::Arc<crate::tests::RecordingP2P>) {
         let (mut server, p2p) = beacon_server_recording(gloas_store_at_slot_10());
-        server.custody_columns = (0..8).collect();
+        server.custody = Vec::from_iter(0..8).into();
         (server, p2p)
     }
 

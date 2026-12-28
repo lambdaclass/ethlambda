@@ -248,6 +248,9 @@ pub(crate) mod tests {
         ) -> Result<(), ActorError> {
             Ok(())
         }
+        fn grow_custody(&self, _: ethlambda_network_api::GrownCustody) -> Result<(), ActorError> {
+            Ok(())
+        }
     }
 
     pub(crate) fn envelope(slot: u64, byte: u8) -> SignedExecutionPayloadEnvelope {

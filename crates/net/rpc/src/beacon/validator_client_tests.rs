@@ -209,7 +209,9 @@ async fn spawn_server_sharing(
         .layer(Extension(
             ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket::default(),
         ))
-        .layer(Extension(crate::CustodyColumns(Vec::new())))
+        .layer(Extension(
+            ethlambda_network_api::CustodyController::default(),
+        ))
         .layer(Extension(crate::beacon::validator::FeeRecipients::default()))
         .layer(Extension(engine))
         .layer(Extension(crate::beacon::graffiti::OwnVersion(Arc::new(

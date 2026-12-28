@@ -29,42 +29,47 @@
 //! Startup custodies and advertises the larger of `--custody-group-count` and
 //! that recorded count.
 //!
-//! What a run can change without a restart is the *advertised* count, and
-//! only up to what the node already custodies. The custody set is fixed at
-//! startup: the gossip subscriptions, the chain actor's availability check,
-//! req/resp serving and the Beacon API all hold a copy of it. It is
-//! `sampling_size` of the startup count, so it covers at least
-//! `SAMPLES_PER_SLOT` (8) groups, which is exactly what one attached validator
-//! requires: a node started at the default `CUSTODY_REQUIREMENT` (4) already
-//! holds what a small validator set needs, and only says so later. Raising
-//! `MetaData`'s `custody_group_count` to it claims nothing the node does not
-//! store and serve. A requirement past the custodied set is recorded and
-//! warned about; the next start applies it.
+//! A requirement within the groups the node already holds is only advertised
+//! ([`apply`]). It holds `sampling_size` of the count it started with, so at
+//! least `SAMPLES_PER_SLOT` (8), which is exactly what one attached validator
+//! requires. One past them grows the set on the running node:
+//!
+//! 1. [`ask_to_grow`] hands the larger set to the chain actor, the only
+//!    importer of blocks.
+//! 2. The chain actor picks the first slot whose blocks need all of it, an
+//!    epoch ahead, records it in the data directory and answers.
+//! 3. [`on_grown`] does this layer's part in one go: it joins the new
+//!    columns' subnets, advertises the count, and has the column backfill
+//!    fetch the new columns of the blocks below that slot. `Status` names that
+//!    slot as `earliest_available_slot` until the backfill brings it down.
+//!
+//! So the count is advertised at once, as fulu's `validator.md` asks, and
+//! never ahead of the subscriptions behind it.
 //!
 //! The ENR's `cgc` follows `MetaData`'s count ([`publish_enr_custody`]), so a
 //! peer that reads only the record, as one picking custodians to dial does,
 //! reads the custody group count `MetaData` advertises. That is not every group
 //! held here: a default start advertises 4 and holds 8, and the count rises
-//! towards the held set only when the attached validators require it. `cgc`
+//! only when the attached validators require it. `cgc`
 //! moves with the raise itself, as fulu's `validator.md` asks: the actor
 //! publishes it as soon as a run's outcome is applied
 //! (`ValidatorCustodyComputed`). Each slot's check publishes it again, which
 //! edits nothing while the two agree and tries an edit that failed once more.
 //! The record never overstates this node's custody, since the count only rises.
 
-use ethlambda_network_api::AttachedValidators;
+use ethlambda_network_api::{AttachedValidators, GrownCustody};
 use ethlambda_state_transition::beacon::{das, fork_choice};
 use ethlambda_storage::Store;
 use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::containers::{BeaconState, Checkpoint};
 use ethlambda_types::beacon::fork_choice::JustifiedBalances;
-use ethlambda_types::beacon::primitives::{Epoch, ValidatorIndex};
+use ethlambda_types::beacon::primitives::{Epoch, Slot, ValidatorIndex};
 use ethlambda_types::time::unix_now_ms;
 use spawned_concurrency::tasks::Context;
 use tracing::{debug, info, warn};
 
-use super::BeaconWire;
 use super::transition::epoch_at_ms;
+use super::{BeaconWire, backfill, topics};
 use crate::discovery::dial::save_served_enr;
 use crate::{P2PServer, Wire, p2p_protocol};
 
@@ -74,29 +79,36 @@ pub struct ValidatorCustody {
     /// The validators a validator client has named: written by the Beacon
     /// API, read here once an epoch.
     pub attached: AttachedValidators,
-    /// How many custody groups' columns this node holds: `sampling_size` of
-    /// its startup count, the size of [`BeaconWire::custody_columns`]'s set.
-    /// The most a runtime raise may advertise.
+    /// How many custody groups' columns this node holds, the size of
+    /// [`BeaconWire::custody_columns`]'s set: `sampling_size` of its startup
+    /// count, until [`on_grown`] raises it. The most that may be advertised.
     pub custodied_group_count: u64,
+    /// This node's discv5 id, which selects its columns. `None` only for an
+    /// identity that has none, which a node never runs with.
+    node_id: Option<[u8; 32]>,
     /// The epoch of the last completed run.
     last_run: Option<Epoch>,
     /// The epoch of the run whose blocking task has not reported back yet, so
     /// a slot tick before it does cannot start a second one.
     in_flight: Option<Epoch>,
-    /// The highest count a restart warning has named, so a requirement past
-    /// the custodied set is warned about once per rise rather than every
-    /// epoch.
-    warned: u64,
+    /// The highest count the attached validators have required, as the last
+    /// completed run read it.
+    required: u64,
 }
 
 impl ValidatorCustody {
-    pub fn new(attached: AttachedValidators, custodied_group_count: u64) -> Self {
+    pub fn new(
+        attached: AttachedValidators,
+        custodied_group_count: u64,
+        node_id: Option<[u8; 32]>,
+    ) -> Self {
         Self {
             attached,
             custodied_group_count,
+            node_id,
             last_run: None,
             in_flight: None,
-            warned: 0,
+            required: 0,
         }
     }
 }
@@ -116,64 +128,103 @@ pub(crate) enum CustodyRun {
     Unavailable,
 }
 
-/// What one run concluded from the highest count attached validators have
-/// required.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Decision {
-    /// The count to advertise from now on, when it rises.
-    pub(crate) advertise: Option<u64>,
-    /// The required count, when it exceeds what this node custodies: only a
-    /// restart applies it.
-    pub(crate) needs_restart: Option<u64>,
-}
-
-/// The pure half of [`apply`]: `advertised` is the count `MetaData` carries
-/// now, `custodied` the groups this node holds, `highest_required` the
-/// recorded maximum requirement.
-///
-/// The advertised count only rises, and never past `custodied`.
-pub(crate) fn decide(advertised: u64, custodied: u64, highest_required: u64) -> Decision {
-    let reachable = highest_required.min(custodied);
-    Decision {
-        advertise: (reachable > advertised).then_some(reachable),
-        needs_restart: (highest_required > custodied).then_some(highest_required),
-    }
-}
-
-/// Act on `highest_required`: raise the advertised count as far as the
+/// Raise the advertised count towards the highest one required, as far as the
 /// custodied set allows, bumping the `MetaData` sequence number (recorded in
-/// `store`) so peers re-read it, and warn when a restart is needed for the
-/// rest.
-pub(crate) fn apply(wire: &mut BeaconWire, store: &Store, highest_required: u64) -> Decision {
-    let custodied = wire.validator_custody.custodied_group_count;
-    let decision = decide(wire.custody_group_count, custodied, highest_required);
-    if let Some(count) = decision.advertise {
-        info!(
-            previous = wire.custody_group_count,
-            custody_group_count = count,
-            "Advertising a higher custody group count for the attached validators; the ENR's cgc \
-             follows"
-        );
-        wire.custody_group_count = count;
-        wire.bump_metadata_seq_number(store);
+/// `store`) so peers re-read it. The advertised count never falls.
+pub(crate) fn apply(wire: &mut BeaconWire, store: &Store) {
+    let custody = &wire.validator_custody;
+    let reachable = custody.required.min(custody.custodied_group_count);
+    if reachable <= wire.custody_group_count {
+        return;
     }
-    if let Some(count) = decision.needs_restart
-        && count > wire.validator_custody.warned
-    {
-        warn!(
-            required = count,
-            custodied,
-            "The attached validators require more custody groups than this node custodies. \
-             The count is saved in the data directory; restart the node to custody and advertise it"
-        );
-        wire.validator_custody.warned = count;
+    info!(
+        previous = wire.custody_group_count,
+        custody_group_count = reachable,
+        "Advertising a higher custody group count for the attached validators; the ENR's cgc \
+         follows"
+    );
+    wire.custody_group_count = reachable;
+    wire.bump_metadata_seq_number(store);
+}
+
+/// Ask the chain actor for the custody set the attached validators require,
+/// when it is larger than the one held.
+///
+/// Called when a run completes and at every slot's check, so a requirement
+/// found before the actors were wired together, or that the chain actor could
+/// not act on, is asked for again. Asking twice changes nothing.
+pub(crate) fn ask_to_grow(server: &P2PServer) {
+    let (Some(wire), Some(blockchain)) = (server.wire.beacon(), &server.blockchain) else {
+        return;
+    };
+    let custody = &wire.validator_custody;
+    if custody.required <= custody.custodied_group_count {
+        return;
     }
-    decision
+    let Some(node_id) = custody.node_id else {
+        warn!("Cannot grow the custody set: this node's identity has no node id");
+        return;
+    };
+    let group_count = custody.required;
+    match das::custody_columns(node_id, group_count) {
+        Ok(columns) => {
+            let grown = GrownCustody {
+                group_count,
+                columns,
+            };
+            let _ = blockchain
+                .grow_custody(grown)
+                .inspect_err(|err| warn!(%err, "Failed to ask for a larger custody set"));
+        }
+        Err(err) => warn!(group_count, ?err, "Cannot compute the larger custody set"),
+    }
+}
+
+/// The chain actor requires `grown`'s columns from `since_slot` on: listen for
+/// them, serve and advertise them, and have the backfill fetch the older ones.
+///
+/// Subscribed before advertised, so no peer grafts this node onto a mesh it
+/// has not joined.
+pub(crate) fn on_grown(
+    server: &mut P2PServer,
+    ctx: &Context<P2PServer>,
+    grown: GrownCustody,
+    since_slot: Slot,
+) {
+    let Wire::Beacon(wire) = &mut server.wire else {
+        return;
+    };
+    if grown.columns.len() <= wire.custody_columns.len() {
+        return;
+    }
+    let subnets = topics::column_subnets(&grown.columns);
+    let mut joined = 0;
+    for held in std::iter::once(&mut wire.topics).chain(&mut wire.window_topics) {
+        for topic in held.add_columns(&subnets) {
+            server.swarm_handle.subscribe(topic);
+            joined += 1;
+        }
+    }
+    info!(
+        previous_groups = wire.validator_custody.custodied_group_count,
+        groups = grown.group_count,
+        since_slot,
+        joined_topics = joined,
+        "The custody set grew. Status reports the slot it is held from as \
+         earliest_available_slot until the older columns are backfilled"
+    );
+    wire.custody_columns = grown.columns;
+    wire.custody_since_slot = since_slot;
+    wire.validator_custody.custodied_group_count = grown.group_count;
+    apply(wire, &server.store);
+    publish_enr_custody(server);
+    server.refresh_custody_column_metrics();
+    backfill::custody_grew(server, ctx);
 }
 
 /// Serve the custody group count `MetaData` advertises as the ENR's `cgc`
 /// entry, the one count this node may claim: `MetaData`'s never exceeds the
-/// groups held here ([`decide`]), however many the validators require.
+/// groups held here ([`apply`]), however many the validators require.
 ///
 /// Called as soon as a run's outcome is applied, so a raise is served with it,
 /// and again at every slot's check, so an edit that failed is tried once more
@@ -194,8 +245,9 @@ pub(crate) fn publish_enr_custody(server: &P2PServer) {
 }
 
 /// The slot's check: serve in the ENR a raise its run's completion could not
-/// ([`publish_enr_custody`]), then start the once-an-epoch run unless the wall
-/// clock's epoch already had one or one is in flight.
+/// ([`publish_enr_custody`]), ask again for a larger custody set still owed
+/// ([`ask_to_grow`]), then start the once-an-epoch run unless the wall clock's
+/// epoch already had one or one is in flight.
 ///
 /// With no validator attached there is nothing to run, and the epoch is left
 /// unrun: the requirement applies to a node with at least one validator
@@ -207,6 +259,7 @@ pub(crate) fn publish_enr_custody(server: &P2PServer) {
 /// concluded back as `ValidatorCustodyComputed`; [`finish`] acts on it.
 pub(crate) fn refresh(server: &mut P2PServer, ctx: &Context<P2PServer>) {
     publish_enr_custody(server);
+    ask_to_grow(server);
     let Wire::Beacon(wire) = &mut server.wire else {
         return;
     };
@@ -343,7 +396,8 @@ pub(crate) fn finish(wire: &mut BeaconWire, store: &Store, epoch: Epoch, run: Cu
                 epoch,
                 required, highest, "Computed the attached validators' custody requirement"
             );
-            apply(wire, store, highest);
+            custody.required = highest;
+            apply(wire, store);
         }
         CustodyRun::NoneAttached => {
             custody.last_run = Some(epoch);
@@ -364,7 +418,7 @@ mod tests {
     use ethrex_p2p::types::NodeRecord;
     use ethrex_rlp::decode::RLPDecode as _;
 
-    use crate::beacon::{fork_schedule, topics};
+    use crate::beacon::fork_schedule;
     use crate::discovery::enr::{CGC_ENR_KEY, EnrForkId};
     use crate::discovery::{DiscoverySpawnConfig, SpawnedDiscovery, spawn_discovery};
 
@@ -386,53 +440,13 @@ mod tests {
             validator_custody: ValidatorCustody::new(
                 AttachedValidators::default(),
                 das::sampling_size(custody_group_count),
+                None,
             ),
             attestation_subnets: Vec::new(),
             sync_committee_subnets: Default::default(),
         };
         wire.publish_metadata();
         wire
-    }
-
-    #[test]
-    fn the_advertised_count_rises_up_to_the_custodied_set() {
-        // At the default count of 4 the node holds 8 groups, which is all one
-        // attached validator requires.
-        assert_eq!(
-            decide(4, 8, 8),
-            Decision {
-                advertise: Some(8),
-                needs_restart: None,
-            }
-        );
-        // More than it holds: advertise what it holds, restart for the rest.
-        assert_eq!(
-            decide(4, 8, 64),
-            Decision {
-                advertise: Some(8),
-                needs_restart: Some(64),
-            }
-        );
-        // Already advertising all it holds: only the restart is left.
-        assert_eq!(
-            decide(8, 8, 128),
-            Decision {
-                advertise: None,
-                needs_restart: Some(128),
-            }
-        );
-    }
-
-    #[test]
-    fn the_advertised_count_never_falls() {
-        // Started at 32 by the flag, with validators requiring only 8.
-        assert_eq!(
-            decide(32, 32, 8),
-            Decision {
-                advertise: None,
-                needs_restart: None,
-            }
-        );
     }
 
     /// A raise reaches both `MetaData` and the Beacon API's copy of it, under
@@ -444,7 +458,8 @@ mod tests {
         let mut wire = wire(4);
         assert_eq!(wire.metadata.get().custody_group_count, 4);
 
-        apply(&mut wire, &store, 8);
+        wire.validator_custody.required = 8;
+        apply(&mut wire, &store);
 
         assert_eq!(wire.custody_group_count, 8);
         assert_eq!(wire.metadata_seq_number, 1);
@@ -454,22 +469,18 @@ mod tests {
         assert_eq!(store.p2p_metadata_seq_number().expect("reads"), Some(1));
     }
 
-    /// A requirement past the custodied set raises the advertisement only to
-    /// the set, and a repeat of the same requirement changes nothing more.
+    /// A requirement past the custodied set is advertised only as far as the
+    /// set goes, and one below what is advertised lowers nothing.
     #[test]
-    fn a_raise_past_the_custodied_set_waits_for_a_restart() {
+    fn the_advertised_count_stays_within_the_custodied_set_and_never_falls() {
         let store = empty_store();
         let mut wire = wire(4);
-
-        let decision = apply(&mut wire, &store, 128);
-        assert_eq!(decision.needs_restart, Some(128));
-        assert_eq!(wire.custody_group_count, 8);
-        assert_eq!(wire.metadata_seq_number, 1);
-
-        let again = apply(&mut wire, &store, 128);
-        assert_eq!(again.advertise, None);
-        assert_eq!(wire.metadata_seq_number, 1);
-        assert_eq!(wire.validator_custody.warned, 128);
+        for (required, advertised) in [(128, 8), (128, 8), (4, 8)] {
+            wire.validator_custody.required = required;
+            apply(&mut wire, &store);
+            assert_eq!(wire.custody_group_count, advertised);
+            assert_eq!(wire.metadata_seq_number, 1);
+        }
     }
 
     /// A beacon store with no block or state inserted: the finalized root it
@@ -801,24 +812,63 @@ mod tests {
         assert_eq!(served_record(&server), raised, "already served");
     }
 
-    /// The ENR claims only the groups held here, however many are required:
-    /// the rest waits for the restart that custodies them.
+    /// A requirement past the held groups goes to the chain actor, and to it
+    /// again every slot until it answers; meanwhile nothing more than the held
+    /// groups is claimed. The answer moves everything at once: the topics of
+    /// every digest held, the columns, the advertised count and the slot
+    /// `Status` names. The same answer again changes nothing.
     #[tokio::test]
-    async fn the_served_enr_never_claims_more_than_is_custodied() {
+    async fn a_requirement_past_the_held_groups_grows_them_on_the_running_node() {
         let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
         let ctx = elsewhere.context();
         let mut server = server_at_the_default_count().await;
-        let start = served_record(&server);
+        let chain = std::sync::Arc::new(crate::test_support::RecordingChain::default());
+        server.blockchain = Some(chain.clone());
+        let node_id = [9; 32];
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.validator_custody.node_id = Some(node_id);
+        wire.custody_columns = das::custody_columns(node_id, 8).expect("in range");
+        let subnets = topics::column_subnets(&wire.custody_columns);
+        wire.topics.add_columns(&subnets);
+        let next_digest = topics::BeaconTopics::new([1, 2, 3, 4], &subnets, &[]);
+        wire.window_topics.push(next_digest);
 
-        complete_requiring(&mut server, &ctx, 7, 128).await;
-        let raised = served_record(&server);
-        assert_eq!(cgc_of(&raised), Some(8));
-        assert_eq!(raised.seq, start.seq + 1);
-        let custody = &server.wire.beacon().expect("beacon wire").validator_custody;
-        assert_eq!(custody.warned, 128, "a restart is still asked for");
+        complete_requiring(&mut server, &ctx, 7, 20).await;
+        assert_eq!(cgc_of(&served_record(&server)), Some(8));
+        refresh(&mut server, &ctx);
+        let asked = std::mem::take(&mut *chain.custody_asked.lock().unwrap());
+        assert_eq!(asked.len(), 2, "asked again while unanswered");
+        assert_eq!(asked[0], asked[1]);
+        let grown = asked[0].clone();
+        assert_eq!(grown.group_count, 20);
+        assert_eq!(grown.columns, das::custody_columns(node_id, 20).unwrap());
+
+        for _ in 0..2 {
+            on_grown(&mut server, &ctx, grown.clone(), 1_000);
+            let wire = server.wire.beacon().expect("beacon wire");
+            assert_eq!(wire.custody_columns, grown.columns);
+            assert_eq!(wire.custody_since_slot, 1_000);
+            for held in wire.held_topics() {
+                assert_eq!(held.column_topics.len(), 20);
+                for topic in held.column_topics.values() {
+                    let listed = held
+                        .topics
+                        .iter()
+                        .filter(|held| held.hash() == topic.hash());
+                    assert_eq!(listed.count(), 1);
+                }
+            }
+            assert_eq!(wire.metadata.get().custody_group_count, 20);
+            assert_eq!(wire.metadata_seq_number, 2, "one bump to 8, one to 20");
+            assert_eq!(cgc_of(&served_record(&server)), Some(20));
+        }
+        let saved = saved_record(&server.store).expect("saved");
+        assert_eq!(cgc_of(&saved), Some(20));
 
         refresh(&mut server, &ctx);
-        assert_eq!(served_record(&server), raised);
+        assert!(chain.custody_asked.lock().unwrap().is_empty());
     }
 
     /// Without discovery there is no record to move or save, and the raise

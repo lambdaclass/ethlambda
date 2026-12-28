@@ -946,7 +946,7 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   received over the network, sending it to its topic mesh when subscribed to
   the column's subnet.
 - **ethlambda:** only a node whose custody set is every column
-  (`custody_columns.len() == NUMBER_OF_COLUMNS`: `--supernode`, a
+  (`custody.newest().len() == NUMBER_OF_COLUMNS`: `--supernode`, a
   `--custody-group-count` of `NUMBER_OF_CUSTODY_GROUPS`, or validators that
   raised it there) reconstructs (`crates/blockchain/src/beacon_reconstruction.rs`).
   A node custodying 64 to 127 columns never does, though it may hold half of a
@@ -959,6 +959,21 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **Consequence:** on a network short of supernodes, a column whose every
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
+
+## A raised custody count takes effect an epoch later
+
+- **The specification:** fulu `validator.md`, "Validator custody": when
+  `custody_group_count` is raised, `earliest_available_slot` SHOULD reflect the
+  slot at which it was updated.
+- **ethlambda:** the count is advertised and the new columns' subnets are joined
+  at once, but blocks need the new columns only from an epoch later
+  (`CUSTODY_GROWTH_LEAD_EPOCHS`), and that later slot is the one `Status`
+  reports.
+- **Why:** a block missing a required column is held out of fork choice, and
+  subnet meshes and custodians for up to 120 new columns take time to find.
+  Naming the earlier slot would claim columns the node may have missed.
+- **Consequence:** for that epoch `Status` names a slot past the head, and peers
+  that go by it ask this node for no columns.
 
 ## Range answers with something left out are taken
 

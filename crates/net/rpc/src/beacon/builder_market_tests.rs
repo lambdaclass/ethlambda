@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
 };
 use ethlambda_engine::{EngineClient, JwtSecret};
-use ethlambda_network_api::RpcToP2PRef;
+use ethlambda_network_api::{CustodyController, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::advance_to_slot,
     bls,
@@ -67,7 +67,6 @@ use super::{
     MAX_PARENT_PAYLOAD_WALK, ParentPayloadGasLimit, Prepared, prepare, routes as produce_routes,
 };
 use crate::{
-    CustodyColumns,
     beacon::{bids, proposer_preferences, validator::FeeRecipients},
     test_utils::{RecordingNetwork, beacon_store_with_head_block_on, gloas_beacon_block},
 };
@@ -400,7 +399,7 @@ impl World {
             ))))
             .layer(Extension(self.market.clone()))
             .layer(Extension(self.fee_recipients.clone()))
-            .layer(Extension(CustodyColumns::default()))
+            .layer(Extension(CustodyController::default()))
     }
 
     fn advanced(&self) -> BeaconState {
@@ -2758,7 +2757,7 @@ async fn the_new_routes_are_wired_with_the_production_layers() {
                 },
             ))))
             .layer(Extension(world.market.clone()))
-            .layer(Extension(CustodyColumns::default()))
+            .layer(Extension(CustodyController::default()))
             .layer(Extension(FeeRecipients::default()))
             .layer(Extension(None::<EngineClient>));
 
