@@ -2,10 +2,10 @@
 # Invariant: FC-001
 # Expect: beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off
 diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
-index 6a05ea9..4c4218d 100644
+index 898b55d24..3ff8fa997 100644
 --- a/crates/storage/src/store.rs
 +++ b/crates/storage/src/store.rs
-@@ -3723,8 +3723,7 @@ impl Store {
+@@ -3922,8 +3922,7 @@ impl Store {
      /// yet; once it does, the upper bound `&& epoch <
      /// self.config.izar_fork_epoch` goes here.
      pub fn eip_8560_applies(&self, epoch: u64) -> bool {

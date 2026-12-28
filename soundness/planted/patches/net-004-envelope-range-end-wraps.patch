@@ -6,7 +6,7 @@ index fb1209ae..5cd906b2 100644
 --- a/crates/net/p2p/src/req_resp/envelopes.rs
 +++ b/crates/net/p2p/src/req_resp/envelopes.rs
 @@ -272,7 +272,7 @@ fn envelopes_by_range_within(
-         return Err(RangeRefusal::BeforeAnchor);
+         return Err(RangeRefusal::BeforeEarliest);
      }
      // A window running past `u64::MAX` is attacker-supplied, and ends there.
 -    let end_slot = start_slot.saturating_add(last_offset);

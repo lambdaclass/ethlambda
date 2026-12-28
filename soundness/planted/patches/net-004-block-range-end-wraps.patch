@@ -6,7 +6,7 @@ index dac37d60..61a7cd8c 100644
 --- a/crates/net/p2p/src/req_resp/handlers.rs
 +++ b/crates/net/p2p/src/req_resp/handlers.rs
 @@ -3683,7 +3683,7 @@ fn beacon_blocks_by_range(
-         return Err(BlocksRangeRefusal::BeforeAnchor);
+         return Err(BlocksRangeRefusal::BeforeEarliest);
      }
      let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB);
 -    let end_slot = request.start_slot.saturating_add(count - 1);

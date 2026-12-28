@@ -75,10 +75,15 @@ pub fn build_status_v2(store: &Store, wire: &BeaconWire) -> StatusV2 {
 /// it is a safe stand-in, since it would claim columns already pruned.
 pub fn column_availability_floor(store: &Store, wire: &BeaconWire) -> Result<u64, StorageError> {
     let pruned_below = store.data_columns_pruned_below()?;
+    // A by-range column answer is planned off the canonical index, which goes
+    // with the blocks. Blocks are kept at least as long as columns, so this
+    // decides nothing unless a column prune failed.
+    let blocks_pruned_below = store.block_history_pruned_below()?;
     Ok(store
         .anchor_slot()
         .max(wire.custody_since_slot)
-        .max(pruned_below))
+        .max(pruned_below)
+        .max(blocks_pruned_below))
 }
 
 /// The first slot of the data column retention window at `current_slot`:
@@ -109,9 +114,9 @@ pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
 ///
 /// - Every custodied column held across the whole column retention window
 ///   ([`column_availability_floor`] at or before the window's first slot):
-///   the earliest block this directory holds, its anchor block (nothing
-///   below it was ever written, and blocks above it are never pruned), the
-///   slot `BeaconBlocksByRange` serves from ([`earliest_servable_block_slot`]).
+///   the earliest block this directory holds, the slot `BeaconBlocksByRange`
+///   serves from ([`Store::earliest_servable_block_slot`]): its anchor block,
+///   until block history is pruned past it.
 ///   That is below the anchor state's slot when the checkpoint's own slot was
 ///   empty. Pruning columns that have left the window, which moves the column
 ///   floor, does not move this.
@@ -126,43 +131,21 @@ pub fn earliest_available_slot(store: &Store, wire: &BeaconWire) -> u64 {
 /// When the retention prune's floor cannot be read, the answer is worked
 /// out without it, and is the same: the chain actor's prune cutoff never
 /// passes the retention window's first slot, so that floor never decides
-/// between the two cases above.
+/// between the two cases above. When the earliest block cannot be read, the
+/// finalized epoch's first slot is named: no block from it on is ever pruned.
 pub fn earliest_available_slot_at(store: &Store, wire: &BeaconWire, current_slot: u64) -> u64 {
     let columns_from = column_availability_floor(store, wire).unwrap_or_else(|err| {
         warn!(%err, "Failed to read the data column prune floor; leaving it out of Status");
         store.anchor_slot().max(wire.custody_since_slot)
     });
     if columns_from <= column_retention_start(&wire.config, current_slot) {
-        earliest_servable_block_slot(store)
+        store.earliest_servable_block_slot().unwrap_or_else(|err| {
+            warn!(%err, "Failed to read the earliest servable block slot; naming the finalized one");
+            let finalized_epoch = store.beacon_finalized_checkpoint().epoch;
+            finalized_epoch.saturating_mul(preset::slots_per_epoch())
+        })
     } else {
         columns_from
-    }
-}
-
-/// The lowest slot a `BeaconBlocksByRange` window may start at: the earliest
-/// slot the canonical index names, which is the anchor block's.
-///
-/// Not [`Store::anchor_slot`], the checkpoint state's slot: when that slot
-/// was empty the anchor block sits below it, held and indexed at its own
-/// slot, and a window starting there can be served. Never above the anchor
-/// slot either: an index with no row yet, or none at the anchor block (a
-/// directory indexed before the anchor's row was written), is served from
-/// the anchor slot on, as before.
-///
-/// Also what `Status` v2 advertises once its columns cover the retention
-/// window ([`earliest_available_slot_at`]), so the slot a peer reads off
-/// `Status` is the one this node serves blocks from.
-pub fn earliest_servable_block_slot(store: &Store) -> u64 {
-    let anchor_slot = store.anchor_slot();
-    match store.earliest_canonical_block_slot() {
-        Ok(earliest) => earliest.map_or(anchor_slot, |slot| slot.min(anchor_slot)),
-        Err(err) => {
-            warn!(
-                ?err,
-                anchor_slot, "Failed to read the earliest canonical block slot"
-            );
-            anchor_slot
-        }
     }
 }
 
@@ -1037,6 +1020,48 @@ mod tests {
         );
     }
 
+    /// Once block history has been pruned past the anchor, `Status` names the
+    /// pruned floor, the slot the by-range answers start at, and a store that
+    /// still holds the anchor goes on naming that.
+    #[test]
+    fn status_follows_the_block_history_floor_past_the_anchor() {
+        let backend = Arc::new(InMemoryBackend::default());
+        let (mut store, anchor_slot, _) = anchored_store_on(backend.clone());
+        let spe = slots_per_epoch();
+        let mut wire = wire();
+        wire.config.fulu_fork_epoch = 0;
+        wire.config.min_epochs_for_data_column_sidecars_requests = 4;
+        let at = |store: &Store| earliest_available_slot_at(store, &wire, 100 * spe);
+        store
+            .index_beacon_anchor(store.head().expect("head"))
+            .expect("index anchor");
+        assert_eq!(at(&store), anchor_slot);
+
+        store
+            .backfill_beacon_api_index(usize::MAX)
+            .expect("index complete");
+        let mut batch = backend.begin_write().expect("batch");
+        let states = vec![(
+            b"states_pruned_below".to_vec(),
+            (anchor_slot + 7).to_le_bytes().to_vec(),
+        )];
+        batch.put_batch(Table::Metadata, states).expect("put");
+        batch.commit().expect("commit");
+        let pruned = store.prune_block_history_before(anchor_slot + 5, 100);
+        assert_eq!(pruned.expect("prune"), Some(anchor_slot..anchor_slot + 5));
+
+        assert_eq!(at(&store), anchor_slot + 5);
+        assert_eq!(
+            store.earliest_servable_block_slot().expect("read"),
+            anchor_slot + 5
+        );
+        // Columns cannot be served below it either.
+        assert_eq!(
+            column_availability_floor(&store, &wire).expect("read"),
+            anchor_slot + 5
+        );
+    }
+
     /// A checkpoint whose own slot was empty puts the anchor block below the
     /// anchor state. Once the columns cover the retention window, `Status`
     /// advertises that block's slot, the one `BeaconBlocksByRange` serves
@@ -1048,7 +1073,7 @@ mod tests {
         let (store, block_slot, anchor_slot) = anchored_below_its_state();
         assert_eq!((block_slot, anchor_slot), (62, 64));
         assert_eq!(store.anchor_slot(), anchor_slot);
-        assert_eq!(earliest_servable_block_slot(&store), block_slot);
+        assert_eq!(store.earliest_servable_block_slot().unwrap(), block_slot);
         let spe = slots_per_epoch();
         let mut wire = wire();
         wire.config.fulu_fork_epoch = 0;
