@@ -2545,9 +2545,10 @@ async fn fetch_initial_beacon_state(
 
     // A loaded network carries its own genesis state, which is a legitimate
     // anchor: a fresh devnet has no checkpoint provider at slot 0, so this is
-    // the only way to join one. A built-in network still refuses, because
-    // every one is a live chain and this follower would sit at slot 0
-    // claiming to follow it.
+    // the only way to join one. A built-in network refuses: the binary holds no
+    // genesis state for it, and replaying a live chain from genesis is not what
+    // an omitted URL should start. Loading the network from a directory is how
+    // an operator asks for it.
     if checkpoint_urls.is_empty() {
         let network::NetworkSource::Loaded(loaded) = source else {
             return Err(checkpoint_sync::CheckpointSyncError::BeaconGenesisSync);
