@@ -169,6 +169,9 @@ enum Stage {
     AskedColumns(Asked),
     /// Work off the actor, which ends in a [`StepDone`].
     Working,
+    /// Nothing: every block and column peers may ask for is held. No tick is
+    /// due until the custody set grows ([`custody_grew`]).
+    Done,
 }
 
 /// The backfill's state, all of it rebuilt from the store on a restart.
@@ -263,7 +266,7 @@ pub(crate) async fn tick(server: &mut P2PServer, ctx: &Context<P2PServer>) {
                     }
                     Due::Later => tick_after(ctx, IDLE_PAUSE),
                     // Both are whole: no further tick.
-                    Due::Never => {}
+                    Due::Never => server.backfill.stage = Stage::Done,
                 }
             }
         },
@@ -272,9 +275,20 @@ pub(crate) async fn tick(server: &mut P2PServer, ctx: &Context<P2PServer>) {
         stage @ (Stage::AskedBlocks { .. }
         | Stage::AskedEnvelopes(_)
         | Stage::AskedColumns(_)
-        | Stage::Working) => {
+        | Stage::Working
+        | Stage::Done) => {
             server.backfill.stage = stage;
         }
+    }
+}
+
+/// The node custodies more columns than it did: fetch their older ones too,
+/// starting again if everything was held.
+pub(crate) fn custody_grew(server: &mut P2PServer, ctx: &Context<P2PServer>) {
+    column_backfill::custody_grew(server);
+    if matches!(server.backfill.stage, Stage::Done) {
+        server.backfill.stage = Stage::Idle;
+        tick_after(ctx, Duration::ZERO);
     }
 }
 
@@ -340,10 +354,11 @@ async fn ask_for_columns(
     from_slot: u64,
     below: u64,
 ) {
-    if server.column_backfill.batch.is_none() {
-        let Some((custody, joined_at)) = column_custody(server) else {
-            return;
-        };
+    let Some((custody, joined_at)) = column_custody(server) else {
+        return;
+    };
+    let batch = server.column_backfill.batch.as_ref();
+    if !batch.is_some_and(|batch| batch.is_for(&custody, joined_at)) {
         run(server, ctx, move |store| {
             let planned = column_backfill::plan(store, &custody, joined_at, from_slot, below);
             StepDone::ColumnsPlanned(planned)
@@ -399,11 +414,7 @@ pub(crate) fn on_columns(
     };
     let allowed =
         check_column_range_answer(&sidecars, asked.start_slot, asked.end_slot, &asked.columns);
-    let (Some(mut batch), Some((custody, joined_at)), Ok(())) = (
-        server.column_backfill.batch.take(),
-        column_custody(server),
-        &allowed,
-    ) else {
+    let (Some(mut batch), Ok(())) = (server.column_backfill.batch.take(), &allowed) else {
         debug!(%peer, ?allowed, "Refusing an answer about column history");
         // Planned again from the store, which has what was taken so far.
         server.backfill.stage = Stage::AskedColumns(asked);
@@ -411,7 +422,7 @@ pub(crate) fn on_columns(
         return;
     };
     run(server, ctx, move |store| {
-        let taken = column_backfill::take(store, &custody, joined_at, &mut batch, sidecars);
+        let taken = column_backfill::take(store, &mut batch, sidecars);
         StepDone::ColumnsTaken { peer, batch, taken }
     });
 }
@@ -471,7 +482,7 @@ pub(crate) fn on_failure(server: &mut P2PServer, peer: PeerId, ctx: &Context<P2P
             column_backfill::note_result(server, false);
             Stage::Idle
         }
-        stage @ (Stage::Idle | Stage::Holding(_) | Stage::Working) => {
+        stage @ (Stage::Idle | Stage::Holding(_) | Stage::Working | Stage::Done) => {
             server.backfill.stage = stage;
             return;
         }
@@ -876,6 +887,24 @@ mod tests {
 
     use super::*;
     use crate::test_support::envelope;
+
+    /// With every column held no tick is due, so a custody set that grows then
+    /// has to start one. A backfill still under way has its own tick coming,
+    /// and what it was doing is left alone.
+    #[tokio::test]
+    async fn a_grown_custody_set_restarts_a_finished_backfill() {
+        let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
+        let ctx = elsewhere.context();
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+
+        server.backfill.stage = Stage::Done;
+        custody_grew(&mut server, &ctx);
+        assert!(matches!(server.backfill.stage, Stage::Idle));
+
+        server.backfill.stage = Stage::Working;
+        custody_grew(&mut server, &ctx);
+        assert!(matches!(server.backfill.stage, Stage::Working));
+    }
 
     const PROPOSER: u64 = 1;
     /// The checkpoint's slot. Slot 4 is empty, and slot 3's payload was never

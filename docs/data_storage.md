@@ -308,7 +308,7 @@ different checkpoints.
 | `beacon_unrealized_finalized`  | `Checkpoint` | beacon | Unrealized finalized checkpoint (beacon `Checkpoint`)         |
 | `beacon_fast_confirmed_root`   | `H256`       | beacon | The root the [Fast Confirmation Rule](beacon_stf.md#fast-confirmation-rule) last reported as confirmed; rewritten whenever a run reports a different root, and read once per process (`Store::fast_confirmation_restart_root`) for `get_restart_resilient_confirmed_root`. Absent until a run has confirmed anything |
 | `validator_custody_count`      | `u64`        | beacon | Highest custody group count attached validators have required; only ever raised, absent until one has (see [Validator custody](beacon_wire.md#validator-custody)) |
-| `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the last start held (its sampling size); written with `custody_since_slot`, just before the chain actor spawns. Both rows are absent in a directory written before them, which reads as no record |
+| `custodied_group_count`        | `u64`        | beacon | Custody groups whose columns the node holds (the sampling size of the last start's count, or what it has grown to since); written with `custody_since_slot`, just before the chain actor spawns and when validator custody [grows the set](beacon_wire.md#growing-the-custody-set). Both rows are absent in a directory written before them, which reads as no record |
 | `custody_since_slot`           | `u64`        | beacon | First slot from which every column of `custodied_group_count` is held; `Status` reports it when later than the anchor |
 | `columns_backfilled`           | `ColumnsBackfilled` | beacon | How far down the [column backfill](beacon_wire.md#column-backfill) has come: every column of `group_count` groups is held from `from_slot` up to `joined_at`, the later of the anchor and `custody_since_slot` at the time. Ignored once either has moved. Absent until a batch is whole, and in a directory written before the row existed; `DB_VERSION` did not change |
 | `p2p_metadata_seq_number`      | `u64`        | beacon | Highest p2p `MetaData` `seq_number` the node has served, written when the P2P actor starts and at every bump, before a peer can be told it, and never lowered; a restart serves one past this (staying at `u64::MAX`), and a start with no row `0`. A row that cannot be read or does not decode refuses the start and is left as it is (see [The MetaData sequence number](beacon_wire.md#the-metadata-sequence-number)). Absent until a beacon node of a build that writes it has started |
@@ -784,7 +784,7 @@ it with one range delete over the slot-major key and records the cutoff in the
 `Metadata` row `data_columns_pruned_below`, in the same batch; a call with an
 unchanged cutoff is one metadata read. That floor is part of what
 `DataColumnSidecarsByRange` refuses below with `RESOURCE_UNAVAILABLE`, beside
-the anchor and the custody record, so a node never serves a range it pruned.
+the earliest block held, so a node never serves a range it pruned.
 `Status` advertises it as `earliest_available_slot` only while it falls inside
 the retention window; pruning only drops columns that have left the window, so
 once the window is whole `Status` names the earliest block instead. The chain

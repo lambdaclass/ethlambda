@@ -51,8 +51,8 @@ use ethlambda_blockchain::key_manager::{KeyRole, ValidatorKeyPair};
 use ethlambda_crypto::signature::ValidatorSecretKey;
 use ethlambda_engine::{EngineClient, JwtSecret};
 use ethlambda_network_api::{
-    BlockArrival, InitBlockChain, InitP2P, ToBlockChainToP2PRef, ToP2PToBlockChainRef,
-    ToRpcToP2PRef,
+    BlockArrival, CustodyController, InitBlockChain, InitP2P, ToBlockChainToP2PRef,
+    ToP2PToBlockChainRef, ToRpcToP2PRef,
 };
 use ethlambda_p2p::{
     Bootnode, LeanWireConfig, P2P, PeerId, SwarmConfig, WireConfig,
@@ -260,7 +260,7 @@ enum ChainActor {
     /// `BlockChain::spawn_beacon` uses to decide when a fulu block has its
     /// data.
     Beacon {
-        custody_columns: Vec<u64>,
+        custody: CustodyController,
         /// The execution client to validate payloads against, `None` when
         /// `--execution-endpoint` was not given.
         engine: Option<EngineClient>,
@@ -748,7 +748,8 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             // chain actor needs its own copy to gate fulu import on, the same
             // columns the wire config uses to size custody group
             // advertisements and req/resp serving.
-            let custody_columns = params.wire.custody_columns.clone();
+            let custody_controller =
+                CustodyController::new(params.wire.custody_columns.clone().into());
 
             // Cloned ahead of the same move, for the ENR entry below: the
             // record has to advertise exactly the subnets the swarm subscribes
@@ -809,7 +810,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 // it does import blocks through fork choice, so it gets the
                 // `Beacon` chain actor below.
                 chain: ChainActor::Beacon {
-                    custody_columns,
+                    custody: custody_controller,
                     engine,
                     safe_slots_to_import_optimistically: mainnet
                         .safe_slots_to_import_optimistically,
@@ -940,11 +941,9 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let prepared_payloads = ethlambda_blockchain::PreparedPayloads::default();
     let rpc_prepared_payloads = prepared_payloads.clone();
     let rpc_p2p = p2p.actor_ref().to_rpc_to_p2p_ref();
-    let rpc_custody_columns = match &setup.chain {
-        ChainActor::Beacon {
-            custody_columns, ..
-        } => ethlambda_rpc::CustodyColumns(custody_columns.clone()),
-        ChainActor::Lean(..) => ethlambda_rpc::CustodyColumns::default(),
+    let rpc_custody = match &setup.chain {
+        ChainActor::Beacon { custody, .. } => custody.clone(),
+        ChainActor::Lean(..) => CustodyController::default(),
     };
     // Read through discovery's own copy of the record, so the ENR and the
     // addresses it advertises follow it when discv5's IP voting re-signs it.
@@ -986,7 +985,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     fee_recipients: rpc_fee_recipients,
                     attached_validators,
                     prepared_payloads: rpc_prepared_payloads,
-                    custody_columns: rpc_custody_columns,
+                    custody: rpc_custody,
                     engine: rpc_engine,
                     events: rpc_events,
                     client_version: version::engine_client_version(),
@@ -1020,14 +1019,14 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             BlockChain::spawn(setup.store, validator_keys, config, events)
         }
         ChainActor::Beacon {
-            custody_columns,
+            custody,
             engine,
             safe_slots_to_import_optimistically,
             always_prepare_payload,
             anchor_envelope_urls,
             custody_record,
         } => {
-            check_custody_set(&custody_columns)?;
+            check_custody_set(custody.get().newest())?;
             // The last fallible step is behind us and the chain actor, the
             // only importer of blocks and columns, starts next: from here on
             // this start holds its custody set, so the next start compares
@@ -1041,7 +1040,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 setup.store,
                 sync_status,
                 events,
-                custody_columns,
+                custody,
                 engine,
                 safe_slots_to_import_optimistically,
                 ethlambda_blockchain::PayloadPreparation {

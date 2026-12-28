@@ -3,7 +3,8 @@ use ethlambda_engine::{
 };
 use ethlambda_network_api::{
     AggregateArrival, BlockAnnouncement, BlockArrival, BlockChainToP2PRef, BlockSource,
-    DeferredFrom, FetchRequest, InitP2P, P2PToBlockChainRef, ToP2PToBlockChainRef,
+    CustodyController, CustodySet, DeferredFrom, FetchRequest, GrownCustody, InitP2P,
+    P2PToBlockChainRef, ToP2PToBlockChainRef,
 };
 use ethlambda_state_transition::beacon::error::Error as BeaconError;
 use ethlambda_state_transition::beacon::fast_confirmation;
@@ -12,7 +13,7 @@ use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt;
 use ethlambda_state_transition::beacon::precheck::{PrecheckError, Reference, precheck_block};
 use ethlambda_state_transition::is_proposer;
 use ethlambda_storage::beacon_api_index::ExecutionVerdict;
-use ethlambda_storage::{ALL_TABLES, CacheKey, Chain, Store};
+use ethlambda_storage::{ALL_TABLES, CacheKey, Chain, CustodyRecord, Store};
 use ethlambda_types::{
     ShortRoot,
     aggregator::AggregatorController,
@@ -332,7 +333,7 @@ impl BlockChain {
             sync_status_controller,
             events,
             ChainDuties::Lean(Box::new(lean)),
-            Vec::new(),
+            Default::default(),
             None,
             constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,
             Default::default(),
@@ -355,9 +356,10 @@ impl BlockChain {
     /// [`Self::spawn`]'s assertion, for the same reason: a mismatch here is a
     /// programming error, not a condition to recover from.
     ///
-    /// `custody_columns` feeds the data-availability gate in `process_block`.
-    /// It is computed once at startup from this node's id (see
-    /// `das::custody_columns`).
+    /// `custody` feeds the data-availability gate in `process_block`. The
+    /// caller computes the startup set from this node's id (see
+    /// `das::custody_columns`); from then on the actor is its only writer (see
+    /// [`BlockChainServer::grow_custody`]).
     ///
     /// `engine` is the execution client to validate payloads against, `None`
     /// when `--execution-endpoint` was not given, and
@@ -371,7 +373,7 @@ impl BlockChain {
         store: Store,
         sync_status_controller: SyncStatusController,
         events: EventBus,
-        custody_columns: Vec<u64>,
+        custody: CustodyController,
         engine: Option<EngineClient>,
         safe_slots_to_import_optimistically: u64,
         preparation: PayloadPreparation,
@@ -390,7 +392,7 @@ impl BlockChain {
             sync_status_controller,
             events,
             ChainDuties::Beacon,
-            custody_columns,
+            custody,
             engine,
             safe_slots_to_import_optimistically,
             payload_attributes::PayloadAttributesPublisher::new(preparation),
@@ -405,10 +407,10 @@ impl BlockChain {
     /// contract both chains' tick loops are entered through, which is why it
     /// is stated in one place rather than per chain.
     ///
-    /// `custody_columns` and `engine` are both meaningless on
+    /// `custody` and `engine` are both meaningless on
     /// [`ChainDuties::Lean`]: lean carries no
     /// `DataAvailability::Columns` evidence to gate on and has no execution
-    /// layer, so [`BlockChain::spawn`] passes an empty vector and `None`. It
+    /// layer, so [`BlockChain::spawn`] passes an empty set and `None`. It
     /// passes the specification's own default for
     /// `safe_slots_to_import_optimistically`, which nothing on that arm reads,
     /// and an inert `payload_attributes` publisher.
@@ -419,7 +421,7 @@ impl BlockChain {
         sync_status_controller: SyncStatusController,
         events: EventBus,
         duties: ChainDuties,
-        custody_columns: Vec<u64>,
+        custody: CustodyController,
         engine: Option<EngineClient>,
         safe_slots_to_import_optimistically: u64,
         payload_attributes: payload_attributes::PayloadAttributesPublisher,
@@ -461,7 +463,8 @@ impl BlockChain {
             beacon_aggregates: Default::default(),
             glamsterdam_banner: Default::default(),
             payload_attributes,
-            custody_columns,
+            custody: custody.get(),
+            custody_controller: custody,
             blob_asks: beacon_blobs::AskBudget::default(),
             column_masks: ColumnMasks::default(),
             reconstructions: Reconstructions::default(),
@@ -586,9 +589,10 @@ pub struct BlockChainServer {
     /// blocks held for their parent's envelope. See `beacon_envelope`.
     envelopes: EnvelopeQueues,
 
-    /// The columns this node samples, computed once at startup from its node
-    /// id (see `das::custody_columns`). Empty on lean.
-    custody_columns: Vec<u64>,
+    /// The columns this node samples, by slot. Empty on lean.
+    custody: CustodySet,
+    /// The Beacon API's copy of [`Self::custody`].
+    custody_controller: CustodyController,
 
     /// Admission limits on asking the execution client for a held block's
     /// blobs (see `beacon_blobs::AskBudget`).
@@ -1963,7 +1967,7 @@ impl BlockChainServer {
                     timings.da_check_start = Some(Instant::now());
                     let evidence = data_availability_for(
                         &beacon_block,
-                        &self.custody_columns,
+                        self.custody.at(beacon_block.slot()),
                         |slot, root| self.column_masks.get_or_load(&self.store, slot, root),
                     );
                     timings.da_check_end = Some(Instant::now());
@@ -2361,7 +2365,8 @@ impl BlockChainServer {
             sidecars_awaiting_parent: HashMap::new(),
             column_parking: ColumnParking::default(),
             envelopes: EnvelopeQueues::default(),
-            custody_columns: Vec::new(),
+            custody: Default::default(),
+            custody_controller: Default::default(),
             blob_asks: beacon_blobs::AskBudget::default(),
             column_masks: ColumnMasks::default(),
             reconstructions: Reconstructions::default(),
@@ -3231,7 +3236,7 @@ impl BlockChainServer {
         // V4 from gloas on: it carries the custody columns the execution
         // client must keep. The follower sends `null` attributes either way.
         let response = if gloas {
-            let custody = CustodyColumns::from_indices(self.custody_columns.iter().copied());
+            let custody = CustodyColumns::from_indices(self.custody.newest().iter().copied());
             client.forkchoice_updated_v4(&state, custody).await
         } else {
             client.forkchoice_updated(&state).await
@@ -3390,7 +3395,7 @@ impl BlockChainServer {
         // missing, or they landed while this block was held for its parent.
         // Beacon-only, and only on the first pass, since a later pass would
         // answer for a different moment than the one the field names.
-        if timings.da_complete_on_arrival.is_none() && !self.custody_columns.is_empty() {
+        if timings.da_complete_on_arrival.is_none() && !self.custody.newest().is_empty() {
             timings.da_complete_on_arrival = Some(self.custody_columns_present(slot, &block_root));
         }
 
@@ -4181,7 +4186,7 @@ impl BlockChainServer {
         let present = self
             .column_masks
             .get_or_load(&self.store, slot, &block_root);
-        let missing = missing_from(present, &self.custody_columns);
+        let missing = missing_from(present, self.custody.at(slot));
 
         info!(
             %slot,
@@ -4216,7 +4221,7 @@ impl BlockChainServer {
                 self.store.clone(),
                 inner.clone(),
                 block_root,
-                self.custody_columns.clone(),
+                self.custody.at(slot).to_vec(),
                 permit,
             );
         }
@@ -4671,11 +4676,58 @@ impl BlockChainServer {
         }
     }
 
+    /// Hold a larger custody set, from the next slot on (see
+    /// [`P2PToBlockChain::grow_custody`](ethlambda_network_api::P2PToBlockChain::grow_custody)).
+    ///
+    /// The next slot and not this one, whose columns are already on their way
+    /// over subnets this node has not joined. A block the new meshes are too
+    /// late for is held, and its missing columns are asked for by root.
+    ///
+    /// Blocks below that slot, held ones included, stay subject to the old
+    /// set: their other columns were gossiped before this node listened, and
+    /// the p2p layer's column backfill fetches them. The data directory
+    /// records the slot before anyone is told of it, so a restart claims no
+    /// more than this run did.
+    fn grow_custody(&mut self, custody: GrownCustody) {
+        // Without the p2p layer to tell, nobody would listen for the columns.
+        let Some(p2p) = self.p2p.clone() else {
+            return;
+        };
+        if custody.columns.len() <= self.custody.newest().len() {
+            return;
+        }
+        let highest_stored = match self.store.max_live_chain_slot() {
+            Ok(slot) => slot.unwrap_or(0),
+            Err(err) => {
+                // The p2p layer asks again within a slot.
+                error!(%err, "Cannot grow the custody set: the stored chain is unreadable");
+                return;
+            }
+        };
+        // A stored block was imported on the old set, whatever the clock says.
+        let since_slot = self.wall_clock_slot().max(highest_stored) + 1;
+        self.store.set_custody_record(CustodyRecord {
+            group_count: custody.group_count,
+            since_slot,
+        });
+        info!(
+            previous_columns = self.custody.newest().len(),
+            columns = custody.columns.len(),
+            since_slot,
+            "Growing the custody set for the attached validators"
+        );
+        self.custody.grow(custody.columns.clone(), since_slot);
+        self.custody_controller.set(self.custody.clone());
+        let _ = p2p
+            .custody_grown(custody, since_slot)
+            .inspect_err(|err| error!(%err, "Failed to report the grown custody set"));
+    }
+
     /// Whether every custody column of `(slot, root)` is stored: one mask
     /// comparison against the block's [`ColumnMasks`] entry.
     pub(crate) fn custody_columns_present(&self, slot: u64, root: &H256) -> bool {
         let present = self.column_masks.get_or_load(&self.store, slot, root);
-        beacon_reconstruction::has_every_column(present, &self.custody_columns)
+        beacon_reconstruction::has_every_column(present, self.custody.at(slot))
     }
 
     /// Once a slot, revisit every held block: release the ones whose columns
@@ -4728,7 +4780,7 @@ impl BlockChainServer {
             let present = self
                 .column_masks
                 .get_or_load(&self.store, slot, &block_root);
-            let missing = missing_from(present, &self.custody_columns);
+            let missing = missing_from(present, self.custody.at(slot));
             // A supernode that holds half the columns rebuilds the rest rather
             // than waiting on peers; a no-op for a block already tried (a
             // restart is what leaves one untried with columns stored).
@@ -5086,10 +5138,16 @@ impl BlockChainServer {
 // --- Manual Handler impls for network-api messages ---
 
 use ethlambda_network_api::p2p_to_block_chain::{
-    DataColumnSidecarsAwaitingParent, NewAggregatedAttestation, NewAttestation,
+    DataColumnSidecarsAwaitingParent, GrowCustody, NewAggregatedAttestation, NewAttestation,
     NewAttesterSlashing, NewBeaconAggregate, NewBlock, NewDataColumnSidecars,
     NewExecutionPayloadEnvelope, NewPayloadAttestationMessage, NewProposerPreferences,
 };
+
+impl Handler<GrowCustody> for BlockChainServer {
+    async fn handle(&mut self, msg: GrowCustody, _ctx: &Context<Self>) {
+        self.grow_custody(msg.custody);
+    }
+}
 
 impl Handler<InitP2P> for BlockChainServer {
     async fn handle(&mut self, msg: InitP2P, ctx: &Context<Self>) {
@@ -5793,7 +5851,7 @@ mod tests {
             store,
             SyncStatusController::default(),
             EventBus::default(),
-            Vec::new(),
+            Default::default(),
             None,
             constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY,
             PayloadPreparation::default(),
@@ -5838,7 +5896,8 @@ mod tests {
             beacon_aggregates: Default::default(),
             glamsterdam_banner: Default::default(),
             payload_attributes: Default::default(),
-            custody_columns: Vec::new(),
+            custody: Default::default(),
+            custody_controller: Default::default(),
             blob_asks: beacon_blobs::AskBudget::default(),
             column_masks: ColumnMasks::default(),
             reconstructions: Reconstructions::default(),
@@ -6275,6 +6334,8 @@ mod tests {
         pub(crate) fetch_batches: std::sync::Mutex<Vec<usize>>,
         /// Every root announced through `block_state_ready`, in order.
         pub(crate) states_ready: std::sync::Mutex<Vec<H256>>,
+        /// Every custody set reported through `custody_grown`, in order.
+        pub(crate) grown: std::sync::Mutex<Vec<(GrownCustody, u64)>>,
     }
 
     impl ethlambda_network_api::BlockChainToP2P for RecordingP2P {
@@ -6326,6 +6387,14 @@ mod tests {
             block_root: H256,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.states_ready.lock().unwrap().push(block_root);
+            Ok(())
+        }
+        fn custody_grown(
+            &self,
+            custody: GrownCustody,
+            since_slot: u64,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.grown.lock().unwrap().push((custody, since_slot));
             Ok(())
         }
     }
@@ -6755,6 +6824,54 @@ mod tests {
         ));
     }
 
+    /// A grown set is required from the next slot, and past every stored block. A
+    /// block below that slot still needs the old set alone. The data directory
+    /// and the Beacon API's copy say the same, the p2p layer is told once, and
+    /// a set no larger changes nothing.
+    #[test]
+    fn a_grown_custody_set_is_required_from_the_next_slot() {
+        let store = beacon_store_fulu_at_genesis(unix_now_ms() / 1000, 0);
+        let (mut server, p2p) = beacon_server_recording(store.clone());
+        server.custody = CUSTODY.to_vec().into();
+        let grown = GrownCustody {
+            group_count: 3,
+            columns: vec![0, 1, 2],
+        };
+        let before = server.wall_clock_slot();
+        server.grow_custody(grown.clone());
+        let after = server.wall_clock_slot();
+
+        let told = p2p.grown.lock().unwrap().clone();
+        let [(custody, since_slot)] = &told[..] else {
+            panic!("told once, not {told:?}");
+        };
+        let since_slot = *since_slot;
+        assert_eq!(*custody, grown);
+        assert!((before + 1..=after + 1).contains(&since_slot));
+        let record = store.custody_record().expect("recorded");
+        assert_eq!((record.group_count, record.since_slot), (3, since_slot));
+        assert_eq!(server.custody_controller.get(), server.custody);
+
+        let root = H256::repeat_byte(5);
+        for slot in [since_slot - 1, since_slot] {
+            for index in CUSTODY {
+                store
+                    .put_data_column_sidecar(slot, &root, index, vec![0xff])
+                    .unwrap();
+            }
+        }
+        assert!(server.custody_columns_present(since_slot - 1, &root));
+        assert!(!server.custody_columns_present(since_slot, &root));
+
+        server.grow_custody(grown);
+        server.grow_custody(GrownCustody {
+            group_count: 1,
+            columns: vec![0],
+        });
+        assert_eq!(p2p.grown.lock().unwrap().len(), 1);
+        assert_eq!(server.custody.newest(), [0, 1, 2]);
+    }
+
     #[test]
     fn an_empty_custody_set_means_nothing_to_wait_for() {
         // The replay harness is the one legitimate caller with no custody set:
@@ -6787,7 +6904,7 @@ mod tests {
     fn holding_a_block_persists_it_and_records_its_root() {
         let store = beacon_store(GENESIS_TIME, 0);
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let block = fulu_block_with_commitments(&server.store, 2);
         let root = block.message_hash_tree_root();
         let slot = block.slot();
@@ -6802,7 +6919,7 @@ mod tests {
     async fn releasing_before_every_custody_column_arrives_is_a_no_op() {
         let store = beacon_store(GENESIS_TIME, 0);
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let block = fulu_block_with_commitments(&server.store, 2);
         let root = block.message_hash_tree_root();
         let slot = block.slot();
@@ -6833,7 +6950,7 @@ mod tests {
             .insert_state(H256::ZERO, bare_state())
             .expect("insert");
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let block = fulu_block_with_commitments(&server.store, 2);
         let root = block.message_hash_tree_root();
         let slot = block.slot();
@@ -6910,7 +7027,7 @@ mod tests {
             ))
             .unwrap();
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let config = server.store.config();
 
         let parent = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
@@ -7214,7 +7331,7 @@ mod tests {
             ))
             .unwrap();
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let gossip = || ImportTimings {
             source: Some(BlockSource::Gossip),
             ..ImportTimings::starting_now()
@@ -7290,7 +7407,7 @@ mod tests {
             ))
             .unwrap();
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         let first = fulu_block_with_commitments(&server.store, 2);
         let first_root = first.message_hash_tree_root();
@@ -7332,7 +7449,7 @@ mod tests {
             ))
             .unwrap();
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let config = server.store.config();
 
         // Stored as pending from an earlier session: the child's walk finds
@@ -7507,7 +7624,7 @@ mod tests {
             ))
             .unwrap();
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let config = server.store.config();
 
         let held = signed_by_proposer(fulu_block_with_commitments(&server.store, 2), &config);
@@ -7845,7 +7962,7 @@ mod tests {
             ))
             .unwrap();
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let config = server.store.config();
 
         let forged = fulu_block_with_commitments(&server.store, 2);
@@ -7927,7 +8044,7 @@ mod tests {
     async fn releasing_a_parent_whose_post_state_already_exists_drains_its_parked_child() {
         let store = beacon_store(GENESIS_TIME, 0);
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         let parent = fulu_block_with_commitments(&server.store, 2);
         let parent_root = parent.message_hash_tree_root();
@@ -7984,7 +8101,7 @@ mod tests {
     async fn a_tick_releases_a_held_block_whose_columns_landed_without_waking_it() {
         let store = beacon_store(GENESIS_TIME, 0);
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         let block = fulu_block_with_commitments(&server.store, 2);
         let block_root = block.message_hash_tree_root();
@@ -8038,7 +8155,7 @@ mod tests {
     async fn a_release_that_gets_no_engine_verdict_puts_the_block_back_on_hold() {
         let store = beacon_store(GENESIS_TIME, 0);
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         // Port 1 has nothing listening, so every attempt is refused at once
         // rather than waiting out `ENGINE_TIMEOUT`.
         server.engine = Some(
@@ -8365,7 +8482,7 @@ mod tests {
     async fn a_tick_leaves_a_block_held_while_a_column_is_still_missing() {
         let store = beacon_store(GENESIS_TIME, 0);
         let mut server = beacon_server(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         let block = fulu_block_with_commitments(&server.store, 2);
         let block_root = block.message_hash_tree_root();
@@ -8397,7 +8514,7 @@ mod tests {
     async fn a_new_hold_is_left_to_gossip_and_the_tick_asks_for_what_is_still_missing() {
         let store = beacon_store(GENESIS_TIME, 0);
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         let block = fulu_block_with_commitments(&server.store, 2);
         let block_root = block.message_hash_tree_root();
@@ -8448,7 +8565,7 @@ mod tests {
         // block in one request rather than one request per block.
         let store = beacon_store(GENESIS_TIME, 0);
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let mut roots = HashSet::new();
         for commitments in [2, 3] {
             let block = fulu_block_with_commitments(&server.store, commitments);
@@ -8480,7 +8597,7 @@ mod tests {
         let config = store.config();
         let current_slot = fork_choice::get_current_slot(&store, &config);
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         // One past the store's finalized slot, the shape a range-synced
         // block arrives in: well behind `current_slot`.
@@ -9866,7 +9983,7 @@ mod tests {
     #[test]
     fn a_by_root_redelivery_keeps_a_held_blocks_range_sync_source() {
         let mut server = beacon_server(beacon_store(GENESIS_TIME, 0));
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         let block = fulu_block_with_commitments(&server.store, 2);
         let root = block.message_hash_tree_root();
         let slot = block.slot();

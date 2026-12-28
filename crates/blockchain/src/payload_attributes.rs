@@ -1093,7 +1093,7 @@ impl BlockChainServer {
             return;
         };
         let prepared = preparation.prepared_payloads.clone();
-        let custody = CustodyColumns::from_indices(self.custody_columns.iter().copied());
+        let custody = CustodyColumns::from_indices(self.custody.newest().iter().copied());
         let until_slot = Duration::from_millis(self.ms_until_slot_start(key.proposal_slot));
         if let Some((_, previous)) = self.payload_attributes.build_task.take() {
             previous.abort();

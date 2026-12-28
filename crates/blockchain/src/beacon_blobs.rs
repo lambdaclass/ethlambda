@@ -869,7 +869,7 @@ mod tests {
         let (engine, requests) = mock_engine(answer_for(&blobs)).await;
         let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         server.hold_block_for_columns(block.clone(), 1, ImportTimings::default());
         wait_for_hand_over(&p2p).await;
@@ -944,7 +944,7 @@ mod tests {
             .map(DataColumnSidecar::Fulu)
             .collect();
         let (mut server, p2p) = beacon_server_recording(store);
-        server.custody_columns = (0..128).collect();
+        server.custody = Vec::from_iter(0..128).into();
 
         let held: Vec<DataColumnSidecar> = all.iter().take(64).cloned().collect();
         server.store_checked_columns(held).await;
@@ -967,7 +967,7 @@ mod tests {
         let (engine, _requests) = mock_engine(answer_for(&blobs)).await;
         let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
         server
             .store
             .put_data_column_sidecar(block.slot(), &root, 0, vec![1])
@@ -995,7 +995,7 @@ mod tests {
         let (engine, requests) = mock_engine("null".to_string()).await;
         let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         server.hold_block_for_columns(block, 1, ImportTimings::default());
         for _ in 0..40 {
@@ -1015,7 +1015,7 @@ mod tests {
         let blobs = vec![blob_bytes(5)];
         let block = block_committing_to(&blobs);
         let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent());
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         server.hold_block_for_columns(block, 1, ImportTimings::default());
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1030,7 +1030,7 @@ mod tests {
         let (engine, requests) = mock_engine("null".to_string()).await;
         let (mut server, _p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         server.hold_block_for_columns(block.clone(), 1, ImportTimings::default());
         for _ in 0..40 {
@@ -1176,7 +1176,7 @@ mod tests {
         let (engine, requests) = mock_engine("null".to_string()).await;
         let (mut server, _p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         let edge = at_the_edge.slot() + MAX_ASK_AGE_SLOTS;
         server.hold_block_for_columns(too_old, edge + 1, ImportTimings::default());
@@ -1219,7 +1219,7 @@ mod tests {
         let (engine, requests) = mock_engine(wrong).await;
         let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         server.hold_block_for_columns(block, 1, ImportTimings::default());
         for _ in 0..40 {
@@ -1260,7 +1260,7 @@ mod tests {
             let (engine, requests) = mock_engine(answer_for(&blobs)).await;
             let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent_of(2));
             server.engine = Some(engine);
-            server.custody_columns = CUSTODY.to_vec();
+            server.custody = CUSTODY.to_vec().into();
 
             server.hold_block_for_columns(block, 1, ImportTimings::default());
             if handed_over {
@@ -1322,7 +1322,7 @@ mod tests {
         let (engine, requests) = mock_engine("null".to_string()).await;
         let (mut server, _p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         for seed in 0..(MAX_ASKS_PER_SLOT + 3) {
             let mut block = block_committing_to(&[blob_bytes(20)]);
@@ -1393,7 +1393,7 @@ mod tests {
         let (engine, requests) = mock_engine(answer_for(&blobs)).await;
         let (mut server, p2p) = beacon_server_recording(store_with_keyed_parent());
         server.engine = Some(engine);
-        server.custody_columns = CUSTODY.to_vec();
+        server.custody = CUSTODY.to_vec().into();
 
         server.hold_block_for_columns(block, 1, ImportTimings::default());
         tokio::time::sleep(Duration::from_millis(300)).await;

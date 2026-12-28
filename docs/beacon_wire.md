@@ -1411,15 +1411,19 @@ Both per-item lookups are lenient the way the block protocols are: a column
 this node never custodied, or a root it holds no header for, is left out of
 the answer rather than turned into an error, since the spec's own words are
 "Clients MUST respond with at least one sidecar, if they have it." A
-`data_column_sidecars_by_range/1` request starting before `Store::anchor_slot`,
-or before the later slot from which a custody set grown at startup is complete
-(see Validator custody below), gets `RESOURCE_UNAVAILABLE` instead of a
-merely-empty answer, the same
+`data_column_sidecars_by_range/1` request starting before the earliest block
+held, or below where retention pruning left off
+(`beacon::handler::column_serving_floor`), gets `RESOURCE_UNAVAILABLE` instead
+of a merely-empty answer, the same
 distinction the block-range handler draws and for the same reason: an empty
 window this node's canonical chain skipped is normal, but a window below where
-this node's chain begins cannot be served from any point onward. That floor
-(`beacon::handler::column_availability_floor`, also raised by retention
-pruning) is what `Status` advertises as `earliest_available_slot` while it
+this node's chain begins cannot be served from any point onward. Above that
+floor the answer is what is stored. Some custodied columns may be missing from
+it, of slots before the custody set grew (see Validator custody below) or that
+the backfill has not reached: refusing the request would also withhold the
+columns that are held. The slot from which none is missing
+(`beacon::handler::column_availability_floor`) is what `Status` advertises as
+`earliest_available_slot` while it
 falls inside the column retention window; once every column of the window is
 held, `Status` names the earliest block instead (see the `Status` paragraph
 below). A request arriving while the retention prune's floor cannot be read
@@ -1825,7 +1829,7 @@ MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH)` on): fulu's
 every sidecar of the window, in which case it names the slot it can serve them
 from. So once every column of the window is held, `Status` names the earliest
 block again, and pruning columns that have left the window does not move it, while
-`data_column_sidecars_by_range` still refuses below the column floor. Naming
+`data_column_sidecars_by_range` still refuses what was pruned. Naming
 that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. A store whose head names no stored block has no
 `beacon_head`, and every field but the fork digest falls back to zero for it. No
@@ -1923,7 +1927,7 @@ stuck block until it has 64, builds what it lacked and keeps only that. When
 that brings nothing either, the columns pause for five minutes, say so in the
 log, and the blocks go on.
 
-A custody set that grew at a restart is backfilled the same way, from the slot
+A custody set that grew, at a restart or on a running node, is backfilled the same way, from the slot
 it grew at: only the new groups' columns are missing. The start waits for a
 finalized block above that slot, or above the checkpoint.
 
@@ -1978,8 +1982,8 @@ custody `get_validators_custody_requirement` groups: their total effective
 balance over `BALANCE_PER_ADDITIONAL_CUSTODY_GROUP` (32 ETH), at least
 `VALIDATOR_CUSTODY_REQUIREMENT` (8) and at most `NUMBER_OF_CUSTODY_GROUPS`
 (128). A node whose validators' balance falls keeps custodying its highest
-count, across restarts too. What this node does about it, and what it does not
-yet:
+count, across restarts too. The node follows the requirement while it runs,
+with no restart and no flag. What each piece does:
 
 | Piece | Where | What it does |
 | --- | --- | --- |
@@ -1987,18 +1991,42 @@ yet:
 | Requirement | `das::get_validators_custody_requirement` | Off the latest finalized state's effective balances, as the specification says, once an epoch. Not the head's: the record never falls, so a raise read off a branch that is later reorged out would stay for good. The p2p actor (`beacon::validator_custody::refresh`) starts the run; the computation goes to a `spawn_blocking` task (`compute`), which takes the effective balances from the fork choice's `JustifiedBalances` snapshot for the finalized checkpoint when it is cached (it keeps the last 8 epoch boundaries) and otherwise reads the state that snapshot is built from, whose rebuild would stall the actor: `fork_choice::checkpoint_state`, the checkpoint block's post-state advanced to its epoch's first slot, not the post-state itself, which is an epoch behind when that slot was empty and may hold other effective balances, so the count recorded for a checkpoint does not depend on what was cached; a panic there reports the run unavailable. The outcome comes back as `ValidatorCustodyComputed` (`finish`). An unreadable state retries the run at the next slot. With no validator attached there is no requirement at all, not the floor of 8: a plain follower is never raised. An index the state does not hold yet (a validator whose deposit is not finalized) adds no balance but still counts as attached, so it requires the floor (consensus-specs #5918) |
 | Highest count | `Store::raise_validator_custody_count`, metadata key `validator_custody_count` | Only ever raised. Absent in an older directory, which reads as nothing recorded; `DB_VERSION` did not change |
 | Startup | `beacon::startup_custody` in the binary | Custodies and advertises the larger of `--custody-group-count` and the recorded count. The record is the validators' requirement alone, so the flag stays the operator's floor above it |
-| Runtime | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, and the ENR's `cgc` with it as soon as the run's outcome is applied (`publish_enr_custody`, in a record re-signed and saved in the data directory; each slot's check tries a failed edit again), up to the startup count's `sampling_size`: groups the node already subscribes to, stores, requires for availability and serves. At the default count that is 8, all one attached validator requires. A requirement past it is recorded and warned about; the next start applies it |
-| History | `ethlambda_storage::CustodyRecord`, metadata keys `custodied_group_count` and `custody_since_slot` | Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing. A start that holds more than the previous one records the slot after the highest block the directory holds (the head's or a side branch's, whose blocks carry only the old set's columns), and `Status` v2 reports the later of that and the anchor as `earliest_available_slot`, until the [backfill](#column-backfill) has fetched the new groups' older columns. A directory with no record is taken as holding its set from the anchor |
+| Advertising | `beacon::validator_custody::apply` | Raises `MetaData` v3's `custody_group_count` (and `/eth/v1/node/identity`'s copy), under a new sequence number, and the ENR's `cgc` with it (`publish_enr_custody`, in a record re-signed and saved in the data directory; each slot's check tries a failed edit again), never past the groups the node holds. At the default count it holds 8, all one attached validator requires, so that much is only advertised |
+| Growing | `beacon::validator_custody::ask_to_grow` and `on_grown`, `BlockChainServer::grow_custody` | A requirement past the held groups grows them; see [Growing the custody set](#growing-the-custody-set) |
+| History | `ethlambda_storage::CustodyRecord`, metadata keys `custodied_group_count` and `custody_since_slot` | Each start records how many groups it holds, just before its chain actor spawns, so a start that fails earlier records nothing, and the chain actor records again when it grows the set. A start that holds more than the previous one records the slot after the highest block the directory holds (the head's or a side branch's, whose blocks carry only the old set's columns), and `Status` v2 reports the later of that and the anchor as `earliest_available_slot`, until the [backfill](#column-backfill) has fetched the new groups' older columns. A directory with no record is taken as holding its set from the anchor |
 
-Known gaps:
+### Growing the custody set
 
-- **The custody set is fixed for the life of the process.** The gossip
-  subscriptions (`BeaconWire::custody_columns`), the chain actor's
-  availability check and envelope gate, the engine's `forkchoiceUpdatedV4`
-  custody columns and the Beacon API's `CustodyColumns` each hold a copy made
-  at startup, so a requirement past the startup sampling size takes a restart.
-  Advertising and custodying therefore never disagree: the runtime raise stays
-  inside the held set.
+1. The p2p actor computes the larger set from the node id and hands it to the
+   chain actor (`P2PToBlockChain::grow_custody`), again every slot until it is
+   answered.
+2. The chain actor, the only importer of blocks, picks the first slot whose
+   blocks need the whole set: the next one, or the one after the highest stored
+   block if that is later. It writes the custody record and answers
+   (`BlockChainToP2P::custody_grown`). `CustodySet::at` gives the columns a
+   block needs by its slot, for the import, the payload envelope and the Beacon
+   API's `payload_attestation_data`. The execution client is told the new set
+   from the next `forkchoiceUpdatedV4` on.
+3. The p2p actor then, in one step, joins the new columns' subnets under every
+   digest it holds, advertises the count, starts dialing for custodians of the
+   new columns, sends every connected peer its new `Status`, and restarts the
+   [column backfill](#column-backfill).
+
+The current slot's block stays on the old set, since its columns were sent
+before this node joined their subnets. From the next slot on, a block whose new
+columns the fresh meshes do not deliver is held out of fork choice while they
+are asked for by root, again every slot. So a large growth on a node with few
+custodians of the new columns among its peers can hold blocks, and leave the
+validators that caused it voting on an old head, until it finds some.
+
+`Status` v2 reports the slot picked in step 2 as `earliest_available_slot`.
+`DataColumnSidecarsByRange` still answers below it with the columns held. Once a block above that slot is
+finalized the backfill fetches the new columns of the older blocks, never those
+already held, and the slot comes down with each batch. A restart at any point
+goes on from the custody record.
+
+A batch already asked for when the set grows is recorded for the old set, then
+planned again: what it says of the old columns is no claim about the new ones.
 
 ## Metrics
 

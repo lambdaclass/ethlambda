@@ -275,8 +275,8 @@ pub fn every_topic(
 pub struct BeaconTopics {
     pub fork_digest: ForkDigest,
     /// Parallel to [`SUBSCRIBED_TOPIC_KINDS`], then `column_topics`'s values in
-    /// ascending subnet order. Derived from `column_topics` rather than built
-    /// alongside it, so the two cannot disagree about how many column topics
+    /// ascending subnet order, except that [`Self::add_columns`] appends.
+    /// Derived from `column_topics` rather than built alongside it, so the two cannot disagree about how many column topics
     /// there are: pushing one entry per `column_subnets` element here, while a
     /// map dedupes the same input, is exactly how the two would drift the
     /// moment a caller ever passed a repeated subnet id.
@@ -335,6 +335,21 @@ impl BeaconTopics {
                 unreachable!("a beacon topic's fork is never Lean: it is absent from ForkName::ALL")
             }
         }
+    }
+
+    /// Add the column topics of `column_subnets` not held yet, and return
+    /// them for the caller to subscribe to.
+    pub fn add_columns(&mut self, column_subnets: &[u64]) -> Vec<IdentTopic> {
+        let mut added = Vec::new();
+        for &subnet_id in column_subnets {
+            self.column_topics.entry(subnet_id).or_insert_with(|| {
+                let topic = IdentTopic::new(data_column_topic_name(self.fork_digest, subnet_id));
+                added.push(topic.clone());
+                topic
+            });
+        }
+        self.topics.extend(added.iter().cloned());
+        added
     }
 
     pub fn new(

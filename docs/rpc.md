@@ -108,9 +108,9 @@ one the node does not check:
   ([Validator custody](./beacon_wire.md#validator-custody)), and that record
   never falls, as fulu's validator custody has it, so a caller naming
   validators the node does not run raises its custody, and the bandwidth and
-  storage that go with it, for good: the advertised count at once, within the
-  groups it already holds, and the rest from the next start. Only a new data
-  directory forgets it. The named indices are kept in memory for two epochs
+  storage that go with it, for good and with no restart: one request naming
+  4,096 ETH of validators makes the node a supernode. Only a new data directory
+  forgets it. The named indices are kept in memory for two epochs
   past their last mention, however many a caller names.
 - **When the node builds a block.** Every
   `GET /eth/v3/validator/blocks/{slot}` and

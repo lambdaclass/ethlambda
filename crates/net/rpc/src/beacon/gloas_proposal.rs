@@ -73,7 +73,7 @@ use ethlambda_blockchain::{
 use ethlambda_engine::{
     CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
 };
-use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
+use ethlambda_network_api::{CustodyController, GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
         Operations, empty_sync_aggregate, pack_operations, verified_sync_aggregate,
@@ -148,7 +148,6 @@ use crate::beacon::{
 use crate::shared::content::{Encoding, with_consensus_version};
 // The node's custody set as the Beacon API's handles carry it, renamed so it
 // cannot be confused with the engine's bitfield of the same name.
-use crate::CustodyColumns as NodeCustodyColumns;
 
 /// How long `publishExecutionPayloadEnvelope` waits for a block this node has
 /// not imported yet.
@@ -442,7 +441,7 @@ async fn post_produce_block(
     Extension(market): Extension<SharedBuilderMarket>,
     Extension(sync_pool): Extension<SharedSyncCommitteePool>,
     Extension(fee_recipients): Extension<FeeRecipients>,
-    Extension(custody): Extension<NodeCustodyColumns>,
+    Extension(custody): Extension<CustodyController>,
     Extension(cache): Extension<PayloadCache>,
     Extension(OwnVersion(own_version)): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
@@ -788,7 +787,7 @@ async fn produce(
     ptc_pool: &SharedPayloadAttestationPool,
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
-    custody: &NodeCustodyColumns,
+    custody: &CustodyController,
     ahead: Option<&PreparedPayloads>,
     own_version: &ClientVersionV1,
     slot: Slot,
@@ -1321,7 +1320,7 @@ async fn build_local(
     store: &Store,
     engine: &EngineClient,
     fee_recipient: (ExecutionAddress, FeeRecipientSource),
-    custody: &NodeCustodyColumns,
+    custody: &CustodyController,
     prepared: &Prepared,
     ahead: Option<&PreparedPayloads>,
     slot: Slot,
@@ -1395,7 +1394,7 @@ async fn build_payload(
     store: &Store,
     engine: &EngineClient,
     fee_recipient: (ExecutionAddress, FeeRecipientSource),
-    custody: &NodeCustodyColumns,
+    custody: &CustodyController,
     prepared: &Prepared,
     ahead: Option<&PreparedPayloads>,
 ) -> Result<BuiltGloasPayload, ApiError> {
@@ -1416,7 +1415,7 @@ async fn build_payload(
             }
         }
     }
-    let custody_columns = CustodyColumns::from_indices(custody.0.iter().copied());
+    let custody_columns = CustodyColumns::from_indices(custody.get().newest().iter().copied());
     let (status, payload_id) = engine
         .forkchoice_updated_v4_with_attributes(&forkchoice, &attributes, custody_columns)
         .await
@@ -2291,7 +2290,7 @@ mod tests {
             .layer(Extension(SharedPayloadAttestationPool::default()))
             .layer(Extension(SharedBuilderMarket::default()))
             .layer(Extension(FeeRecipients::default()))
-            .layer(Extension(NodeCustodyColumns::default()))
+            .layer(Extension(CustodyController::default()))
             .layer(Extension(OwnVersion(Arc::new(ClientVersionV1 {
                 code: "LA".to_string(),
                 name: "ethlambda".to_string(),

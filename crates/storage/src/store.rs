@@ -8324,8 +8324,8 @@ impl Store {
     /// pay a second SSZ pass on the hot gossip path for nothing.
     ///
     /// No earliest-slot bookkeeping rides along. The floor the by-range handler
-    /// refuses below is where this directory's chain begins, raised by the
-    /// custody record and by retention pruning
+    /// refuses below is where this directory's chain begins, raised by
+    /// retention pruning
     /// ([`Self::data_columns_pruned_below`]); deriving it from the sidecars
     /// actually written would make a hot-path read-decide-write span out of a
     /// value that only moves at startup and at finality.
@@ -9091,9 +9091,9 @@ impl Store {
     /// ([`Self::prune_data_columns_before`]); zero before the first prune.
     ///
     /// Part of the floor `DataColumnSidecarsByRange` refuses below, beside
-    /// where the chain begins and where the custody set became complete.
-    /// `Status` advertises that floor only while it is inside the column
-    /// retention window (see the p2p crate's `earliest_available_slot`).
+    /// where the chain begins, and of the one `Status` advertises, only while
+    /// that is inside the column retention window (see the p2p crate's
+    /// `earliest_available_slot`).
     ///
     /// Read on the network's request path and in the chain actor, so a failed
     /// read or a row that is not an SSZ `u64` is an error, never a panic.

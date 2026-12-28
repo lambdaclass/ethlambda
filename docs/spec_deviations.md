@@ -946,7 +946,7 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   received over the network, sending it to its topic mesh when subscribed to
   the column's subnet.
 - **ethlambda:** only a node whose custody set is every column
-  (`custody_columns.len() == NUMBER_OF_COLUMNS`: `--supernode`, a
+  (`custody.newest().len() == NUMBER_OF_COLUMNS`: `--supernode`, a
   `--custody-group-count` of `NUMBER_OF_CUSTODY_GROUPS`, or validators that
   raised it there) reconstructs (`crates/blockchain/src/beacon_reconstruction.rs`).
   A node custodying 64 to 127 columns never does, though it may hold half of a
@@ -959,6 +959,21 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **Consequence:** on a network short of supernodes, a column whose every
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
+
+## A column range answer may leave out columns not backfilled yet
+
+- **The specification:** fulu `p2p-interface.md`,
+  "DataColumnSidecarsByRange": a server MUST include all sidecars of each block
+  it includes any of, and one unable to reply within the retention window SHOULD
+  answer `ResourceUnavailable`.
+- **ethlambda:** after the custody set grows, or while a checkpoint-synced node
+  backfills, a request for slots whose columns are not all here yet is answered
+  with those that are. It is refused only below the earliest block held or what
+  retention has pruned (`beacon::handler::column_serving_floor`).
+- **Why:** refusing would withhold the columns the node does hold from a peer
+  that asks for just those.
+- **Consequence:** a peer that asks below the `earliest_available_slot` it was
+  sent may get a short or empty answer with no error.
 
 ## Range answers with something left out are taken
 

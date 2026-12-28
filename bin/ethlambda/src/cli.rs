@@ -347,9 +347,10 @@ pub(crate) struct MainnetOptions {
     /// custody set.
     ///
     /// A floor rather than the whole answer: with validators attached, fulu's
-    /// validator custody can require more. The node records the highest count
-    /// its validators have required in the data directory and starts at the
-    /// larger of that and this flag (see `beacon::startup_custody`).
+    /// validator custody can require more, and the running node then takes on
+    /// the groups it lacks. It records the highest count its validators have
+    /// required in the data directory and starts at the larger of that and
+    /// this flag (see `beacon::startup_custody`).
     ///
     /// Raising it makes this node useful to more peers and costs it storage and
     /// bandwidth in proportion: a node at `NUMBER_OF_CUSTODY_GROUPS` is a

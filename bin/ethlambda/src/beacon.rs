@@ -144,7 +144,8 @@ impl StartupCustody {
     /// What the data directory records about this start's custody set: the
     /// groups it holds (the sampling size, not the advertised count) and
     /// since when. The next start compares against it to tell whether its
-    /// set grew.
+    /// set grew. The chain actor writes it again when the set grows while the
+    /// node runs.
     ///
     /// Written by `run_node` only once the start can no longer fail before the
     /// chain actor imports a block, not by [`startup_custody`]: a start that
@@ -165,8 +166,8 @@ impl StartupCustody {
 ///
 /// The count is the larger of the flag and the highest count the attached
 /// validators have ever required (fulu `validator.md`, "Validator custody"),
-/// which the p2p layer records once an epoch and this applies: a requirement
-/// past what a running node holds waits for the next start. The recorded
+/// which the p2p layer records once an epoch and the running node grows to:
+/// this brings the next start back to it. The recorded
 /// requirement is the validators' alone, so the flag stays the operator's own
 /// floor, lowered or raised freely above it.
 ///
