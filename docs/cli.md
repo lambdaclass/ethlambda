@@ -2181,8 +2181,8 @@ is cheap to poll.
   optimistic, and is at most two slots old. One usable node is enough: a client
   with some nodes down and one usable is `healthy`, with the counts in the
   body.
-- **`validators`**: the keys loaded, and those the last duty refresh resolved to
-  an index. Reported, never failing: a key waiting for activation has no index
+- **`validators`**: the keys loaded, BLS and leanXMSS, and those the last duty
+  refresh resolved to an index (from the PQ fork, the leanXMSS keys alone). Reported, never failing: a key waiting for activation has no index
   yet, and a client started with no keys, to wait for a keymanager import, is
   idle on purpose. A key doppelganger protection still withholds counts as
   loaded.

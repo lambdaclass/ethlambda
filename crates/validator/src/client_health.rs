@@ -18,7 +18,9 @@
 //!   out of the `configured` ones. One usable node passes. A probe older than
 //!   that means the probe task stopped, which leaves nothing to vouch for the
 //!   node.
-//! - **`validators`**: `loaded` and `resolved`, reported and never failing. A
+//! - **`validators`**: `loaded` and `resolved`, reported and never failing.
+//!   `loaded` counts the BLS and the leanXMSS keys; `resolved` those of the
+//!   last refresh, which from the PQ fork is the leanXMSS keys' alone. A
 //!   key waiting for activation has no index, and a client started with no
 //!   keys to wait for a keymanager import is idle on purpose; neither is
 //!   fixed by restarting it or taking it out of rotation. A key doppelganger
@@ -91,6 +93,9 @@ pub struct ClientHealth {
     /// How many beacon nodes were configured, known before any is reached.
     configured: usize,
     store: Arc<RwLock<ValidatorStore>>,
+    /// The leanXMSS keys, which are not in `store` and never change while the
+    /// client runs.
+    pq_keys: u64,
     /// The last count read from `store`, answered while a writer holds it.
     loaded: AtomicU64,
     /// Validators the last successful refresh resolved to an index.
@@ -122,12 +127,19 @@ impl ClientHealth {
         Self {
             configured,
             store,
+            pq_keys: 0,
             loaded: AtomicU64::new(loaded),
             resolved: AtomicU64::new(0),
             started: AtomicBool::new(false),
             covered_through: AtomicU64::new(NOT_REFRESHED),
             attached: OnceLock::new(),
         }
+    }
+
+    /// Count `pq_keys` leanXMSS keys as loaded, beside the store's.
+    pub fn with_pq_keys(mut self, pq_keys: usize) -> Self {
+        self.pq_keys = pq_keys as u64;
+        self
     }
 
     /// Read the beacon nodes' probes from `nodes`, judging a probe stale past
@@ -210,17 +222,18 @@ impl ClientHealth {
         }
     }
 
-    /// How many keys the store holds, or the last count read while a writer
-    /// holds it.
+    /// How many keys are loaded: the leanXMSS ones, and those the store holds,
+    /// or the last count read while a writer holds it.
     fn loaded(&self) -> u64 {
-        match self.store.try_read() {
+        let stored = match self.store.try_read() {
             Ok(store) => {
                 let loaded = store.len() as u64;
                 self.loaded.store(loaded, Ordering::Relaxed);
                 loaded
             }
             Err(_) => self.loaded.load(Ordering::Relaxed),
-        }
+        };
+        stored + self.pq_keys
     }
 }
 
@@ -642,6 +655,13 @@ mod tests {
         assert_eq!(health.report().checks.validators.loaded, 2);
         drop(writer);
         assert_eq!(health.report().checks.validators.loaded, 3);
+    }
+
+    /// The leanXMSS keys are loaded too, though the store does not hold them.
+    #[test]
+    fn leanxmss_keys_count_as_loaded() {
+        let health = ClientHealth::new(1, store_of(2)).with_pq_keys(3);
+        assert_eq!(health.report().checks.validators.loaded, 5);
     }
 
     /// A failed slashing-protection write turns the client unhealthy, and a

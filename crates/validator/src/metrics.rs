@@ -795,6 +795,30 @@ pub fn inc_duty_trigger(duty: Duty, fired: Fired) {
         .inc();
 }
 
+/// Counts a duty that did not end well, however it stopped: runs `count` when
+/// dropped, unless [`Self::disarm`]ed first. For a duty whose future the slot's
+/// end drops mid-await, which leaves no code after it to count the loss.
+pub(crate) struct CountOnDrop(Option<fn()>);
+
+impl CountOnDrop {
+    pub(crate) fn new(count: fn()) -> Self {
+        Self(Some(count))
+    }
+
+    /// The duty ended with nothing to count.
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CountOnDrop {
+    fn drop(&mut self) {
+        if let Some(count) = self.0 {
+            count();
+        }
+    }
+}
+
 /// One event stream counted as open, for as long as this is held.
 ///
 /// A guard rather than an increment and a decrement: a reader aborted while

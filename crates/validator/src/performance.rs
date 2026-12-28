@@ -451,7 +451,7 @@ impl Performance {
     /// What `validator` (or `other`, for `None`) has counted in `epoch` so
     /// far, while the epoch is open.
     #[cfg(test)]
-    fn tally(&self, epoch: Epoch, validator: Option<ValidatorIndex>) -> Option<Tally> {
+    pub(crate) fn tally(&self, epoch: Epoch, validator: Option<ValidatorIndex>) -> Option<Tally> {
         let epochs = lock(&self.epochs);
         let open = epochs.open.get(&epoch)?;
         match validator {
@@ -534,6 +534,15 @@ impl Batch {
             duty,
             slot,
             pending,
+        }
+    }
+
+    /// The slot's duties turned out to be these `validators`' rather than
+    /// those the batch was created with: a reorg replaced the schedule while
+    /// the slot's data was being fetched.
+    pub(crate) fn replace(&mut self, validators: impl IntoIterator<Item = ValidatorIndex>) {
+        if self.performance.is_some() {
+            self.pending = validators.into_iter().collect();
         }
     }
 

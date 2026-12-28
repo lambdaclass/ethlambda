@@ -984,9 +984,20 @@ zero from the moment the process is up. That matters for alerting: a rule on
 "attestations stopped" cannot fire against a series that does not exist yet,
 and absent is not the same as zero.
 
+leanXMSS keys count in the same series as BLS keys, from the PQ fork on. Some
+series then stop moving, since PQ has no such duty: aggregates, the sync
+committee's, builder registrations and blinded blocks. Three read slightly
+differently at PQ:
+
+- `validators_resolved` and `duties_held` cover the leanXMSS keys alone.
+- `signing_duration_seconds` and `signing_failures_total` also take in blocks,
+  envelopes and proposer preferences.
+- `proposer_preferences_duty_fetch_failures_total` counts the duty refresh's
+  proposer-duty fetches, which are the ones preferences are signed from.
+
 | Metric | Type | Description |
 |---|---|---|
-| `ethlambda_validator_validators_loaded` | Gauge | Validator keys this client holds, local and remote, the count `/health` reports as `validators.loaded`. Set at startup and again on every scrape, so keys imported or deleted through the keymanager API show up |
+| `ethlambda_validator_validators_loaded` | Gauge | Validator keys this client holds, BLS and leanXMSS, local and remote, the count `/health` reports as `validators.loaded`. Set at startup and again on every scrape, so keys imported or deleted through the keymanager API show up |
 | `ethlambda_validator_validators_resolved` | Gauge | Loaded keys that have an index on chain, out of `validators_loaded`. A persistent gap means validators are deposited but not yet activated |
 | `ethlambda_validator_validators_slashed` | Gauge | Loaded keys the chain reports slashed (their `validator.slashed`), as of the last epoch refresh. Should read zero forever: a slashed key gets no more proposer, attester or aggregation duties, and its setup is likely to put the other keys at risk. See [Slashed validators](./cli.md#slashed-validators) |
 | `ethlambda_validator_duties_held` | Gauge | Attester duties currently scheduled |

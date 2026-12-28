@@ -471,10 +471,10 @@ where
     let store = Arc::new(RwLock::new(store));
     // What `/health` reports. The nodes and the record are attached once
     // they exist; until the first refresh it answers `starting`.
-    let health = Arc::new(client_health::ClientHealth::new(
-        config.beacon_nodes.len(),
-        store.clone(),
-    ));
+    let health = Arc::new(
+        client_health::ClientHealth::new(config.beacon_nodes.len(), store.clone())
+            .with_pq_keys(pq_keys.len()),
+    );
 
     // Bound before any beacon-node network call, deliberately: a validator
     // that cannot reach its beacon node waits for one at startup, for as long
@@ -703,7 +703,7 @@ where
     .with_clock(clock.clone())
     .with_preferences(preferences.clone())
     .with_tasks(tasks.clone())
-    .with_performance(performance);
+    .with_performance(performance.clone());
     // The proposer preparations' per-slot re-send. The epoch's own send is
     // `refresh_epoch`'s.
     let preparations = Arc::new(Preparations::new(beacon_node.clone(), settings.clone()));
@@ -724,7 +724,11 @@ where
             protection.clone(),
             settings.clone(),
         );
-        let service = service.with_triggers(triggers.clone());
+        let service = service
+            .with_triggers(triggers.clone())
+            .with_performance(performance)
+            .with_health(health.clone())
+            .with_clock(clock.clone());
         Arc::new(service.with_bid_policy(pq::BidPolicy {
             boost_factor: config.gloas_boost_factor,
             min_bid: config.builder_min_bid,
