@@ -1,0 +1,18 @@
+# Planted bug: `node` reads every --bootnodes entry as a file, so a record on the command line stops startup.
+# Invariant: CFG-003
+# Expect: tests::lean_bootnodes_takes_enrs_multiaddrs_and_files
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -1290,8 +1290,9 @@ fn lean_bootnodes(cli_entries: &[String], discovery_ip: IpAddr) -> eyre::Result<
+     let mut bootnodes = Vec::new();
+     for entry in bootnode_flag_entries(cli_entries)? {
+         match parse_bootnode(entry, discovery_ip) {
+-            Ok(bootnode) => bootnodes.push(bootnode),
+-            Err(reason) => {
++            Ok(bootnode) if false => bootnodes.push(bootnode),
++            reason => {
++                let reason = reason.err().unwrap_or_default();
+                 let enrs = read_bootnode_strings(Path::new(entry)).wrap_err_with(|| {
+                     format!("--bootnodes entry \"{entry}\" is neither a bootnode ({reason}) nor a readable file")
+                 })?;

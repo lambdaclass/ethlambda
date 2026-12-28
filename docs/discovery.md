@@ -529,9 +529,9 @@ mainnet bootnode list is close to the mirror image, `udp` and no `quic`, and a
 discv5 seed only: four of the seventeen carry one. A record missing an `ip` or
 a `secp256k1` key is dropped regardless of its transports.
 
-Dropped means skipped with a warning for an entry in `node`'s `--bootnodes`
-file or in a network's own list, built-in or loaded. An entry given to
-`beacon`'s `--bootnodes` is held to a stricter rule: one that does not parse,
+Dropped means skipped with a warning for an entry in a file `node`'s
+`--bootnodes` names or in a network's own list, built-in or loaded. An entry
+given to `--bootnodes` itself is held to a stricter rule: one that does not parse,
 or would be dropped here, is a startup error naming it, since the operator
 typed it to reach that peer (see
 [the CLI reference](./cli.md#bootnodes-on-beacon)).
@@ -549,7 +549,7 @@ address otherwise.
 
 ### Multiaddrs
 
-`beacon`'s `--bootnodes` also takes multiaddrs, `/ip4/<ip>` or `/ip6/<ip>`
+`--bootnodes` also takes multiaddrs, `/ip4/<ip>` or `/ip6/<ip>`
 followed by one transport and `/p2p/<peer-id>`. A multiaddr names a single
 transport, so it fills exactly one of the three entries above, the IP and the
 key coming from the address and the peer id:
@@ -595,7 +595,7 @@ The form follows Lighthouse's `--boot-nodes`, with four deliberate departures:
 Everything under [Which peers get dialed](#which-peers-get-dialed) applies to
 *discovered* peers. A static bootnode reaches the swarm by a different path:
 `parse_enr` reads `ip`, `secp256k1` and the three port entries and never looks at
-`eth2`, so a bootnode list is dialed as given: `node`'s `--bootnodes` file, or
+`eth2`, so a bootnode list is dialed as given: `node`'s `--bootnodes`, or
 on `beacon` the network's own list plus any `--bootnodes` entries, whose
 multiaddrs carry no `eth2` to look at in the first place. Now that a `tcp`-only
 record is dialable, a beacon-chain ENR is a valid static target, and the noise+yamux

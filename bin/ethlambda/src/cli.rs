@@ -75,8 +75,8 @@ impl clap::builder::TypedValueParser for ClickHouseUrlParser {
 /// which is what lets one declaration serve both: each sub-command decides what
 /// an absent value means, and says so on the field below.
 ///
-/// `--bootnodes` is not here: it names a file on `node` and is a list on
-/// `beacon`, so each chain declares its own ([`LeanOptions::bootnodes`],
+/// `--bootnodes` is not here: `node` also takes files in its list and `beacon`
+/// refuses them, so each chain declares its own ([`LeanOptions::bootnodes`],
 /// [`MainnetOptions::bootnodes`]).
 ///
 /// The `--discovery.*` tuning flags are here too, in one [`DiscoveryConfig`],
@@ -593,13 +593,24 @@ pub(crate) struct LeanOptions {
     /// The node ID to look up in annotated_validators.yaml (e.g., "ethlambda_0")
     #[arg(long)]
     pub(crate) node_id: String,
-    /// Path to a bootnode list: ENRs, one per YAML entry.
+    /// Bootnodes, comma-separated; the flag may be repeated. Each entry is an
+    /// ENR (with or without `enr:`), a
+    /// `/ip4|ip6/<ip>/<transport>/p2p/<peer-id>` multiaddr, or the path of a
+    /// file listing ENRs, one per YAML entry.
     ///
     /// Optional. A lean network has no built-in list, so without it the node
     /// starts with no bootnodes and reaches peers only through discv5, if
     /// that is enabled, or by being dialed.
-    #[arg(long)]
-    pub(crate) bootnodes: Option<PathBuf>,
+    //
+    // `allow_hyphen_values` for the reason `beacon`'s flag has it
+    // ([`MainnetOptions::bootnodes`]).
+    #[arg(
+        long,
+        value_name = "ENR/MULTIADDR LIST OR FILE",
+        value_delimiter = ',',
+        allow_hyphen_values = true
+    )]
+    pub(crate) bootnodes: Vec<String>,
     /// Whether this node acts as a committee aggregator.
     ///
     /// Seeds the initial value of the live aggregator flag shared by the
@@ -1137,7 +1148,7 @@ mod tests {
     fn the_shared_flags_are_optional_on_both_sub_commands() {
         let node = parse_node(without(&without(&base_args(), "--node-key"), "--bootnodes"));
         assert_eq!(node.common.node_key, None);
-        assert_eq!(node.lean.bootnodes, None);
+        assert!(node.lean.bootnodes.is_empty());
         assert!(node.common.checkpoint_sync_url.is_empty());
 
         let beacon = parse_beacon(vec!["ethlambda", "beacon"]);

@@ -80,9 +80,9 @@ carries none and each chain resolves an absent value itself:
 | `--checkpoint-sync-url` | start from a resumable DB, else from genesis | start from a resumable DB, else anchor at the resolved network's own genesis (loaded network only), else abort |
 
 `--bootnodes` is taken by both too, but not with one meaning, so it is listed
-under each sub-command instead: on `node` it names a file of ENRs, and on
-`beacon` it is a list of ENRs and multiaddrs added to the network's own
-bootnodes.
+under each sub-command instead. Both take a list of ENRs and multiaddrs; on
+`node` an entry can also be a file of ENRs, and on `beacon` the list is added to
+the network's own bootnodes.
 
 Whether discv5 runs is not a common flag. `beacon` always runs it, since
 published mainnet bootnode ENRs carry no `quic` entry and so are not statically
@@ -106,7 +106,7 @@ On top of the common flags above.
 | `--hash-sig-keys-dir` | required | Directory of per-validator XMSS keys |
 | `--node-id` | required | The key in `annotated_validators.yaml` naming this node, e.g. `ethlambda_0` |
 | `--is-aggregator` | `false` | Seed the runtime aggregator flag |
-| `--bootnodes` | none, warned about | Path to a bootnode ENR file: one `enr:...` per line, as a YAML block sequence, a YAML flow sequence, or a plain list (`#` comments and leading `- ` are both tolerated). An unusable entry is skipped with a warning. Without the flag the node starts with no bootnodes, since a lean network has no built-in list, and reaches peers only via discv5 (with `--discovery.enable`) or by being dialed |
+| `--bootnodes` | none, warned about | Bootnodes, comma-separated, and the flag may be repeated. An entry is an ENR or multiaddr, as on [`beacon`](#bootnodes-on-beacon), or the path of a file of ENRs: one `enr:...` per line, as a YAML block sequence, a YAML flow sequence, or a plain list (`#` comments and leading `- ` are both tolerated). An entry that is neither a bootnode nor a readable file is a startup error; an unusable ENR inside a file is skipped with a warning. A path with a comma in it is split like any other list. Without the flag the node starts with no bootnodes, since a lean network has no built-in list, and reaches peers only via discv5 (with `--discovery.enable`) or by being dialed |
 | `--discovery.enable` | `false` | Run discv5 peer discovery; off, the node peers from `--bootnodes` alone. See [Peer discovery](./discovery.md) |
 | `--aggregate-subnet-ids` | this node's subnets | Subnets to aggregate on; requires `--is-aggregator` |
 | `--attestation-committee-count` | from `validator-config.yaml`, else `1` | Committees per slot |
@@ -424,7 +424,7 @@ reach that peer, and skipping it would leave the node running on a list it was
 not given. The network's own list keeps the old rule, a bad entry there being
 skipped with a warning, as `node` skips one in its file.
 
-**A file path is no longer accepted.** Startup fails on one, with a hint that
+**A file path is no longer accepted on `beacon`.** Startup fails on one, with a hint that
 `--bootnodes` now takes a list; so does a missing path ending in `.yaml`,
 `.yml` or `.txt`. A launch script that passed `beacon` a bootnode file must
 pass the records it lists joined with commas instead (without a YAML list's
@@ -459,7 +459,7 @@ does what is not chain-specific, branches once, and shares the shutdown:
 | raise `RLIMIT_NOFILE` | shared | shared |
 | `HIVE_LEAN_TEST_DRIVER` early return | yes | no: those endpoints are lean's |
 | resolve `--network` into a `NetworkSource` | n/a: lean has no `--network` | classify the value (built-in name vs. directory); parse the `config.yaml` (embedded, or the directory's), select the preset its `PRESET_BASE` names, and check the constant-backed keys against their constants; for a directory, then decode `genesis.ssz` |
-| read `--bootnodes` | a file of ENRs; absent means no bootnodes, warned about | a comma-separated list of ENRs and multiaddrs, added to the resolved network's own list; a bad entry is a startup error (see [Bootnodes on `beacon`](#bootnodes-on-beacon)) |
+| read `--bootnodes` | a comma-separated list of ENRs, multiaddrs and files of ENRs; absent means no bootnodes, warned about | a comma-separated list of ENRs and multiaddrs, added to the resolved network's own list; a bad entry is a startup error (see [Bootnodes on `beacon`](#bootnodes-on-beacon)) |
 | build the aggregator, sync-status and event handles | shared | shared |
 | open `--data-dir`'s RocksDB backend | shared | shared |
 | resolve `--node-key`, else load `<data-dir>/node.key`, generating it on first start (after the open, so RocksDB's lock covers the write) | shared | shared |

@@ -437,7 +437,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
 
     let p2p_socket = SocketAddr::new(IpAddr::from([0, 0, 0, 0]), common.gossipsub_port);
     // Discovery binds the swarm's address. Named once because two readers must
-    // agree on it: the discv5 socket below, and `beacon`'s bootnode parser,
+    // agree on it: the discv5 socket below, and the `--bootnodes` parser,
     // which refuses an entry a socket bound here could never reach.
     let discovery_ip = p2p_socket.ip();
 
@@ -445,12 +445,13 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     // and discv5 below. The network comes first: `beacon`'s `--bootnodes`
     // entries are added to its own list, and loading a directory decodes a
     // multi-megabyte genesis state, so it must not run twice for one process.
-    // `--bootnodes` means a different thing on each chain: a file of ENRs on
-    // `node`, a list added to the network's own on `beacon`. `network` is
+    // `--bootnodes` means a different thing on each chain: the whole list on
+    // `node`, files allowed, and additions to the network's own on `beacon`.
+    // `network` is
     // matched by reference so it is still available, below, to be matched by
     // value into `ChainSetup`.
     let (network_source, bootnodes) = match &network {
-        Network::Lean(lean) => (None, lean_bootnodes(lean.bootnodes.as_deref())?),
+        Network::Lean(lean) => (None, lean_bootnodes(&lean.bootnodes, discovery_ip)?),
         Network::Mainnet { mainnet, .. } => {
             // Resolving selects the preset. A preset value read above this
             // line would pass unnoticed on mainnet and fail on a minimal
@@ -1273,37 +1274,61 @@ async fn wait_for_shutdown(node: RunningNode) {
     info!("Shutdown complete");
 }
 
-/// `node`'s bootnodes: the ENRs in its `--bootnodes` file, if one was given.
+/// `node`'s bootnodes: its `--bootnodes` entries, each a bootnode or a file of
+/// ENRs.
 ///
-/// A lean network's ENRs are per-deployment, so there is no list to default to
-/// and an absent flag means this node reaches peers only through discv5, which
-/// a lean node runs only with `--discovery.enable`, or by being dialed. That
-/// case warns, and so does a file that yields no usable ENR, because a node
-/// that then finds nobody is islanded and otherwise looks healthy. A file that
-/// was named and cannot be read is an error, so a typo does not look like "no
-/// peers".
-fn lean_bootnodes(file: Option<&Path>) -> eyre::Result<Vec<Bootnode>> {
-    match file {
-        Some(path) => {
-            let bootnodes = parse_enrs(read_bootnode_strings(path)?);
-            // `parse_enrs` words its own warning for the list, since `beacon`
-            // adds to its result; here the file is the node's whole list.
-            if bootnodes.is_empty() {
-                warn!(
-                    file = %path.display(),
-                    "The --bootnodes file gave no usable bootnode: starting with no bootnodes."
-                );
+/// An entry is read as a file only when it does not parse as a bootnode, so no
+/// record is ever looked up on disk. One that is neither is an error, so a typo
+/// does not look like "no peers"; inside a file, [`parse_enrs`]' rule holds and
+/// a bad ENR is skipped with a warning.
+///
+/// A lean network's ENRs are per-deployment, so there is no list to default to.
+/// An empty result warns, because a node that then finds nobody is islanded and
+/// otherwise looks healthy: it reaches peers only through discv5, which a lean
+/// node runs only with `--discovery.enable`, or by being dialed.
+fn lean_bootnodes(cli_entries: &[String], discovery_ip: IpAddr) -> eyre::Result<Vec<Bootnode>> {
+    let mut bootnodes = Vec::new();
+    for entry in bootnode_flag_entries(cli_entries)? {
+        match parse_bootnode(entry, discovery_ip) {
+            Ok(bootnode) => bootnodes.push(bootnode),
+            Err(reason) => {
+                let enrs = read_bootnode_strings(Path::new(entry)).wrap_err_with(|| {
+                    format!("--bootnodes entry \"{entry}\" is neither a bootnode ({reason}) nor a readable file")
+                })?;
+                bootnodes.extend(parse_enrs(enrs));
             }
-            Ok(bootnodes)
-        }
-        None => {
-            warn!(
-                "No --bootnodes file supplied: starting with no bootnodes. This node can \
-                 only find peers via discv5 (--discovery.enable) or by being dialed."
-            );
-            Ok(Vec::new())
         }
     }
+    if bootnodes.is_empty() {
+        warn!(
+            "No --bootnodes entry gave a bootnode: starting with none. This node can \
+             only find peers via discv5 (--discovery.enable) or by being dialed."
+        );
+    }
+    Ok(bootnodes)
+}
+
+/// The entries of a `--bootnodes` list, trimmed, on either chain.
+///
+/// A blank one is skipped: `--bootnodes ""` and a trailing comma both leave
+/// one, and mean "nothing".
+fn bootnode_flag_entries(cli_entries: &[String]) -> eyre::Result<Vec<&str>> {
+    let entries: Vec<&str> = cli_entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    // `allow_hyphen_values` lets a value-less `--bootnodes` take the next
+    // flag as its value. No ENR starts with `--`, so this is that flag,
+    // not a bootnode. An ENR is an RLP list whose payload is over 55 bytes
+    // (the signature alone is 64) and at most 300, so its first byte is
+    // 0xf8 or 0xf9. In base64 that byte's top six bits (111110) make the
+    // first character `-`, and its low two bits (00 or 01) put the second
+    // character in A-Z or a-f, never `-`.
+    if let Some(flag) = entries.iter().find(|entry| entry.starts_with("--")) {
+        eyre::bail!("--bootnodes was given no value: it took the flag \"{flag}\" as its value");
+    }
+    Ok(entries)
 }
 
 /// `beacon`'s bootnodes: its `--bootnodes` entries, then the resolved
@@ -1330,25 +1355,7 @@ fn beacon_bootnodes(
     discovery_ip: IpAddr,
 ) -> eyre::Result<Vec<Bootnode>> {
     let mut bootnodes = Vec::new();
-    // A blank entry is skipped here, where `parse_bootnode` would refuse it:
-    // `--bootnodes ""` and a trailing comma both leave one, and mean
-    // "nothing".
-    for entry in cli_entries.iter().map(|entry| entry.trim()) {
-        if entry.is_empty() {
-            continue;
-        }
-        // `allow_hyphen_values` lets a value-less `--bootnodes` take the next
-        // flag as its value. No ENR starts with `--`, so this is that flag,
-        // not a bootnode. An ENR is an RLP list whose payload is over 55 bytes
-        // (the signature alone is 64) and at most 300, so its first byte is
-        // 0xf8 or 0xf9. In base64 that byte's top six bits (111110) make the
-        // first character `-`, and its low two bits (00 or 01) put the second
-        // character in A-Z or a-f, never `-`.
-        if entry.starts_with("--") {
-            eyre::bail!(
-                "--bootnodes was given no value: it took the flag \"{entry}\" as its value"
-            );
-        }
+    for entry in bootnode_flag_entries(cli_entries)? {
         let bootnode = parse_bootnode(entry, discovery_ip).map_err(|reason| {
             // `--bootnodes` named a file on `beacon` until it became a list,
             // and launch scripts still pass one. Checked only after a parse
@@ -1399,7 +1406,7 @@ fn beacon_bootnodes(
 
 /// Read a bootnode file into one ENR string per entry.
 ///
-/// Reads `node`'s `--bootnodes` file and a loaded network directory's
+/// Reads a file named in `node`'s `--bootnodes` and a loaded network directory's
 /// `bootstrap_nodes.yaml`/`.txt` (`network::dir`); each result goes to
 /// [`parse_enrs`], which skips an unusable record with a warning rather than
 /// failing startup, and warns again if that leaves the list empty. `beacon`'s
@@ -4243,13 +4250,50 @@ validators:
         // supplied and cannot be read is still a hard failure: the operator
         // named a file, so a typo must not look like "no peers".
         assert!(
-            lean_bootnodes(None)
+            lean_bootnodes(&[], IPV4_DISCOVERY)
                 .expect("no flag is not an error")
                 .is_empty()
         );
         let missing = std::env::temp_dir().join("ethlambda-test-enrs-does-not-exist.yaml");
         assert!(read_bootnode_strings(&missing).is_err());
-        assert!(lean_bootnodes(Some(&missing)).is_err());
+        let entry = missing.to_str().expect("utf-8 temp path").to_owned();
+        let refusal = lean_bootnodes(std::slice::from_ref(&entry), IPV4_DISCOVERY)
+            .expect_err("a named file must be there");
+        assert!(refusal.to_string().contains(&entry), "{refusal:#}");
+    }
+
+    /// `node` takes bootnodes on the command line, as `beacon` does, beside the
+    /// file its launchers pass, and keeps them in the order given.
+    #[test]
+    fn lean_bootnodes_takes_enrs_multiaddrs_and_files() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        std::fs::write(file.path(), format!("- {LOCALHOST_ENR}\n- enr:bad\n")).expect("writes");
+        let path = file.path().to_str().expect("utf-8 temp path");
+        let enr_peer = parse_bootnode(LOCALHOST_ENR, IPV4_DISCOVERY)
+            .unwrap()
+            .peer_id();
+        let other_peer = seeded_peer_id(1);
+        let multiaddr = format!("/ip4/203.0.113.7/tcp/9000/p2p/{other_peer}");
+        let resolved = |entries: &[&str]| {
+            let entries: Vec<String> = entries.iter().map(|entry| entry.to_string()).collect();
+            lean_bootnodes(&entries, IPV4_DISCOVERY).map(|bootnodes| peer_ids(&bootnodes))
+        };
+
+        assert_eq!(resolved(&[path]).unwrap(), [enr_peer]);
+        let prefixless = LOCALHOST_ENR.trim_start_matches("enr:");
+        assert_eq!(
+            resolved(&[&multiaddr, " ", prefixless, LOCALHOST_ENR]).unwrap(),
+            [other_peer, enr_peer, enr_peer]
+        );
+        assert_eq!(
+            resolved(&[&multiaddr, path]).unwrap(),
+            [other_peer, enr_peer]
+        );
+
+        for bad in ["enr:not-a-record", "--genesis"] {
+            let refusal = resolved(&[&multiaddr, bad]).expect_err("a bad entry is refused");
+            assert!(refusal.to_string().contains(bad), "{refusal:#}");
+        }
     }
 
     /// A real ENR (`ethlambda-p2p`'s `parse_enrs_extracts_ip_port_and_public_key`
@@ -4436,7 +4480,7 @@ validators:
             panic!("`node` must carry the lean network");
         };
         assert!(
-            lean_bootnodes(lean.bootnodes.as_deref())
+            lean_bootnodes(&lean.bootnodes, IPV4_DISCOVERY)
                 .unwrap()
                 .is_empty()
         );

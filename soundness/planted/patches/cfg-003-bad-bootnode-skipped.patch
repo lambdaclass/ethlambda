@@ -1,0 +1,17 @@
+# Planted bug: a mistyped `node` --bootnodes entry is skipped, leaving the node with no peers and no error.
+# Invariant: CFG-003
+# Expect: tests::lean_bootnodes_takes_enrs_multiaddrs_and_files
+diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
+--- a/bin/ethlambda/src/main.rs
++++ b/bin/ethlambda/src/main.rs
+@@ -1294,8 +1294,8 @@ fn lean_bootnodes(cli_entries: &[String], discovery_ip: IpAddr) -> eyre::Result<
+             Err(reason) => {
+                 let enrs = read_bootnode_strings(Path::new(entry)).wrap_err_with(|| {
+                     format!("--bootnodes entry \"{entry}\" is neither a bootnode ({reason}) nor a readable file")
+-                })?;
+-                bootnodes.extend(parse_enrs(enrs));
++                });
++                bootnodes.extend(parse_enrs(enrs.unwrap_or_default()));
+             }
+         }
+     }

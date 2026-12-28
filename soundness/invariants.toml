@@ -3682,3 +3682,30 @@ names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
 ]
+
+[[invariant]]
+id = "CFG-003"
+milestone = "S2"
+chain = "lean"
+status = "enforced"
+title = "Every `node --bootnodes` entry is used or refused"
+summary = """
+An entry is an ENR, a multiaddr or a file of ENRs. One that is none of them
+stops startup, so a typo never leaves the node running without the peer named.
+"""
+covers = [
+    "bin/ethlambda/src/main.rs",
+    "bin/ethlambda/src/cli.rs",
+]
+min_executed = 1
+planted_patches = [
+    "cfg-003-bad-bootnode-skipped.patch",
+    "cfg-003-typed-bootnodes-refused.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "tests::lean_bootnodes_takes_enrs_multiaddrs_and_files",
+]
