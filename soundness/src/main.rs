@@ -14,36 +14,64 @@
 //!   else; and unless every milestone with an enforced invariant is named.
 //! - `unsafe-scan`: the `unsafe` token count of every tracked Rust file that
 //!   has any, as `path <TAB> count`, to review a baseline change against.
+//! - `check-ethlib --ethlib-root <path> [--allow-commit-mismatch]`: a
+//!   source-level check of the EthLib references, not a Lean elaboration.
+//!   Fails unless `ethlib_manifest.toml` lists exactly the EthLib references
+//!   the registry makes, the checkout at `<path>` has `HEAD` at the manifest's
+//!   commit (`--allow-commit-mismatch` makes only that a warning), every
+//!   referenced file there is byte for byte its blob at that commit, every
+//!   reference names one declaration of its kind not marked private in that
+//!   text, and no referenced file holds a word by which Lean takes what its
+//!   kernel did not check (`sorry`, `axiom`, `native_decide`, ...;
+//!   `LEAN_FORBIDDEN_TOKENS`) outside its comments and strings. When the
+//!   manifest is malformed or disagrees with the registry, that is all it
+//!   reports: nothing in the checkout is read.
+//!
+//! Arguments are read as the operating system gives them, so a path that is
+//! not UTF-8 is still a path; a milestone has to be UTF-8.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ethlambda_soundness::{
-    PatchHeader, Registry, patch_files, repo_root, tracked_files, unsafe_counts,
+    ETHLIB_MANIFEST_PATH, EthlibManifest, EthlibRole, LEAN_FORBIDDEN_TOKENS, PatchHeader, Registry,
+    check_ethlib_checkout, ethlib_manifest_problems, patch_files, repo_root, tracked_files,
+    unsafe_counts,
 };
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let result = match args.first().and_then(|command| command.to_str()) {
         Some("plan") => plan(),
         Some("patches") => patches(),
         Some("check-roadmap") => match args.get(1) {
-            Some(path) => check_roadmap(path),
+            Some(path) => check_roadmap(Path::new(path)),
             None => Err("usage: soundness-registry check-roadmap <ROADMAP.md>".to_owned()),
         },
         Some("check-changelog") => match args.get(1..) {
-            Some([path, milestones @ ..]) if !milestones.is_empty() => {
-                check_changelog(path, milestones)
-            }
+            Some([path, milestones @ ..]) if !milestones.is_empty() => milestones
+                .iter()
+                .map(|milestone| {
+                    milestone
+                        .to_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("milestone {milestone:?} is not UTF-8"))
+                })
+                .collect::<Result<Vec<String>, String>>()
+                .and_then(|milestones| check_changelog(Path::new(path), &milestones)),
             _ => Err(
                 "usage: soundness-registry check-changelog <CHANGELOG.md> <milestone>..."
                     .to_owned(),
             ),
         },
         Some("unsafe-scan") => unsafe_scan(),
+        Some("check-ethlib") => check_ethlib(&args[1..]),
         _ => Err(
             "usage: soundness-registry plan | patches | check-roadmap <file> | \
-             check-changelog <file> <milestone>... | unsafe-scan"
+             check-changelog <file> <milestone>... | unsafe-scan | \
+             check-ethlib --ethlib-root <path> [--allow-commit-mismatch]"
                 .to_owned(),
         ),
     };
@@ -96,10 +124,12 @@ fn patches() -> Result<(), String> {
 /// invariant id in backticks:
 /// `` | `NET-001` | S0 | Shared | enforced | ... | ``, the columns being id,
 /// milestone, chain (`Beacon`, `Lean` or `Shared`) and status.
-fn check_roadmap(path: &str) -> Result<(), String> {
+fn check_roadmap(path: &Path) -> Result<(), String> {
     let root = repo_root()?;
     let registry = Registry::load(&root)?;
-    let text = std::fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let path = path.display();
     let mut rows: BTreeMap<String, RoadmapRow> = BTreeMap::new();
     for line in text.lines() {
         let cells: Vec<&str> = line.split('|').map(str::trim).collect();
@@ -175,10 +205,13 @@ fn check_roadmap(path: &str) -> Result<(), String> {
 /// [`check_changelog_table`] for each of `milestones`, which have to be all the
 /// ones with an enforced invariant: a milestone left out here would have its
 /// table drift unseen.
-fn check_changelog(path: &str, milestones: &[String]) -> Result<(), String> {
+fn check_changelog(path: &Path, milestones: &[String]) -> Result<(), String> {
     let root = repo_root()?;
     let registry = Registry::load(&root)?;
-    let text = std::fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let path = path.display().to_string();
+    let path = path.as_str();
     let mut problems = Vec::new();
     for milestone in milestones {
         match check_changelog_table(&registry, &text, path, milestone) {
@@ -295,5 +328,80 @@ fn unsafe_scan() -> Result<(), String> {
     for (path, count) in unsafe_counts(&root, &tracked)? {
         println!("{path}\t{count}");
     }
+    Ok(())
+}
+
+const CHECK_ETHLIB_USAGE: &str =
+    "usage: soundness-registry check-ethlib --ethlib-root <path> [--allow-commit-mismatch]";
+
+/// `check-ethlib`: the manifest against the registry, then every reference
+/// against the EthLib checkout at `--ethlib-root`. Every problem of a step is
+/// reported, not only the first, and a manifest with any problem stops the
+/// command before anything in the checkout is read.
+fn check_ethlib(args: &[OsString]) -> Result<(), String> {
+    let mut ethlib_root = None;
+    let mut allow_commit_mismatch = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--ethlib-root") => match args.next() {
+                Some(path) => ethlib_root = Some(PathBuf::from(path)),
+                None => return Err(CHECK_ETHLIB_USAGE.to_owned()),
+            },
+            Some("--allow-commit-mismatch") => allow_commit_mismatch = true,
+            _ => return Err(CHECK_ETHLIB_USAGE.to_owned()),
+        }
+    }
+    let Some(ethlib_root) = ethlib_root else {
+        return Err(CHECK_ETHLIB_USAGE.to_owned());
+    };
+    if ethlib_root.as_os_str() == OsStr::new("") {
+        return Err(CHECK_ETHLIB_USAGE.to_owned());
+    }
+    let root = repo_root()?;
+    let registry = Registry::load(&root)?;
+    let manifest = EthlibManifest::load(&root)?;
+    let problems = ethlib_manifest_problems(&registry, &manifest);
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    let checkout = check_ethlib_checkout(&ethlib_root, &manifest, allow_commit_mismatch);
+    if let Some(mismatch) = &checkout.commit_mismatch {
+        eprintln!("warning (--allow-commit-mismatch): {mismatch}");
+    }
+    if !checkout.problems.is_empty() {
+        return Err(checkout.problems.join("\n"));
+    }
+    let pinned = &manifest.ethlib_commit;
+    let head = match &checkout.commit_mismatch {
+        None => "at the pinned commit".to_owned(),
+        Some(_) => format!(
+            "at {}, NOT the pinned commit",
+            checkout.head.as_deref().unwrap_or("an unknown commit")
+        ),
+    };
+    let proofs = manifest
+        .references
+        .iter()
+        .filter(|entry| entry.role == EthlibRole::Proof)
+        .count();
+    let invariants: BTreeSet<&str> = manifest
+        .references
+        .iter()
+        .flat_map(|entry| entry.invariants.iter().map(String::as_str))
+        .collect();
+    println!(
+        "{ETHLIB_MANIFEST_PATH}: {} references ({} definitions, {proofs} theorems) of {} \
+         invariants checked in the source of {} files of {} ({head}), each byte for byte its \
+         blob at {pinned}: each names one declaration of its kind not marked private, and no \
+         file holds {} outside comments and strings, nor syntax the scan does not read as Lean \
+         does. A source-level check: Lean did not elaborate these files",
+        manifest.references.len(),
+        manifest.references.len() - proofs,
+        invariants.len(),
+        checkout.files,
+        ethlib_root.display(),
+        LEAN_FORBIDDEN_TOKENS.join(", "),
+    );
     Ok(())
 }

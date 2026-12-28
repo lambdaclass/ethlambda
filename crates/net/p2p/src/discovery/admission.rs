@@ -1364,6 +1364,90 @@ mod tests {
         }
     }
 
+    /// The fork-entry vectors `soundness/ethlib_vectors.txt` pins with
+    /// EthLib's `mayDisconnect`. Each vector's `ethlambda` is what this node's
+    /// admission filter decides about the peer's record by the epoch: it
+    /// refuses the record, or admits it with a fork recheck that is due by
+    /// then. That is the filter's decision only; this test does not show a
+    /// connected peer's transport being closed. `mayDisconnect` is a
+    /// permission, which this node may decline (a vector naming a
+    /// `refinement` the file defines, one that fits its inputs), but never
+    /// one it may take where EthLib does not give it.
+    #[test]
+    fn fork_entries_match_the_pinned_ethlib_vectors() {
+        use ethlambda_state_transition::beacon::ethlib_vectors::{hex_bytes, vectors};
+
+        let fork_id = |text: &str, line| {
+            let [digest, version, epoch] = text.split('/').collect::<Vec<_>>()[..] else {
+                panic!("line {line}: `{text}` is not digest/version/epoch");
+            };
+            EnrForkId {
+                fork_digest: hex_bytes(digest, line),
+                next_fork_version: hex_bytes(version, line),
+                next_fork_epoch: epoch.parse().expect("an epoch"),
+            }
+        };
+        let digest = |text: &str, line| (text != "none").then(|| hex_bytes::<4>(text, line));
+        for vector in vectors("may_disconnect") {
+            let line = vector.line;
+            let local = fork_id(vector.get("local"), line);
+            let remote = fork_id(vector.get("remote"), line);
+            let remote_next_digest = digest(vector.get("remote_nfd"), line);
+            let also_admitted = digest(vector.get("also_admitted"), line);
+            let policy = filter();
+            policy.set_fork_id(
+                local,
+                also_admitted.into_iter().collect(),
+                digest(vector.get("local_nfd"), line),
+            );
+            let record = record_with(|pairs| {
+                set_eth2(pairs, remote);
+                set_quic(pairs, 9001);
+                if let Some(next_digest) = remote_next_digest {
+                    pairs.set_extra(NFD_ENR_KEY, next_digest.to_vec());
+                }
+            });
+            let epoch = vector.u64("epoch");
+            let lets_go = policy
+                .dial_target(&record)
+                .is_none_or(|peer| peer.fork_recheck.is_some_and(|boundary| boundary <= epoch));
+            let ethlib = vector.bool("ethlib");
+            assert_eq!(lets_go, vector.bool("ethlambda"), "line {line}");
+            assert!(
+                !lets_go || ethlib,
+                "line {line}: this node lets go of a peer EthLib says to keep"
+            );
+            assert_eq!(
+                lets_go != ethlib,
+                vector.optional("refinement").is_some(),
+                "line {line}: a difference with EthLib, and only one, names its refinement"
+            );
+            // The reasons `ethlib_vectors.txt` defines, and the inputs each fits.
+            if let Some(refinement) = vector.optional("refinement") {
+                let fits = match refinement {
+                    "also_admitted" => {
+                        remote.fork_digest != local.fork_digest
+                            && also_admitted == Some(remote.fork_digest)
+                    }
+                    // One digest, next entries that differ (all that
+                    // makes mayDisconnect allow it), and no fork ahead.
+                    "no_fork_ahead" => {
+                        let local_next_digest = digest(vector.get("local_nfd"), line);
+                        local.fork_digest == remote.fork_digest
+                            && (local != remote || local_next_digest != remote_next_digest)
+                            && local.next_fork_epoch == FAR_FUTURE_EPOCH
+                            && remote.next_fork_epoch == FAR_FUTURE_EPOCH
+                    }
+                    other => panic!("line {line}: the file defines no `refinement={other}`"),
+                };
+                assert!(
+                    fits,
+                    "line {line}: `refinement={refinement}` does not fit the inputs"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_missing_quic_port_is_rejected() {
         // Discoverable, but not over the only transport we speak. The peer can
