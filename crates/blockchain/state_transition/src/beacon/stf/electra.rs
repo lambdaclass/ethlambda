@@ -783,18 +783,15 @@ pub fn process_attestation(
 
     let mut proposer_reward_numerator: Gwei = 0;
     let mut updates: Vec<(ValidatorIndex, ParticipationFlags)> = Vec::new();
-    // `is_valid_indexed_attestation` above refused any `attesting_indices` that
-    // is not strictly ascending, so the reader walks each leaf once rather than
-    // descending the tree for every attester.
-    let mut reader = participation.sorted_reader();
     for index in attesting_indices {
-        let current_flags = reader
-            .get(index as usize)
-            .copied()
-            .ok_or(Error::IndexOutOfBounds {
-                index: index as usize,
-                len: participation.len(),
-            })?;
+        let current_flags =
+            participation
+                .get(index as usize)
+                .copied()
+                .ok_or(Error::IndexOutOfBounds {
+                    index: index as usize,
+                    len: participation.len(),
+                })?;
 
         let mut new_flags: ParticipationFlags = 0;
         // The attester's validator is read at most once, on the first flag it
@@ -858,9 +855,7 @@ pub fn process_attestation(
         // stored, rather than `|=` on the stored value. That is exact:
         // `is_valid_indexed_attestation` above refused a repeated index, so
         // each index is written once, and nothing writes this list between the
-        // read phase and here, so the stored value is still `current_flags`. It
-        // saves the tree descent `get_mut` makes to copy the old value into the
-        // write buffer.
+        // read phase and here, so the stored value is still `current_flags`.
         for (index, flags) in updates {
             if !participation_mut.set(index as usize, flags) {
                 return Err(Error::IndexOutOfBounds {

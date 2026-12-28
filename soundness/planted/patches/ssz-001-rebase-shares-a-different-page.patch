@@ -1,0 +1,16 @@
+# Planted bug: a rebase takes the base's page, and its hashes, when only the lengths agree
+# Invariant: SSZ-001
+# Expect: flat_list::tests::bounded_rebase
+diff --git a/crates/common/ssz-tree/src/flat.rs b/crates/common/ssz-tree/src/flat.rs
+index e75d1369f..d9f4a2bec 100644
+--- a/crates/common/ssz-tree/src/flat.rs
++++ b/crates/common/ssz-tree/src/flat.rs
+@@ -316,7 +316,7 @@ impl<T: Value> Flat<T> {
+         let mut own_hashed = self.hashed.take();
+         let base_nodes = base.hashed.get().map(|hashed| &hashed.nodes);
+         for (at, (page, shared)) in self.values.iter_mut().zip(&base.values).enumerate() {
+-            if !Arc::ptr_eq(page, shared) && page != shared {
++            if !Arc::ptr_eq(page, shared) && page.len() != shared.len() {
+                 continue;
+             }
+             *page = Arc::clone(shared);

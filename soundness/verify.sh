@@ -41,8 +41,8 @@
 # change (tracked or untracked, every untracked file counted whatever
 # status.showUntrackedFiles says) when it starts or when it ends, HEAD
 # moving during the run, a skipped or not-run gate, ETHLIB_ROOT unset,
-# ETHLIB_ALLOW_COMMIT_MISMATCH=1, or a SOUNDNESS_PLANTED_REV naming another
-# revision than HEAD.
+# ETHLIB_ALLOW_COMMIT_MISMATCH=1, a SOUNDNESS_PLANTED_REV naming another
+# revision than HEAD, or SOUNDNESS_PLANTED_CARGO_ARGS set.
 set -euo pipefail
 
 # Before any git command: an exported GIT_WORK_TREE or GIT_DIR would make
@@ -137,6 +137,10 @@ if [ "$mode" = --full ]; then
     if [ -n "${SOUNDNESS_PLANTED_REV:-}" ] &&
         [ "$(git rev-parse --verify "${SOUNDNESS_PLANTED_REV}^{commit}" 2> /dev/null)" != "$head_sha" ]; then
         echo "ERROR: --full plants into HEAD; SOUNDNESS_PLANTED_REV names another revision" >&2
+        exit 1
+    fi
+    if [ -n "${SOUNDNESS_PLANTED_CARGO_ARGS:-}" ]; then
+        echo "ERROR: --full builds with the planted profile; unset SOUNDNESS_PLANTED_CARGO_ARGS" >&2
         exit 1
     fi
 fi

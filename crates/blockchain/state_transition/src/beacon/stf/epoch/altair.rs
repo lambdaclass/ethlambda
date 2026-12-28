@@ -402,10 +402,10 @@ pub fn process_participation_flag_updates(state: &mut BeaconState) -> Result<()>
         state.altair_validator_lists_mut()?;
 
     *previous_epoch_participation = core::mem::take(current_epoch_participation);
-    // `repeat` rather than a zeroed `Vec`: the `Vec` builds hundreds of
-    // separate leaves that the next state root then hashes one by one, while
-    // `repeat` shares one zero leaf and its cached hash among all of them.
-    *current_epoch_participation = EpochParticipation::repeat(0, validator_count)?;
+    // `zeros` rather than a zeroed `Vec`: the `Vec` builds hundreds of
+    // separate pages and hashes them all for the next state root, while `zeros`
+    // shares one page and has its root already.
+    *current_epoch_participation = EpochParticipation::zeros(validator_count)?;
 
     Ok(())
 }

@@ -1,0 +1,16 @@
+# Planted bug: a write goes to its page without marking its chunk, so the next root is the old one
+# Invariant: SSZ-001
+# Expect: flat_list::tests::bounded_large
+diff --git a/crates/common/ssz-tree/src/flat.rs b/crates/common/ssz-tree/src/flat.rs
+index e75d1369f..1bfa49d01 100644
+--- a/crates/common/ssz-tree/src/flat.rs
++++ b/crates/common/ssz-tree/src/flat.rs
+@@ -170,7 +170,7 @@ impl<T: Value> Flat<T> {
+         if index >= self.len {
+             return None;
+         }
+-        self.mark(index);
++        self.unhash();
+         let per_page = Self::per_page();
+         Some(&mut Arc::make_mut(&mut self.values[index / per_page])[index % per_page])
+     }

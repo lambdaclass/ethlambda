@@ -19,8 +19,9 @@ ETHLIB_ROOT=../EthLib ./soundness/verify.sh --structural  # also against an EthL
 Each mode fails at the first gate that fails and ends with a summary of the
 gates it passed. A full run is what evidence is recorded from, so it refuses a
 working tree with any change, a skipped gate, `ETHLIB_ROOT` unset (so the
-EthLib checkout checks always run), `ETHLIB_ALLOW_COMMIT_MISMATCH=1`, or a
-`SOUNDNESS_PLANTED_REV` other than HEAD, and fails if HEAD moves during the
+EthLib checkout checks always run), `ETHLIB_ALLOW_COMMIT_MISMATCH=1`, a
+`SOUNDNESS_PLANTED_REV` other than HEAD, or `SOUNDNESS_PLANTED_CARGO_ARGS`
+set, and fails if HEAD moves during the
 run, if any gate is reported as not run, or if the tree has any change when
 it ends. Both tree checks count every untracked file, whatever git's
 `status.showUntrackedFiles` says. Every Python check runs with `-B` and
@@ -345,6 +346,7 @@ soundness/
 ├── src/main.rs                 soundness-registry: plan, patches, check-roadmap, check-changelog, unsafe-scan, check-ethlib
 ├── tests/drift_guard.rs        holds the registry to the tree
 ├── scripts/lib.sh              shell helpers shared by verify.sh and planted/run.sh
+├── scripts/bench_planted.py    times planted/run.sh on a seeded sample of patches
 ├── scripts/check_lock_parity.py
 ├── scripts/check_ethlib_diff.py   EthLib's side of the differential vectors
 ├── scripts/test_check_ethlib_diff.py   what that script refuses

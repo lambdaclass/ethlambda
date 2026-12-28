@@ -6,6 +6,9 @@
 # The test profile the Makefile's `test` targets use: release-grade opt-level,
 # which signature verification needs, without LTO.
 SOUNDNESS_PROFILE="release-fast"
+# Only planted/run.sh sets this, after sourcing this file: one inherited from the
+# caller would change what every registered test is built with.
+SOUNDNESS_CARGO_ARGS=""
 
 # Run the registry tool of the checkout at $1 with the remaining arguments.
 # Built from that checkout's own sources, so a disposable worktree reads its
@@ -43,7 +46,8 @@ soundness_count_words() {
 # its output in the log file $2. Remaining arguments: crate, target (`lib`,
 # `bin:<name>` or `test:<name>`), then the test names. Returns cargo's exit
 # status, 124 when SOUNDNESS_TEST_TIMEOUT (seconds) ran out, where `timeout`
-# exists.
+# exists. SOUNDNESS_CARGO_ARGS, a word list, replaces the `--profile` it builds
+# with.
 #
 # Stdin is /dev/null: callers run this inside `while read` loops over the plan,
 # and nothing under cargo may eat the plan's remaining lines.
@@ -65,7 +69,9 @@ soundness_run_group() {
     fi
     # `${limit[@]+...}`: under `set -u`, bash 3.2 takes expanding an empty array
     # for an unset variable.
-    (cd "$checkout" && ${limit[@]+"${limit[@]}"} cargo test --locked \
-        --profile "$SOUNDNESS_PROFILE" -p "$krate" "${target_args[@]}" -- --exact "$@") \
+    # `set -f`: a word of SOUNDNESS_CARGO_ARGS can hold a `*`.
+    # shellcheck disable=SC2086  # SOUNDNESS_CARGO_ARGS is a word list on purpose
+    (set -f && cd "$checkout" && ${limit[@]+"${limit[@]}"} cargo test --locked \
+        ${SOUNDNESS_CARGO_ARGS:---profile $SOUNDNESS_PROFILE} -p "$krate" "${target_args[@]}" -- --exact "$@") \
         > "$log" 2>&1 < /dev/null
 }

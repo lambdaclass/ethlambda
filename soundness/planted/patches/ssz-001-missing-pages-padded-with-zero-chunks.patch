@@ -1,0 +1,16 @@
+# Planted bug: above the pages, a missing node is a zero chunk instead of the root of a zero subtree
+# Invariant: SSZ-001
+# Expect: flat_list::tests::bounded_boundaries
+diff --git a/crates/common/ssz-tree/src/flat.rs b/crates/common/ssz-tree/src/flat.rs
+index e75d1369f..a09b69f3c 100644
+--- a/crates/common/ssz-tree/src/flat.rs
++++ b/crates/common/ssz-tree/src/flat.rs
+@@ -298,7 +298,7 @@ impl<T: Value> Flat<T> {
+             .collect();
+         for zero in &ZERO_HASHES[PAGE_HEIGHT..self.depth] {
+             if !level.len().is_multiple_of(2) {
+-                level.push(*zero);
++                level.push([0; 32]);
+             }
+             let mut parents = vec![[0; 32]; level.len() / 2];
+             hash_pairs_into(&level, &mut parents);

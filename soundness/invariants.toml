@@ -2729,21 +2729,22 @@ title = "A resumed era download is one file, whole and in order"
 summary = """
 A download cut short is resumed where it stopped, up to a fixed number of
 attempts, and what ends up on disk is the bytes of a single file. Each resumed
-request names the file its first bytes came from, a whole file sent instead
+request names the file its first bytes came from by a strong `ETag`, a whole file sent instead
 replaces them, and a part is appended only when it runs from exactly where the
 download stopped to the file's end. When there is no rest to send, the file is
-fetched again from its start. A file the host does not have is not asked
-for again.
+fetched again from its start. A file the host does not have, or a
+malformed URL, is not asked for again.
 """
 covers = [
     "bin/ethlambda/src/era/download.rs",
 ]
-min_executed = 5
+min_executed = 7
 planted_patches = [
     "era-001-changed-file-not-noticed.patch",
     "era-001-end-of-file-asked-for-again.patch",
     "era-001-missing-file-retried.patch",
     "era-001-other-part-appended.patch",
+    "era-001-weak-etag-resumed.patch",
     "era-001-whole-file-appended.patch",
 ]
 
@@ -2753,6 +2754,8 @@ target = "bin:ethlambda"
 names = [
     "era::download::tests::a_download_cut_off_after_its_last_byte_starts_over",
     "era::download::tests::a_file_that_changed_meanwhile_starts_over",
+    "era::download::tests::a_file_with_a_weak_etag_starts_over",
+    "era::download::tests::a_malformed_url_is_not_retried",
     "era::download::tests::a_missing_file_is_not_retried",
     "era::download::tests::a_part_other_than_the_rest_is_refused",
     "era::download::tests::an_interrupted_download_resumes_where_it_stopped",
@@ -3681,4 +3684,65 @@ target = "bin:ethlambda"
 names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
+]
+
+[[invariant]]
+id = "SSZ-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A flat list has the root and encoding of the values it holds"
+summary = """
+Epoch participation is kept in flat pages beside the Merkle nodes over them, and
+a root rehashes only what was written since the last one. Whatever writes,
+appends, clones, rebases and decodings came before, the root and the encoding are
+those of a list built from the same values, bounded or progressive, and a clone
+never sees a later write. More values than the limit, a partial value, and a
+default that does not encode as zeros are refused.
+"""
+covers = [
+    "crates/common/ssz-tree/src/flat.rs",
+    "crates/common/ssz-tree/src/flat_list.rs",
+    "crates/common/types/src/beacon/containers/shared.rs",
+]
+ethlib_refs = [
+    "EthLib/Serialization/Ssz/Merkle/Merkleize.lean#subtreeRoot",
+    "EthLib/Serialization/Ssz/Merkle/Merkleize.lean#progressiveRoot",
+]
+min_executed = 15
+planted_patches = [
+    "ssz-001-append-misses-the-new-chunk.patch",
+    "ssz-001-decode-past-the-limit.patch",
+    "ssz-001-missing-pages-padded-with-zero-chunks.patch",
+    "ssz-001-progressive-subtrees-chained-in-order.patch",
+    "ssz-001-rebase-shares-a-different-page.patch",
+    "ssz-001-write-leaves-its-chunk-clean.patch",
+    "ssz-001-zeros-of-a-nonzero-default.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-ssz-tree"
+target = "lib"
+names = [
+    "flat_list::tests::a_composite_type_is_refused",
+    "flat_list::tests::a_list_past_the_limit_is_refused",
+    "flat_list::tests::a_partial_element_is_refused",
+    "flat_list::tests::a_write_that_changes_nothing_keeps_sharing",
+    "flat_list::tests::an_append_changes_the_root_and_not_a_clone",
+    "flat_list::tests::bounded_boundaries",
+    "flat_list::tests::bounded_large",
+    "flat_list::tests::bounded_rebase",
+    "flat_list::tests::progressive_boundaries",
+    "flat_list::tests::progressive_large",
+    "flat_list::tests::progressive_rebase",
+    "flat_list::tests::zeros_of_a_nonzero_default_is_refused",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-types"
+target = "lib"
+names = [
+    "beacon::containers::shared::tests::participation_writes_rehash_like_a_rebuilt_list",
+    "beacon::containers::shared::tests::repeated_participation_hashes_like_the_flat_list",
+    "beacon::containers::shared::tests::tree_backed_participation_hashes_like_the_flat_list",
 ]
