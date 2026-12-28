@@ -19,6 +19,9 @@
 //! deprecated by the spec, which lets a client answer it with an empty list,
 //! and its chunks carry no `<context-bytes>`, so serving it would mean a second
 //! encoder for a shape no mainnet peer needs.
+//!
+//! `beacon_blocks_by_head/1` is registered inbound only: this node answers it
+//! and never asks it, fetching an unknown parent by root and a span by range.
 
 use ethlambda_types::beacon::preset;
 use libp2p::StreamProtocol;
@@ -33,6 +36,7 @@ pub const METADATA_V3: &str = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
 pub const GOODBYE_V1: &str = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
 pub const BLOCKS_BY_RANGE_V2: &str = "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy";
 pub const BLOCKS_BY_ROOT_V2: &str = "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy";
+pub const BLOCKS_BY_HEAD_V1: &str = "/eth2/beacon_chain/req/beacon_blocks_by_head/1/ssz_snappy";
 pub const DATA_COLUMN_SIDECARS_BY_RANGE_V1: &str =
     "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy";
 pub const DATA_COLUMN_SIDECARS_BY_ROOT_V1: &str =
@@ -90,7 +94,8 @@ pub fn max_request_data_column_sidecars() -> u64 {
 
 /// The protocols this node registers, with the direction it supports each in.
 ///
-/// Every one is bidirectional. The handshake runs in both directions on every
+/// Every one but `beacon_blocks_by_head/1`, which this node only answers, is
+/// bidirectional. The handshake runs in both directions on every
 /// connection, and `goodbye/1` both ends one this node closes over the peer's
 /// `Status` and reports why a peer closed one of ours.
 pub fn registrations() -> Vec<(StreamProtocol, ProtocolSupport)> {
@@ -109,6 +114,10 @@ pub fn registrations() -> Vec<(StreamProtocol, ProtocolSupport)> {
         (
             StreamProtocol::new(BLOCKS_BY_ROOT_V2),
             ProtocolSupport::Full,
+        ),
+        (
+            StreamProtocol::new(BLOCKS_BY_HEAD_V1),
+            ProtocolSupport::Inbound,
         ),
         (
             StreamProtocol::new(DATA_COLUMN_SIDECARS_BY_RANGE_V1),
@@ -141,6 +150,7 @@ pub fn label(protocol: &str) -> Option<&'static str> {
         GOODBYE_V1 => Some("beacon_goodbye"),
         BLOCKS_BY_RANGE_V2 => Some("beacon_blocks_by_range_v2"),
         BLOCKS_BY_ROOT_V2 => Some("beacon_blocks_by_root_v2"),
+        BLOCKS_BY_HEAD_V1 => Some("beacon_blocks_by_head"),
         DATA_COLUMN_SIDECARS_BY_RANGE_V1 => Some("beacon_data_column_sidecars_by_range"),
         DATA_COLUMN_SIDECARS_BY_ROOT_V1 => Some("beacon_data_column_sidecars_by_root"),
         EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1 => {
@@ -189,6 +199,19 @@ mod tests {
             DATA_COLUMN_SIDECARS_BY_RANGE_V1,
             "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy"
         );
+    }
+
+    #[test]
+    fn blocks_by_head_is_the_spec_string_and_only_answered() {
+        assert_eq!(
+            BLOCKS_BY_HEAD_V1,
+            "/eth2/beacon_chain/req/beacon_blocks_by_head/1/ssz_snappy"
+        );
+        let by_head = registrations()
+            .into_iter()
+            .find(|(protocol, _)| protocol.as_ref() == BLOCKS_BY_HEAD_V1)
+            .expect("registered");
+        assert!(matches!(by_head.1, ProtocolSupport::Inbound));
     }
 
     #[test]

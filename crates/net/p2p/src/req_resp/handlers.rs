@@ -29,7 +29,7 @@ use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::containers::fulu::{ColumnIndices, DataColumnsByRootIdentifier};
 use ethlambda_types::beacon::containers::{DataColumnSidecar, SignedBeaconBlock};
 use ethlambda_types::beacon::fork::ForkName;
-use ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS;
+use ethlambda_types::beacon::preset::{self, NUMBER_OF_COLUMNS};
 use ethlambda_types::checkpoint::Checkpoint;
 use ethlambda_types::primitives::HashTreeRoot as _;
 use ethlambda_types::{block::SignedBlock, primitives::H256};
@@ -49,7 +49,8 @@ use crate::beacon::column_checks::{self, ColumnVerdict};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::handler::{self as beacon_handler, StatusVersion};
 use crate::beacon::messages::{
-    AttnetsBits, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest, Goodbye, Ping,
+    AttnetsBits, BeaconBlocksByHeadRequest, BeaconMetaData, BeaconStatus,
+    DataColumnsByRangeRequest, Goodbye, Ping,
 };
 use crate::beacon::protocols::{
     MAX_REQUEST_BLOCKS as MAX_BEACON_REQUEST_BLOCKS, MAX_REQUEST_BLOCKS_DENEB,
@@ -133,6 +134,13 @@ pub async fn handle_req_resp_message(
                             handle_lean_blocks_by_range_request(server, request, channel, peer)
                                 .await;
                         }
+                    }
+                    Request::BlocksByHead(request) => {
+                        trace!(
+                            kind = "blocks_by_head_request",
+                            peer_count, "P2P message received"
+                        );
+                        handle_beacon_blocks_by_head_request(server, peer, request, channel).await;
                     }
                     // The beacon protocols. One arm each rather than a grouping
                     // variant that the beacon handler would have to
@@ -4129,6 +4137,69 @@ fn beacon_blocks_by_root(store: &Store, roots: &[H256]) -> StoredBlocks {
         .filter(|root| seen.insert(**root))
         .copied();
     store.beacon_blocks_of(roots)
+}
+
+/// Answer `beacon_blocks_by_head/1` with the block named and its ancestors,
+/// newest first.
+///
+/// The root need not be on this node's canonical chain: the answer follows
+/// parent links, which is what lets a peer fill the gap below a head it was
+/// told of. A root this node does not hold, never admitted, or holds below the
+/// served range is answered with no blocks, as the specification allows. As for
+/// a by-root answer no block is read here
+/// ([`Store::beacon_ancestors_of`]), so a request costs this actor nothing
+/// however long its walk.
+async fn handle_beacon_blocks_by_head_request(
+    server: &mut P2PServer,
+    peer: PeerId,
+    request: BeaconBlocksByHeadRequest,
+    channel: ResponseChannel<Response>,
+) {
+    let Some(channel) = beacon_block_store_or_refuse(server, peer, channel) else {
+        return;
+    };
+
+    let wall_slot = crate::wall_clock_slot(&server.store);
+    let Some(answer) = beacon_blocks_by_head(&server.store, &request, wall_slot) else {
+        debug!(%peer, root = %ShortRoot(&request.beacon_root.0), "Refusing a BeaconBlocksByHead request for no blocks");
+        refuse(
+            server,
+            channel,
+            ResponseCode::INVALID_REQUEST,
+            "invalid BeaconBlocksByHead request",
+        );
+        return;
+    };
+
+    trace!(
+        %peer,
+        root = %ShortRoot(&request.beacon_root.0),
+        count = request.count,
+        planned = answer.remaining(),
+        "Responding to BeaconBlocksByHead request"
+    );
+
+    respond(server, channel, ResponsePayload::StoredBeaconBlocks(answer));
+}
+
+/// The plan of a `BeaconBlocksByHead` answer: at most
+/// `MAX_REQUEST_BLOCKS_DENEB` blocks, none before the epochs clients must
+/// serve, `compute_min_epochs_for_block_requests()` back from `wall_slot`'s.
+/// `None` for a `count` of zero, refused as a range of no slots is.
+fn beacon_blocks_by_head(
+    store: &Store,
+    request: &BeaconBlocksByHeadRequest,
+    wall_slot: u64,
+) -> Option<StoredBlocks> {
+    if request.count == 0 {
+        return None;
+    }
+    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB) as usize;
+    let slots_per_epoch = preset::slots_per_epoch();
+    let from_slot = (wall_slot / slots_per_epoch)
+        .saturating_sub(store.config().min_epochs_for_block_requests)
+        * slots_per_epoch;
+    Some(store.beacon_ancestors_of(request.beacon_root, count, from_slot))
 }
 
 /// Each `(block_root, column)` a by-root request names, once, in the order
@@ -8769,6 +8840,80 @@ pub(crate) mod tests {
                 })
                 .collect()
         })
+    }
+
+    /// A by-head answer looks at `min(count, MAX_REQUEST_BLOCKS_DENEB)` blocks
+    /// and stops at the first slot of the epochs clients must serve, counted
+    /// back from the wall clock's epoch. A `count` of zero is refused.
+    #[test]
+    fn a_by_head_answer_keeps_to_the_count_and_the_served_epochs() {
+        let slots_per_epoch = preset::slots_per_epoch();
+        let mut store = beacon_store_anchored_at(0, &[0]);
+        let served_epochs = store.config().min_epochs_for_block_requests;
+        // A chain with a block at every slot across the served range's start.
+        let floor = 2 * slots_per_epoch;
+        let mut parent_root = H256::ZERO;
+        let mut newest = H256::ZERO;
+        for slot in floor - 3..=floor + 200 {
+            let mut block = fulu_block_at(slot);
+            if let SignedBeaconBlock::Fulu(signed) = &mut block {
+                signed.message.parent_root = parent_root;
+            }
+            newest = block.message_hash_tree_root();
+            store.insert_signed_block(newest, block).expect("stored");
+            parent_root = newest;
+        }
+        let served = |beacon_root, count, wall_slot| -> Option<Vec<u64>> {
+            let request = BeaconBlocksByHeadRequest { beacon_root, count };
+            let answer = beacon_blocks_by_head(&store, &request, wall_slot)?;
+            Some(
+                answer
+                    .map(|block| {
+                        let block = block.expect("a stored block reads");
+                        crate::beacon::decode::block_slot(&block.ssz).expect("names its slot")
+                    })
+                    .collect(),
+            )
+        };
+        let newest_slot = floor + 200;
+
+        assert_eq!(served(newest, 0, newest_slot), None);
+        assert_eq!(
+            served(newest, 3, newest_slot),
+            Some(vec![newest_slot, newest_slot - 1, newest_slot - 2])
+        );
+        for count in [MAX_REQUEST_BLOCKS_DENEB, u64::MAX] {
+            let slots = served(newest, count, newest_slot).expect("served");
+            assert_eq!(slots.len() as u64, MAX_REQUEST_BLOCKS_DENEB, "{count}");
+        }
+
+        // A block 60 slots into the served range, at that range's last slot.
+        let request = BeaconBlocksByHeadRequest {
+            beacon_root: newest,
+            count: MAX_REQUEST_BLOCKS_DENEB,
+        };
+        let low = store
+            .beacon_ancestors_of(newest, 141, 0)
+            .last()
+            .expect("held")
+            .expect("reads")
+            .root;
+        let wall_slot = (served_epochs + 3) * slots_per_epoch - 1;
+        assert_eq!(
+            served(low, request.count, wall_slot),
+            Some((floor..=floor + 60).rev().collect()),
+            "down to the first served slot"
+        );
+        // An epoch later that first slot has moved, and once the block itself
+        // is below it nothing is served.
+        assert_eq!(
+            served(low, request.count, wall_slot + 1),
+            Some((floor + slots_per_epoch..=floor + 60).rev().collect())
+        );
+        assert_eq!(
+            served(low, request.count, wall_slot + 100 * slots_per_epoch),
+            Some(vec![])
+        );
     }
 
     #[test]

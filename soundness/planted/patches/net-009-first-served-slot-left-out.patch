@@ -1,0 +1,15 @@
+# Planted bug: a by-head walk stops one slot above the first it must serve.
+# Invariant: NET-009
+# Expect: store::tests::beacon_api_index::a_by_head_answer_walks_the_parents_of_the_block_named
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1876,7 +1876,7 @@ impl StoredBlocks {
+         };
+         let (slot, parent_root) =
+             peek_beacon_block_link(&block.ssz).ok_or(Error::CorruptBlock(root))?;
+-        Ok((slot >= from_slot).then_some((block, parent_root)))
++        Ok((slot > from_slot).then_some((block, parent_root)))
+     }
+ }
+ 

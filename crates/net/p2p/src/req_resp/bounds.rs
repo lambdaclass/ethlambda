@@ -27,8 +27,8 @@ use libssz::SszEncode;
 
 use super::encoding::MAX_PAYLOAD_SIZE;
 use crate::beacon::messages::{
-    BeaconBlocksByRangeRequest, ExecutionPayloadEnvelopesByRangeRequest, Goodbye, MetaDataV1,
-    MetaDataV2, MetaDataV3, Ping, StatusV1, StatusV2,
+    BeaconBlocksByHeadRequest, BeaconBlocksByRangeRequest, ExecutionPayloadEnvelopesByRangeRequest,
+    Goodbye, MetaDataV1, MetaDataV2, MetaDataV3, Ping, StatusV1, StatusV2,
 };
 use crate::beacon::protocols::{
     self, MAX_REQUEST_BLOCKS, MAX_REQUEST_BLOCKS_DENEB, MAX_REQUEST_PAYLOADS,
@@ -112,6 +112,7 @@ pub(super) fn request(protocol: &str, fork: Option<ForkName>) -> Option<SizeBoun
         protocols::GOODBYE_V1 => exactly::<Goodbye>(),
         protocols::BLOCKS_BY_RANGE_V2 => exactly::<BeaconBlocksByRangeRequest>(),
         protocols::BLOCKS_BY_ROOT_V2 => list(blocks_by_root_limit(fork?), ROOT),
+        protocols::BLOCKS_BY_HEAD_V1 => exactly::<BeaconBlocksByHeadRequest>(),
         // `start_slot`, `count` and the offset to `columns`, then the columns.
         protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1 => {
             let fixed = 2 * UINT64 + OFFSET;
@@ -232,7 +233,7 @@ pub(crate) mod test_support {
     /// Every request with a body, of either chain, and the fewest and the most
     /// bytes it may take from deneb on. Only `beacon_blocks_by_root/2`'s differ
     /// before deneb, where its list holds 1,024 roots rather than 128.
-    pub(crate) const REQUEST_SIZES: [(&str, usize, usize); 13] = [
+    pub(crate) const REQUEST_SIZES: [(&str, usize, usize); 14] = [
         (lean_protocols::STATUS_V1, 80, 80),
         (lean_protocols::BLOCKS_BY_ROOT_V1, 4, 32_772),
         (lean_protocols::BLOCKS_BY_RANGE_V1, 16, 16),
@@ -242,6 +243,7 @@ pub(crate) mod test_support {
         (protocols::GOODBYE_V1, 8, 8),
         (protocols::BLOCKS_BY_RANGE_V2, 24, 24),
         (protocols::BLOCKS_BY_ROOT_V2, 0, 4_096),
+        (protocols::BLOCKS_BY_HEAD_V1, 40, 40),
         (protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1, 20, 1_044),
         (protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1, 0, 136_192),
         (protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1, 16, 16),

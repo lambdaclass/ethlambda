@@ -14,8 +14,9 @@ use super::{
 };
 
 use crate::beacon::messages::{
-    BeaconBlocksByRangeRequest, DataColumnsByRangeRequest, DataColumnsByRootIdentifiers,
-    ExecutionPayloadEnvelopeRoots, ExecutionPayloadEnvelopesByRangeRequest, Goodbye, Ping,
+    BeaconBlocksByHeadRequest, BeaconBlocksByRangeRequest, DataColumnsByRangeRequest,
+    DataColumnsByRootIdentifiers, ExecutionPayloadEnvelopeRoots,
+    ExecutionPayloadEnvelopesByRangeRequest, Goodbye, Ping,
 };
 use crate::beacon::transition::epoch_at_ms;
 use crate::beacon::{BeaconContext, encoding as beacon_encoding, protocols};
@@ -24,7 +25,7 @@ use crate::lean::{encoding as lean_encoding, protocols as lean_protocols};
 use crate::metrics;
 
 /// Protocols whose response payload has one shape forever write no context
-/// bytes, which is every protocol here except the two beacon block ones, the
+/// bytes, which is every protocol here except the three beacon block ones, the
 /// two beacon data column sidecar ones and the two gloas envelope ones.
 const NO_CONTEXT: &[u8] = &[];
 
@@ -257,6 +258,10 @@ impl libp2p::request_response::Codec for Codec {
                 roots: RequestedBlockRoots::from_ssz_bytes(&payload)
                     .map_err(|err| invalid(format!("{err:?}")))?,
             })),
+            protocols::BLOCKS_BY_HEAD_V1 => Ok(Request::BlocksByHead(
+                BeaconBlocksByHeadRequest::from_ssz_bytes(&payload)
+                    .map_err(|err| invalid(format!("{err:?}")))?,
+            )),
             // The bare list again, this time of identifiers rather than
             // roots; unwrapped into a plain `Vec` because nothing above the
             // codec needs the SSZ bound once decode has already enforced it.
@@ -336,7 +341,9 @@ impl libp2p::request_response::Codec for Codec {
                 })
                 .await
             }
-            protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
+            protocols::BLOCKS_BY_RANGE_V2
+            | protocols::BLOCKS_BY_ROOT_V2
+            | protocols::BLOCKS_BY_HEAD_V1 => {
                 let context = self.beacon_context(protocol.as_ref())?;
                 let answer = beacon_encoding::decode_blocks_response(
                     io,
@@ -430,6 +437,7 @@ impl libp2p::request_response::Codec for Codec {
                 protocols::BLOCKS_BY_RANGE_V2 => BeaconBlocksByRangeRequest::from(request).to_ssz(),
                 other => return Err(invalid(format!("not a blocks_by_range protocol: {other}"))),
             },
+            Request::BlocksByHead(request) => request.to_ssz(),
             Request::Status(status) => beacon_encoding::encode_status(protocol.as_ref(), status)?,
             // Versionless bodies, so there is nothing for the beacon module to
             // decide and they encode straight from the container.
@@ -485,7 +493,9 @@ impl libp2p::request_response::Codec for Codec {
                     lean_protocols::BLOCKS_BY_ROOT_V1 | lean_protocols::BLOCKS_BY_RANGE_V1 => {
                         lean_encoding::write_blocks_response(io, label, blocks).await
                     }
-                    protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
+                    protocols::BLOCKS_BY_RANGE_V2
+                    | protocols::BLOCKS_BY_ROOT_V2
+                    | protocols::BLOCKS_BY_HEAD_V1 => {
                         let context = self.beacon_context(protocol.as_ref())?;
                         beacon_encoding::write_blocks_response(
                             io,
@@ -499,7 +509,9 @@ impl libp2p::request_response::Codec for Codec {
                     other => Err(invalid(format!("not a block protocol: {other}"))),
                 },
                 ResponsePayload::StoredBeaconBlocks(answer) => match protocol.as_ref() {
-                    protocols::BLOCKS_BY_RANGE_V2 | protocols::BLOCKS_BY_ROOT_V2 => {
+                    protocols::BLOCKS_BY_RANGE_V2
+                    | protocols::BLOCKS_BY_ROOT_V2
+                    | protocols::BLOCKS_BY_HEAD_V1 => {
                         let context = self.beacon_context(protocol.as_ref())?;
                         beacon_encoding::write_stored_blocks_response(
                             io,
@@ -1757,6 +1769,74 @@ mod tests {
         }
     }
 
+    /// A `beacon_blocks_by_head/1` exchange through the codec on both sides:
+    /// the request is a 40-byte container, and the answer is the block named
+    /// and its ancestors, newest first, each chunk under its own block's
+    /// digest across a fork boundary.
+    #[tokio::test]
+    async fn a_by_head_exchange_answers_newest_first_across_a_fork() {
+        let config = gloas_config();
+        let older = fulu_block(fulu_slot(), 1);
+        let mut newer = fulu_block(fulu_slot() + 2, 0);
+        if let SignedBeaconBlock::Fulu(signed) = &mut newer {
+            signed.message.parent_root = older.message_hash_tree_root();
+        }
+        let named = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
+            message: gloas::BeaconBlock {
+                slot: gloas_slot(),
+                parent_root: newer.message_hash_tree_root(),
+                ..Default::default()
+            },
+            signature: Default::default(),
+        });
+        let backend = std::sync::Arc::new(ethlambda_storage::backend::InMemoryBackend::new());
+        let blocks = [named, newer, older];
+        let store = store_with_canonical(backend, config.clone(), &blocks);
+
+        let protocol = StreamProtocol::new(protocols::BLOCKS_BY_HEAD_V1);
+        let asked = BeaconBlocksByHeadRequest {
+            beacon_root: blocks[0].message_hash_tree_root(),
+            count: 3,
+        };
+        assert_eq!(asked.to_ssz().len(), 40);
+        let mut asking = codec_for(config.clone());
+        let mut wire = Cursor::new(Vec::new());
+        asking
+            .write_request(&protocol, &mut wire, Request::BlocksByHead(asked))
+            .await
+            .expect("asked");
+        let mut answering = codec_for(config);
+        let mut wire = Cursor::new(wire.into_inner());
+        let request = answering
+            .read_request(&protocol, &mut wire)
+            .await
+            .expect("read");
+        let Request::BlocksByHead(request) = request else {
+            panic!("read as another request: {request:?}");
+        };
+        assert_eq!(request, asked);
+
+        let answer = store.beacon_ancestors_of(request.beacon_root, 128, 0);
+        let mut wire = Cursor::new(Vec::new());
+        answering
+            .write_response(
+                &protocol,
+                &mut wire,
+                Response::success(ResponsePayload::StoredBeaconBlocks(answer)),
+            )
+            .await
+            .expect("written");
+        let mut wire = Cursor::new(wire.into_inner());
+        let read = asking.read_response(&protocol, &mut wire).await;
+        let Ok(Response::Success {
+            payload: ResponsePayload::Blocks(read),
+        }) = read
+        else {
+            panic!("not an answer of blocks: {read:?}");
+        };
+        assert_eq!(read, blocks);
+    }
+
     /// A stored block answer is the answer written from the decoded blocks,
     /// byte for byte, across a fork boundary (each chunk under its own
     /// block's digest) and over skipped slots, and it reads back as the same
@@ -2106,6 +2186,10 @@ mod tests {
                 .try_into()
                 .expect("two roots"),
         });
+        let by_head = Request::BlocksByHead(BeaconBlocksByHeadRequest {
+            beacon_root: Root::repeat_byte(1),
+            count: 2,
+        });
         let columns_by_range = Request::DataColumnsByRange(DataColumnsByRangeRequest {
             start_slot: fulu_slot(),
             count: 1,
@@ -2127,9 +2211,10 @@ mod tests {
         let columns =
             |count: usize| ResponsePayload::DataColumnSidecars(sidecars[..count].to_vec());
         type Answer<'a> = &'a dyn Fn(usize) -> ResponsePayload;
-        let cases: [(&str, &Request, Codec, Answer); 6] = [
+        let cases: [(&str, &Request, Codec, Answer); 7] = [
             (protocols::BLOCKS_BY_RANGE_V2, &by_range, codec(), &blocks),
             (protocols::BLOCKS_BY_ROOT_V2, &by_root, codec(), &blocks),
+            (protocols::BLOCKS_BY_HEAD_V1, &by_head, codec(), &blocks),
             (
                 lean_protocols::BLOCKS_BY_RANGE_V1,
                 &by_range,
@@ -2327,7 +2412,7 @@ mod tests {
             write_error_chunk(&mut wire, "test", ResponseCode::SERVER_ERROR, &message)
                 .await
                 .expect("written");
-            for protocol in [protocols::BLOCKS_BY_RANGE_V2, protocols::BLOCKS_BY_ROOT_V2] {
+            for protocol in BLOCK_PROTOCOLS {
                 let read = codec_for(config.clone())
                     .read_response(
                         &StreamProtocol::new(protocol),
@@ -3034,13 +3119,16 @@ mod tests {
             .expect_err("no such chunk")
     }
 
-    const BLOCK_PROTOCOLS: [&str; 2] =
-        [protocols::BLOCKS_BY_RANGE_V2, protocols::BLOCKS_BY_ROOT_V2];
-    const COLUMN_PROTOCOLS: [&str; 2] = [
+    const BLOCK_PROTOCOLS: &[&str] = &[
+        protocols::BLOCKS_BY_RANGE_V2,
+        protocols::BLOCKS_BY_ROOT_V2,
+        protocols::BLOCKS_BY_HEAD_V1,
+    ];
+    const COLUMN_PROTOCOLS: &[&str] = &[
         protocols::DATA_COLUMN_SIDECARS_BY_RANGE_V1,
         protocols::DATA_COLUMN_SIDECARS_BY_ROOT_V1,
     ];
-    const ENVELOPE_PROTOCOLS: [&str; 2] = [
+    const ENVELOPE_PROTOCOLS: &[&str] = &[
         protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1,
         protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
     ];

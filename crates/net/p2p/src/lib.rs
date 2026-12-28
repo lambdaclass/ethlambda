@@ -660,6 +660,8 @@ pub enum ReqRespProtocol {
     BeaconGoodbye,
     BeaconBlocksByRange,
     BeaconBlocksByRoot,
+    /// Only ever answered: this node registers it inbound.
+    BeaconBlocksByHead,
     DataColumnSidecarsByRange,
     DataColumnSidecarsByRoot,
     ExecutionPayloadEnvelopesByRange,
@@ -6562,7 +6564,7 @@ mod tests {
 
     /// A wire on a digest of the test's own making, which is on no schedule:
     /// the allowlist then lists every scheduled digest.
-    fn subscription_test_wire() -> WireConfig {
+    pub(crate) fn subscription_test_wire() -> WireConfig {
         let fork = subscription_test_config().fork_at_epoch(0);
         subscription_test_wire_on([0u8; 4], fork)
     }

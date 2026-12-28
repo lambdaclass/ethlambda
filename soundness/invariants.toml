@@ -75,8 +75,8 @@ chain = "shared"
 status = "enforced"
 title = "Block answers are streamed from the store one block at a time"
 summary = """
-Block answers on both chains (beacon's `beacon_blocks_by_range` and
-`beacon_blocks_by_root`, lean's `blocks_by_range` and `blocks_by_root`) are
+Block answers on both chains (beacon's `beacon_blocks_by_range`,
+`beacon_blocks_by_root` and `beacon_blocks_by_head`, lean's `blocks_by_range` and `blocks_by_root`) are
 planned (the roots and slots to send), then each block is read and checked on
 the blocking pool, under one of a few process-wide reader permits, and written
 to the peer's stream from the async task, one block at a time: the whole
@@ -90,7 +90,8 @@ the answer ends: written out, cut short by a failed or panicking read, or
 dropped while a read was under way. A range is planned from one storage view, so
 a head change while it is written cannot splice two branches, and the view is
 released before any network write. A by-root answer names each root once and
-looks at no more roots than its protocol's request cap. A lean range running
+looks at no more roots than its protocol's request cap. A by-head answer plans
+only its next root, which each block read names (`NET-009`). A lean range running
 past `u64::MAX` ends at that slot, which it serves (`NET-004` holds beacon's
 ranges to the same).
 """
@@ -3681,4 +3682,52 @@ target = "bin:ethlambda"
 names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
+]
+
+[[invariant]]
+id = "NET-009"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A by-head answer is the block named and its ancestors, within the served range"
+summary = """
+`beacon_blocks_by_head/1` is answered with the block at `beacon_root` and then
+its ancestors, newest first, by following parent links, so the answer stays on
+the branch asked for whichever branch is canonical. It holds at most
+`min(count, MAX_REQUEST_BLOCKS_DENEB)` blocks, none before the epochs clients
+must serve (`compute_min_epochs_for_block_requests()` back from the wall
+clock's), and ends where this node's blocks do. Only admitted blocks are sent: a
+root that is unknown, parked before import or refused by the execution client
+gets no blocks. A `count` of zero is refused.
+"""
+covers = [
+    "crates/net/p2p/src/req_resp/handlers.rs",
+    "crates/net/p2p/src/req_resp/behaviour.rs",
+    "crates/net/p2p/src/req_resp/codec.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 5
+planted_patches = [
+    "net-009-column-window-for-blocks.patch",
+    "net-009-count-not-capped.patch",
+    "net-009-first-served-slot-left-out.patch",
+    "net-009-parked-block-served.patch",
+    "net-009-protocol-not-offered.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::beacon_api_index::a_by_head_answer_walks_the_parents_of_the_block_named",
+    "store::tests::beacon_api_index::a_by_head_answer_never_starts_at_a_parked_or_refused_block",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_by_head_answer_keeps_to_the_count_and_the_served_epochs",
+    "req_resp::codec::tests::a_by_head_exchange_answers_newest_first_across_a_fork",
+    "req_resp::behaviour::tests::a_beacon_node_answers_beacon_blocks_by_head",
 ]

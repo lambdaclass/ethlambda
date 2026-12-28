@@ -4,12 +4,12 @@
 diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
 --- a/crates/storage/src/store.rs
 +++ b/crates/storage/src/store.rs
-@@ -1827,7 +1827,7 @@
+@@ -1860,7 +1860,7 @@ impl StoredBlocks {
  
-     fn next(&mut self) -> Option<Self::Item> {
-         while let Some(root) = self.roots.pop_front() {
--            match self.store.get_admitted_block_raw_ssz(&root) {
-+            match self.store.get_signed_block_raw_ssz(&root) {
-                 Ok(Some((fork, ssz))) => return Some(Ok(StoredBlock { root, fork, ssz })),
-                 Ok(None) => continue,
-                 Err(err) => return Some(Err(err)),
+     /// The admitted block at `root`, `None` when this node has none.
+     fn read(&self, root: H256) -> Result<Option<StoredBlock>, Error> {
+-        let found = self.store.get_admitted_block_raw_ssz(&root)?;
++        let found = self.store.get_signed_block_raw_ssz(&root)?;
+         Ok(found.map(|(fork, ssz)| StoredBlock { root, fork, ssz }))
+     }
+ 
