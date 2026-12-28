@@ -883,7 +883,8 @@ here are that counter's reason labels, except `already_seen`, which here
 counts a sidecar repeating a block and column index already in the same call
 (one peer's answer, say), dropped without being judged. `internal` also counts
 the sidecars a panic inside the checks cost, which are dropped (each one
-whose own checks panicked, or a whole group or KZG sub-batch whose task did).
+whose own checks panicked, or a whole group or KZG sub-batch whose task did),
+and the sidecars dropped because their parent's stored state did not read back.
 The chain actor stores what reaches it without checking it again.
 
 **Watch `lean_blocks_held_for_columns`.** It is the first symptom of a stalled
