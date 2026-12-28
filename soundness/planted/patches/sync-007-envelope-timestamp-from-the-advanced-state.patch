@@ -1,0 +1,15 @@
+# Planted bug: the payload is timed at the state's slot, not its block's.
+# Invariant: SYNC-007
+# Expect: beacon::stf::gloas::tests::a_state_past_its_block_still_verifies_the_blocks_envelope
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+--- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+@@ -821,7 +821,7 @@ pub fn verify_execution_payload_envelope(
+         "verify_execution_payload_envelope: payload.parent_hash == state.latest_block_hash",
+     )?;
+     verify(
+-        payload.timestamp == super::bellatrix::compute_timestamp_at_slot(state, block_slot, config),
++        payload.timestamp == super::bellatrix::compute_timestamp_at_slot(state, state.slot(), config),
+         "verify_execution_payload_envelope: payload.timestamp == compute_time_at_slot(state, state.slot)",
+     )?;
+     verify(

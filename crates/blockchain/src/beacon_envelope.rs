@@ -1631,6 +1631,51 @@ pub(crate) mod tests {
         assert_eq!(head(&server).0, root(FULL_CHILD));
     }
 
+    /// A checkpoint source serves the state at the finalized epoch's first
+    /// slot. With that slot empty it is past the anchor block, whose envelope
+    /// must still verify: nothing after the anchor imports without it.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn an_anchor_state_past_its_block_takes_the_blocks_envelope() {
+        let case = Case::new("on_execution_payload_envelope", FULL_CHILD_CASE);
+        let mut synced = case.server(12);
+        synced
+            .on_block(case.block(FULL_PARENT), ImportTimings::default())
+            .await;
+        let anchor_root = root(FULL_PARENT);
+        let mut state = synced
+            .store
+            .get_state(&anchor_root)
+            .unwrap()
+            .expect("the block imported")
+            .as_ref()
+            .clone();
+        let config = fixture_config();
+        let epoch_start = ethlambda_types::beacon::preset::slots_per_epoch();
+        ethlambda_state_transition::beacon::stf::process_slots(&mut state, epoch_start, &config)
+            .expect("the state advances");
+        let store = fork_choice::get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state,
+            case.block(FULL_PARENT),
+            &config,
+        )
+        .expect("the anchor is accepted");
+        let mut server = beacon_server(store);
+        assert!(!server.store.has_verified_payload(&anchor_root));
+
+        server
+            .receive_envelope(valid_envelope_for_full_parent(), 0)
+            .await;
+        server.settle_envelopes().await;
+
+        assert!(server.store.has_verified_payload(&anchor_root));
+        assert_eq!(head(&server), (anchor_root, PayloadStatus::Full));
+    }
+
     #[tokio::test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),

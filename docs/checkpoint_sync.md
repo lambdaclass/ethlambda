@@ -106,6 +106,11 @@ the finalized block's own columns are exempt from that rule
 (`column::chain_checks_gloas`); without the exemption such an anchor never gets
 its payload, and the node never imports past it.
 
+For such an advanced anchor state the envelope is checked against the block's
+slot, state root and epoch, read from the state's `latest_block_header`, not
+the state's own (`verify_execution_payload_envelope`, see
+[spec_deviations.md](spec_deviations.md#the-envelope-check-reads-the-cached-state-root)).
+
 ### Failure and success
 
 A fetch that fails (network error, decoding error, verification failure) is retried before the node gives up. One attempt tries every URL in order and takes the first anchor that verifies; up to five attempts are made, five seconds apart, whatever the failure (`fetch_anchor_with_retry` on `node`, `fetch_beacon_anchor_with_retry` on `beacon`). On `node`, a state and block that do not pair are also fetched again from the same URL, up to three times in all and one second apart, before that attempt moves to the next URL. `beacon` has no such inner loop: a mismatched pair fails that URL for the attempt. When the fifth attempt fails too, the node logs the last error and exits; restart it to try again.

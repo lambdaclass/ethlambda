@@ -792,7 +792,14 @@ the root of the state's latest block header.
   `compute_state_root` returns the cached value only while the state is still
   at that block's slot and the field is set, and hashes otherwise, so both
   shapes give the same root.
-- **Equivalence:** the same check, on both kinds of state.
+- **A state past its block:** a checkpoint anchor's state is at the finalized
+  epoch's first slot, past its block when that slot is empty. The specification
+  never passes one. The header's `state_root` is then the block's own, filled in
+  by `process_slot`, and is used as it is. The payload's slot and timestamp are
+  checked against the header's slot, not the state's, and the signature under
+  the domain of that slot's epoch.
+- **Equivalence:** the same checks on a block's own post-state, cached root or
+  not, where the header's slot is the state's.
 
 ## The attestation deadline takes the epoch that picks the fork's rule
 
