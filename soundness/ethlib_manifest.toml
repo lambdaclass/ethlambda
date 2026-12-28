@@ -603,3 +603,21 @@ kind = "def"
 role = "spec"
 invariants = ["SYNC-002"]
 summary = "The state after a block's header: the block is at the state's slot, newer than the latest header, from the slot's proposer, who is not slashed, and its parent root is the latest header's root; its header becomes the latest one, with a state root of 32 zero bytes."
+
+# ---------------------------------------------------------------------------
+# SSZ-001: the Merkle trees over a list's values.
+# ---------------------------------------------------------------------------
+
+[[reference]]
+ref = "EthLib/Serialization/Ssz/Merkle/Merkleize.lean#subtreeRoot"
+kind = "def"
+role = "spec"
+invariants = ["SSZ-001"]
+summary = "The root of the perfect binary tree of a given depth over a function from position to node, each parent the hash of its two children."
+
+[[reference]]
+ref = "EthLib/Serialization/Ssz/Merkle/Merkleize.lean#progressiveRoot"
+kind = "def"
+role = "spec"
+invariants = ["SSZ-001"]
+summary = "The root of EIP-7916's progressive tree: a spine of perfect trees, the one at level k over the next 4^k chunks padded with zero, opened only while chunks remain and closed by a single zero node."

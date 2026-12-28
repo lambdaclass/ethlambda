@@ -1,0 +1,16 @@
+# Planted bug: the list of default values claims the zero tree's root whatever the default encodes as
+# Invariant: SSZ-001
+# Expect: flat_list::tests::zeros_of_a_nonzero_default_is_refused
+diff --git a/crates/common/ssz-tree/src/flat.rs b/crates/common/ssz-tree/src/flat.rs
+index e75d1369f..c183fa280 100644
+--- a/crates/common/ssz-tree/src/flat.rs
++++ b/crates/common/ssz-tree/src/flat.rs
+@@ -125,7 +125,7 @@ impl<T: Value> Flat<T> {
+         assert!(is_packed::<T>(), "a flat list holds a packed type");
+         let zero = T::default();
+         assert!(
+-            zero.to_ssz().iter().all(|&byte| byte == 0),
++            !zero.to_ssz().is_empty(),
+             "the default value encodes as zeros"
+         );
+         let per_page = Self::per_page();
