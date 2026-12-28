@@ -878,6 +878,14 @@ for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 `status/2`.
 
+This node asks in `status/2`, at the handshake and at every refresh, because
+that is the only version that tells either side the other's
+`earliest_available_slot`. A peer that refuses the stream is asked again at once
+in `status/1` (`on_status_failure`), and in `status/1` for the rest of its
+connection (`PeerHeads::status_version`); its next connection opens on
+`status/2` again. A peer asking in `status/1` does not count as refusing: it may
+speak both. One that refuses both versions is not refreshed any more.
+
 ### The MetaData sequence number
 
 `MetaData`'s `seq_number`, which `ping/1` carries in both directions, moves up
@@ -1070,7 +1078,7 @@ on either chain, whichever side dialed (`crates/net/p2p/src/peer_lifecycle.rs`):
 | Liveness | the first connection, and every answer to a request of this node's | the next answer | probed at 45, 60 and 75 s (`ping/1`; `Status` on lean), disconnected at 90 s (`unresponsive`) |
 
 A second transport, `identify`, gossip and the peer's own requests move neither.
-The retry on `status/2` after a refused `status/1` runs inside the same 25 s. A
+The retry on `status/1` after a refused `status/2` runs inside the same 25 s. A
 probe goes out at each of 45, 60 and 75 s whatever became of the one before, and
 on lean, where the probe is a `Status`, beside a refresh that may still be out, so
 three probe rounds go unanswered before every close for silence. After the process

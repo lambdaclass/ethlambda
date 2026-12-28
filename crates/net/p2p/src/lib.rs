@@ -3503,9 +3503,8 @@ impl P2PServer {
     /// `Status`; see [`peer_heads`]. The half of
     /// [`Self::handle_refresh_peer_status`] that needs no actor context.
     ///
-    /// Asks each beacon peer in the version its last exchange ran on, so a
-    /// peer that has dropped `status/1` is not refused (and then retried) on
-    /// every refresh.
+    /// Asks a beacon peer that refused `status/2` in `status/1`, so it does not
+    /// refuse (and is not retried) on every refresh.
     pub(crate) async fn refresh_due_peer_statuses(&mut self) {
         let wall_slot = wall_clock_slot(&self.store);
         self.refresh_due_peer_statuses_at(wall_slot).await;
@@ -3620,7 +3619,7 @@ async fn handle_swarm_event(
                     let digest = hex::encode(status.fork_digest);
                     let status = beacon::handler::status_in_version(
                         &status,
-                        beacon::handler::StatusVersion::V1,
+                        beacon::handler::StatusVersion::V2,
                     );
                     (status, digest)
                 });
@@ -6017,9 +6016,9 @@ mod tests {
         let context = req_resp::handlers::tests::elsewhere().await;
         let beacon = test_support::scheduled_beacon_server().await;
         let lean = req_resp::handlers::tests::unconnected_server().await;
-        let (ping, v1) = (ReqRespProtocol::BeaconPing, ReqRespProtocol::BeaconStatusV1);
+        let (ping, v2) = (ReqRespProtocol::BeaconPing, ReqRespProtocol::BeaconStatusV2);
         let lean_status = ReqRespProtocol::LeanStatus;
-        for (mut server, probe, status) in [(beacon, ping, v1), (lean, lean_status, lean_status)] {
+        for (mut server, probe, status) in [(beacon, ping, v2), (lean, lean_status, lean_status)] {
             let (handle, mut commands) = SwarmHandle::capturing();
             server.swarm_handle = handle;
             let start = Instant::now();
@@ -6111,7 +6110,7 @@ mod tests {
         discovery.note_fork_recheck(due, epoch);
         server.connection_opened(due, connection, outbound, now);
         server.sweep_peer_lifecycles_at(now);
-        let status = (due, Some(ReqRespProtocol::BeaconStatusV1));
+        let status = (due, Some(ReqRespProtocol::BeaconStatusV2));
         assert_eq!(sent(&mut commands), [status]);
         server.sweep_peer_lifecycles_at(now);
         assert_eq!(sent(&mut commands), []);
@@ -6165,7 +6164,7 @@ mod tests {
             let connection = ConnectionId::new_unchecked(1);
             server.connection_opened(peer, connection, outbound, now);
             server.sweep_peer_lifecycles_at(now);
-            let status = (peer, Some(ReqRespProtocol::BeaconStatusV1));
+            let status = (peer, Some(ReqRespProtocol::BeaconStatusV2));
             let expected = if asked { vec![status] } else { vec![] };
             assert_eq!(sent(&mut commands), expected);
         }
@@ -6182,7 +6181,7 @@ mod tests {
         server.lifecycles.recheck_soon(&peer, now);
         server.connection_opened(peer, second, outbound, now);
         server.sweep_peer_lifecycles_at(now);
-        let status = (peer, Some(ReqRespProtocol::BeaconStatusV1));
+        let status = (peer, Some(ReqRespProtocol::BeaconStatusV2));
         assert_eq!(sent(&mut commands), [status]);
     }
 

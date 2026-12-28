@@ -191,9 +191,10 @@ pub(crate) struct PeerHeads {
     /// The wall-clock slot of each connected peer's last `Status` exchange, in
     /// either direction: the last time it told us its head, or we asked.
     last_exchange: HashMap<PeerId, u64>,
-    /// The `Status` version each beacon peer last exchanged in, so a refresh
-    /// asks in the version the peer is known to speak.
-    status_versions: HashMap<PeerId, StatusVersion>,
+    /// Beacon peers that refused `status/2` on this connection, asked in
+    /// `status/1` instead. A peer that merely asked in `status/1` is not one:
+    /// it may speak both, and only `status/2` says where its history starts.
+    without_status_v2: HashSet<PeerId>,
     /// Connected peers whose latest `Status` head sat past the wall clock. A
     /// few are liars; most of them at once points at this node's own clock
     /// running slow, which drops every honest claim and leaves the node
@@ -272,7 +273,7 @@ impl PeerHeads {
         self.muted.remove(peer);
         self.inbound_at.remove(peer);
         self.last_exchange.remove(peer);
-        self.status_versions.remove(peer);
+        self.without_status_v2.remove(peer);
         self.future.remove(peer);
     }
 
@@ -523,18 +524,19 @@ impl PeerHeads {
         !self.answered.insert(peer)
     }
 
-    /// Note the `Status` version `peer` last exchanged in.
-    pub(crate) fn note_status_version(&mut self, peer: PeerId, version: StatusVersion) {
-        self.status_versions.insert(peer, version);
+    /// Note that `peer` refused `status/2`.
+    pub(crate) fn note_without_status_v2(&mut self, peer: PeerId) {
+        self.without_status_v2.insert(peer);
     }
 
-    /// The `Status` version to ask `peer` in: the one it last exchanged in,
-    /// or `status/1`, the handshake's own opening, before it has.
+    /// The `Status` version to ask `peer` in: `status/2` unless it refused it
+    /// on this connection.
     pub(crate) fn status_version(&self, peer: &PeerId) -> StatusVersion {
-        self.status_versions
-            .get(peer)
-            .copied()
-            .unwrap_or(StatusVersion::V1)
+        if self.without_status_v2.contains(peer) {
+            StatusVersion::V1
+        } else {
+            StatusVersion::V2
+        }
     }
 }
 
@@ -912,24 +914,25 @@ mod tests {
         let peer = PeerId::random();
         heads.record(peer, 100, H256::ZERO, 100, false);
         assert!(!heads.answer_is_refresh(peer));
-        heads.note_status_version(peer, StatusVersion::V2);
+        heads.note_without_status_v2(peer);
         heads.forget(&peer);
         assert_eq!(heads.network_head(0, 1), None);
         // The next connection's first answer is its handshake's again.
         assert!(!heads.answer_is_refresh(peer));
         heads.forget(&peer);
-        assert_eq!(heads.status_version(&peer), StatusVersion::V1);
+        // And its next handshake opens on `status/2` again.
+        assert_eq!(heads.status_version(&peer), StatusVersion::V2);
         // A reconnect is a fresh handshake, not a refresh that is overdue.
         assert!(heads.due_for_refresh([peer], 1_000, 4).is_empty());
     }
 
     #[test]
-    fn a_refresh_asks_in_the_version_the_peer_speaks() {
+    fn a_peer_is_asked_in_status_2_until_it_refuses_it() {
         let mut heads = PeerHeads::default();
         let peer = PeerId::random();
-        assert_eq!(heads.status_version(&peer), StatusVersion::V1);
-        heads.note_status_version(peer, StatusVersion::V2);
         assert_eq!(heads.status_version(&peer), StatusVersion::V2);
+        heads.note_without_status_v2(peer);
+        assert_eq!(heads.status_version(&peer), StatusVersion::V1);
     }
 
     #[test]
