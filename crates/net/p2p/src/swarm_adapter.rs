@@ -1113,6 +1113,9 @@ fn send_on_swarm(
         ReqRespProtocol::BeaconBlocksByRoot => {
             behaviour.beacon_blocks_by_root.send_request(&peer, request)
         }
+        ReqRespProtocol::BeaconBlocksByHead => {
+            behaviour.beacon_blocks_by_head.send_request(&peer, request)
+        }
         ReqRespProtocol::DataColumnSidecarsByRange => behaviour
             .data_column_sidecars_by_range
             .send_request(&peer, request),

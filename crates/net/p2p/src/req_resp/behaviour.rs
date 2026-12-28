@@ -62,6 +62,7 @@ pub(crate) struct ReqResp {
     pub(crate) beacon_goodbye: request_response::Behaviour<Codec>,
     pub(crate) beacon_blocks_by_range: request_response::Behaviour<Codec>,
     pub(crate) beacon_blocks_by_root: request_response::Behaviour<Codec>,
+    pub(crate) beacon_blocks_by_head: request_response::Behaviour<Codec>,
     pub(crate) data_column_sidecars_by_range: request_response::Behaviour<Codec>,
     pub(crate) data_column_sidecars_by_root: request_response::Behaviour<Codec>,
     pub(crate) execution_payload_envelopes_by_range: request_response::Behaviour<Codec>,
@@ -189,6 +190,15 @@ impl ReqResp {
                 ),
                 fetch_protocol_config(ReqRespProtocol::BeaconBlocksByRoot),
             ),
+            beacon_blocks_by_head: request_response::Behaviour::with_codec(
+                codec.clone(),
+                one_protocol(
+                    is_beacon,
+                    beacon::protocols::BLOCKS_BY_HEAD_V1,
+                    request_response::ProtocolSupport::Inbound,
+                ),
+                fetch_protocol_config(ReqRespProtocol::BeaconBlocksByHead),
+            ),
             data_column_sidecars_by_range: request_response::Behaviour::with_codec(
                 codec.clone(),
                 one_protocol(
@@ -252,6 +262,7 @@ impl ReqRespEvent {
             Self::BeaconGoodbye(e) => (ReqRespProtocol::BeaconGoodbye, e),
             Self::BeaconBlocksByRange(e) => (ReqRespProtocol::BeaconBlocksByRange, e),
             Self::BeaconBlocksByRoot(e) => (ReqRespProtocol::BeaconBlocksByRoot, e),
+            Self::BeaconBlocksByHead(e) => (ReqRespProtocol::BeaconBlocksByHead, e),
             Self::DataColumnSidecarsByRange(e) => (ReqRespProtocol::DataColumnSidecarsByRange, e),
             Self::DataColumnSidecarsByRoot(e) => (ReqRespProtocol::DataColumnSidecarsByRoot, e),
             Self::ExecutionPayloadEnvelopesByRange(e) => {
@@ -280,6 +291,7 @@ impl ReqRespEvent {
             ReqRespProtocol::BeaconGoodbye => Self::BeaconGoodbye(event),
             ReqRespProtocol::BeaconBlocksByRange => Self::BeaconBlocksByRange(event),
             ReqRespProtocol::BeaconBlocksByRoot => Self::BeaconBlocksByRoot(event),
+            ReqRespProtocol::BeaconBlocksByHead => Self::BeaconBlocksByHead(event),
             ReqRespProtocol::DataColumnSidecarsByRange => Self::DataColumnSidecarsByRange(event),
             ReqRespProtocol::DataColumnSidecarsByRoot => Self::DataColumnSidecarsByRoot(event),
             ReqRespProtocol::ExecutionPayloadEnvelopesByRange => {
@@ -316,7 +328,7 @@ const HANDSHAKE_MAX_CONCURRENT_STREAMS: usize = 8;
 /// room for streams that ended and are not reaped yet. An inbound stream past
 /// it is dropped before its request is read. Each one kept is an answer this
 /// node may be reading from its store and holding a chunk of, on every one of
-/// the six protocols and each of a peer's two connections, so what the
+/// the seven protocols and each of a peer's two connections, so what the
 /// specification does not ask for is not offered.
 const BEACON_FETCH_MAX_CONCURRENT_STREAMS: usize = 8;
 
@@ -399,11 +411,10 @@ mod tests {
 
     use super::*;
     use crate::beacon::BeaconContext;
-    use crate::req_resp::messages::BlocksByRangeRequest;
+    use crate::beacon::messages::BeaconBlocksByHeadRequest;
+    use crate::req_resp::messages::{BlocksByRangeRequest, ResponsePayload};
 
-    fn swarm_of(
-        behaviour: request_response::Behaviour<Codec>,
-    ) -> Swarm<request_response::Behaviour<Codec>> {
+    fn swarm_of<B: NetworkBehaviour>(behaviour: B) -> Swarm<B> {
         libp2p::SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -490,6 +501,82 @@ mod tests {
             .await
             .expect("every request is kept or dropped well before it times out");
         kept.len()
+    }
+
+    /// A beacon node's own behaviour takes a `beacon_blocks_by_head/1` request
+    /// over a real connection, reports it under that protocol's name, and
+    /// sends its answer back.
+    #[tokio::test]
+    async fn a_beacon_node_answers_beacon_blocks_by_head() {
+        let codec = Codec::beacon(BeaconContext {
+            config: Config::mainnet(),
+            genesis_validators_root: Root::ZERO,
+        });
+        let wire = crate::tests::subscription_test_wire();
+        let mut node = swarm_of(ReqResp::new(codec.clone(), &wire));
+        let mut asker = swarm_of(request_response::Behaviour::with_codec(
+            codec,
+            one_protocol(
+                true,
+                beacon::protocols::BLOCKS_BY_HEAD_V1,
+                request_response::ProtocolSupport::Outbound,
+            ),
+            request_response::Config::default(),
+        ));
+        node.listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("an address"))
+            .expect("listens");
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.select_next_some().await {
+                break address;
+            }
+        };
+        let node_id = *node.local_peer_id();
+        asker.add_peer_address(node_id, address);
+        let asked = BeaconBlocksByHeadRequest {
+            beacon_root: Root::repeat_byte(7),
+            count: 5,
+        };
+        asker
+            .behaviour_mut()
+            .send_request(&node_id, Request::BlocksByHead(asked));
+
+        let exchange = async {
+            loop {
+                tokio::select! {
+                    event = node.select_next_some() => {
+                        let SwarmEvent::Behaviour(event) = event else { continue };
+                        let (protocol, event) = event.into_tagged();
+                        let Event::Message {
+                            message: Message::Request { request, channel, .. },
+                            ..
+                        } = event else { continue };
+                        assert_eq!(protocol, ReqRespProtocol::BeaconBlocksByHead);
+                        assert!(matches!(request, Request::BlocksByHead(read) if read == asked));
+                        node.behaviour_mut()
+                            .beacon_blocks_by_head
+                            .send_response(channel, Response::success(ResponsePayload::Blocks(Vec::new())))
+                            .expect("the asker waits");
+                    }
+                    event = asker.select_next_some() => match event {
+                        SwarmEvent::Behaviour(Event::Message {
+                            message: Message::Response { response, .. },
+                            ..
+                        }) => break response,
+                        SwarmEvent::Behaviour(Event::OutboundFailure { error, .. }) => {
+                            panic!("the node does not answer: {error}")
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        };
+        let answer = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+            .await
+            .expect("answered in time");
+        assert!(matches!(
+            answer,
+            Response::Success { payload: ResponsePayload::Blocks(blocks) } if blocks.is_empty()
+        ));
     }
 
     /// A peer opening streams without end on one fetch protocol gets the

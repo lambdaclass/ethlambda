@@ -8,7 +8,7 @@ use libssz_types::SszList;
 
 use super::envelopes::{EnvelopesByRange, EnvelopesByRoot};
 use crate::beacon::messages::{
-    BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest,
+    BeaconBlocksByHeadRequest, BeaconMetaData, BeaconStatus, DataColumnsByRangeRequest,
     ExecutionPayloadEnvelopesByRangeRequest, Goodbye, Ping,
 };
 use crate::lean::messages::{BlocksByRootRequest, Status};
@@ -79,6 +79,9 @@ pub enum Request {
     /// both lean's cap and beacon's `MAX_REQUEST_BLOCKS`.
     BlocksByRoot(BlocksByRootRequest),
     BlocksByRange(BlocksByRangeRequest),
+    /// A block and its ancestors, newest first. Beacon-only, and only ever
+    /// received: this node registers the protocol inbound.
+    BlocksByHead(BeaconBlocksByHeadRequest),
     Status(BeaconStatus),
     Ping(Ping),
     /// The negotiated `metadata/N` protocol id.
@@ -114,6 +117,7 @@ impl Request {
         match self {
             Self::BlocksByRoot(request) => request.roots.len(),
             Self::BlocksByRange(request) => count(request.count),
+            Self::BlocksByHead(request) => count(request.count),
             Self::DataColumnsByRoot(identifiers) => identifiers
                 .iter()
                 .map(|identifier| identifier.columns.len())

@@ -1791,13 +1791,14 @@ pub struct StoredBlock {
     pub ssz: Vec<u8>,
 }
 
-/// This node's answer to a block request, by range or by root, on either
-/// chain, planned as the roots to send and read from the store one block per
-/// [`Iterator::next`].
+/// This node's answer to a block request, by range, by root or by head, on
+/// either chain, planned as the roots to send and read from the store one block
+/// per [`Iterator::next`].
 ///
-/// The plan is made up front ([`Store::canonical_beacon_blocks`],
+/// A by-head plan ([`Store::beacon_ancestors_of`]) is only the next root: each
+/// block read names the one after it. The others are made up front ([`Store::canonical_beacon_blocks`],
 /// [`Store::beacon_blocks_of`], and on lean [`Store::canonical_blocks`],
-/// [`Store::blocks_of`]) and holds roots only, so the answer is never
+/// [`Store::blocks_of`]) and hold roots only. Either way the answer is never
 /// in memory whole: a block is read, through
 /// [`Store::get_admitted_block_raw_ssz`], only when its turn comes, and a
 /// caller that stops early (a closed stream) never reads the rest. A block is
@@ -1815,14 +1816,37 @@ pub struct StoredBlock {
 #[derive(Clone)]
 pub struct StoredBlocks {
     store: Store,
-    roots: VecDeque<H256>,
+    plan: BlockPlan,
+}
+
+/// What a [`StoredBlocks`] still has to look at.
+#[derive(Clone)]
+enum BlockPlan {
+    /// These blocks, in this order; one that is not held is passed over.
+    Roots(VecDeque<H256>),
+    /// The block at `next`, then its parent, and so on: at most `left` blocks,
+    /// none below `from_slot`. A block that is not held ends the walk, since
+    /// nothing names the one below it.
+    Ancestors {
+        next: H256,
+        left: usize,
+        from_slot: u64,
+    },
+}
+
+impl BlockPlan {
+    /// A plan with nothing left in it.
+    const DONE: Self = Self::Roots(VecDeque::new());
 }
 
 impl StoredBlocks {
     /// How many blocks are still to be looked at: the most this can still
     /// yield.
     pub fn remaining(&self) -> usize {
-        self.roots.len()
+        match &self.plan {
+            BlockPlan::Roots(roots) => roots.len(),
+            BlockPlan::Ancestors { left, .. } => *left,
+        }
     }
 
     /// The rest of the plan, leaving this one empty: for a caller that moves
@@ -1830,8 +1854,29 @@ impl StoredBlocks {
     pub fn take_remaining(&mut self) -> Self {
         Self {
             store: self.store.clone(),
-            roots: std::mem::take(&mut self.roots),
+            plan: std::mem::replace(&mut self.plan, BlockPlan::DONE),
         }
+    }
+
+    /// The admitted block at `root`, `None` when this node has none.
+    fn read(&self, root: H256) -> Result<Option<StoredBlock>, Error> {
+        let found = self.store.get_admitted_block_raw_ssz(&root)?;
+        Ok(found.map(|(fork, ssz)| StoredBlock { root, fork, ssz }))
+    }
+
+    /// The next block of an ancestor walk and the root of the one after it,
+    /// `None` once the walk is over.
+    fn read_ancestor(
+        &self,
+        root: H256,
+        from_slot: u64,
+    ) -> Result<Option<(StoredBlock, H256)>, Error> {
+        let Some(block) = self.read(root)? else {
+            return Ok(None);
+        };
+        let (slot, parent_root) =
+            peek_beacon_block_link(&block.ssz).ok_or(Error::CorruptBlock(root))?;
+        Ok((slot >= from_slot).then_some((block, parent_root)))
     }
 }
 
@@ -1839,11 +1884,33 @@ impl Iterator for StoredBlocks {
     type Item = Result<StoredBlock, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(root) = self.roots.pop_front() {
-            match self.store.get_admitted_block_raw_ssz(&root) {
-                Ok(Some((fork, ssz))) => return Some(Ok(StoredBlock { root, fork, ssz })),
-                Ok(None) => continue,
-                Err(err) => return Some(Err(err)),
+        if let BlockPlan::Ancestors {
+            next,
+            left,
+            from_slot,
+        } = self.plan
+        {
+            // Over unless this read says where the walk goes on.
+            self.plan = BlockPlan::DONE;
+            if left == 0 {
+                return None;
+            }
+            return match self.read_ancestor(next, from_slot).transpose()? {
+                Ok((block, parent_root)) => {
+                    self.plan = BlockPlan::Ancestors {
+                        next: parent_root,
+                        left: left - 1,
+                        from_slot,
+                    };
+                    Some(Ok(block))
+                }
+                Err(err) => Some(Err(err)),
+            };
+        }
+        while let BlockPlan::Roots(roots) = &mut self.plan {
+            let root = roots.pop_front()?;
+            if let Some(read) = self.read(root).transpose() {
+                return Some(read);
             }
         }
         None
@@ -2239,6 +2306,18 @@ fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
     }
     let slot = ssz.get(offset..offset.checked_add(8)?)?;
     Some(u64::from_le_bytes(slot.try_into().ok()?))
+}
+
+/// The slot and parent root of a `SignedBeaconBlock`'s SSZ, without its fork
+/// selector byte. `BeaconBlock` opens with `slot`, `proposer_index` and
+/// `parent_root` at every fork. `None` when the bytes are too short to hold
+/// them.
+fn peek_beacon_block_link(ssz: &[u8]) -> Option<(u64, H256)> {
+    let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
+    let message = ssz.get(offset..)?;
+    let slot = u64::from_le_bytes(message.get(..8)?.try_into().ok()?);
+    let parent_root = H256::from_ssz_bytes(message.get(16..48)?).ok()?;
+    Some((slot, parent_root))
 }
 
 /// `root`'s block slot, for the reads the Beacon API makes: a failed read is
@@ -5810,7 +5889,7 @@ impl Store {
         }
         Ok(StoredBlocks {
             store: self.clone(),
-            roots,
+            plan: BlockPlan::Roots(roots),
         })
     }
 
@@ -5834,7 +5913,31 @@ impl Store {
     pub fn blocks_of(&self, roots: impl IntoIterator<Item = H256>) -> StoredBlocks {
         StoredBlocks {
             store: self.clone(),
-            roots: roots.into_iter().collect(),
+            plan: BlockPlan::Roots(roots.into_iter().collect()),
+        }
+    }
+
+    /// Beacon: the plan of a `BeaconBlocksByHead` answer, the block at `root`
+    /// and then its ancestors in descending slot order: at most `count` blocks,
+    /// none below `from_slot`.
+    ///
+    /// Reads nothing here. Each block's parent root comes out of its own bytes
+    /// when its turn comes, so the walk follows the branch `root` is on, which
+    /// need not be the canonical one, and a head change while it is written
+    /// cannot move it to another. It ends early at the first block this node
+    /// does not hold or never admitted: the anchor's parent, or `root` itself.
+    pub fn beacon_ancestors_of(&self, root: H256, count: usize, from_slot: u64) -> StoredBlocks {
+        assert!(
+            self.chain == Chain::Beacon,
+            "beacon_ancestors_of is beacon-only and was called on a lean store"
+        );
+        StoredBlocks {
+            store: self.clone(),
+            plan: BlockPlan::Ancestors {
+                next: root,
+                left: count,
+                from_slot,
+            },
         }
     }
 
@@ -18900,6 +19003,59 @@ mod tests {
             );
             assert_eq!(served(&store), [roots[0]]);
             assert_eq!(store.get_admitted_block(&roots[1]).unwrap(), None);
+        }
+
+        /// A by-head answer is the block named and its ancestors, newest
+        /// first, following parent links rather than the canonical index: at
+        /// most `count` of them, none below the slot given, and ending where
+        /// this node's blocks do.
+        #[test]
+        fn a_by_head_answer_walks_the_parents_of_the_block_named() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            // Slot 3 is skipped, and slot 5 has a block on each of two branches.
+            let mut roots = vec![anchor];
+            roots.extend(insert_consistent_chain(&mut store, 1..=2, anchor));
+            roots.extend(insert_consistent_chain(&mut store, 4..=5, roots[2]));
+            let fork = insert_consistent_chain(&mut store, 5..=5, roots[2])[0];
+            store
+                .update_checkpoints(crate::ForkCheckpoints::head_only(roots[4]))
+                .unwrap();
+            let served = |root, count, from_slot| -> Vec<H256> {
+                store
+                    .beacon_ancestors_of(root, count, from_slot)
+                    .map(|block| block.expect("read").root)
+                    .collect()
+            };
+
+            let newest_first: Vec<H256> = roots.iter().rev().copied().collect();
+            assert_eq!(served(roots[4], 128, 0), newest_first, "down to the anchor");
+            assert_eq!(served(roots[4], 2, 0), newest_first[..2]);
+            assert_eq!(served(roots[4], 1, 0), newest_first[..1]);
+            assert_eq!(served(roots[4], 0, 0), []);
+            // The floor is a slot, so a skipped one stops the walk above it.
+            assert_eq!(served(roots[4], 128, 3), newest_first[..2]);
+            assert_eq!(served(roots[4], 128, 2), newest_first[..3]);
+            assert_eq!(served(roots[2], 128, 3), [], "named below the floor");
+            // The branch asked for, though the head is on the other one.
+            assert_eq!(served(fork, 2, 0), [fork, roots[2]]);
+            assert_eq!(served(H256::repeat_byte(0xee), 128, 0), []);
+        }
+
+        /// A block parked before import is not the start of a by-head answer,
+        /// and neither is one an `INVALID` verdict took out of fork choice.
+        #[test]
+        fn a_by_head_answer_never_starts_at_a_parked_or_refused_block() {
+            let (mut store, anchor) = anchored_store(Arc::new(InMemoryBackend::new()));
+            let roots = insert_consistent_chain(&mut store, 1..=2, anchor);
+            let parked = beacon_test_block(3, roots[1]);
+            let parked_root = parked.message_hash_tree_root();
+            store.insert_pending_block(parked_root, parked).unwrap();
+            assert_eq!(store.beacon_ancestors_of(parked_root, 128, 0).count(), 0);
+
+            assert_eq!(store.beacon_ancestors_of(roots[1], 128, 0).count(), 3);
+            store.record_execution_verdict(roots[1], ExecutionVerdict::Invalid);
+            store.delete_live_chain_entries(&[(2, roots[1])]);
+            assert_eq!(store.beacon_ancestors_of(roots[1], 128, 0).count(), 0);
         }
 
         /// From gloas on an `INVALID` verdict is about a payload that travels

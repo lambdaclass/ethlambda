@@ -1,0 +1,15 @@
+# Planted bug: a by-head answer is as long as its peer asks for.
+# Invariant: NET-009
+# Expect: req_resp::handlers::tests::a_by_head_answer_keeps_to_the_count_and_the_served_epochs
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4194,7 +4194,7 @@ fn beacon_blocks_by_head(
+     if request.count == 0 {
+         return None;
+     }
+-    let count = request.count.min(MAX_REQUEST_BLOCKS_DENEB) as usize;
++    let count = request.count as usize;
+     let slots_per_epoch = preset::slots_per_epoch();
+     let from_slot = (wall_slot / slots_per_epoch)
+         .saturating_sub(store.config().min_epochs_for_block_requests)
