@@ -5689,6 +5689,7 @@ pub(crate) mod tests {
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
             deferred_columns: Default::default(),
+            partial_columns: Default::default(),
             seen_envelopes: ethlambda_state_transition::beacon::gossip::SeenEnvelopes::new(
                 crate::SEEN_ENVELOPES_CAPACITY,
             ),

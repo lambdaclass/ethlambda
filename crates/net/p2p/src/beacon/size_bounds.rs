@@ -346,6 +346,26 @@ pub(crate) fn max_fulu_data_column_sidecar_size(config: &Config) -> usize {
         .saturating_add(empty)
 }
 
+/// `compute_max_partial_data_column_sidecar_size`: the encoding of a partial
+/// message on a `fork` column topic holding every cell of the most blobs any
+/// block may carry: the containers' offsets, the bitmap, then a cell and a
+/// proof for each blob. Fulu's adds the header that may come with the cells,
+/// and with it a commitment for each blob.
+pub(crate) fn max_partial_data_column_sidecar_size(fork: ForkName, config: &Config) -> usize {
+    let blobs = max_blobs_ever(config).min(preset::MAX_BLOB_COMMITMENTS_PER_BLOCK);
+    let cells = 3 * OFFSET + max_bitlist(blobs) + blobs * (preset::BYTES_PER_CELL + KZG_POINT_SIZE);
+    if fork >= ForkName::Gloas {
+        return cells;
+    }
+    // The offset to the header list, the one to its only entry, and the one to
+    // that entry's commitments.
+    cells
+        + 3 * OFFSET
+        + SIGNED_BEACON_BLOCK_HEADER
+        + preset::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH * ROOT
+        + blobs * KZG_POINT_SIZE
+}
+
 /// The most blobs any block may carry under `config`:
 /// `MAX_BLOBS_PER_BLOCK_ELECTRA` or any blob schedule entry, whichever is
 /// largest, whether or not that entry is in force yet.
@@ -365,6 +385,44 @@ mod tests {
     use ethlambda_types::beacon::primitives::KzgProof;
 
     use super::*;
+
+    #[test]
+    fn the_partial_column_bound_is_the_largest_messages_encoding() {
+        let config = Config::mainnet();
+        let blobs = max_blobs_ever(&config);
+        let cells = vec![Cell::try_from(vec![0u8; preset::BYTES_PER_CELL]).unwrap(); blobs];
+        let proofs = vec![KzgProof::default(); blobs];
+        let header = fulu::PartialDataColumnHeader {
+            kzg_commitments: vec![Default::default(); blobs].try_into().unwrap(),
+            signed_block_header: Default::default(),
+            kzg_commitments_inclusion_proof: vec![
+                Root::ZERO;
+                preset::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH
+            ]
+            .try_into()
+            .unwrap(),
+        };
+        let fulu = fulu::PartialDataColumnSidecar {
+            cells_present_bitmap: vec![true; blobs].try_into().unwrap(),
+            partial_column: cells.clone().try_into().unwrap(),
+            kzg_proofs: proofs.clone().try_into().unwrap(),
+            header: vec![header].try_into().unwrap(),
+        };
+        let gloas = gloas::PartialDataColumnSidecar {
+            cells_present_bitmap: vec![true; blobs].try_into().unwrap(),
+            partial_column: cells.try_into().unwrap(),
+            kzg_proofs: proofs.try_into().unwrap(),
+        };
+        for (fork, encoded) in [
+            (ForkName::Fulu, fulu.to_ssz()),
+            (ForkName::Gloas, gloas.to_ssz()),
+        ] {
+            assert_eq!(
+                max_partial_data_column_sidecar_size(fork, &config),
+                encoded.len()
+            );
+        }
+    }
 
     #[test]
     fn the_column_bound_is_the_largest_sidecars_encoding() {

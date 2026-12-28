@@ -766,8 +766,9 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             }
             let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
-            let params =
+            let mut params =
                 beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;
+            params.wire.partial_columns = mainnet.partial_data_columns;
 
             // Cloned ahead of the move into `WireConfig::Beacon` below: the
             // chain actor needs its own copy to gate fulu import on, the same

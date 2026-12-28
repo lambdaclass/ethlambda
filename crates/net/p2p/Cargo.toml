@@ -34,6 +34,8 @@ rayon.workspace = true
 libp2p = { version = "0.57.1", features = [
     "ed25519",
     "gossipsub",
+    # Partial data columns: `beacon::partial_columns`.
+    "gossipsub-partial-messages",
     "identify",
     "macros",
     "metrics",

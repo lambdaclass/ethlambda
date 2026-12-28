@@ -13,6 +13,7 @@ pub mod column;
 pub mod envelope;
 pub mod execution_payload_bid;
 pub mod operations;
+pub mod partial_column;
 pub mod payload_attestation;
 pub mod proposer_preferences;
 pub mod signatures;
@@ -239,6 +240,9 @@ pub enum IgnoreReason {
     /// EIP-8560 applies at the wall clock's epoch: ignored before any other
     /// rule of the topic, never applied to fork choice, never relayed.
     AttesterSlashingsDisabled,
+    /// A fulu partial column message carries cells of a block whose header has
+    /// not been validated yet.
+    HeaderUnseen,
 }
 
 impl IgnoreReason {
@@ -288,6 +292,7 @@ impl IgnoreReason {
             Self::BidLimitReached => "bid_limit_reached",
             Self::SyncCommitteeUnavailable => "sync_committee_unavailable",
             Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
+            Self::HeaderUnseen => "header_unseen",
         }
     }
 }
@@ -406,6 +411,9 @@ pub enum RejectReason {
     /// A block subject to EIP-8560 (its slot's epoch at or after
     /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`) whose body carries an attester slashing.
     AttesterSlashingsDisabled,
+    /// A fulu partial column message's header is not the block its group
+    /// names, or differs from the one validated before it for that block.
+    HeaderMismatch,
 }
 
 impl RejectReason {
@@ -467,6 +475,7 @@ impl RejectReason {
             Self::InvalidOperation => "invalid_operation",
             Self::SubcommitteeIndex => "subcommittee_index",
             Self::AttesterSlashingsDisabled => "attester_slashings_disabled",
+            Self::HeaderMismatch => "header_mismatch",
         }
     }
 }

@@ -1716,6 +1716,17 @@ fn build_swarm_with_filter(
                 &column_subnets,
                 &beacon.attestation_subnets,
             );
+            if beacon.partial_columns {
+                // Ahead of the joins, which tell peers whether this node takes
+                // partial messages.
+                for topic in beacon::partial_columns::column_topics(beacon.fork, beacon.fork_digest)
+                {
+                    swarm
+                        .behaviour_mut()
+                        .gossipsub
+                        .enable_partials_for_topic(topic.hash(), true);
+                }
+            }
             for topic in &topics.topics {
                 swarm.behaviour_mut().gossipsub.subscribe(topic)?;
                 info!(topic = %topic, "Subscribed to beacon topic");
@@ -1762,6 +1773,7 @@ fn build_swarm_with_filter(
                     ),
                 ),
                 attestation_subnets: beacon.attestation_subnets,
+                partial_columns: beacon.partial_columns,
                 sync_committee_subnets: std::collections::BTreeMap::new(),
                 metadata: MetaDataController::default(),
             };
@@ -1922,6 +1934,7 @@ impl P2P {
             ),
             seen_block_columns: SeenBlockColumns::new(SEEN_COLUMNS_CAPACITY),
             deferred_columns: Default::default(),
+            partial_columns: Default::default(),
             seen_envelopes: SeenEnvelopes::new(SEEN_ENVELOPES_CAPACITY),
             seen_payload_attestations: SeenPayloadAttestations::new(
                 SEEN_PAYLOAD_ATTESTATIONS_CAPACITY,
@@ -2201,6 +2214,9 @@ pub struct P2PServer {
     /// Gossip verdicts of gloas sidecars waiting on their deferred validation.
     /// See [`beacon::deferred_columns`].
     pub(crate) deferred_columns: beacon::deferred_columns::DeferredColumns,
+    /// The blocks whose cells this node exchanges in partial messages. See
+    /// [`beacon::partial_columns`].
+    pub(crate) partial_columns: beacon::partial_columns::PartialColumns,
     /// The first valid `execution_payload` per `(block root, builder index)`
     /// accepted from gossip.
     pub(crate) seen_envelopes: SeenEnvelopes,
@@ -3079,6 +3095,7 @@ impl Handler<CheckDataColumnSidecars> for P2PServer {
 impl Handler<BlockStateReady> for P2PServer {
     async fn handle(&mut self, msg: BlockStateReady, ctx: &Context<Self>) {
         beacon::verdict::release_parked_votes(self, ctx, msg.block_root);
+        beacon::partial_columns::on_block_ready(self, ctx, msg.block_root);
     }
 }
 
@@ -3929,12 +3946,29 @@ async fn handle_behaviour_event(
         // A peer joined a topic: it may cover a subnet this node is short of,
         // and proposer preferences whose publish found no peer on it go out
         // now. The second is how a publish waits for a peer.
-        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Subscribed { peer_id, topic }) => {
+        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Subscribed {
+            peer_id,
+            topic,
+            supports_partial: _,
+            requests_partial: _,
+        }) => {
             server.peer_joined_topic(peer_id, topic.as_str());
             return beacon::builder_market::on_peer_subscribed(server, topic.as_str()).await;
         }
         BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Unsubscribed { peer_id, topic }) => {
             return server.peer_left_topic(&peer_id, topic.as_str());
+        }
+        // The peer's metadata is gossipsub's to answer; see the handler.
+        BehaviourEvent::Gossipsub(libp2p::gossipsub::Event::Partial {
+            topic_hash,
+            peer_id,
+            group_id,
+            message,
+            metadata: _,
+        }) => {
+            return beacon::partial_columns::handle_message(
+                server, ctx, peer_id, topic_hash, group_id, message,
+            );
         }
         BehaviourEvent::Gossipsub(_) => return,
         BehaviourEvent::ReqResp(event) => event.into_tagged(),
@@ -4930,6 +4964,7 @@ pub(crate) mod test_support {
                 custody_since_slot: 0,
                 attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
+                partial_columns: true,
             })),
         }
     }
@@ -5061,6 +5096,7 @@ pub(crate) mod test_support {
                 crate::SEEN_COLUMNS_CAPACITY,
             ),
             deferred_columns: Default::default(),
+            partial_columns: Default::default(),
             seen_envelopes: ethlambda_state_transition::beacon::gossip::envelope::SeenEnvelopes::new(
                 crate::SEEN_ENVELOPES_CAPACITY,
             ),
@@ -6584,6 +6620,7 @@ mod tests {
             custody_since_slot: 0,
             attached_validators: Default::default(),
             attestation_subnets: Vec::new(),
+            partial_columns: true,
         }))
     }
 
@@ -7142,6 +7179,7 @@ mod tests {
                     custody_since_slot: 0,
                     attached_validators: Default::default(),
                     attestation_subnets: Vec::new(),
+                    partial_columns: true,
                 })),
             })
             .expect("swarm builds")
@@ -8326,6 +8364,7 @@ mod tests {
                 custody_since_slot: 0,
                 attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
+                partial_columns: true,
             })),
         })
         .expect("swarm builds");

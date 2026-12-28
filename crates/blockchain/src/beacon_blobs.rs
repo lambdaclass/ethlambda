@@ -54,8 +54,9 @@
 //!   blob transactions keep arriving in its pool; a later ask is not useless,
 //!   just not worth the delay.)
 //! - **V2, not V3.** V3 answers partially, but a column needs one cell from
-//!   every blob, so a partial blob set builds no complete column and this node
-//!   has no partial-column assembly.
+//!   every blob, so a partial blob set builds no complete column. Its cells
+//!   could go to p2p's partial column exchange instead, which is not done yet
+//!   (`docs/beacon_engine.md`).
 //! - **Checked like a fetched column.** The specification lets a node skip
 //!   verifying blobs from its own execution client, but this node does not:
 //!   the built sidecars go through the same chain checks a fetched column does

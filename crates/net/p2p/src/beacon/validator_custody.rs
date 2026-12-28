@@ -388,6 +388,7 @@ mod tests {
                 das::sampling_size(custody_group_count),
             ),
             attestation_subnets: Vec::new(),
+            partial_columns: true,
             sync_committee_subnets: Default::default(),
         };
         wire.publish_metadata();

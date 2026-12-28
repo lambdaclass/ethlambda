@@ -20,7 +20,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::{
     Behaviour, BehaviourEvent, ReqRespProtocol, ReqRespRequestId, RequestId,
     admission_limits::{AdmissionDenied, DialClass},
-    beacon::scoring,
+    beacon::{partial_columns::OutgoingPartial, scoring},
     metrics,
     req_resp::behaviour::request_timeout,
     req_resp::request_gate::{Admission, CappedProtocol, RequestGate, Waiting},
@@ -68,6 +68,20 @@ pub enum SwarmCommand {
         /// at debug itself.
         outcome_tx: Option<tokio::sync::oneshot::Sender<PublishOutcome>>,
     },
+    /// Offer one column's cells to the peers that take partial messages.
+    PublishPartial {
+        topic: IdentTopic,
+        partial: OutgoingPartial,
+    },
+    /// Tell gossipsub a peer's partial message was invalid. It holds none for
+    /// a verdict, so there is nothing to say of a valid one.
+    ReportInvalidPartial {
+        peer: PeerId,
+        topic: libp2p::gossipsub::TopicHash,
+    },
+    /// Exchange partial messages on these topics. Only before they are
+    /// joined: a join tells peers whether this node takes them.
+    EnablePartials(Vec<IdentTopic>),
     /// Join a topic after startup: the aggregator subnets, which a validator
     /// client names slot by slot.
     Subscribe(libp2p::gossipsub::IdentTopic),
@@ -381,6 +395,27 @@ impl SwarmHandle {
             })
             .is_ok();
         PublishReceipt(queued.then_some(outcome_rx))
+    }
+
+    pub(crate) fn publish_partial(&self, topic: IdentTopic, partial: OutgoingPartial) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::PublishPartial { topic, partial })
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot publish a partial message"));
+    }
+
+    pub(crate) fn report_invalid_partial(&self, peer: PeerId, topic: libp2p::gossipsub::TopicHash) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::ReportInvalidPartial { peer, topic })
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot report a partial message"));
+    }
+
+    pub(crate) fn enable_partials(&self, topics: Vec<IdentTopic>) {
+        let _ = self
+            .cmd_tx
+            .send(SwarmCommand::EnablePartials(topics))
+            .inspect_err(|_| debug!("Swarm adapter closed, cannot enable partial messages"));
     }
 
     pub fn subscribe(&self, topic: libp2p::gossipsub::IdentTopic) {
@@ -963,6 +998,25 @@ fn execute(
                     let _ = result
                         .inspect_err(|err| debug!(%topic, %err, "Swarm adapter: publish failed"));
                 }
+            }
+        }
+        SwarmCommand::PublishPartial { topic, partial } => {
+            // Mostly that no peer on the topic takes them, as before a
+            // network's clients support it.
+            let _ = swarm
+                .behaviour_mut()
+                .gossipsub
+                .publish_partial(topic.clone(), partial)
+                .inspect_err(|err| trace!(%topic, %err, "Swarm adapter: partial publish failed"));
+        }
+        SwarmCommand::ReportInvalidPartial { peer, topic } => {
+            let gossipsub = &mut swarm.behaviour_mut().gossipsub;
+            gossipsub.report_invalid_partial(peer, &topic);
+        }
+        SwarmCommand::EnablePartials(topics) => {
+            let gossipsub = &mut swarm.behaviour_mut().gossipsub;
+            for topic in topics {
+                gossipsub.enable_partials_for_topic(topic.hash(), true);
             }
         }
         SwarmCommand::Subscribe(topic) => {

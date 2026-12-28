@@ -9,7 +9,7 @@
 //! filters these same directories out of its own collection, so the two
 //! runners partition the tree rather than both claiming it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ use ethlambda_state_transition::beacon::builder_market::BuilderMarket;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
     BeaconState, Checkpoint, DataColumnSidecar, SignedAggregateAndProof, SignedBeaconBlock, altair,
-    electra, gloas, phase0,
+    electra, fulu, gloas, phase0,
 };
 use ethlambda_state_transition::beacon::fork_choice::{
     self, DataAvailability, PayloadStatusEnum, PayloadValidity, Store,
@@ -57,6 +57,7 @@ const HANDLERS: &[&str] = &[
     "gossip_bls_to_execution_change",
     "gossip_sync_committee_message",
     "gossip_sync_committee_contribution_and_proof",
+    "gossip_partial_data_column_sidecar",
 ];
 
 /// The forks each of [`HANDLERS`] validates. A case from any other fork is
@@ -65,13 +66,15 @@ const HANDLERS: &[&str] = &[
 ///
 /// `case.in_scope()` alone would pass every fork up to gloas, since the state
 /// transition handles them all; the gossip rules do not. The block rules
-/// (`beacon::gossip::block`) and the column rules (`beacon::gossip::column`)
-/// have both fulu's and gloas's, and so do the aggregate and attestation
-/// rules (`beacon::gossip::{aggregate, attestation}`): electra's, which fulu
-/// keeps, and gloas's payload-flag modification of them.
+/// (`beacon::gossip::block`) and the column rules (`beacon::gossip::column`
+/// and `partial_column`) have both fulu's and gloas's, and so do the aggregate
+/// and attestation rules (`beacon::gossip::{aggregate, attestation}`):
+/// electra's, which fulu keeps, and gloas's payload-flag modification of them.
 fn validated_forks(handler: &str) -> &'static [ForkName] {
     match handler {
-        "gossip_data_column_sidecar" | "gossip_beacon_block" => &[ForkName::Fulu, ForkName::Gloas],
+        "gossip_data_column_sidecar"
+        | "gossip_partial_data_column_sidecar"
+        | "gossip_beacon_block" => &[ForkName::Fulu, ForkName::Gloas],
         "gossip_beacon_aggregate_and_proof" | "gossip_beacon_attestation" => {
             &[ForkName::Fulu, ForkName::Gloas]
         }
@@ -108,7 +111,7 @@ fn validated_forks(handler: &str) -> &'static [ForkName] {
 /// Gloas's own topics (EIP-7732 ePBS) are all in [`HANDLERS`] now: the
 /// envelope, the payload attestation, the builder's bid and the proposer's
 /// preferences.
-const IGNORED_HANDLERS: &[&str] = &["gossip_blob_sidecar", "gossip_partial_data_column_sidecar"];
+const IGNORED_HANDLERS: &[&str] = &["gossip_blob_sidecar"];
 
 /// The topics whose vectors need [`rebase_stale_header`].
 const OPERATION_TOPICS: &[&str] = &[
@@ -137,6 +140,10 @@ const SKIPPED: &[(&str, &str)] = &[
         "a block seen without a post-state is queued, not rejected, until a bad-block cache exists",
     ),
     (
+        "gossip_partial_data_column_sidecar__reject_parent_failed_validation",
+        "a parent seen without a post-state is queued, not rejected, until a bad-block cache exists",
+    ),
+    (
         "gossip_beacon_aggregate_and_proof__reject_block_failed_validation",
         "a vote block seen without a post-state is ignored, not rejected, until a bad-block cache exists",
     ),
@@ -163,7 +170,16 @@ struct Meta {
     #[serde(default)]
     blocks: Vec<StoreBlock>,
     finalized_checkpoint: Option<FinalizedOverride>,
+    /// The partial column headers validated before the case's messages.
+    #[serde(default)]
+    seen_partial_data_column_headers: Vec<SeenPartialHeader>,
     messages: Vec<GossipMessage>,
+}
+
+#[derive(serde::Deserialize)]
+struct SeenPartialHeader {
+    block_root: String,
+    header: String,
 }
 
 impl Meta {
@@ -203,6 +219,10 @@ struct GossipMessage {
     /// see [`GossipMessage::arrival_ms`] for the others.
     current_time_ms: Option<u64>,
     subnet_id: Option<u64>,
+    /// A partial message's group, as SSZ without its version byte.
+    group_id: Option<String>,
+    /// A partial message's column.
+    column_index: Option<u64>,
     message: String,
     expected: String,
     reason: Option<String>,
@@ -668,6 +688,11 @@ fn run_case(case: &Case) -> Result<(), String> {
     let mut seen_operations = SeenOperations::default();
     let mut seen_sync_messages = SeenSyncCommitteeMessages::new(capacity);
     let mut seen_sync_contributions = SeenSyncContributions::new(capacity, capacity);
+    let mut seen_partial_headers: HashMap<Root, fulu::PartialDataColumnHeader> = meta
+        .seen_partial_data_column_headers
+        .iter()
+        .map(|seen| (parse_root(&seen.block_root), case.ssz(&seen.header)))
+        .collect();
 
     let store_ms = store
         .time_ms()
@@ -719,6 +744,38 @@ fn run_case(case: &Case) -> Result<(), String> {
                         }
                         outcome
                     }
+                }
+            }
+            "partial_data_column_sidecar" => {
+                let group_id = message
+                    .group_id
+                    .as_deref()
+                    .ok_or("a partial message names its group")?;
+                let column_index = message
+                    .column_index
+                    .ok_or("a partial message names its column")?;
+                if case.fork == ForkName::Gloas {
+                    rules::partial_column::validate_gloas(
+                        &store,
+                        &case.ssz(&message.message),
+                        &case.ssz(group_id),
+                        column_index,
+                    )
+                } else {
+                    let sidecar: fulu::PartialDataColumnSidecar = case.ssz(&message.message);
+                    let group: fulu::PartialDataColumnGroupID = case.ssz(group_id);
+                    let (outcome, header_validated) = rules::partial_column::validate_fulu(
+                        seen_partial_headers.get(&group.beacon_block_root),
+                        &store,
+                        &sidecar,
+                        group.beacon_block_root,
+                        column_index,
+                        now_ms,
+                    );
+                    if header_validated && let Some(header) = sidecar.header.first() {
+                        seen_partial_headers.insert(group.beacon_block_root, header.clone());
+                    }
+                    outcome
                 }
             }
             "beacon_aggregate_and_proof" => {

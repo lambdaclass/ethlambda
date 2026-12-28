@@ -20,8 +20,8 @@ use ethlambda_types::time::unix_now_ms;
 use libp2p::gossipsub::IdentTopic;
 use tracing::{error, info, warn};
 
-use super::BeaconWire;
 use super::topics::{self, BeaconTopics};
+use super::{BeaconWire, partial_columns};
 use crate::discovery::dial::save_served_enr;
 use crate::{P2PServer, Wire, metrics};
 
@@ -251,6 +251,10 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
             &column_subnets,
             &wire.attestation_subnets,
         );
+        if wire.partial_columns {
+            let topics = partial_columns::column_topics(entry.fork, entry.digest);
+            server.swarm_handle.enable_partials(topics);
+        }
         for topic in &joined.topics {
             server.swarm_handle.subscribe(topic.clone());
             changes.subscribed.push(topic.to_string());
@@ -558,6 +562,51 @@ mod tests {
         apply(&mut server, BPO + 2);
         assert_eq!(digests(&server), (bpo, vec![]));
         assert!(!server.wire.beacon().unwrap().holds_digest(before));
+    }
+
+    /// A digest joined for a fork takes partial messages on every column topic
+    /// before joining any, since a join tells peers whether this node takes
+    /// them.
+    #[tokio::test]
+    async fn partial_messages_are_enabled_ahead_of_a_digests_joins() {
+        use crate::swarm_adapter::{SwarmCommand, SwarmHandle};
+
+        for enabled_here in [true, false] {
+            let mut server = unconnected_beacon_server(config(), 0).await;
+            apply(&mut server, BPO - 2);
+            let crate::Wire::Beacon(wire) = &mut server.wire else {
+                panic!("a beacon wire");
+            };
+            wire.partial_columns = enabled_here;
+            let bpo = wire.schedule.digest_at(BPO);
+            let (swarm_handle, mut commands) = SwarmHandle::capturing();
+            server.swarm_handle = swarm_handle;
+
+            apply(&mut server, BPO - 1);
+
+            let mut enabled = Vec::new();
+            let mut joined = 0;
+            while let Ok(command) = commands.try_recv() {
+                match command {
+                    SwarmCommand::EnablePartials(topics) => {
+                        assert_eq!(joined, 0, "a join came first");
+                        enabled.extend(topics.iter().map(IdentTopic::hash));
+                    }
+                    SwarmCommand::Subscribe(_) => joined += 1,
+                    _ => {}
+                }
+            }
+            assert!(joined > 0);
+            let expected = if enabled_here {
+                partial_columns::column_topics(ForkName::Fulu, bpo)
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                enabled,
+                expected.iter().map(IdentTopic::hash).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// A digest switch records its new `MetaData` sequence number in the data

@@ -1271,7 +1271,7 @@ pub(crate) mod tests {
     /// under `root` with a post-state, and its sidecars at every column in
     /// `columns`, carrying the real cells and proofs: sidecars every chain
     /// rule passes.
-    fn stored_gloas_block_and_sidecars(
+    pub(crate) fn stored_gloas_block_and_sidecars(
         store: &mut Store,
         slot: u64,
         root: Root,

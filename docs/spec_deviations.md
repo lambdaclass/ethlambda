@@ -936,6 +936,29 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   seconds late. The downscore waits on column topic score parameters, or an
   application-level peer score.
 
+## Partial data columns
+
+- **The specification** (`{fulu,gloas}/partial-columns/p2p-interface.md`):
+  - A fulu header whose parent failed validation is rejected.
+  - Useful new cells should be reported to gossipsub as a positive first
+    message delivery, and invalid data as an invalid one.
+  - A proposer including private blobs SHOULD push their cells before being
+    asked, and a client SHOULD have a flag to push every cell when proposing.
+- **ethlambda** (`p2p/src/beacon/partial_columns.rs`):
+  - Such a header is dropped, not rejected, as a whole sidecar with such a
+    parent is queued: there is no cache of blocks that failed validation.
+  - Invalid messages are reported, valid ones are not. Neither changes a score,
+    since column topics have no score parameters.
+  - Cells go only to a peer that asked for them, and there is no flag. The
+    header alone is pushed.
+- **Why:** column topics are unscored as in every client but Prysm (see
+  `beacon_wire.md`, "Peer scoring"). Pushing cells is off by default in the
+  specification as well, and this node cannot tell a private blob from a
+  public one.
+- **Consequence:** a proposal's cells take one more round trip to the first
+  peers than pushed ones would. A peer that sends invalid cells costs one KZG
+  batch a message, within the pool's bounds, and is not charged for it.
+
 ## Columns built from the execution client's blobs are verified
 
 - **The specification:** fulu `p2p-interface.md`, "Distributed blob publishing

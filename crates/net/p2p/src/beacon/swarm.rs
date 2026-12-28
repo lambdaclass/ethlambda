@@ -195,6 +195,8 @@ pub struct BeaconWireConfig {
     /// set, and a peer computes the same set from this node's id, so deriving
     /// it twice is how the two would come to disagree.
     pub attestation_subnets: Vec<u64>,
+    /// See [`BeaconWire::partial_columns`](crate::beacon::BeaconWire).
+    pub partial_columns: bool,
 }
 
 #[cfg(test)]
@@ -343,6 +345,7 @@ mod tests {
                 custody_since_slot: 0,
                 attached_validators: Default::default(),
                 attestation_subnets: Vec::new(),
+                partial_columns: true,
             })),
         })
         .expect("swarm builds");

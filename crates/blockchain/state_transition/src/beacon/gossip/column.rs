@@ -772,7 +772,7 @@ pub fn kzg_verdicts_in_parallel(
 /// What [`judge_header_against_parent`] does when the parent state's proposer
 /// lookahead has no answer for the sidecar's slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PastLookahead {
+pub(super) enum PastLookahead {
     /// Skip the proposer rule, as gossip does: [`stateful_checks`] queues the
     /// sidecar after its last REJECT rule instead ([`lookahead_covers`]), since
     /// advancing a state takes longer than a gossip verdict can wait.
@@ -794,7 +794,7 @@ enum PastLookahead {
 /// walk, and before its caller pays for the inclusion proof or the KZG proofs.
 /// The advancement last: it is the one step whose cost grows with how old a
 /// parent the header names, and any validator can sign a header naming any.
-fn judge_header_against_parent(
+pub(super) fn judge_header_against_parent(
     store: &Store,
     signed_header: &SignedBeaconBlockHeader,
     parent_state: &BeaconState,
@@ -1060,15 +1060,15 @@ pub fn stateful_checks_gloas(store: &Store, sidecar: &gloas::DataColumnSidecar) 
 /// What a gloas sidecar's rules read of the block it names: its slot, and the
 /// commitments of its bid, or the verdict for a block that has no bid.
 #[derive(Debug, Clone)]
-struct GloasBlock {
-    slot: Slot,
-    commitments: Result<Vec<KzgCommitment>, Outcome>,
+pub(super) struct GloasBlock {
+    pub(super) slot: Slot,
+    pub(super) commitments: Result<Vec<KzgCommitment>, Outcome>,
 }
 
 /// The block `root` names, as far as its sidecars' rules need it, or the
 /// verdict [`judgeable_block_gloas`] gives for why it cannot be judged against
 /// yet. Decodes the block, so [`ChainPrechecks`] asks it once per block.
-fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
+pub(super) fn gloas_block(store: &Store, root: &Root) -> Result<GloasBlock, Outcome> {
     let block = judgeable_block_gloas(store, root)?;
     let commitments = match &block {
         SignedBeaconBlock::Gloas(block) => Ok(block
@@ -1213,7 +1213,7 @@ pub fn validate_gloas(
 /// which advances the state to the slot's epoch instead and so can answer for
 /// a slot outside the lookahead window, at the cost of an epoch transition
 /// this path cannot afford.
-fn lookahead_covers(parent_state: &BeaconState, slot: Slot) -> Result<(), Outcome> {
+pub(super) fn lookahead_covers(parent_state: &BeaconState, slot: Slot) -> Result<(), Outcome> {
     if precheck::fixed_proposer(parent_state, slot).is_none() {
         return Err(Outcome::Queue(QueueReason::ShufflingUnavailable));
     }
