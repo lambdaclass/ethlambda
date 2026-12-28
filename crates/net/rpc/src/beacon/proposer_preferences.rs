@@ -338,6 +338,8 @@ impl Turn<'_> {
         let recorded = self.market.record_preferences(signed.clone(), wall_slot);
         if recorded {
             self.unpublished = Some(signed.clone());
+            // Before the handoff, whose end has the chain actor re-check.
+            self.market.note_preferences_submitted(signed);
         }
         recorded
     }
@@ -445,12 +447,12 @@ async fn post_proposer_preferences(
     response
 }
 
-/// Whether `market` holds `signed` itself for its slot and dependent root,
-/// rather than another message: an identical entry is a success.
+/// Whether `market` holds the submitted `signed` itself for its slot and
+/// dependent root, rather than another message: an identical entry is a
+/// success. Held ones are marked as submitted here, which has the node prepare
+/// payloads for their proposer, whether gossip or a request recorded them.
 fn holds(market: &SharedBuilderMarket, signed: &SignedProposerPreferences) -> bool {
-    let message = &signed.message;
-    let held = market.preferences(message.proposal_slot, message.dependent_root);
-    held.as_ref() == Some(signed)
+    market.note_preferences_submitted(signed)
 }
 
 /// Validate, record and publish each entry, in order. Every check of whether
@@ -855,11 +857,47 @@ mod tests {
             *world.network.proposer_preferences.lock().unwrap(),
             vec![signed.clone()]
         );
+        assert!(
+            world
+                .market
+                .preferences_submitted(signed.message.proposal_slot, signed.message.dependent_root)
+        );
         assert_eq!(
             world
                 .market
                 .preferences(signed.message.proposal_slot, signed.message.dependent_root),
             Some(signed)
+        );
+    }
+
+    /// A validator client posts to several nodes, so gossip can bring its
+    /// preferences here before its own request does. The request still tells
+    /// this node to prepare for the proposer, which gossip alone does not.
+    #[tokio::test]
+    async fn submitting_preferences_gossip_already_brought_marks_them() {
+        let world = World::new();
+        let app = world_app(&world);
+        let signed = world.preferences(ExecutionAddress::repeat_byte(0xaa), 30_000_000);
+        let slot = signed.message.proposal_slot;
+        assert!(world.market.record_preferences(signed.clone(), slot));
+        assert!(!world.market.any_preferences_submitted(slot));
+
+        let body = serde_json::to_string(&[&signed]).unwrap();
+        let (status, json) = post_preferences(&app, Some("gloas"), body).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(
+            world
+                .market
+                .preferences_submitted(slot, signed.message.dependent_root)
+        );
+        assert!(
+            world
+                .network
+                .proposer_preferences
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "peers already have them"
         );
     }
 

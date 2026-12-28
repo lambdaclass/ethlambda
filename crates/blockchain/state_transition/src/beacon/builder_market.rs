@@ -264,6 +264,9 @@ struct PooledPreferences {
     /// delivered, which peers already relay. Kept with the entry so it is
     /// pruned with it.
     publish_owed: bool,
+    /// Set once a validator client submitted them through this node's Beacon
+    /// API: the proposer is then one this node prepares payloads for.
+    submitted: bool,
 }
 
 #[derive(Debug)]
@@ -466,6 +469,7 @@ impl BuilderMarket {
         let pooled = PooledPreferences {
             signed,
             publish_owed: false,
+            submitted: false,
         };
         cache.insert(key, pooled);
         while cache.len() > MAX_PREFERENCES {
@@ -489,6 +493,42 @@ impl BuilderMarket {
             cache.remove(&key);
         }
         held
+    }
+
+    /// Notes that a validator client submitted `signed` through this node's
+    /// Beacon API, if it is what the market holds under its slot and dependent
+    /// root, and answers whether it is. Whoever recorded it first: a client
+    /// posts to several nodes, so gossip can bring the same message before its
+    /// own submission arrives.
+    pub fn note_preferences_submitted(&self, signed: &gloas::SignedProposerPreferences) -> bool {
+        let key = (signed.message.proposal_slot, signed.message.dependent_root);
+        let mut cache = lock(&self.preferences);
+        let Some(pooled) = cache
+            .get_mut(&key)
+            .filter(|pooled| pooled.signed == *signed)
+        else {
+            return false;
+        };
+        pooled.submitted = true;
+        true
+    }
+
+    /// Whether the preferences held for `proposal_slot` under `dependent_root`
+    /// were submitted to this node ([`Self::note_preferences_submitted`]),
+    /// rather than only heard on gossip.
+    pub fn preferences_submitted(&self, proposal_slot: Slot, dependent_root: Root) -> bool {
+        lock(&self.preferences)
+            .get(&(proposal_slot, dependent_root))
+            .is_some_and(|pooled| pooled.submitted)
+    }
+
+    /// Whether any preferences for `proposal_slot` were submitted to this node,
+    /// under whatever dependent root.
+    pub fn any_preferences_submitted(&self, proposal_slot: Slot) -> bool {
+        lock(&self.preferences)
+            .range((proposal_slot, Root::ZERO)..)
+            .take_while(|((slot, _), _)| *slot == proposal_slot)
+            .any(|(_, pooled)| pooled.submitted)
     }
 
     /// Records whether `signed` is still owed a gossip publish by this node:
@@ -1031,6 +1071,33 @@ mod tests {
         );
         assert!(!market.remove_preferences(&held));
         assert!(market.record_preferences(prefs(40, 1, 4), 38));
+    }
+
+    /// Every proposer on the network gossips its preferences, so only a
+    /// submission to this node marks them, and only the message held.
+    #[test]
+    fn only_submitted_preferences_are_marked_as_this_nodes() {
+        let market = BuilderMarket::default();
+        let (gossiped, submitted) = (prefs(40, 1, 3), prefs(41, 2, 4));
+        assert!(market.record_preferences(gossiped, 38));
+        assert!(!market.note_preferences_submitted(&submitted), "not held");
+        assert!(market.record_preferences(submitted.clone(), 38));
+        assert!(!market.any_preferences_submitted(41));
+
+        assert!(!market.note_preferences_submitted(&prefs(41, 2, 5)));
+        assert!(!market.preferences_submitted(41, Root::repeat_byte(2)));
+        assert!(market.note_preferences_submitted(&submitted));
+        assert!(market.preferences_submitted(41, Root::repeat_byte(2)));
+        assert!(!market.preferences_submitted(41, Root::repeat_byte(1)));
+        assert!(!market.preferences_submitted(40, Root::repeat_byte(1)));
+        assert!(market.any_preferences_submitted(41));
+        assert!(!market.any_preferences_submitted(40));
+        assert!(!market.any_preferences_submitted(42));
+
+        // Taken back, the mark goes with them.
+        assert!(market.remove_preferences(&submitted));
+        assert!(market.record_preferences(submitted, 38));
+        assert!(!market.any_preferences_submitted(41));
     }
 
     #[test]
