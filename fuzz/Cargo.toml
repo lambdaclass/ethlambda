@@ -39,8 +39,8 @@ ethlambda-validator = { path = "../crates/validator" }
 
 # The same revision the root workspace pins: these are the SSZ traits the
 # containers implement, so a second copy would not be the same trait.
-libssz = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
-libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
+libssz = { git = "https://github.com/lambdaclass/libssz", rev = "70102bd65813ffa21cd33230dd579bf685275291" }
+libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "70102bd65813ffa21cd33230dd579bf685275291" }
 
 # Drives the req/resp response decoders, which are async over an `AsyncRead`,
 # on an in-memory cursor.

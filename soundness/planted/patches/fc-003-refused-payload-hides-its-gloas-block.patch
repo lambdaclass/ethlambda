@@ -1,0 +1,14 @@
+# Planted bug: an INVALID payload verdict hides the gloas block too, which stays in fork choice on its EMPTY branch
+# Invariant: FC-003
+# Expect: store::tests::beacon_api_index::a_gloas_block_whose_own_payload_was_refused_is_still_admitted
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -2357,7 +2357,6 @@
+ ) -> Result<bool, Error> {
+     if chain == Chain::Beacon
+         && Store::read_execution_verdict(view, root)? == Some(ExecutionVerdict::Invalid)
+-        && !refused_payload_spares_block_in(view, root)?
+     {
+         return Ok(false);
+     }

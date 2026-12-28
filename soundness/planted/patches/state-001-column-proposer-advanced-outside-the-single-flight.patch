@@ -2,18 +2,23 @@
 # Invariant: STATE-001
 # Expect: beacon::gossip::column::tests::past_the_lookahead_the_parent_is_advanced_through_the_stores_single_flight
 diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
-index 3a0cae97..29717508 100644
 --- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
 +++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
-@@ -798,30 +798,11 @@ fn advanced_proposer(
+@@ -869,36 +869,11 @@
      parent_state: &BeaconState,
      slot: Slot,
  ) -> Result<ValidatorIndex, Outcome> {
 -    let config = store.config();
 -    let epoch = compute_epoch_at_slot(slot);
--    if compute_epoch_at_slot(parent_state.slot()) == epoch {
+-    let parent_epoch = compute_epoch_at_slot(parent_state.slot());
+-    if parent_epoch == epoch {
 -        return proposer_in_epoch(parent_state, slot, &config)
 -            .ok_or(Outcome::Ignore(IgnoreReason::Internal));
+-    }
+-    if epoch.saturating_sub(parent_epoch) > MAX_COLUMN_ADVANCE_EPOCHS
+-        && !store.head().is_ok_and(|head| head == parent_root)
+-    {
+-        return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
 -    }
 -    let key = CacheKey::CheckpointState {
 -        epoch,

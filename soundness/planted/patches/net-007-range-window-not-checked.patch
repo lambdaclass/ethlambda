@@ -1,0 +1,15 @@
+# Planted bug: a block range answer with a block past the slots asked for is taken
+# Invariant: NET-007
+# Expect: req_resp::handlers::tests::a_block_range_answer_its_request_does_not_allow_is_refused
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -5126,7 +5126,7 @@
+     let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
+     check_answer_length(blocks.len(), slots)?;
+     for slot in blocks.iter().map(slot) {
+-        if !(start_slot..=end_slot).contains(&slot) {
++        if slot < start_slot {
+             return Err(format!("slot {slot} was not asked for"));
+         }
+     }

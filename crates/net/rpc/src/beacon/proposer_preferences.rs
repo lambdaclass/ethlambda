@@ -48,6 +48,7 @@ use tracing::{debug, warn};
 
 use crate::beacon::{
     ApiError, BodyEncoding,
+    admission::RpcAdmission,
     bids::{describe, require_consensus_version, unix_ms},
     copy_if_listened, emit_accepted,
     gloas_proposal::parse_root,
@@ -385,45 +386,51 @@ struct Failure {
 /// `Content-Type` are judged before the body is read
 /// ([`submission_headers`]).
 ///
+/// The decode and the checks, a signature per entry among them, run under a
+/// `submission_jobs` permit, as every other submission's do.
+///
 /// Requests submitting preferences under the same proposal slot and
 /// dependent root take turns at recording and handing them over
 /// ([`PreferencesInFlight`]), so one never finds another's preferences held
 /// while their publish is being handed over.
+// An axum handler takes each extractor as an argument.
+#[allow(clippy::too_many_arguments)]
 async fn post_proposer_preferences(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
     Extension(market): Extension<SharedBuilderMarket>,
     Extension(in_flight): Extension<PreferencesInFlight>,
     events: Option<Extension<EventBus>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let preferences =
-        match decode_strict_list::<SignedProposerPreferences, SignedProposerPreferencesJson>(
-            &headers, &body,
-        ) {
-            Ok(preferences) => preferences,
-            Err(err) => return err.into_response(),
-        };
-    if preferences.len() > max_entries() {
-        return ApiError::BadRequest("too many signed proposer preferences").into_response();
-    }
-
     let events = events.map(|Extension(events)| events);
-    let validated = tokio::task::spawn_blocking(move || {
-        submit(
+    let work = move || {
+        let preferences = decode_strict_list::<
+            SignedProposerPreferences,
+            SignedProposerPreferencesJson,
+        >(&headers, &body)?;
+        drop(body);
+        if preferences.len() > max_entries() {
+            return Err(ApiError::BadRequest("too many signed proposer preferences"));
+        }
+        Ok(submit(
             &store,
             &p2p,
             &market,
             &in_flight,
             events.as_ref(),
             preferences,
-        )
-    })
-    .await;
-    let failures = match validated {
-        Ok(failures) => failures,
-        Err(_) => return ApiError::Internal("validating the preferences failed").into_response(),
+        ))
+    };
+    let submitted = RpcAdmission::of(admission)
+        .submission_jobs
+        .run_blocking(work)
+        .await;
+    let failures = match submitted {
+        Ok(Ok(failures)) => failures,
+        Ok(Err(err)) | Err(err) => return err.into_response(),
     };
     if failures.is_empty() {
         return StatusCode::OK.into_response();
@@ -580,7 +587,6 @@ fn still_handed_over(index: usize, signed: &SignedProposerPreferences) -> Failur
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::beacon::admission::RpcAdmission;
     use crate::beacon::gloas_proposal::builder_market_tests::World;
     use axum::body::Body;
     use axum::http::Request;
@@ -855,6 +861,54 @@ mod tests {
                 .preferences(signed.message.proposal_slot, signed.message.dependent_root),
             Some(signed)
         );
+    }
+
+    /// Preferences are decoded and checked under a submission permit: with that
+    /// gate full they are a `503`, nothing cached or published, and with it
+    /// free the same body goes through while another gate is full.
+    #[tokio::test]
+    async fn preferences_are_admitted_through_the_submission_gate() {
+        use crate::beacon::admission::Gate;
+        let world = World::new();
+        let signed = world.preferences(ExecutionAddress::repeat_byte(0xaa), 30_000_000);
+        let body = serde_json::to_string(&[&signed]).unwrap();
+        let full = || Gate::new("full", 1, 0, std::time::Duration::ZERO);
+        let submissions_full = RpcAdmission {
+            submission_jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let jobs_full = RpcAdmission {
+            jobs: full(),
+            ..RpcAdmission::default()
+        };
+        let _submission = submissions_full.submission_jobs.try_enter().unwrap();
+        let _job = jobs_full.jobs.try_enter().unwrap();
+        let app = |admission: &RpcAdmission| {
+            let p2p: RpcToP2PRef = world.network.clone();
+            routes()
+                .with_state(world.store.clone())
+                .layer(Extension(admission.clone()))
+                .layer(Extension(world.market.clone()))
+                .layer(Extension(PreferencesInFlight::default()))
+                .layer(Extension(p2p))
+        };
+
+        let (status, json) =
+            post_preferences(&app(&submissions_full), Some("gloas"), body.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+        assert!(world.market.preferences_matching(None, None).is_empty());
+        assert!(
+            world
+                .network
+                .proposer_preferences
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (status, json) = post_preferences(&app(&jobs_full), Some("gloas"), body).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(world.network.proposer_preferences.lock().unwrap().len(), 1);
     }
 
     /// Polls `reached` until it holds, failing the test after 30 seconds.

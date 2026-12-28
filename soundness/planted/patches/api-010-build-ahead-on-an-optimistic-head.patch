@@ -1,0 +1,16 @@
+# Planted bug: the next slot's build is started ahead on a head whose payload is not validated
+# Invariant: API-010
+# Expect: payload_attributes::tests::no_build_starts_ahead_on_an_optimistic_head
+diff --git a/crates/blockchain/src/payload_attributes.rs b/crates/blockchain/src/payload_attributes.rs
+index e3b6c70..f8757c5 100644
+--- a/crates/blockchain/src/payload_attributes.rs
++++ b/crates/blockchain/src/payload_attributes.rs
+@@ -1090,7 +1090,7 @@ impl BlockChainServer {
+     /// validated: production refuses to propose on one, and should the verdict
+     /// come before the slot, it starts a build of its own.
+     fn start_payload_build(&mut self, key: AttributesKey, build: PayloadBuild) {
+-        if self.is_optimistic_head(key.head_root) {
++        if self.is_optimistic_head(key.head_root) && self.engine.is_none() {
+             debug!(
+                 proposal_slot = key.proposal_slot,
+                 head_root = %ShortRoot(&key.head_root.0),

@@ -1,0 +1,16 @@
+# Planted bug: a block answer is read to its count alone, over a gigabyte of the largest blocks
+# Invariant: NET-008
+# Expect: req_resp::codec::tests::a_block_answer_is_read_up_to_its_byte_budget
+diff --git a/crates/net/p2p/src/beacon/encoding.rs b/crates/net/p2p/src/beacon/encoding.rs
+index 361adfb..da56c5a 100644
+--- a/crates/net/p2p/src/beacon/encoding.rs
++++ b/crates/net/p2p/src/beacon/encoding.rs
+@@ -349,7 +349,7 @@ where
+         // The deneb ceiling rather than the phase0 one, because it bounds what
+         // *this* node asks for and nothing else opens one of these streams.
+         max_chunks: asked.min(MAX_REQUEST_BLOCKS_DENEB as usize),
+-        max_bytes: Some(BLOCKS_RESPONSE_BYTE_BUDGET),
++        max_bytes: None,
+     };
+     let schedule = ForkSchedule::new(config, genesis_validators_root);
+     let bounds_for = |context: &[u8]| {

@@ -328,8 +328,15 @@ pub(crate) fn payload_holder(store: &Store, from: H256, hash: ExecutionBlockHash
 /// | `latest_valid_hash` | result |
 /// |---|---|
 /// | a payload hash found on this chain | the next block after it on the chain |
-/// | all zeroes | the earliest block on the chain |
+/// | all zeroes | the earliest block on the chain above finality |
 /// | `None`, or a hash not on this chain | `holder` itself |
+///
+/// The chain ends at the first block at or below finality, whose payload no
+/// verdict removes ([`BlockChainServer::condemn_payload_chain`] refuses it).
+/// An all-zero hash condemns it too, so the answer is the payload just above
+/// it, and the disagreement about finalized history is logged: answering the
+/// finalized block would leave every refused payload above it FULL. A `holder`
+/// that is itself finalized is answered, and refused, as it is.
 pub(crate) fn resolve_invalid_payload(
     store: &Store,
     holder: H256,
@@ -344,11 +351,22 @@ pub(crate) fn resolve_invalid_payload(
             return pair[0];
         }
     }
-    if latest_valid_hash.is_zero() {
-        *chain.last().expect("the chain holds its start")
-    } else {
+    if !latest_valid_hash.is_zero() {
         // Not on this chain: `optimistic-sync.md` says to treat it as `null`.
-        holder
+        return holder;
+    }
+    let is_final = |root: H256| {
+        store
+            .block_entry(&root)
+            .is_some_and(|(slot, _)| fork_choice::is_at_or_below_finality(store, root, slot))
+    };
+    match chain.iter().position(|&root| is_final(root)) {
+        None => *chain.last().expect("the chain holds its start"),
+        Some(0) => holder,
+        Some(first_final) => {
+            fork_choice::error_finalized_history_condemned(chain[first_final]);
+            chain[first_final - 1]
+        }
     }
 }
 
@@ -603,7 +621,7 @@ pub(crate) fn seed_resumed_payload_statuses(store: &mut Store, engine_configured
     for (slot, root) in verified {
         seed(store, root, slot);
         if !store.beacon_block_payload_status(root).is_invalidated()
-            || is_at_or_below_finality(store, root, slot)
+            || fork_choice::is_at_or_below_finality(store, root, slot)
         {
             continue;
         }
@@ -739,6 +757,9 @@ impl BlockChainServer {
             let index = self.store.block_index();
             removed |= self.condemn_gloas_payload(holder, &index);
         }
+        if removed {
+            self.discard_blocks_held_on_evicted_parents();
+        }
         removed
     }
 
@@ -757,7 +778,7 @@ impl BlockChainServer {
         };
         let hash = bid.block_hash;
         let slot = block.slot();
-        if is_at_or_below_finality(&self.store, root, slot) {
+        if fork_choice::is_at_or_below_finality(&self.store, root, slot) {
             error!(
                 condemned = %ShortRoot(&root.0),
                 "The execution client condemned a finalized payload; refusing to invalidate. \
@@ -786,14 +807,6 @@ impl BlockChainServer {
 
         drop_full_node(&mut self.store, root, hash, index)
     }
-}
-
-/// Whether the gloas block at `root` and `slot` is at or below finality,
-/// where no execution verdict may take its payload out of fork choice: the
-/// finalized block, or any block at or below its epoch's start slot.
-fn is_at_or_below_finality(store: &Store, root: H256, slot: u64) -> bool {
-    let finalized = store.beacon_finalized_checkpoint();
-    root == finalized.root || slot <= compute_start_slot_at_epoch(finalized.epoch)
 }
 
 /// Takes the FULL node of `root`, a gloas block whose payload hashes to
@@ -1728,7 +1741,7 @@ pub(crate) mod tests {
     /// parent's, with a verified payload of its own, and `empty`, whose bid
     /// names the payload `b3` builds on, so it builds on `b3`'s EMPTY node.
     /// Returns the store, `b3`, `full` and `empty`.
-    fn chain_with_full_and_empty_children() -> (Store, H256, H256, H256) {
+    pub(crate) fn chain_with_full_and_empty_children() -> (Store, H256, H256, H256) {
         chain_with_full_and_empty_children_on(beacon_store(0, 0))
     }
 
@@ -1792,6 +1805,43 @@ pub(crate) mod tests {
         assert!(server.condemn_payload_chain(b3, None));
 
         assert_condemned(&server.store, b3, full, empty, "live");
+    }
+
+    /// An all-zero `latestValidHash` condemns every payload on the chain, and
+    /// the finalized block's is one of them. That one is refused, but every
+    /// payload above it still goes: answering the finalized block would keep
+    /// each of them FULL in fork choice.
+    #[test]
+    fn a_zero_latest_valid_hash_condemns_every_payload_above_the_finalized_block() {
+        let (store, b3, full, empty) = chain_with_full_and_empty_children();
+        let finalized = store.latest_finalized().expect("finalized").root;
+        assert_eq!(el_chain(&store, full), [full, b3, finalized], "the premise");
+        for holder in [full, b3] {
+            assert_eq!(
+                resolve_invalid_payload(&store, holder, Some(H256::ZERO)),
+                b3
+            );
+        }
+        // About the finalized payload itself there is nothing above to take.
+        assert_eq!(
+            resolve_invalid_payload(&store, finalized, Some(H256::ZERO)),
+            finalized
+        );
+        let head_hash = payload_hash_of(&store, full).expect("a FULL head");
+        let mut server = beacon_server(store);
+
+        let mut invalid = engine_answer(PayloadStatusValue::Invalid);
+        invalid.latest_valid_hash = Some(H256::ZERO);
+        server.apply_gloas_forkchoice_verdict(full, head_hash, &invalid);
+
+        assert_condemned(&server.store, b3, full, empty, "all zeroes");
+        assert!(server.store.block_index().contains_key(&finalized));
+        assert_ne!(
+            server.store.beacon_block_payload_status(finalized),
+            PayloadStatusEnum::Invalid,
+            "finalized history is not rewritten"
+        );
+        assert!(!server.condemn_payload_chain(finalized, Some(H256::ZERO)));
     }
 
     /// The same for a payload the verified set is rebuilt with: one whose

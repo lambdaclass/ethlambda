@@ -83,7 +83,7 @@ fn status_line(response: &str) -> &str {
 }
 
 #[tokio::test]
-async fn with_no_api_router_metrics_and_debug_are_served_on_the_metrics_port() {
+async fn with_no_api_router_metrics_alone_are_served_on_the_metrics_port() {
     let [port, api_port] = free_ports().await;
     let shutdown = CancellationToken::new();
     let config = RpcConfig {
@@ -93,6 +93,7 @@ async fn with_no_api_router_metrics_and_debug_are_served_on_the_metrics_port() {
         api_port,
         metrics_port: port,
         version: "ethlambda/test",
+        heap_profiling: false,
     };
 
     let served = tokio::spawn(start_http_servers(config.clone(), None, shutdown.clone()));
@@ -102,11 +103,10 @@ async fn with_no_api_router_metrics_and_debug_are_served_on_the_metrics_port() {
         status_line(&get(port, "/metrics").await).contains("200"),
         "/metrics must be served"
     );
-    // Debug: `beacon` gains these by going through the shared entry point.
-    // Heap profiling was previously node-only.
+    // Heap dumps only where the operator asked for them.
     assert!(
-        !status_line(&get(port, "/debug/jemalloc/heap").await).contains("404"),
-        "the debug router must be mounted"
+        status_line(&get(port, "/debug/jemalloc/heap").await).contains("404"),
+        "no heap dump may be served by default"
     );
     // The lean API must not be reachable: there is no `Store` behind it here.
     assert!(
@@ -127,6 +127,31 @@ async fn with_no_api_router_metrics_and_debug_are_served_on_the_metrics_port() {
         .expect("the server exits cleanly on shutdown");
 }
 
+/// The heap dump route is mounted on the metrics port once asked for. What it
+/// answers depends on the platform and on how the process was started, but it
+/// is there.
+#[tokio::test]
+async fn heap_dumps_are_served_once_asked_for() {
+    let port = free_port().await;
+    let shutdown = CancellationToken::new();
+    let config = RpcConfig {
+        http_address: LOCALHOST,
+        api_port: port,
+        metrics_port: port,
+        version: "ethlambda/test",
+        heap_profiling: true,
+    };
+    let served = tokio::spawn(start_http_servers(config, None, shutdown.clone()));
+
+    assert!(!status_line(&get(port, "/debug/jemalloc/heap").await).contains("404"));
+
+    shutdown.cancel();
+    served
+        .await
+        .expect("the server task joins")
+        .expect("the server exits cleanly on shutdown");
+}
+
 #[tokio::test]
 async fn a_cancelled_token_stops_the_server() {
     let port = free_port().await;
@@ -136,6 +161,7 @@ async fn a_cancelled_token_stops_the_server() {
         api_port: port,
         metrics_port: port,
         version: "ethlambda/test",
+        heap_profiling: false,
     };
 
     let served = tokio::spawn(start_http_servers(config, None, shutdown.clone()));
@@ -231,6 +257,7 @@ async fn assert_an_event_stream_ends_on_shutdown(api_port: u16, metrics_port: u1
         api_port,
         metrics_port,
         version: "ethlambda/test",
+        heap_profiling: false,
     };
     // Kept alive for the whole test, so the channel never closes and only the
     // shutdown token can end the stream.
@@ -282,6 +309,7 @@ async fn a_response_that_never_finishes_does_not_hold_up_shutdown() {
         api_port: port,
         metrics_port: port,
         version: "ethlambda/test",
+        heap_profiling: false,
     };
     // A body that never yields and never ends, standing in for a client that
     // stopped reading: nothing here knows about the shutdown signal.

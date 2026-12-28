@@ -25,6 +25,12 @@ pub enum DecompressError {
         size: usize,
         max: usize,
     },
+    /// The preamble declares `size` bytes, which no raw snappy block of
+    /// `compressed` bytes can hold.
+    ImpossibleLength {
+        size: usize,
+        compressed: usize,
+    },
 }
 
 impl std::fmt::Display for DecompressError {
@@ -36,6 +42,12 @@ impl std::fmt::Display for DecompressError {
             }
             Self::CompressedTooLarge { size, max } => {
                 write!(f, "compressed size {size} exceeds maximum {max}")
+            }
+            Self::ImpossibleLength { size, compressed } => {
+                write!(
+                    f,
+                    "{compressed} compressed bytes cannot hold the {size} declared"
+                )
             }
         }
     }
@@ -55,6 +67,8 @@ impl From<snap::Error> for DecompressError {
 /// data whenever snappy decompresses it within `MAX_PAYLOAD_SIZE`, so this
 /// applies no ceiling to the compressed bytes and takes every preamble `snap`
 /// does, unlike [`decompress_message_within`], which the gossip handler runs.
+/// The one length it refuses unread is one `snap` could not decompress `data`
+/// to either ([`max_decompressed_len`]), so no id changes for it.
 pub fn decompress_message(data: &[u8]) -> Result<Vec<u8>, DecompressError> {
     decompress_declared_within(data, MAX_PAYLOAD_SIZE)
 }
@@ -100,8 +114,25 @@ fn check_length_preamble(data: &[u8]) -> Result<(), DecompressError> {
     Err(snap::Error::Header.into())
 }
 
+/// No raw snappy block of `compressed` bytes decompresses to more than this.
+///
+/// The densest element of the format is a copy with a two-byte offset: three
+/// bytes for at most 64 of output, so 64/3 bytes a byte. (A copy with a
+/// one-byte offset gives 11 for two, one with a four-byte offset 64 for five,
+/// and a literal less than it takes.) 22 is that ratio rounded up, so no valid
+/// block is over this bound, whichever encoder wrote it.
+const fn max_decompressed_len(compressed: usize) -> usize {
+    compressed.saturating_mul(22).saturating_add(64)
+}
+
 /// Decompress `data` if the length snappy declares is at most `max` or
-/// `MAX_PAYLOAD_SIZE`, whichever is lower.
+/// `MAX_PAYLOAD_SIZE`, whichever is lower, and one `data` is long enough to
+/// hold.
+///
+/// Both are checked before the output is allocated. The declared length is the
+/// sender's claim, and the message id is computed on the swarm task for every
+/// message of an RPC, so without the second check a few bytes each would have
+/// `MAX_PAYLOAD_SIZE` allocated and zeroed for them.
 fn decompress_declared_within(data: &[u8], max: usize) -> Result<Vec<u8>, DecompressError> {
     let max = max.min(MAX_PAYLOAD_SIZE);
     let uncompressed_size = snap::raw::decompress_len(data)?;
@@ -109,6 +140,12 @@ fn decompress_declared_within(data: &[u8], max: usize) -> Result<Vec<u8>, Decomp
         return Err(DecompressError::TooLarge {
             size: uncompressed_size,
             max,
+        });
+    }
+    if uncompressed_size > max_decompressed_len(data.len()) {
+        return Err(DecompressError::ImpossibleLength {
+            size: uncompressed_size,
+            compressed: data.len(),
         });
     }
     let mut uncompressed_data = vec![0u8; uncompressed_size];
@@ -257,6 +294,49 @@ mod tests {
             super::decompress_message_within(&[0xff, 0xff, 0xff, 0xff, 0x0f], 1),
             Err(super::DecompressError::TooLarge { size, .. }) if size == u32::MAX as usize
         ));
+    }
+
+    /// A few bytes that declare `MAX_PAYLOAD_SIZE` are refused by their own
+    /// length, on the message id's path and the handler's, before the output
+    /// is allocated: `ImpossibleLength` is returned ahead of the allocation,
+    /// where `snap` would only fail after it.
+    #[test]
+    fn a_length_the_data_cannot_hold_is_refused_before_allocating() {
+        let mut data = preamble(MAX_PAYLOAD_SIZE);
+        data.resize(6, 0);
+        for refused in [
+            super::decompress_message(&data),
+            super::decompress_message_within(&data, MAX_PAYLOAD_SIZE),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(super::DecompressError::ImpossibleLength { size, compressed: 6 })
+                    if size == MAX_PAYLOAD_SIZE
+            ));
+        }
+    }
+
+    /// The densest block the format has: one literal byte, then nothing but
+    /// 64-byte copies of it at three bytes each. It decompresses at every
+    /// size, so the bound refuses no valid block.
+    #[test]
+    fn the_densest_snappy_block_is_within_the_bound() {
+        for copies in [1, 2, 100, (MAX_PAYLOAD_SIZE - 1) / 64] {
+            let len = 1 + 64 * copies;
+            let mut data = preamble(len);
+            data.extend_from_slice(&[0x00, 0x5a]);
+            for _ in 0..copies {
+                // Copy with a two-byte offset: tag `(64 - 1) << 2 | 0b10`, then
+                // the offset, one byte back.
+                data.extend_from_slice(&[0xfe, 0x01, 0x00]);
+            }
+            let payload = super::decompress_message(&data).expect("a valid block");
+            assert_eq!(payload.len(), len);
+            assert!(payload.iter().all(|&byte| byte == 0x5a));
+        }
+        let zeros = vec![0u8; 1024 * 1024];
+        let compressed = super::compress_message(&zeros);
+        assert_eq!(super::decompress_message(&compressed).unwrap(), zeros);
     }
 
     fn is_bad_preamble(data: &[u8]) -> bool {

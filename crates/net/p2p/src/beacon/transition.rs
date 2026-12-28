@@ -187,6 +187,14 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
         return changes;
     }
     let column_subnets = topics::column_subnets(&wire.custody_columns);
+    // A backbone subnet's topic is among each digest's own, joined and left
+    // with them, whether or not an aggregator needs the subnet too.
+    let aggregator_subnets: Vec<u64> = server
+        .aggregator_subnets
+        .keys()
+        .copied()
+        .filter(|&subnet_id| !wire.is_backbone_subnet(subnet_id))
+        .collect();
 
     // Before any join: gossipsub tracks a mesh peer on a topic only if the
     // topic had parameters when the peer was grafted, and joining grafts at
@@ -247,7 +255,7 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
             server.swarm_handle.subscribe(topic.clone());
             changes.subscribed.push(topic.to_string());
         }
-        for &subnet_id in server.aggregator_subnets.keys() {
+        for &subnet_id in &aggregator_subnets {
             let topic = attestation_topic(entry.digest, subnet_id);
             changes.subscribed.push(topic.to_string());
             server.swarm_handle.subscribe(topic);
@@ -273,7 +281,7 @@ pub(crate) fn apply(server: &mut P2PServer, epoch: Epoch) -> Changes {
             server.swarm_handle.unsubscribe(topic.clone());
             changes.unsubscribed.push(topic.to_string());
         }
-        for &subnet_id in server.aggregator_subnets.keys() {
+        for &subnet_id in &aggregator_subnets {
             let topic = attestation_topic(left.fork_digest, subnet_id);
             changes.unsubscribed.push(topic.to_string());
             server.swarm_handle.unsubscribe(topic);
@@ -702,6 +710,7 @@ mod tests {
                 fork_id,
                 next_fork_digest,
                 custody_group_count: None,
+                public_addresses_only: false,
             },
             0,
             None,
@@ -845,6 +854,38 @@ mod tests {
 
         // Nothing to do the second time.
         assert_eq!(apply(&mut server, GLOAS + 2), Changes::default());
+    }
+
+    /// A backbone subnet an aggregator needs too is joined and left once at a
+    /// boundary, with its digest's own topics.
+    #[tokio::test]
+    async fn a_backbone_subnet_with_an_aggregator_moves_once() {
+        let mut server = unconnected_beacon_server(config(), 0).await;
+        let schedule = server.wire.beacon().expect("beacon").schedule.clone();
+        let fulu = schedule.digest_at(GLOAS - 2);
+        let gloas = schedule.digest_at(GLOAS);
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        wire.attestation_subnets = vec![9];
+        wire.topics = topics::BeaconTopics::for_fork(
+            wire.fork,
+            wire.fork_digest,
+            &topics::column_subnets(&wire.custody_columns),
+            &wire.attestation_subnets,
+        );
+        server.aggregator_subnets.insert(9, u64::MAX);
+        let times = |names: &[String], digest| {
+            let name = topics::attestation_topic_name(digest, 9);
+            names.iter().filter(|&other| *other == name).count()
+        };
+
+        apply(&mut server, GLOAS - 2);
+        let joined = apply(&mut server, GLOAS - 1);
+        assert_eq!(times(&joined.subscribed, gloas), 1);
+        let left = apply(&mut server, GLOAS + 2);
+        assert_eq!(times(&left.unsubscribed, fulu), 1);
+        assert_eq!(times(&left.unsubscribed, gloas), 0);
     }
 
     #[tokio::test]

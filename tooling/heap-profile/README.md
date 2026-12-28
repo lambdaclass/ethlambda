@@ -3,8 +3,8 @@
 Turns a heap dump from ethlambda's metrics server into a pprof profile or a
 flamegraph, on your machine rather than in the node.
 
-The node answers `GET /debug/jemalloc/heap` with jemalloc's raw `heap_v2`
-dump: sampled stacks of return addresses and the process's memory map. It
+A node started with `--enable-heap-profiling` answers
+`GET /debug/jemalloc/heap` with jemalloc's raw `heap_v2` dump: sampled stacks of return addresses and the process's memory map. It
 does no symbolization or encoding of its own. This tool does both, reading
 symbols from the `ethlambda` binary file that produced the dump.
 
@@ -13,7 +13,7 @@ symbols from the `ethlambda` binary file that produced the dump.
 ```bash
 # From the repository root: every step reads or writes the current directory.
 
-# 1. Take a dump (Linux nodes only; jemalloc profiling is on by default),
+# 1. Take a dump (Linux nodes started with --enable-heap-profiling only),
 #    keeping the headers for the node's build ID.
 curl -D headers.txt -o heap.txt http://<node>:5054/debug/jemalloc/heap
 grep -i '^x-ethlambda-build-id' headers.txt

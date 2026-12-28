@@ -471,6 +471,16 @@ pub(crate) fn block_entries(root: &Root, block: &SignedBeaconBlock) -> Vec<(Vec<
     ]
 }
 
+/// The keys of [`block_entries`]' rows for the block at `root`, from its
+/// `LiveChain` row alone.
+pub(crate) fn block_entry_keys(root: &Root, slot: u64, parent_root: &Root) -> [Vec<u8>; 3] {
+    [
+        block_key(root),
+        slot_key(slot, root),
+        parent_key(parent_root, slot, root),
+    ]
+}
+
 /// The lowest slot at or above `from` with an indexed block, on any branch.
 pub(crate) fn first_indexed_slot_in(
     view: &dyn StorageReadView,
@@ -525,12 +535,8 @@ pub(crate) fn keys_of_block_in(
 ) -> Result<Vec<Vec<u8>>, Error> {
     let mut keys = vec![execution_key(root)];
     if let Some(summary) = indexed_block_summary_in(view, root)? {
-        keys.extend([
-            block_key(root),
-            slot_key(summary.slot, root),
-            parent_key(&summary.parent_root, summary.slot, root),
-            state_key(&summary.state_root),
-        ]);
+        keys.extend(block_entry_keys(root, summary.slot, &summary.parent_root));
+        keys.push(state_key(&summary.state_root));
     }
     Ok(keys)
 }

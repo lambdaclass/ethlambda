@@ -164,6 +164,12 @@ pub struct DiscoverySpawnConfig {
     pub next_fork_digest: Option<ForkDigest>,
     /// The `cgc` entry to start with, or `None` to omit it.
     pub custody_group_count: Option<u64>,
+    /// Whether this network's peers are all on the public internet, so that a
+    /// record naming any other address (loopback, private, link-local, where
+    /// cloud metadata services sit) is not dialed there. Off for a devnet,
+    /// whose peers are at just those. Bootnodes are the operator's word and
+    /// are dialed whatever this says.
+    pub public_addresses_only: bool,
 }
 
 /// What the P2P actor needs from a running discovery server.
@@ -276,7 +282,11 @@ pub async fn spawn_discovery(
     //
     // Discovery takes the filter by value, so the dial loop keeps a clone: the
     // two share one policy and one map of filed dial targets.
-    let filter = LeanFilter::new(config.fork_id, config.attestation_committee_count);
+    let filter = LeanFilter::new(
+        config.fork_id,
+        config.attestation_committee_count,
+        config.public_addresses_only,
+    );
     filter.set_fork_id(config.fork_id, Vec::new(), config.next_fork_digest);
 
     let seeds: Vec<Node> = config
@@ -702,6 +712,7 @@ mod tests {
             fork_id: EnrForkId::local(),
             next_fork_digest: None,
             custody_group_count: None,
+            public_addresses_only: false,
         }
     }
 
@@ -823,7 +834,7 @@ mod tests {
         // A peer already on the new digest admits the record, where it
         // rejected the startup one; a peer still on the old digest now rejects
         // it.
-        let on_new = LeanFilter::new(next, committee_count);
+        let on_new = LeanFilter::new(next, committee_count, false);
         assert!(on_new.accepts(&after));
         assert!(!on_new.accepts(&before));
         assert!(!handle.filter.accepts(&after));
@@ -1053,7 +1064,7 @@ mod tests {
         // Judged by a filter of its own, so the peer's map of filed dial
         // targets only ever sees what discovery hands it.
         assert!(
-            !LeanFilter::new(new, committee_count).accepts(&startup),
+            !LeanFilter::new(new, committee_count, false).accepts(&startup),
             "the peer must reject the startup record for this test to tell"
         );
 

@@ -4,10 +4,12 @@
 //! of one level are independent of each other. Every hash in this crate goes
 //! through [`hash_pairs_into`]: a slice of pairs in, a slice of digests out, so
 //! the callers gather a whole level's pairs into one call. It hands them to
-//! libssz ([`Sha256Hasher::hash_layer`]): with the CPU's SHA-256 instructions,
-//! its kernel interleaves up to four pairs, so the processor works on one while
-//! it waits for the others. Without them it falls back to the `sha2` crate, one
-//! pair at a time. [`hash_pairs`] splits a large call over rayon.
+//! libssz ([`Sha256Hasher::hash_layer`]), which picks a kernel for the CPU: with
+//! SHA-256 instructions it interleaves up to four pairs, so the processor works
+//! on one while it waits for the others, and on x86-64 AVX-512 hashes sixteen at
+//! once, or AVX2 eight if there are no SHA-256 instructions. Without any of them
+//! it falls back to the `sha2` crate, one pair at a time. [`hash_pairs`] splits a
+//! large call over rayon.
 
 use libssz_merkle::{Sha2Hasher, Sha256Hasher, ZERO_HASHES};
 use rayon::prelude::*;
