@@ -368,9 +368,7 @@ the fulu specification asks for neither.
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
-`SeenOperations`, with PQ's slashings recorded apart from the BLS ones (see
-[spec_deviations.md](./spec_deviations.md#slashings-seen-before-izar-do-not-hide-izars)),
-are recorded only on `Accept` and never pruned, so an
+`SeenOperations`, are recorded only on `Accept` and never pruned, so an
 operation a block already included and a peer re-gossips is IGNOREd rather than
 REJECTed. An attester slashing's range and slashability checks run before its
 BLS checks. Those can name two full signer sets, each signer's key validated

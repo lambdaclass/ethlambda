@@ -53,10 +53,6 @@ pub struct OperationPool {
     /// every one it publishes, so this is what both have seen. One entry per
     /// validator at most, so the registry bounds it.
     attester_slashed: HashSet<ValidatorIndex>,
-    /// `attester_slashed` for PQ's attester slashings. Apart, because a BLS
-    /// slashing no PQ block can include must not refuse the leanXMSS evidence
-    /// against the same validator.
-    pq_attester_slashed: HashSet<ValidatorIndex>,
     /// PQ's, signed with leanXMSS. Kept apart from the BLS ones, which no PQ
     /// block can carry, as no earlier block can carry these.
     pq_proposer_slashings: BTreeMap<ValidatorIndex, pq::ProposerSlashing>,
@@ -142,7 +138,6 @@ impl OperationPool {
             pq_proposer_slashings: BTreeMap::new(),
             pq_attester_slashings: BTreeMap::new(),
             attester_slashed: HashSet::new(),
-            pq_attester_slashed: HashSet::new(),
             attester_slashing_bytes: 0,
             attester_slashing_budget: budget,
         }
@@ -218,7 +213,7 @@ impl OperationPool {
                     .contains_key(&op.hash_tree_root())
                     && pq_slashed_indices(op)
                         .iter()
-                        .all(|index| self.pq_attester_slashed.contains(index))
+                        .all(|index| self.attester_slashed.contains(index))
             }
         }
     }
@@ -279,8 +274,7 @@ impl OperationPool {
     /// validators it slashes are recorded as seen either way, as in
     /// [`Self::insert_attester_slashing`].
     pub fn insert_pq_attester_slashing(&mut self, slashing: pq::AttesterSlashing) -> bool {
-        self.pq_attester_slashed
-            .extend(pq_slashed_indices(&slashing));
+        self.attester_slashed.extend(pq_slashed_indices(&slashing));
         let key = slashing.hash_tree_root();
         if self.pq_attester_slashings.contains_key(&key) {
             return false;
