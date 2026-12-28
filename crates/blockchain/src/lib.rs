@@ -3602,9 +3602,12 @@ impl BlockChainServer {
                             // block a by-root answer carried counts as
                             // fetched by root: this ancestor was not, so no
                             // block waiting on it may veto it
-                            // (`refuse_before_transition`).
+                            // (`refuse_before_transition`). Nor is an
+                            // ancestor of a published block one this node
+                            // published.
                             fresh.source = timings.source.map(|source| match source {
                                 BlockSource::ByRoot => BlockSource::Sync,
+                                BlockSource::Local => BlockSource::Gossip,
                                 source => source,
                             });
                             fresh
