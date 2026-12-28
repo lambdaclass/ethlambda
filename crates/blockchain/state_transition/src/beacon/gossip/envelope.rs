@@ -275,44 +275,53 @@ fn block_rules(
     block: &gloas::BeaconBlock,
     message: &gloas::ExecutionPayloadEnvelope,
 ) -> Result<(), Outcome> {
-    let payload = &message.payload;
-    let bid = &block.body.signed_execution_payload_bid.message;
-    let reject = |reason| Err(Outcome::Reject(reason));
-    // [REJECT] The block's slot matches the payload's slot number.
-    if block.slot != payload.slot_number {
-        return reject(RejectReason::SlotMismatch);
-    }
-    // [REJECT] The envelope's parent beacon block root is the block's parent
-    // root (#5821).
-    if message.parent_beacon_block_root != block.parent_root {
-        return reject(RejectReason::ParentBeaconBlockRootMismatch);
-    }
-    // [REJECT] The envelope is from the builder committed to by the bid.
-    if message.builder_index != bid.builder_index {
-        return reject(RejectReason::BuilderIndexMismatch);
-    }
-    // [REJECT] The payload's previous randao is the bid's (#5821).
-    if payload.prev_randao != bid.prev_randao {
-        return reject(RejectReason::PrevRandao);
-    }
-    // [REJECT] The payload's gas limit is the bid's (#5821).
-    if payload.gas_limit != bid.gas_limit {
-        return reject(RejectReason::GasLimitMismatch);
-    }
-    // [REJECT] The payload's block hash matches the bid's block hash.
-    if payload.block_hash != bid.block_hash {
-        return reject(RejectReason::BlockHashMismatch);
-    }
-    // [REJECT] The execution requests root matches the bid's.
-    if message.execution_requests.hash_tree_root() != bid.execution_requests_root {
-        return reject(RejectReason::ExecutionRequestsRootMismatch);
-    }
+    bid_rules(block, message).map_err(Outcome::Reject)?;
     // The request-count and withdrawal-count limits ran in `cheap_checks`.
     // [REJECT] The transaction count is within what the parent payload's gas
     // limit allows (#5802).
     let max_gas_limit = get_max_payload_gas_limit(store, message.beacon_block_root, block)?;
-    if payload.transactions.len() as u64 > max_gas_limit / MIN_TRANSACTION_GAS {
-        return reject(RejectReason::TooManyTransactions);
+    if message.payload.transactions.len() as u64 > max_gas_limit / MIN_TRANSACTION_GAS {
+        return Err(Outcome::Reject(RejectReason::TooManyTransactions));
+    }
+    Ok(())
+}
+
+/// Those of [`block_rules`] that read only the block: the envelope is the one
+/// its bid committed to.
+pub(crate) fn bid_rules(
+    block: &gloas::BeaconBlock,
+    message: &gloas::ExecutionPayloadEnvelope,
+) -> Result<(), RejectReason> {
+    let payload = &message.payload;
+    let bid = &block.body.signed_execution_payload_bid.message;
+    // [REJECT] The block's slot matches the payload's slot number.
+    if block.slot != payload.slot_number {
+        return Err(RejectReason::SlotMismatch);
+    }
+    // [REJECT] The envelope's parent beacon block root is the block's parent
+    // root (#5821).
+    if message.parent_beacon_block_root != block.parent_root {
+        return Err(RejectReason::ParentBeaconBlockRootMismatch);
+    }
+    // [REJECT] The envelope is from the builder committed to by the bid.
+    if message.builder_index != bid.builder_index {
+        return Err(RejectReason::BuilderIndexMismatch);
+    }
+    // [REJECT] The payload's previous randao is the bid's (#5821).
+    if payload.prev_randao != bid.prev_randao {
+        return Err(RejectReason::PrevRandao);
+    }
+    // [REJECT] The payload's gas limit is the bid's (#5821).
+    if payload.gas_limit != bid.gas_limit {
+        return Err(RejectReason::GasLimitMismatch);
+    }
+    // [REJECT] The payload's block hash matches the bid's block hash.
+    if payload.block_hash != bid.block_hash {
+        return Err(RejectReason::BlockHashMismatch);
+    }
+    // [REJECT] The execution requests root matches the bid's.
+    if message.execution_requests.hash_tree_root() != bid.execution_requests_root {
+        return Err(RejectReason::ExecutionRequestsRootMismatch);
     }
     Ok(())
 }

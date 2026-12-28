@@ -432,6 +432,13 @@ impl CustodyLedger {
             .is_none_or(|from| *from <= slot)
     }
 
+    /// Whether `peer` has said, in its `Status`, that it serves `slot`.
+    pub(crate) fn says_it_serves(&self, peer: &PeerId, slot: Slot) -> bool {
+        self.available_from
+            .get(peer)
+            .is_some_and(|from| *from <= slot)
+    }
+
     /// Forget what `peer`, whose last connection closed, said and did over it.
     ///
     /// Not whose turn it is, nor its empty answers and cooldowns, which run

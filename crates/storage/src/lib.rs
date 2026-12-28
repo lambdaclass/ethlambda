@@ -44,6 +44,6 @@ pub use store::{
     BeaconAnchor, CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks,
     ForkCheckpoints, GetForkchoiceStoreError, HeadVoteWindow, LiveChainAncestor,
     MAX_CHECKPOINT_ADVANCES, MAX_COLD_STATE_READS, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP,
-    PendingProposersIncomplete, RationedState, Store, StoredBlock, StoredBlocks, StoredDataColumn,
-    StoredDataColumns, StoredEnvelope,
+    OldestBlock, PendingProposersIncomplete, RationedState, Store, StoredBlock, StoredBlocks,
+    StoredDataColumn, StoredDataColumns, StoredEnvelope,
 };
