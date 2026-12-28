@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::iter::Peekable;
 use std::sync::{Arc, OnceLock};
 
-use libssz_merkle::{HashTreeRoot, Sha2Hasher, ZERO_HASHES};
+use libssz_merkle::{HashTreeRoot, Sha2Hasher, ZERO_HASHES, hash_tree_roots};
 use rayon::prelude::*;
 
 use crate::batch::hash_pairs;
@@ -169,7 +169,10 @@ impl<T: Value> Leaf<T> {
         if let Some(roots) = self.roots.get() {
             return roots;
         }
-        let roots: Box<[Hash256]> = self.values.iter().map(element_root).collect();
+        let mut roots = vec![[0; 32]; self.values.len()].into_boxed_slice();
+        // The elements' own trees are hashed together, a level per call: a
+        // validator alone has 4, 2 and 1 pairs, too few for a wide kernel.
+        hash_tree_roots(&self.values, &Sha2Hasher, &mut roots);
         // A racing worker may have stored the same roots first.
         let _ = self.roots.set(roots);
         self.roots.get().expect("set just above")
