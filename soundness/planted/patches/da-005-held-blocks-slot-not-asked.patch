@@ -1,0 +1,15 @@
+# Planted bug: a root keeps the slot first parked for it though the block is held and names another
+# Invariant: DA-005
+# Expect: beacon_columns::tests::a_held_blocks_own_slot_takes_its_root_back_from_a_forged_one
+diff --git a/crates/blockchain/src/beacon_columns.rs b/crates/blockchain/src/beacon_columns.rs
+--- a/crates/blockchain/src/beacon_columns.rs
++++ b/crates/blockchain/src/beacon_columns.rs
+@@ -444,7 +444,7 @@
+     fn slot_fits(&mut self, parked: &ParkedColumn) -> bool {
+         let root = parked.block_root;
+         // A row that does not read decides nothing, as if there were none.
+-        let own_slot = self.store.stored_block_slot(&root).ok().flatten();
++        let own_slot: Option<u64> = None;
+         if own_slot.is_some_and(|slot| slot != parked.slot) {
+             return false;
+         }

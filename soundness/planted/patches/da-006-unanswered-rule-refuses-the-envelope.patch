@@ -1,0 +1,17 @@
+# Planted bug: a gossip rule that cannot be answered refuses an envelope, the finalized block's own among them
+# Invariant: DA-006
+# Expect: beacon_envelope::tests::the_finalized_blocks_own_envelope_parks_and_an_altered_one_does_not
+diff --git a/crates/blockchain/src/beacon_envelope.rs b/crates/blockchain/src/beacon_envelope.rs
+--- a/crates/blockchain/src/beacon_envelope.rs
++++ b/crates/blockchain/src/beacon_envelope.rs
+@@ -887,7 +887,9 @@
+             return;
+         }
+         let verdict = self.envelope_gossip_verdict(block, &state, &held.envelope);
+-        if let Err(Outcome::Reject(reason)) = verdict {
++        if let Err(Outcome::Reject(reason)) =
++            verdict.map_err(|_| Outcome::Reject(RejectReason::BlockHashIncorrect))
++        {
+             warn!(
+                 %slot,
+                 block_root = %ShortRoot(&root.0),

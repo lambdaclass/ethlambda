@@ -1,15 +1,14 @@
-//! The chain checks, run on every data column sidecar gossip did not accept,
-//! before the chain actor gets it.
+//! The chain checks, run on every data column sidecar bound for the chain
+//! actor that gossip did not accept, before the actor gets it.
 //!
 //! The chain actor keeps a sidecar without checking it (only debug builds
 //! check again), so a sidecar reaches it by one of two routes: gossip accepted
 //! it, having run every rule already, or it came through here. What comes
 //! through here:
 //!
-//! - a gossiped sidecar reported `Queue` or `Ignore(Overloaded)`, whose
-//!   stateful checks stopped early or never ran (a queued gloas one's gossip
-//!   verdict waits for what these checks decide; see
-//!   [`crate::beacon::deferred_columns`]);
+//! - a gossiped sidecar reported `Queue`, whose stateful checks stopped early
+//!   (a queued gloas one's gossip verdict waits for what these checks decide;
+//!   see [`crate::beacon::deferred_columns`]);
 //! - every `DataColumnsByRoot` and `DataColumnsByRange` answer;
 //! - sidecars the chain actor was told to hold, handed back once the block
 //!   they wait on imported (`BlockChainToP2P::check_data_column_sidecars`): a
@@ -50,6 +49,10 @@
 //!
 //! Unlike a gossip verdict, nothing here has a deadline, so a group or
 //! sub-batch with no free permit waits for one rather than being dropped.
+//! What a gossip peer can put in that queue is bounded apart
+//! ([`P2PServer::gossip_column_checks`]): past it a gossiped sidecar is dropped
+//! on arrival. The other two sources need no such bound. An answer is held to
+//! what this node asked for, and the chain actor bounds what it parks.
 //! Each call runs on one task, which takes a permit per group in turn, and
 //! each group on a task of its own until its last sub-batch is back. A group
 //! task waiting for a sub-batch permit holds none, so the group tasks alive at
@@ -749,6 +752,12 @@ pub(crate) fn check_and_forward(
 /// `done` runs on every path ([`Verdicts`] reports when dropped), with a
 /// sidecar that was never judged, or that passed but could not be handed to
 /// the chain actor, reported as [`ColumnVerdict::Unjudged`].
+///
+/// Gossiped sidecars wait for a permit only while fewer than
+/// [`GOSSIP_COLUMN_CHECKS`](crate::GOSSIP_COLUMN_CHECKS) calls of them do, and
+/// are dropped as overloaded past that, unjudged. Those a peer was asked for
+/// and those handed back for a recheck always wait: both are bounded where
+/// they come from.
 pub(crate) fn check_and_forward_then(
     server: &P2PServer,
     sidecars: Vec<DataColumnSidecar>,
@@ -762,6 +771,17 @@ pub(crate) fn check_and_forward_then(
     }
     let Some(blockchain) = server.blockchain.clone() else {
         return;
+    };
+    // Taken here rather than in the task: the tasks themselves, each holding
+    // its sidecars, are what a flood would pile up.
+    let place = if arrival.is_gossip() {
+        let Ok(place) = server.gossip_column_checks.clone().try_acquire_owned() else {
+            count_drops(Outcome::Ignore(IgnoreReason::Overloaded), sidecars.len());
+            return;
+        };
+        Some(Arc::new(place))
+    } else {
+        None
     };
     let store = server.store.clone();
     let permits = server.column_check_permits.clone();
@@ -780,7 +800,7 @@ pub(crate) fn check_and_forward_then(
             let Some(permit) = acquire_permit(&permits).await else {
                 return;
             };
-            tokio::spawn(check_group(
+            let checks = check_group(
                 store.clone(),
                 blockchain.clone(),
                 permits.clone(),
@@ -788,7 +808,12 @@ pub(crate) fn check_and_forward_then(
                 permit,
                 arrival,
                 shared.clone(),
-            ));
+            );
+            let place = place.clone();
+            tokio::spawn(async move {
+                checks.await;
+                drop(place);
+            });
         }
         // This task's share of the verdicts goes here; they report once the
         // last group's task lets go of its own.
@@ -960,6 +985,70 @@ pub(crate) mod tests {
         // so the channel closes with nothing else in it.
         drop(server);
         assert_eq!(received.recv().await, None);
+    }
+
+    /// Gossiped sidecars have a bounded number of places in the queue for a
+    /// permit. With none left one more is dropped on arrival, its caller told
+    /// it was never judged, while a sidecar this node asked for, and one the
+    /// chain actor hands back, still go through. A place comes back once its
+    /// sidecar's checks are done.
+    #[tokio::test]
+    async fn gossiped_sidecars_past_their_places_are_dropped_and_no_others_are() {
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (sender, mut received) = mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(RecordingChain(sender)));
+        let now = Instant::now();
+        // Its block is unknown, so the checks hand it back to be parked,
+        // however it arrived.
+        let orphan = |index| {
+            vec![DataColumnSidecar::Gloas(gloas::DataColumnSidecar {
+                index,
+                slot: 5,
+                beacon_block_root: Root::repeat_byte(9),
+                ..Default::default()
+            })]
+        };
+        let places = server.gossip_column_checks.clone();
+        assert_eq!(places.available_permits(), crate::GOSSIP_COLUMN_CHECKS);
+
+        // With every check permit taken, a gossiped sidecar waits in a place.
+        let checks = server
+            .column_check_permits
+            .clone()
+            .acquire_many_owned(crate::COLUMN_CHECK_PERMITS as u32)
+            .await
+            .expect("open");
+        check_and_forward(&server, orphan(0), ColumnArrival::gossip(now));
+        assert_eq!(places.available_permits(), crate::GOSSIP_COLUMN_CHECKS - 1);
+        let rest = places
+            .clone()
+            .acquire_many_owned(crate::GOSSIP_COLUMN_CHECKS as u32 - 1)
+            .await
+            .expect("open");
+
+        let (done, mut verdicts) = reporting();
+        check_and_forward_then(&server, orphan(1), ColumnArrival::gossip(now), Some(done));
+        assert_eq!(
+            verdicts.try_recv(),
+            Ok(vec![(1, ColumnVerdict::Unjudged)]),
+            "dropped at once, with nothing spawned"
+        );
+
+        let by_root = ColumnArrival::received("by_root", now);
+        check_and_forward(&server, orphan(2), by_root);
+        check_and_forward(&server, orphan(3), ColumnArrival::Recheck);
+        drop(checks);
+        drop(server);
+        let mut forwarded = Vec::new();
+        while let Some(Forwarded::AwaitingParent(sidecars)) = received.recv().await {
+            forwarded.extend(sidecars.iter().map(DataColumnSidecar::index));
+        }
+        forwarded.sort_unstable();
+        assert_eq!(forwarded, [0, 2, 3]);
+
+        drop(rest);
+        let all = crate::GOSSIP_COLUMN_CHECKS as u32;
+        let _back = places.acquire_many(all).await.expect("every place is back");
     }
 
     /// A gloas sidecar is judged against its own block, not a parent: one

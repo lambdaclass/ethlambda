@@ -1,0 +1,16 @@
+# Planted bug: the chain actor verifies the signature of a vote its sender already verified, so every vote costs it a BLS verification
+# Invariant: FC-002
+# Expect: tests::a_verified_payload_attestation_is_counted_without_a_second_signature_check
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 2ed8b8df9..0053c572e 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -4951,7 +4951,7 @@ impl BlockChainServer {
+         let slot = message.data.slot;
+         let validator = message.validator_index;
+         let block_root = message.data.beacon_block_root;
+-        let _ = fork_choice::apply_verified_payload_attestation(&mut self.store, message, &config)
++        let _ = fork_choice::on_payload_attestation_message(&mut self.store, message, false, &config)
+             .inspect_err(|err| {
+                 debug!(
+                     slot,

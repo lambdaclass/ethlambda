@@ -104,6 +104,34 @@ pub enum Request {
     ExecutionPayloadEnvelopesByRoot(Vec<Root>),
 }
 
+impl Request {
+    /// How many items (blocks, sidecars, envelopes) this request asks for: the
+    /// most success chunks its answer may carry.
+    ///
+    /// Saturating, since a range's `count` is whatever its caller set.
+    pub(crate) fn items_asked(&self) -> usize {
+        let count = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+        match self {
+            Self::BlocksByRoot(request) => request.roots.len(),
+            Self::BlocksByRange(request) => count(request.count),
+            Self::DataColumnsByRoot(identifiers) => identifiers
+                .iter()
+                .map(|identifier| identifier.columns.len())
+                .fold(0, usize::saturating_add),
+            Self::DataColumnsByRange(request) => {
+                count(request.count).saturating_mul(request.columns.len())
+            }
+            Self::ExecutionPayloadEnvelopesByRange(request) => count(request.count),
+            Self::ExecutionPayloadEnvelopesByRoot(roots) => roots.len(),
+            Self::LeanStatus(_)
+            | Self::Status(_)
+            | Self::Ping(_)
+            | Self::MetaData(_)
+            | Self::Goodbye(_) => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum Response {

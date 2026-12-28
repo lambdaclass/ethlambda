@@ -1,0 +1,15 @@
+# Planted bug: an envelope whose payload does not hash to the block hash it claims is held for its columns, in the one place its block has
+# Invariant: DA-006
+# Expect: beacon_envelope::tests::a_builders_second_envelope_does_not_take_the_parking_slot
+diff --git a/crates/blockchain/src/beacon_envelope.rs b/crates/blockchain/src/beacon_envelope.rs
+--- a/crates/blockchain/src/beacon_envelope.rs
++++ b/crates/blockchain/src/beacon_envelope.rs
+@@ -887,7 +887,7 @@
+             return;
+         }
+         let verdict = self.envelope_gossip_verdict(block, &state, &held.envelope);
+-        if let Err(Outcome::Reject(reason)) = verdict {
++        if let Err(Outcome::Reject(reason @ RejectReason::BlockNotGloas)) = verdict {
+             warn!(
+                 %slot,
+                 block_root = %ShortRoot(&root.0),

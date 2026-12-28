@@ -1544,10 +1544,11 @@ pub fn inc_beacon_blocks_refused_before_waiting(reason: &'static str, wait: &'st
 }
 
 /// A beacon block refused before its state transition ran (see
-/// `BlockChainServer::refuse_before_transition`). `reason` is a
-/// `PrecheckError` label, `children_not_after_it`, `parent_state_missing` or
-/// `parent_state_read_failed`: a fixed set, so a block's contents add no
-/// label value.
+/// `BlockChainServer::refuse_before_transition`, and the check before it for a
+/// parent an execution verdict took out of fork choice). `reason` is a
+/// `PrecheckError` label, `children_not_after_it`, `parent_evicted`,
+/// `parent_state_missing` or `parent_state_read_failed`: a fixed set, so a
+/// block's contents add no label value.
 pub fn inc_beacon_blocks_refused_before_transition(reason: &'static str) {
     LEAN_BEACON_BLOCKS_REFUSED_BEFORE_TRANSITION_TOTAL
         .with_label_values(&[reason])

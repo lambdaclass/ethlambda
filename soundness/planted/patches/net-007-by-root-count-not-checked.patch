@@ -1,0 +1,15 @@
+# Planted bug: an answer of many blocks to a by-root request for one is hashed and taken
+# Invariant: NET-007
+# Expect: req_resp::handlers::tests::a_by_root_answer_of_more_than_one_block_is_a_failed_attempt
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1275,7 +1275,7 @@
+     let received = blocks.len();
+     trace!(%peer, count = received, "Received BlocksByRoot response");
+ 
+-    if let Err(reason) = check_answer_length(received, 1) {
++    if let Err(reason) = check_answer_length(received, MAX_REQUEST_BLOCKS_DENEB) {
+         debug!(
+             %peer,
+             %reason,

@@ -462,6 +462,10 @@ async fn get_peers(
 /// with exactly the digest length its header declares and nothing after it.
 /// Checked by hand, since this crate has no libp2p. A well-formed id that is
 /// not connected is a 404.
+///
+/// Decoded into a buffer the size of the longest such multihash. Base58 takes
+/// time quadratic in its length, and a path may run to hundreds of kilobytes,
+/// so text no id could be is refused before it is decoded.
 fn is_well_formed_peer_id(peer_id: &str) -> bool {
     /// libp2p's `MAX_INLINE_KEY_LENGTH`: the longest key an id inlines.
     const MAX_INLINE_KEY_LENGTH: usize = 42;
@@ -469,12 +473,18 @@ fn is_well_formed_peer_id(peer_id: &str) -> bool {
     const MAX_DIGEST_LENGTH: usize = 64;
     const IDENTITY: u8 = 0x00;
     const SHA2_256: u8 = 0x12;
-    let Ok(bytes) = bs58::decode(peer_id).into_vec() else {
+    /// Above the 91 characters `2 + MAX_DIGEST_LENGTH` bytes take at most.
+    const MAX_TEXT_LENGTH: usize = 96;
+    if peer_id.len() > MAX_TEXT_LENGTH {
+        return false;
+    }
+    let mut buffer = [0; 2 + MAX_DIGEST_LENGTH];
+    let Ok(decoded) = bs58::decode(peer_id).onto(&mut buffer) else {
         return false;
     };
     // Both codes and every length allowed are below 0x80, so each varint is
     // a single byte; a longer one names another code or too long a digest.
-    let [code, length, digest @ ..] = bytes.as_slice() else {
+    let [code, length, digest @ ..] = &buffer[..decoded] else {
         return false;
     };
     let length = usize::from(*length);
@@ -493,7 +503,7 @@ async fn get_peer(
     identity: Option<Extension<crate::BeaconIdentity>>,
 ) -> Response {
     if !is_well_formed_peer_id(&peer_id) {
-        return ApiError::BadRequestDetail(format!("Invalid peer id: {peer_id}")).into_response();
+        return ApiError::BadRequest("invalid peer id").into_response();
     }
     match peer_table(identity).and_then(|peers| peers.get(&peer_id)) {
         Some(peer) => crate::json_response(serde_json::json!({ "data": peer_json(&peer) })),
@@ -1166,6 +1176,31 @@ mod tests {
         assert!(!is_well_formed_peer_id("not-a-peer"));
         assert!(!is_well_formed_peer_id("16Uiu0"));
         assert!(!is_well_formed_peer_id(""));
+    }
+
+    /// An id far longer than any peer's is refused by its length, before the
+    /// decode whose time grows with its square, and the answer does not carry
+    /// it back. The longest id there can be is still decoded.
+    #[tokio::test]
+    async fn an_oversized_peer_id_is_refused_undecoded_and_not_echoed() {
+        let longest = multihash_id(0x12, &[0xff; 64]);
+        assert_eq!(longest.len(), 90);
+        assert!(is_well_formed_peer_id(&longest));
+        // Short enough to decode, and more bytes than the buffer holds.
+        assert!(!is_well_formed_peer_id(&"1".repeat(96)));
+
+        let huge = "z".repeat(60_000);
+        let started = std::time::Instant::now();
+        assert!(!is_well_formed_peer_id(&huge));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "decoded: {:?}",
+            started.elapsed()
+        );
+        let response = get(&format!("/eth/v1/node/peers/{huge}")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let json = body_json(response).await;
+        assert_eq!(json["message"], "invalid peer id");
     }
 
     #[tokio::test]

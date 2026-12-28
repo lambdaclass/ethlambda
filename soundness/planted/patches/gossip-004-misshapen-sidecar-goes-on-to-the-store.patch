@@ -1,0 +1,15 @@
+# Planted bug: a gloas sidecar no bid could make valid passes the inline checks
+# Invariant: GOSSIP-004
+# Expect: beacon::gossip::column::tests::a_misshapen_gloas_sidecar_is_rejected_before_the_store_is_read
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -979,7 +979,7 @@
+     // block is known; a sidecar refused here is valid under no bid, so it
+     // takes neither a blocking-pool permit nor a place in the queue for its
+     // block.
+-    if !is_well_formed_gloas(&config, sidecar) {
++    if !is_well_formed_gloas(&config, sidecar) && sidecar.index == u64::MAX {
+         return Err(Outcome::Reject(RejectReason::Malformed));
+     }
+     // [IGNORE] Already stored, fetched over req/resp before gossip delivered
