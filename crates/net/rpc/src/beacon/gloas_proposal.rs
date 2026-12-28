@@ -907,10 +907,12 @@ fn gather_candidates(
         .messages_for(slot.saturating_sub(1), head_root);
     // What the committee signed at the previous slot over this block's parent;
     // `assemble` verifies it against the block's own pre-state.
-    let sync_aggregate = sync_pool
+    // Copied out under the lock and aggregated after it, like the attestations.
+    let snapshot = sync_pool
         .lock()
         .expect("sync committee pool lock poisoned")
-        .sync_aggregate(slot.saturating_sub(1), head_root);
+        .snapshot_sync_aggregate(slot.saturating_sub(1), head_root);
+    let sync_aggregate = snapshot.aggregate();
     Candidates {
         attestations,
         operations,
