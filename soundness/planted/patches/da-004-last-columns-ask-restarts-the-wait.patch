@@ -1,0 +1,16 @@
+# Planted bug: an ask for the last of a block's unasked columns that reaches nobody starts its wait over
+# Invariant: DA-004
+# Expect: tests::a_failed_ask_for_a_blocks_last_column_does_not_start_its_wait_over
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..709bf7926 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3528,7 +3528,7 @@ pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
+         // Kept while the ask is made even with no column left in it: if the
+         // ask reaches nobody, the columns go back in with their wait running
+         // from where it was.
+-        fresh
++        fresh && !columns.is_empty()
+     });
+     // A lookup still waiting on another request can have columns nobody was
+     // asked for as well.

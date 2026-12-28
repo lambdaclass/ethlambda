@@ -3406,7 +3406,10 @@ pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
         if fresh && !now_kept.is_empty() {
             wanted.push((*root, now_kept));
         }
-        fresh && !columns.is_empty()
+        // Kept while the ask is made even with no column left in it: if the
+        // ask reaches nobody, the columns go back in with their wait running
+        // from where it was.
+        fresh
     });
     // A lookup still waiting on another request can have columns nobody was
     // asked for as well.
@@ -3435,6 +3438,9 @@ pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
         }
     }
     send_column_batch(server, batch).await;
+    server
+        .unasked_columns
+        .retain(|_, (_, columns)| !columns.is_empty());
 }
 
 // --- Manual Handler for swarm events ---
@@ -8774,6 +8780,25 @@ mod tests {
         let (kept_since, kept) = &server.unasked_columns[&root];
         assert!(*kept_since > old);
         assert_eq!(*kept, vec![1]);
+    }
+
+    /// The same when the ask took the block's last waiting column, which leaves
+    /// nothing beside it to put it back to.
+    #[tokio::test]
+    async fn a_failed_ask_for_a_blocks_last_column_does_not_start_its_wait_over() {
+        let (mut server, _, _) = column_server().await;
+        server.connected_peers.clear();
+        let root = H256::repeat_byte(0x76);
+        let since = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock is past a second");
+        server.unasked_columns.insert(root, (since, vec![1]));
+
+        for _ in 0..2 {
+            ask_new_custodian(&mut server, &[1]).await;
+            assert!(server.outbound_requests.is_empty(), "nobody is connected");
+            assert_eq!(server.unasked_columns[&root], (since, vec![1]));
+        }
     }
 
     #[tokio::test]

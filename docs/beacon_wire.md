@@ -1694,7 +1694,8 @@ next per-slot re-ask. A `metadata/3` answer that shows a peer to keep it has it
 asked for at once (`ask_new_custodian`), so the wait is for a custodian and not
 for the next slot. A peer sets this off once per column it announces. An ask for
 some of a block's columns that reaches nobody puts them back beside the others
-(`remember_unasked_columns`), and the 30 s go on from where they were.
+(`remember_unasked_columns`), and the 30 s go on from where they were, also when
+it was for the last of them.
 
 A peer whose answer, by root or by range, carried a column the chain checks
 refused is not asked for any column for 30 minutes (`BAD_COLUMN_COOLDOWN`), as a

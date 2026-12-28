@@ -1349,7 +1349,7 @@ for again, an ask beyond a peer's custody is not spent, a peer sent nothing
 keeps its turn, and a lookup with nothing on the wire ends. A lookup that
 replaced the one that asked is not touched. An ask that reaches nobody for some
 of a block's columns keeps the others that wait for a custodian, and does not
-start their wait over.
+start their wait over, nor that of the ones it was for, the block's last included.
 """
 covers = [
     "crates/blockchain/src/beacon_columns.rs",
@@ -1359,13 +1359,14 @@ covers = [
     "crates/net/p2p/src/lib.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 30
+min_executed = 31
 planted_patches = [
     "da-004-answer-not-split-by-block.patch",
     "da-004-block-named-twice-across-lookups.patch",
     "da-004-failed-ask-forgets-the-other-columns.patch",
     "da-004-failed-ask-restarts-the-wait.patch",
     "da-004-failure-settles-the-first-block-only.patch",
+    "da-004-last-columns-ask-restarts-the-wait.patch",
     "da-004-left-out-block-not-held-against-its-custodian.patch",
     "da-004-lookup-with-nothing-sent-kept.patch",
     "da-004-one-request-per-block.patch",
@@ -1417,6 +1418,7 @@ names = [
     "req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone",
     "req_resp::handlers::tests::retries_due_together_are_asked_in_one_request_per_peer",
     "req_resp::handlers::tests::two_asks_of_one_peer_about_one_block_are_one_identifier",
+    "tests::a_failed_ask_for_a_blocks_last_column_does_not_start_its_wait_over",
     "tests::a_failed_ask_for_one_column_keeps_the_others_waiting",
     "tests::a_lone_ask_goes_out_at_once_in_a_request_of_its_own",
     "tests::held_roots_re_asked_together_cost_each_peer_one_request",
