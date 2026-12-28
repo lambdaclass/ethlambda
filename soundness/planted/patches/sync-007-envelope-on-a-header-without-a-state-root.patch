@@ -1,0 +1,16 @@
+# Planted bug: a header left without its state root names the block.
+# Invariant: SYNC-007
+# Expect: beacon::stf::gloas::tests::an_envelope_on_a_state_that_cannot_exist_is_rejected
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+index 525d50212..aa7f5ad7d 100644
+--- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+@@ -793,7 +793,7 @@ pub fn verify_execution_payload_envelope(
+         Ordering::Equal => header.state_root = state.compute_state_root(),
+         Ordering::Greater => {
+             verify(
+-                header.state_root != Root::ZERO,
++                header.state_root != Root::ZERO || state.slot() > block_slot,
+                 "verify_execution_payload_envelope: state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+             )?;
+             verify(

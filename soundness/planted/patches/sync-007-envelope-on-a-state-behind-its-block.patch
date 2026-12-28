@@ -1,0 +1,16 @@
+# Planted bug: a state behind its own block is taken as one past it.
+# Invariant: SYNC-007
+# Expect: beacon::stf::gloas::tests::an_envelope_on_a_state_that_cannot_exist_is_rejected
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+index 525d50212..35a88f330 100644
+--- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+@@ -787,7 +787,7 @@ pub fn verify_execution_payload_envelope(
+     let block_slot = header.slot;
+     match state.slot().cmp(&block_slot) {
+         Ordering::Less => verify(
+-            false,
++            state.slot() < block_slot,
+             "verify_execution_payload_envelope: state.slot >= state.latest_block_header.slot",
+         )?,
+         Ordering::Equal => header.state_root = state.compute_state_root(),

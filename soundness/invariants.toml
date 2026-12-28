@@ -3760,14 +3760,19 @@ is past the anchor block when that slot is empty. The block's envelope still
 verifies there: its block root, payload slot, payload timestamp and signature
 domain come from the state's `latest_block_header`, never from the state's own
 slot, root or epoch. Without its envelope verified, no block after the anchor
-imports. An envelope naming the empty slot instead is refused.
+imports. An envelope naming the empty slot instead is refused, and so is any
+envelope for a block from before gloas, or on a state no transition produces: one
+behind its block, or past it with no state root in the header.
 """
 covers = [
     "crates/blockchain/state_transition/src/beacon/stf/gloas.rs",
 ]
-min_executed = 3
+min_executed = 5
 planted_patches = [
+    "sync-007-envelope-for-a-block-before-gloas.patch",
     "sync-007-envelope-root-from-the-advanced-state.patch",
+    "sync-007-envelope-on-a-header-without-a-state-root.patch",
+    "sync-007-envelope-on-a-state-behind-its-block.patch",
     "sync-007-envelope-signature-under-the-next-fork.patch",
     "sync-007-envelope-slot-from-the-advanced-state.patch",
     "sync-007-envelope-timestamp-from-the-advanced-state.patch",
@@ -3779,7 +3784,9 @@ target = "lib"
 names = [
     "beacon::stf::gloas::tests::a_state_past_a_fork_checks_the_signature_under_the_blocks_fork",
     "beacon::stf::gloas::tests::a_state_past_its_block_still_verifies_the_blocks_envelope",
+    "beacon::stf::gloas::tests::an_envelope_for_a_block_before_gloas_is_rejected",
     "beacon::stf::gloas::tests::an_envelope_of_the_empty_slot_is_rejected",
+    "beacon::stf::gloas::tests::an_envelope_on_a_state_that_cannot_exist_is_rejected",
 ]
 
 [[invariant]]

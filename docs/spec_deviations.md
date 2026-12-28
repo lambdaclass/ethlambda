@@ -800,7 +800,9 @@ the root of the state's latest block header.
   never passes one. The header's `state_root` is then the block's own, filled in
   by `process_slot`, and is used as it is. The payload's slot and timestamp are
   checked against the header's slot, not the state's, and the signature under
-  the domain of that slot's epoch.
+  the domain of that slot's epoch. Refused: a header without a state root or
+  ahead of the state, which no state transition produces, and a block from
+  before gloas that the state was upgraded past, whose payload came with it.
 - **Equivalence:** the same checks on a block's own post-state, cached root or
   not, where the header's slot is the state's.
 

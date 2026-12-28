@@ -2,14 +2,14 @@
 # Invariant: SYNC-007
 # Expect: beacon::stf::gloas::tests::a_state_past_its_block_still_verifies_the_blocks_envelope
 diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+index 525d50212..4f6523cb5 100644
 --- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
 +++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
-@@ -775,7 +775,7 @@ pub fn verify_execution_payload_envelope(
-     // the way out of that slot, so the header is complete as it is.
-     let mut header = state.latest_block_header().clone();
-     let block_slot = header.slot;
--    if state.slot() == block_slot {
-+    if state.slot() >= block_slot {
-         header.state_root = state.compute_state_root();
-     }
-     verify(
+@@ -792,6 +792,7 @@ pub fn verify_execution_payload_envelope(
+         )?,
+         Ordering::Equal => header.state_root = state.compute_state_root(),
+         Ordering::Greater => {
++            header.state_root = state.compute_state_root();
+             verify(
+                 header.state_root != Root::ZERO,
+                 "verify_execution_payload_envelope: state.latest_block_header.state_root != Root::ZERO when state advanced past its block",

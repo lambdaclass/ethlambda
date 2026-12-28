@@ -1,0 +1,16 @@
+# Planted bug: a block from before gloas can be given an envelope.
+# Invariant: SYNC-007
+# Expect: beacon::stf::gloas::tests::an_envelope_for_a_block_before_gloas_is_rejected
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+index 525d50212..d31071103 100644
+--- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+@@ -797,7 +797,7 @@ pub fn verify_execution_payload_envelope(
+                 "verify_execution_payload_envelope: state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+             )?;
+             verify(
+-                config.fork_at_epoch(compute_epoch_at_slot(block_slot)) >= ForkName::Gloas,
++                config.fork_at_epoch(compute_epoch_at_slot(block_slot)) >= ForkName::Phase0,
+                 "verify_execution_payload_envelope: the block state advanced past is a gloas block",
+             )?;
+         }

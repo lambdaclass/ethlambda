@@ -6672,8 +6672,10 @@ fn check_envelope(
         .ok_or(Error::SpecAssert(
             "envelope.beacon_block_root in store.blocks",
         ))?;
+    // Read whether or not columns are checked: a block of an earlier fork has
+    // no bid, and no envelope either.
+    let kzg_commitments = &gloas_bid(&block)?.blob_kzg_commitments;
     if let Some(sidecars) = sidecars {
-        let kzg_commitments = &gloas_bid(&block)?.blob_kzg_commitments;
         verify(
             is_data_available_gloas_columns(sidecars, kzg_commitments)?,
             "is_data_available(envelope.beacon_block_root)",

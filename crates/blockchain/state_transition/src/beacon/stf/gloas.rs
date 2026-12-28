@@ -45,6 +45,8 @@
 //! read-only counterpart), which abstracts over exactly that type change,
 //! rather than through a gloas-only copy.
 
+use std::cmp::Ordering;
+
 use libssz::SszEncode as _;
 
 use crate::beacon::bls::{self, SignatureSet};
@@ -53,6 +55,7 @@ use crate::beacon::constants;
 use crate::beacon::containers::shared::DepositMessage;
 use crate::beacon::containers::{BeaconState, capella, gloas};
 use crate::beacon::error::{Error, Result, verify};
+use crate::beacon::fork::ForkName;
 use crate::beacon::helpers::accessors::{
     ActiveBalanceCache, ActiveBalanceCacheExt, CommitteeCache, CommitteeCacheExt, PubkeyIndexCache,
     get_beacon_proposer_index, get_block_root_at_slot, get_current_epoch, get_domain,
@@ -772,11 +775,32 @@ pub fn verify_execution_payload_envelope(
     //
     // A state past its block's slot has a root of its own, which the block
     // never committed to. `process_slot` filled the block's into the header on
-    // the way out of that slot, so the header is complete as it is.
+    // the way out of that slot, so the header is complete as it is. A zero
+    // there, or a header ahead of its state, is a state the state transition
+    // never produces, refused as `fork_choice::get_forkchoice_store` does.
+    //
+    // Such a state can also have been upgraded to gloas past a block of the
+    // fork before. That block has no envelope, its payload came with it, but
+    // the upgrade fills in a bid and an empty withdrawal list that a made-up
+    // one from its proposer would match.
     let mut header = state.latest_block_header().clone();
     let block_slot = header.slot;
-    if state.slot() == block_slot {
-        header.state_root = state.compute_state_root();
+    match state.slot().cmp(&block_slot) {
+        Ordering::Less => verify(
+            false,
+            "verify_execution_payload_envelope: state.slot >= state.latest_block_header.slot",
+        )?,
+        Ordering::Equal => header.state_root = state.compute_state_root(),
+        Ordering::Greater => {
+            verify(
+                header.state_root != Root::ZERO,
+                "verify_execution_payload_envelope: state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+            )?;
+            verify(
+                config.fork_at_epoch(compute_epoch_at_slot(block_slot)) >= ForkName::Gloas,
+                "verify_execution_payload_envelope: the block state advanced past is a gloas block",
+            )?;
+        }
     }
     verify(
         envelope.beacon_block_root == header.hash_tree_root(),
@@ -1778,7 +1802,6 @@ pub fn process_operations(
 mod tests {
     use super::*;
     use crate::beacon::containers::BeaconBlockHeader;
-    use crate::beacon::fork::ForkName;
     use crate::beacon::primitives::{BlsPubkey, BlsSignature, ExecutionBlockHash, Uint256};
     use crate::beacon::stf::signatures::checked;
 
@@ -2247,6 +2270,60 @@ mod tests {
         fork.epoch = epoch;
         verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid())
             .expect("the block's epoch is before the fork");
+    }
+
+    /// A state upgraded to gloas past a block of the fork before: the block's
+    /// payload came with it, so no envelope is its.
+    #[test]
+    fn an_envelope_for_a_block_before_gloas_is_rejected() {
+        let (state, config, signed) = envelope_and_state_past_its_block();
+        let config = config.with_fork_epoch(ForkName::Gloas, get_current_epoch(&state));
+        assert_envelope_rejected(
+            &state,
+            &signed,
+            &config,
+            "verify_execution_payload_envelope: the block state advanced past is a gloas block",
+        );
+    }
+
+    /// Neither state comes out of the state transition: past its block with no
+    /// state root in the header, or behind it.
+    #[test]
+    fn an_envelope_on_a_state_that_cannot_exist_is_rejected() {
+        let secret = crate::beacon::helpers::test_state::secret_key_for(0);
+        let (mut state, config, mut signed) = envelope_and_state_past_its_block();
+        *state.slot_mut() = state.latest_block_header().slot - 1;
+        assert_envelope_rejected(
+            &state,
+            &signed,
+            &config,
+            "verify_execution_payload_envelope: state.slot >= state.latest_block_header.slot",
+        );
+
+        *state.slot_mut() += 2;
+        state.latest_block_header_mut().state_root = Root::ZERO;
+        signed.message.beacon_block_root = state.latest_block_header().hash_tree_root();
+        let signed = sign_envelope(&state, &secret, signed.message);
+        assert_envelope_rejected(
+            &state,
+            &signed,
+            &config,
+            "verify_execution_payload_envelope: state.latest_block_header.state_root != Root::ZERO when state advanced past its block",
+        );
+    }
+
+    fn assert_envelope_rejected(
+        state: &BeaconState,
+        signed: &gloas::SignedExecutionPayloadEnvelope,
+        config: &Config,
+        expected: &str,
+    ) {
+        let result =
+            verify_execution_payload_envelope(state, signed, config, &ExecutionEngine::valid());
+        assert!(
+            matches!(result, Err(Error::SpecAssert(why)) if why == expected),
+            "expected `{expected}`, got {result:?}"
+        );
     }
 
     #[test]
