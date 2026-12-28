@@ -63,6 +63,10 @@ serde_yaml_ng.workspace = true
 beacon-spec-tests = []
 
 [[test]]
+name = "chain_metrics"
+path = "tests/chain_metrics.rs"
+
+[[test]]
 name = "light_client_collection"
 path = "tests/light_client_collection.rs"
 harness = false

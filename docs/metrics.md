@@ -78,6 +78,11 @@ other platforms do not export them.
 | `lean_committee_signatures_aggregation_time_seconds` | Histogram | Time taken to aggregate committee signatures | On committee signatures aggregation | | 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2, 3, 4 | ✅ |
 | `lean_node_sync_status` | Gauge | Node sync status | On node sync status change | status=idle,syncing,synced | | ✅ |
 
+`lean_head_slot`, `lean_current_slot`, `lean_safe_target_slot`,
+`lean_latest_justified_slot` and `lean_latest_finalized_slot` are read from the
+store before the metrics server starts, so a node resuming a data directory
+never reports slot 0 for them.
+
 ## State Transition Metrics
 
 | Name   | Type  | Usage | Sample collection event | Labels | Buckets | Supported |
