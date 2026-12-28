@@ -928,15 +928,19 @@ impl HeadWatch {
 
 /// What a cached beacon `Status` was built from (see
 /// [`P2PServer::beacon_status_v2`]), all of it read without the head block.
-/// Nothing else in a `Status` can change under it: the fork digest is
-/// compared off the `Status` itself, and `earliest_available_slot` is the
-/// store's anchor, fixed for its life (a backfill that moved it would need
-/// it here).
+/// Nothing else in a `Status` can change under it and matter: the fork digest
+/// is compared off the `Status` itself, and what else moves
+/// `earliest_available_slot` is a backfill, which lowers it, so that a `Status`
+/// from earlier in the slot claims too little and never too much.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StatusKey {
     wall_slot: u64,
     head: Option<H256>,
     finalized: Option<ethlambda_types::checkpoint::Checkpoint>,
+    /// Moves when the custody set grows. A `Status` from before that, sent
+    /// with the raised group count, claims columns this node does not hold,
+    /// and Lighthouse disconnects a peer that then cannot serve them.
+    custody_since_slot: u64,
 }
 
 /// The next [`RangeSyncState::id`].
@@ -3270,6 +3274,7 @@ impl P2PServer {
             wall_slot: wall_clock_slot(&self.store),
             head: self.store.head().ok(),
             finalized: self.store.latest_finalized().ok(),
+            custody_since_slot: wire.custody_since_slot,
         };
         // A fork-digest switch within the slot counts too: a peer that
         // switched would take the old digest for another network.
@@ -7662,6 +7667,17 @@ mod tests {
         server.store.update_checkpoints(finality).expect("finality");
         let status = server.beacon_status_v2().expect("a beacon node");
         assert_eq!(status.finalized_epoch, 1);
+
+        // A custody set grown within the slot: what is said right after it
+        // names the slot the new columns are held from.
+        let Wire::Beacon(wire) = &mut server.wire else {
+            panic!("a beacon wire");
+        };
+        let since_slot = wire.wall_slot() + 1;
+        assert!(status.earliest_available_slot < since_slot);
+        wire.custody_since_slot = since_slot;
+        let status = server.beacon_status_v2().expect("a beacon node");
+        assert_eq!(status.earliest_available_slot, since_slot);
     }
 
     #[test]
