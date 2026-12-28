@@ -1,0 +1,16 @@
+# Planted bug: a published block's telemetry rows and import metrics are filed under gossip
+# Invariant: MET-002
+# Expect: import_timing::tests::a_published_block_writes_its_rows_under_local
+diff --git a/crates/blockchain/src/import_timing.rs b/crates/blockchain/src/import_timing.rs
+index 0403757c2..7dc0c6099 100644
+--- a/crates/blockchain/src/import_timing.rs
++++ b/crates/blockchain/src/import_timing.rs
+@@ -1001,7 +1001,7 @@ fn source_label(source: Option<BlockSource>) -> Option<&'static str> {
+         // Both req/resp arrivals, measured as one population.
+         Some(BlockSource::Sync | BlockSource::ByRoot) => Some("sync"),
+         Some(BlockSource::Replay) => Some("replay"),
+-        Some(BlockSource::Local) => Some("local"),
++        Some(BlockSource::Local) => Some("gossip"),
+         Some(BlockSource::Deferred) | None => None,
+     }
+ }

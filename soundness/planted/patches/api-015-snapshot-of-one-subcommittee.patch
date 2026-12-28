@@ -1,0 +1,16 @@
+# Planted bug: the snapshot a block's aggregate is built from copies the first subcommittee into every place
+# Invariant: API-015
+# Expect: beacon::sync_committee_pool::tests::the_aggregate_offsets_bits_per_subcommittee_and_verifies
+diff --git a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+index caffb9478..d73b8cf0b 100644
+--- a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
++++ b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+@@ -966,7 +966,7 @@ impl SyncCommitteePool {
+     ) -> SyncAggregateSnapshot {
+         SyncAggregateSnapshot {
+             subcommittees: std::array::from_fn(|subcommittee| {
+-                self.snapshot_contribution(slot, beacon_block_root, subcommittee as u64)
++                self.snapshot_contribution(slot, beacon_block_root, (subcommittee * 0) as u64)
+             }),
+         }
+     }

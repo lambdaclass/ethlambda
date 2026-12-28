@@ -1586,10 +1586,6 @@ mod tests {
 
     use super::test_utils::create_test_state;
 
-    /// The light client backfill goes on when it is handed more after it was
-    /// done: this server starts before the chain actor, so the first thing it
-    /// reads can be the last run's "complete", which the collector takes back
-    /// once it finds a gap behind the head.
     /// The metrics server binds its own address, the API keeps the other, and
     /// the two share a listener only when address and port both match: a
     /// scraper let in through `--metrics-address` reaches metrics alone.
@@ -1657,6 +1653,10 @@ mod tests {
         }
     }
 
+    /// The light client backfill goes on when it is handed more after it was
+    /// done: this server starts before the chain actor, so the first thing it
+    /// reads can be the last run's "complete", which the collector takes back
+    /// once it finds a gap behind the head.
     #[tokio::test]
     async fn the_light_client_backfill_outlives_the_last_runs_complete() {
         use ethlambda_storage::{

@@ -1,0 +1,16 @@
+# Planted bug: base rewards are divided by the total active balance instead of its square root
+# Invariant: REW-002
+# Expect: beacon::stf::epoch::rewards::tests::base_rewards_are_each_validators_own
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs b/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs
+index d9c834054..612e43c82 100644
+--- a/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs
+@@ -90,7 +90,7 @@ fn base_reward(effective_balance: Gwei, total_balance_sqrt: Gwei) -> Gwei {
+ /// registry in all: one per validator would make an epoch transition quadratic
+ /// in the registry.
+ fn base_rewards(state: &BeaconState) -> Result<Vec<Gwei>> {
+-    let total_balance_sqrt = integer_squareroot(get_total_active_balance(state)?);
++    let total_balance_sqrt = get_total_active_balance(state)?;
+     Ok(state
+         .iter_validators()
+         .map(|validator| base_reward(validator.effective_balance, total_balance_sqrt))

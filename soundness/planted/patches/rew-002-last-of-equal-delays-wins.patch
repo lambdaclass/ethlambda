@@ -1,0 +1,16 @@
+# Planted bug: of two inclusions with the same delay the later one in the list is rewarded
+# Invariant: REW-002
+# Expect: beacon::stf::epoch::rewards::tests::inclusion_delay_rewards_are_the_specifications
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs b/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs
+index d9c834054..b9e208b55 100644
+--- a/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs
+@@ -210,7 +210,7 @@ pub fn get_inclusion_delay_deltas(
+             unslashed_attesting_indices(state, std::slice::from_ref(attestation), &committees)?;
+         for index in attesters {
+             let earliest = &mut earliest[index as usize];
+-            if earliest.is_none_or(|other| attestation.inclusion_delay < other.inclusion_delay) {
++            if earliest.is_none_or(|other| attestation.inclusion_delay <= other.inclusion_delay) {
+                 *earliest = Some(attestation);
+             }
+         }

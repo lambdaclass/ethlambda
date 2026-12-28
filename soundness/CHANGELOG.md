@@ -2500,6 +2500,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `CFG-002` | Shared | Both HTTP servers bound `--http-address`, so letting a Prometheus on another host scrape a node exposed the API, which trusts its callers, as well. | `--metrics-address` moves the metrics server alone. |
 | `SYNC-008` | Shared | A connected peer that once reported a head past the wall clock and then stopped answering stayed in the `future` count and the slow-clock majority for good. | Such a report ages out with the others. |
 | `MET-001` | Shared | A node resuming a data directory reported head, justified and finalized slot 0 until its first tick ended. | The slot gauges are read from the store before the metrics server starts. |
+| `REW-002` | Beacon | Phase0 epoch processing read the total active balance once per validator and looked for each attester's inclusion in every attestation, so an epoch of a mainnet-sized registry did not finish in half an hour. | One pass over the registry and one over the attestations; the tests compare both with the specification's per-validator form. |
+| `MET-002` | Beacon | A block published through the Beacon API was labelled `gossip`, with near-zero latency, among the arrivals from peers. | Labelled `local`. |
+| `API-015` | Beacon | Block production combined the sync committee signatures while holding the pool's lock, and a clock behind the head cut sync committee subscriptions short. | The signatures are copied out under the lock and combined after it, and the subscription limit takes the later of the clock and the head. |
 
 ### Evidence
 

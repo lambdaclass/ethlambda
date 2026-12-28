@@ -3976,3 +3976,108 @@ target = "test:chain_metrics"
 names = [
     "a_resumed_store_seeds_the_slot_gauges",
 ]
+
+[[invariant]]
+id = "REW-002"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Phase0 rewards computed in one pass are the per-validator ones"
+summary = """
+Phase0 epoch processing computes every validator's base reward in one pass and
+finds each attester's earliest inclusion in one walk over the attestations. Both
+give what the specification's per-validator definitions give: the base reward
+`get_base_reward` answers for that index, and the attestation with the smallest
+inclusion delay, the first in the list among equals, whose proposer is paid.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/stf/epoch/rewards.rs",
+]
+min_executed = 2
+planted_patches = [
+    "rew-002-base-rewards-divided-by-the-total.patch",
+    "rew-002-last-of-equal-delays-wins.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::stf::epoch::rewards::tests::base_rewards_are_each_validators_own",
+    "beacon::stf::epoch::rewards::tests::inclusion_delay_rewards_are_the_specifications",
+]
+
+[[invariant]]
+id = "MET-002"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A block published through the Beacon API is not measured as a gossip arrival"
+summary = """
+A block a validator client publishes through this node's Beacon API reaches the
+chain actor as `local`, and its import metrics and telemetry rows carry that
+label. It crossed no wire, so under `gossip` its near-zero latency would pass
+for a peer's.
+"""
+covers = [
+    "crates/blockchain/src/import_timing.rs",
+    "crates/net/p2p/src/gossipsub/handler.rs",
+]
+min_executed = 2
+planted_patches = [
+    "met-002-local-rows-filed-under-gossip.patch",
+    "met-002-published-block-filed-as-gossip.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "import_timing::tests::a_published_block_writes_its_rows_under_local",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "gossipsub::handler::tests::a_published_beacon_block_is_handed_over_as_local",
+]
+
+[[invariant]]
+id = "API-015"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A sync aggregate is its snapshot's, and subscriptions last as long as the head's duties"
+summary = """
+Block production copies the sync committee signatures out of the pool and
+combines them after releasing its lock. The copy holds every subcommittee's, at
+its own offset, and nothing inserted after it was taken. A sync committee
+subscription is limited by the later of the wall clock's and the head's sync
+committee periods, so a clock behind the head does not cut short one for duties
+the head state names.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs",
+    "crates/net/rpc/src/beacon/sync_committee.rs",
+]
+min_executed = 3
+planted_patches = [
+    "api-015-snapshot-of-one-subcommittee.patch",
+    "api-015-subscription-cut-at-the-clock.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::sync_committee_pool::tests::a_sync_aggregate_snapshot_does_not_see_later_inserts",
+    "beacon::sync_committee_pool::tests::the_aggregate_offsets_bits_per_subcommittee_and_verifies",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::sync_committee::tests::a_clock_behind_the_head_does_not_cut_a_subscription_short",
+]

@@ -1,0 +1,16 @@
+# Planted bug: a block published through the Beacon API is handed over as a gossip arrival
+# Invariant: MET-002
+# Expect: gossipsub::handler::tests::a_published_beacon_block_is_handed_over_as_local
+diff --git a/crates/net/p2p/src/gossipsub/handler.rs b/crates/net/p2p/src/gossipsub/handler.rs
+index 6fe00eebe..5fac33a02 100644
+--- a/crates/net/p2p/src/gossipsub/handler.rs
++++ b/crates/net/p2p/src/gossipsub/handler.rs
+@@ -1247,7 +1247,7 @@ pub async fn publish_beacon_block(
+         let _ = blockchain
+             .new_block(
+                 block,
+-                BlockSource::Local,
++                BlockSource::Gossip,
+                 BlockArrival::now(),
+                 BlockAnnouncement::Announce,
+             )
