@@ -3,6 +3,54 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S1, S2 — what a range answer proves, and whose fault a column is
+
+`SYNC-004`, `PEER-009` and `DA-004` are extended. No invariant changed status,
+milestone or chain.
+
+- `SYNC-004`: a batch asked for from above the session's cursor is held to a link
+  below it whatever is on record for its sender, and one whose sender has left
+  the session is dropped and asked for again. An empty answer or a failure from a
+  session that has ended moves no later one, on beacon as on lean.
+- `SYNC-004`: a block another peer delivers in slots answered empty fails nobody
+  until it is imported. Before, one block with a forged signature failed every
+  honest peer that had reported a real run of missed slots.
+- `SYNC-004`: a peer that disconnects or turns up on another fork digest with its
+  empty answers unsettled is failed for them, and its cooldown outlives the
+  connection.
+- `SYNC-004`: a claim whose block is imported from inside the gap is settled at the
+  next publish below a higher claim too.
+- `SYNC-004`: the stall window an empty answer gets leaves out the time the session
+  waited on other peers' answers or on this node's own import.
+- `PEER-009`: a column refused because its branch conflicts with this node's
+  finalized checkpoint is held against nobody.
+- `DA-004`: an ask for the last of a block's waiting columns that reaches nobody
+  does not start its wait over.
+
+12 tests, 16 patches. Eleven patches are refreshed for the lines around them, their
+mutations unchanged but for `sync-004-contradicted-peer-not-failed`, which now
+leaves out the failure that follows the import. Outside the tests and the fuzz
+targets, the matches that caught the remaining variants of `ForkName`,
+`BeaconState` or `SignedBeaconBlock` with `_` name them, so a new fork fails to
+compile there.
+
+### Evidence
+
+- The 25 tests registered for `SYNC-004`, the 5 for `PEER-009` and the 31 for
+  `DA-004` pass by exact name.
+- 24 of 24 planted patches of `SYNC-004`, 6 of 6 of `PEER-009`, 25 of 25 of
+  `DA-004` and 4 of 4 of `SYNC-006` are killed.
+
+### Remaining limitations
+
+- `./soundness/verify.sh --full` has not been recorded with these in the registry.
+- `SYNC-004`: a valid block of a branch the chain left, delivered from inside a gap,
+  counts against the peers that follow the chain and answered the gap empty.
+- `SYNC-004`: a peer that answers nothing at all and disconnects is not failed for
+  the batch it took, as before.
+- `SYNC-004`: a beacon batch held back until its columns have known custodians
+  counts towards the stall window of the peer it would go to.
+
 ## S1, S2 — range sync, columns, metrics and gloas proposals
 
 `SYNC-005` to `SYNC-008`, `VC-001`, `GOSSIP-006`, `GOSSIP-007`, `PEER-009`,
@@ -27,11 +75,6 @@ refreshed for the lines around them, their mutations unchanged.
 
 - `./soundness/verify.sh --full` has not been recorded with all 76 in the
   registry.
-- `SYNC-004`: a peer that disconnects, or reports another fork digest, before its
-  empty answers are settled leaves the session with no failure noted.
-- `SYNC-004`: a batch still out when its peer is failed for its empty answers is
-  taken, while other peers keep the session open, without the check that it
-  builds on a block from before them.
 
 ## S2 — range sync across empty spans
 
@@ -2189,7 +2232,7 @@ The changed crates' own tests and lints at `0d0af9cc`, each exit 0:
 | `PEER-006` | Beacon | The subnet hunt and the ranking counted a peer on every subnet its `attnets` named, in its record or its `MetaData`, whether or not it had joined any, so three peers claiming every subnet ended the search. | Coverage is the topics gossipsub reports each peer joining and leaving, kept per peer and digest, and counted only for peers whose last accepted `Status` is on the digest asked about, which is the wall clock's and not the one this node's topics are on. Attestation, sync committee and column subnets are kept apart, a topic name is accepted only in its one spelling, for a subnet that exists, under a scheduled digest, and a switch counts what was joined under the new digest ahead of it. The target stays 3. Lean has only records to go by and is unchanged. |
 | `PEER-007` | Beacon | Every start of `ethlambda beacon` served `MetaData` `seq_number` 0, below the number Prysm peers held from before the restart, and Prysm disconnects a node after five such pings (one Prysm node did so about 650 times in 3 hours on a devnet). The first fix recorded the number, but read an unreadable or corrupt record as nothing recorded, served 0 and wrote it over the record, so every later start began low too. | The number is recorded in the `Metadata` row `p2p_metadata_seq_number`. A start serves 0 with no row and one past the row otherwise, staying at `u64::MAX` with a warning rather than wrapping, and `P2P::spawn` resumes and records it before discovery or the swarm starts. A digest switch, a `syncnets` change and a validator custody raise record their bump before it is served; a failed runtime write is logged and the number served anyway. `Store::raise_p2p_metadata_seq_number` never lowers the row and never writes over one that does not decode. A row that cannot be read or does not decode, or a failed startup write, is `SpawnError::MetadataSeqNumber`: the node does not start, and the row is left as it was. |
 | `DA-003` | Beacon | Custodians with the same load were ordered by peer id, so one of them was asked for every block, and a peer could grind an id to be it. A custodian that kept answering with nothing was asked first again for the next block. The dial loop counted every peer whose custody group count covered a column, so ten claiming all 128 ended the search with nobody to ask. | The custodian asked longest ago goes first, reconnecting or not, ties broken by a hash keyed per process and block; within a lookup one not asked yet goes before one that missed a column, and one whose `Status` starts after the block goes behind the others. A `Status` is taken at its word about where its columns start, past its head and the current slot too, as this node's own lies after its custody grew across a restart: an empty answer for an earlier block is not held against it, and it is asked for one after the others. The same goes for a peer whose custody is not known, asked for a column no known custodian covers: one whose `Status` starts after the block, or after the first slot of a range, is asked only when no other such peer can be. Three distinct blocks answered empty within 120 s put that column of that peer behind the others for 60 s, the only custodian still being asked. Both the empty answers and the cooldown outlive the connection, at most 4,096 of each. An answer counts only from a known custodian, over a held connection, for the current lookup, for a block older than the previous slot that its `Status` claims to serve, and not when it ended in an error chunk, which now makes a column or envelope answer an error as it does a block answer. A custodian counts towards the target of 10 with a `Status` on this fork, the column's topic joined or the column delivered during this stay, by root or by range and whichever of its transports the answer came over, and neither a cooldown on it nor a disconnect under way, nor a start past the next slot: a peer whose `Status` names the last slot there is serves nothing to come, and would otherwise fill a target for good. A `metadata/3` answer replaces the record's count and a record never replaces it. |
-| `DA-004` | Beacon | Each block's columns were asked for in requests of their own, so with several blocks held one custodian got a request per block every slot, past the two it takes at once. Asking for them together would have let one block's column answer for another's, since the checks report by column index alone. | One request a custodian for every block of a step, each block named once, 128 blocks and 128 sidecars at most, a larger ask on its own. Requests of one step for one block are merged before it is planned, and a column named twice is asked for once. The answer is judged whole, so a sidecar of a block or column not asked for, a repeat or one too many fails every block named, and is then split by block, each share checked and settled on its own: a block the checks refuse leaves the others as they were, and one left out is an empty answer of its own, a strike like any other. A failure, a timeout or an error response fails every block named whose lookup still waits on it. Blocks settled together are asked again together after the same backoff, and one whose lookup ended or was replaced is passed over. A request that never went out leaves its columns, its ask beyond custody and its peer's turn as they were, ends a lookup with nothing else on the wire, and touches no lookup that came after. An ask that reaches nobody for some of a block's columns keeps the others waiting. |
+| `DA-004` | Beacon | Each block's columns were asked for in requests of their own, so with several blocks held one custodian got a request per block every slot, past the two it takes at once. Asking for them together would have let one block's column answer for another's, since the checks report by column index alone. | One request a custodian for every block of a step, each block named once, 128 blocks and 128 sidecars at most, a larger ask on its own. Requests of one step for one block are merged before it is planned, and a column named twice is asked for once. The answer is judged whole, so a sidecar of a block or column not asked for, a repeat or one too many fails every block named, and is then split by block, each share checked and settled on its own: a block the checks refuse leaves the others as they were, and one left out is an empty answer of its own, a strike like any other. A failure, a timeout or an error response fails every block named whose lookup still waits on it. Blocks settled together are asked again together after the same backoff, and one whose lookup ended or was replaced is passed over. A request that never went out leaves its columns, its ask beyond custody and its peer's turn as they were, ends a lookup with nothing else on the wire, and touches no lookup that came after. An ask that reaches nobody for some of a block's columns keeps the others waiting, and restarts no wait, the last column's included. |
 | `PEER-008` | Shared | Admission took a discovered record's address as it was, so anyone could sign one naming this host's loopback, its private network or a cloud metadata service and have the node dial it, and loopback is exempt from the per-prefix limits. A record naming `0.0.0.0` was dialed too, which Linux connects to the host itself. | On a built-in network only publicly routable addresses are dialed, by the classifier the builder URL check uses (now `ethlambda_types::ip`), which judges an IPv4 address mapped into IPv6 as itself. A network loaded from a directory and lean refuse only unspecified, multicast and broadcast addresses, since a devnet's peers live on loopback and private ones. A record with one good address is dialed at that one. |
 
 ### Evidence
@@ -2557,12 +2600,12 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-010` | Beacon | `produceBlockV3` built on whatever head it found, where `produceBlockV4` refuses an optimistic one, and the build started ahead of the slot did the same. All three calls that start a build took the `payloadId` of a `forkchoiceUpdated` answer without reading its status. | Both endpoints answer `503` on a head whose payload is not `VALID`, before anything is built or bid for, and no build starts ahead on one. The engine client hands back a build id only beside `VALID`, for V3 and V4. |
 | `SYNC-003` | Shared | Checkpoint sync collected each response whole, whatever its length, with no bound but the read timeout, which every byte resets: a peer could send without end, or a byte now and then, and take startup's memory or its time. | Bodies are read chunk by chunk, up to 1 GiB for a state and `MAX_PAYLOAD_SIZE` for a block or an envelope, on both chains; a longer `Content-Length` is refused first. A request may take 30 minutes in all. Either failure moves on to the next URL. |
 | `SSZ-001` | Beacon | Epoch participation moved from a tree of nodes to flat pages that keep their own hashes, and a root trusts every hash not marked stale. A write, an append or a rebase that misses a mark, or shares the wrong page, gives a wrong state root, and the node refuses valid blocks. | Every write and append marks its chunk, a rebase shares a page only when its values are equal, and random sequences of operations give the roots and encodings of the lists of nodes built from the same values, bounded and progressive. A list past its limit, a partial value and a nonzero default are refused. |
-| `SYNC-004` | Shared | A range answer with no block failed its peer and moved nothing, so range sync never passed a batch-long run of missed slots, and the honest peers asked for it became suspects whose claims stopped counting. | An empty answer below the head its sender claims moves that peer's own next request alone. It is settled by the peer's next blocks, which must build on a block from before the slots, or else by a failure: another peer's block in the slots, an empty answer at the claimed head, a claim taken back, or a stall window with nothing to settle it. A head whose block this node has is judged by the block's slot, not the claimed one. |
+| `SYNC-004` | Shared | A range answer with no block failed its peer and moved nothing, so range sync never passed a batch-long run of missed slots, and the honest peers asked for it became suspects whose claims stopped counting. | An empty answer below the head its sender claims moves that peer's own next request alone. It is settled by the peer's next blocks, which must build on a block from before the slots, or else by a failure: another peer's block in the slots, once it imports, an empty answer at the claimed head, a claim taken back, the peer leaving, or a stall window with nothing to settle it, not counting the time spent on other peers. A head whose block this node has is judged by the block's slot, not the claimed one. A batch from above the cursor has to link below it whoever sent it, and one from a peer that has left is dropped. |
 | `SYNC-005` | Beacon | The genesis block was rebuilt with an empty body at every fork, but a gloas genesis block carries the state's own payload bid, so the node refused the genesis of a network that starts at gloas, Ephemery's among them. | The body follows the header's `body_root`: the state's bid, or empty where the header commits to an empty body. |
 | `SYNC-006` | Beacon | Range sync fetched on while import fell behind. The chain actor holds 512 envelopes for blocks not yet imported and dropped the rest, and each was then asked for by root when its child came up. | The next batch waits while three handed over are not imported, judged by each batch's last block. |
 | `VC-001` | Beacon | Outside distributed mode a subscription round sent every duty held, those whose slot had passed included. Nimbus answers the first one two slots old with a 400 and drops the entries after it, so a round sent mid-epoch, to a node just let back in or after a reorg, was lost whole or in part. | A round names the duties from the first slot still to be served on, and is not sent when none is left. |
 | `GOSSIP-006` | Beacon | Gossipsub charges an invalid message only on a topic with score parameters, and the column topics had none. An invalid column, rejected at once or after its gloas block imported, cost its senders nothing, and this node has no other peer score to charge. | Every column subnet has parameters under every held digest, for invalid messages alone. An invalid column costs what an invalid message costs on any other scored topic; one block of them does not disconnect a peer, two do. |
-| `PEER-009` | Beacon | A column the chain checks refused cost the peer that served it nothing beyond that one by-root lookup, and nothing at all by range, so it was as likely as any other to be asked next. | The peer is asked for no column for 30 minutes, reconnected or not. What it says it keeps sets off no lookup meanwhile. An ignored, parked or unjudged column is held against nobody. |
+| `PEER-009` | Beacon | A column the chain checks refused cost the peer that served it nothing beyond that one by-root lookup, and nothing at all by range, so it was as likely as any other to be asked next. | The peer is asked for no column for 30 minutes, reconnected or not. What it says it keeps sets off no lookup meanwhile. An ignored, parked or unjudged column is held against nobody, nor is one of a branch that conflicts with this node's finalized checkpoint. |
 | `API-013` | Beacon | Both clients' versions were appended to the graffiti of every block, with no way to opt out. | `--disable-graffiti-client-versions` leaves the graffiti as the validator client sent it. Without the flag nothing changes. |
 | `SYNC-007` | Beacon | The envelope check expected a block's own post-state. A checkpoint anchor whose epoch starts with an empty slot has a later one, so its envelope failed on the block root, the slot and the timestamp, and every block after the anchor waited for that payload for good. | The four fields that follow the slot are read from the state's latest block header. On a block's own post-state nothing changes. |
 | `API-014` | Beacon | Only `prepare_beacon_proposer` and builder registrations had the node prepare for a proposer. The Beacon API deprecates the first from gloas on, so a validator client that sends signed preferences alone had every payload build started at its slot. | Preferences submitted to this node are marked in the builder market and register their proposer for that slot. |
