@@ -1,0 +1,15 @@
+# Planted bug: a beacon range answer its request does not allow is checked and forwarded
+# Invariant: NET-007
+# Expect: req_resp::handlers::tests::a_padded_beacon_range_answer_fails_its_batch
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -5206,7 +5206,7 @@
+     let received = blocks.len();
+     // As on lean, an empty answer fails too.
+     if let Err(reason) =
+-        check_block_range_answer(&blocks, SignedBeaconBlock::slot, start_slot, end_slot)
++        check_block_range_answer(&blocks, SignedBeaconBlock::slot, 0, u64::MAX - 1)
+     {
+         debug!(
+             %peer,

@@ -1,0 +1,15 @@
+# Planted bug: produceBlockV4 builds on a pooled bid on a node with no execution client
+# Invariant: API-012
+# Expect: beacon::gloas_proposal::tests::producing_without_an_execution_client_is_a_503
+diff --git a/crates/net/rpc/src/beacon/gloas_proposal.rs b/crates/net/rpc/src/beacon/gloas_proposal.rs
+--- a/crates/net/rpc/src/beacon/gloas_proposal.rs
++++ b/crates/net/rpc/src/beacon/gloas_proposal.rs
+@@ -507,7 +507,7 @@
+     // has validated no payload of the chain it would propose on, and imports
+     // its blocks as if there were nothing to validate, so nothing later in the
+     // production tells the two apart.
+-    if engine.is_none() {
++    if engine.is_none() && !market.has_bids_for_slot(slot) {
+         return ApiError::ServiceUnavailable(
+             "no execution client configured to build a payload with",
+         )

@@ -138,6 +138,39 @@ The metrics below are not part of the [leanMetrics specification](https://github
 | `lean_reqresp_request_size_bytes` | Histogram | Bytes size of a req/resp request (raw SSZ or snappy on-wire) | On req/resp request send/receive | protocol=status,blocks_by_root<br>compression=raw,snappy | 64, 128, 256, 512, 1024, 4096, 16384, 65536 |
 | `lean_reqresp_response_chunk_size_bytes` | Histogram | Bytes size of a single req/resp response chunk (raw SSZ or snappy on-wire) | On req/resp response chunk send/receive | protocol=status,blocks_by_root<br>compression=raw,snappy | 128, 1024, 10000, 100000, 500000, 1000000, 5000000, 10000000 |
 
+### Gossip Traffic
+
+Read from gossipsub's own counters at each scrape
+(`crates/net/p2p/src/gossipsub/byte_metrics.rs`), on both wires. Not part
+of the leanMetrics spec, and without its `lean_` prefix: Lighthouse and Grandine
+export all three under these names, Prysm the sent one, and Teku the sent and
+received ones behind its own `libp2p_gossip_`. Lighthouse and Grandine keep one
+series per full topic name (label `hash`, or `topic_hash` for sent bytes), so a
+query by topic differs there.
+
+| Name | Type | Usage | Sample collection event | Labels | Buckets |
+|------|------|-------|-------------------------|--------|---------|
+| `gossipsub_topic_msg_sent_bytes_total` | Counter | Bytes of gossip messages sent, published and forwarded alike | When gossipsub queues a message, once per peer | topic | |
+| `gossipsub_topic_msg_recv_bytes_total` | Counter | Bytes of gossip messages received, first copies only | On the first copy of each message | topic | |
+| `gossipsub_topic_msg_recv_bytes_unfiltered_total` | Counter | Bytes of gossip messages received, duplicates included | On every copy | topic | |
+
+`topic` is the topic kind: every subnet of a family shares a label, and so do a
+topic's fork digests. A kind appears once a message was counted on it.
+
+A message counts as gossipsub encodes it: the snappy-compressed payload and the
+topic name. Gossipsub's control messages, stream framing and encryption, and
+req/resp, are not in here, so the sums are below what the network interface
+reports. A message counted as sent can still be dropped from a slow peer's queue.
+
+Only topics this node has joined are counted. What it publishes on a subnet it
+has not joined, such as the columns of its own block outside its custody, is
+missing from `gossipsub_topic_msg_sent_bytes_total`.
+
+```promql
+# Copies received per message that was new, by topic, weighted by size
+rate(gossipsub_topic_msg_recv_bytes_unfiltered_total[5m]) / rate(gossipsub_topic_msg_recv_bytes_total[5m])
+```
+
 ### Peer Discovery
 
 See [Peer discovery](./discovery.md), which is always on for `beacon` and
@@ -501,9 +534,9 @@ over its size cap is `malformed`.
 
 EIP-8560 adds `attester_slashings_disabled` on both sides: `outcome="ignore"`
 on `kind="attester_slashing"` for every slashing gossiped from the gossip clock
-disparity (500 ms) before `GLOAS_FORK_EPOCH` on, and `outcome="reject"` on
+disparity (500 ms) before `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, and `outcome="reject"` on
 `kind="beacon_block"` for a block at or past that epoch that carries one (see
-[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled-from-gloas)).
+[spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled)).
 Neither is counted with `--disable-eip-8560`.
 The sync committee topics add `sync_committee_unavailable` (the head
 state's committees cannot answer for the message's period) on the ignore side
@@ -815,7 +848,7 @@ spec.
 | `lean_data_column_fetch_failures_total` | Counter | `DataColumnsByRoot` lookups this node gave up on, by reason | On lookup abandonment | reason=no_peers,max_retries,peers_exhausted,no_custodian | |
 | `lean_blocks_held_for_columns` | Gauge | Blocks held out of fork choice pending their custody columns | On every hold, release, and finality eviction of the held-block set | | |
 | `lean_beacon_blocks_refused_before_waiting_total` | Counter | Blocks the chain actor refused instead of parking them for their parent or holding them for their columns, by the precheck rule they broke | On each refusal in `precheck_before_waiting`, whatever path delivered the block. A block waiting for its parent is checked against the head's state for its signature only, and one whose proposer that state does not hold is parked, not counted | reason=not_after_parent,wrong_proposer,unknown_proposer,bad_signature, wait=parent,columns (`wait=parent` only ever has `reason=bad_signature`) | |
-| `lean_beacon_blocks_refused_before_transition_total` | Counter | Blocks with a parent state that the chain actor refused before running their state transition, by the rule they broke | In `refuse_before_transition`, before the transition: `children_not_after_it` when a block this node fetched by root for pending children (`BlockSource::ByRoot`) finds every one of them at or below its own slot (a gossiped or range-synced block is never refused for its children); `parent_state_missing` or `parent_state_read_failed` when the parent's post-state, stored a moment before, does not read back; the precheck rules when the block is more than one slot past its parent, judged against the parent's state (a transition that crosses one slot or none is not prechecked) | reason=children_not_after_it,parent_state_missing,parent_state_read_failed,not_after_parent,wrong_proposer,unknown_proposer,bad_signature | |
+| `lean_beacon_blocks_refused_before_transition_total` | Counter | Blocks with a parent state that the chain actor refused before running their state transition, by the rule they broke | In `refuse_before_transition`, before the transition: `children_not_after_it` when a block this node fetched by root for pending children (`BlockSource::ByRoot`) finds every one of them at or below its own slot (a gossiped or range-synced block is never refused for its children); `parent_evicted` when an execution verdict took the parent out of fork choice; `parent_state_missing` or `parent_state_read_failed` when the parent's post-state, stored a moment before, does not read back; the precheck rules when the block is more than one slot past its parent, judged against the parent's state (a transition that crosses one slot or none is not prechecked) | reason=children_not_after_it,parent_evicted,parent_state_missing,parent_state_read_failed,not_after_parent,wrong_proposer,unknown_proposer,bad_signature | |
 | `lean_sidecars_awaiting_parent` | Gauge | Sidecars parked until their block's parent has a post-state | On every park, replay, and finality eviction of the parked set | | |
 | `lean_envelopes_awaiting_block` | Gauge | Gloas execution payload envelopes held until their block is imported | On every hold, release, and finality eviction of the held envelopes | | |
 | `lean_envelopes_awaiting_columns` | Gauge | Gloas execution payload envelopes held until every sampled column is stored | On every hold, release, and finality eviction of the held envelopes | | |
@@ -840,9 +873,10 @@ for a syncing execution client; `already_seen` in
 first.
 
 `lean_data_columns_rejected_total` counts the chain checks, which run in the
-p2p layer on every sidecar gossip did not accept: every fetched sidecar, a
-gossiped one reported `Queue` or `Ignore(Overloaded)`, and a parked one sent
-back once its parent imported. A gossiped sidecar is judged first by the
+p2p layer on every sidecar gossip did not settle: every fetched sidecar, a
+gossiped one reported `Queue`, and a parked one sent back once its parent
+imported. Its `overloaded` also counts a queued gossip sidecar dropped before
+them, with every place gossip has in their queue taken. A gossiped sidecar is judged first by the
 gossip rules and counted in
 `lean_beacon_gossip_validation_total{kind="data_column_sidecar"}`; the reasons
 here are that counter's reason labels, except `already_seen`, which here

@@ -62,6 +62,7 @@ use axum::{
     routing::{get, post},
 };
 use ethlambda_blockchain::{EventBus, SyncStatusController, metrics::SyncStatus};
+use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{
     ActorError, GossipEvent, GossipEventKind, PublishOutcome, RpcToP2PRef,
 };
@@ -99,8 +100,12 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{debug, warn};
 
 use crate::beacon::{
-    ApiError, admission::RpcAdmission, body_response, emit_accepted, node::wall_slot,
-    to_json_bytes, validator::head,
+    ApiError,
+    admission::RpcAdmission,
+    body_response, emit_accepted,
+    node::wall_slot,
+    to_json_bytes,
+    validator::{head, require_execution_client},
 };
 use crate::shared::optimistic::block_is_optimistic;
 
@@ -495,7 +500,9 @@ struct ContributionResponse {
 /// `503` while syncing or when the voted block is optimistic: an aggregator
 /// must not sign over a contribution this node cannot vouch for (optimistic
 /// sync's "Participating in Sync Committees" rule), and a validator client
-/// reads the status as "try the next node".
+/// reads the status as "try the next node". On a node with no execution client
+/// too, where no block is ever optimistic because nothing checks one
+/// ([`require_execution_client`]).
 ///
 /// An aggregator's duty, so the work runs on the blocking pool under the duty
 /// gate (`RpcAdmission::duty_jobs`), a `503` when it and its queue are full.
@@ -504,6 +511,7 @@ struct ContributionResponse {
 /// encoding run after it is released, so gossip inserts never wait on them.
 async fn get_sync_committee_contribution(
     State(store): State<Store>,
+    Extension(engine): Extension<Option<EngineClient>>,
     Extension(pool): Extension<SharedSyncCommitteePool>,
     Extension(sync_status): Extension<SyncStatusController>,
     admission: Option<Extension<RpcAdmission>>,
@@ -518,6 +526,9 @@ async fn get_sync_committee_contribution(
     };
     if query.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
         return ApiError::BadRequest("subcommittee_index is out of range").into_response();
+    }
+    if let Err(err) = require_execution_client(&engine) {
+        return err.into_response();
     }
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("node is syncing").into_response();
@@ -1010,8 +1021,19 @@ mod tests {
 
     /// [`app`] publishing through `network` instead of the fixture's.
     fn app_over(fixture: &Fixture, network: RpcToP2PRef) -> Router {
+        app_with_engine(fixture, network, crate::test_utils::idle_engine())
+    }
+
+    /// [`app_over`] with the execution client named, `None` for a node run
+    /// without one.
+    fn app_with_engine(
+        fixture: &Fixture,
+        network: RpcToP2PRef,
+        engine: Option<EngineClient>,
+    ) -> Router {
         routes()
             .with_state(fixture.store.clone())
+            .layer(Extension(engine))
             .layer(Extension(network))
             .layer(Extension(fixture.pool.clone()))
             .layer(Extension(fixture.sync_status.clone()))
@@ -1414,6 +1436,38 @@ mod tests {
             "/eth/v1/validator/sync_committee_contribution?slot={slot}&subcommittee_index={subcommittee}&beacon_block_root={root}"
         );
         send(app(fixture), Request::get(uri).body(Body::empty()).unwrap()).await
+    }
+
+    /// No block is optimistic on a node with no execution client, since nothing
+    /// checks one, so the optimistic rule alone would hand an aggregator a
+    /// contribution over a payload nobody validated. A request that names no
+    /// contribution is still the caller's mistake there.
+    #[tokio::test]
+    async fn a_contribution_without_an_execution_client_is_a_503() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let (status, _) = submit(&fixture, &[message(&fixture, 3, slot)]).await;
+        assert_eq!(status, StatusCode::OK);
+        let (subcommittee, _) = seats_of(&fixture, 3, slot)[0];
+        let ask = async |engine: Option<EngineClient>, subcommittee: u64| {
+            let uri = format!(
+                "/eth/v1/validator/sync_committee_contribution?slot={slot}&subcommittee_index={subcommittee}&beacon_block_root={}",
+                fixture.head_root
+            );
+            let app = app_with_engine(&fixture, fixture.network.clone(), engine);
+            send(app, Request::get(uri).body(Body::empty()).unwrap()).await
+        };
+
+        let (status, json) = ask(crate::test_utils::idle_engine(), subcommittee).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, json) = ask(None, subcommittee).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json["message"],
+            "no execution client configured to validate payloads with"
+        );
+        let (status, _) = ask(None, 4).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

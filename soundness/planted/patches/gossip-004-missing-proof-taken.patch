@@ -1,0 +1,15 @@
+# Planted bug: a gloas sidecar with fewer proofs than cells is taken as well formed
+# Invariant: GOSSIP-004
+# Expect: beacon::gossip::column::tests::a_misshapen_gloas_sidecar_is_rejected_before_the_store_is_read
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -1131,7 +1131,7 @@
+ fn is_well_formed_gloas(config: &Config, sidecar: &gloas::DataColumnSidecar) -> bool {
+     sidecar.index < preset::NUMBER_OF_COLUMNS as u64
+         && !sidecar.column.is_empty()
+-        && sidecar.column.len() == sidecar.kzg_proofs.len()
++        && sidecar.column.len() >= sidecar.kzg_proofs.len()
+         && sidecar.column.len() as u64
+             <= config.max_blobs_per_block(compute_epoch_at_slot(sidecar.slot))
+ }

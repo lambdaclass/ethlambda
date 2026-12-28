@@ -1,0 +1,16 @@
+# Planted bug: a submitted vote whose signature does not verify is accepted, published and handed to the chain actor
+# Invariant: FC-002
+# Expect: beacon::ptc::tests::a_forged_vote_in_a_batch_is_refused_alone
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index b1fca294f..94e751418 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -883,7 +883,7 @@ fn check_messages(
+     for (position, verdict) in positions.into_iter().zip(signatures::settle(unverified)) {
+         verdicts[position] = Some(match verdict {
+             Ok(()) => Outcome::Accept,
+-            Err(outcome) => outcome,
++            Err(_) => Outcome::Accept,
+         });
+     }
+     verdicts

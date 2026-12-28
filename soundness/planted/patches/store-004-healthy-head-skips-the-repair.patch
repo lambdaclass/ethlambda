@@ -1,0 +1,15 @@
+# Planted bug: a head with a state ends the repair before any other branch is looked at
+# Invariant: STORE-004
+# Expect: store::tests::repair_head_drops_stateless_branches_beside_a_healthy_head
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3129,7 +3129,7 @@
+         // So this is a pure backend check, not a reason to reach for a raw
+         // table read instead.
+         if self.has_state(&start)? {
+-            return self.drop_stateless_branches(start, start);
++            return Ok(());
+         }
+ 
+         // See "A head with no block at all" above.

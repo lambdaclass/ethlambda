@@ -94,11 +94,10 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = crate::checkpoint_sync::build_client()?;
 
     // Resolve `latest` and check the numbers before downloading gigabytes.
     let remote = if options.download {
-        Some(runtime.block_on(download::list_remote(&client, &name))?)
+        Some(runtime.block_on(download::list_remote(&name))?)
     } else {
         None
     };
@@ -134,7 +133,7 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
                 let file_name = remote.get(&era).ok_or_else(|| {
                     eyre!("{} does not list {name} era {era}", download::host(&name))
                 })?;
-                runtime.block_on(download::fetch(&client, &name, file_name, &options.era_dir))?
+                runtime.block_on(download::fetch(&name, file_name, &options.era_dir))?
             }
         };
         paths.insert(era, path);

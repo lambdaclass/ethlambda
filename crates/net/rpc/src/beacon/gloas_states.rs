@@ -24,8 +24,12 @@ use ethlambda_types::beacon::{
     fork::ForkName,
 };
 use libssz::SszEncode as _;
+use serde::Serialize;
 
-use crate::beacon::{ApiError, accepted_encoding, admission::RpcAdmission, query_u64};
+use crate::beacon::{
+    ApiError, Envelope, accepted_encoding, admission::RpcAdmission, encoded_body_response,
+    query_u64, to_json_bytes,
+};
 use crate::shared::content::{Encoding, ssz_response, with_consensus_version};
 use crate::shared::state_id::{ResolvedState, resolve};
 
@@ -48,10 +52,10 @@ const PRE_GLOAS: ApiError = ApiError::BadRequest("the requested state is prior t
 /// one that does not resolve or is older than gloas.
 async fn load_gloas(
     store: &Store,
-    admission: Option<Extension<RpcAdmission>>,
+    admission: &RpcAdmission,
     state_id: &str,
 ) -> Result<ResolvedState, ApiError> {
-    let resolved = resolve(store, &RpcAdmission::of(admission), state_id).await?;
+    let resolved = resolve(store, admission, state_id).await?;
     if !matches!(resolved.state.as_ref(), BeaconState::Gloas(_)) {
         return Err(PRE_GLOAS);
     }
@@ -82,7 +86,7 @@ async fn get_state_ptc(
         Ok(slot) => slot,
         Err(err) => return err.into_response(),
     };
-    let resolved = match load_gloas(&store, admission, &state_id).await {
+    let resolved = match load_gloas(&store, &RpcAdmission::of(admission), &state_id).await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
@@ -112,37 +116,47 @@ async fn get_state_ptc(
     }
 }
 
-/// One of the gloas state's fields, versioned as the Beacon API asks: `ssz`
-/// and `json` read it off the state for the encoding the caller chose.
-async fn versioned_field(
+/// One of the gloas state's payment queues, versioned as the Beacon API asks:
+/// `ssz` and `items` read it off the state for the encoding the caller chose.
+///
+/// Encoded on the blocking pool, and held under the medium-response gate until
+/// it has been sent (`RpcAdmission::run_medium_body`), as the other pending
+/// queues are, so a `503` when that gate is full.
+async fn versioned_queue<T: Serialize + 'static>(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
     headers: &HeaderMap,
-    ssz: impl FnOnce(&gloas::BeaconState) -> Vec<u8>,
-    json: impl FnOnce(&gloas::BeaconState) -> serde_json::Value,
+    ssz: fn(&gloas::BeaconState) -> Vec<u8>,
+    items: fn(&gloas::BeaconState) -> Vec<&T>,
 ) -> Response {
     let encoding = match accepted_encoding(headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    let resolved = match load_gloas(store, admission, state_id).await {
+    let admission = RpcAdmission::of(admission);
+    let resolved = match load_gloas(store, &admission, state_id).await {
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
-    let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
-        return PRE_GLOAS.into_response();
+    let encode = move || {
+        let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
+            return Err(PRE_GLOAS);
+        };
+        match encoding {
+            Encoding::Ssz => Ok(ssz(inner)),
+            Encoding::Json => to_json_bytes(&Envelope {
+                version: ForkName::Gloas.as_str(),
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data: items(inner),
+            }),
+        }
     };
-    let response = match encoding {
-        Encoding::Ssz => ssz_response(ssz(inner)),
-        Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
-            "execution_optimistic": resolved.execution_optimistic,
-            "finalized": resolved.finalized,
-            "data": json(inner),
-        })),
-    };
-    with_consensus_version(response, ForkName::Gloas)
+    match admission.run_medium_body(encode).await {
+        Ok(body) => with_consensus_version(encoded_body_response(body, encoding), ForkName::Gloas),
+        Err(err) => err.into_response(),
+    }
 }
 
 /// `GET /eth/v1/beacon/states/{state_id}/builder_pending_payments`: the
@@ -153,16 +167,13 @@ async fn get_builder_pending_payments(
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
-    versioned_field(
+    versioned_queue(
         &store,
         admission,
         &state_id,
         &headers,
         |state| state.builder_pending_payments.to_ssz(),
-        |state| {
-            let payments: Vec<_> = state.builder_pending_payments.iter().collect();
-            serde_json::json!(payments)
-        },
+        |state| state.builder_pending_payments.iter().collect(),
     )
     .await
 }
@@ -174,16 +185,13 @@ async fn get_builder_pending_withdrawals(
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
-    versioned_field(
+    versioned_queue(
         &store,
         admission,
         &state_id,
         &headers,
         |state| state.builder_pending_withdrawals.to_ssz(),
-        |state| {
-            let withdrawals: Vec<_> = state.builder_pending_withdrawals.iter().collect();
-            serde_json::json!(withdrawals)
-        },
+        |state| state.builder_pending_withdrawals.iter().collect(),
     )
     .await
 }
@@ -227,6 +235,90 @@ mod tests {
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
         let store = beacon_store_with_config(state.clone(), config).0;
         (store, state)
+    }
+
+    /// The payment queues, the builder registry, the operation pool's lists
+    /// and a block's envelope can each run to megabytes, so each is encoded
+    /// and held under the medium-response gate: with it full they are a `503`,
+    /// in either encoding, and each keeps its permit until its body has been
+    /// read, not only until it was encoded.
+    #[tokio::test]
+    async fn the_long_lists_and_the_envelope_go_through_the_medium_gate() {
+        use crate::beacon::admission::Gate;
+
+        let (mut store, _) = gloas_store();
+        let (slot, head_root) = store.beacon_head().expect("a head");
+        store.insert_verified_payload(slot, &crate::test_utils::gloas_envelope(head_root, slot));
+        let admission = RpcAdmission {
+            medium_responses: Gate::new("medium", 1, 0, std::time::Duration::ZERO),
+            ..RpcAdmission::default()
+        };
+        let app = routes()
+            .merge(crate::beacon::envelopes::routes())
+            .merge(crate::beacon::operations::routes())
+            .merge(crate::beacon::builders::routes())
+            .with_state(store)
+            .layer(Extension(admission.clone()));
+        let request = |method: &str, uri: &str, accept: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::ACCEPT, accept)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let json = "application/json";
+        let ssz = "application/octet-stream";
+        for (method, uri, accept) in [
+            (
+                "GET",
+                "/eth/v1/beacon/states/head/builder_pending_payments",
+                json,
+            ),
+            (
+                "GET",
+                "/eth/v1/beacon/states/head/builder_pending_payments",
+                ssz,
+            ),
+            (
+                "GET",
+                "/eth/v1/beacon/states/head/builder_pending_withdrawals",
+                json,
+            ),
+            (
+                "GET",
+                "/eth/v1/beacon/states/head/builder_pending_withdrawals",
+                ssz,
+            ),
+            (
+                "GET",
+                "/eth/v1/beacon/execution_payload_envelopes/head",
+                json,
+            ),
+            (
+                "GET",
+                "/eth/v1/beacon/execution_payload_envelopes/head",
+                ssz,
+            ),
+            ("GET", "/eth/v1/beacon/pool/proposer_slashings", json),
+            ("GET", "/eth/v2/beacon/pool/attester_slashings", json),
+            ("GET", "/eth/v1/beacon/pool/voluntary_exits", json),
+            ("GET", "/eth/v1/beacon/pool/bls_to_execution_changes", json),
+            ("POST", "/eth/v1/beacon/states/head/builders", json),
+        ] {
+            let send = || app.clone().oneshot(request(method, uri, accept));
+            let held = admission.medium_responses.try_enter().unwrap();
+            let refused = send().await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            drop(held);
+
+            let response = send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_eq!(admission.medium_responses.available(), 0, "{uri}");
+            response.into_body().collect().await.unwrap();
+            assert_eq!(admission.medium_responses.available(), 1, "{uri}");
+        }
     }
 
     async fn get(

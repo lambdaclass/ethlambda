@@ -13,15 +13,17 @@
 //! each entry's `chain`: the field is required and is `beacon`, `lean` or
 //! `shared`, so a registry missing one, or naming another, fails them all.
 //!
-//! It also holds the tracked Rust sources to the reviewed `unsafe` baseline.
+//! It also holds the tracked Rust sources to the reviewed `unsafe` baseline,
+//! and `ethlib_manifest.toml` to the registry's `ethlib_refs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ethlambda_soundness::{
-    MILESTONES, PATCHES_DIR, PatchHeader, Registry, SCHEMA, Status, TestGroup, UnsafeBaseline,
-    crate_dirs, crate_sources, ethlib_ref_problem, git, glob_match, module_path_of, patch_files,
-    repo_root, resolve_bin_target, resolve_lib_target, test_attributes_in_module, tracked_files,
+    EthlibManifest, EthlibRole, LeanKind, MILESTONES, PATCHES_DIR, PatchHeader, Registry, SCHEMA,
+    Status, TestGroup, UnsafeBaseline, crate_dirs, crate_sources, ethlib_manifest_problems,
+    ethlib_ref_problem, git, glob_match, module_path_of, patch_files, repo_root,
+    resolve_bin_target, resolve_lib_target, test_attributes_in_module, tracked_files,
     unsafe_counts,
 };
 
@@ -78,6 +80,12 @@ fn the_registry_is_well_formed() {
         ".lean#b",
         "EthLib/.lean#b",
         "EthLib/A.lean#b#c",
+        "/EthLib/A.lean#b",
+        "EthLib/../A.lean#b",
+        "EthLib//A.lean#b",
+        "EthLib/./A.lean#b",
+        "EthLib/A\0.lean#b",
+        "EthLib\\A.lean#b",
     ] {
         if ethlib_ref_problem(malformed).is_none() {
             problems.push(format!("`{malformed}` passes for an EthLib reference"));
@@ -452,4 +460,74 @@ fn unsafe_stays_within_the_reviewed_baseline() {
         ));
     }
     fail_on(problems);
+}
+
+fn ethlib_manifest(root: &Path) -> EthlibManifest {
+    EthlibManifest::load(root).expect("the EthLib manifest parses")
+}
+
+/// `ethlib_manifest.toml` describes exactly the EthLib references the registry
+/// makes, each under exactly the invariants that name it. Needs no EthLib
+/// checkout: whether each reference resolves there, to a declaration of its
+/// kind in a file free of `sorry` and `axiom`, is `soundness-registry
+/// check-ethlib`'s to say.
+#[test]
+fn the_ethlib_manifest_matches_the_registry() {
+    let root = root();
+    fail_on(ethlib_manifest_problems(
+        &registry(&root),
+        &ethlib_manifest(&root),
+    ));
+}
+
+/// The check above is only worth its name if it refuses drift on either side,
+/// so the real registry and manifest are drifted one way at a time.
+#[test]
+fn the_ethlib_manifest_check_refuses_a_drifted_copy() {
+    type Drift = fn(&mut Registry, &mut EthlibManifest);
+    let drifts: [(&str, Drift); 7] = [
+        ("a manifest entry dropped", |_, manifest| {
+            manifest.references.remove(0);
+        }),
+        ("an invariant added to an entry", |_, manifest| {
+            manifest.references[0].invariants.push("NET-001".to_owned());
+        }),
+        ("an entry's invariants emptied", |_, manifest| {
+            manifest.references[0].invariants.clear();
+        }),
+        ("an entry no invariant names", |_, manifest| {
+            let mut extra = manifest.references[0].clone();
+            extra.reference = "EthLib/Unnamed.lean#unnamed".to_owned();
+            manifest.references.push(extra);
+        }),
+        ("a reference dropped from the registry", |registry, _| {
+            let invariant = registry
+                .invariants
+                .iter_mut()
+                .find(|invariant| !invariant.ethlib_refs.is_empty())
+                .expect("an invariant names an EthLib reference");
+            invariant.ethlib_refs.pop();
+        }),
+        ("a theorem filed as a spec", |_, manifest| {
+            let theorem = manifest
+                .references
+                .iter_mut()
+                .find(|entry| entry.kind == LeanKind::Theorem)
+                .expect("the manifest lists a theorem");
+            theorem.role = EthlibRole::Spec;
+        }),
+        ("the pinned commit shortened", |_, manifest| {
+            manifest.ethlib_commit.truncate(12);
+        }),
+    ];
+    let root = root();
+    for (what, drift) in drifts {
+        let mut registry = registry(&root);
+        let mut manifest = ethlib_manifest(&root);
+        drift(&mut registry, &mut manifest);
+        assert!(
+            !ethlib_manifest_problems(&registry, &manifest).is_empty(),
+            "{what} went unnoticed"
+        );
+    }
 }
