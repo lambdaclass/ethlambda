@@ -17,11 +17,12 @@ carry. Roots are serialized as `0x`-prefixed hex strings on both.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--http-address` | `127.0.0.1` | Bind address shared by both servers |
+| `--http-address` | `127.0.0.1` | Bind address of the API server, and of the metrics server without `--metrics-address` |
 | `--api-port` | `5052` | API server port |
+| `--metrics-address` | `--http-address` | Bind address of the metrics & debug server |
 | `--metrics-port` | `5054` | Metrics & debug server port |
 
-If `--api-port` and `--metrics-port` are equal, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind.
+If both servers have the same address and port, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind. One port on two different addresses is two servers as well, but is refused at startup when one address is a wildcard covering the other (`0.0.0.0` and `127.0.0.1`), since the port can be bound only once.
 
 Both servers speak HTTP/1.1, and HTTP/2 over cleartext (`h2c`) to a client
 that opens with HTTP/2's preface (prior knowledge, e.g. `curl
@@ -65,7 +66,8 @@ Neither server authenticates its callers. Anyone who can open a connection to
 validator client, which is why `--http-address` defaults to `127.0.0.1`. Bind
 it anywhere else only behind something that decides who may call, such as a
 firewall rule or an authenticating reverse proxy, and never expose it to the
-internet.
+internet. For a Prometheus on another host, move only the metrics server with
+`--metrics-address`: the API stays on loopback.
 
 **What the node checks for itself.** Nothing it gossips on a caller's behalf
 is taken on the caller's word. A published block's proposer signature and KZG

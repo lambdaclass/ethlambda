@@ -359,6 +359,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         Network::Lean(lean) => Some(lean.node_id.clone()),
         Network::Mainnet { .. } => None,
     };
+    let metrics_socket = common.metrics_socket();
     let telemetry_url = common.telemetry_clickhouse_url;
     let telemetry_client_name = common.telemetry_client_name;
 
@@ -395,13 +396,14 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let rpc_config = RpcConfig {
         http_address: common.http_address,
         api_port: common.api_port,
+        metrics_address: metrics_socket.ip(),
         metrics_port: common.metrics_port,
         version: version::client_version(),
         heap_profiling: common.enable_heap_profiling,
     };
     if common.enable_heap_profiling {
         warn!(
-            address = %SocketAddr::new(common.http_address, common.metrics_port),
+            address = %metrics_socket,
             "Serving jemalloc heap dumps at /debug/jemalloc/heap, unauthenticated"
         );
     }
@@ -727,7 +729,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 network = %source.name(),
                 gossipsub_port = common.gossipsub_port,
                 http_address = %common.http_address,
-                metrics_port = common.metrics_port,
+                metrics_address = %metrics_socket,
                 discovery_port = common.discovery.port,
                 advertise_ip = ?common.discovery.advertise_ip,
                 "Resolved network configuration"

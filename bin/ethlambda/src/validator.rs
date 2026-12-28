@@ -79,7 +79,8 @@ pub(crate) struct ValidatorOptions {
     #[arg(long)]
     pub(crate) secrets_dir: PathBuf,
 
-    /// Bind address for the metrics and keymanager servers.
+    /// Bind address for the keymanager server, and for the metrics server unless
+    /// `--metrics-address` names another.
     #[arg(long, default_value = "127.0.0.1")]
     pub(crate) http_address: std::net::IpAddr,
 
@@ -101,6 +102,10 @@ pub(crate) struct ValidatorOptions {
     /// Port for the Prometheus metrics server.
     #[arg(long, default_value = "5064")]
     pub(crate) metrics_port: u16,
+
+    /// Bind address for the metrics server; `--http-address` when omitted.
+    #[arg(long)]
+    pub(crate) metrics_address: Option<std::net::IpAddr>,
 
     /// Text to put in the graffiti field of every block this client proposes,
     /// unless the keymanager API gives a validator its own. Cannot be given
@@ -511,7 +516,10 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
         suggested_fee_recipient,
         validators_dir: options.validators_dir,
         secrets_dir: options.secrets_dir,
-        metrics: std::net::SocketAddr::new(options.http_address, options.metrics_port),
+        metrics: std::net::SocketAddr::new(
+            options.metrics_address.unwrap_or(options.http_address),
+            options.metrics_port,
+        ),
         keymanager: options
             .enable_keymanager
             .then(|| std::net::SocketAddr::new(options.http_address, options.keymanager_port)),
@@ -665,6 +673,7 @@ mod tests {
             keymanager_port: 5062,
             keymanager_token_file: None,
             metrics_port: 5064,
+            metrics_address: None,
             graffiti: Some(graffiti.to_string()),
             graffiti_file: None,
             suggested_fee_recipient: None,
