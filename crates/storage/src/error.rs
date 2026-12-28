@@ -145,16 +145,3 @@ pub enum Error {
     )]
     MisplacedDataColumn { slot: u64, root: H256, index: u64 },
 }
-
-impl Error {
-    /// Whether this is a stored state that did not decode
-    /// ([`Error::CorruptState`]), looked for through [`Error::StateRebuild`]:
-    /// one that reading again will not mend, unlike a failed read.
-    pub fn is_corrupt_state(&self) -> bool {
-        match self {
-            Self::StateRebuild(err) => err.is_corrupt_state(),
-            Self::CorruptState { .. } => true,
-            _ => false,
-        }
-    }
-}

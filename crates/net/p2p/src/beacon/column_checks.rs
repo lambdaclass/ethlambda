@@ -548,9 +548,9 @@ fn precheck_group(
         // `.expect()` on a DB error, say) costs that one sidecar, dropped and
         // counted as `internal`. `ChainPrechecks` keeps an answer only once it
         // is complete, so the next sidecar works it out again. The
-        // parent-state read returns its error instead, and the checks drop the
-        // sidecar for it as `internal` without unwinding, remembering nothing
-        // either.
+        // parent-state read returns its error instead, and the checks drop
+        // every sidecar of the group that needs it as `internal`, without
+        // unwinding or reading again.
         let precheck = catch_unwind(AssertUnwindSafe(|| prechecks.check(&sidecar)));
         let verdict = match precheck {
             Ok(Ok(kzg)) => {

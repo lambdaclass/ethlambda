@@ -343,4 +343,4 @@ rule each chain's own path enforces).
 | `SYNC-007` | S2 | Beacon | enforced | An envelope is checked against its block, not the empty slots after it |
 | `API-014` | S2 | Beacon | enforced | Submitted proposer preferences have the node prepare for their proposer, gossiped ones do not |
 | `CFG-002` | S2 | Shared | enforced | Moving the metrics server off loopback does not move the API |
-| `GOSSIP-007` | S2 | Beacon | enforced | A corrupt parent state is read once per group of data columns |
+| `GOSSIP-007` | S2 | Beacon | enforced | An unreadable parent state is read once per group of data columns |

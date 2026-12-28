@@ -4140,26 +4140,25 @@ id = "GOSSIP-007"
 milestone = "S2"
 chain = "beacon"
 status = "enforced"
-title = "A corrupt parent state is read once per group of data columns"
+title = "An unreadable parent state is read once per group of data columns"
 summary = """
-The sidecars of one signed header are checked as a group. A parent state that is
-stored but does not decode drops all of them after one read, since each further
-read is a full rebuild that fails the same way. A read that failed is not an
-answer about the state, so the group's next sidecar reads again.
+The sidecars of one signed header are checked as a group. A parent state that
+cannot be read, whether its row is corrupt or the read itself failed, drops all
+of them after one read, since each further read can be a full rebuild that fails
+the same way. The next group reads the state again.
 """
 covers = [
     "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
-    "crates/storage/src/error.rs",
 ]
 min_executed = 1
 planted_patches = [
-    "gossip-007-corrupt-parent-read-per-column.patch",
-    "gossip-007-failed-read-remembered.patch",
+    "gossip-007-unreadable-parent-read-per-column.patch",
+    "gossip-007-only-corrupt-state-remembered.patch",
 ]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
 target = "lib"
 names = [
-    "beacon::gossip::column::tests::a_group_reads_a_corrupt_parent_state_once_but_retries_a_failed_read",
+    "beacon::gossip::column::tests::a_group_reads_an_unreadable_parent_state_once",
 ]
