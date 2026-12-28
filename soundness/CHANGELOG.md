@@ -3,6 +3,69 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S1, S2 — range sync, columns, metrics and gloas proposals
+
+`SYNC-005` to `SYNC-008`, `VC-001`, `GOSSIP-006`, `GOSSIP-007`, `PEER-009`,
+`API-013`, `API-014`, `CFG-002` and `MET-001` join S2: 76 enforced invariants, 17
+in S0, 10 in S1 and 49 in S2. Their rows are in the `S2 invariants` table under
+"Foundation, S0 network and Beacon API bounds, S2 light client and rewards".
+`SYNC-004`, `PEER-009` and `DA-004` are extended:
+
+- `SYNC-004`: a peer cannot leave a range session with its empty answers
+  unsettled by naming a block this node holds at a slot above them. The block's
+  own slot decides, in a `Status` and when a claimed head is found imported.
+  Two tests, two patches.
+- `PEER-009`: a peer held back for an invalid column sets off no lookup from the
+  other peers by reconnecting and saying what it keeps. One test, one patch.
+- `DA-004`: an ask that reaches nobody for some of a block's columns keeps the
+  others waiting, from when they were first remembered. One test, two patches.
+
+`sync-004-claim-taken-back-unpunished` and `da-004-one-request-per-block` are
+refreshed for the lines around them, their mutations unchanged.
+
+### Remaining limitations
+
+- `./soundness/verify.sh --full` has not been recorded with all 76 in the
+  registry.
+- `SYNC-004`: a peer that disconnects, or reports another fork digest, before its
+  empty answers are settled leaves the session with no failure noted.
+- `SYNC-004`: a batch still out when its peer is failed for its empty answers is
+  taken, while other peers keep the session open, without the check that it
+  builds on a block from before them.
+
+## S2 — range sync across empty spans
+
+`SYNC-004` joins S2, which makes 64 enforced invariants, 37 in S2. Its row is in
+the `S2 invariants` table under "Foundation, S0 network and Beacon API bounds, S2
+light client and rewards".
+
+- Range sync passes a run of missed slots of any length, on both chains, and the
+  honest peers that serve it keep their standing.
+- An empty answer is believed of nobody but its sender, and ends in a failure
+  unless that peer's own next blocks bear it out.
+
+13 tests, eight patches. `net-007-padded-beacon-range-answer-taken` is refreshed
+for the lines around it, its mutation unchanged.
+
+### Evidence
+
+- The 13 tests registered for `SYNC-004` pass, with every other test of
+  `ethlambda-p2p` (1073 passed, 2 ignored).
+- Each of its 8 planted patches, applied by hand, fails its expected test, and
+  so does the refreshed `NET-007` one.
+- `./soundness/verify.sh --structural` passes.
+- `./soundness/verify.sh --full` has not been recorded with `SYNC-004` in the
+  registry.
+
+### Remaining limitations
+
+- A gap is asked of each peer in the session in turn, one batch at a time.
+- A peer whose blocks above the gap build on a branch this node has none of is
+  failed, as it was before; that branch is left to the parent lookups of gossiped
+  blocks.
+- The tests drive whole sessions against a chain actor stand-in, not a network
+  with a run of missed slots.
+
 ## S2 — flat participation lists
 
 `SSZ-001` joins S2, which now has 36 enforced invariants of 63. Its row is in the
@@ -505,38 +568,6 @@ macOS, on a clean tree that differs from the tree
   file.
 - `--allow-commit-mismatch` needs the pinned commit's objects in the
   checkout, since every file is compared with its blob there.
-## S2 — range sync across empty spans
-
-`SYNC-004` joins S2, which makes 63 enforced invariants, 36 in S2. Its row is in
-the `S2 invariants` table under "Foundation, S0 network and Beacon API bounds, S2
-light client and rewards".
-
-- Range sync passes a run of missed slots of any length, on both chains, and the
-  honest peers that serve it keep their standing.
-- An empty answer is believed of nobody but its sender, and ends in a failure
-  unless that peer's own next blocks bear it out.
-
-13 tests, eight patches. `net-007-padded-beacon-range-answer-taken` is refreshed
-for the lines around it, its mutation unchanged.
-
-### Evidence
-
-- The 13 tests registered for `SYNC-004` pass, with every other test of
-  `ethlambda-p2p` (1073 passed, 2 ignored).
-- Each of its 8 planted patches, applied by hand, fails its expected test, and
-  so does the refreshed `NET-007` one.
-- `./soundness/verify.sh --structural` passes.
-- `./soundness/verify.sh --full` has not been recorded with `SYNC-004` in the
-  registry.
-
-### Remaining limitations
-
-- A gap is asked of each peer in the session in turn, one batch at a time.
-- A peer whose blocks above the gap build on a branch this node has none of is
-  failed, as it was before; that branch is left to the parent lookups of gossiped
-  blocks.
-- The tests drive whole sessions against a chain actor stand-in, not a network
-  with a run of missed slots.
 
 ## S2 — refused branches, gossip bounds, restart repair and corrupt rows
 
