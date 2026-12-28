@@ -1,0 +1,15 @@
+# Planted bug: a head behind the clock ignores a slashing of a validator it knows to be slashed
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::operations::tests::a_lagging_head_still_rejects_what_no_later_state_accepts
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -518,7 +518,7 @@
+ /// Whether `validator` is one `state` has not come far enough to find active,
+ /// rather than one it knows to be slashed or gone.
+ fn not_yet_active(validator: &Validator, state: &BeaconState) -> bool {
+-    !validator.slashed && get_current_epoch(state) < validator.activation_epoch
++    validator.slashed || get_current_epoch(state) < validator.activation_epoch
+ }
+ 
+ fn attester_slashing(

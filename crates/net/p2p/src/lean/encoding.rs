@@ -27,7 +27,8 @@ use super::protocols;
 use crate::beacon::encoding::read_next_stored_block;
 use crate::req_resp::codec::{write_error_chunk, write_success_chunk};
 use crate::req_resp::encoding::{
-    ChunkLimits, ChunkedResponse, ErrorChunk, fits_one_chunk, invalid, read_chunked_response,
+    BLOCKS_RESPONSE_BYTE_BUDGET, ChunkLimits, ChunkedResponse, ErrorChunk, fits_one_chunk, invalid,
+    read_chunked_response,
 };
 use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::req_resp::messages::{Request, Response, ResponseCode, ResponsePayload, error_message};
@@ -103,10 +104,15 @@ pub fn decode_status_response(payload: &[u8]) -> io::Result<ResponsePayload> {
 /// this chain's own is that a chunk has no context bytes to read and decodes as
 /// exactly one container.
 ///
-/// Always `Ok(Response::Success)`, possibly with an empty vector: either no
-/// chunk arrived, or none of them carried SUCCESS. It is `Err` only on an I/O
-/// error other than `UnexpectedEof`, or on a chunk that is not a `SignedBlock`.
-pub async fn decode_blocks_response<T>(io: &mut T, protocol_label: &str) -> io::Result<Response>
+/// `asked` is how many blocks the request asked for: an answer of more is an
+/// `Err`. So is an I/O error other than `UnexpectedEof`, and a chunk that is
+/// not a `SignedBlock`. Anything else is an answer, possibly an empty one, read
+/// up to [`BLOCKS_RESPONSE_BYTE_BUDGET`].
+pub async fn decode_blocks_response<T>(
+    io: &mut T,
+    protocol_label: &str,
+    asked: usize,
+) -> io::Result<Response>
 where
     T: AsyncRead + Unpin + Send,
 {
@@ -115,8 +121,8 @@ where
         // The widest answer either of this chain's block protocols can be asked
         // for: `blocks_by_range` is refused above it, and `blocks_by_root`
         // cannot name more roots than the request list holds.
-        max_chunks: protocols::MAX_REQUEST_BLOCKS as usize,
-        max_bytes: None,
+        max_chunks: asked.min(protocols::MAX_REQUEST_BLOCKS as usize),
+        max_bytes: Some(BLOCKS_RESPONSE_BYTE_BUDGET),
     };
     let answer = read_chunked_response(io, protocol_label, limits, |_, payload| {
         SignedBlock::from_ssz_bytes(payload)

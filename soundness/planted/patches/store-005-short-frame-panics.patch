@@ -1,0 +1,17 @@
+# Planted bug: a state delta shorter than its header panics the reader
+# Invariant: STORE-005
+# Expect: store::tests::a_truncated_state_delta_is_an_error
+diff --git a/crates/storage/src/beacon_state_delta.rs b/crates/storage/src/beacon_state_delta.rs
+--- a/crates/storage/src/beacon_state_delta.rs
++++ b/crates/storage/src/beacon_state_delta.rs
+@@ -130,7 +130,9 @@
+ /// which no store writes.
+ pub(crate) fn unframe(bytes: &[u8]) -> Result<(H256, u64, u64, &[u8]), String> {
+     let parts = || {
+-        let (base_root, rest) = bytes.split_first_chunk::<HASH_SIZE>()?;
++        let (base_root, rest) = bytes
++            .split_first_chunk::<HASH_SIZE>()
++            .expect("frame carries a base root");
+         let (slot, rest) = rest.split_first_chunk::<8>()?;
+         let (target_len, delta) = rest.split_first_chunk::<8>()?;
+         Some((

@@ -69,3 +69,8 @@ reason = "test only: geteuid to skip a permission test under root"
 path = "shadow/quinn-udp-patch/src/fallback.rs"
 count = 1
 reason = "shadow simulator build only: reinterpret IoSliceMut as socket2::MaybeUninitSlice (same layout) for recv_from_vectored"
+
+[[file]]
+path = "soundness/src/lib.rs"
+count = 1
+reason = "openat FFI so check-ethlib opens each component below the EthLib checkout from its parent's descriptor without following a link, the descriptor taken over by OwnedFd"

@@ -1,0 +1,16 @@
+# Planted bug: a signed blinded block carrying an attester slashing goes to the builder, whose full block every peer rejects
+# Invariant: FC-001
+# Expect: beacon::blinded_blocks::gossip_rule_tests::eip_8560_refuses_a_blinded_block_carrying_an_attester_slashing
+diff --git a/crates/net/rpc/src/beacon/blinded_blocks.rs b/crates/net/rpc/src/beacon/blinded_blocks.rs
+index 2a56d59cf..7dd5ec5cf 100644
+--- a/crates/net/rpc/src/beacon/blinded_blocks.rs
++++ b/crates/net/rpc/src/beacon/blinded_blocks.rs
+@@ -464,7 +464,7 @@ fn gossip_rules(
+         return Err(gossip_refusal(Outcome::Reject(RejectReason::TooManyBlobs)));
+     }
+     // [REJECT] (EIP-8560) The block contains no attester slashings.
+-    if !block.body.attester_slashings.is_empty() && store.eip_8560_applies(epoch) {
++    if false {
+         return Err(gossip_refusal(Outcome::Reject(
+             RejectReason::AttesterSlashingsDisabled,
+         )));

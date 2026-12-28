@@ -64,7 +64,9 @@ use crate::{MESSAGE_CACHE_WINDOW, P2PServer, p2p_protocol};
 
 /// The most verdicts held at once: four blocks' worth of columns, more than a
 /// supernode sees queued within one [`MESSAGE_CACHE_WINDOW`]. A sidecar that
-/// finds it full is reported at once, as before.
+/// finds it full is reported at once and dropped: a gloas sidecar's block root
+/// is whatever its sender wrote, so past this many the queue is a flood, and
+/// the block that needs the column asks for it by root.
 const CAPACITY: usize = 4 * NUMBER_OF_COLUMNS;
 
 /// Per column index, the held verdict (by its gossip message) a check was run
@@ -97,7 +99,7 @@ impl DeferredColumns {
         sidecar: &DataColumnSidecar,
     ) -> Option<GossipId> {
         let key = (sidecar.block_root(), sidecar.index());
-        if self.held.len() >= CAPACITY || self.held.contains_key(&key) {
+        if self.is_full() || self.held.contains_key(&key) {
             return Some(id);
         }
         let sidecar = sidecar.clone();
@@ -110,6 +112,11 @@ impl DeferredColumns {
             },
         );
         None
+    }
+
+    /// Whether another key's verdict finds no room.
+    fn is_full(&self) -> bool {
+        self.held.len() >= CAPACITY
     }
 
     /// Whether a verdict is held for `sidecar`'s key: `Some(true)` when its
@@ -165,8 +172,9 @@ impl DeferredColumns {
 
 /// Hold the verdict of a gloas sidecar gossip queued, and send the sidecar
 /// through the chain checks, which report back here. Gives the id and the
-/// sidecar back when the verdict cannot be held (see [`DeferredColumns::hold`]),
-/// for the caller to report and forward as any other queued sidecar.
+/// sidecar back when a verdict is held for another copy of the column, for the
+/// caller to report and forward as any other queued sidecar. With no room to
+/// hold one more, the verdict is reported here and the sidecar dropped.
 pub(crate) fn defer(
     server: &mut P2PServer,
     ctx: &Context<P2PServer>,
@@ -178,6 +186,10 @@ pub(crate) fn defer(
     report_expired(server, now);
     let (received_at, message_id) = (id.received_at, id.message_id.clone());
     if let Some(id) = server.deferred_columns.hold(id, queued, &sidecar) {
+        if server.deferred_columns.is_full() && server.deferred_columns.holds(&sidecar).is_none() {
+            verdict::report(server, id, queued);
+            return None;
+        }
         return Some((id, sidecar));
     }
     let arrival = ColumnArrival::gossip(received_at);
@@ -440,6 +452,44 @@ mod tests {
                 .hold(id(0, now), QUEUED, &sidecar(200, 0))
                 .is_some()
         );
+    }
+
+    /// With the holding full, a queued sidecar is reported and dropped: it
+    /// does not go to the chain checks by the other way in. Another copy of a
+    /// column whose verdict is held still does, as with room to spare.
+    #[tokio::test]
+    async fn a_sidecar_the_full_holding_has_no_room_for_is_dropped() {
+        use spawned_concurrency::tasks::ActorStart as _;
+
+        let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+        let (swarm_handle, mut commands) = SwarmHandle::capturing();
+        server.swarm_handle = swarm_handle;
+        let now = Instant::now();
+        for index in 0..CAPACITY as u64 {
+            let root = (index / NUMBER_OF_COLUMNS as u64) as u8;
+            let column = index % NUMBER_OF_COLUMNS as u64;
+            let held = server
+                .deferred_columns
+                .hold(id(0, now), QUEUED, &sidecar(root, column));
+            assert!(held.is_none());
+        }
+        // The context of another server's actor: nothing here answers to it.
+        let other = unconnected_beacon_server(Config::mainnet(), 0)
+            .await
+            .start();
+        let ctx = other.context();
+
+        let new = Box::new(sidecar(200, 0));
+        assert!(defer(&mut server, &ctx, id(1, now), QUEUED, new).is_none());
+        assert!(matches!(
+            reported(&mut commands).as_slice(),
+            [MessageAcceptance::Ignore]
+        ));
+        assert_eq!(server.deferred_columns.len(), CAPACITY);
+
+        let copy = Box::new(sidecar(0, 0));
+        assert!(defer(&mut server, &ctx, id(2, now), QUEUED, copy).is_some());
+        assert!(reported(&mut commands).is_empty(), "its caller reports it");
     }
 
     /// Each decided verdict reaches gossipsub: `Accept` (relayed) when the

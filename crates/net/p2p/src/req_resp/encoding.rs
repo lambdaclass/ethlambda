@@ -477,6 +477,23 @@ const fn crc32c_tables() -> [[u32; 256]; 8] {
 /// a different one would need more than [`ChunkLimits::has_context`] can say.
 pub const FORK_DIGEST_CONTEXT_LEN: usize = 4;
 
+/// The most block SSZ this node reads out of one answer, on any of the four
+/// block protocols, before it stops reading.
+///
+/// By count alone an answer may hold `MAX_REQUEST_BLOCKS_DENEB` (128) beacon
+/// blocks, or `MAX_REQUEST_BLOCKS` (1024) lean ones, of `MAX_PAYLOAD_SIZE`
+/// each: over a gigabyte, or ten, held until the stream ends, for which a peer
+/// sends about a twentieth of that, snappy's best ratio. This leaves a full
+/// range of beacon blocks a mebibyte each, several times what a mainnet block
+/// weighs.
+///
+/// A valid range can still weigh more, blocks being allowed to reach
+/// `MAX_PAYLOAD_SIZE`, so an answer over the budget is cut and not refused.
+/// Range sync reads a block answer's missing slots as empty ones, so it takes a
+/// cut answer as covering the slots up to its last block alone
+/// (`last_slot_answered` in `req_resp::handlers`).
+pub const BLOCKS_RESPONSE_BYTE_BUDGET: usize = 128 * 1024 * 1024;
+
 /// What a chunked response is allowed to look like, on the two axes the two
 /// chains disagree about.
 pub struct ChunkLimits {
@@ -488,9 +505,9 @@ pub struct ChunkLimits {
     ///
     /// The loop reads until the peer closes, so without this a peer can stream
     /// chunks for as long as the stream lives and every one of them is held in
-    /// memory. Set to the widest answer the protocol can legitimately produce,
-    /// which is the request ceiling: a peer sending more than was ever askable
-    /// for is not answering a request.
+    /// memory. Set to the most items the request asked for, or to the
+    /// protocol's own request ceiling where that is lower: a peer sending more
+    /// than was asked for is not answering the request.
     pub max_chunks: usize,
     /// The payload bytes, uncompressed, after which no further chunk is read,
     /// or `None` to read until the peer closes or `max_chunks` is passed.

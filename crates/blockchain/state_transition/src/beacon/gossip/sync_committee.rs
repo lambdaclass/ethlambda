@@ -437,14 +437,15 @@ fn check_message_with(
     subnet_id: Option<u64>,
     signatures: &mut impl Signatures,
 ) -> Result<Vec<(u64, usize)>, Outcome> {
+    // A period the head state's committees cannot answer for is not the
+    // sender's fault. Asked first: a head that far behind may not know the
+    // validator either.
+    let Ok(committee) = sync_committee_for_slot(state, message.slot) else {
+        return Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable));
+    };
     // [REJECT] The validator index is valid.
     let Ok(validator) = state.validator(message.validator_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
-    };
-    // A period the head state's committees cannot answer for is not the
-    // sender's fault.
-    let Ok(committee) = sync_committee_for_slot(state, message.slot) else {
-        return Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable));
     };
     let mut seats = sync_committee_seats(committee, &validator.pubkey);
     match subnet_id {
@@ -623,17 +624,18 @@ fn check_contribution_with(
     let message = &signed.message;
     let contribution = &message.contribution;
     let gvr = state.genesis_validators_root();
-    // [REJECT] The aggregator's validator index is valid.
-    let Ok(aggregator) = state.validator(message.aggregator_index) else {
-        return Err(Outcome::Reject(RejectReason::UnknownValidator));
-    };
     if contribution.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
         return Err(Outcome::Reject(RejectReason::SubcommitteeIndex));
     }
+    // As for a message: the committee before the validator.
     let Ok(pubkeys) =
         get_sync_subcommittee_pubkeys(state, contribution.slot, contribution.subcommittee_index)
     else {
         return Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable));
+    };
+    // [REJECT] The aggregator's validator index is valid.
+    let Ok(aggregator) = state.validator(message.aggregator_index) else {
+        return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
     // [REJECT] The aggregator is in the subcommittee.
     if !pubkeys.contains(&aggregator.pubkey) {
@@ -865,6 +867,43 @@ mod tests {
         assert_eq!(
             check_message(&state, &store.config(), &message, None),
             Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable))
+        );
+    }
+
+    /// A head too far behind to have the slot's committee may lack a validator
+    /// deposited since: the message and the contribution are ignored for the
+    /// first, not rejected for the second.
+    #[test]
+    fn a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator() {
+        const UNKNOWN: u64 = 100_000;
+        let (store, state) = store_with_head();
+        let config = store.config();
+        let past = 3 * preset::slots_per_epoch() * preset::epochs_per_sync_committee_period();
+        assert!(state.validator(UNKNOWN).is_err());
+
+        let mut message = message_from(0, 0);
+        message.validator_index = UNKNOWN;
+        let mut signed = contribution_from(&mainnet_fulu(), 1, &[0]);
+        signed.message.aggregator_index = UNKNOWN;
+        // In a period the head answers for, neither validator exists.
+        assert_eq!(
+            check_message(&state, &config, &message, None),
+            Err(Outcome::Reject(RejectReason::UnknownValidator))
+        );
+        assert_eq!(
+            check_contribution(&state, &config, &signed),
+            Outcome::Reject(RejectReason::UnknownValidator)
+        );
+
+        message.slot = past;
+        signed.message.contribution.slot = past;
+        assert_eq!(
+            check_message(&state, &config, &message, None),
+            Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable))
+        );
+        assert_eq!(
+            check_contribution(&state, &config, &signed),
+            Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable)
         );
     }
 

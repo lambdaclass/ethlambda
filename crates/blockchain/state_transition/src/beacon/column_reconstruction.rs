@@ -11,8 +11,8 @@
 //!
 //! Recovery runs once per blob, independently, so the blobs are recovered in
 //! parallel on rayon's pool: with `MAX_BLOBS_PER_BLOCK` blobs, one recovery
-//! each (about 180 ms with the trusted setup's precomputed tables, see
-//! [`super::kzg`]) would otherwise run back to back on one thread.
+//! each (about 180 ms with the precomputed tables `KZG_SETTINGS_WITH_TABLES`
+//! holds, see [`super::kzg`]) would otherwise run back to back on one thread.
 //!
 //! Nothing here checks the result against the block's commitments. The
 //! sidecars it starts from are verified ones (the only kind a node stores),

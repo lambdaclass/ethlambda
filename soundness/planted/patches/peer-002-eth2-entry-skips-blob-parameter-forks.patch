@@ -1,0 +1,19 @@
+# Planted bug: the `eth2` entry names no blob-parameter fork as the next one, so before one it says nothing is ahead
+# Invariant: PEER-002
+# Expect: beacon::fork_schedule::tests::enr_fork_entries_match_the_pinned_ethlib_vectors
+diff --git a/crates/net/p2p/src/beacon/fork_schedule.rs b/crates/net/p2p/src/beacon/fork_schedule.rs
+index 46d8fc18..8921e81d 100644
+--- a/crates/net/p2p/src/beacon/fork_schedule.rs
++++ b/crates/net/p2p/src/beacon/fork_schedule.rs
+@@ -188,7 +188,10 @@ impl ForkSchedule {
+     /// repeat the current version and name the far-future epoch.
+     pub fn enr_fork_id(&self, epoch: Epoch) -> EnrForkId {
+         let current = self.current_at(epoch);
+-        match self.next_boundary_after(epoch) {
++        match self
++            .next_boundary_after(epoch)
++            .filter(|next| next.version != current.version)
++        {
+             Some(next) => EnrForkId {
+                 fork_digest: current.digest,
+                 next_fork_version: next.version,

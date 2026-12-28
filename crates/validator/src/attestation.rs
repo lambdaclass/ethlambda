@@ -3,15 +3,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use ethlambda_types::beacon::containers::electra::SingleAttestation;
 use ethlambda_types::beacon::containers::shared::AttestationData;
 use ethlambda_types::beacon::primitives::{BlsPubkey, Slot};
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-use crate::beacon_node::dto::{
-    AttestationDataOutDto, AttesterDutyDto, SingleAttestationDto, encode_hex, parse_pubkey,
-};
+use crate::beacon_node::dto::{AttesterDutyDto, parse_pubkey};
 use crate::beacon_node::{BeaconNodeApi, validate_attestation_data};
 use crate::error::Result;
 use crate::keys::ValidatorStore;
@@ -218,8 +217,6 @@ impl<B: BeaconNodeApi> AttestationService<B> {
             .fork_at_epoch(data.target.epoch)
             .as_str();
 
-        let data_dto = AttestationDataOutDto::from(&data);
-
         let candidates: Vec<(&AttesterDutyDto, BlsPubkey)> = duties
             .iter()
             .filter_map(|duty| match parse_pubkey(&duty.pubkey) {
@@ -348,11 +345,11 @@ impl<B: BeaconNodeApi> AttestationService<B> {
                     continue;
                 }
             };
-            attestations.push(SingleAttestationDto {
+            attestations.push(SingleAttestation {
                 committee_index: duty.committee_index,
                 attester_index: duty.validator_index,
-                data: data_dto.clone(),
-                signature: encode_hex(&signature.0),
+                data,
+                signature,
             });
         }
 
@@ -394,6 +391,7 @@ mod tests {
     use super::*;
     // Used by the tests only: the signing path itself no longer constructs an
     // error, since `validate_attestation_data` produces them now.
+    use crate::beacon_node::dto::encode_hex;
     use crate::beacon_node::mock::MockBeaconNode;
     use crate::error::Error;
     use crate::slashing_protection::SlashingProtection;
@@ -998,13 +996,8 @@ mod tests {
         let mut signed_over = node.attestation_data.expect("set");
         assert_eq!(signed_over.index, 1);
         let root = gloas_context().attestation_signing_root(&signed_over);
-        let signature_bytes: [u8; 96] =
-            hex::decode(submitted[0].signature.trim_start_matches("0x"))
-                .expect("hex")
-                .try_into()
-                .expect("96 bytes");
         let pk = PublicKey::from_bytes(&pubkey.0).expect("valid pubkey");
-        let sig = Signature::from_bytes(&signature_bytes).expect("valid signature");
+        let sig = Signature::from_bytes(&submitted[0].signature.0).expect("valid signature");
         let verify = |root: Root| {
             sig.verify(
                 true,
