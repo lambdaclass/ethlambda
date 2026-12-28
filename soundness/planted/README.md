@@ -45,8 +45,10 @@ A patched build left in the checkout's own `target/` would therefore be taken
 as fresh by its next `cargo test` there, whose sources are older, and that
 test would run the planted bug. The planted directory is kept between runs and
 holds builds of unpatched commits only, which it records in `planted/sources`:
-the next run rebuilds just the crates whose files changed since. A lock lets
-one run at a time use it.
+the next run rebuilds just the crates whose files changed since. Without a
+complete record, or with other build settings, it deletes them and builds
+everything. A lock lets one run at a time use the directory; the system drops
+it when the run ends, killed or not.
 
 Builds use a `planted` profile that `run.sh` defines on cargo's command line:
 `release-fast` without ThinLTO (`lto = "off"`; `lto = false` still runs it

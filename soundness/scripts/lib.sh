@@ -69,8 +69,9 @@ soundness_run_group() {
     fi
     # `${limit[@]+...}`: under `set -u`, bash 3.2 takes expanding an empty array
     # for an unset variable.
+    # `set -f`: a word of SOUNDNESS_CARGO_ARGS can hold a `*`.
     # shellcheck disable=SC2086  # SOUNDNESS_CARGO_ARGS is a word list on purpose
-    (cd "$checkout" && ${limit[@]+"${limit[@]}"} cargo test --locked \
+    (set -f && cd "$checkout" && ${limit[@]+"${limit[@]}"} cargo test --locked \
         ${SOUNDNESS_CARGO_ARGS:---profile $SOUNDNESS_PROFILE} -p "$krate" "${target_args[@]}" -- --exact "$@") \
         > "$log" 2>&1 < /dev/null
 }

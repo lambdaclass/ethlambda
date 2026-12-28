@@ -65,10 +65,7 @@ def crate_of(patch_text):
 
 def cargo_args(**settings):
     pairs = {"inherits": '"release-fast"', **settings}
-    return " ".join(
-        [f"--config profile.planted.{k}={v}" for k, v in pairs.items()]
-        + ["--profile planted"]
-    )
+    return " ".join(f"--config profile.planted.{k}={v}" for k, v in pairs.items())
 
 
 # Settings each config runs under; empty means run.sh's own defaults. One target
@@ -186,6 +183,8 @@ def main():
     parser.add_argument("--targets", type=pathlib.Path)
     parser.add_argument("--json", type=pathlib.Path)
     args = parser.parse_args()
+    if args.sample < 1 or args.repeat < 1:
+        parser.error("--sample and --repeat must be at least 1")
     configs = args.configs or ["before", "after"]
     if unknown := set(configs) - set(CONFIGS):
         parser.error(f"unknown config {', '.join(sorted(unknown))}; known: {', '.join(CONFIGS)}")

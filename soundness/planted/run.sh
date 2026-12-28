@@ -46,12 +46,13 @@
 # (CARGO_TARGET_DIR, or `<root>/target`) with `-planted` appended. It is kept
 # between runs. Patches are built in the clones only, so what it holds was
 # built from commits this script recorded in it (`planted/sources`), and a run
-# rebuilds just the crates whose files differ from those. Its worktree has a
-# fixed path, since some tests hold the path of their fixtures; a lock keeps a
-# second run out of it. Builds use the `planted`
-# profile defined below: `release-fast` without ThinLTO, and with the workspace's
-# own crates at opt-level 1 and split into 256 codegen units rather than 16, so
-# that a one-line patch recompiles less of its crate, and faster.
+# rebuilds just the crates whose files differ from any of those. Builds it has
+# no such record for are deleted, never trusted. Its worktree has a fixed path,
+# since some tests hold the path of their fixtures; a lock in the directory
+# keeps a second run out of both. Builds use the `planted` profile defined
+# below: `release-fast` without ThinLTO, and with the workspace's own crates at
+# opt-level 1 and split into 256 codegen units rather than 16, so that a
+# one-line patch recompiles less of its crate, and faster.
 #
 # cargo takes a source no newer than its last build as unchanged. Beside a
 # clone, every source is given a time older than any build and a patch writes
@@ -83,7 +84,6 @@ root=$(git rev-parse --show-toplevel) || exit 2
 rev=${SOUNDNESS_PLANTED_REV:-HEAD}
 work=$(mktemp -d "${TMPDIR:-/tmp}/ethlambda-planted.XXXXXX") || exit 2
 tree=""
-tree_lock=""
 worker_pids=""
 clones=""
 # Every process below process $1, itself first.
@@ -112,12 +112,13 @@ cleanup() {
             sleep 0.1
         done
     done
+    # shellcheck disable=SC2086
+    kill -KILL $running 2> /dev/null
     for extra in "$tree" "$work"/tree.*; do
         [ -n "$extra" ] && [ -d "$extra" ] || continue
         git -C "$root" worktree remove --force "$extra" > /dev/null 2>&1
     done
     [ -z "$clones" ] || rm -rf "$clones"
-    [ -z "$tree_lock" ] || rm -rf "$tree_lock"
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -140,6 +141,10 @@ if [ "$planted_target" = "$checkout_target" ]; then
     exit 2
 fi
 export CARGO_TARGET_DIR="$planted_target"
+# Whatever the environment or a cargo configuration file says, everything cargo
+# writes has to be in the directory this script keeps track of.
+export CARGO_BUILD_BUILD_DIR="$planted_target"
+unset CARGO_BUILD_TARGET CARGO_BUILD_TARGET_DIR
 export SOUNDNESS_TEST_TIMEOUT="${SOUNDNESS_TEST_TIMEOUT:-1800}"
 
 # Given on the command line, not in Cargo.toml, so any SOUNDNESS_PLANTED_REV
@@ -147,9 +152,17 @@ export SOUNDNESS_TEST_TIMEOUT="${SOUNDNESS_TEST_TIMEOUT:-1800}"
 # assertions, overflow checks. `package."*"` is every crate outside the
 # workspace: built once, so finer units or a lower opt-level would gain them
 # little.
-# SOUNDNESS_PLANTED_CARGO_ARGS replaces them, for bench_planted.py; whatever
-# it says has to build the `planted` profile.
-SOUNDNESS_CARGO_ARGS=${SOUNDNESS_PLANTED_CARGO_ARGS:-'--config profile.planted.inherits="release-fast" --config profile.planted.lto="off" --config profile.planted.codegen-units=256 --config profile.planted.opt-level=1 --config profile.planted.package."*".codegen-units=16 --config profile.planted.package."*".opt-level=3 --profile planted'}
+# SOUNDNESS_PLANTED_CARGO_ARGS replaces them, for bench_planted.py. It may only
+# set the `planted` profile: another profile, target or directory would put
+# builds where neither the record below nor a worker's clone accounts for them.
+SOUNDNESS_CARGO_ARGS=${SOUNDNESS_PLANTED_CARGO_ARGS:-'--config profile.planted.inherits="release-fast" --config profile.planted.lto="off" --config profile.planted.codegen-units=256 --config profile.planted.opt-level=1 --config profile.planted.package."*".codegen-units=16 --config profile.planted.package."*".opt-level=3'}
+if ! printf '%s\n' "$SOUNDNESS_CARGO_ARGS" | awk '
+    { for (i = 1; i <= NF; i++) if (n++ % 2 ? $i !~ /^profile\.planted\./ : $i != "--config") exit bad = 1 }
+    END { exit bad || n % 2 }'; then
+    echo "ERROR: SOUNDNESS_PLANTED_CARGO_ARGS may only hold '--config profile.planted.<key>=<value>' pairs" >&2
+    exit 2
+fi
+SOUNDNESS_CARGO_ARGS="$SOUNDNESS_CARGO_ARGS --profile planted"
 
 cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null) || cpus=1
 jobs=${SOUNDNESS_PLANTED_JOBS:-}
@@ -169,19 +182,22 @@ if [ "$rev" = HEAD ] && [ -n "$(git -C "$root" status --porcelain --untracked-fi
     echo "note: the working tree has uncommitted changes; testing HEAD ($(git -C "$root" rev-parse --short HEAD)) without them"
 fi
 
-# The baseline's worktree: one path per target directory, held under a lock. A
-# lock whose process is gone was left by a run that was killed, as was its tree.
-fixed_tree="${TMPDIR:-/tmp}/ethlambda-planted-tree.$(printf '%s' "$planted_target" | cksum | cut -d ' ' -f 1)"
-if ! mkdir "$fixed_tree.lock" 2> /dev/null; then
-    holder=$(cat "$fixed_tree.lock/pid" 2> /dev/null)
-    if [ -z "$holder" ] || kill -0 "$holder" 2> /dev/null; then
-        echo "ERROR: another run (process ${holder:-unknown}) is using $planted_target; wait for it, or set SOUNDNESS_PLANTED_TARGET_DIR (lock: $fixed_tree.lock)" >&2
-        exit 2
-    fi
-    echo "note: taking over from process $holder, which is gone"
+# One run per target directory, and per the worktree that goes with it. The
+# system drops this lock when the last process holding file 9 ends, however it
+# ends: a killed run leaves none behind, and a compiler that outlives its run
+# keeps the next one out. The file itself stays; deleting it would let two runs
+# each lock a file of that name.
+mkdir -p "$planted_target" || exit 2
+exec 9>> "$planted_target/planted.lock" || exit 2
+if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2> /dev/null; then
+    echo "ERROR: could not lock $planted_target/planted.lock: another run (process $(cat "$planted_target/planted.lock")) is using it; wait for it, or set SOUNDNESS_PLANTED_TARGET_DIR" >&2
+    exit 2
 fi
-tree_lock="$fixed_tree.lock"
-echo $$ > "$tree_lock/pid" || exit 2
+echo $$ > "$planted_target/planted.lock" || exit 2
+# So that the files written from here on are newer than any earlier build, even
+# with one-second file times.
+sleep 1
+fixed_tree="${TMPDIR:-/tmp}/ethlambda-planted-tree.$(printf '%s' "$planted_target" | cksum | cut -d ' ' -f 1)"
 tree=$fixed_tree
 if [ -d "$tree" ]; then
     git -C "$root" worktree remove --force "$tree" || exit 2
@@ -246,40 +262,52 @@ age_sources() {
     git -C "$1" ls-files -z | (cd "$1" && xargs -0 touch -h -t 200001010000)
 }
 
-# `planted/sources` holds a key for the compiler and every setting cargo reads
-# from the environment, then each commit the directory's builds may come from.
-# With the same key, files that are the same in all of those commits and in
-# this one need no rebuild. Anything else (another key, a commit git no longer
-# has, no record) leaves the checkout's new times, so everything is rebuilt.
+# `planted/sources` holds a key for the compiler, the worktree's path (which
+# builds can contain) and every setting cargo reads from the environment, then
+# each commit the directory's builds may come from. With the same key, files that
+# are the same in all of those commits and in this one need no rebuild. Commits
+# are never dropped from it, since a test no longer registered leaves its builds
+# behind. Anything else (another key, a commit git no longer has, no commit, no
+# record) deletes the builds: nothing says what they were made from, and new
+# file times alone would vouch only for those a finished run replaced.
 sources="$planted_target/planted/sources"
 head_commit=$(git -C "$tree" rev-parse HEAD) || exit 2
 sources_key=$( (
-    cd "$tree" && rustc -vV
+    cd "$tree" && pwd && rustc -vV
     printf '%s\n' "$SOUNDNESS_CARGO_ARGS"
-    env | grep -E '^(CARGO|RUST|CC|CXX|CFLAGS|CXXFLAGS)' | grep -v '^CARGO_BUILD_JOBS=' | sort
+    env | grep -E '^(CARGO|RUST|CC|CXX|CFLAGS|CXXFLAGS)' |
+        grep -vE '^(CARGO_BUILD_JOBS|RUST_LOG|RUST_BACKTRACE|RUST_LIB_BACKTRACE)=' | sort
 ) | cksum)
 reuse_builds() {
-    local commit changed="$work/changed"
+    local commit commits=0 changed="$work/changed"
     [ -s "$sources" ] && [ "$(head -n 1 "$sources")" = "$sources_key" ] || return 1
     : > "$changed"
     while IFS= read -r commit; do
+        commits=$((commits + 1))
         git -C "$tree" diff --no-renames --name-only --diff-filter=d -z \
-            "$commit" "$head_commit" >> "$changed" 2> /dev/null || return 1
+            "$commit" "$head_commit" -- >> "$changed" 2> /dev/null || return 1
     done < <(tail -n +2 "$sources")
-    age_sources "$tree" || return 1
+    [ "$commits" -gt 0 ] || return 1
+    age_sources "$tree" || exit 2
     if [ -s "$changed" ]; then
         (cd "$tree" && xargs -0 touch -h < "$changed") || exit 2
     fi
 }
-mkdir -p "$planted_target/planted" || exit 2
+# Recorded before building, so an interrupted build is accounted for too, and
+# put in place whole.
+record_sources() {
+    cat > "$work/sources" && cp "$work/sources" "$sources.new" && mv "$sources.new" "$sources"
+}
 if reuse_builds; then
     echo "Reusing builds of $(($(wc -l < "$sources") - 1)) earlier commit(s)"
+    if ! grep -qx "$head_commit" "$sources"; then
+        { cat "$sources" && echo "$head_commit"; } | record_sources || exit 2
+    fi
 else
-    find "$tree" -path "$tree/.git" -prune -o -type f -exec touch {} + || exit 2
-    printf '%s\n' "$sources_key" > "$sources" || exit 2
+    # The record first: a deletion cut short leaves builds without one.
+    rm -f "$sources" && rm -rf "$planted_target/planted" && mkdir "$planted_target/planted" || exit 2
+    printf '%s\n%s\n' "$sources_key" "$head_commit" | record_sources || exit 2
 fi
-# Recorded before building, so an interrupted build is accounted for too.
-grep -qx "$head_commit" "$sources" || printf '%s\n' "$head_commit" >> "$sources" || exit 2
 
 # --- 1. Baseline -------------------------------------------------------------
 # Run every registered test by exact name in the worktree at $1, with log names
@@ -335,10 +363,6 @@ echo "=== Baseline: every registered test passes, by exact name ==="
 if ! run_baseline "$tree" baseline; then
     echo "ERROR: the baseline is not green; no patch can be judged against it" >&2
     exit 1
-fi
-# Every group is now built from this commit, so the earlier ones do not matter.
-if [ "$#" -eq 0 ]; then
-    printf '%s\n%s\n' "$sources_key" "$head_commit" > "$sources" || exit 2
 fi
 
 # --- 2. Patches --------------------------------------------------------------
@@ -444,28 +468,32 @@ EOF
         > "$work/row.$number"
 }
 
-# Replace this worker's builds by the baseline's, and make its sources, which
-# are the baseline's again, older than them. The old clone is deleted beside
-# the next patch: with its tens of thousands of files that takes seconds.
-# Nothing to do before a worker's first patch.
+# Replace all this worker has built by the baseline's builds, and make its
+# sources, which are the baseline's again, older than them. The old clone is
+# deleted beside the next patch: with its tens of thousands of files that takes
+# seconds. Before a worker's first patch there is only its own baseline to wait
+# out, for one-second file times.
 #
 # Only the worker's incremental cache is kept from patch to patch. rustc
 # discards one made in another directory, so with the baseline's every patch
 # would recompile its crate whole; and it checks what it reuses by content, as
 # in any edit and rebuild.
 fresh_clone() {
+    local old="$worker_clone.old"
     if [ "$worker_clone_used" -eq 0 ]; then
         worker_clone_used=1
+        sleep 1
         return 0
     fi
     wait
-    mv "$worker_clone/planted" "$worker_clone/old" || return 1
+    [ ! -e "$old" ] || return 1
+    mv "$worker_clone" "$old" && mkdir "$worker_clone" || return 1
     clone_dir "$planted_target/planted" "$worker_clone/planted" || return 1
-    if [ -d "$worker_clone/old/incremental" ]; then
-        mv "$worker_clone/planted/incremental" "$worker_clone/old/unused" &&
-            mv "$worker_clone/old/incremental" "$worker_clone/planted/incremental" || return 1
+    if [ -d "$old/planted/incremental" ]; then
+        mv "$worker_clone/planted/incremental" "$old/unused" &&
+            mv "$old/planted/incremental" "$worker_clone/planted/incremental" || return 1
     fi
-    rm -rf "$worker_clone/old" &
+    rm -rf "$old" &
     age_sources "$worker_tree"
 }
 
@@ -577,6 +605,7 @@ while [ "$worker" -le "$jobs" ]; do
         if [ "$worker" -le "$cloned" ]; then
             worker_clone="$clones/$worker"
             export CARGO_TARGET_DIR="$worker_clone"
+            export CARGO_BUILD_BUILD_DIR="$worker_clone"
         fi
         run_worker "$worker"
     ) < /dev/null &
