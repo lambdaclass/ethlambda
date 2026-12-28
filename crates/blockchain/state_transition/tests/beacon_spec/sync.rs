@@ -135,6 +135,9 @@ fn apply_step(
     committees: &CommitteeCache,
 ) -> Result<(), String> {
     if let Some(time) = step.tick {
+        if !step.valid {
+            return Err("a tick step expects rejection, but on_tick cannot fail".to_string());
+        }
         fork_choice::on_tick(store, time, config);
         return Ok(());
     }

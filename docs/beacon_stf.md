@@ -140,6 +140,32 @@ suite's build, so a feature that changes what the state transition or the
 crypto does (a mock, a skipped verification) must never be enabled from
 `ethlambda-blockchain`: the spec suite would run with it and still pass.
 
+### Proving the runners can fail
+
+A runner that forgets to compare something passes every case. `make
+test-beacon-altered` looks for that: it takes one case in 20 of every handler
+(at least one), changes one expected value at a time, and requires the runner to
+fail each time. A bit of the expected state, deltas or proof is flipped, a
+refused case is given a post-state, a root, number or verdict in the YAML is
+changed, or a step's `valid` is turned around. Each sampled case also runs
+unaltered first and must pass.
+
+The change is made inside the harness, where a runner reads the file
+(`tests/beacon_spec/altered.rs`), so the runners under test are the normal ones
+and there is no second fixture tree. A handler in which nothing could be altered
+fails the run, so a new runner needs an entry in `alterations`. The summary
+counts a runner's own mismatch reports apart from altered files that stopped
+decoding, which prove less.
+
+It runs the minimal preset, which has every handler mainnet has, and CI runs it
+after the minimal suite, off the same build. Not covered:
+
+- `fast_confirmation`, whose cases never run (they are unsigned);
+- the vectors read outside this harness: the `--lib` fixture tests (BLS, KZG,
+  gloas envelopes) and `light_client_collection`;
+- `value.yaml` of an `ssz_static` case that is not a light client container, and
+  a gossip message's `reason`: the runners do not compare these.
+
 ## Layout
 
 | Module | Holds |

@@ -93,12 +93,9 @@ macro_rules! check_light_client {
             .map_err(|err| format!("decode failed: {err:?}"))?;
         compare(case, &bytes, value.hash_tree_root(), value.to_ssz())?;
 
-        let path = case.path.join("value.yaml");
-        let text = std::fs::read_to_string(&path)
-            .map_err(|err| format!("reading {}: {err}", path.display()))?;
         let from_yaml = light_client::$name::deserialize_for_fork(
             case.fork,
-            serde_yaml_ng::Deserializer::from_str(&text),
+            serde_yaml_ng::Deserializer::from_str(&case.yaml_text("value")),
         )
         .map_err(|err| format!("value.yaml does not deserialize: {err}"))?;
         if from_yaml != value {

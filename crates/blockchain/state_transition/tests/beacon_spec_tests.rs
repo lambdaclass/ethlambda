@@ -60,5 +60,13 @@ fn main() {
         trials.extend(beacon_spec::genesis::trials());
     }
 
+    if beacon_spec::altered::enabled() {
+        trials.extend(beacon_spec::altered::coverage_trials());
+        // Unsampled cases would be tens of thousands of ignored lines.
+        trials.retain(|trial| !trial.has_ignored_flag());
+        let conclusion = libtest_mimic::run(&args, trials);
+        beacon_spec::altered::print_summary();
+        conclusion.exit();
+    }
     libtest_mimic::run(&args, trials).exit();
 }
