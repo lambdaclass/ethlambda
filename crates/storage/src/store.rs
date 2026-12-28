@@ -1339,6 +1339,20 @@ pub(crate) fn encode_slot_root_key(slot: u64, root: &H256) -> Vec<u8> {
     result
 }
 
+/// A row of the lean block `root`: its header, its body or its proof, `None`
+/// when there is none. One that does not decode is [`Error::CorruptBlock`],
+/// never a panic: peers' requests and the HTTP API read blocks this way.
+fn read_lean_block_row<T: SszDecode>(
+    view: &dyn StorageReadView,
+    table: Table,
+    key: &[u8],
+    root: &H256,
+) -> Result<Option<T>, Error> {
+    view.read_with(table, key, T::from_ssz_bytes)?
+        .transpose()
+        .map_err(|_| Error::CorruptBlock(*root))
+}
+
 /// Decode a slot||root key (LiveChain / BlockProof) from bytes.
 fn decode_slot_root_key(bytes: &[u8]) -> (u64, H256) {
     let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
@@ -4681,12 +4695,8 @@ impl Store {
         if self.chain != Chain::Lean {
             Self::lean_only("Store::get_block_header");
         }
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
-            .read_with(Table::BlockHeaders, &root.to_ssz(), |bytes| {
-                BlockHeader::from_ssz_bytes(bytes).expect("valid header")
-            })
-            .expect("read"))
+        let view = self.backend.begin_read()?;
+        read_lean_block_row(view.as_ref(), Table::BlockHeaders, &root.to_ssz(), root)
     }
 
     // ============ Signed Blocks ============
@@ -5456,33 +5466,8 @@ impl Store {
         if self.chain != Chain::Lean {
             Self::lean_only("Store::get_block");
         }
-        let view = self.backend.begin_read().expect("read view");
-        let key = root.to_ssz();
-
-        let Some(header) = view
-            .read_with(Table::BlockHeaders, &key, |bytes| {
-                BlockHeader::from_ssz_bytes(bytes).expect("valid header")
-            })
-            .expect("read")
-        else {
-            return Ok(None);
-        };
-
-        let body = if header.body_root == *EMPTY_BODY_ROOT {
-            BlockBody::default()
-        } else {
-            let Some(body) = view
-                .read_with(Table::BlockBodies, &key, |bytes| {
-                    BlockBody::from_ssz_bytes(bytes).expect("valid body")
-                })
-                .expect("read")
-            else {
-                return Ok(None);
-            };
-            body
-        };
-
-        Ok(Some(Block::from_header_and_body(header, body)))
+        let view = self.backend.begin_read()?;
+        Self::block_from_view(view.as_ref(), root)
     }
 
     /// Get a signed block by root, as the fork it was written under.
@@ -5508,7 +5493,8 @@ impl Store {
 
         match self.chain {
             Chain::Lean => {
-                Ok(Self::signed_block_from_view(view.as_ref(), root).map(SignedBeaconBlock::Lean))
+                let block = Self::signed_block_from_view(view.as_ref(), root)?;
+                Ok(block.map(SignedBeaconBlock::Lean))
             }
             // A failed read or a row that does not decode is an error for
             // the caller to report, not a panic: the Beacon API reads blocks
@@ -5609,46 +5595,39 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn signed_block_from_view(view: &dyn StorageReadView, root: &H256) -> Option<SignedBlock> {
+    fn block_from_view(view: &dyn StorageReadView, root: &H256) -> Result<Option<Block>, Error> {
         let key = root.to_ssz();
-
-        let header = view
-            .read_with(Table::BlockHeaders, &key, |bytes| {
-                BlockHeader::from_ssz_bytes(bytes).expect("valid header")
-            })
-            .expect("read")?;
-
+        let Some(header) =
+            read_lean_block_row::<BlockHeader>(view, Table::BlockHeaders, &key, root)?
+        else {
+            return Ok(None);
+        };
         // Use empty body if header indicates empty, otherwise fetch from DB
         let body = if header.body_root == *EMPTY_BODY_ROOT {
-            BlockBody::default()
+            Some(BlockBody::default())
         } else {
-            view.read_with(Table::BlockBodies, &key, |bytes| {
-                BlockBody::from_ssz_bytes(bytes).expect("valid body")
-            })
-            .expect("read")?
+            read_lean_block_row(view, Table::BlockBodies, &key, root)?
         };
+        Ok(body.map(|body| Block::from_header_and_body(header, body)))
+    }
 
-        let sig_key = encode_slot_root_key(header.slot, root);
-        let proof = view
-            .read_with(Table::BlockProof, &sig_key, |bytes| {
-                MultiMessageAggregate::from_ssz_bytes(bytes).expect("valid block proof")
-            })
-            .expect("read");
-        let proof = match proof {
+    fn signed_block_from_view(
+        view: &dyn StorageReadView,
+        root: &H256,
+    ) -> Result<Option<SignedBlock>, Error> {
+        let Some(message) = Self::block_from_view(view, root)? else {
+            return Ok(None);
+        };
+        let sig_key = encode_slot_root_key(message.slot, root);
+        let proof = match read_lean_block_row(view, Table::BlockProof, &sig_key, root)? {
             Some(proof) => proof,
             // Synthesis only covers the genesis-style anchor (slot 0). For any
-            // other slot a missing proof (pruned finalized block, or genuine
-            // corruption) surfaces as `None` rather than a fabricated block.
-            None if header.slot == 0 => MultiMessageAggregate::default(),
-            None => return None,
+            // other slot a missing proof is a pruned finalized block, which
+            // surfaces as `None` rather than a fabricated block.
+            None if message.slot == 0 => MultiMessageAggregate::default(),
+            None => return Ok(None),
         };
-
-        let block = Block::from_header_and_body(header, body);
-
-        Some(SignedBlock {
-            message: block,
-            proof,
-        })
+        Ok(Some(SignedBlock { message, proof }))
     }
 
     /// Return the canonical block root at `slot`, or `None` when the canonical
@@ -13987,6 +13966,73 @@ mod tests {
 
         assert_eq!(signed.message.slot, 0);
         assert_eq!(signed.proof, MultiMessageAggregate::default());
+    }
+
+    /// A lean block's header, body or proof row that does not decode is an
+    /// error from every read that needs it, and leaves the others as they were.
+    #[test]
+    fn a_corrupt_lean_block_row_is_an_error() {
+        let mut store = Store::test_store();
+        let signed = signed_block_with_attestations(
+            1,
+            H256::ZERO,
+            vec![AggregatedAttestation {
+                aggregation_bits: make_proof_for_validators(&[1, 3]).participants,
+                data: make_att_data(8),
+            }],
+        );
+        let block_root = signed.message.hash_tree_root();
+        let rows = [
+            (
+                Table::BlockHeaders,
+                block_root.to_ssz(),
+                signed.message.header().to_ssz(),
+            ),
+            (
+                Table::BlockBodies,
+                block_root.to_ssz(),
+                signed.message.body.to_ssz(),
+            ),
+            (
+                Table::BlockProof,
+                encode_slot_root_key(1, &block_root),
+                signed.proof.to_ssz(),
+            ),
+        ];
+        store
+            .insert_signed_block(block_root, SignedBeaconBlock::Lean(signed))
+            .expect("insert lean block");
+        let backend = store.backend.clone();
+        let put = |table, key: Vec<u8>, row: Vec<u8>| {
+            let mut batch = backend.begin_write().expect("write batch");
+            batch.put_batch(table, vec![(key, row)]).expect("put");
+            batch.commit().expect("commit");
+        };
+        let refused = || {
+            let corrupt = |err: Option<Error>| match err {
+                Some(Error::CorruptBlock(root)) => root == block_root,
+                Some(err) => panic!("another error: {err}"),
+                None => false,
+            };
+            [
+                corrupt(store.get_block_header(&block_root).err()),
+                corrupt(store.get_block(&block_root).err()),
+                corrupt(store.get_signed_block(&block_root).err()),
+                corrupt(store.get_signed_block_raw_ssz(&block_root).err()),
+            ]
+        };
+        assert!(store.get_signed_block(&block_root).unwrap().is_some());
+        assert_eq!(refused(), [false; 4]);
+
+        for ((table, key, row), expected) in rows.iter().zip([
+            [true, true, true, true],
+            [false, true, true, true],
+            [false, false, true, true],
+        ]) {
+            put(*table, key.clone(), vec![0xff]);
+            assert_eq!(refused(), expected, "{table:?}");
+            put(*table, key.clone(), row.clone());
+        }
     }
 
     /// The raw read is what decoding and encoding again would give, on both

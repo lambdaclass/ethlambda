@@ -1083,6 +1083,10 @@ an anchor advanced over empty slots, if its header has the root filled in. None
 can be before its block, and a block whose own `state_root` is zero has no
 snapshot.
 
+A lean block's own rows are held to the same rule when the block is read:
+`get_block_header`, `get_block` and `get_signed_block` answer
+`Error::CorruptBlock` for a header, body or proof row that does not decode.
+
 If the diff chain is broken or a block's header is missing, `get_state`
 returns `None` rather than a partial state. If a read fails, or a row on the
 way does not decode or does not fit the ones around it (a snapshot, a delta

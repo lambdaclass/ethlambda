@@ -1,0 +1,18 @@
+# Planted bug: a lean block row that does not decode reads as a block this node does not have.
+# Invariant: STORE-006
+# Expect: store::tests::a_corrupt_lean_block_row_is_an_error
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1348,9 +1348,8 @@ fn read_lean_block_row<T: SszDecode>(
+     key: &[u8],
+     root: &H256,
+ ) -> Result<Option<T>, Error> {
+-    view.read_with(table, key, T::from_ssz_bytes)?
+-        .transpose()
+-        .map_err(|_| Error::CorruptBlock(*root))
++    let _ = root;
++    Ok(view.read_with(table, key, T::from_ssz_bytes)?.and_then(Result::ok))
+ }
+ 
+ /// Decode a slot||root key (LiveChain / BlockProof) from bytes.

@@ -3682,3 +3682,31 @@ names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
 ]
+
+[[invariant]]
+id = "STORE-006"
+milestone = "S2"
+chain = "lean"
+status = "enforced"
+title = "A lean block row that does not decode is an error"
+summary = """
+A lean block is kept as a header, a body and a proof row. Reading the block
+through one that does not decode answers `CorruptBlock`: never a panic, since
+peers' requests and the HTTP API read blocks this way, and never "no such
+block", which would hide the damage.
+"""
+covers = [
+    "crates/storage/src/store.rs",
+]
+min_executed = 1
+planted_patches = [
+    "store-006-corrupt-lean-row-panics.patch",
+    "store-006-corrupt-lean-row-reads-as-absent.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::a_corrupt_lean_block_row_is_an_error",
+]
