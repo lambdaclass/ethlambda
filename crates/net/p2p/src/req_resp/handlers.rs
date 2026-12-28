@@ -672,15 +672,11 @@ async fn handle_outbound_failure(
         // here: every other outcome for a `Root`, `Range` or `Columns`
         // id is handled above, so reaching `None` means either the
         // untracked handshake or an id this process never recorded.
-        // Only the former is worth acting on: a peer that has dropped
-        // `status/1` refuses the stream outright, and without a
-        // handshake it never enters the sync peer set at all. Only a
-        // refused `status/1` is retried at once, on `status/2`. A
-        // refused `status/2` is not, or the two would bounce off a
-        // peer that speaks neither; it is noted instead, so the next
-        // refresh asks in `status/1` rather than repeating a version
-        // the peer has dropped (a refresh asks in whichever version
-        // the peer last answered).
+        // Only the former is worth acting on: a peer without `status/2`
+        // refuses the stream outright, and without a handshake it never
+        // enters the sync peer set at all. Only a refused `status/2` is
+        // retried at once, on `status/1`. A refused `status/1` is not,
+        // or the two would bounce off a peer that speaks neither.
         //
         // Over a connection the peer holds now, that is. A request lost
         // with a connection that closed was settled when it closed: by
@@ -696,8 +692,8 @@ async fn handle_outbound_failure(
                 request_response::OutboundFailure::UnsupportedProtocols
             );
             if on_status_failure(server, peer, request_id.protocol, unsupported) {
-                // The handshake goes on, on `status/2`.
-                crate::beacon::handler::retry_status_on_other_version(server, peer).await;
+                // The handshake goes on, on `status/1`.
+                crate::beacon::handler::retry_status_on_v1(server, peer).await;
             }
         }
     }
@@ -2990,9 +2986,8 @@ fn columns_without_known_custodian(server: &P2PServer, columns: &[u64]) -> Vec<u
 
 /// Act on a failed untracked request to `peer` over `protocol`, where
 /// `unsupported` says the peer refused the protocol outright. Only a `Status`
-/// request is acted on. Returns whether to retry the handshake on
-/// `status/2`, which leaves it out; any other failure of a `Status` request
-/// ends it.
+/// request is acted on. Returns whether to retry it on `status/1`, which
+/// leaves it out; any other failure of a `Status` request ends it.
 fn on_status_failure(
     server: &mut P2PServer,
     peer: PeerId,
@@ -3001,19 +2996,13 @@ fn on_status_failure(
 ) -> bool {
     let refused = unsupported && server.connected_peers.contains_key(&peer);
     if protocol == ReqRespProtocol::BeaconStatusV2 && refused {
-        // A peer asked in `status/2` either answered in it before (and has
-        // dropped it) or refused `status/1` just now: on a peer last noted as
-        // `status/1`, both are refused, and refreshing it is pointless.
-        if server.peer_heads.status_version(&peer) == StatusVersion::V1 {
-            server.peer_heads.mute(peer);
-        } else {
-            server
-                .peer_heads
-                .note_status_version(peer, StatusVersion::V1);
-        }
+        server.peer_heads.note_without_status_v2(peer);
+        return true;
     }
     if protocol == ReqRespProtocol::BeaconStatusV1 && refused {
-        return true;
+        // `status/1` is only asked of a peer that refused `status/2`: it
+        // speaks neither, and refreshing it is pointless.
+        server.peer_heads.mute(peer);
     }
     if is_status_protocol(protocol) {
         // A handshake that failed is over: the refresh takes its place. A
@@ -3829,9 +3818,6 @@ async fn handle_status_request(
     if !connected || !server.peer_heads.inbound_due(peer, wall_slot) {
         return;
     }
-    server
-        .peer_heads
-        .note_status_version(peer, StatusVersion::of(&peer_status));
     trace!(
         %peer,
         ?digest,
@@ -4015,9 +4001,6 @@ async fn handle_status_response(
     // Any answer ends the handshake, from whatever digest: the peer may be
     // refreshed from now on.
     server.peer_heads.end_status_request(&peer);
-    server
-        .peer_heads
-        .note_status_version(peer, StatusVersion::of(&status));
     // Only synced from on the current digest (or the next, within clock skew).
     // A peer on any other is being disconnected, or is about to settle which
     // side of a boundary it is on.
@@ -6423,7 +6406,7 @@ pub(crate) mod tests {
                 beacon,
                 vec![
                     ReqRespProtocol::BeaconPing,
-                    ReqRespProtocol::BeaconStatusV1,
+                    ReqRespProtocol::BeaconStatusV2,
                     ReqRespProtocol::BeaconGoodbye,
                 ],
             ),
@@ -6735,7 +6718,7 @@ pub(crate) mod tests {
     /// and the second question buys it no time: its one deadline runs from when
     /// it connected.
     #[tokio::test]
-    async fn the_status_2_fallback_shares_the_first_deadline() {
+    async fn the_status_1_fallback_shares_the_first_deadline() {
         let mut server = crate::test_support::scheduled_beacon_server().await;
         let start = Instant::now();
         let peer = connect(&mut server, start);
@@ -6745,8 +6728,8 @@ pub(crate) mod tests {
         );
         let wall_slot = crate::wall_clock_slot(&server.store);
         server.peer_heads.begin_status_request(peer, wall_slot);
-        assert!(on_status_failure(&mut server, peer, v1, true));
-        assert!(!on_status_failure(&mut server, peer, v2, true));
+        assert!(on_status_failure(&mut server, peer, v2, true));
+        assert!(!on_status_failure(&mut server, peer, v1, true));
         assert!(!server.peer_heads.is_awaiting_answer(&peer));
 
         let at = |seconds| start + Duration::from_secs(seconds);
@@ -11978,14 +11961,14 @@ pub(crate) mod tests {
         let peer = connected_peer(&mut server);
         server.peer_heads.due_for_refresh([peer], 10, 2);
         server.peer_heads.begin_status_request(peer, 10);
-        // The handshake opens on `status/1`. Refused, it goes on on
-        // `status/2`, still out.
-        let v1 = ReqRespProtocol::BeaconStatusV1;
-        assert!(on_status_failure(&mut server, peer, v1, true));
+        // The handshake opens on `status/2`. Refused, it goes on on
+        // `status/1`, still out.
+        let v2 = ReqRespProtocol::BeaconStatusV2;
+        assert!(on_status_failure(&mut server, peer, v2, true));
         assert!(server.peer_heads.is_awaiting_answer(&peer));
         // Refused too: the handshake is over, and the peer is not asked again.
-        let v2 = ReqRespProtocol::BeaconStatusV2;
-        assert!(!on_status_failure(&mut server, peer, v2, true));
+        let v1 = ReqRespProtocol::BeaconStatusV1;
+        assert!(!on_status_failure(&mut server, peer, v1, true));
         assert!(!server.peer_heads.is_awaiting_answer(&peer));
         assert!(
             server
@@ -12005,7 +11988,7 @@ pub(crate) mod tests {
         assert!(!on_status_failure(&mut server, gone, v1, true));
         let v2 = ReqRespProtocol::BeaconStatusV2;
         assert!(!on_status_failure(&mut server, gone, v2, true));
-        assert_eq!(server.peer_heads.status_version(&gone), StatusVersion::V1);
+        assert_eq!(server.peer_heads.status_version(&gone), StatusVersion::V2);
         server.peer_heads.due_for_refresh([gone], 10, 2);
         assert_eq!(
             server.peer_heads.due_for_refresh([gone], 1_000, 2),
@@ -12014,22 +11997,28 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_that_drops_status_2_is_asked_in_status_1() {
+    async fn a_peer_that_refuses_status_2_is_asked_in_status_1() {
         let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
         let peer = connected_peer(&mut server);
         server.peer_heads.due_for_refresh([peer], 10, 2);
-        server
-            .peer_heads
-            .note_status_version(peer, StatusVersion::V2);
         server.peer_heads.begin_status_request(peer, 10);
+        // A failure other than a refusal (a timeout) says nothing of what the
+        // peer speaks, and only ends the request.
         let v2 = ReqRespProtocol::BeaconStatusV2;
-        assert!(!on_status_failure(&mut server, peer, v2, true));
+        assert!(!on_status_failure(&mut server, peer, v2, false));
+        assert!(!server.peer_heads.is_awaiting_answer(&peer));
+        assert_eq!(server.peer_heads.status_version(&peer), StatusVersion::V2);
+
+        server.peer_heads.begin_status_request(peer, 10);
+        assert!(on_status_failure(&mut server, peer, v2, true));
         assert_eq!(server.peer_heads.status_version(&peer), StatusVersion::V1);
+        // Its `status/1` answer came: the request is over, and the refresh
+        // goes on.
+        server.peer_heads.end_status_request(&peer);
         assert_eq!(
             server.peer_heads.due_for_refresh([peer], 1_000, 2),
             vec![peer]
         );
-        // A failure other than a refusal (a timeout) only ends the request.
         server.peer_heads.begin_status_request(peer, 1_000);
         let v1 = ReqRespProtocol::BeaconStatusV1;
         assert!(!on_status_failure(&mut server, peer, v1, false));
