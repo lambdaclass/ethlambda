@@ -1,0 +1,15 @@
+# Planted bug: the node does not take by-head requests.
+# Invariant: NET-009
+# Expect: req_resp::behaviour::tests::a_beacon_node_answers_beacon_blocks_by_head
+diff --git a/crates/net/p2p/src/req_resp/behaviour.rs b/crates/net/p2p/src/req_resp/behaviour.rs
+--- a/crates/net/p2p/src/req_resp/behaviour.rs
++++ b/crates/net/p2p/src/req_resp/behaviour.rs
+@@ -195,7 +195,7 @@ impl ReqResp {
+                 one_protocol(
+                     is_beacon,
+                     beacon::protocols::BLOCKS_BY_HEAD_V1,
+-                    request_response::ProtocolSupport::Inbound,
++                    request_response::ProtocolSupport::Outbound,
+                 ),
+                 fetch_protocol_config(ReqRespProtocol::BeaconBlocksByHead),
+             ),

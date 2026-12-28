@@ -198,6 +198,14 @@ pub struct BeaconBlocksByRangeRequest {
     pub step: u64,
 }
 
+/// `BeaconBlocksByHead` v1's request body: the block at `beacon_root` and its
+/// ancestors, `count` blocks in all. The answer is newest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct BeaconBlocksByHeadRequest {
+    pub beacon_root: Root,
+    pub count: u64,
+}
+
 /// `DataColumnSidecarsByRoot` v1's request body: the identifiers asked for.
 ///
 /// An SSZ list rather than a bare `Vec` on the wire, so its bound is part of

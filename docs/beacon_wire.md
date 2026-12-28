@@ -842,6 +842,7 @@ verifications per slot, so nothing is joined without a request.
 | `goodbye/1` | both; a peer's reason code is logged and sent back, the one `uint64` chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest |
 | `beacon_blocks_by_range/2` | both |
 | `beacon_blocks_by_root/2` | both |
+| `beacon_blocks_by_head/1` | inbound: answered, never asked |
 | `data_column_sidecars_by_root/1` | both |
 | `data_column_sidecars_by_range/1` | both |
 | `execution_payload_envelopes_by_range/1` | both |
@@ -1144,15 +1145,16 @@ block fills it in, is accepted for a finalized slot 0 and refused for any other.
 It is never a head, whatever the slot, and a head at slot 0 has to be this chain's
 genesis block.
 
-### The two block protocols
+### The block protocols
 
-Both request bodies have a shape that cannot be guessed from the response they
-produce:
+The by-range and by-root bodies have a shape that cannot be guessed from the
+response they produce:
 
 | Protocol | Request body | On the wire |
 | --- | --- | --- |
 | `beacon_blocks_by_range/2` | `(start_slot, count, step)` | 24 bytes, an SSZ **container** |
 | `beacon_blocks_by_root/2` | `List[Root, MAX_REQUEST_BLOCKS]` before deneb, `List[Root, MAX_REQUEST_BLOCKS_DENEB]` from deneb on | `32 * n` bytes, an SSZ **field** |
+| `beacon_blocks_by_head/1` | `(beacon_root, count)` | 40 bytes, an SSZ **container** |
 
 `step` is deprecated and must be 1, but it is still on the wire: altair says the
 v2 request is unchanged from phase0's, and lighthouse pins this protocol's
@@ -1180,8 +1182,8 @@ both lists are `SszList<H256, 1024>`; only lean's container comes off.
 
 Which chain a request arrived on is not on the message either: a node speaks one
 wire for its whole life, so the dispatch reads `Wire::is_beacon` instead. The
-same holds for the answer. `ResponsePayload::Blocks` is one variant for all four
-block protocols, because `SignedBeaconBlock` already carries a `Lean` variant
+same holds for the answer. `ResponsePayload::Blocks` is one variant for every
+block protocol, because `SignedBeaconBlock` already carries a `Lean` variant
 and both stores hand blocks back in exactly that type. The narrowing to lean's
 own `SignedBlock` happens once, where a fetched block is handed to the chain
 actor, and `lean::encoding::write_blocks_response` refuses to put a block of any
@@ -1240,6 +1242,20 @@ restart, and it is never above `Store::anchor_slot`. A range starting at or
 above it is answered as above. Every range protocol, envelopes and columns
 included, reads a window whose `start_slot + count` is past `u64::MAX` as
 ending at that slot, and serves what it holds up to it.
+
+A by-head answer is the block at `beacon_root` and then its ancestors, newest
+first (fulu `p2p-interface.md`, `BeaconBlocksByHead v1`). It follows parent links
+rather than `BlockRoots`, so it stays on the branch asked for, canonical or not.
+It ends at the first of: `min(count, MAX_REQUEST_BLOCKS_DENEB)` blocks, a block
+before the epochs clients must serve (`MIN_EPOCHS_FOR_BLOCK_REQUESTS` back from
+the wall clock's epoch), or a block this node does not hold, such as the anchor's
+parent. A root that is unknown, below that range, parked before import or refused
+by the execution client gets an empty answer; a `count` of zero gets
+`INVALID_REQUEST`, as a range of no slots does. The plan
+(`Store::beacon_ancestors_of`) is only the next root: each block's parent is read
+out of its bytes as the codec writes it, so the walk costs the P2P actor nothing.
+This node never asks the protocol: an unknown parent is fetched by root and a
+span by range.
 
 ### Context bytes
 

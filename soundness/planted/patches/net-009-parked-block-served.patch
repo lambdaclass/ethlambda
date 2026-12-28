@@ -1,0 +1,15 @@
+# Planted bug: a by-head answer starts at a block parked before import.
+# Invariant: NET-009
+# Expect: store::tests::beacon_api_index::a_by_head_answer_never_starts_at_a_parked_or_refused_block
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1860,7 +1860,7 @@ impl StoredBlocks {
+ 
+     /// The admitted block at `root`, `None` when this node has none.
+     fn read(&self, root: H256) -> Result<Option<StoredBlock>, Error> {
+-        let found = self.store.get_admitted_block_raw_ssz(&root)?;
++        let found = self.store.get_signed_block_raw_ssz(&root)?;
+         Ok(found.map(|(fork, ssz)| StoredBlock { root, fork, ssz }))
+     }
+ 
