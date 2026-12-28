@@ -23,7 +23,7 @@ use ethlambda_types::beacon::{
 use serde::{Deserialize, Serialize};
 
 use crate::beacon::{
-    ApiError, admission::RpcAdmission, body_response, states::null_as_empty, to_json_bytes,
+    ApiError, Flagged, admission::RpcAdmission, body_response, states::null_as_empty, to_json_bytes,
 };
 use crate::shared::state_id::resolve;
 
@@ -156,7 +156,8 @@ async fn post_builders(
 
 /// The filters are parsed, and an unknown status refused, before any state is
 /// loaded; the scan and the encoding run on the blocking pool under the API's
-/// job gate.
+/// job gate, and the body is held under its medium-response gate until it has
+/// been sent (`RpcAdmission::run_medium_body`), so a `503` when either is full.
 async fn builders_response(
     store: &Store,
     admission: Option<Extension<RpcAdmission>>,
@@ -190,8 +191,7 @@ async fn builders_response(
     }
 
     let body = admission
-        .jobs
-        .run_blocking(move || {
+        .run_medium_body(move || {
             let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
                 return Err(ApiError::BadRequest(
                     "the requested state is prior to Gloas",
@@ -219,20 +219,14 @@ async fn builders_response(
                     builder,
                 });
             }
-            to_json_bytes(&serde_json::json!({
-                "execution_optimistic": resolved.execution_optimistic,
-                "finalized": resolved.finalized,
-                "data": entries,
-            }))
+            to_json_bytes(&Flagged {
+                execution_optimistic: resolved.execution_optimistic,
+                finalized: resolved.finalized,
+                data: entries,
+            })
         })
-        .await??;
-    // The job permit is released here, once the body is encoded: a client
-    // that reads it slowly must not hold one of the gate's few permits, which
-    // the submission endpoints need too.
-    Ok(body_response(
-        axum::body::Body::from(body),
-        crate::JSON_CONTENT_TYPE,
-    ))
+        .await?;
+    Ok(body_response(body, crate::JSON_CONTENT_TYPE))
 }
 
 #[cfg(test)]

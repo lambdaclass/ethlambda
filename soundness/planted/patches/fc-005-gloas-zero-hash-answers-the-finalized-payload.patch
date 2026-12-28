@@ -1,0 +1,15 @@
+# Planted bug: an all-zero latestValidHash condemns the finalized gloas payload, which is refused, instead of the one above it
+# Invariant: FC-005
+# Expect: beacon_payloads::tests::a_zero_latest_valid_hash_condemns_every_payload_above_the_finalized_block
+diff --git a/crates/blockchain/src/beacon_payloads.rs b/crates/blockchain/src/beacon_payloads.rs
+--- a/crates/blockchain/src/beacon_payloads.rs
++++ b/crates/blockchain/src/beacon_payloads.rs
+@@ -365,7 +365,7 @@
+         Some(0) => holder,
+         Some(first_final) => {
+             fork_choice::error_finalized_history_condemned(chain[first_final]);
+-            chain[first_final - 1]
++            chain[first_final]
+         }
+     }
+ }

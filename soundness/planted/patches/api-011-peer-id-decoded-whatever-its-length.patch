@@ -1,0 +1,19 @@
+# Planted bug: a peer id is decoded into a buffer of its own size, however long it is
+# Invariant: API-011
+# Expect: beacon::node::tests::an_oversized_peer_id_is_refused_undecoded_and_not_echoed
+diff --git a/crates/net/rpc/src/beacon/node.rs b/crates/net/rpc/src/beacon/node.rs
+index 912917a..8831d80 100644
+--- a/crates/net/rpc/src/beacon/node.rs
++++ b/crates/net/rpc/src/beacon/node.rs
+@@ -475,10 +475,7 @@ fn is_well_formed_peer_id(peer_id: &str) -> bool {
+     const SHA2_256: u8 = 0x12;
+     /// Above the 91 characters `2 + MAX_DIGEST_LENGTH` bytes take at most.
+     const MAX_TEXT_LENGTH: usize = 96;
+-    if peer_id.len() > MAX_TEXT_LENGTH {
+-        return false;
+-    }
+-    let mut buffer = [0; 2 + MAX_DIGEST_LENGTH];
++    let mut buffer = vec![0; peer_id.len().max(MAX_TEXT_LENGTH)];
+     let Ok(decoded) = bs58::decode(peer_id).onto(&mut buffer) else {
+         return false;
+     };

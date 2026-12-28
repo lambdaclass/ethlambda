@@ -1,0 +1,16 @@
+# Planted bug: a sync committee message of a period the head cannot answer for is rejected when the head does not know its validator
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::sync_committee::tests::a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs b/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/sync_committee.rs
+@@ -440,6 +440,9 @@
+     // A period the head state's committees cannot answer for is not the
+     // sender's fault. Asked first: a head that far behind may not know the
+     // validator either.
++    if state.validator(message.validator_index).is_err() {
++        return Err(Outcome::Reject(RejectReason::UnknownValidator));
++    }
+     let Ok(committee) = sync_committee_for_slot(state, message.slot) else {
+         return Err(Outcome::Ignore(IgnoreReason::SyncCommitteeUnavailable));
+     };

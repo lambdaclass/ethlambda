@@ -1,0 +1,15 @@
+# Planted bug: the repair removes a stateless block other blocks with a state are built on
+# Invariant: STORE-004
+# Expect: store::tests::repair_head_keeps_a_stateless_block_that_leads_to_a_state
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3293,7 +3293,7 @@
+             if let Some((_, parent_root)) = index.get(&root)
+                 && kept.insert(root)
+             {
+-                with_state.push(*parent_root);
++                let _ = parent_root;
+             }
+         }
+         Ok(index

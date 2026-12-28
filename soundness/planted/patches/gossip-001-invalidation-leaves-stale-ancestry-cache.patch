@@ -2,13 +2,12 @@
 # Invariant: GOSSIP-001
 # Expect: beacon::gossip::tests::an_invalidated_subtree_takes_back_a_cached_ancestry
 diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
-index 27bb339dd..d662de9d1 100644
 --- a/crates/storage/src/store.rs
 +++ b/crates/storage/src/store.rs
-@@ -4022,7 +4022,6 @@ impl Store {
-             .delete_batch(Table::LiveChain, keys)
-             .expect("delete live chain entries");
-         batch.commit().expect("commit");
+@@ -4388,7 +4388,6 @@
+ 
+     /// Drops what was computed from `LiveChain` rows that are now deleted.
+     fn live_chain_rows_removed(&self) {
 -        self.forget_finalized_ancestry();
          // A removed block's votes must stop counting for its ancestors. The
          // cached fork-choice weights drop them by rebuilding, which also

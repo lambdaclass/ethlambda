@@ -22,6 +22,6 @@ pub use handlers::{
 };
 pub(crate) use handlers::{
     finish_beacon_blocks_by_range_response, finish_beacon_blocks_by_root_response,
-    handle_outbound_end, retry_block_fetch,
+    finish_lean_blocks_by_range_response, handle_outbound_end, retry_block_fetch,
 };
 pub use messages::{Request, Response, ResponsePayload};

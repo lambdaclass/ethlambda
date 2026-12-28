@@ -26,7 +26,7 @@
 //! A validator client takes its default gas limit from it.
 //!
 //! The preset keys are every key of the specification's `presets/*/*.yaml`
-//! for phase0 through gloas (consensus-specs v1.7.1), at the active preset's
+//! for phase0 through gloas (consensus-specs v1.7.3), at the active preset's
 //! values;
 //! `every_preset_key_of_the_pinned_specification_is_reported` pins the set.
 //! The constant keys are the domains, prefixes, request types and the other
@@ -350,7 +350,7 @@ mod tests {
     }
 
     /// Every key of the specification's `presets/mainnet/{phase0,..,gloas}.yaml`
-    /// at consensus-specs v1.7.1, the release the node's fixtures are
+    /// at consensus-specs v1.7.3, the release the node's fixtures are
     /// pinned to, plus the Fast Confirmation Rule's `config.yaml` key.
     #[tokio::test]
     async fn every_preset_key_of_the_pinned_specification_is_reported() {

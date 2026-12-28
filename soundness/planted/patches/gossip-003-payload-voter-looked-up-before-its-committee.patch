@@ -1,0 +1,16 @@
+# Planted bug: a payload attestation the head's committee window cannot answer for is rejected when the head does not know its validator
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::payload_attestation::tests::a_vote_no_window_answers_is_ignored_even_from_an_unknown_validator
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs b/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
+@@ -149,6 +149,9 @@
+     // fault. Asked first: a head that far behind may not know the validator
+     // either.
+     let config = store.config();
++    if state.validator(validator_index).is_err() {
++        return Err(Outcome::Reject(RejectReason::UnknownValidator));
++    }
+     let Ok(ptc) = get_ptc(&state, data.slot, &config) else {
+         return Err(Outcome::Ignore(IgnoreReason::PtcUnavailable));
+     };

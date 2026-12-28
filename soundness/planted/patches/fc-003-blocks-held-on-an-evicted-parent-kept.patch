@@ -1,0 +1,14 @@
+# Planted bug: an evicting verdict leaves the blocks waiting on what it evicted in their queues
+# Invariant: FC-003
+# Expect: tests::a_verdict_that_evicts_blocks_drops_what_was_held_on_them
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3309,7 +3309,6 @@
+                 // announcing the new head from here would re-enter the call
+                 // being answered.
+                 if removed > 0 {
+-                    self.discard_blocks_held_on_evicted_parents();
+                     self.update_head_from_fork_choice();
+                 }
+             }

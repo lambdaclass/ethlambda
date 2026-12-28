@@ -1,0 +1,16 @@
+# Planted bug: EIP-8560 starts at the gloas fork rather than at ATTESTER_SLASHINGS_DISABLED_EPOCH
+# Invariant: FC-001
+# Expect: beacon::gossip::block::tests::eip_8560_rejects_a_fulu_block_from_its_epoch
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 6a05ea9..41d37fc 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3724,7 +3724,7 @@ impl Store {
+     /// self.config.izar_fork_epoch` goes here.
+     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
+         self.enforce_eip_8560
+-            && epoch >= self.config.attester_slashings_disabled_epoch.0
++            && epoch >= self.config.gloas_fork_epoch
+             && self.config.fork_at_epoch(epoch) >= ForkName::Fulu
+     }
+ 
