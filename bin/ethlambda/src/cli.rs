@@ -3,7 +3,7 @@
 use ethlambda_p2p::discovery::DEFAULT_DISCOVERY_TARGET_PEERS;
 use ethlambda_types::beacon::constants::SAFE_SLOTS_TO_IMPORT_OPTIMISTICALLY;
 use ethlambda_types::beacon::primitives::ExecutionAddress;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 /// The ClickHouse endpoint, wrapped so the options' derived `Debug` cannot
@@ -100,10 +100,21 @@ pub(crate) struct CommonOptions {
     /// cannot share a port.
     #[arg(long, default_value = "9001")]
     pub(crate) gossipsub_port: u16,
+    /// Bind address of the API server, and of the metrics server unless
+    /// `--metrics-address` names another.
+    ///
+    /// The API takes no authentication and trusts its callers as this node's
+    /// operator, so keep it where untrusted hosts cannot reach it.
     #[arg(long, default_value = "127.0.0.1")]
     pub(crate) http_address: IpAddr,
     #[arg(long, default_value = "5052")]
     pub(crate) api_port: u16,
+    /// Bind address of the metrics server; `--http-address` when omitted.
+    ///
+    /// Lets a Prometheus on another host scrape this node while the API stays
+    /// on loopback.
+    #[arg(long)]
+    pub(crate) metrics_address: Option<IpAddr>,
     #[arg(long, default_value = "5054")]
     pub(crate) metrics_port: u16,
     /// Serve jemalloc heap dumps at `/debug/jemalloc/heap` on the metrics port.
@@ -783,10 +794,29 @@ pub(crate) struct DiscoveryConfig {
 /// changing what an absent flag means would move a running network's socket.
 pub(crate) const DEFAULT_DISCOVERY_PORT: u16 = 9000;
 
+/// Whether listeners on `a` and `b` would clash on one port though the
+/// addresses differ: one of them is a wildcard that takes in the other. An IPv6
+/// wildcard also takes in IPv4 on a dual-stack host.
+fn wildcard_covers(a: IpAddr, b: IpAddr) -> bool {
+    let covers =
+        |wide: IpAddr, other: IpAddr| wide.is_unspecified() && (wide.is_ipv6() || other.is_ipv4());
+    a != b && (covers(a, b) || covers(b, a))
+}
+
 impl CommonOptions {
+    /// Where the metrics server binds: `--metrics-address`, or
+    /// `--http-address` without it.
+    pub(crate) fn metrics_socket(&self) -> SocketAddr {
+        let address = self.metrics_address.unwrap_or(self.http_address);
+        SocketAddr::new(address, self.metrics_port)
+    }
+
     /// The rules behind [`Options::validate_ports`], given whether discv5 runs.
     ///
-    /// There are two clashes to catch, on two protocols. `--discovery.port` and
+    /// There are three clashes to catch. The API and metrics servers share one
+    /// listener when both have one address and port, but not when one address
+    /// is a wildcard covering the other: that port could be bound only once.
+    /// The other two are the swarm's, on two protocols. `--discovery.port` and
     /// `--gossipsub-port` are both UDP, which matters only while discovery
     /// binds its socket. `--gossipsub-port` also binds TCP for the noise+yamux
     /// listener, which puts it in the same namespace as the HTTP servers:
@@ -833,6 +863,19 @@ impl CommonOptions {
                      port as well as UDP"
                 );
             }
+        }
+        let metrics = self.metrics_socket();
+        if self.api_port != 0
+            && self.api_port == metrics.port()
+            && wildcard_covers(self.http_address, metrics.ip())
+        {
+            eyre::bail!(
+                "--http-address {} and --metrics-address {} cannot both be bound \
+                 on port {}: use different ports, or one address for both servers",
+                self.http_address,
+                metrics.ip(),
+                self.api_port
+            );
         }
         Ok(())
     }
@@ -1003,6 +1046,64 @@ mod tests {
         let beacon = parse_beacon(args.clone());
         assert_eq!(beacon.common.discovery.port, 9100);
         assert!(beacon_ports(args).is_ok());
+    }
+
+    /// The metrics server follows `--http-address` until it is given an
+    /// address of its own, which leaves the API where it was.
+    #[test]
+    fn the_metrics_server_binds_the_http_address_unless_given_its_own() {
+        let bound = |args: &[&str]| {
+            let common = parse(args).common;
+            (common.http_address, common.metrics_socket())
+        };
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let socket = |socket: &str| socket.parse::<SocketAddr>().unwrap();
+        assert_eq!(bound(&[]), (ip("127.0.0.1"), socket("127.0.0.1:5054")));
+        assert_eq!(
+            bound(&["--http-address", "10.0.0.1"]),
+            (ip("10.0.0.1"), socket("10.0.0.1:5054"))
+        );
+        assert_eq!(
+            bound(&["--metrics-address", "0.0.0.0"]),
+            (ip("127.0.0.1"), socket("0.0.0.0:5054"))
+        );
+    }
+
+    /// One port on two addresses is fine unless one is a wildcard covering the
+    /// other, which would fail at bind time as an opaque `EADDRINUSE`.
+    #[test]
+    fn one_http_port_under_a_wildcard_and_another_address_is_rejected() {
+        let ports = |api: &str, metrics: &str, port: &str| {
+            node_ports(&[
+                "--http-address",
+                api,
+                "--metrics-address",
+                metrics,
+                "--api-port",
+                port,
+                "--metrics-port",
+                port,
+            ])
+        };
+        for (api, metrics) in [
+            ("127.0.0.1", "0.0.0.0"),
+            ("0.0.0.0", "10.0.0.1"),
+            ("127.0.0.1", "::"),
+            ("::", "::1"),
+        ] {
+            let err = ports(api, metrics, "5052").expect_err("one port, bound twice");
+            assert!(err.to_string().contains("--metrics-address"), "{err}");
+            assert!(ports(api, metrics, "0").is_ok(), "the OS picks two ports");
+        }
+        for (api, metrics) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("127.0.0.1", "10.0.0.1"),
+            ("0.0.0.0", "::1"),
+        ] {
+            assert!(ports(api, metrics, "5052").is_ok(), "{api} and {metrics}");
+        }
+        assert!(node_ports(&["--metrics-address", "0.0.0.0"]).is_ok());
     }
 
     /// Unlike the UDP clash above, this one has nothing to do with discovery:

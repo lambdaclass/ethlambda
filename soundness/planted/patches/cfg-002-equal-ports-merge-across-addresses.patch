@@ -1,0 +1,15 @@
+# Planted bug: equal ports share one listener though the addresses differ.
+# Invariant: CFG-002
+# Expect: tests::only_metrics_are_served_on_an_address_given_to_metrics_alone
+diff --git a/crates/net/rpc/src/lib.rs b/crates/net/rpc/src/lib.rs
+--- a/crates/net/rpc/src/lib.rs
++++ b/crates/net/rpc/src/lib.rs
+@@ -147,7 +147,7 @@ fn listeners(
+     let metrics = SocketAddr::new(config.metrics_address, config.metrics_port);
+     match api_router {
+         None => vec![(metrics, metrics_app)],
+-        Some(api_router) if api == metrics => vec![(api, api_router.merge(metrics_app))],
++        Some(api_router) if api.port() == metrics.port() => vec![(api, api_router.merge(metrics_app))],
+         Some(api_router) => vec![(api, api_router), (metrics, metrics_app)],
+     }
+ }

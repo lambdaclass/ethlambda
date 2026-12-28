@@ -4093,3 +4093,44 @@ target = "lib"
 names = [
     "beacon::proposer_preferences::tests::submitting_preferences_gossip_already_brought_marks_them",
 ]
+
+[[invariant]]
+id = "CFG-002"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Moving the metrics server off loopback does not move the API"
+summary = """
+`--metrics-address` binds the metrics server alone. The API, which takes no
+authentication and trusts its callers as the node's operator, stays on
+`--http-address`, and the listener on the other address serves none of its
+routes, also when both servers use one port number. They share a listener only
+when address and port both match. One port under a wildcard address and another
+it covers is refused at startup.
+"""
+covers = [
+    "bin/ethlambda/src/cli.rs",
+    "crates/net/rpc/src/lib.rs",
+]
+min_executed = 3
+planted_patches = [
+    "cfg-002-equal-ports-merge-across-addresses.patch",
+    "cfg-002-metrics-address-ignored.patch",
+    "cfg-002-metrics-listener-carries-the-api.patch",
+    "cfg-002-wildcard-clash-reaches-bind.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "tests::only_metrics_are_served_on_an_address_given_to_metrics_alone",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "cli::tests::the_metrics_server_binds_the_http_address_unless_given_its_own",
+    "cli::tests::one_http_port_under_a_wildcard_and_another_address_is_rejected",
+]

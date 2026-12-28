@@ -1,0 +1,15 @@
+# Planted bug: the metrics server binds the API's address whatever it was given.
+# Invariant: CFG-002
+# Expect: cli::tests::the_metrics_server_binds_the_http_address_unless_given_its_own
+diff --git a/bin/ethlambda/src/cli.rs b/bin/ethlambda/src/cli.rs
+--- a/bin/ethlambda/src/cli.rs
++++ b/bin/ethlambda/src/cli.rs
+@@ -796,7 +796,7 @@ impl CommonOptions {
+     /// Where the metrics server binds: `--metrics-address`, or
+     /// `--http-address` without it.
+     pub(crate) fn metrics_socket(&self) -> SocketAddr {
+-        let address = self.metrics_address.unwrap_or(self.http_address);
++        let address = self.http_address;
+         SocketAddr::new(address, self.metrics_port)
+     }
+ 
