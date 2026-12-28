@@ -100,8 +100,8 @@ pub struct BeaconWire {
     /// The first slot from which this node holds every column in
     /// `custody_columns`: the anchor's, unless startup or validator custody
     /// raised the custody set past what the data directory held before (see
-    /// `ethlambda_storage::CustodyRecord`). Up to an epoch ahead of the clock
-    /// just after a runtime growth. `Status` v2 reports the later of
+    /// `ethlambda_storage::CustodyRecord`). The slot after the clock's just
+    /// after a runtime growth. `Status` v2 reports the later of
     /// this and the anchor as `earliest_available_slot`.
     pub custody_since_slot: Slot,
     /// The attached validators and what the once-an-epoch run keeps between

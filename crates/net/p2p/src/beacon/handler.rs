@@ -75,8 +75,9 @@ pub(super) fn column_floor_without_backfill(store: &Store, wire: &BeaconWire) ->
 /// [`column_floor_without_backfill`] before it has, and no lower than where
 /// retention pruning left off ([`Store::data_columns_pruned_below`]).
 ///
-/// The floor `DataColumnSidecarsByRange` refuses below. `Status` v2 does not
-/// always advertise it: see [`earliest_available_slot`].
+/// What `Status` v2 goes by ([`earliest_available_slot`]).
+/// `DataColumnSidecarsByRange` answers below it with what is held, down to
+/// [`column_serving_floor`].
 ///
 /// An error when the retention prune's floor cannot be read: no floor below
 /// it is a safe stand-in, since it would claim columns already pruned.
@@ -94,6 +95,19 @@ pub fn column_availability_floor(store: &Store, wire: &BeaconWire) -> Result<u64
         .unwrap_or(joined_at)
         .max(pruned_below)
         .max(blocks_pruned_below))
+}
+
+/// The slot `DataColumnSidecarsByRange` refuses below: nothing older can be
+/// held, the chain here not reaching it or retention having pruned it.
+///
+/// Above it some custodied columns may still be missing, of the slots before
+/// the custody set grew or that the backfill has not reached
+/// ([`column_availability_floor`]). Those are left out of the answer rather
+/// than the request refused, so a peer gets the columns this node does hold.
+pub fn column_serving_floor(store: &Store) -> Result<u64, StorageError> {
+    Ok(store
+        .earliest_servable_block_slot()?
+        .max(store.data_columns_pruned_below()?))
 }
 
 /// The first slot of the data column retention window at `current_slot`:
@@ -950,9 +964,10 @@ mod tests {
         assert_eq!(status.earliest_available_slot, anchor_slot);
     }
 
-    /// The floor `DataColumnSidecarsByRange` refuses below is the latest of
-    /// the anchor, the custody record and retention pruning: a node never
-    /// serves a range whose columns it dropped or never custodied.
+    /// The floor `Status` goes by is the latest of the anchor, the custody
+    /// record and retention pruning. The one `DataColumnSidecarsByRange`
+    /// refuses below leaves the custody record out: the columns held before
+    /// the set grew are still served.
     #[test]
     fn the_column_floor_rises_with_the_custody_record_and_retention_pruning() {
         let (store, anchor_slot, _) = anchored_store();
@@ -962,9 +977,10 @@ mod tests {
             column_availability_floor(&store, &wire).unwrap(),
             anchor_slot + 10
         );
+        assert!(column_serving_floor(&store).unwrap() <= anchor_slot);
 
-        // A prune that stops below what the custody record says changes
-        // nothing.
+        // A prune that stops below what the custody record says does not
+        // move the first, only the second.
         store
             .prune_data_columns_before(anchor_slot + 5)
             .expect("prune");
@@ -972,10 +988,12 @@ mod tests {
             column_availability_floor(&store, &wire).unwrap(),
             anchor_slot + 10
         );
+        assert_eq!(column_serving_floor(&store).unwrap(), anchor_slot + 5);
 
         store
             .prune_data_columns_before(anchor_slot + 1_000)
             .expect("prune");
+        assert_eq!(column_serving_floor(&store).unwrap(), anchor_slot + 1_000);
         assert_eq!(
             column_availability_floor(&store, &wire).unwrap(),
             anchor_slot + 1_000

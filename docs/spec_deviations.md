@@ -960,20 +960,20 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
 
-## A raised custody count takes effect an epoch later
+## A column range answer may leave out columns not backfilled yet
 
-- **The specification:** fulu `validator.md`, "Validator custody": when
-  `custody_group_count` is raised, `earliest_available_slot` SHOULD reflect the
-  slot at which it was updated.
-- **ethlambda:** the count is advertised and the new columns' subnets are joined
-  at once, but blocks need the new columns only from an epoch later
-  (`CUSTODY_GROWTH_LEAD_EPOCHS`), and that later slot is the one `Status`
-  reports.
-- **Why:** a block missing a required column is held out of fork choice, and
-  subnet meshes and custodians for up to 120 new columns take time to find.
-  Naming the earlier slot would claim columns the node may have missed.
-- **Consequence:** for that epoch `Status` names a slot past the head, and peers
-  that go by it ask this node for no columns.
+- **The specification:** fulu `p2p-interface.md`,
+  "DataColumnSidecarsByRange": a server MUST include all sidecars of each block
+  it includes any of, and one unable to reply within the retention window SHOULD
+  answer `ResourceUnavailable`.
+- **ethlambda:** after the custody set grows, or while a checkpoint-synced node
+  backfills, a request for slots whose columns are not all here yet is answered
+  with those that are. It is refused only below the earliest block held or what
+  retention has pruned (`beacon::handler::column_serving_floor`).
+- **Why:** refusing would withhold the columns the node does hold from a peer
+  that asks for just those.
+- **Consequence:** a peer that asks below the `earliest_available_slot` it was
+  sent may get a short or empty answer with no error.
 
 ## Range answers with something left out are taken
 

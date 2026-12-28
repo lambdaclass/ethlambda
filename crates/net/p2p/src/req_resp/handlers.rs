@@ -4176,17 +4176,13 @@ async fn handle_data_column_sidecars_by_root_request(
 /// custodying at a checkpoint rather than at genesis, or that has pruned the
 /// slots asked for.
 ///
-/// The floor is [`beacon_handler::column_availability_floor`]: where this
-/// directory's chain begins, raised to the slot from which a custody set grown
-/// at startup is complete, and to the slot below which the retention window
-/// has pruned every sidecar, rather than the lowest slot a sidecar was
-/// actually written at. The two differ only in the window between the anchor
-/// and the first column this node custodied, where a request is answered with
-/// an empty list rather than refused; a node that range-synced has already
-/// backfilled columns alongside blocks across that window, so it is narrow in
-/// practice and never claims data the node does not hold. `Status` v2's
-/// `earliest_available_slot` is this floor only while it is inside the column
-/// retention window ([`beacon_handler::earliest_available_slot`]).
+/// The floor is [`beacon_handler::column_serving_floor`]: where this
+/// directory's chain begins, or where retention pruning left off. Above it the
+/// answer is whatever is stored, so a custody set that grew costs a peer
+/// nothing it could get before: the columns held all along are served, and the
+/// new ones left out of the slots the backfill has not reached. `Status` v2's
+/// `earliest_available_slot` names the slot from which none is missing
+/// ([`beacon_handler::earliest_available_slot`]).
 ///
 /// As for a by-root answer, no sidecar is read here: the codec reads each row
 /// as it writes it ([`ethlambda_storage::StoredDataColumns`]).
@@ -4200,14 +4196,7 @@ async fn handle_data_column_sidecars_by_range_request(
         return;
     };
 
-    let floor = match server.wire.beacon() {
-        Some(wire) => beacon_handler::column_availability_floor(&server.store, wire),
-        None => server
-            .store
-            .data_columns_pruned_below()
-            .map(|pruned_below| server.store.anchor_slot().max(pruned_below)),
-    };
-    let floor = match floor {
+    let floor = match beacon_handler::column_serving_floor(&server.store) {
         Ok(floor) => floor,
         Err(err) => {
             error!(
@@ -4263,10 +4252,9 @@ async fn handle_data_column_sidecars_by_range_request(
 enum ColumnRangeRefusal {
     /// A `count` of zero asks for nothing.
     EmptyWindow,
-    /// The `start_slot` is below the column availability floor
-    /// ([`beacon_handler::column_availability_floor`]): the chain does not
-    /// reach back there, the custody set was not complete yet, or retention
-    /// pruning has dropped it.
+    /// The `start_slot` is below [`beacon_handler::column_serving_floor`]:
+    /// the chain does not reach back there, or retention pruning has dropped
+    /// it.
     BeforeEarliest,
     /// The store failed to plan the answer.
     Storage,
@@ -4285,7 +4273,7 @@ impl ColumnRangeRefusal {
         match self {
             Self::EmptyWindow => "invalid DataColumnSidecarsByRange request",
             Self::BeforeEarliest => {
-                "requested range starts before this node's earliest custodied slot"
+                "requested range starts before this node's earliest stored slot"
             }
             Self::Storage => "failed to read data column sidecars",
         }
@@ -4296,7 +4284,7 @@ impl ColumnRangeRefusal {
 /// canonical chain's sidecars in `[start_slot, start_slot + count)`, `count`
 /// clamped to [`MAX_REQUEST_BLOCKS_DENEB`], at most
 /// `max_request_data_column_sidecars()` of them, or why the request is
-/// refused. `floor` is [`beacon_handler::column_availability_floor`]. A window
+/// refused. `floor` is [`beacon_handler::column_serving_floor`]. A window
 /// running past `u64::MAX` ends there, that slot included.
 ///
 /// Every requested column inside the matrix is looked up, custodied today or

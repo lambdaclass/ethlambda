@@ -1411,15 +1411,19 @@ Both per-item lookups are lenient the way the block protocols are: a column
 this node never custodied, or a root it holds no header for, is left out of
 the answer rather than turned into an error, since the spec's own words are
 "Clients MUST respond with at least one sidecar, if they have it." A
-`data_column_sidecars_by_range/1` request starting before `Store::anchor_slot`,
-or before the later slot from which a custody set grown at startup is complete
-(see Validator custody below), gets `RESOURCE_UNAVAILABLE` instead of a
-merely-empty answer, the same
+`data_column_sidecars_by_range/1` request starting before the earliest block
+held, or below where retention pruning left off
+(`beacon::handler::column_serving_floor`), gets `RESOURCE_UNAVAILABLE` instead
+of a merely-empty answer, the same
 distinction the block-range handler draws and for the same reason: an empty
 window this node's canonical chain skipped is normal, but a window below where
-this node's chain begins cannot be served from any point onward. That floor
-(`beacon::handler::column_availability_floor`, also raised by retention
-pruning) is what `Status` advertises as `earliest_available_slot` while it
+this node's chain begins cannot be served from any point onward. Above that
+floor the answer is what is stored. Some custodied columns may be missing from
+it, of slots before the custody set grew (see Validator custody below) or that
+the backfill has not reached: refusing the request would also withhold the
+columns that are held. The slot from which none is missing
+(`beacon::handler::column_availability_floor`) is what `Status` advertises as
+`earliest_available_slot` while it
 falls inside the column retention window; once every column of the window is
 held, `Status` names the earliest block instead (see the `Status` paragraph
 below). A request arriving while the retention prune's floor cannot be read
@@ -1825,7 +1829,7 @@ MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS, FULU_FORK_EPOCH)` on): fulu's
 every sidecar of the window, in which case it names the slot it can serve them
 from. So once every column of the window is held, `Status` names the earliest
 block again, and pruning columns that have left the window does not move it, while
-`data_column_sidecars_by_range` still refuses below the column floor. Naming
+`data_column_sidecars_by_range` still refuses what was pruned. Naming
 that slot tells a peer not to ask for anything older; naming zero
 would claim genesis is in reach. A store whose head names no stored block has no
 `beacon_head`, and every field but the fork digest falls back to zero for it. No
@@ -1997,22 +2001,26 @@ with no restart and no flag. What each piece does:
    chain actor (`P2PToBlockChain::grow_custody`), again every slot until it is
    answered.
 2. The chain actor, the only importer of blocks, picks the first slot whose
-   blocks need the whole set: an epoch ahead (`CUSTODY_GROWTH_LEAD_EPOCHS`), and
-   past every stored block. It writes the custody record and answers
+   blocks need the whole set: the next one, or the one after the highest stored
+   block if that is later. It writes the custody record and answers
    (`BlockChainToP2P::custody_grown`). `CustodySet::at` gives the columns a
    block needs by its slot, for the import, the payload envelope and the Beacon
    API's `payload_attestation_data`. The execution client is told the new set
    from the next `forkchoiceUpdatedV4` on.
 3. The p2p actor then, in one step, joins the new columns' subnets under every
    digest it holds, advertises the count, starts dialing for custodians of the
-   new columns, and restarts the [column backfill](#column-backfill).
+   new columns, sends every connected peer its new `Status`, and restarts the
+   [column backfill](#column-backfill).
 
-The epoch in between is for the subnet meshes and the custodians: a block
-missing a required column is held out of fork choice, so requiring the new ones
-at once could leave the validators that caused the growth voting on an old head.
+The current slot's block stays on the old set, since its columns were sent
+before this node joined their subnets. From the next slot on, a block whose new
+columns the fresh meshes do not deliver is held out of fork choice while they
+are asked for by root, again every slot. So a large growth on a node with few
+custodians of the new columns among its peers can hold blocks, and leave the
+validators that caused it voting on an old head, until it finds some.
 
-`Status` v2 reports the slot picked in step 2 as `earliest_available_slot`, and
-`DataColumnSidecarsByRange` refuses below it. Once a block above that slot is
+`Status` v2 reports the slot picked in step 2 as `earliest_available_slot`.
+`DataColumnSidecarsByRange` still answers below it with the columns held. Once a block above that slot is
 finalized the backfill fetches the new columns of the older blocks, never those
 already held, and the slot comes down with each batch. A restart at any point
 goes on from the custody record.

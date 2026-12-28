@@ -36,12 +36,13 @@
 //!
 //! 1. [`ask_to_grow`] hands the larger set to the chain actor, the only
 //!    importer of blocks.
-//! 2. The chain actor picks the first slot whose blocks need all of it, an
-//!    epoch ahead, records it in the data directory and answers.
+//! 2. The chain actor picks the first slot whose blocks need all of it, the
+//!    next one, records it in the data directory and answers.
 //! 3. [`on_grown`] does this layer's part in one go: it joins the new
 //!    columns' subnets, advertises the count, and has the column backfill
 //!    fetch the new columns of the blocks below that slot. `Status` names that
-//!    slot as `earliest_available_slot` until the backfill brings it down.
+//!    slot as `earliest_available_slot` until the backfill brings it down,
+//!    and every connected peer is sent it at once.
 //!
 //! So the count is advertised at once, as fulu's `validator.md` asks, and
 //! never ahead of the subscriptions behind it.
@@ -219,6 +220,12 @@ pub(crate) fn on_grown(
     apply(wire, &server.store);
     publish_enr_custody(server);
     server.refresh_custody_column_metrics();
+    // A peer going by the `Status` it has would take the older slots' new
+    // columns, which it can now work out this node custodies, as withheld.
+    let peers: Vec<_> = server.connected_peers.keys().copied().collect();
+    for peer in peers {
+        server.ask_for_status(peer);
+    }
     backfill::custody_grew(server, ctx);
 }
 
@@ -816,7 +823,8 @@ mod tests {
     /// again every slot until it answers; meanwhile nothing more than the held
     /// groups is claimed. The answer moves everything at once: the topics of
     /// every digest held, the columns, the advertised count and the slot
-    /// `Status` names. The same answer again changes nothing.
+    /// `Status` names, which connected peers are sent. The same answer again
+    /// changes nothing.
     #[tokio::test]
     async fn a_requirement_past_the_held_groups_grows_them_on_the_running_node() {
         let elsewhere = crate::req_resp::handlers::tests::elsewhere().await;
@@ -845,8 +853,13 @@ mod tests {
         assert_eq!(grown.group_count, 20);
         assert_eq!(grown.columns, das::custody_columns(node_id, 20).unwrap());
 
-        for _ in 0..2 {
+        let peer = libp2p::PeerId::random();
+        let inbound = crate::ConnectionDirection::Inbound;
+        server.connected_peers.insert(peer, inbound);
+        for sends_status in [true, false] {
             on_grown(&mut server, &ctx, grown.clone(), 1_000);
+            assert_eq!(server.peer_heads.is_awaiting_answer(&peer), sends_status);
+            server.peer_heads.end_status_request(&peer);
             let wire = server.wire.beacon().expect("beacon wire");
             assert_eq!(wire.custody_columns, grown.columns);
             assert_eq!(wire.custody_since_slot, 1_000);

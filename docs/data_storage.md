@@ -784,7 +784,7 @@ it with one range delete over the slot-major key and records the cutoff in the
 `Metadata` row `data_columns_pruned_below`, in the same batch; a call with an
 unchanged cutoff is one metadata read. That floor is part of what
 `DataColumnSidecarsByRange` refuses below with `RESOURCE_UNAVAILABLE`, beside
-the anchor and the custody record, so a node never serves a range it pruned.
+the earliest block held, so a node never serves a range it pruned.
 `Status` advertises it as `earliest_available_slot` only while it falls inside
 the retention window; pruning only drops columns that have left the window, so
 once the window is whole `Status` names the earliest block instead. The chain

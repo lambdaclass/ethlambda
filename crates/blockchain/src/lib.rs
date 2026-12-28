@@ -146,14 +146,6 @@ pub use sync_status::SyncStatusController;
 /// See: leanSpec PR #682.
 pub const GOSSIP_DISPARITY_INTERVALS: u64 = 1;
 
-/// How long before a grown custody set is required of a block, in epochs.
-///
-/// The p2p layer joins the new columns' subnets and looks for peers that
-/// custody them at once, but both take time, and a block missing a required
-/// column is held out of fork choice: requiring them at once would leave the
-/// attached validators voting on an old head.
-const CUSTODY_GROWTH_LEAD_EPOCHS: u64 = 1;
-
 /// How far ahead of the wall clock a beacon block may sit and still be held
 /// for its slot rather than rejected.
 ///
@@ -4684,8 +4676,12 @@ impl BlockChainServer {
         }
     }
 
-    /// Hold a larger custody set, from [`CUSTODY_GROWTH_LEAD_EPOCHS`] ahead on
-    /// (see [`P2PToBlockChain::grow_custody`](ethlambda_network_api::P2PToBlockChain::grow_custody)).
+    /// Hold a larger custody set, from the next slot on (see
+    /// [`P2PToBlockChain::grow_custody`](ethlambda_network_api::P2PToBlockChain::grow_custody)).
+    ///
+    /// The next slot and not this one, whose columns are already on their way
+    /// over subnets this node has not joined. A block the new meshes are too
+    /// late for is held, and its missing columns are asked for by root.
     ///
     /// Blocks below that slot, held ones included, stay subject to the old
     /// set: their other columns were gossiped before this node listened, and
@@ -4708,9 +4704,8 @@ impl BlockChainServer {
                 return;
             }
         };
-        let lead = CUSTODY_GROWTH_LEAD_EPOCHS * preset::slots_per_epoch();
         // A stored block was imported on the old set, whatever the clock says.
-        let since_slot = (self.wall_clock_slot() + lead).max(highest_stored + 1);
+        let since_slot = self.wall_clock_slot().max(highest_stored) + 1;
         self.store.set_custody_record(CustodyRecord {
             group_count: custody.group_count,
             since_slot,
@@ -6829,12 +6824,12 @@ mod tests {
         ));
     }
 
-    /// A grown set is required an epoch ahead, and past every stored block. A
+    /// A grown set is required from the next slot, and past every stored block. A
     /// block below that slot still needs the old set alone. The data directory
     /// and the Beacon API's copy say the same, the p2p layer is told once, and
     /// a set no larger changes nothing.
     #[test]
-    fn a_grown_custody_set_is_required_from_an_epoch_ahead() {
+    fn a_grown_custody_set_is_required_from_the_next_slot() {
         let store = beacon_store_fulu_at_genesis(unix_now_ms() / 1000, 0);
         let (mut server, p2p) = beacon_server_recording(store.clone());
         server.custody = CUSTODY.to_vec().into();
@@ -6852,8 +6847,7 @@ mod tests {
         };
         let since_slot = *since_slot;
         assert_eq!(*custody, grown);
-        let lead = preset::slots_per_epoch();
-        assert!((before + lead..=after + lead).contains(&since_slot));
+        assert!((before + 1..=after + 1).contains(&since_slot));
         let record = store.custody_record().expect("recorded");
         assert_eq!((record.group_count, record.since_slot), (3, since_slot));
         assert_eq!(server.custody_controller.get(), server.custody);

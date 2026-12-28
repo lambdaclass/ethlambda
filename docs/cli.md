@@ -179,7 +179,7 @@ A running node follows the requirement up without a restart. `MetaData`'s
 `custody_group_count` rises under a new sequence number, and the ENR's `cgc`
 with it. At the default the node already holds the 8 groups one attached
 validator requires. Past those it joins the new columns' subnets at once, needs
-them of blocks from an epoch later, and
+them of blocks from the next slot, and
 [backfills](./beacon_wire.md#growing-the-custody-set) the older ones. Bandwidth
 and storage grow in proportion: 4,096 ETH attached makes the node a supernode.
 
