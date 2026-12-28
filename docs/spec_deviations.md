@@ -1353,6 +1353,22 @@ signature, whichever way the node answered. Three departures:
   invent one. The other two follow this node's own `validators` routes and
   Lighthouse's range.
 
+## Slashings seen before Izar do not hide Izar's
+
+- **The specification:** `validate_proposer_slashing_gossip` and
+  `validate_attester_slashing_gossip` read `seen.proposer_slashing_indices` and
+  `seen.attester_slashing_indices` in every fork, Izar's included (`v1.7.3`),
+  and nothing in its text empties them at the upgrade.
+- **ethlambda:** leanXMSS slashings have seen records of their own, in gossip
+  (`SeenOperations`), the operation pool and the Beacon API's submission ledger.
+- **Why:** an Izar block cannot carry a BLS slashing. With one set, a BLS
+  slashing seen before the upgrade and never included would have every later
+  leanXMSS slashing of that validator IGNOREd until the node restarts, so the
+  validator could go unslashed.
+- **Effect on peers:** at most one more slashing per validator and kind is
+  relayed, one that a peer following the specification to the letter IGNOREs,
+  which carries no penalty.
+
 ## Fast confirmation at the PQ upgrade: a checkpoint that cannot cross it confirms nothing
 
 Once a node runs PQ's fork choice, `get_checkpoint_state` reads a checkpoint

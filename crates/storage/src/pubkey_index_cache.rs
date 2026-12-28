@@ -18,7 +18,9 @@
 //!
 //! The table is process-wide, so it is fed by whichever state asked first. The
 //! registry is append-only along one chain, so a pubkey's index never changes
-//! there; across forks an unfinalized index may differ between branches, and
+//! there, but the PQ upgrade replaces the key at every index: positions are
+//! ingested once per [`KeyForm`], and a BLS key's entry stays beside its
+//! successor's for the branches and past states that still hold it. Across forks an unfinalized index may differ between branches, and
 //! two keys can share a [`PubkeyIndexCache::key_of`] prefix. Both only ever
 //! make a candidate wrong, never make a right one disappear, so the caller
 //! checks every candidate against its own state and falls back to a scan when
@@ -55,6 +57,16 @@ use ethlambda_types::beacon::primitives::BlsPubkey;
 /// entry) stays a rounding error next to the base.
 const TAIL_MERGE_THRESHOLD: usize = 8192;
 
+/// Which keys a registry holds: every validator's BLS key, or, from the PQ
+/// upgrade, the 48-byte form of every validator's XMSS key. The upgrade swaps
+/// one for the other without changing the registry's length, so how much of
+/// it is ingested is counted for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyForm {
+    Bls,
+    Xmss,
+}
+
 /// Pubkey-prefix to validator-index table. See the module documentation.
 ///
 /// Internally synchronized, so every method takes `&self`. Nothing slow runs
@@ -77,9 +89,9 @@ struct Inner {
     /// registry positions, and indices a fallback scan found. Ordered, so a
     /// key's entries are one range and a merge needs no sort.
     tail: BTreeSet<(u64, u32)>,
-    /// How many registry positions have been ingested: positions
-    /// `0..covered_len` of some chain's registry, in order.
-    covered_len: usize,
+    /// How many registry positions have been ingested, by [`KeyForm`]:
+    /// positions `0..covered_len` of some chain's registry, in order.
+    covered_len: [usize; 2],
 }
 
 impl PubkeyIndexCache {
@@ -106,9 +118,9 @@ impl PubkeyIndexCache {
         u64::from_be_bytes(prefix)
     }
 
-    /// How many registry positions have been ingested.
-    pub fn covered_len(&self) -> usize {
-        self.inner.read().unwrap().covered_len
+    /// How many positions of a registry of `form` keys have been ingested.
+    pub fn covered_len(&self, form: KeyForm) -> usize {
+        self.inner.read().unwrap().covered_len[form as usize]
     }
 
     /// The indices recorded under `pubkey`'s key: usually one, empty for a
@@ -157,7 +169,8 @@ impl PubkeyIndexCache {
     }
 
     /// Records the pubkeys of registry positions `start..start + keys.len()`,
-    /// where `keys` are [`Self::key_of`] values in position order.
+    /// where `keys` are [`Self::key_of`] values in position order, of a
+    /// registry of `form` keys.
     ///
     /// Positions already covered are skipped, so two callers that both saw the
     /// table short and both scanned the same tail do not double-insert. A
@@ -168,7 +181,7 @@ impl PubkeyIndexCache {
     /// A position whose index does not fit the table's `u32` is counted as
     /// covered but not stored: such a lookup finds no candidate and takes the
     /// caller's scan, which is correct and unreachable in practice.
-    pub fn extend(&self, start: usize, keys: &[u64]) -> bool {
+    pub fn extend(&self, form: KeyForm, start: usize, keys: &[u64]) -> bool {
         // Every position follows from `start`, so the batch is built, and a
         // bulk one sorted, before the lock is taken: the first ingest of a
         // whole registry sorts millions of entries, which no reader should
@@ -190,7 +203,7 @@ impl PubkeyIndexCache {
         }
 
         let mut inner = self.inner.write().unwrap();
-        let covered = inner.covered_len;
+        let covered = inner.covered_len[form as usize];
         if start > covered {
             return false;
         }
@@ -208,7 +221,7 @@ impl PubkeyIndexCache {
             inner.tail.extend(batch);
             inner.merge_tail_if_full();
         }
-        inner.covered_len = end;
+        inner.covered_len[form as usize] = end;
         true
     }
 
@@ -360,11 +373,26 @@ mod tests {
         inner.keys.capacity() * size_of::<u64>() + inner.indices.capacity() * size_of::<u32>()
     }
 
+    /// The PQ upgrade swaps every key and leaves the registry's length alone:
+    /// its keys are ingested although the BLS ones cover every position, and
+    /// both answer.
+    #[test]
+    fn a_registry_of_the_other_key_form_is_ingested_from_its_start() {
+        let cache = PubkeyIndexCache::default();
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..5)));
+        assert_eq!(cache.covered_len(KeyForm::Xmss), 0);
+        assert!(cache.extend(KeyForm::Xmss, 0, &keys(10..15)));
+        assert_eq!(cache.covered_len(KeyForm::Xmss), 5);
+        assert_eq!(cache.covered_len(KeyForm::Bls), 5);
+        assert_eq!(cache.candidates(&pubkey(12)), vec![2]);
+        assert_eq!(cache.candidates(&pubkey(2)), vec![2]);
+    }
+
     #[test]
     fn a_small_extend_is_served_from_the_tail() {
         let cache = PubkeyIndexCache::default();
-        assert!(cache.extend(0, &keys(10..20)));
-        assert_eq!(cache.covered_len(), 10);
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(10..20)));
+        assert_eq!(cache.covered_len(KeyForm::Bls), 10);
         assert_eq!(cache.candidates(&pubkey(13)), vec![3]);
         assert!(cache.candidates(&pubkey(99)).is_empty());
     }
@@ -373,9 +401,9 @@ mod tests {
     fn a_bulk_extend_and_a_later_tail_both_resolve() {
         let cache = PubkeyIndexCache::default();
         let bulk = TAIL_MERGE_THRESHOLD as u64 * 2;
-        assert!(cache.extend(0, &keys(1..bulk + 1)));
-        assert!(cache.extend(bulk as usize, &keys(bulk + 1..bulk + 4)));
-        assert_eq!(cache.covered_len(), bulk as usize + 3);
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(1..bulk + 1)));
+        assert!(cache.extend(KeyForm::Bls, bulk as usize, &keys(bulk + 1..bulk + 4)));
+        assert_eq!(cache.covered_len(KeyForm::Bls), bulk as usize + 3);
         assert_eq!(cache.candidates(&pubkey(1)), vec![0]);
         assert_eq!(cache.candidates(&pubkey(bulk)), vec![bulk - 1]);
         assert_eq!(cache.candidates(&pubkey(bulk + 2)), vec![bulk + 1]);
@@ -385,9 +413,9 @@ mod tests {
     fn a_tail_reaching_the_threshold_merges_into_the_base() {
         let cache = PubkeyIndexCache::default();
         let step = TAIL_MERGE_THRESHOLD as u64 - 1;
-        assert!(cache.extend(0, &keys(0..step)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..step)));
         assert_eq!(cache.inner.read().unwrap().keys.len(), 0);
-        assert!(cache.extend(step as usize, &keys(step..step + 5)));
+        assert!(cache.extend(KeyForm::Bls, step as usize, &keys(step..step + 5)));
         {
             let inner = cache.inner.read().unwrap();
             assert_eq!(inner.keys.len(), step as usize + 5);
@@ -400,23 +428,23 @@ mod tests {
     #[test]
     fn already_covered_positions_are_skipped_and_gaps_refused() {
         let cache = PubkeyIndexCache::default();
-        assert!(cache.extend(0, &keys(0..5)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..5)));
         // A second caller that scanned the same tail.
-        assert!(cache.extend(3, &keys(3..8)));
-        assert_eq!(cache.covered_len(), 8);
+        assert!(cache.extend(KeyForm::Bls, 3, &keys(3..8)));
+        assert_eq!(cache.covered_len(KeyForm::Bls), 8);
         assert_eq!(cache.candidates(&pubkey(4)), vec![4]);
-        assert!(!cache.extend(20, &keys(20..22)));
-        assert_eq!(cache.covered_len(), 8);
+        assert!(!cache.extend(KeyForm::Bls, 20, &keys(20..22)));
+        assert_eq!(cache.covered_len(KeyForm::Bls), 8);
     }
 
     #[test]
     fn a_racing_bulk_extend_skips_what_was_ingested_first() {
         let cache = PubkeyIndexCache::default();
         let bulk = TAIL_MERGE_THRESHOLD as u64 * 2;
-        assert!(cache.extend(0, &keys(0..10)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..10)));
         // A caller that read `covered_len == 0` and scanned the whole registry.
-        assert!(cache.extend(0, &keys(0..bulk)));
-        assert_eq!(cache.covered_len(), bulk as usize);
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..bulk)));
+        assert_eq!(cache.covered_len(KeyForm::Bls), bulk as usize);
         assert_eq!(cache.candidates(&pubkey(4)), vec![4]);
         assert_eq!(cache.candidates(&pubkey(bulk - 1)), vec![bulk - 1]);
     }
@@ -427,7 +455,7 @@ mod tests {
         let bulk = TAIL_MERGE_THRESHOLD as u64;
         let mut all = keys(100..100 + bulk);
         all[7] = all[2];
-        assert!(cache.extend(0, &all));
+        assert!(cache.extend(KeyForm::Bls, 0, &all));
         assert_eq!(cache.candidates(&pubkey(102)), vec![2, 7]);
     }
 
@@ -436,17 +464,17 @@ mod tests {
         let cache = PubkeyIndexCache::default();
         let mut few = keys(100..110);
         few[7] = few[2];
-        assert!(cache.extend(0, &few));
+        assert!(cache.extend(KeyForm::Bls, 0, &few));
         assert_eq!(cache.candidates(&pubkey(102)), vec![2, 7]);
     }
 
     #[test]
     fn an_inserted_index_becomes_a_candidate_without_covering_a_position() {
         let cache = PubkeyIndexCache::default();
-        assert!(cache.extend(0, &keys(0..5)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..5)));
         // A scan elsewhere found pubkey 3 at index 9 (another fork's layout).
         cache.insert(&pubkey(3), 9);
-        assert_eq!(cache.covered_len(), 5);
+        assert_eq!(cache.covered_len(KeyForm::Bls), 5);
         assert_eq!(cache.candidates(&pubkey(3)), vec![3, 9]);
         // Recording it again, or recording what the base holds, adds nothing.
         cache.insert(&pubkey(3), 9);
@@ -458,7 +486,7 @@ mod tests {
     fn an_insert_matching_the_base_is_not_duplicated() {
         let cache = PubkeyIndexCache::default();
         let bulk = TAIL_MERGE_THRESHOLD as u64;
-        assert!(cache.extend(0, &keys(0..bulk)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..bulk)));
         cache.insert(&pubkey(5), 5);
         assert!(cache.inner.read().unwrap().tail.is_empty());
         assert_eq!(cache.candidates(&pubkey(5)), vec![5]);
@@ -473,10 +501,10 @@ mod tests {
         let bulk = TAIL_MERGE_THRESHOLD as u64;
         let mut all = keys(0..bulk);
         all[9] = all[4];
-        assert!(cache.extend(0, &all));
+        assert!(cache.extend(KeyForm::Bls, 0, &all));
         // A tail entry under a key the base holds, and one in the tail alone.
         cache.insert(&pubkey(4), bulk + 7);
-        assert!(cache.extend(bulk as usize, &keys(bulk..bulk + 3)));
+        assert!(cache.extend(KeyForm::Bls, bulk as usize, &keys(bulk..bulk + 3)));
 
         let predicates: [&dyn Fn(u64) -> bool; 4] = [
             &|_| true,
@@ -518,7 +546,7 @@ mod tests {
     #[test]
     fn one_reader_answers_a_batch_as_single_lookups_do() {
         let cache = PubkeyIndexCache::default();
-        assert!(cache.extend(0, &keys(100..140)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(100..140)));
         let seeds: Vec<u64> = (90..150).collect();
         let batched: Vec<Option<u64>> = cache.with_reader(|reader| {
             seeds
@@ -538,7 +566,7 @@ mod tests {
     fn the_base_costs_twelve_bytes_an_entry() {
         let cache = PubkeyIndexCache::default();
         let count = TAIL_MERGE_THRESHOLD as u64 * 4;
-        assert!(cache.extend(0, &keys(0..count)));
+        assert!(cache.extend(KeyForm::Bls, 0, &keys(0..count)));
         assert_eq!(base_bytes(&cache), count as usize * 12);
     }
 
@@ -559,7 +587,7 @@ mod tests {
             .collect();
         let cache = PubkeyIndexCache::default();
         let started = std::time::Instant::now();
-        cache.extend(0, &keys);
+        cache.extend(KeyForm::Bls, 0, &keys);
         let ingest = started.elapsed();
         let started = std::time::Instant::now();
         let hits = (0..COUNT as usize)

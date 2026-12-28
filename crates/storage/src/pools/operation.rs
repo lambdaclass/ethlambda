@@ -18,6 +18,7 @@ use ethlambda_types::{
             pq,
             shared::{ProposerSlashing, SignedVoluntaryExit, Validator},
         },
+        fork::ForkName,
         operation::BeaconOperation,
         primitives::{Epoch, Root, ValidatorIndex, XmssSignature},
         signing::compute_epoch_at_slot,
@@ -52,6 +53,10 @@ pub struct OperationPool {
     /// every one it publishes, so this is what both have seen. One entry per
     /// validator at most, so the registry bounds it.
     attester_slashed: HashSet<ValidatorIndex>,
+    /// `attester_slashed` for PQ's attester slashings. Apart, because a BLS
+    /// slashing no PQ block can include must not refuse the leanXMSS evidence
+    /// against the same validator.
+    pq_attester_slashed: HashSet<ValidatorIndex>,
     /// PQ's, signed with leanXMSS. Kept apart from the BLS ones, which no PQ
     /// block can carry, as no earlier block can carry these.
     pq_proposer_slashings: BTreeMap<ValidatorIndex, pq::ProposerSlashing>,
@@ -137,6 +142,7 @@ impl OperationPool {
             pq_proposer_slashings: BTreeMap::new(),
             pq_attester_slashings: BTreeMap::new(),
             attester_slashed: HashSet::new(),
+            pq_attester_slashed: HashSet::new(),
             attester_slashing_bytes: 0,
             attester_slashing_budget: budget,
         }
@@ -212,7 +218,7 @@ impl OperationPool {
                     .contains_key(&op.hash_tree_root())
                     && pq_slashed_indices(op)
                         .iter()
-                        .all(|index| self.attester_slashed.contains(index))
+                        .all(|index| self.pq_attester_slashed.contains(index))
             }
         }
     }
@@ -273,7 +279,8 @@ impl OperationPool {
     /// validators it slashes are recorded as seen either way, as in
     /// [`Self::insert_attester_slashing`].
     pub fn insert_pq_attester_slashing(&mut self, slashing: pq::AttesterSlashing) -> bool {
-        self.attester_slashed.extend(pq_slashed_indices(&slashing));
+        self.pq_attester_slashed
+            .extend(pq_slashed_indices(&slashing));
         let key = slashing.hash_tree_root();
         if self.pq_attester_slashings.contains_key(&key) {
             return false;
@@ -377,7 +384,14 @@ impl OperationPool {
     /// `BLS_WITHDRAWAL_PREFIX`. Slashable is the specification's
     /// `is_slashable_validator` at the state's current epoch. An index the
     /// state does not know is treated as pointless.
+    ///
+    /// Once the PQ upgrade is final, every BLS-signed operation goes too: no
+    /// PQ block can carry one. Not before, since a reorg to a branch still
+    /// short of the upgrade could include them.
     pub fn prune(&mut self, state: &BeaconState) {
+        if pq_upgrade_is_final(state) {
+            self.drop_bls_operations();
+        }
         let epoch = compute_epoch_at_slot(state.slot());
         let slashable = |index: ValidatorIndex| {
             state
@@ -423,6 +437,28 @@ impl OperationPool {
         });
         self.attester_slashing_bytes = self.attester_slashing_bytes.saturating_sub(freed);
     }
+
+    /// Drops every held operation signed with BLS, giving the attester
+    /// slashings' bytes back to the budget they share with PQ's. What
+    /// `attester_slashed` recorded stays.
+    fn drop_bls_operations(&mut self) {
+        self.proposer_slashings.clear();
+        self.voluntary_exits.clear();
+        self.bls_to_execution_changes.clear();
+        let freed: usize = self
+            .attester_slashings
+            .values()
+            .map(attester_slashing_bytes)
+            .sum();
+        self.attester_slashings.clear();
+        self.attester_slashing_bytes = self.attester_slashing_bytes.saturating_sub(freed);
+    }
+}
+
+/// Whether `state` is a PQ state whose finalized checkpoint is at or past the
+/// upgrade epoch, so every block still to come on its chain is a PQ one.
+fn pq_upgrade_is_final(state: &BeaconState) -> bool {
+    state.fork_name() == ForkName::Pq && state.finalized_checkpoint().epoch >= state.fork().epoch
 }
 
 /// Whether `first` and `second` share an index `slashable` accepts: whether

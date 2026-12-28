@@ -497,7 +497,10 @@ active-balance table but the store's pubkey table, since a fresh one would
 ingest the whole registry; a caller with no store holds an
 `stf::OwnedBlockCaches`. Every pubkey-table answer is verified against the
 asking state, and an index found by a fallback scan is recorded, so a key the
-table cannot confirm costs one scan rather than one per block.
+table cannot confirm costs one scan rather than one per block. The PQ upgrade
+replaces every key without changing the registry's length, so the table counts
+what it has ingested per `KeyForm` and takes in the XMSS keys on the first
+lookup against a PQ state.
 
 The proposer lookup had the same shape as `get_total_active_balance` before its
 cache. Before fulu, `get_beacon_proposer_index` scans the whole registry to

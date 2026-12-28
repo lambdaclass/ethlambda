@@ -233,6 +233,8 @@ enum OperationKey {
     ProposerSlashing(ValidatorIndex),
     AttesterSlashed(ValidatorIndex),
     BlsToExecutionChange(ValidatorIndex),
+    PqProposerSlashing(ValidatorIndex),
+    PqAttesterSlashed(ValidatorIndex),
 }
 
 /// The keys `operation` would be the first for, given what `seen` recorded:
@@ -243,10 +245,10 @@ fn new_operation_keys(seen: &SeenOperations, operation: &BeaconOperation) -> Vec
         BeaconOperation::ProposerSlashing(_) => OperationKey::ProposerSlashing,
         BeaconOperation::AttesterSlashing(_) => OperationKey::AttesterSlashed,
         BeaconOperation::BlsToExecutionChange(_) => OperationKey::BlsToExecutionChange,
-        // PQ's slashings name validators of the same registry: one key each,
-        // whichever fork's container carried the evidence.
-        BeaconOperation::PqProposerSlashing(_) => OperationKey::ProposerSlashing,
-        BeaconOperation::PqAttesterSlashing(_) => OperationKey::AttesterSlashed,
+        // Keys of their own, as in `SeenOperations`: a BLS slashing no PQ
+        // block can include must not refuse the leanXMSS one.
+        BeaconOperation::PqProposerSlashing(_) => OperationKey::PqProposerSlashing,
+        BeaconOperation::PqAttesterSlashing(_) => OperationKey::PqAttesterSlashed,
     };
     seen.new_indices(operation).into_iter().map(key).collect()
 }

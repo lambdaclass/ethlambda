@@ -1814,7 +1814,11 @@ mod tests {
             let state = with_signing_validators_at(ForkName::Fulu, COUNT);
             let (store, _root) = beacon_store_at(state.clone());
             let cache = store.pubkey_index_cache();
-            assert_eq!(cache.covered_len(), 0, "the cache starts empty");
+            assert_eq!(
+                cache.covered_len(ethlambda_storage::KeyForm::Bls),
+                0,
+                "the cache starts empty"
+            );
             let mut other_fork = state.clone();
             let foreign = BlsPubkey([0xCD; 48]);
             other_fork.validator_mut(4).unwrap().pubkey = foreign;
@@ -1866,12 +1870,12 @@ mod tests {
             let cache = store.pubkey_index_cache();
             let own = state.validator(4).unwrap().pubkey;
             assert_eq!(cache.verified_index(&state, &own), None, "not placed");
-            let covered = cache.covered_len();
+            let covered = cache.covered_len(ethlambda_storage::KeyForm::Bls);
 
             let found = selected_indices(&store, &state, &[ValidatorId::Pubkey(own)]);
             assert_eq!(found, BTreeSet::from([4]));
             assert_eq!(cache.verified_index(&state, &own), Some(4), "kept");
-            assert_eq!(cache.covered_len(), covered);
+            assert_eq!(cache.covered_len(ethlambda_storage::KeyForm::Bls), covered);
 
             let unknown = BlsPubkey([0xEE; 48]);
             assert!(selected_indices(&store, &state, &[ValidatorId::Pubkey(unknown)]).is_empty());

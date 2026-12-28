@@ -860,7 +860,8 @@ the chain actor writes, so no request waits on the actor.
   BLS changes (one per validator), first one wins. Entries come from the four
   `pool/*` POST routes and from gossip P2P accepts, so each has passed the
   topic's gossip rules; the pool never checks a signature. Entries the head
-  state has made pointless are pruned.
+  state has made pointless are pruned, and once Izar's upgrade is finalized so is
+  everything signed with BLS, which no Izar block can carry.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's

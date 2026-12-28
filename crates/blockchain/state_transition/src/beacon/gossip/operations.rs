@@ -124,12 +124,20 @@ fn on_attester_slashing_pool(check: impl FnOnce() -> Verdict + Send) -> Verdict 
 /// needs a validator to really exit, be slashed or change credentials, so the
 /// sets stay small and are bounded by the registry, and they must outlive the
 /// pool so an included operation re-gossiped later is ignored, not rejected.
+///
+/// PQ's slashings have records of their own. No PQ block can carry a BLS
+/// slashing, so one seen before the upgrade and never included would
+/// otherwise have the leanXMSS evidence against the same validator ignored
+/// for as long as the process runs. The specification names one set per topic
+/// for every fork; see `docs/spec_deviations.md`.
 #[derive(Debug, Default)]
 pub struct SeenOperations {
     voluntary_exits: HashSet<ValidatorIndex>,
     proposer_slashings: HashSet<ValidatorIndex>,
     attester_slashed: HashSet<ValidatorIndex>,
     bls_to_execution_changes: HashSet<ValidatorIndex>,
+    pq_proposer_slashings: HashSet<ValidatorIndex>,
+    pq_attester_slashed: HashSet<ValidatorIndex>,
 }
 
 /// The indices both of an attester slashing's attestations name: the
@@ -205,12 +213,12 @@ impl SeenOperations {
                 change.message.validator_index,
             ),
             BeaconOperation::PqProposerSlashing(slashing) => unless_in(
-                &self.proposer_slashings,
+                &self.pq_proposer_slashings,
                 slashing.signed_header_1.message.proposer_index,
             ),
             BeaconOperation::PqAttesterSlashing(slashing) => pq_slashed_indices(slashing)
                 .into_iter()
-                .filter(|index| !self.attester_slashed.contains(index))
+                .filter(|index| !self.pq_attester_slashed.contains(index))
                 .collect(),
         }
     }
@@ -231,11 +239,11 @@ impl SeenOperations {
                 .bls_to_execution_changes
                 .contains(&change.message.validator_index),
             BeaconOperation::PqProposerSlashing(slashing) => !self
-                .proposer_slashings
+                .pq_proposer_slashings
                 .contains(&slashing.signed_header_1.message.proposer_index),
             BeaconOperation::PqAttesterSlashing(slashing) => pq_slashed_indices(slashing)
                 .iter()
-                .any(|index| !self.attester_slashed.contains(index)),
+                .any(|index| !self.pq_attester_slashed.contains(index)),
         }
     }
 
@@ -264,12 +272,12 @@ impl SeenOperations {
                 .bls_to_execution_changes
                 .insert(change.message.validator_index),
             BeaconOperation::PqProposerSlashing(slashing) => self
-                .proposer_slashings
+                .pq_proposer_slashings
                 .insert(slashing.signed_header_1.message.proposer_index),
             BeaconOperation::PqAttesterSlashing(slashing) => {
                 let mut any_new = false;
                 for index in pq_slashed_indices(slashing) {
-                    any_new |= self.attester_slashed.insert(index);
+                    any_new |= self.pq_attester_slashed.insert(index);
                 }
                 any_new
             }
@@ -724,14 +732,14 @@ pub fn validate(
 mod tests {
     use std::sync::Arc;
 
-    use ethlambda_storage::CacheKey;
+    use ethlambda_storage::{CacheKey, pools::OperationPool};
     use ethlambda_types::beacon::containers::{capella, electra, shared};
 
     use super::*;
     use crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY as DISPARITY;
     use crate::beacon::containers::SignedBeaconBlock;
     use crate::beacon::gossip::test_support::{fulu_parent, slot_start_ms, store};
-    use crate::beacon::helpers::test_state::sign_for;
+    use crate::beacon::helpers::test_state::{sign_for, with_validators_at};
     use crate::beacon::primitives::{BlsSignature, Root};
 
     fn exit_for(validator_index: ValidatorIndex) -> BeaconOperation {
@@ -754,6 +762,18 @@ mod tests {
             attestation_1: indexed(first),
             attestation_2: indexed(second),
         })
+    }
+
+    fn pq_slashing_over(indices: &[u64]) -> BeaconOperation {
+        let indexed = || pq::IndexedAttestation {
+            attesting_indices: indices.to_vec().try_into().unwrap(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        BeaconOperation::PqAttesterSlashing(Box::new(pq::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        }))
     }
 
     /// A store whose head is a block with `state` as its post-state.
@@ -912,6 +932,74 @@ mod tests {
         assert_eq!(seen.new_indices(&exit_for(3)), vec![3]);
         assert!(seen.record(&exit_for(3)));
         assert!(seen.new_indices(&exit_for(3)).is_empty());
+    }
+
+    /// BLS evidence seen before the PQ upgrade, which no PQ block can include,
+    /// leaves the leanXMSS evidence against the same validator new; each
+    /// scheme's own second slashing is still a repeat.
+    #[test]
+    fn a_bls_slashing_does_not_hide_the_pq_one_of_the_same_validator() {
+        let pairs = [
+            (
+                BeaconOperation::ProposerSlashing(Default::default()),
+                BeaconOperation::PqProposerSlashing(Default::default()),
+                vec![0],
+            ),
+            (
+                slashing_over(&[1, 2], &[1, 2]),
+                pq_slashing_over(&[1, 2]),
+                vec![1, 2],
+            ),
+        ];
+        for (bls, pq, indices) in pairs {
+            let mut seen = SeenOperations::default();
+            assert!(seen.record(&bls));
+            assert!(!seen.is_new(&bls));
+            assert!(seen.is_new(&pq));
+            assert_eq!(seen.new_indices(&pq), indices);
+            assert!(seen.record(&pq));
+            assert!(!seen.is_new(&pq));
+            assert!(seen.new_indices(&pq).is_empty());
+            assert!(!seen.record(&pq));
+        }
+    }
+
+    /// The pool keeps BLS operations over a PQ head until the upgrade is
+    /// final, since a reorg could still need them, then drops them all and
+    /// frees their share of the attester slashings' budget. PQ's stay, and
+    /// BLS evidence never refuses PQ's.
+    #[test]
+    fn the_pool_drops_bls_operations_once_the_pq_upgrade_is_final() {
+        let mut state = with_validators_at(ForkName::Pq, 8);
+        let upgrade = get_current_epoch(&state);
+        state.fork_mut().epoch = upgrade;
+        let pq_slashing = BeaconOperation::PqProposerSlashing(Default::default());
+        let bls = [
+            exit_for(3),
+            BeaconOperation::ProposerSlashing(Default::default()),
+            slashing_over(&[1, 2], &[1, 2]),
+        ];
+        // Room for the one attester slashing and nothing after it.
+        let budget = size_of::<electra::AttesterSlashing>() + 4 * size_of::<ValidatorIndex>();
+        let mut pool = OperationPool::with_attester_slashing_budget(budget);
+        let another = slashing_over(&[5, 6], &[5, 6]);
+        for operation in bls.iter().chain([&pq_slashing]) {
+            assert!(!pool.conflicts_with(operation));
+            assert!(pool.insert(operation.clone()));
+        }
+
+        assert!(!pool.conflicts_with(&pq_slashing_over(&[1, 2])));
+
+        state.finalized_checkpoint_mut().epoch = upgrade - 1;
+        pool.prune(&state);
+        assert!(bls.iter().all(|operation| pool.contains(operation)));
+        assert!(!pool.has_budget_for(&another));
+
+        state.finalized_checkpoint_mut().epoch = upgrade;
+        pool.prune(&state);
+        assert!(!bls.iter().any(|operation| pool.contains(operation)));
+        assert!(pool.has_budget_for(&another));
+        assert!(pool.contains(&pq_slashing));
     }
 
     /// A store fulu from genesis, with attester slashings disabled from epoch
