@@ -10,7 +10,8 @@
 use std::collections::BTreeMap;
 
 use ethlambda_ssz_tree::{
-    List, ListOf, ProgressiveList as TreeProgressiveList, SparseMap, VectorOf,
+    FlatList, List, ListOf, ProgressiveFlatList, ProgressiveList as TreeProgressiveList, SparseMap,
+    VectorOf,
 };
 use libssz_derive::{HashTreeRoot, SszDecode, SszEncode};
 use libssz_types::{SszBitvector, SszVector};
@@ -109,22 +110,16 @@ pub type DepositProof = SszVector<Bytes32, { constants::DEPOSIT_CONTRACT_TREE_DE
 /// [`Validators`]. Altair uses this in place of phase0's accumulated
 /// attestations.
 ///
-/// Tree-backed: the state root otherwise re-merkleized both multi-megabyte
-/// lists from scratch on every block, while a block flips flags for a few
-/// thousand validators at most. With the tree, only the leaves holding those
-/// validators are rehashed; a flag is one byte, so 32 share a chunk and a
-/// block's writes dirty far fewer leaves than it has attesters.
-///
-/// Writes are buffered in a [`SparseMap`]. A block credits a thirty-second
-/// of the active validators at scattered positions, a few tens of thousands
-/// of writes into millions of flags: a hash table holds exactly those, where
-/// a dense `VecMap` allocates, fills and scans a slot for every validator, and
-/// a `BTreeMap`'s ordered inserts cost several times what the hashing they
-/// feed does. The pass that writes nearly every entry, the epoch rotation,
-/// does not buffer: it replaces the list with a freshly built one (see
-/// `process_participation_flag_updates`).
-pub type EpochParticipation =
-    List<ParticipationFlags, { preset::VALIDATOR_REGISTRY_LIMIT }, SparseMap<ParticipationFlags>>;
+/// A [`FlatList`], not a tree of nodes like the lists around it: a block credits
+/// a thirty-second of the active validators at scattered positions, tens of
+/// thousands of writes that land in nearly every page of the list. A tree pays
+/// for buffering and sorting them, rebuilds nearly every leaf and rehashes each
+/// one whole; the flat list writes in place and rehashes only the paths of the
+/// chunks written, 32 flags each. What it gives up is sharing between versions,
+/// which those writes leave little of anyway: each version a block wrote holds
+/// its own flags and their hashes, about twice the registry's length in bytes.
+/// The previous epoch's list, which few blocks write much of, stays shared.
+pub type EpochParticipation = FlatList<ParticipationFlags, { preset::VALIDATOR_REGISTRY_LIMIT }>;
 
 /// Per-validator inactivity scores, positionally parallel to [`Validators`]
 /// (altair and later).
@@ -155,9 +150,8 @@ pub type ProgressiveValidators = TreeProgressiveList<Validator, BTreeMap<usize, 
 pub type ProgressiveBalances = TreeProgressiveList<Gwei, SparseMap<Gwei>>;
 
 /// The gloas participation flags, positionally parallel to
-/// [`ProgressiveValidators`]. Tree-backed and buffered like [`EpochParticipation`].
-pub type ProgressiveEpochParticipation =
-    TreeProgressiveList<ParticipationFlags, SparseMap<ParticipationFlags>>;
+/// [`ProgressiveValidators`]. Kept flat like [`EpochParticipation`].
+pub type ProgressiveEpochParticipation = ProgressiveFlatList<ParticipationFlags>;
 
 /// The gloas inactivity scores, positionally parallel to
 /// [`ProgressiveValidators`]. Tree-backed and buffered like [`InactivityScores`],
@@ -635,12 +629,12 @@ mod tests {
 
         for len in LENGTHS {
             let flat = Flat::try_from(vec![0; len]).unwrap();
-            let bounded = EpochParticipation::repeat(0, len).unwrap();
+            let bounded = EpochParticipation::zeros(len).unwrap();
             assert_eq!(bounded.hash_tree_root(), flat.hash_tree_root(), "len {len}");
             assert_eq!(bounded.to_ssz(), flat.to_ssz(), "len {len}");
 
             let flat = libssz_types::ProgressiveList::<ParticipationFlags>::from(vec![0; len]);
-            let progressive = ProgressiveEpochParticipation::repeat(0, len);
+            let progressive = ProgressiveEpochParticipation::zeros(len);
             assert_eq!(
                 progressive.hash_tree_root(),
                 flat.hash_tree_root(),
@@ -805,89 +799,9 @@ mod tests {
         println!("flat: {flat_time:?}, tree: {tree_time:?} ({TOUCHED} of {COUNT} entries written)");
     }
 
-    /// Run with `--ignored --nocapture`. Times the participation part of one
-    /// `process_attestation` at mainnet registry size: read the current flags
-    /// of ~75k ascending attesters, then write the new ones. "per-index" is
-    /// the first tree-backed version (a descent per `get`, then a `get_mut`
-    /// that copies the old value into the write buffer); the others swap in
-    /// the sorted reader and the blind `set`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn attestation_pass_bench() {
-        use crate::primitives::HashTreeRoot as _;
-        use std::time::Instant;
-
-        const COUNT: usize = 2_400_000;
-        const ATTESTERS: usize = COUNT / 32;
-        let mut state = 99u64;
-        let mut attesters: Vec<usize> = (0..ATTESTERS)
-            .map(|_| {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (state >> 33) as usize % COUNT
-            })
-            .collect();
-        attesters.sort_unstable();
-        attesters.dedup();
-
-        let fresh = || {
-            let mut list = EpochParticipation::try_from(flags(COUNT)).unwrap();
-            list.apply_updates();
-            let _ = list.hash_tree_root();
-            list
-        };
-
-        for (name, sorted_reads, blind_writes) in [
-            ("per-index get + get_mut", false, false),
-            ("per-index get + set", false, true),
-            ("sorted reader + get_mut", true, false),
-            ("sorted reader + set", true, true),
-        ] {
-            // Best of several runs: the first is cold.
-            let mut best = (std::time::Duration::MAX, std::time::Duration::MAX);
-            for _ in 0..5 {
-                let mut list = fresh();
-                let start = Instant::now();
-                let mut updates: Vec<(usize, ParticipationFlags)> = Vec::new();
-                if sorted_reads {
-                    let mut reader = list.sorted_reader();
-                    for &index in &attesters {
-                        let current = *reader.get(index).unwrap();
-                        updates.push((index, current));
-                    }
-                } else {
-                    for &index in &attesters {
-                        let current = *list.get(index).unwrap();
-                        updates.push((index, current));
-                    }
-                }
-                let read = start.elapsed();
-                let start = Instant::now();
-                for &(index, current) in &updates {
-                    if blind_writes {
-                        assert!(list.set(index, current | 0b100));
-                    } else {
-                        *list.get_mut(index).unwrap() |= 0b100;
-                    }
-                }
-                let write = start.elapsed();
-                best = (best.0.min(read), best.1.min(write));
-            }
-            println!(
-                "{name}: read {:?}, write {:?}, total {:?} ({} attesters)",
-                best.0,
-                best.1,
-                best.0 + best.1,
-                attesters.len()
-            );
-        }
-    }
-
     /// Run with `--ignored --nocapture`. Times the epoch rotation's new
     /// current-epoch participation list at mainnet registry size, then the
-    /// state root that follows: built from a zeroed `Vec` (what the rotation
-    /// did) against `List::repeat`.
+    /// state root that follows: built from a zeroed `Vec` against `zeros`.
     #[test]
     #[ignore = "benchmark"]
     fn participation_rotation_bench() {
@@ -904,17 +818,17 @@ mod tests {
             let hash_vec = start.elapsed();
 
             let start = Instant::now();
-            let repeated = EpochParticipation::repeat(0, COUNT).unwrap();
-            let build_repeat = start.elapsed();
+            let zeros = EpochParticipation::zeros(COUNT).unwrap();
+            let build_zeros = start.elapsed();
             let start = Instant::now();
-            let root_repeat = repeated.hash_tree_root();
-            let hash_repeat = start.elapsed();
+            let root_zeros = zeros.hash_tree_root();
+            let hash_zeros = start.elapsed();
 
-            assert_eq!(root_vec, root_repeat);
+            assert_eq!(root_vec, root_zeros);
             println!(
-                "vec: build {build_vec:?} + hash {hash_vec:?} = {:?}; repeat: build {build_repeat:?} + hash {hash_repeat:?} = {:?}",
+                "vec: build {build_vec:?} + hash {hash_vec:?} = {:?}; zeros: build {build_zeros:?} + hash {hash_zeros:?} = {:?}",
                 build_vec + hash_vec,
-                build_repeat + hash_repeat
+                build_zeros + hash_zeros
             );
         }
     }
