@@ -1,0 +1,15 @@
+# Planted bug: the payload is held to the state's slot, not its block's.
+# Invariant: SYNC-007
+# Expect: beacon::stf::gloas::tests::an_envelope_of_the_empty_slot_is_rejected
+diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+--- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
++++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+@@ -813,7 +813,7 @@ pub fn verify_execution_payload_envelope(
+ 
+     // Verify the execution payload is valid.
+     verify(
+-        payload.slot_number == block_slot,
++        payload.slot_number == state.slot(),
+         "verify_execution_payload_envelope: payload.slot_number == state.slot",
+     )?;
+     verify(
