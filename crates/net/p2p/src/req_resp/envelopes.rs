@@ -22,7 +22,7 @@ use super::handlers::{beacon_block_store_or_refuse, refuse, respond};
 use super::messages::ResponseCode;
 use super::{Response, ResponsePayload};
 use crate::P2PServer;
-use crate::beacon::encoding::fits_one_chunk;
+use crate::beacon::encoding::{fits_one_chunk, read_next_stored_envelope};
 use crate::beacon::messages::ExecutionPayloadEnvelopesByRangeRequest;
 use crate::beacon::protocols::MAX_REQUEST_PAYLOADS;
 
@@ -97,7 +97,9 @@ pub(crate) const ENVELOPE_RESPONSE_BYTE_BUDGET: usize = ENVELOPES_BY_RANGE_BYTE_
 /// envelopes themselves ([`ResponsePayload::ExecutionPayloadEnvelopes`]).
 #[derive(Debug, Clone)]
 pub struct EnvelopeAnswer<I> {
-    envelopes: I,
+    /// The envelopes still to read. `None` once there are no more, or when a
+    /// read panicked.
+    unread: Option<Unread<I>>,
     /// Completes blinded envelopes; `None` without an execution client, and
     /// once it has failed to answer.
     engine: Option<EngineClient>,
@@ -105,12 +107,87 @@ pub struct EnvelopeAnswer<I> {
     without_body: WithoutBody,
     /// Read and ready to be sent, in order.
     ready: VecDeque<Ready>,
-    /// Read past the end of a batch, and next after `ready`.
-    held_over: Option<StoredEnvelope>,
     /// Whether an envelope has been sent.
     started: bool,
     /// The bytes still to send before the answer stops; zero once it has.
     budget: usize,
+}
+
+/// The part of an [`EnvelopeAnswer`] still in the store, which goes to the
+/// blocking pool to be read.
+#[derive(Debug, Clone)]
+struct Unread<I> {
+    envelopes: I,
+    /// Read past the end of a batch, and next after it.
+    held_over: Option<StoredEnvelope>,
+    /// Whether a row failed to read, past which nothing is sent.
+    failed: bool,
+}
+
+/// What one trip to the store reads.
+enum Batch {
+    Whole(EnvelopeChunk),
+    /// Consecutive envelopes stored blinded, with their slots.
+    Blinded(Vec<(u64, BlindedEnvelope)>),
+}
+
+impl<I> Unread<I>
+where
+    I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+{
+    /// How many envelopes there may still be.
+    fn len(&self) -> usize {
+        let unread = self.envelopes.size_hint().1.unwrap_or(usize::MAX);
+        unread.saturating_add(usize::from(self.held_over.is_some()))
+    }
+
+    /// The next envelope, or `None` at the end or once a row fails to read.
+    fn next(&mut self) -> Option<StoredEnvelope> {
+        if let Some(envelope) = self.held_over.take() {
+            return Some(envelope);
+        }
+        if self.failed {
+            return None;
+        }
+        self.envelopes
+            .next()?
+            .inspect_err(|err| {
+                self.failed = true;
+                error!(%err, "Stored execution payload envelope failed to read; ending the answer")
+            })
+            .ok()
+    }
+
+    /// The next envelope, or the next batch of them when they are stored
+    /// blinded, for an answer with `budget` bytes left to send.
+    fn next_batch(&mut self, budget: usize) -> Option<Batch> {
+        let StoredEnvelope { slot, row } = self.next()?;
+        let first = match row {
+            EnvelopeRow::Full(ssz) => return Some(Batch::Whole(EnvelopeChunk { slot, ssz })),
+            EnvelopeRow::Blinded(blinded) => blinded,
+        };
+        // The rebuilt size is known before the body is asked for, so no more
+        // is asked for than the answer may still carry.
+        let most = budget.min(PAYLOAD_BODIES_BATCH_BYTES);
+        let mut bytes = first.full_ssz_len();
+        let mut batch = vec![(slot, *first)];
+        while batch.len() < MAX_PAYLOAD_BODIES_PER_REQUEST && bytes < most {
+            match self.next() {
+                Some(StoredEnvelope {
+                    slot,
+                    row: EnvelopeRow::Blinded(blinded),
+                }) => {
+                    bytes = bytes.saturating_add(blinded.full_ssz_len());
+                    batch.push((slot, *blinded));
+                }
+                other => {
+                    self.held_over = other;
+                    break;
+                }
+            }
+        }
+        Some(Batch::Blinded(batch))
+    }
 }
 
 /// One envelope as it goes on the wire.
@@ -155,7 +232,7 @@ pub type EnvelopesByRoot = EnvelopeAnswer<EnvelopesOfBlocks>;
 
 impl<I> EnvelopeAnswer<I>
 where
-    I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+    I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>> + Send + 'static,
 {
     fn new(
         envelopes: I,
@@ -164,11 +241,14 @@ where
         budget: usize,
     ) -> Self {
         Self {
-            envelopes,
+            unread: Some(Unread {
+                envelopes,
+                held_over: None,
+                failed: false,
+            }),
             engine,
             without_body,
             ready: VecDeque::new(),
-            held_over: None,
             started: false,
             budget,
         }
@@ -180,9 +260,8 @@ where
         if self.budget == 0 {
             0
         } else {
-            let read = self.ready.len() + usize::from(self.held_over.is_some());
-            let unread = self.envelopes.size_hint().1.unwrap_or(usize::MAX);
-            unread.saturating_add(read)
+            let unread = self.unread.as_ref().map_or(0, Unread::len);
+            unread.saturating_add(self.ready.len())
         }
     }
 
@@ -240,7 +319,7 @@ where
             if self.budget == 0 {
                 debug!(
                     last_slot = envelope.slot,
-                    left = self.envelopes.size_hint().1,
+                    left = self.ready.len() + self.unread.as_ref().map_or(0, Unread::len),
                     "Envelope answer stopped at its byte budget"
                 );
             }
@@ -249,55 +328,22 @@ where
         }
     }
 
-    /// The next envelope out of the store, or `None` at the end or once a row
-    /// fails to read.
-    fn read_next(&mut self) -> Option<StoredEnvelope> {
-        if let Some(envelope) = self.held_over.take() {
-            return Some(envelope);
-        }
-        self.envelopes
-            .next()?
-            .inspect_err(|err| {
-                error!(%err, "Stored execution payload envelope failed to read; ending the answer")
-            })
-            .ok()
-    }
-
     /// Puts the next envelope in `ready`, or the next batch of them when they
     /// are stored blinded. Leaves it empty when the answer has no more.
     async fn read_ahead(&mut self) {
-        let Some(StoredEnvelope { slot, row }) = self.read_next() else {
+        let Some(unread) = self.unread.take() else {
             return;
         };
-        let first = match row {
-            EnvelopeRow::Full(ssz) => {
-                self.ready
-                    .push_back(Ready::Whole(EnvelopeChunk { slot, ssz }));
-                return;
-            }
-            EnvelopeRow::Blinded(blinded) => blinded,
+        let budget = self.budget;
+        let read = read_next_stored_envelope(unread, move |unread| unread.next_batch(budget));
+        let Some((unread, batch)) = read.await else {
+            return;
         };
-        // The rebuilt size is known before the body is asked for, so no more
-        // is asked for than the answer may still carry.
-        let most = self.budget.min(PAYLOAD_BODIES_BATCH_BYTES);
-        let mut bytes = first.full_ssz_len();
-        let mut batch = vec![(slot, *first)];
-        while batch.len() < MAX_PAYLOAD_BODIES_PER_REQUEST && bytes < most {
-            match self.read_next() {
-                Some(StoredEnvelope {
-                    slot,
-                    row: EnvelopeRow::Blinded(blinded),
-                }) => {
-                    bytes = bytes.saturating_add(blinded.full_ssz_len());
-                    batch.push((slot, *blinded));
-                }
-                other => {
-                    self.held_over = other;
-                    break;
-                }
-            }
+        self.unread = Some(unread);
+        match batch {
+            Batch::Whole(envelope) => self.ready.push_back(Ready::Whole(envelope)),
+            Batch::Blinded(batch) => self.complete_batch(batch).await,
         }
-        self.complete_batch(batch).await;
     }
 
     /// Completes a batch of blinded envelopes from the execution client, into
@@ -528,7 +574,20 @@ pub(super) async fn handle_execution_payload_envelopes_by_root_request(
     };
 
     let requested = roots.len();
-    let answer = envelopes_by_root(&server.store, server.engine.clone(), &roots);
+    let answer = match envelopes_by_root(&server.store, server.engine.clone(), &roots) {
+        Ok(answer) => answer,
+        Err(err) => {
+            warn!(
+                %peer,
+                requested,
+                %err,
+                "Failed to plan execution payload envelopes by root"
+            );
+            let reason = "failed to read execution payload envelopes";
+            refuse(server, channel, ResponseCode::SERVER_ERROR, reason);
+            return;
+        }
+    };
 
     trace!(
         %peer,
@@ -552,7 +611,7 @@ fn envelopes_by_root(
     store: &Store,
     engine: Option<EngineClient>,
     roots: &[H256],
-) -> EnvelopesByRoot {
+) -> Result<EnvelopesByRoot, ethlambda_storage::Error> {
     envelopes_by_root_within(store, engine, roots, ENVELOPES_BY_ROOT_BYTE_BUDGET)
 }
 
@@ -567,19 +626,20 @@ fn envelopes_by_root_within(
     engine: Option<EngineClient>,
     roots: &[H256],
     budget: usize,
-) -> EnvelopesByRoot {
+) -> Result<EnvelopesByRoot, ethlambda_storage::Error> {
     let mut named = HashSet::new();
     let roots = roots
         .iter()
         .take(MAX_REQUEST_PAYLOADS as usize)
         .filter(|root| named.insert(**root))
         .copied();
-    EnvelopeAnswer::new(
-        store.execution_payload_envelopes_of(roots),
+    let envelopes = store.execution_payload_envelopes_of(roots)?;
+    Ok(EnvelopeAnswer::new(
+        envelopes,
         engine,
         WithoutBody::Omit,
         budget,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -597,7 +657,6 @@ mod tests {
     use ethlambda_types::beacon::fork_choice::PayloadStatus;
     use ethlambda_types::beacon::preset;
     use ethlambda_types::checkpoint::Checkpoint;
-    use futures::FutureExt as _;
     use futures::io::Cursor;
     use libp2p::StreamProtocol;
     use libp2p::request_response::Codec as _;
@@ -661,23 +720,29 @@ mod tests {
         store
     }
 
-    /// The next envelope of an answer that never waits, having no blinded
-    /// envelope to complete.
+    /// The next envelope of an answer that has no blinded envelope to
+    /// complete. Run on a thread of its own, for the callers that are in a
+    /// runtime already.
     fn next<I>(answer: &mut EnvelopeAnswer<I>) -> Option<EnvelopeChunk>
     where
-        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>> + Send + 'static,
     {
-        answer
-            .next_envelope()
-            .now_or_never()
-            .expect("nothing to wait for")
-            .expect("no envelope lacks a body")
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| runtime.block_on(answer.next_envelope()))
+                .join()
+                .expect("the read does not panic")
+                .expect("no envelope lacks a body")
+        })
     }
 
     /// Every envelope `answer` sends, decoded, in the order sent.
     fn drain<I>(mut answer: EnvelopeAnswer<I>) -> Vec<gloas::SignedExecutionPayloadEnvelope>
     where
-        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>> + Send + 'static,
     {
         let mut sent = Vec::new();
         while let Some(stored) = next(&mut answer) {
@@ -687,6 +752,11 @@ mod tests {
             sent.push(envelope);
         }
         sent
+    }
+
+    /// What `ExecutionPayloadEnvelopesByRoot` sends for `roots`.
+    fn by_root(store: &Store, roots: &[H256]) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+        drain(envelopes_by_root(store, None, roots).expect("plan"))
     }
 
     /// What `ExecutionPayloadEnvelopesByRange` sends for the window.
@@ -1261,7 +1331,7 @@ mod tests {
             .collect();
         let asked = vec![roots[2], H256::repeat_byte(0xee), roots[0]];
 
-        let served = drain(envelopes_by_root(&store, None, &asked));
+        let served = by_root(&store, &asked);
 
         assert_eq!(served, vec![envelopes[2].clone(), envelopes[0].clone()]);
     }
@@ -1273,7 +1343,7 @@ mod tests {
         let mut asked = vec![H256::repeat_byte(0xee); MAX_REQUEST_PAYLOADS as usize];
         asked.push(known);
 
-        assert!(drain(envelopes_by_root(&store, None, &asked)).is_empty());
+        assert!(by_root(&store, &asked).is_empty());
     }
 
     /// By root there is no chain rule: an envelope the canonical chain did
@@ -1287,10 +1357,7 @@ mod tests {
         let envelope = reveal(&mut store, 1, root_1, hash(1));
 
         assert!(served(&store, 1, 1).is_empty());
-        assert_eq!(
-            drain(envelopes_by_root(&store, None, &[root_1])),
-            vec![envelope]
-        );
+        assert_eq!(by_root(&store, &[root_1]), vec![envelope]);
     }
 
     /// A by-root row is checked before it is sent, like a by-range one: a
@@ -1313,7 +1380,7 @@ mod tests {
             .expect("put");
         batch.commit().expect("commit");
 
-        let mut answer = envelopes_by_root(&store, None, &roots);
+        let mut answer = envelopes_by_root(&store, None, &roots).expect("plan");
         let first = next(&mut answer).expect("the first envelope");
         assert_eq!(first.ssz, envelopes[0].to_ssz());
         assert_eq!(next(&mut answer), None);
@@ -1322,7 +1389,36 @@ mod tests {
         assert_eq!(next(&mut answer), None);
 
         // Asked for alone, the corrupt row answers empty, not garbage.
-        assert!(drain(envelopes_by_root(&store, None, &roots[1..2])).is_empty());
+        assert!(by_root(&store, &roots[1..2]).is_empty());
+    }
+
+    /// A block row that names no slot fails the plan, which the handler
+    /// answers with a server error: a peer names whatever root it likes, so
+    /// reading one must not panic the P2P actor.
+    #[test]
+    fn by_root_naming_a_corrupt_block_row_is_refused_not_a_panic() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_store_on(backend.clone(), 0);
+        let envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, 2);
+        let roots: Vec<H256> = envelopes
+            .iter()
+            .map(|envelope| envelope.message.beacon_block_root)
+            .collect();
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(
+                Table::BlockHeaders,
+                vec![(roots[1].to_ssz(), vec![0xff; 3])],
+            )
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let refused = envelopes_by_root(&store, None, &roots).err();
+        assert!(
+            matches!(refused, Some(ethlambda_storage::Error::CorruptBlock(root)) if root == roots[1]),
+            "{refused:?}"
+        );
+        assert_eq!(by_root(&store, &roots[..1]), envelopes[..1]);
     }
 
     /// A root named over and over is answered once, so one stored envelope
@@ -1335,10 +1431,7 @@ mod tests {
             .map(|e| e.message.beacon_block_root)
             .collect();
         let repeated = vec![roots[1]; MAX_REQUEST_PAYLOADS as usize];
-        assert_eq!(
-            drain(envelopes_by_root(&store, None, &repeated)),
-            envelopes[1..2]
-        );
+        assert_eq!(by_root(&store, &repeated), envelopes[1..2]);
 
         // Each at its first place, whatever comes between.
         let asked = [roots[2], roots[0], roots[2], roots[1], roots[0]];
@@ -1347,7 +1440,7 @@ mod tests {
             envelopes[0].clone(),
             envelopes[1].clone(),
         ];
-        assert_eq!(drain(envelopes_by_root(&store, None, &asked)), once);
+        assert_eq!(by_root(&store, &asked), once);
     }
 
     /// The by-root answer stops once its budget has gone out, in the order
@@ -1362,7 +1455,8 @@ mod tests {
         let mut asked = vec![H256::repeat_byte(0xee)];
         asked.extend(envelopes.iter().rev().map(|e| e.message.beacon_block_root));
         let newest_first: Vec<_> = envelopes.iter().rev().cloned().collect();
-        let within = |budget| drain(envelopes_by_root_within(&store, None, &asked, budget));
+        let within =
+            |budget| drain(envelopes_by_root_within(&store, None, &asked, budget).expect("plan"));
 
         assert_eq!(within(2 * size), newest_first[..2]);
         assert_eq!(within(2 * size + 1), newest_first[..3]);
@@ -1370,7 +1464,7 @@ mod tests {
         // however small the budget.
         assert_eq!(within(1), newest_first[..1]);
         assert_eq!(within(5 * size), newest_first);
-        assert_eq!(drain(envelopes_by_root(&store, None, &asked)), newest_first);
+        assert_eq!(by_root(&store, &asked), newest_first);
     }
 
     /// The by-root answer goes through the codec's `write_response` and
@@ -1399,7 +1493,7 @@ mod tests {
             })
         };
 
-        let answer = envelopes_by_root(&store, None, &asked);
+        let answer = envelopes_by_root(&store, None, &asked).expect("plan");
         let response = Response::success(ResponsePayload::ExecutionPayloadEnvelopesByRoot(answer));
         let mut wire = Cursor::new(Vec::new());
         codec()
@@ -1427,7 +1521,15 @@ mod tests {
         total: u64,
         blinded: &[u64],
     ) -> (Store, Vec<gloas::SignedExecutionPayloadEnvelope>) {
-        let mut store = beacon_store();
+        chain_with_blinded_slots_on(Arc::new(InMemoryBackend::new()), total, blinded)
+    }
+
+    fn chain_with_blinded_slots_on(
+        backend: Arc<InMemoryBackend>,
+        total: u64,
+        blinded: &[u64],
+    ) -> (Store, Vec<gloas::SignedExecutionPayloadEnvelope>) {
+        let mut store = beacon_store_on(backend, 0);
         let mut envelopes = extend_with_full_slots(&mut store, H256::ZERO, 1, total);
         for (slot, envelope) in (1..).zip(&mut envelopes) {
             envelope.message.payload.transactions =
@@ -1449,7 +1551,7 @@ mod tests {
         originals: &[gloas::SignedExecutionPayloadEnvelope],
     ) -> (Vec<u64>, Result<(), BodiesUnavailable>)
     where
-        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>>,
+        I: Iterator<Item = Result<StoredEnvelope, ethlambda_storage::Error>> + Send + 'static,
     {
         let mut slots = Vec::new();
         loop {
@@ -1487,6 +1589,27 @@ mod tests {
         assert_eq!(mock.requests(), vec![3, 1, 2]);
     }
 
+    /// A row that fails to read ends the answer when it cuts a batch of
+    /// blinded envelopes short too: nothing is sent past the gap.
+    #[tokio::test]
+    async fn a_row_that_fails_to_read_inside_a_batch_ends_the_answer_after_it() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let (store, envelopes) = chain_with_blinded_slots_on(backend.clone(), 4, &[1, 2]);
+        let (engine, mock) = MockBodies::start().await;
+        envelopes.iter().for_each(|envelope| mock.hold(envelope));
+        let corrupt = envelope_key(3, &envelopes[2].message.beacon_block_root);
+        let mut batch = backend.begin_write().expect("write batch");
+        let rows = vec![(corrupt, vec![0xff; 16])];
+        batch
+            .put_batch(Table::ExecutionPayloadEnvelopes, rows)
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let answer = envelopes_by_range(&store, Some(engine), 1, 4).expect("answered");
+        let sent = sent_slots(answer, &envelopes).await;
+        assert_eq!(sent, (vec![1, 2], Ok(())));
+    }
+
     /// A long run of blinded envelopes is asked for 32 at a time.
     #[tokio::test]
     async fn a_request_for_bodies_names_at_most_what_every_client_accepts() {
@@ -1521,12 +1644,12 @@ mod tests {
             .iter()
             .map(|envelope| envelope.message.beacon_block_root)
             .collect();
-        let by_root = envelopes_by_root(&store, engine, &roots);
+        let by_root = envelopes_by_root(&store, engine, &roots).expect("plan");
         let sent = sent_slots(by_root, &envelopes).await;
         assert_eq!(sent, (vec![1, 3, 4], Ok(())));
 
         // Without an execution client no blinded envelope can be completed.
-        let by_root = envelopes_by_root(&store, None, &roots);
+        let by_root = envelopes_by_root(&store, None, &roots).expect("plan");
         assert_eq!(sent_slots(by_root, &envelopes).await, (vec![1, 4], Ok(())));
     }
 
@@ -1566,7 +1689,7 @@ mod tests {
         // Asked by root, the whole envelope still goes out.
         let roots = [0, 2, 1].map(|index: usize| envelopes[index].message.beacon_block_root);
         mock.set_mode(Mode::WithoutMethod);
-        let by_root = envelopes_by_root(&store, Some(engine), &roots);
+        let by_root = envelopes_by_root(&store, Some(engine), &roots).expect("plan");
         assert_eq!(sent_slots(by_root, &envelopes).await, (vec![3], Ok(())));
         assert_eq!(mock.requests(), vec![2, 1]);
     }

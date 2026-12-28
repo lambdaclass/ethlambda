@@ -7,6 +7,7 @@
 
 use axum::{
     Extension, Router,
+    body::Body,
     extract::{Path, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
@@ -18,13 +19,17 @@ use ethlambda_types::beacon::{
     blinded_envelope::BlindedEnvelope, containers::gloas::SignedExecutionPayloadEnvelope,
     fork::ForkName,
 };
+use ethlambda_types::primitives::H256;
 use libssz::SszEncode;
 
 use crate::{
-    beacon::{ApiError, Envelope as ResponseEnvelope, accepted_encoding, blocks::is_finalized},
+    beacon::{
+        ApiError, Envelope as ResponseEnvelope, accepted_encoding, admission::RpcAdmission,
+        blocks::is_finalized, encoded_body_response, to_json_bytes,
+    },
     shared::{
         block_id::{BlockId, IdError},
-        content::{Encoding, ssz_response, with_consensus_version},
+        content::{Encoding, with_consensus_version},
         optimistic::envelope_is_optimistic,
     },
 };
@@ -43,58 +48,107 @@ pub(crate) fn routes() -> Router<Store> {
 /// payload and a payload not yet received are indistinguishable here, and the
 /// specification names no other status for them.
 ///
+/// Read and encoded on the blocking pool, and held under the medium-response
+/// gate until it has been sent (`RpcAdmission::run_held_body_with`), so a `503`
+/// when that gate is full: an envelope is a whole execution payload, megabytes
+/// of it, and its JSON twice that.
+///
 /// An envelope stored without its payload body is completed by the execution
-/// client. When that fails the answer is a 503: the payload exists, and this
+/// client, between the read and the encoding, so that the wait holds no `jobs`
+/// permit. When that fails the answer is a 503: the payload exists, and this
 /// node cannot give it now.
 async fn get_envelope(
     Path(block_id): Path<String>,
     State(store): State<Store>,
     engine: Option<Extension<Option<EngineClient>>>,
+    admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
 ) -> Response {
     let encoding = match accepted_encoding(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
-    let not_found = ApiError::NotFound("Execution payload envelope not found");
-    let root = match BlockId::parse(&block_id).and_then(|id| id.resolve_beacon(&store)) {
-        Ok(root) => root,
-        Err(IdError::Malformed) => return ApiError::BadRequest("invalid block id").into_response(),
-        Err(IdError::NotFound) => return not_found.into_response(),
-        Err(IdError::Storage) => return ApiError::Internal("store read failed").into_response(),
-    };
-    let envelope = match store.get_execution_payload_envelope(&root) {
-        Ok(Some(HeldEnvelope::Full(envelope))) => envelope,
-        Ok(Some(HeldEnvelope::Blinded(blinded))) => {
-            let engine = engine.and_then(|Extension(engine)| engine);
-            match rebuild(engine, blinded).await {
-                Ok(envelope) => envelope,
-                Err(err) => return err.into_response(),
-            }
-        }
-        Ok(None) => return not_found.into_response(),
-        Err(_) => return ApiError::Internal("store read failed").into_response(),
-    };
-    // Verified against its block's bid, so the payload's slot is the block's.
-    let slot = envelope.message.payload.slot_number;
+    let engine = engine.and_then(|Extension(engine)| engine);
+    match envelope_body(
+        RpcAdmission::of(admission),
+        store,
+        engine,
+        block_id,
+        encoding,
+    )
+    .await
+    {
+        Ok(body) => with_consensus_version(encoded_body_response(body, encoding), ForkName::Gloas),
+        Err(err) => err.into_response(),
+    }
+}
 
-    let response = match encoding {
-        Encoding::Ssz => ssz_response(envelope.to_ssz()),
+/// The body of [`get_envelope`]'s answer.
+async fn envelope_body(
+    admission: RpcAdmission,
+    store: Store,
+    engine: Option<EngineClient>,
+    block_id: String,
+    encoding: Encoding,
+) -> Result<Body, ApiError> {
+    // Taken before anything is read, so it bounds the envelopes in memory too.
+    let held_memory = admission.medium_responses.enter().await?;
+    let reader = store.clone();
+    let (root, held) = admission
+        .jobs
+        .run_blocking(move || held_envelope(&reader, &block_id))
+        .await??;
+    let envelope = match held {
+        HeldEnvelope::Full(envelope) => envelope,
+        HeldEnvelope::Blinded(blinded) => rebuild(engine, blinded).await?,
+    };
+    let (body, ()) = admission
+        .run_held_body_with(held_memory, move || {
+            encode_envelope(&store, root, envelope, encoding).map(|bytes| (bytes, ()))
+        })
+        .await?;
+    Ok(body)
+}
+
+/// The envelope for `block_id` as the store holds it, and its block's root.
+/// Blocking: store reads.
+fn held_envelope(store: &Store, block_id: &str) -> Result<(H256, HeldEnvelope), ApiError> {
+    let not_found = ApiError::NotFound("Execution payload envelope not found");
+    let read_failed = ApiError::Internal("store read failed");
+    let root = match BlockId::parse(block_id).and_then(|id| id.resolve_beacon(store)) {
+        Ok(root) => root,
+        Err(IdError::Malformed) => return Err(ApiError::BadRequest("invalid block id")),
+        Err(IdError::NotFound) => return Err(not_found),
+        Err(IdError::Storage) => return Err(read_failed),
+    };
+    match store.get_execution_payload_envelope(&root) {
+        Ok(Some(held)) => Ok((root, held)),
+        Ok(None) => Err(not_found),
+        Err(_) => Err(read_failed),
+    }
+}
+
+/// Blocking: an encoding, and a store read for JSON's flags.
+fn encode_envelope(
+    store: &Store,
+    root: H256,
+    envelope: SignedExecutionPayloadEnvelope,
+    encoding: Encoding,
+) -> Result<Vec<u8>, ApiError> {
+    match encoding {
+        Encoding::Ssz => Ok(envelope.to_ssz()),
         Encoding::Json => {
-            let finalized = match is_finalized(&store, root, slot) {
-                Ok(finalized) => finalized,
-                Err(err) => return err.into_response(),
-            };
-            crate::json_response(ResponseEnvelope {
+            // Verified against its block's bid, so the payload's slot is the
+            // block's.
+            let slot = envelope.message.payload.slot_number;
+            to_json_bytes(&ResponseEnvelope {
                 version: ForkName::Gloas.as_str(),
-                execution_optimistic: envelope_is_optimistic(&store, root),
-                finalized,
+                execution_optimistic: envelope_is_optimistic(store, root),
+                finalized: is_finalized(store, root, slot)?,
                 data: envelope,
             })
         }
-    };
-
-    with_consensus_version(response, ForkName::Gloas)
+    }
 }
 
 /// The original of an envelope stored without its payload body.

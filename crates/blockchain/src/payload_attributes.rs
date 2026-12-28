@@ -71,7 +71,7 @@ use crate::BlockChainServer;
 use crate::beacon_payloads::{checkpoint_hash, get_safe_execution_block_hash};
 use crate::events::{
     PayloadAttributesEvent, PayloadAttributesEventData, PayloadAttributesEventV3,
-    PayloadAttributesEventV4,
+    PayloadAttributesEventV4, head_node_is_optimistic,
 };
 
 // ---------------------------------------------------------------------------
@@ -1085,7 +1085,19 @@ impl BlockChainServer {
     /// client after the head's own `forkchoiceUpdated` or a newer build's,
     /// moving its head back to this one's. Production looks for the build at
     /// the slot's start, so a later answer is of no use either.
+    ///
+    /// None is started on a head whose payload the execution client has not
+    /// validated: production refuses to propose on one, and should the verdict
+    /// come before the slot, it starts a build of its own.
     fn start_payload_build(&mut self, key: AttributesKey, build: PayloadBuild) {
+        if self.is_optimistic_head(key.head_root) {
+            debug!(
+                proposal_slot = key.proposal_slot,
+                head_root = %ShortRoot(&key.head_root.0),
+                "Not starting the next slot's payload build on an unvalidated head"
+            );
+            return;
+        }
         let (Some(engine), Some(preparation)) = (
             self.engine.clone(),
             self.payload_attributes.preparation.as_ref(),
@@ -1102,6 +1114,26 @@ impl BlockChainServer {
             engine, prepared, custody, key, build, until_slot,
         ));
         self.payload_attributes.build_task = Some((key, task.abort_handle()));
+    }
+
+    /// Whether the head `head_root` rests on a payload not yet `VALID`, as
+    /// block production asks of the head it proposes on. A head that cannot be
+    /// read, or that fork choice has since moved from, vouches for nothing.
+    fn is_optimistic_head(&self, head_root: H256) -> bool {
+        let Some((slot, root)) = self.store.beacon_head() else {
+            return true;
+        };
+        let fork = self
+            .store
+            .config()
+            .fork_at_epoch(compute_epoch_at_slot(slot));
+        root != head_root
+            || head_node_is_optimistic(
+                &self.store,
+                root,
+                fork >= ForkName::Gloas,
+                self.store.payload_status_of_head(root),
+            )
     }
 }
 
@@ -1273,6 +1305,39 @@ mod tests {
             .unwrap();
         let head_state = store.get_state(&root).unwrap().unwrap();
         (store, root, head_state)
+    }
+
+    /// No build is started ahead of the slot on a head whose payload the
+    /// execution client has not validated, and one is once it has.
+    #[tokio::test]
+    async fn no_build_starts_ahead_on_an_optimistic_head() {
+        use crate::beacon_envelope::tests::{mock_engine, status_json};
+
+        let (store, head_root, head_state) = fulu_store();
+        let preparation = preparation(true);
+        let slot = head_state.slot() + 1;
+        let build = || {
+            next_payload(&store, &preparation, head_root, &head_state, slot, None)
+                .expect("computed")
+                .expect("every slot is prepared")
+                .build
+        };
+        let key = attributes_key(&store, &preparation, head_root, &head_state, slot);
+        let valid = status_json("VALID", None);
+        let (engine, _) = mock_engine(valid.clone(), valid).await;
+        let mut server = crate::tests::beacon_server(store.clone());
+        server.engine = Some(engine);
+        server.payload_attributes.preparation = Some(preparation.clone());
+
+        server
+            .store
+            .insert_beacon_optimistic_root(head_root, head_state.slot());
+        server.start_payload_build(key, build());
+        assert!(server.payload_attributes.build_task.is_none());
+
+        server.store.remove_beacon_optimistic_root(head_root);
+        server.start_payload_build(key, build());
+        assert!(server.payload_attributes.build_task.is_some());
     }
 
     fn preparation(always_prepare: bool) -> PayloadPreparation {

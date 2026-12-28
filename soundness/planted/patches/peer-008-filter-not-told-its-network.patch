@@ -1,0 +1,16 @@
+# Planted bug: the filter discovery runs judges a public network's records as a devnet's
+# Invariant: PEER-008
+# Expect: discovery::admission::tests::a_public_networks_filter_dials_only_the_public_address_of_a_record
+diff --git a/crates/net/p2p/src/discovery/admission.rs b/crates/net/p2p/src/discovery/admission.rs
+index d70aa80..2134a5b 100644
+--- a/crates/net/p2p/src/discovery/admission.rs
++++ b/crates/net/p2p/src/discovery/admission.rs
+@@ -354,7 +354,7 @@ impl LeanFilter {
+             &policy.fork_id,
+             &policy.also_admitted,
+             self.attestation_committee_count,
+-            self.public_addresses_only,
++            false,
+         )?;
+         peer.fork_recheck = fork_recheck_of(record, &policy);
+         Ok(peer)

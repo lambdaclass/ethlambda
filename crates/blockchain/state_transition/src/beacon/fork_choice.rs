@@ -731,8 +731,17 @@ pub fn payload_validity(status: &PayloadStatusV1) -> PayloadValidity {
 /// | `latest_valid_hash` | result |
 /// |---|---|
 /// | an execution hash found on this chain | the child of the block carrying it |
-/// | all zeroes | the deepest indexed ancestor carrying a payload |
+/// | all zeroes | the earliest indexed ancestor carrying a payload |
 /// | `None`, or a hash not on this chain | `block_root` itself |
+///
+/// An ancestor in the first two rows is always strictly above finality. The
+/// finalized block keeps its cached payload hash, so an all-zero
+/// `latestValidHash` (or one naming a payload below finality) reaches it
+/// whenever the chain carries payloads, and [`invalidate_subtree`] refuses a
+/// finalized block: answering it would leave the whole refused branch in fork
+/// choice, its head included. The verdict is applied as far as it can be, to
+/// the earliest block above finality, and the disagreement about finalized
+/// history is logged as the operator's problem it is.
 ///
 /// Walked up the rejected block's own ancestry rather than looked up in an index
 /// over every block, because the specification scopes it that way: "the *child*
@@ -767,38 +776,73 @@ pub fn resolve_invalid_block(
     };
 
     // All zeroes: every payload-carrying block on this chain is condemned, so
-    // the answer is the earliest ancestor this store still indexes that carries
-    // one. The walk moves toward genesis, so each step reaches a *shallower*
-    // block, and the last one it can reach is the whole branch's root.
+    // the answer is the earliest ancestor above finality that carries one. The
+    // walk moves toward genesis, so each step reaches a *shallower* block, and
+    // the last one it can reach is the whole branch's root.
     if latest_valid_hash.is_zero() {
         let mut earliest_execution_block = block_root;
         let mut cursor = parent_root;
-        while store.beacon_el_block_hash(cursor).is_some() {
-            earliest_execution_block = cursor;
-            let Some((_slot, parent)) = index.get(&cursor).copied() else {
+        while store.beacon_el_block_hash(cursor).is_some()
+            && let Some((slot, parent)) = index.get(&cursor).copied()
+        {
+            if is_at_or_below_finality(store, cursor, slot) {
+                error_finalized_history_condemned(cursor);
                 break;
-            };
+            }
+            earliest_execution_block = cursor;
             cursor = parent;
         }
         return earliest_execution_block;
     }
 
-    // Walk up from the parent, carrying the block we came from. The first
-    // ancestor whose own payload hash matches is the last valid block, so the
-    // child we arrived from is the first invalid one.
+    // Walk up from the parent, carrying the earliest block above finality we
+    // came through. The first ancestor whose own payload hash matches is the
+    // last valid block, so the child we arrived from is the first invalid one.
     let mut child = block_root;
     let mut cursor = parent_root;
+    let mut passed_finality = false;
     loop {
         if store.beacon_el_block_hash(cursor) == Some(latest_valid_hash) {
+            if passed_finality {
+                error_finalized_history_condemned(cursor);
+            }
             return child;
         }
-        let Some((_slot, parent)) = index.get(&cursor).copied() else {
+        let Some((slot, parent)) = index.get(&cursor).copied() else {
             // Ran off the top of what this store indexes without finding it.
             return block_root;
         };
-        child = cursor;
+        if is_at_or_below_finality(store, cursor, slot) {
+            passed_finality = true;
+        } else {
+            child = cursor;
+        }
         cursor = parent;
     }
+}
+
+/// Whether the block at `root` and `slot` is at or below finality, where no
+/// execution verdict may take it, or its payload, out of fork choice: the
+/// finalized block, or any block at or below its epoch's start slot.
+///
+/// The root is named as well as the slot because the checkpoint root is the
+/// last block at *or before* its epoch's boundary: after a skipped boundary
+/// slot, or at an anchor, the two do not place the same block.
+pub fn is_at_or_below_finality(store: &Store, root: Root, slot: Slot) -> bool {
+    let finalized = store.beacon_finalized_checkpoint();
+    root == finalized.root || slot <= compute_start_slot_at_epoch(finalized.epoch)
+}
+
+/// Logs that an `INVALID` verdict reaches finalized history at `reached`, the
+/// part of it neither [`resolve_invalid_block`] nor its gloas counterpart
+/// applies.
+pub fn error_finalized_history_condemned(reached: Root) {
+    error!(
+        reached = %ShortRoot(&reached.0),
+        "The execution client's INVALID verdict reaches finalized history; condemning only \
+         the unfinalized part of the chain. The execution and consensus layers disagree \
+         about finalized history and this node needs operator attention"
+    );
 }
 
 /// Removes `invalid_root` and every descendant from fork choice, returning how
@@ -851,21 +895,17 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
     // fails its "block_root in store.blocks" check on every call and the node
     // only logs that it cannot compute a head until its database is rebuilt.
     //
-    // Reachable without any disagreement about a *specific* block: EIP-3675 lets
-    // an execution client answer `INVALID` with `latestValidHash = 0x00..0`,
-    // meaning every payload on this chain is invalid, and
-    // [`resolve_invalid_block`]'s zero branch then walks to the earliest ancestor
-    // whose hash this store still caches, which the cache's own finality bound
-    // keeps down to the finalized block.
+    // A verdict that only reaches back into finalized history does not end up
+    // here: [`resolve_invalid_block`] stops above finality. What does is one
+    // about the finalized block itself, when it is the head.
     let finalized = store.beacon_finalized_checkpoint();
-    let finalized_slot = compute_start_slot_at_epoch(finalized.epoch);
     let at_or_below_finality = index
         .get(&invalid_root)
-        .is_some_and(|(slot, _parent)| *slot <= finalized_slot);
+        .is_some_and(|(slot, _parent)| is_at_or_below_finality(store, invalid_root, *slot));
     if invalid_root == finalized.root || at_or_below_finality {
         error!(
             condemned = %ShortRoot(&invalid_root.0),
-            finalized_slot,
+            finalized_epoch = finalized.epoch,
             finalized_root = %ShortRoot(&finalized.root.0),
             "The execution client condemned a finalized block; refusing to invalidate. \
              The execution and consensus layers disagree about finalized history and \
@@ -5660,15 +5700,16 @@ impl SpeculativeTransition {
     }
 }
 
-/// [New in Gloas:EIP8560] The check [`on_block`] makes first, once the block is
+/// [New in Fulu:EIP8560] The check [`on_block`] makes first, once the block is
 /// known not to be imported already: a block subject to EIP-8560, one whose
-/// slot's epoch is at or after `GLOAS_FORK_EPOCH` on a node enforcing it
+/// slot's epoch is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` on a node
+/// enforcing it
 /// ([`Store::eip_8560_applies`]), carries no attester slashing.
 ///
 /// The state transition is unchanged (EIP-8560 is a soft fork), so the block
 /// is refused here, ahead of it, and its slashings never reach
 /// [`on_attester_slashing`]: the chain actor runs that only for a block
-/// `on_block` imported. A block from before the fork is never subject to it,
+/// `on_block` imported. A block from before the epoch is never subject to it,
 /// whenever it is imported. One function for both callers, so
 /// [`speculate_transition`] refuses exactly the blocks `on_block` would refuse
 /// here.
@@ -5947,8 +5988,8 @@ pub fn on_block_speculative(
         return Ok(());
     }
 
-    // [New in Gloas:EIP8560] A block from `GLOAS_FORK_EPOCH` on carries no attester
-    // slashing, on a node enforcing it. Ahead of every read below and of the
+    // [New in Fulu:EIP8560] A block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on
+    // carries no attester slashing, on a node enforcing it. Ahead of every read below and of the
     // state transition, which EIP-8560 leaves unchanged.
     check_eip_8560(store, &signed_block)?;
 
@@ -6399,17 +6440,18 @@ pub fn on_payload_attestation_message(
     apply_payload_attestation_message(store, &state, ptc_message, source, config)
 }
 
-/// [`on_payload_attestation_message`] for a message that
-/// `ethlambda-p2p`'s `payload_attestation_message` gossip validation already
-/// accepted: the same store-state checks (the block's state is known, the
-/// vote is for the current slot, the validator holds a seat in the block's
-/// committee, which also locates the seats to write), without the signature
-/// check and the indexed-attestation validation behind it, which cost a BLS
-/// verification per vote on the chain actor.
+/// [`on_payload_attestation_message`] for a message that the
+/// `payload_attestation_message` gossip rules already accepted, in
+/// `ethlambda-p2p` or in the Beacon API's pool endpoint: the same store-state
+/// checks (the block's state is known, the vote is for the current slot, the
+/// validator holds a seat in the block's committee, which also locates the
+/// seats to write), without the signature check and the indexed-attestation
+/// validation behind it, which cost a BLS verification per vote on the chain
+/// actor.
 ///
-/// Only a gossip-verified message may call this. A message from anywhere else
-/// (a block's payload attestations go through [`notify_ptc_messages`], which
-/// has its own verified path) would be applied unauthenticated.
+/// Only a message verified that way may be passed here. One from anywhere
+/// else (a block's payload attestations go through [`notify_ptc_messages`],
+/// which has its own verified path) would be applied unauthenticated.
 pub fn apply_verified_payload_attestation(
     store: &mut Store,
     ptc_message: &gloas::PayloadAttestationMessage,
@@ -9610,10 +9652,88 @@ mod tests {
         assert_eq!(invalidate_subtree(&mut store, CHAIN_B1), 1);
     }
 
-    /// An all-zero `latestValidHash` condemns every payload on the chain, and
-    /// [`resolve_invalid_block`]'s walk for it stops only where the execution
-    /// hash cache does, which finality bounds. So the ancestor it answers can
-    /// be finalized history even when no block was named directly.
+    /// `F -- b1 -- b2`, plus `a1`, a sibling of `b1`: every block carries a
+    /// payload whose hash is cached, `F` (`BLOCK_0`) included, as finality's
+    /// prune leaves it.
+    fn store_with_a_finalized_payload() -> Store {
+        let mut store = store_anchored_at(BLOCK_0);
+        for (root, slot, parent, el_hash) in [
+            (BLOCK_0, 2u64, Root::ZERO, 0xb0),
+            (CHAIN_A0, 3, BLOCK_0, 0xa0),
+            (CHAIN_B0, 3, BLOCK_0, 0xc0),
+            (CHAIN_B1, 4, CHAIN_B0, 0xc1),
+        ] {
+            store.insert_live_chain_entry(slot, root, parent);
+            store.insert_beacon_el_block_hash(root, slot, ExecutionBlockHash::repeat_byte(el_hash));
+        }
+        store
+    }
+
+    /// An all-zero `latestValidHash` reaches the finalized block, which keeps
+    /// its cached hash. The verdict must still take every block above it:
+    /// answering the finalized block would have [`invalidate_subtree`] refuse
+    /// the lot and leave the refused branch in fork choice.
+    #[test]
+    fn a_zero_latest_valid_hash_evicts_the_branch_above_the_finalized_block() {
+        let mut store = store_with_a_finalized_payload();
+        let index = store.block_index();
+
+        // As `forkchoiceUpdated` asks, about an imported head, and as an
+        // import does, about a block the index does not hold.
+        for (rejected, parent) in [(CHAIN_B1, CHAIN_B0), (CHAIN_B2, CHAIN_B1)] {
+            assert_eq!(
+                resolve_invalid_block(&store, &index, rejected, parent, Some(Root::ZERO)),
+                CHAIN_B0
+            );
+        }
+
+        assert_eq!(invalidate_subtree(&mut store, CHAIN_B0), 2);
+        let index = store.block_index();
+        assert!(index.contains_key(&BLOCK_0), "the finalized block stays");
+        assert!(index.contains_key(&CHAIN_A0), "the sibling branch stays");
+        assert!(!index.contains_key(&CHAIN_B0));
+        assert!(!index.contains_key(&CHAIN_B1));
+    }
+
+    /// The same for a `latestValidHash` naming a payload below finality that
+    /// is still indexed: the first invalid block is the finalized one, so the
+    /// verdict takes what is above it.
+    #[test]
+    fn a_latest_valid_hash_below_finality_condemns_only_what_is_above_it() {
+        let mut store = store_with_a_finalized_payload();
+        let below = Root::repeat_byte(9);
+        let below_hash = ExecutionBlockHash::repeat_byte(0x99);
+        store.insert_live_chain_entry(0, below, Root::ZERO);
+        store.insert_beacon_el_block_hash(below, 0, below_hash);
+        store.insert_live_chain_entry(2, BLOCK_0, below);
+        let index = store.block_index();
+
+        assert_eq!(
+            resolve_invalid_block(&store, &index, CHAIN_B1, CHAIN_B0, Some(below_hash)),
+            CHAIN_B0
+        );
+        // The finalized payload being the last valid one is no disagreement,
+        // and answers the same block.
+        assert_eq!(
+            resolve_invalid_block(
+                &store,
+                &index,
+                CHAIN_B1,
+                CHAIN_B0,
+                Some(ExecutionBlockHash::repeat_byte(0xb0))
+            ),
+            CHAIN_B0
+        );
+        // A head that is itself finalized has nothing above it to condemn.
+        assert_eq!(
+            resolve_invalid_block(&store, &index, BLOCK_0, below, Some(Root::ZERO)),
+            BLOCK_0
+        );
+        assert_eq!(invalidate_subtree(&mut store, BLOCK_0), 0);
+    }
+
+    /// The floor under [`resolve_invalid_block`]: whatever names a block at
+    /// or below finality, nothing is removed for it.
     #[test]
     fn invalidating_a_block_below_the_finalized_slot_is_refused() {
         let mut store = store_with_two_branches();
@@ -13555,14 +13675,15 @@ mod tests {
             (config, store, block)
         }
 
-        /// A fulu store anchored one epoch in, gloas scheduled from epoch 2,
-        /// with its clock at gloas's first slot, and a validly signed fulu
-        /// child in epoch 1 carrying a double vote by validator 3: a block from
-        /// before the fork, imported after it.
-        fn fulu_child_imported_after_the_fork() -> (Config, Store, SignedBeaconBlock) {
+        /// A fulu store anchored one epoch in, gloas scheduled from epoch 2 and
+        /// attester slashings disabled from `disabled_from`, with its clock at
+        /// gloas's first slot, and a validly signed fulu child in epoch 1
+        /// carrying a double vote by validator 3.
+        fn fulu_child(disabled_from: Epoch) -> (Config, Store, SignedBeaconBlock) {
             let config = Config::mainnet()
                 .with_fork_epoch(ForkName::Fulu, 0)
-                .with_fork_epoch(ForkName::Gloas, 2);
+                .with_fork_epoch(ForkName::Gloas, 2)
+                .with_attester_slashings_disabled_epoch(disabled_from);
             let mut anchor_state = test_state::with_signing_validators_at(ForkName::Fulu, 64);
             let lookahead = initialize_proposer_lookahead(&anchor_state).expect("lookahead");
             let sync_committee =
@@ -13653,7 +13774,7 @@ mod tests {
             speculate_transition(store, block, config, &CommitteeCache::default()).is_some()
         }
 
-        /// The premise of every test here: the block's slot is gloas's, so
+        /// The premise: the block's slot is past the epoch, so
         /// EIP-8560 applies to it while enforcement is on.
         fn assert_subject(store: &Store, block: &SignedBeaconBlock) {
             assert!(store.eip_8560_applies(compute_epoch_at_slot(block.slot())));
@@ -13700,13 +13821,29 @@ mod tests {
             assert!(store.has_state(&root).expect("get"));
         }
 
-        /// A block from before `GLOAS_FORK_EPOCH` is never subject to
+        /// A fulu block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on is subject
+        /// to EIP-8560, before gloas as after it: one carrying an attester
+        /// slashing fails, and imports once enforcement is off.
+        #[test]
+        fn a_fulu_block_carrying_an_attester_slashing_fails_from_the_epoch() {
+            let (config, mut store, block) = fulu_child(1);
+            assert_subject(&store, &block);
+            assert!(!speculates(&store, &block, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, block.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+            store.set_enforce_eip_8560(false);
+            import(&mut store, block, &config).expect("imports with enforcement off");
+        }
+
+        /// A block from before `ATTESTER_SLASHINGS_DISABLED_EPOCH` is never subject to
         /// EIP-8560, whenever it is imported: a fulu block carrying an
         /// attester slashing imports while the store's clock is already in
         /// gloas, where an attester slashing on its own would be ignored.
         #[test]
         fn a_pre_gloas_block_carrying_an_attester_slashing_imports_after_the_fork() {
-            let (config, mut store, block) = fulu_child_imported_after_the_fork();
+            let (config, mut store, block) = fulu_child(2);
             assert!(block.has_attester_slashings());
             assert!(
                 store.eip_8560_applies(get_current_store_epoch(&store, &config)),

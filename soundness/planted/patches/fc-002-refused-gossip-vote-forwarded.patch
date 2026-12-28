@@ -1,0 +1,16 @@
+# Planted bug: a gossip vote that failed its checks, the signature included, is handed to the chain actor, which counts it
+# Invariant: FC-002
+# Expect: beacon::verdict::tests::a_payload_attestation_is_forwarded_on_accept_only
+diff --git a/crates/net/p2p/src/beacon/verdict.rs b/crates/net/p2p/src/beacon/verdict.rs
+index 51077d1c0..165405ec6 100644
+--- a/crates/net/p2p/src/beacon/verdict.rs
++++ b/crates/net/p2p/src/beacon/verdict.rs
+@@ -485,7 +485,7 @@ impl Validated {
+                     .new_execution_payload_envelope(envelope, arrival)
+                     .inspect_err(|err| warn!(%err, "Failed to forward a gossip envelope"));
+             }
+-            Self::PayloadAttestation(message) if outcome == Outcome::Accept => {
++            Self::PayloadAttestation(message) => {
+                 let arrival = BlockArrival {
+                     decode_start: Some(received_at),
+                     handed_off: Instant::now(),

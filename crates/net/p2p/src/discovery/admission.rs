@@ -22,6 +22,7 @@
 //! moved that policy since.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, RwLock};
 
 use ethrex_common::H256;
@@ -34,6 +35,7 @@ use tracing::{debug, trace};
 use ethlambda_state_transition::beacon::das;
 use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest};
+use ethlambda_types::ip::is_globally_routable;
 
 use super::enr::{
     ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrEndpoint, EnrEndpoints, EnrForkId,
@@ -223,6 +225,8 @@ pub(crate) enum RejectReason {
     BadPublicKey,
     /// Neither `ip` nor `ip6`.
     MissingAddress,
+    /// No address it names is one to dial: see [`is_dialable_address`].
+    UndialableAddress,
 }
 
 /// The spec's admission checks, in the shape ethrex's discovery server wants
@@ -241,6 +245,9 @@ pub(crate) enum RejectReason {
 pub struct LeanFilter {
     policy: Arc<RwLock<Policy>>,
     attestation_committee_count: u64,
+    /// Whether only peers on the public internet are admitted; see
+    /// [`DiscoverySpawnConfig::public_addresses_only`](super::DiscoverySpawnConfig::public_addresses_only).
+    public_addresses_only: bool,
     dial_targets: DialTargets,
 }
 
@@ -257,7 +264,11 @@ struct Policy {
 }
 
 impl LeanFilter {
-    pub(crate) fn new(fork_id: EnrForkId, attestation_committee_count: u64) -> Self {
+    pub(crate) fn new(
+        fork_id: EnrForkId,
+        attestation_committee_count: u64,
+        public_addresses_only: bool,
+    ) -> Self {
         Self {
             policy: Arc::new(RwLock::new(Policy {
                 fork_id,
@@ -265,6 +276,7 @@ impl LeanFilter {
                 next_fork_digest: None,
             })),
             attestation_committee_count,
+            public_addresses_only,
             dial_targets: DialTargets::default(),
         }
     }
@@ -342,6 +354,7 @@ impl LeanFilter {
             &policy.fork_id,
             &policy.also_admitted,
             self.attestation_committee_count,
+            self.public_addresses_only,
         )?;
         peer.fork_recheck = fork_recheck_of(record, &policy);
         Ok(peer)
@@ -442,16 +455,40 @@ pub(crate) fn fork_recheck(
     next_fork_recheck(local, local_next_digest, remote, remote_next_digest)
 }
 
+/// Whether an address a discovered record names is one to dial.
+///
+/// A record is its sender's word: anyone can sign one naming an address this
+/// node can reach and they cannot, its own host's services or a cloud metadata
+/// service among them, and have it open connections there. On a public network
+/// (`public_only`) no honest peer is at such an address, so only those on the
+/// public internet are dialed. A private one's peers live on loopback and
+/// private addresses, so there only what names no single host is refused:
+/// unspecified, multicast and broadcast addresses, IPv4 ones mapped into IPv6
+/// included.
+///
+/// The unspecified address is not merely useless: Linux connects a dial of it
+/// to the host itself.
+fn is_dialable_address(ip: IpAddr, public_only: bool) -> bool {
+    if public_only {
+        return is_globally_routable(ip);
+    }
+    let ip = ip.to_canonical();
+    !(ip.is_unspecified() || ip.is_multicast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST))
+}
+
 /// Apply the spec's admission checks to a discovered ENR.
 ///
 /// `attestation_committee_count` bounds [`DiscoveredPeer::subnets`]; see
 /// [`subnets_from_attnets`] for why a peer's self-reported bitfield cannot be
-/// trusted past our own committee.
+/// trusted past our own committee. An address [`is_dialable_address`] refuses,
+/// under `public_addresses_only`, is left out of the dial, and a record with no
+/// other is refused.
 fn admit(
     record: &NodeRecord,
     local: &EnrForkId,
     also_admitted: &[ForkDigest],
     attestation_committee_count: u64,
+    public_addresses_only: bool,
 ) -> Result<DiscoveredPeer, RejectReason> {
     let pairs = record.pairs();
     let raw = pairs
@@ -493,10 +530,14 @@ fn admit(
     }
     // IPv4 first, and QUIC before TCP at each address: one dial takes them all
     // and tries them in this order.
-    let addrs = endpoints
+    let addrs: Vec<Multiaddr> = endpoints
         .iter()
+        .filter(|at| is_dialable_address(at.ip, public_addresses_only))
         .flat_map(|at| dial_addrs(at.ip, at.quic_port, at.tcp_port, peer_id))
         .collect();
+    if addrs.is_empty() {
+        return Err(RejectReason::UndialableAddress);
+    }
 
     let subnets = pairs
         .extra(ATTNETS_ENR_KEY)
@@ -615,7 +656,7 @@ mod tests {
     use ethrex_p2p::utils::public_key_from_signing_key;
     use libssz::SszEncode;
     use std::collections::HashSet;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv6Addr;
 
     use super::super::enr::{
         LocalEnrParams, QUIC_ENR_KEY, QUIC6_ENR_KEY, TCP6_ENR_KEY, UDP6_ENR_KEY, build_local_enr,
@@ -676,7 +717,21 @@ mod tests {
     }
 
     fn admit_record(record: &NodeRecord) -> Result<DiscoveredPeer, RejectReason> {
-        admit(record, &EnrForkId::local(), &[], TEST_COMMITTEE_COUNT)
+        admit_record_on(record, false)
+    }
+
+    fn admit_record_on(
+        record: &NodeRecord,
+        public_addresses_only: bool,
+    ) -> Result<DiscoveredPeer, RejectReason> {
+        let local = EnrForkId::local();
+        admit(
+            record,
+            &local,
+            &[],
+            TEST_COMMITTEE_COUNT,
+            public_addresses_only,
+        )
     }
 
     /// Build a record whose pairs are fully controlled, bypassing
@@ -723,6 +778,93 @@ mod tests {
                     .unwrap()
             ]
         );
+    }
+
+    /// On a public network a record is dialed only at public addresses, so one
+    /// naming this host, its network or a metadata service is refused. A
+    /// private network's peers live at those, so it admits them. An address
+    /// that names no single host is refused on both.
+    #[test]
+    fn a_record_is_dialed_only_where_its_networks_peers_can_be() {
+        let admitted = |ip: &str, public_only: bool| {
+            let ip: IpAddr = ip.parse().expect("an address");
+            let record = record_with(|pairs| {
+                set_admissible_entries(pairs);
+                pairs.set_extra_int(QUIC6_ENR_KEY, 9001);
+                pairs.ip = None;
+                pairs.ip6 = None;
+                match ip {
+                    IpAddr::V4(ip) => pairs.ip = Some(ip),
+                    IpAddr::V6(ip) => pairs.ip6 = Some(ip),
+                }
+            });
+            match admit_record_on(&record, public_only) {
+                Ok(peer) => {
+                    assert!(!peer.addrs.is_empty(), "{ip}");
+                    true
+                }
+                Err(reason) => {
+                    assert_eq!(reason, RejectReason::UndialableAddress, "{ip}");
+                    false
+                }
+            }
+        };
+        for ip in ["8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(admitted(ip, true), "{ip} on a public network");
+            assert!(admitted(ip, false), "{ip} on a private network");
+        }
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.7",
+            "172.16.0.10",
+            "192.168.1.5",
+            "100.64.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "fd12:3456:789a::1",
+            "fe80::1",
+        ] {
+            assert!(!admitted(ip, true), "{ip} on a public network");
+            assert!(admitted(ip, false), "{ip} on a private network");
+        }
+        for ip in [
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "239.255.255.250",
+            "::",
+            "ff02::1",
+            "::ffff:0.0.0.0",
+            "::ffff:224.0.0.1",
+        ] {
+            assert!(!admitted(ip, true), "{ip} on a public network");
+            assert!(!admitted(ip, false), "{ip} on a private network");
+        }
+    }
+
+    /// The filter discovery runs is told which kind of network it is on, and a
+    /// record with one public address is dialed at that one alone.
+    #[test]
+    fn a_public_networks_filter_dials_only_the_public_address_of_a_record() {
+        let record = record_with(|pairs| {
+            set_admissible_entries(pairs);
+            pairs.set_extra_int(QUIC6_ENR_KEY, 9001);
+            pairs.ip = Some(Ipv4Addr::new(10, 0, 0, 7));
+            pairs.ip6 = Some("2606:4700:4700::1111".parse().expect("an address"));
+        });
+        let filter = |public| LeanFilter::new(EnrForkId::local(), TEST_COMMITTEE_COUNT, public);
+        let dialed = |public| {
+            let peer = filter(public).dial_target(&record).expect("admitted");
+            let addrs: Vec<String> = peer.addrs.iter().map(Multiaddr::to_string).collect();
+            addrs
+                .iter()
+                .map(|addr| addr.split('/').nth(2).expect("an address").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dialed(true), ["2606:4700:4700::1111"]);
+        assert_eq!(dialed(false), ["10.0.0.7", "2606:4700:4700::1111"]);
     }
 
     #[test]
@@ -1061,7 +1203,7 @@ mod tests {
     // --- what discovery sees, and what the dial loop finds afterwards ---
 
     fn filter() -> LeanFilter {
-        LeanFilter::new(EnrForkId::local(), TEST_COMMITTEE_COUNT)
+        LeanFilter::new(EnrForkId::local(), TEST_COMMITTEE_COUNT, false)
     }
 
     /// What the dial loop would find for `record`, going the way it really
@@ -1219,6 +1361,90 @@ mod tests {
             });
             let peer = policy.dial_target(&record).expect("admitted");
             assert_eq!(peer.fork_recheck, recheck(remote, next_digest));
+        }
+    }
+
+    /// The fork-entry vectors `soundness/ethlib_vectors.txt` pins with
+    /// EthLib's `mayDisconnect`. Each vector's `ethlambda` is what this node's
+    /// admission filter decides about the peer's record by the epoch: it
+    /// refuses the record, or admits it with a fork recheck that is due by
+    /// then. That is the filter's decision only; this test does not show a
+    /// connected peer's transport being closed. `mayDisconnect` is a
+    /// permission, which this node may decline (a vector naming a
+    /// `refinement` the file defines, one that fits its inputs), but never
+    /// one it may take where EthLib does not give it.
+    #[test]
+    fn fork_entries_match_the_pinned_ethlib_vectors() {
+        use ethlambda_state_transition::beacon::ethlib_vectors::{hex_bytes, vectors};
+
+        let fork_id = |text: &str, line| {
+            let [digest, version, epoch] = text.split('/').collect::<Vec<_>>()[..] else {
+                panic!("line {line}: `{text}` is not digest/version/epoch");
+            };
+            EnrForkId {
+                fork_digest: hex_bytes(digest, line),
+                next_fork_version: hex_bytes(version, line),
+                next_fork_epoch: epoch.parse().expect("an epoch"),
+            }
+        };
+        let digest = |text: &str, line| (text != "none").then(|| hex_bytes::<4>(text, line));
+        for vector in vectors("may_disconnect") {
+            let line = vector.line;
+            let local = fork_id(vector.get("local"), line);
+            let remote = fork_id(vector.get("remote"), line);
+            let remote_next_digest = digest(vector.get("remote_nfd"), line);
+            let also_admitted = digest(vector.get("also_admitted"), line);
+            let policy = filter();
+            policy.set_fork_id(
+                local,
+                also_admitted.into_iter().collect(),
+                digest(vector.get("local_nfd"), line),
+            );
+            let record = record_with(|pairs| {
+                set_eth2(pairs, remote);
+                set_quic(pairs, 9001);
+                if let Some(next_digest) = remote_next_digest {
+                    pairs.set_extra(NFD_ENR_KEY, next_digest.to_vec());
+                }
+            });
+            let epoch = vector.u64("epoch");
+            let lets_go = policy
+                .dial_target(&record)
+                .is_none_or(|peer| peer.fork_recheck.is_some_and(|boundary| boundary <= epoch));
+            let ethlib = vector.bool("ethlib");
+            assert_eq!(lets_go, vector.bool("ethlambda"), "line {line}");
+            assert!(
+                !lets_go || ethlib,
+                "line {line}: this node lets go of a peer EthLib says to keep"
+            );
+            assert_eq!(
+                lets_go != ethlib,
+                vector.optional("refinement").is_some(),
+                "line {line}: a difference with EthLib, and only one, names its refinement"
+            );
+            // The reasons `ethlib_vectors.txt` defines, and the inputs each fits.
+            if let Some(refinement) = vector.optional("refinement") {
+                let fits = match refinement {
+                    "also_admitted" => {
+                        remote.fork_digest != local.fork_digest
+                            && also_admitted == Some(remote.fork_digest)
+                    }
+                    // One digest, next entries that differ (all that
+                    // makes mayDisconnect allow it), and no fork ahead.
+                    "no_fork_ahead" => {
+                        let local_next_digest = digest(vector.get("local_nfd"), line);
+                        local.fork_digest == remote.fork_digest
+                            && (local != remote || local_next_digest != remote_next_digest)
+                            && local.next_fork_epoch == FAR_FUTURE_EPOCH
+                            && remote.next_fork_epoch == FAR_FUTURE_EPOCH
+                    }
+                    other => panic!("line {line}: the file defines no `refinement={other}`"),
+                };
+                assert!(
+                    fits,
+                    "line {line}: `refinement={refinement}` does not fit the inputs"
+                );
+            }
         }
     }
 
