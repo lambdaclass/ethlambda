@@ -665,8 +665,8 @@ S0 network and Beacon API bounds, S2 light client and rewards".
 `ERA-001` joins S2. Its row is in the `S2 invariants` table under "Foundation,
 S0 network and Beacon API bounds, S2 light client and rewards".
 
-- A stalled or dropped era download is tried again, up to 10 times, from where
-  it stopped. A part that is not the rest of the file is refused.
+- A stalled or dropped era download gets up to 10 attempts in all, each from where
+  the last stopped. A part that is not the rest of the file is refused.
 
 7 tests, six patches.
 
