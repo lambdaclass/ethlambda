@@ -962,7 +962,7 @@ names = [
     "req_resp::handlers::tests::a_status_from_before_a_reconnect_changes_nothing",
     "req_resp::handlers::tests::a_status_request_from_a_peer_closed_for_silence_is_not_taken",
     "req_resp::handlers::tests::only_an_answer_over_a_held_connection_counts_as_life",
-    "req_resp::handlers::tests::the_status_2_fallback_shares_the_first_deadline",
+    "req_resp::handlers::tests::the_status_1_fallback_shares_the_first_deadline",
     "req_resp::handlers::tests::what_is_said_about_a_stay_is_bound_to_its_connections",
     "swarm_adapter::tests::a_request_for_a_stay_that_ended_does_not_reach_the_next",
     "tests::a_close_names_the_connections_of_its_own_stay",

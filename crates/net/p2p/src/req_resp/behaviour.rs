@@ -302,7 +302,7 @@ impl ReqRespEvent {
 /// [`BEACON_FETCH_MAX_CONCURRENT_STREAMS`] ones, the *aggregate* per-connection
 /// budget would inflate well past what a handshake, sent once per connection,
 /// ever needs open at a time. A retried handshake after `UnsupportedProtocols`
-/// (see `retry_status_on_other_version`) is the only case that can ever hold
+/// (see `retry_status_on_v1`) is the only case that can ever hold
 /// two of these open on one field at once, so this stays a small multiple of
 /// that rather than the layer's own default.
 const HANDSHAKE_MAX_CONCURRENT_STREAMS: usize = 8;
