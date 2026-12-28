@@ -2,16 +2,23 @@
 # Invariant: FC-001
 # Expect: beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing
 diff --git a/crates/blockchain/state_transition/src/beacon/gossip/block.rs b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
-index 86e3a4c94..105194170 100644
+index 737a327..74b3cb0 100644
 --- a/crates/blockchain/state_transition/src/beacon/gossip/block.rs
 +++ b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
-@@ -134,7 +134,8 @@ fn gloas_body_rules(
-     if bid.blob_kzg_commitments.len() as u64 > max_blobs {
-         return Err(RejectReason::TooManyBlobs);
+@@ -98,7 +98,7 @@ fn cheap_checks_gloas(
      }
--    eip_8560_rule(store, block.slot, !block.body.attester_slashings.is_empty())
-+    let _ = store;
-+    Ok(())
- }
- 
- /// [REJECT] (EIP-8560) A block subject to EIP-8560, one whose slot's epoch is
+     // [REJECT] The block contains no attester slashings.
+     let has_attester_slashings = !block.body.attester_slashings.is_empty();
+-    eip_8560_rule(store, block.slot, has_attester_slashings).map_err(Outcome::Reject)?;
++    let _ = eip_8560_rule(store, block.slot, has_attester_slashings);
+     // [IGNORE] The block is not from a future slot.
+     if is_future_slot(&config, block.slot, now_ms) {
+         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
+@@ -322,7 +322,6 @@ pub fn publication_checks(
+     block: &SignedBeaconBlock,
+     parent_state: &BeaconState,
+ ) -> Result<(), Outcome> {
+-    eip_8560_rule(store, block.slot(), block.has_attester_slashings()).map_err(Outcome::Reject)?;
+     let config = store.config();
+     let ancestry = || finalized_ancestry(store, block.parent_root()).verdict();
+     let Some(gloas_block) = as_gloas(block, "block::publication_checks") else {

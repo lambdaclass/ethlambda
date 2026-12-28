@@ -3,7 +3,7 @@
 //! bids on that slot are judged against.
 //!
 //! The rules are the specification's `validate_proposer_preferences_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.1),
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.3),
 //! split like [`super::envelope`]:
 //! [`cheap_checks`] inline in the p2p actor, [`stateful_checks`] on a blocking
 //! thread, reading cached states only. The caller records the preferences in
@@ -148,7 +148,7 @@ fn lookahead_state(
         // own, holds the proposal slot in its two-epoch window.
         let state_epoch = compute_epoch_at_slot(head_state.slot());
         let covers = state_epoch == proposal_epoch
-            || state_epoch + preset::MIN_SEED_LOOKAHEAD == proposal_epoch;
+            || state_epoch.checked_add(preset::MIN_SEED_LOOKAHEAD) == Some(proposal_epoch);
         if covers
             && dependent_root_at(&head_state, head_root, preferences.proposal_slot)
                 == Some(preferences.dependent_root)
@@ -179,14 +179,26 @@ pub fn validate(
 
 /// The spec's `is_valid_dependent_root`: `root == store.head()`, or some block
 /// in the index has `parent_root == root` and `slot > dependent_slot`.
+///
+/// Asked before anything of the message is authenticated, so not by a pass
+/// over the index, which a stalled finality makes long. When `root` is the
+/// head chain's block at `dependent_slot`, that chain's next block is such a
+/// child, and the cached head state tells. Otherwise only the live blocks past
+/// `dependent_slot` are looked at
+/// ([`Store::has_live_chain_child_after`]): for a proposal slot that has not
+/// started, those of the last few epochs. A read that fails answers `false`,
+/// which is an IGNORE.
 pub fn is_valid_dependent_root(store: &Store, root: Root, dependent_slot: Slot) -> bool {
-    if store.head().is_ok_and(|head| head == root) {
-        return true;
-    }
-    store
-        .block_index()
-        .values()
-        .any(|&(slot, parent_root)| parent_root == root && slot > dependent_slot)
+    let Ok(head) = store.head() else {
+        return false;
+    };
+    head == root
+        || store
+            .cached_state(CacheKey::BlockState(head))
+            .is_some_and(|state| ancestor_at(&state, head, dependent_slot) == Some(root))
+        || store
+            .has_live_chain_child_after(&root, dependent_slot)
+            .unwrap_or(false)
 }
 
 /// `ancestor_at(state, state_block_root, compute_shuffling_dependent_slot(
@@ -510,6 +522,76 @@ mod tests {
         assert!(scene.store.cached_state(key).is_none());
         assert_eq!(stateful_checks(&scene.store, &preferences), Outcome::Accept);
         assert!(scene.store.cached_state(key).is_some());
+    }
+
+    /// Whether a dependent root is possible is answered without a look at the
+    /// live blocks up to the dependent slot, of which a stalled finality keeps
+    /// thousands: a row there that does not decode would panic a pass over the
+    /// index.
+    #[test]
+    fn a_dependent_root_is_judged_without_reading_the_live_blocks_before_its_slot() {
+        use crate::beacon::gossip::test_support::{insert_indexed_block, store_on};
+        use ethlambda_storage::backend::InMemoryBackend;
+        use ethlambda_storage::{StorageBackend as _, Table};
+
+        let backend = std::sync::Arc::new(InMemoryBackend::new());
+        let mut store = store_on(backend.clone(), 0, Config::mainnet());
+        let [old, dependent, child, sibling] = [1, 2, 3, 4].map(Root::repeat_byte);
+        for (slot, root, parent) in [
+            (3, old, Root::ZERO),
+            (9, dependent, old),
+            (12, child, dependent),
+            (13, sibling, old),
+        ] {
+            insert_indexed_block(&mut store, slot, root, parent);
+        }
+        let mut key = 2u64.to_be_bytes().to_vec();
+        key.extend_from_slice(&[7; 32]);
+        let mut batch = backend.begin_write().expect("write batch");
+        batch
+            .put_batch(Table::LiveChain, vec![(key, vec![0xff; 3])])
+            .expect("put");
+        batch.commit().expect("commit");
+
+        let possible = |root, dependent_slot| is_valid_dependent_root(&store, root, dependent_slot);
+        assert!(possible(dependent, 9), "its child is past the slot");
+        assert!(possible(dependent, 11));
+        assert!(!possible(dependent, 12), "its child is not past the slot");
+        assert!(possible(old, 12), "by the later of its children");
+        assert!(!possible(child, 9), "no child");
+        assert!(!possible(old, Slot::MAX));
+        assert!(possible(Root::ZERO, Slot::MAX), "the head");
+    }
+
+    /// Preferences naming a dependent block many epochs behind the proposal
+    /// are ignored rather than have its state run through all of them; one at
+    /// the bound is still judged.
+    #[test]
+    fn a_dependent_state_is_advanced_no_more_epochs_than_the_bound() {
+        let scene = scene_at(2 * slots_per_epoch(), |_| {});
+        let checkpoint = |epoch| CacheKey::CheckpointState {
+            epoch,
+            root: PARENT,
+        };
+        // The head, at epoch 2, is the dependent block of every later epoch
+        // for as long as nothing is built on it. The lookahead of an epoch's
+        // proposals is read off the state of the epoch before.
+        let judged = |state_epoch: Epoch| {
+            let mut preferences = preferences_for(&scene, PARENT, 0);
+            preferences.message.proposal_slot = (state_epoch + 1) * slots_per_epoch();
+            stateful_checks(&scene.store, &preferences)
+        };
+
+        assert_eq!(judged(7), ignore(IgnoreReason::StateUnavailable));
+        assert!(scene.store.cached_state(checkpoint(7)).is_none());
+
+        assert_ne!(judged(6), ignore(IgnoreReason::StateUnavailable));
+        let advanced = scene.store.cached_state(checkpoint(6)).expect("advanced");
+        assert_eq!(advanced.slot(), 6 * slots_per_epoch());
+        assert!(
+            cached_checkpoint_state(&scene.store, Epoch::MAX, PARENT).is_none(),
+            "however far"
+        );
     }
 
     /// The checkpoint state a gossip check advances goes through the store's

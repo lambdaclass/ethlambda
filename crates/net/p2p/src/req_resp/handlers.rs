@@ -62,6 +62,7 @@ use crate::lean::messages::{BlocksByRootRequest, RequestedBlockRoots, Status};
 use crate::lean::protocols::MAX_REQUEST_BLOCKS;
 use crate::peer_heads::{self, Report};
 use crate::peer_lifecycle::Stay;
+use crate::req_resp::encoding::BLOCKS_RESPONSE_BYTE_BUDGET;
 use crate::req_resp::messages::BlocksByRangeRequest;
 use crate::swarm_adapter::{OutboundEnd, OutboundOutcome};
 use crate::{
@@ -72,6 +73,7 @@ use crate::{
 };
 use ethlambda_types::time::unix_now_ms;
 use libp2p::request_response::ResponseChannel;
+use libssz::SszEncode as _;
 
 /// Handle an inbound request's event. `protocol` names which
 /// [`ReqResp`](super::ReqResp) field `event` came from.
@@ -511,9 +513,8 @@ async fn handle_outbound_response(
                             // needs the narrower type.
                             let blocks = lean_blocks(blocks);
                             handle_lean_blocks_by_range_response(
-                                server, blocks, peer, start_slot, end_slot,
-                            )
-                            .await;
+                                blocks, peer, start_slot, end_slot, session, ctx,
+                            );
                         }
                     }
                     // Unreachable: a column request negotiates the
@@ -1250,13 +1251,16 @@ fn lean_blocks_by_range(store: &Store, start_slot: u64, count: u64) -> Option<St
 /// attempt and must go through [`handle_fetch_failure`], or the root stays in
 /// `pending_root_requests` and deduplicates every later fetch of it.
 ///
-/// Finding the block means computing each block's root, which merkleizes its
-/// whole body. A beacon block's body carries an execution payload, and an
-/// answer may hold up to `MAX_REQUEST_BLOCKS_DENEB` of them, so on the beacon
-/// wire that runs off the actor ([`check_beacon_by_root_answer`]) and the
-/// answer comes back as `BeaconByRootChecked`
-/// ([`finish_beacon_blocks_by_root_response`]). A lean block's body is its
-/// attestations, so lean finds it here.
+/// One of more than one block is a failed attempt too, whatever it carries: the
+/// request allows one, and each of the others is a decode and a merkleization
+/// the peer gets out of this node for nothing.
+///
+/// Telling whether the block is the one asked for means computing its root,
+/// which merkleizes its whole body, so that runs off the actor
+/// ([`check_beacon_by_root_answer`]) and the answer comes back as
+/// `BeaconByRootChecked` ([`finish_beacon_blocks_by_root_response`]). Both are
+/// named for the wire whose blocks carry an execution payload, and serve lean's
+/// as they are.
 ///
 /// Either chain's block then goes to its chain actor as
 /// `BlockSource::ByRoot` ([`take_by_root_answer`]). `blockchain` is `None`
@@ -1273,79 +1277,71 @@ async fn handle_blocks_by_root_response(
     let received = blocks.len();
     trace!(%peer, count = received, "Received BlocksByRoot response");
 
-    if server.wire.is_beacon() {
-        let back = ctx.clone();
-        let permits = &server.by_root_check_permits;
-        let taken = check_beacon_by_root_answer(permits, blocks, requested_root, move |block| {
-            let message = p2p_protocol::BeaconByRootChecked {
-                peer,
-                request_id,
-                requested_root,
-                block: block.map(Box::new),
-                received,
-            };
-            let _ = back
-                .send(message)
-                .inspect_err(|err| warn!(%err, "Failed to report a by-root answer's check"));
-        });
-        // Turned away because every check permit is taken: this node's load,
-        // not anything the peer sent, so the peer is never charged. The fetch
-        // is asked again shortly, of any peer, while this answer's request is
-        // still the one it waits on: for free up to `MAX_BUSY_BY_ROOT_RETRIES`
-        // times in a row, then spending one of the fetch's attempts each time,
-        // so its own retry ladder bounds how long the load can keep it going.
-        if !taken
-            && by_root_answer_is_current(server, requested_root, request_id)
-            && let Some(pending) = server.pending_root_requests.get_mut(&requested_root)
-        {
-            pending.busy_retries += 1;
-            let busy_retries = pending.busy_retries;
-            let delay = if busy_retries <= MAX_BUSY_BY_ROOT_RETRIES {
-                Some(BUSY_BY_ROOT_RETRY_DELAY)
-            } else {
-                spend_root_attempt(pending)
-            };
-            let Some(delay) = delay else {
-                error!(
-                    root = %requested_root,
-                    "Block fetch turned away for want of check permits after max retries, giving up"
-                );
-                server.pending_root_requests.remove(&requested_root);
-                return;
-            };
-            debug!(
-                %peer,
-                busy_retries,
-                expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
-                "Every by-root answer check permit is taken; asking for the block again"
-            );
-            send_after(
-                delay,
-                ctx.clone(),
-                p2p_protocol::RetryBlockFetch {
-                    root: requested_root,
-                    after: request_id,
-                },
-            );
-        }
+    if let Err(reason) = check_answer_length(received, 1) {
+        debug!(
+            %peer,
+            %reason,
+            expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
+            "Refusing a BlocksByRoot answer to a request for one block"
+        );
+        handle_fetch_failure(server, requested_root, request_id, peer, ctx).await;
         return;
     }
 
-    // Requests carry a single root, so at most one block can answer one and
-    // anything else the peer sent is unsolicited.
-    let answer = blocks
-        .into_iter()
-        .find(|block| block.message_hash_tree_root() == requested_root);
-    take_by_root_answer(
-        server,
-        answer,
-        peer,
-        requested_root,
-        request_id,
-        received,
-        ctx,
-    )
-    .await;
+    let back = ctx.clone();
+    let permits = &server.by_root_check_permits;
+    let taken = check_beacon_by_root_answer(permits, blocks, requested_root, move |block| {
+        let message = p2p_protocol::BeaconByRootChecked {
+            peer,
+            request_id,
+            requested_root,
+            block: block.map(Box::new),
+            received,
+        };
+        let _ = back
+            .send(message)
+            .inspect_err(|err| warn!(%err, "Failed to report a by-root answer's check"));
+    });
+    // Turned away because every check permit is taken: this node's load,
+    // not anything the peer sent, so the peer is never charged. The fetch
+    // is asked again shortly, of any peer, while this answer's request is
+    // still the one it waits on: for free up to `MAX_BUSY_BY_ROOT_RETRIES`
+    // times in a row, then spending one of the fetch's attempts each time,
+    // so its own retry ladder bounds how long the load can keep it going.
+    if !taken
+        && by_root_answer_is_current(server, requested_root, request_id)
+        && let Some(pending) = server.pending_root_requests.get_mut(&requested_root)
+    {
+        pending.busy_retries += 1;
+        let busy_retries = pending.busy_retries;
+        let delay = if busy_retries <= MAX_BUSY_BY_ROOT_RETRIES {
+            Some(BUSY_BY_ROOT_RETRY_DELAY)
+        } else {
+            spend_root_attempt(pending)
+        };
+        let Some(delay) = delay else {
+            error!(
+                root = %requested_root,
+                "Block fetch turned away for want of check permits after max retries, giving up"
+            );
+            server.pending_root_requests.remove(&requested_root);
+            return;
+        };
+        debug!(
+            %peer,
+            busy_retries,
+            expected_root = %ethlambda_types::ShortRoot(&requested_root.0),
+            "Every by-root answer check permit is taken; asking for the block again"
+        );
+        send_after(
+            delay,
+            ctx.clone(),
+            p2p_protocol::RetryBlockFetch {
+                root: requested_root,
+                after: request_id,
+            },
+        );
+    }
 }
 
 /// How long a fetch whose answer was turned away for want of a check permit
@@ -1518,37 +1514,122 @@ async fn take_by_root_answer(
         .inspect_err(|err| error!(%err, "Failed to forward fetched block to blockchain"));
 }
 
-async fn handle_lean_blocks_by_range_response(
-    server: &mut P2PServer,
+/// The last slot a block range answer speaks for: `end_slot`, the last one
+/// asked for, unless the reader cut the answer at its byte budget. The slots
+/// past the last block read are then unread rather than empty, so the batch
+/// ends at that block and the next one asks from the slot after it. Taking a
+/// cut answer for the whole range would have range sync move past blocks the
+/// peer did send.
+///
+/// `blocks` are the slot and SSZ size of each block in the range. The reader
+/// stops as soon as it has read `BLOCKS_RESPONSE_BYTE_BUDGET`, so an answer
+/// that weighs less was read to its end. One that ended exactly there is taken
+/// for cut too, which costs one more request.
+fn last_slot_answered(end_slot: u64, blocks: impl Iterator<Item = (u64, usize)>) -> u64 {
+    let (last, read) = blocks.fold((None, 0_usize), |(last, read), (slot, size)| {
+        (last.max(Some(slot)), read.saturating_add(size))
+    });
+    match last {
+        Some(last) if read >= BLOCKS_RESPONSE_BYTE_BUDGET => last,
+        _ => end_slot,
+    }
+}
+
+/// Take delivery of a lean range answer: check it off the actor
+/// ([`check_lean_range_answer`] computes every block's root), and have it back
+/// as `LeanRangeChecked` ([`finish_lean_blocks_by_range_response`]).
+///
+/// `session` is the one the request recorded when it was sent, as on beacon.
+fn handle_lean_blocks_by_range_response(
     blocks: Vec<SignedBlock>,
     peer: PeerId,
     start_slot: u64,
     end_slot: u64,
+    session: Option<u64>,
+    ctx: &Context<P2PServer>,
 ) {
     trace!(%peer, count = blocks.len(), "Received BlocksByRange response");
 
-    let blocks: Vec<_> = blocks
-        .into_iter()
-        .filter(|block| {
-            let slot = block.message.slot;
-            let in_range = (start_slot..=end_slot).contains(&slot);
-            if !in_range {
-                debug!(%peer, %slot, start_slot, end_slot, "Received block outside requested range");
-            }
-            in_range
-        })
-        .collect();
+    let back = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check_lean_range_answer(&blocks, start_slot, end_slot)
+        }))
+        .unwrap_or_else(|_| Err("the check panicked".to_string()));
+        let message = p2p_protocol::LeanRangeChecked {
+            peer,
+            session,
+            blocks,
+            start_slot,
+            end_slot,
+            checked,
+        };
+        let _ = back
+            .send(message)
+            .inspect_err(|err| warn!(%err, "Failed to report a range answer's check"));
+    });
+}
+
+/// Hold a lean range answer to its request ([`check_block_range_answer`]) and
+/// to being one chain ([`check_range_chain`]), and return the root of its last
+/// block, for the next batch to be linked by (see `HeadWatch::note_delivery`).
+fn check_lean_range_answer(
+    blocks: &[SignedBlock],
+    start_slot: u64,
+    end_slot: u64,
+) -> Result<H256, String> {
+    let slot = |block: &SignedBlock| block.message.slot;
+    let root = |block: &SignedBlock| block.message.hash_tree_root();
+    let last = check_block_range_answer(blocks, slot, start_slot, end_slot)?;
+    check_range_chain(blocks, slot, |block| block.message.parent_root, root)?;
+    Ok(root(last))
+}
+
+/// The rest of [`handle_lean_blocks_by_range_response`], once
+/// [`check_lean_range_answer`] has run off the actor: refuse the batch if it
+/// failed, else forward it to the chain actor and move range sync on. `checked`
+/// carries the root of the batch's last block.
+///
+/// Dropped if the session that asked for it has ended meanwhile, for the
+/// reasons [`finish_beacon_blocks_by_range_response`] gives.
+pub(crate) async fn finish_lean_blocks_by_range_response(
+    server: &mut P2PServer,
+    peer: PeerId,
+    session: Option<u64>,
+    blocks: Vec<SignedBlock>,
+    start_slot: u64,
+    end_slot: u64,
+    checked: Result<H256, String>,
+) {
+    if server.range_sync_state.as_ref().map(|state| state.id) != session {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            "Dropping a BlocksByRange answer from a range session that has ended"
+        );
+        return;
+    }
     // No block in the range asked for is as good as no answer, below the head
     // the peer claims too, although an honest chain can skip every slot of
     // such a span: the two cannot be told apart from here, and a peer excused
     // for it would take a batch on every `Status` it sends, the session's
     // cursor never moving past the span (see the stall window in
     // `docs/spec_deviations.md`).
-    if blocks.is_empty() {
-        fail_range_request(server, &peer, end_slot);
-        debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
-        return;
-    }
+    let last_root = match checked {
+        Ok(last_root) => last_root,
+        Err(reason) => {
+            debug!(%peer, start_slot, end_slot, %reason, "Refusing a BlocksByRange answer");
+            fail_range_request(server, &peer, end_slot);
+            return;
+        }
+    };
+    let end_slot = last_slot_answered(
+        end_slot,
+        blocks
+            .iter()
+            .map(|block| (block.message.slot, block.encoded_len())),
+    );
 
     let Some(ref blockchain) = server.blockchain else {
         server.end_range_session();
@@ -1556,20 +1637,20 @@ async fn handle_lean_blocks_by_range_response(
         return;
     };
 
-    // The lowest block's parent links this batch to the one below it; see
-    // `HeadWatch::note_delivery`.
-    let first = blocks
-        .iter()
-        .map(|block| &block.message)
-        .min_by_key(|block| block.slot)
-        .map(|block| BatchBlock {
-            slot: block.slot,
-            root: block.parent_root,
-        });
-    let mut handed_over_through: Option<BatchBlock> = None;
+    // The first block's parent links this batch to the one below it, and the
+    // last one's root to the one above; see `HeadWatch::note_delivery`. The
+    // check passed them in slot order.
+    let first = blocks.first().map(|block| BatchBlock {
+        slot: block.message.slot,
+        root: block.message.parent_root,
+    });
+    let last = blocks.last().map(|block| BatchBlock {
+        slot: block.message.slot,
+        root: last_root,
+    });
+    let mut handed_over_through: Option<u64> = None;
     for block in blocks {
         let slot = block.message.slot;
-        let block_root = block.message.hash_tree_root();
         let handed_over = blockchain.new_block(
             SignedBeaconBlock::Lean(block),
             BlockSource::Sync,
@@ -1581,17 +1662,10 @@ async fn handle_lean_blocks_by_range_response(
             // `range_sync_target`.
             Ok(_) => {
                 server.range_fetched_through = server.range_fetched_through.max(slot);
-                if handed_over_through.is_none_or(|last| last.slot < slot) {
-                    handed_over_through = Some(BatchBlock {
-                        slot,
-                        root: block_root,
-                    });
-                }
+                handed_over_through = Some(slot);
             }
             Err(err) => error!(
-                %err, %slot, %peer,
-                block_root = %ethlambda_types::ShortRoot(&block_root.0),
-                "Failed to forward range-fetched block to blockchain"
+                %err, %slot, %peer, "Failed to forward range-fetched block to blockchain"
             ),
         }
     }
@@ -1599,17 +1673,17 @@ async fn handle_lean_blocks_by_range_response(
     // Whether what was handed over imports is judged by the head: reaching it
     // ends the peer's run of failures, and a whole window without reaching it
     // makes the peer a suspect (see `expire_range_watermark`).
-    let (Some(first), Some(last)) = (first, handed_over_through) else {
+    let (Some(first), Some(handed_over_through)) = (first, handed_over_through) else {
         // Nothing reached the chain actor, whose mailbox is gone: the session
         // makes no progress, and the peer is not to blame.
         server.end_range_session();
         return;
     };
     // Judged by the end it was asked for, unless the next batch shows the
-    // slots after its last block empty (see `HeadWatch::note_delivery`).
-    server
-        .head_watch
-        .note_delivery(peer, end_slot, first, Some(last));
+    // slots after its last block empty (see `HeadWatch::note_delivery`). A last
+    // block that never reached the actor links nothing.
+    let last = last.filter(|last| last.slot == handed_over_through);
+    server.head_watch.note_delivery(peer, end_slot, first, last);
     if let Some(state) = &mut server.range_sync_state {
         state.complete_batch(end_slot);
         if range_session_exhausted(state) {
@@ -5063,6 +5137,31 @@ fn take_column_answer(
     settled.into_iter().next().map(|(_, outcome)| outcome)
 }
 
+/// Check that a block range answer, on either chain, is one its request allows:
+/// at least one block and no more than the slots `start_slot..=end_slot` hold,
+/// every one of them at one of those slots. Returns its last block.
+///
+/// Judged on the answer as received, as [`check_column_range_answer`] is: a
+/// block outside the range used to be dropped and the rest taken, which let a
+/// peer pad an answer with as many as the wire allows, each decoded here, as
+/// long as one was asked for. Reads slots alone, so it is cheap enough for the
+/// actor.
+fn check_block_range_answer<B>(
+    blocks: &[B],
+    slot: impl Fn(&B) -> u64,
+    start_slot: u64,
+    end_slot: u64,
+) -> Result<&B, String> {
+    let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
+    check_answer_length(blocks.len(), slots)?;
+    for slot in blocks.iter().map(slot) {
+        if !(start_slot..=end_slot).contains(&slot) {
+            return Err(format!("slot {slot} was not asked for"));
+        }
+    }
+    blocks.last().ok_or_else(|| "no block".to_string())
+}
+
 /// Check that a range answer is what `BeaconBlocksByRange` promises: blocks
 /// "in consecutive order", strictly ascending by slot, each one's
 /// `parent_root` the root of the block before it.
@@ -5111,11 +5210,10 @@ fn check_range_chain<B: Sync>(
 ///
 /// The counterpart of [`handle_lean_blocks_by_range_response`]. The by-root
 /// answer has no counterpart here, because it needs none:
-/// [`handle_blocks_by_root_response`] answers for both wires. A block outside
-/// the range is dropped on its own rather than failing the batch, since the
-/// rest of the answer may still be what was requested; an answer with no
-/// block in the range fails it, like an empty one, and so does one whose
-/// blocks in the range are not a single chain in slot order
+/// [`handle_blocks_by_root_response`] answers for both wires. An answer the
+/// request does not allow is refused whole ([`check_block_range_answer`]): an
+/// empty one, one of more blocks than slots asked for, or one with a block
+/// outside them. So is one whose blocks are not a single chain in slot order
 /// ([`check_range_chain`]). The chunk-level checks that fail the whole answer,
 /// on the fork digest and the SSZ shape, already ran in the codec.
 ///
@@ -5135,21 +5233,19 @@ async fn handle_beacon_blocks_by_range_response(
     trace!(%peer, count = blocks.len(), "Received beacon blocks response");
 
     let received = blocks.len();
-    let blocks: Vec<_> = blocks
-        .into_iter()
-        .filter(|block| {
-            let slot = block.slot();
-            let in_range = (start_slot..=end_slot).contains(&slot);
-            if !in_range {
-                debug!(%peer, %slot, start_slot, end_slot, "Beacon block outside requested range");
-            }
-            in_range
-        })
-        .collect();
-    // As on lean: no block in the range asked for is as good as no answer.
-    if blocks.is_empty() {
+    // As on lean, an empty answer fails too.
+    if let Err(reason) =
+        check_block_range_answer(&blocks, SignedBeaconBlock::slot, start_slot, end_slot)
+    {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            received,
+            %reason,
+            "Refusing a BeaconBlocksByRange answer"
+        );
         fail_recorded_range_request(server, &peer, end_slot, session);
-        debug!(%peer, start_slot, end_slot, "Received no block in the requested range");
         return;
     }
 
@@ -5268,6 +5364,12 @@ async fn take_checked_beacon_range_answer(
         fail_range_request(server, &peer, end_slot);
         return false;
     }
+    let end_slot = last_slot_answered(
+        end_slot,
+        blocks
+            .iter()
+            .map(|block| (block.slot(), block.encoded_len())),
+    );
 
     let Some(ref blockchain) = server.blockchain else {
         // No actor to forward into. A range session makes no progress either
@@ -5520,6 +5622,7 @@ pub(crate) mod tests {
                 fork_id: EnrForkId::local(),
                 next_fork_digest: None,
                 custody_group_count: None,
+                public_addresses_only: false,
             },
             0,
             None,
@@ -5608,6 +5711,9 @@ pub(crate) mod tests {
             )),
             column_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::COLUMN_CHECK_PERMITS,
+            )),
+            gossip_column_checks: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::GOSSIP_COLUMN_CHECKS,
             )),
             by_root_check_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::BY_ROOT_CHECK_PERMITS,
@@ -8153,6 +8259,74 @@ pub(crate) mod tests {
         assert_eq!(server.peer_heads.failure_streak(&peer), 1);
     }
 
+    /// The reader stops a block answer at its byte budget, so the slots after
+    /// its last block are unread, not empty: the batch ends at that block and
+    /// the next one starts right after it. An answer under the budget covers
+    /// every slot it was asked for, empty ones included.
+    #[tokio::test]
+    async fn a_beacon_batch_cut_at_the_byte_budget_ends_at_its_last_block() {
+        let peer = PeerId::random();
+        let (mut server, mut seen) = range_answer_server(peer).await;
+        server.range_sync_state = Some(RangeSyncState::new(10..2000, peer, 2000));
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
+
+        let mut heavy = beacon_chain_at(&[10, 11, 13]);
+        let transaction = vec![0_u8; BLOCKS_RESPONSE_BYTE_BUDGET / heavy.len()];
+        for block in &mut heavy {
+            let SignedBeaconBlock::Fulu(block) = block else {
+                panic!("a chain of fulu blocks");
+            };
+            block.message.body.execution_payload.transactions =
+                vec![transaction.clone().try_into().expect("within the limit")]
+                    .try_into()
+                    .expect("one transaction");
+        }
+        take_checked_beacon_range_answer(&mut server, peer, session, heavy, 10, 137, 3, Ok(()))
+            .await;
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 13]);
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 14..2000);
+
+        take_checked_beacon_range_answer(
+            &mut server,
+            peer,
+            session,
+            beacon_chain_at(&[14, 15]),
+            14,
+            141,
+            2,
+            Ok(()),
+        )
+        .await;
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 142..2000);
+    }
+
+    /// The same on lean, whose proofs weigh up to 512 KiB a block.
+    #[tokio::test]
+    async fn a_lean_batch_cut_at_the_byte_budget_ends_at_its_last_block() {
+        const PROOF: usize = 512 * 1024;
+        let peer = PeerId::random();
+        let (mut server, _seen) = range_answer_server(peer).await;
+        server.range_sync_state = Some(RangeSyncState::new(1..5000, peer, 5000));
+
+        let read = (BLOCKS_RESPONSE_BYTE_BUDGET / PROOF) as u64;
+        let slots: Vec<u64> = (1..=read).collect();
+        let mut heavy = lean_chain_at(&slots);
+        for block in &mut heavy {
+            block.proof.proof = vec![0_u8; PROOF].try_into().expect("at the limit");
+        }
+        take_lean_range_answer(&mut server, heavy, peer, 1, 1024).await;
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, read + 1..5000);
+
+        let light = vec![signed_block(read + 1, H256::ZERO)];
+        let end = read + 1024;
+        take_lean_range_answer(&mut server, light, peer, read + 1, end).await;
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, end + 1..5000);
+    }
+
     #[tokio::test]
     async fn a_checked_batch_counts_only_for_the_session_that_sent_it() {
         let peer = PeerId::random();
@@ -10274,6 +10448,257 @@ pub(crate) mod tests {
         assert!(!state.peer_set.contains_key(&liar));
     }
 
+    /// Take `blocks` as `peer`'s answer for `start_slot..=end_slot` to the
+    /// session running now: checked, then finished, as the actor and its
+    /// blocking task do between them.
+    async fn take_lean_range_answer(
+        server: &mut P2PServer,
+        blocks: Vec<SignedBlock>,
+        peer: PeerId,
+        start_slot: u64,
+        end_slot: u64,
+    ) {
+        let session = server.range_sync_state.as_ref().map(|state| state.id);
+        let checked = check_lean_range_answer(&blocks, start_slot, end_slot);
+        finish_lean_blocks_by_range_response(
+            server, peer, session, blocks, start_slot, end_slot, checked,
+        )
+        .await;
+    }
+
+    /// Lean blocks at `slots`, each built on the one before: a range answer
+    /// that passes [`check_lean_range_answer`].
+    fn lean_chain_at(slots: &[u64]) -> Vec<SignedBlock> {
+        let mut parent = H256::repeat_byte(0xff);
+        slots
+            .iter()
+            .map(|&slot| {
+                let block = signed_block(slot, parent);
+                parent = block.message.hash_tree_root();
+                block
+            })
+            .collect()
+    }
+
+    /// A range answer holds at most one block a slot asked for, every one at
+    /// one of those slots, on either chain. One stray block refuses the whole
+    /// answer, where it used to be dropped and the rest taken.
+    #[test]
+    fn a_block_range_answer_its_request_does_not_allow_is_refused() {
+        let check = |slots: &[u64], start: u64, end: u64| {
+            let beacon = beacon_chain_at(slots);
+            let beacon =
+                check_block_range_answer(&beacon, SignedBeaconBlock::slot, start, end).map(|_| ());
+            let lean = check_lean_range_answer(&lean_chain_at(slots), start, end).map(|_| ());
+            assert_eq!(lean, beacon, "{slots:?} for {start}..={end}");
+            beacon
+        };
+        assert_eq!(check(&[10, 11, 12], 10, 12), Ok(()));
+        assert_eq!(check(&[11], 10, 12), Ok(()));
+        assert_eq!(check(&[u64::MAX], u64::MAX, u64::MAX), Ok(()));
+
+        for (slots, start, end, reason) in [
+            (&[][..], 10, 12, "no block"),
+            (&[9, 10, 11], 10, 12, "slot 9 was not asked for"),
+            (&[10, 11, 13], 10, 12, "slot 13 was not asked for"),
+            (
+                &[10, 11, 12],
+                10,
+                11,
+                "3 items, more than the 2 the request allows",
+            ),
+        ] {
+            assert_eq!(check(slots, start, end), Err(reason.to_string()));
+        }
+    }
+
+    /// A lean range answer is held to being one chain in slot order, as a
+    /// beacon one is, and a good one yields its last block's root.
+    #[test]
+    fn a_lean_range_answer_that_is_not_one_chain_is_refused() {
+        let blocks = lean_chain_at(&[10, 11, 14]);
+        let last_root = blocks[2].message.hash_tree_root();
+        assert_eq!(check_lean_range_answer(&blocks, 10, 20), Ok(last_root));
+
+        let mut out_of_order = blocks.clone();
+        out_of_order.swap(0, 1);
+        let repeated = vec![blocks[0].clone(); 3];
+        let unlinked = [10, 11, 12].map(|slot| signed_block(slot, H256::ZERO));
+        for refused in [out_of_order, repeated, unlinked.to_vec()] {
+            assert!(check_lean_range_answer(&refused, 10, 20).is_err());
+        }
+    }
+
+    /// Lean's range answer is hashed on the blocking pool, and so is its
+    /// by-root answer: the p2p actor's thread computes no root for either.
+    /// Lean merkleizes its `Block` through the convenience trait, so this
+    /// counts every root.
+    #[tokio::test]
+    async fn lean_block_answers_are_hashed_off_the_actor() {
+        use ethlambda_types::primitives::hash_tree_roots_computed;
+
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let blocks = lean_chain_at(&[10, 11, 12]);
+        let wanted = blocks[0].clone();
+        let root = wanted.message.hash_tree_root();
+        let request = request_id(&server, ReqRespProtocol::LeanBlocksByRoot).await;
+        await_block(&mut server, root, request);
+
+        let before = hash_tree_roots_computed::on_this_thread();
+        handle_lean_blocks_by_range_response(blocks, peer, 10, 12, None, &ctx);
+        let answer = vec![SignedBeaconBlock::Lean(wanted)];
+        handle_blocks_by_root_response(&mut server, answer, peer, root, request, &ctx).await;
+        assert_eq!(
+            hash_tree_roots_computed::on_this_thread(),
+            before,
+            "a root was computed on the actor"
+        );
+        // Neither charged nor resolved before its check is back.
+        assert_eq!(root_fetch(&server, root), (1, 0, Some(request)));
+    }
+
+    /// Record a first attempt at `root`, whose request is `request`.
+    fn await_block(server: &mut P2PServer, root: H256, request: ReqRespRequestId) {
+        server.pending_root_requests.insert(
+            root,
+            PendingRequest {
+                attempts: 1,
+                failed_peers: HashSet::new(),
+                in_flight: Some(request),
+                busy_retries: 0,
+            },
+        );
+    }
+
+    /// A by-root request names one block, so an answer of more is refused on
+    /// its count, whatever it carries: a failed attempt charged to its peer,
+    /// with nothing hashed. On both wires.
+    #[tokio::test]
+    async fn a_by_root_answer_of_more_than_one_block_is_a_failed_attempt() {
+        use ethlambda_types::primitives::hash_tree_roots_computed;
+
+        let lean = |blocks: Vec<SignedBlock>| -> Vec<SignedBeaconBlock> {
+            blocks.into_iter().map(SignedBeaconBlock::Lean).collect()
+        };
+        for (mut server, protocol, blocks) in [
+            (
+                beacon_server_with(&[]).await,
+                ReqRespProtocol::BeaconBlocksByRoot,
+                beacon_chain_at(&[10, 11]),
+            ),
+            (
+                unconnected_server().await,
+                ReqRespProtocol::LeanBlocksByRoot,
+                lean(lean_chain_at(&[10, 11])),
+            ),
+        ] {
+            let context = elsewhere().await;
+            let ctx = context.context();
+            let peer = connected_peer(&mut server);
+            // The block asked for is there, first.
+            let root = blocks[0].message_hash_tree_root();
+            let request = request_id(&server, protocol).await;
+            await_block(&mut server, root, request);
+
+            let before = hash_tree_roots_computed::on_this_thread();
+            let repeated = vec![blocks[0].clone(); 2];
+            for answer in [blocks.clone(), repeated] {
+                await_block(&mut server, root, request);
+                handle_blocks_by_root_response(&mut server, answer, peer, root, request, &ctx)
+                    .await;
+                // Charged, and waiting out the backoff before it asks again.
+                assert_eq!(
+                    root_fetch(&server, root),
+                    (2, 1, Some(request)),
+                    "{protocol:?}"
+                );
+                assert_eq!(
+                    server.by_root_check_permits.available_permits(),
+                    crate::BY_ROOT_CHECK_PERMITS
+                );
+            }
+            assert_eq!(hash_tree_roots_computed::on_this_thread(), before);
+
+            // The block alone goes on to its check, its peer not charged.
+            await_block(&mut server, root, request);
+            let answer = vec![blocks[0].clone()];
+            handle_blocks_by_root_response(&mut server, answer, peer, root, request, &ctx).await;
+            assert_eq!(root_fetch(&server, root), (1, 0, Some(request)));
+        }
+    }
+
+    /// A beacon range answer its request does not allow fails the batch, and
+    /// none of its blocks reaches the chain actor, the ones asked for
+    /// included.
+    #[tokio::test]
+    async fn a_padded_beacon_range_answer_fails_its_batch() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        for slots in [&[10, 11, 500][..], &[9, 10], &[10, 11, 12, 13, 14, 15]] {
+            let peer = PeerId::random();
+            let (mut server, mut seen) = range_answer_server(peer).await;
+            server.range_sync_state = Some(RangeSyncState::new(10..2000, peer, 2000));
+            let session = server.range_sync_state.as_ref().map(|state| state.id);
+
+            let blocks = beacon_chain_at(slots);
+            handle_beacon_blocks_by_range_response(
+                &mut server,
+                peer,
+                blocks,
+                10,
+                14,
+                session,
+                &ctx,
+            )
+            .await;
+
+            assert!(server.range_sync_state.is_none(), "its only peer failed");
+            assert_eq!(server.peer_heads.failure_streak(&peer), 1, "{slots:?}");
+            assert!(forwarded_slots(&mut seen).is_empty());
+        }
+    }
+
+    /// A lean batch checked off the actor counts only for the session that
+    /// asked for it: one that ended meanwhile has its batch dropped, good or
+    /// bad, and the running session's own is forwarded and moves it on.
+    #[tokio::test]
+    async fn a_checked_lean_batch_counts_only_for_the_session_that_sent_it() {
+        use crate::beacon::envelope_checks::tests::Recorder;
+
+        let mut server = unconnected_server().await;
+        let peer = connected_peer(&mut server);
+        let (sender, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        server.blockchain = Some(Arc::new(Recorder(sender)));
+        server.range_sync_state = Some(RangeSyncState::new(10..5000, peer, 5000));
+        let ended = server.range_sync_state.as_ref().map(|state| state.id);
+        server.range_sync_state = Some(RangeSyncState::new(10..5000, peer, 5000));
+        assert_ne!(server.range_sync_state.as_ref().map(|s| s.id), ended);
+
+        let blocks = lean_chain_at(&[10, 11, 13]);
+        for checked in [
+            check_lean_range_answer(&blocks, 10, 20),
+            Err("refused".to_string()),
+        ] {
+            let blocks = blocks.clone();
+            finish_lean_blocks_by_range_response(&mut server, peer, ended, blocks, 10, 20, checked)
+                .await;
+            assert!(forwarded_slots(&mut seen).is_empty());
+            let state = server.range_sync_state.as_ref().expect("still running");
+            assert_eq!(state.current_range, 10..5000);
+            assert_eq!(server.peer_heads.failure_streak(&peer), 0);
+        }
+
+        take_lean_range_answer(&mut server, blocks, peer, 10, 20).await;
+        assert_eq!(forwarded_slots(&mut seen), vec![10, 11, 13]);
+        assert_eq!(server.range_fetched_through, 13);
+        let state = server.range_sync_state.as_ref().expect("still running");
+        assert_eq!(state.current_range, 21..5000);
+        assert_eq!(server.head_watch.reached(u64::MAX), vec![peer]);
+    }
+
     #[tokio::test]
     async fn an_answer_with_no_block_in_range_is_a_failure() {
         // Finding: one stray block counted as a successful answer, which
@@ -10282,7 +10707,7 @@ pub(crate) mod tests {
         let mut server = unconnected_server().await;
         let peer = connected_peer(&mut server);
         let stray = vec![signed_block(500, H256::ZERO)];
-        handle_lean_blocks_by_range_response(&mut server, stray, peer, 10, 20).await;
+        take_lean_range_answer(&mut server, stray, peer, 10, 20).await;
         let wall = crate::wall_clock_slot(&server.store);
         let interval = SyncThresholds::LEAN.status_refresh_slots;
         assert!(server.peer_heads.range_cooling_down(&peer, wall, interval));
@@ -10300,7 +10725,7 @@ pub(crate) mod tests {
         let unknown = H256::repeat_byte(0x11);
         on_lean_status_request(&mut server, liar, &lean_status_at(unknown, 500)).await;
         assert!(server.range_sync_state.is_some());
-        handle_lean_blocks_by_range_response(&mut server, Vec::new(), liar, 10, 20).await;
+        take_lean_range_answer(&mut server, Vec::new(), liar, 10, 20).await;
         let wall = crate::wall_clock_slot(&server.store);
         let interval = SyncThresholds::LEAN.status_refresh_slots;
         assert!(server.peer_heads.range_cooling_down(&liar, wall, interval));

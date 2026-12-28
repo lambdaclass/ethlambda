@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use libp2p::{StreamProtocol, request_response, swarm::NetworkBehaviour};
 
+use super::request_gate::{CappedProtocol, MAX_CONCURRENT_REQUESTS};
 use crate::{
     ReqRespProtocol, WireConfig, beacon,
     lean::protocols::{
@@ -297,8 +298,8 @@ impl ReqRespEvent {
 /// Left at the request-response layer's own unmodified default, every one of
 /// these fields would carry that same ceiling, which is sized for a single
 /// shared behaviour speaking every protocol at once, not for one behaviour
-/// per protocol: split across this many handshake-only fields plus the two
-/// [`FETCH_MAX_CONCURRENT_STREAMS`] fields, the *aggregate* per-connection
+/// per protocol: split across this many handshake-only fields plus the
+/// [`BEACON_FETCH_MAX_CONCURRENT_STREAMS`] ones, the *aggregate* per-connection
 /// budget would inflate well past what a handshake, sent once per connection,
 /// ever needs open at a time. A retried handshake after `UnsupportedProtocols`
 /// (see `retry_status_on_other_version`) is the only case that can ever hold
@@ -306,16 +307,25 @@ impl ReqRespEvent {
 /// that rather than the layer's own default.
 const HANDSHAKE_MAX_CONCURRENT_STREAMS: usize = 8;
 
-/// Per-connection concurrent-stream budget for a protocol that carries real
-/// fetch traffic: both block protocols and both data column sidecar
-/// protocols, on either wire.
+/// Per-connection concurrent-stream budget for a beacon protocol that carries
+/// real fetch traffic: the block, data column sidecar and envelope protocols.
 ///
-/// Sized for a range-sync batch's request plus a handful of concurrent by-root
-/// lookups (missing parents, missing columns) on the same connection, which is
-/// comfortably under the request-response layer's own unmodified default. That
-/// default is sized for one behaviour carrying every protocol's traffic, not
-/// for one of the several fields these fetch protocols are now split across.
-const FETCH_MAX_CONCURRENT_STREAMS: usize = 32;
+/// Counts both directions of one connection together. `MAX_CONCURRENT_REQUESTS`
+/// holds this node to two requests at once on each, and holds a peer that keeps
+/// the specification to two, so this is twice what both need, the rest being
+/// room for streams that ended and are not reaped yet. An inbound stream past
+/// it is dropped before its request is read. Each one kept is an answer this
+/// node may be reading from its store and holding a chunk of, on every one of
+/// the six protocols and each of a peer's two connections, so what the
+/// specification does not ask for is not offered.
+const BEACON_FETCH_MAX_CONCURRENT_STREAMS: usize = 8;
+
+const _: () = assert!(BEACON_FETCH_MAX_CONCURRENT_STREAMS >= 4 * MAX_CONCURRENT_REQUESTS);
+
+/// The same for lean's two block protocols, which have no rule on concurrent
+/// requests, so neither side is held to one ([`CappedProtocol::of`]): sized for
+/// a range-sync batch's request plus a peer's concurrent by-root lookups.
+const LEAN_FETCH_MAX_CONCURRENT_STREAMS: usize = 32;
 
 /// The `request_response::Config` for a [`ReqResp`] field whose protocol is a
 /// once-per-connection handshake. See [`HANDSHAKE_MAX_CONCURRENT_STREAMS`].
@@ -326,11 +336,17 @@ fn handshake_protocol_config(protocol: ReqRespProtocol) -> request_response::Con
 }
 
 /// The `request_response::Config` for a [`ReqResp`] field whose protocol
-/// carries real fetch traffic. See [`FETCH_MAX_CONCURRENT_STREAMS`].
+/// carries real fetch traffic. See [`BEACON_FETCH_MAX_CONCURRENT_STREAMS`] and
+/// [`LEAN_FETCH_MAX_CONCURRENT_STREAMS`].
 fn fetch_protocol_config(protocol: ReqRespProtocol) -> request_response::Config {
+    let max_streams = if CappedProtocol::of(protocol).is_some() {
+        BEACON_FETCH_MAX_CONCURRENT_STREAMS
+    } else {
+        LEAN_FETCH_MAX_CONCURRENT_STREAMS
+    };
     request_response::Config::default()
         .with_request_timeout(request_timeout(protocol))
-        .with_max_concurrent_streams(FETCH_MAX_CONCURRENT_STREAMS)
+        .with_max_concurrent_streams(max_streams)
 }
 
 /// How long an outbound request on `protocol` may go unanswered once sent:
@@ -367,5 +383,132 @@ fn one_protocol(
         vec![(StreamProtocol::new(protocol), support)]
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ethlambda_types::beacon::config::Config;
+    use ethlambda_types::beacon::primitives::Root;
+    use libp2p::Swarm;
+    use libp2p::futures::StreamExt;
+    use libp2p::request_response::{Event, Message};
+    use libp2p::swarm::SwarmEvent;
+
+    use super::*;
+    use crate::beacon::BeaconContext;
+    use crate::req_resp::messages::BlocksByRangeRequest;
+
+    fn swarm_of(
+        behaviour: request_response::Behaviour<Codec>,
+    ) -> Swarm<request_response::Behaviour<Codec>> {
+        libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                libp2p::tcp::Config::default().nodelay(true),
+                libp2p::noise::Config::new,
+                libp2p::yamux::Config::default,
+            )
+            .expect("tcp")
+            .with_behaviour(|_| behaviour)
+            .expect("a behaviour")
+            .with_swarm_config(|config| {
+                config.with_idle_connection_timeout(Duration::from_secs(60))
+            })
+            .build()
+    }
+
+    /// How many of `sent` requests that `asker` opens at once on `protocol`
+    /// reach a node configured as this one, which answers none of them: the
+    /// streams it keeps, the rest being dropped.
+    async fn requests_kept(protocol: ReqRespProtocol, id: &'static str, sent: usize) -> usize {
+        let codec = if CappedProtocol::of(protocol).is_some() {
+            Codec::beacon(BeaconContext {
+                config: Config::mainnet(),
+                genesis_validators_root: Root::ZERO,
+            })
+        } else {
+            Codec::lean()
+        };
+        let behaviour = |config| {
+            request_response::Behaviour::with_codec(
+                codec.clone(),
+                one_protocol(true, id, request_response::ProtocolSupport::Full),
+                config,
+            )
+        };
+        let mut node = swarm_of(behaviour(fetch_protocol_config(protocol)));
+        let mut asker = swarm_of(behaviour(
+            request_response::Config::default().with_max_concurrent_streams(4 * sent),
+        ));
+        node.listen_on("/ip4/127.0.0.1/tcp/0".parse().expect("an address"))
+            .expect("listens");
+        let address = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = node.select_next_some().await {
+                break address;
+            }
+        };
+        let node_id = *node.local_peer_id();
+        asker.add_peer_address(node_id, address);
+        for _ in 0..sent {
+            let request = Request::BlocksByRange(BlocksByRangeRequest::new(0, 1));
+            asker.behaviour_mut().send_request(&node_id, request);
+        }
+
+        // A kept request is reported to the node, a dropped one ends at the
+        // asker, so every one of them is seen on one side or the other. The
+        // channels are kept: letting one go answers its request.
+        let mut kept = Vec::new();
+        let mut dropped = 0;
+        let all_seen = async {
+            while kept.len() + dropped < sent {
+                tokio::select! {
+                    event = node.select_next_some() => {
+                        if let SwarmEvent::Behaviour(Event::Message {
+                            message: Message::Request { channel, .. },
+                            ..
+                        }) = event
+                        {
+                            kept.push(channel);
+                        }
+                    }
+                    event = asker.select_next_some() => {
+                        if let SwarmEvent::Behaviour(
+                            Event::OutboundFailure { .. }
+                            | Event::Message { message: Message::Response { .. }, .. },
+                        ) = event
+                        {
+                            dropped += 1;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT / 2, all_seen)
+            .await
+            .expect("every request is kept or dropped well before it times out");
+        kept.len()
+    }
+
+    /// A peer opening streams without end on one fetch protocol gets the
+    /// protocol's budget of them and no more: twice what the specification
+    /// lets both sides have open on a beacon protocol, and more on lean's,
+    /// which have no such rule.
+    #[tokio::test]
+    async fn a_peer_gets_no_more_inbound_fetch_streams_than_the_budget() {
+        let beacon = requests_kept(
+            ReqRespProtocol::BeaconBlocksByRange,
+            beacon::protocols::BLOCKS_BY_RANGE_V2,
+            40,
+        );
+        assert_eq!(beacon.await, 8);
+        let lean = requests_kept(
+            ReqRespProtocol::LeanBlocksByRange,
+            BLOCKS_BY_RANGE_PROTOCOL_V1,
+            40,
+        );
+        assert_eq!(lean.await, 32);
     }
 }

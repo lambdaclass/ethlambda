@@ -1,0 +1,14 @@
+# Planted bug: the confirmed chain restarts from the justified block whatever the execution client said of it
+# Invariant: FC-004
+# Expect: beacon::fast_confirmation::tests::an_epoch_start_does_not_confirm_an_optimistic_justified_block
+diff --git a/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs b/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
+--- a/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
++++ b/crates/blockchain/state_transition/src/beacon/fast_confirmation.rs
+@@ -1688,7 +1688,6 @@
+         && is_observed_justified_block_epoch_ok
+         && is_head_unrealized_justified_ok
+         && is_confirmed_block_stale
+-        && !store.is_beacon_block_optimistic(observed.root)
+     {
+         confirmed_root = observed.root;
+     }

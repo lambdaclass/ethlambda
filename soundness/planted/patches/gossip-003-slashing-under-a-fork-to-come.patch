@@ -1,0 +1,15 @@
+# Planted bug: a slashing over slots of a fork still to come is judged under that fork
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::operations::tests::a_slashing_over_a_fork_still_to_come_is_judged_under_the_current_one
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -418,7 +418,7 @@
+         domain_type: DomainType,
+         epoch: Epoch,
+     ) -> Domain {
+-        let reached = epoch.min(self.epoch);
++        let reached = epoch;
+         if reached > get_current_epoch(state) {
+             get_domain_from_schedule(config, state, domain_type, reached)
+         } else {

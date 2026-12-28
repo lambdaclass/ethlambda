@@ -1,0 +1,16 @@
+# Planted bug: every gossiped column gets a task waiting for a check permit, however many already wait
+# Invariant: DA-008
+# Expect: beacon::column_checks::tests::gossiped_sidecars_past_their_places_are_dropped_and_no_others_are
+diff --git a/crates/net/p2p/src/beacon/column_checks.rs b/crates/net/p2p/src/beacon/column_checks.rs
+index 10c2a3f..bd2ab67 100644
+--- a/crates/net/p2p/src/beacon/column_checks.rs
++++ b/crates/net/p2p/src/beacon/column_checks.rs
+@@ -774,7 +774,7 @@ pub(crate) fn check_and_forward_then(
+     };
+     // Taken here rather than in the task: the tasks themselves, each holding
+     // its sidecars, are what a flood would pile up.
+-    let place = if arrival.is_gossip() {
++    let place = if arrival.is_gossip() && sidecars.is_empty() {
+         let Ok(place) = server.gossip_column_checks.clone().try_acquire_owned() else {
+             count_drops(Outcome::Ignore(IgnoreReason::Overloaded), sidecars.len());
+             return;

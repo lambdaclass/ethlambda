@@ -1,0 +1,16 @@
+# Planted bug: proposer preferences are checked under the permit of the heavy reads, not a submission one
+# Invariant: API-011
+# Expect: beacon::proposer_preferences::tests::preferences_are_admitted_through_the_submission_gate
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index c4989c5..7c8abd3 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -425,7 +425,7 @@ async fn post_proposer_preferences(
+         ))
+     };
+     let submitted = RpcAdmission::of(admission)
+-        .submission_jobs
++        .jobs
+         .run_blocking(work)
+         .await;
+     let failures = match submitted {

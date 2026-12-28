@@ -1,0 +1,15 @@
+# Planted bug: gossip judges columns and envelopes against a block no longer in fork choice
+# Invariant: FC-003
+# Expect: beacon_envelope::tests::an_evicted_gloas_blocks_envelope_is_dropped
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -1135,7 +1135,7 @@
+     // fork choice, and nothing brings such a block back.
+     match store.is_evicted_block(root) {
+         Ok(false) => {}
+-        Ok(true) => return Err(Outcome::Ignore(IgnoreReason::BlockInvalidated)),
++        Ok(true) => {}
+         Err(_) => return Err(Outcome::Ignore(IgnoreReason::Internal)),
+     }
+     match store.get_signed_block(root) {

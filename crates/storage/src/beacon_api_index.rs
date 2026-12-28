@@ -471,6 +471,16 @@ pub(crate) fn block_entries(root: &Root, block: &SignedBeaconBlock) -> Vec<(Vec<
     ]
 }
 
+/// The keys of [`block_entries`]' rows for the block at `root`, from its
+/// `LiveChain` row alone.
+pub(crate) fn block_entry_keys(root: &Root, slot: u64, parent_root: &Root) -> [Vec<u8>; 3] {
+    [
+        block_key(root),
+        slot_key(slot, root),
+        parent_key(parent_root, slot, root),
+    ]
+}
+
 /// The row recording where the state with `state_root` lives.
 pub(crate) fn state_entry(state_root: &Root, location: &StateLocation) -> (Vec<u8>, Vec<u8>) {
     (state_key(state_root), location.encode())

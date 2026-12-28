@@ -35,7 +35,7 @@ use ethlambda_types::beacon::containers::BeaconState;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest, Root, Slot};
 use ethlambda_types::enr::EnrForkId;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The epoch containing wall-clock second `now`.
 ///
@@ -125,6 +125,26 @@ pub struct BeaconWireParams {
     /// The `nfd` ENR entry, for the same epoch as `fork_id`, or `None` on a
     /// chain that schedules no fulu.
     pub next_fork_digest: Option<ForkDigest>,
+}
+
+/// Run `load`, one of `kzg`'s two trusted setup loads, in the background.
+///
+/// It takes seconds of CPU, and left to the first use it falls on the first
+/// columns to verify, which a node that just started is waiting on to import.
+/// A use that comes before the load is done waits for the rest of it.
+///
+/// A thread of its own rather than `spawn_blocking`: the runtime waits for its
+/// blocking tasks when it shuts down, and a start that fails meanwhile should
+/// exit at once.
+pub fn load_kzg_in_background(load: fn()) {
+    let _ = std::thread::Builder::new()
+        .name("kzg-setup".to_string())
+        .spawn(move || {
+            let start = std::time::Instant::now();
+            load();
+            debug!(elapsed = ?start.elapsed(), "Loaded a KZG trusted setup");
+        })
+        .inspect_err(|err| warn!(%err, "Loading the KZG trusted setup on first use instead"));
 }
 
 /// The custody a beacon node starts with: how many custody groups it

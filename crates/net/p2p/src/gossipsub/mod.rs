@@ -1,3 +1,4 @@
+pub(crate) mod byte_metrics;
 mod encoding;
 mod handler;
 mod messages;

@@ -1,0 +1,15 @@
+# Planted bug: a slashing over a new fork's first slots is judged under the fork the head state is still in
+# Invariant: GOSSIP-003
+# Expect: beacon::gossip::operations::tests::a_slashing_is_judged_under_the_new_fork_before_the_head_reaches_it
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -419,7 +419,7 @@
+         epoch: Epoch,
+     ) -> Domain {
+         let reached = epoch.min(self.epoch);
+-        if reached > get_current_epoch(state) {
++        if reached > self.epoch {
+             get_domain_from_schedule(config, state, domain_type, reached)
+         } else {
+             get_domain(state, domain_type, Some(epoch))
