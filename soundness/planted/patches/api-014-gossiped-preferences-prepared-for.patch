@@ -1,0 +1,15 @@
+# Planted bug: preferences heard on gossip count as submitted here.
+# Invariant: API-014
+# Expect: payload_attributes::tests::submitted_preferences_have_the_node_prepare_for_their_proposer
+diff --git a/crates/blockchain/state_transition/src/beacon/builder_market.rs b/crates/blockchain/state_transition/src/beacon/builder_market.rs
+--- a/crates/blockchain/state_transition/src/beacon/builder_market.rs
++++ b/crates/blockchain/state_transition/src/beacon/builder_market.rs
+@@ -469,7 +469,7 @@ impl BuilderMarket {
+         let pooled = PooledPreferences {
+             signed,
+             publish_owed: false,
+-            submitted: false,
++            submitted: true,
+         };
+         cache.insert(key, pooled);
+         while cache.len() > MAX_PREFERENCES {

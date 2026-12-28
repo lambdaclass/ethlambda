@@ -4045,3 +4045,51 @@ names = [
     "beacon::stf::gloas::tests::a_state_past_its_block_still_verifies_the_blocks_envelope",
     "beacon::stf::gloas::tests::an_envelope_of_the_empty_slot_is_rejected",
 ]
+
+[[invariant]]
+id = "API-014"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Submitted proposer preferences have the node prepare for their proposer, gossiped ones do not"
+summary = """
+On gloas, signed preferences submitted through this node's Beacon API register
+their proposer for the slot they name, as `prepare_beacon_proposer` does: the
+payload build starts ahead of the slot and `payload_attributes` is sent, also
+when gossip brought the same message first. Preferences only heard on gossip,
+which every proposer on the network sends, never start a build here.
+"""
+covers = [
+    "crates/blockchain/src/payload_attributes.rs",
+    "crates/blockchain/state_transition/src/beacon/builder_market.rs",
+    "crates/net/rpc/src/beacon/proposer_preferences.rs",
+]
+min_executed = 3
+planted_patches = [
+    "api-014-gossip-first-submission-ignored.patch",
+    "api-014-gossiped-preferences-prepared-for.patch",
+    "api-014-no-worker-for-submitted-preferences.patch",
+    "api-014-submitted-preferences-do-not-open-the-gate.patch",
+    "api-014-worker-refuses-submitted-preferences.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "payload_attributes::tests::submitted_preferences_have_the_node_prepare_for_their_proposer",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::builder_market::tests::only_submitted_preferences_are_marked_as_this_nodes",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::proposer_preferences::tests::submitting_preferences_gossip_already_brought_marks_them",
+]

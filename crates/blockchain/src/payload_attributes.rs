@@ -157,6 +157,31 @@ pub struct PayloadPreparation {
     pub prepared_payloads: PreparedPayloads,
 }
 
+impl PayloadPreparation {
+    /// Whether this node prepares for some proposer at `proposal_slot`: for
+    /// every one (`--always-prepare-payload`), or one a validator client
+    /// registered, through `prepare_beacon_proposer`, a builder registration
+    /// or, for that slot, signed preferences submitted to this node.
+    /// Preferences heard on gossip do not count: every proposer's are.
+    fn prepares_for_some(&self, proposal_slot: Slot) -> bool {
+        self.always_prepare
+            || self.fee_recipients.any_prepared()
+            || self.builder_market.any_preferences_submitted(proposal_slot)
+    }
+
+    /// Whether `key`'s proposer is one to run a worker for. When the head
+    /// state's lookahead could not name it, the worker decides on the advanced
+    /// state, so any registration for the slot is enough here.
+    fn wants_worker(&self, key: &AttributesKey) -> bool {
+        match key.proposer {
+            Some(_) => {
+                self.always_prepare || key.fee_recipient.is_some() || key.preferences_submitted
+            }
+            None => self.prepares_for_some(key.proposal_slot),
+        }
+    }
+}
+
 /// The attributes a payload build was started with: fulu's
 /// `PayloadAttributesV3` or gloas's `PayloadAttributesV4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,7 +687,11 @@ pub(crate) fn next_payload(
                 build_on_full,
             )
             .map_err(|err| format!("preparing the proposal failed: {err:?}"))?;
-            if !prepares_for(proposal.proposer) {
+            let submitted = proposal.preferences.as_ref().is_some_and(|signed| {
+                let market = &preparation.builder_market;
+                market.preferences_submitted(proposal_slot, signed.message.dependent_root)
+            });
+            if !submitted && !prepares_for(proposal.proposer) {
                 return Ok(None);
             }
             let (fee_recipient, _) = gloas_fee_recipient(
@@ -744,6 +773,9 @@ pub(crate) struct AttributesKey {
     /// Gloas: the fee recipient and gas target of the proposer's signed
     /// preferences for the slot, once this node holds them.
     pub(crate) preferences: Option<(ExecutionAddress, u64)>,
+    /// Whether those preferences were submitted to this node, so that it
+    /// prepares for the proposer, rather than only gossiped.
+    pub(crate) preferences_submitted: bool,
 }
 
 /// The key for a publication at `proposal_slot` on `head_root`, whose
@@ -762,22 +794,26 @@ pub(crate) fn attributes_key(
     let fork = store
         .config()
         .fork_at_epoch(compute_epoch_at_slot(proposal_slot));
-    let (build_on_full, preferences) = if fork == ForkName::Gloas {
+    let (build_on_full, preferences, preferences_submitted) = if fork == ForkName::Gloas {
         // No walk here when the status is missing (see the field).
         let build_on_full = store
             .head_payload_status()
             .and_then(|status| builds_on_full(store, head_root, status, proposal_slot).ok());
-        let preferences = dependent_root_at(head_state, head_root, proposal_slot)
-            .and_then(|root| preparation.builder_market.preferences(proposal_slot, root))
+        let market = &preparation.builder_market;
+        let dependent_root = dependent_root_at(head_state, head_root, proposal_slot);
+        let submitted =
+            dependent_root.is_some_and(|root| market.preferences_submitted(proposal_slot, root));
+        let preferences = dependent_root
+            .and_then(|root| market.preferences(proposal_slot, root))
             .map(|signed| {
                 (
                     signed.message.fee_recipient,
                     signed.message.target_gas_limit,
                 )
             });
-        (build_on_full, preferences)
+        (build_on_full, preferences, submitted)
     } else {
-        (None, None)
+        (None, None, false)
     };
     AttributesKey {
         proposal_slot,
@@ -786,6 +822,7 @@ pub(crate) fn attributes_key(
         fee_recipient,
         build_on_full,
         preferences,
+        preferences_submitted,
     }
 }
 
@@ -995,8 +1032,8 @@ impl BlockChainServer {
         // this node prepares for some proposer, though: otherwise `wanted`
         // below refuses every key, and a follower with no validator client
         // would read the key on every payload attestation for nothing.
-        let builds = self.engine.is_some()
-            && (preparation.always_prepare || preparation.fee_recipients.any_prepared());
+        let proposal_slot = current_slot + 1;
+        let builds = self.engine.is_some() && preparation.prepares_for_some(proposal_slot);
         if !may_publish(
             self.events.listens_for_payload_attributes() || builds,
             self.sync_status.is_syncing(),
@@ -1004,7 +1041,7 @@ impl BlockChainServer {
         ) {
             return;
         }
-        let Some((key, head_state)) = self.current_attributes_key(&preparation, current_slot + 1)
+        let Some((key, head_state)) = self.current_attributes_key(&preparation, proposal_slot)
         else {
             return;
         };
@@ -1046,12 +1083,7 @@ impl BlockChainServer {
         // the proposer without a state transition, so a slot nobody here
         // proposes costs no worker. When it cannot (a head epochs behind, or
         // one from before fulu), the worker decides on the advanced state.
-        let wanted = preparation.always_prepare
-            || match key.proposer {
-                Some(_) => key.fee_recipient.is_some(),
-                None => preparation.fee_recipients.any_prepared(),
-            };
-        if !wanted {
+        if !preparation.wants_worker(&key) {
             self.payload_attributes.published = Some(key);
             return;
         }
@@ -1278,22 +1310,37 @@ mod tests {
     /// committee are filled in, under a schedule that puts every slot at
     /// fulu. The head's root and post-state come back with it.
     fn fulu_store() -> (Store, H256, Arc<BeaconState>) {
-        let mut state = with_signing_validators_at(ForkName::Fulu, 64);
+        store_at(ForkName::Fulu)
+    }
+
+    /// [`fulu_store`] with every slot, and the head's state, at `fork`: fulu
+    /// or gloas.
+    fn store_at(fork: ForkName) -> (Store, H256, Arc<BeaconState>) {
+        let mut state = with_signing_validators_at(fork, 64);
         let lookahead = initialize_proposer_lookahead(&state).unwrap();
         let sync_committee = get_next_sync_committee(&state).unwrap();
-        let BeaconState::Fulu(inner) = &mut state else {
-            unreachable!("built as fulu")
-        };
-        inner.proposer_lookahead = lookahead.try_into().unwrap();
-        inner.current_sync_committee = sync_committee.clone();
-        inner.next_sync_committee = sync_committee;
+        match &mut state {
+            BeaconState::Fulu(inner) => {
+                inner.proposer_lookahead = lookahead.try_into().unwrap();
+                inner.current_sync_committee = sync_committee.clone();
+                inner.next_sync_committee = sync_committee;
+            }
+            BeaconState::Gloas(inner) => {
+                inner.proposer_lookahead = lookahead.try_into().unwrap();
+                inner.current_sync_committee = sync_committee.clone();
+                inner.next_sync_committee = sync_committee;
+            }
+            _ => unreachable!("built as fulu or gloas"),
+        }
         let slot = state.slot();
         let block = crate::tests::bare_block(slot, H256::ZERO);
         let root = block.message_hash_tree_root();
         let mut store = Store::init_beacon(
             Arc::new(InMemoryBackend::default()),
             1_606_824_023,
-            Config::mainnet().with_fork_epoch(ForkName::Fulu, 0),
+            Config::mainnet()
+                .with_fork_epoch(ForkName::Fulu, 0)
+                .with_fork_epoch(fork, 0),
             root,
             Checkpoint { root, slot },
             slot,
@@ -1643,6 +1690,7 @@ mod tests {
                 fee_recipient: None,
                 build_on_full: None,
                 preferences: None,
+                preferences_submitted: false,
             }
         );
 
@@ -1653,6 +1701,59 @@ mod tests {
         assert_ne!(after, before);
     }
 
+    /// From gloas a validator client may send signed preferences instead of
+    /// `prepare_beacon_proposer`. Submitted to this node, they have it prepare
+    /// for their proposer, at the fee recipient they name; only heard on
+    /// gossip, where every proposer's are, they do not.
+    #[test]
+    fn submitted_preferences_have_the_node_prepare_for_their_proposer() {
+        let (store, head_root, head_state) = store_at(ForkName::Gloas);
+        let proposal_slot = head_state.slot() + 1;
+        let proposer = lookahead_proposer(&head_state, proposal_slot).expect("in the lookahead");
+        let fee_recipient = ExecutionAddress::repeat_byte(0xab);
+        let mut signed = SignedProposerPreferences::default();
+        signed.message.proposal_slot = proposal_slot;
+        signed.message.dependent_root =
+            dependent_root_at(&head_state, head_root, proposal_slot).expect("a dependent root");
+        signed.message.validator_index = proposer;
+        signed.message.fee_recipient = fee_recipient;
+        signed.message.target_gas_limit = 60_000_000;
+        let preparation = preparation(false);
+        let market = &preparation.builder_market;
+        let key = || attributes_key(&store, &preparation, head_root, &head_state, proposal_slot);
+        let next = || {
+            next_payload(
+                &store,
+                &preparation,
+                head_root,
+                &head_state,
+                proposal_slot,
+                Some(false),
+            )
+            .expect("computed")
+        };
+
+        assert!(market.record_preferences(signed.clone(), proposal_slot));
+        let gossiped = key();
+        assert!(gossiped.preferences.is_some());
+        assert!(!preparation.prepares_for_some(proposal_slot));
+        assert!(!preparation.wants_worker(&gossiped));
+        assert_eq!(next(), None);
+
+        assert!(market.note_preferences_submitted(&signed));
+        let submitted = key();
+        assert_ne!(submitted, gossiped, "a key given up on is looked at again");
+        assert!(preparation.prepares_for_some(proposal_slot));
+        assert!(preparation.wants_worker(&submitted));
+        let BuildAttributes::V4(attributes) = next().expect("prepared").build.attributes else {
+            panic!("a gloas slot carries V4 attributes");
+        };
+        assert_eq!(attributes.v3.suggested_fee_recipient, fee_recipient);
+
+        // The next slot's proposer submitted nothing.
+        assert!(!preparation.prepares_for_some(proposal_slot + 1));
+    }
+
     fn key(proposal_slot: Slot) -> AttributesKey {
         AttributesKey {
             proposal_slot,
@@ -1661,6 +1762,7 @@ mod tests {
             fee_recipient: Some(ExecutionAddress::repeat_byte(1)),
             build_on_full: Some(true),
             preferences: None,
+            preferences_submitted: false,
         }
     }
 
@@ -1711,6 +1813,10 @@ mod tests {
             },
             AttributesKey {
                 preferences: Some((ExecutionAddress::repeat_byte(2), 60_000_000)),
+                ..key(10)
+            },
+            AttributesKey {
+                preferences_submitted: true,
                 ..key(10)
             },
             AttributesKey {

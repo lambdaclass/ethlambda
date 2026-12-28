@@ -2534,6 +2534,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `PEER-009` | Beacon | A column the chain checks refused cost the peer that served it nothing beyond that one by-root lookup, and nothing at all by range, so it was as likely as any other to be asked next. | The peer is asked for no column for 30 minutes, reconnected or not. An ignored, parked or unjudged column is held against nobody. |
 | `API-013` | Beacon | Both clients' versions were appended to the graffiti of every block, with no way to opt out. | `--disable-graffiti-client-versions` leaves the graffiti as the validator client sent it. Without the flag nothing changes. |
 | `SYNC-007` | Beacon | The envelope check expected a block's own post-state. A checkpoint anchor whose epoch starts with an empty slot has a later one, so its envelope failed on the block root, the slot and the timestamp, and every block after the anchor waited for that payload for good. | The four fields that follow the slot are read from the state's latest block header. On a block's own post-state nothing changes. |
+| `API-014` | Beacon | Only `prepare_beacon_proposer` and builder registrations had the node prepare for a proposer. The Beacon API deprecates the first from gloas on, so a validator client that sends signed preferences alone had every payload build started at its slot. | Preferences submitted to this node are marked in the builder market and register their proposer for that slot. |
 
 ### Evidence
 
