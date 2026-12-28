@@ -262,9 +262,9 @@ pub fn chain_checks_gloas(
 /// stored, say) pays for none of it, and is remembered under everything it
 /// read of the sidecar: the signed header's root *and* signature, so a forged
 /// signature over a block's header is judged on its own, or the block root.
-/// A failed read of a fulu parent's post-state is not an answer: it drops that
-/// sidecar (`Ignore(Internal)`) and is not remembered, so the next sidecar
-/// reads the state again.
+/// A fulu parent's post-state that could not be read, whatever the error, is
+/// an answer too: it drops every sidecar of the header (`Ignore(Internal)`),
+/// and the next group reads the state again.
 /// Everything else (the structure, the clock, finality, `AlreadyStored`, the
 /// inclusion proof, the slot match and shape against the bid's commitments)
 /// runs for every sidecar, in its place.
@@ -386,8 +386,8 @@ impl<'a> ChainPrechecks<'a> {
         // Everything the signed header and the parent's post-state decide,
         // once per signed header. Inserted only once `judge_header` returns an
         // answer, so a panic inside it leaves nothing behind for the next
-        // sidecar to read, and neither does a failed read of the parent's
-        // post-state. A corrupt one is an answer: every read of it fails.
+        // sidecar to read. A failed read of the parent's post-state is
+        // inserted as a drop.
         let key = (header_root, signed_header.signature);
         let shared = match self.headers.get(&key) {
             Some(shared) => *shared,
@@ -399,14 +399,13 @@ impl<'a> ChainPrechecks<'a> {
                 // A failed read or a corrupt row is not a parent still to
                 // come, so parking would wait for an import that need never
                 // happen. Dropped instead, as a panic in this read used to
-                // drop it. A failed read is not remembered: the store hands it
-                // only to the caller that ran it, so the group's next sidecar
-                // reads again, as a later miss would. A corrupt state is: it
-                // fails the same way every time, after about a second of
-                // rebuilding, so a block's columns would cost up to 128 of
-                // those one after another. The store has already logged
-                // the failure at `error`, once per read however many callers
-                // shared it, so this only notes which column it cost.
+                // drop it. Remembered whatever the error, so the rest of the
+                // group is dropped without reading again: most of these fail
+                // the same way every time, a corrupt state after about a
+                // second of rebuilding, and a block has up to 128 columns. An
+                // error that would have passed costs the group, and the next
+                // group reads again. The store has already logged the failure
+                // at `error`, so this only notes which column met it.
                 Err(Unjudged::ReadFailed(err)) => {
                     let slot = header.slot;
                     let column = sidecar.index;
@@ -415,13 +414,11 @@ impl<'a> ChainPrechecks<'a> {
                         column,
                         parent_root = %ShortRoot(&header.parent_root.0),
                         %err,
-                        "Could not read a data column's parent state; dropping the column"
+                        "Could not read a data column's parent state; dropping its group"
                     );
-                    let dropped = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
-                    if err.is_corrupt_state() {
-                        self.headers.insert(key, Err(dropped));
-                    }
-                    return Err(dropped);
+                    let dropped = Err(ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal)));
+                    self.headers.insert(key, dropped);
+                    dropped
                 }
                 // The parent's state is not cached and the store is already
                 // rebuilding as many others for column checks as it allows,
@@ -534,7 +531,8 @@ impl<'a> ChainPrechecks<'a> {
 /// post-state and a recent state verifies the signature, or cannot check it
 /// and `parks_unverified` says such a header is parked; any other `Err`
 /// dropping the sidecar. The outer `Err` is no answer about the header (see
-/// [`Unjudged`]), so [`ChainPrechecks`] does not remember it.
+/// [`Unjudged`]): [`ChainPrechecks`] drops the group's other sidecars for a
+/// failed read, and asks again after [`Unjudged::Busy`].
 ///
 /// The parent's post-state comes from [`Store::get_state_rationed`]: a state
 /// no longer cached is rebuilt from storage only while few other roots are,
@@ -2029,30 +2027,31 @@ mod tests {
         store
     }
 
-    /// A corrupt parent state is read once for a block's whole group of
-    /// sidecars, since every read of it fails the same way. A read that failed
-    /// is not remembered: the group's next sidecar reads again.
+    /// A parent state that cannot be read is read once for a block's whole
+    /// group of sidecars, whether the row is corrupt or the read itself failed.
+    /// Only that group is dropped for it: the next one reads again.
     #[test]
-    fn a_group_reads_a_corrupt_parent_state_once_but_retries_a_failed_read() {
+    fn a_group_reads_an_unreadable_parent_state_once() {
         let backend = Arc::new(StateTableCounter::default());
         let parent_slot = 4;
         let card = sidecar(parent_slot + 1, 1, 0);
         let store = store_with_a_corrupt_parent_state(backend.clone(), parent_slot, &card);
-        let mut group = ChainPrechecks::new(&store, slot_start_ms(&store, parent_slot + 1));
         let dropped = ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal));
-        let mut looks = || {
-            backend.reset();
-            assert_eq!(group.check_fulu(&card).err(), Some(dropped));
-            backend.looks()
-        };
 
-        backend.failing.store(true, SeqCst);
-        assert!(looks() > 0);
-        assert!(looks() > 0, "a failed read is tried again");
-        backend.failing.store(false, SeqCst);
-        assert!(looks() > 0, "and now finds the corrupt row");
-        for _ in 0..3 {
-            assert_eq!(looks(), 0, "which the rest of the group does not read");
+        for failing in [true, false] {
+            let mut group = ChainPrechecks::new(&store, slot_start_ms(&store, parent_slot + 1));
+            let mut looks = || {
+                backend.reset();
+                assert_eq!(group.check_fulu(&card).err(), Some(dropped));
+                backend.looks()
+            };
+            backend.failing.store(failing, SeqCst);
+            assert!(looks() > 0, "a new group reads, failing: {failing}");
+            // Even once reads work again, the group keeps its answer.
+            backend.failing.store(false, SeqCst);
+            for _ in 0..3 {
+                assert_eq!(looks(), 0, "the rest of it does not, failing: {failing}");
+            }
         }
     }
 

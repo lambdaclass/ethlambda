@@ -327,4 +327,4 @@ rule each chain's own path enforces).
 | `GOSSIP-005` | S2 | Beacon | enforced | Votes on a backbone subnet are pooled for its aggregators |
 | `API-010` | S2 | Beacon | enforced | No payload is built on a head the execution client has not validated |
 | `SYNC-003` | S2 | Shared | enforced | A checkpoint peer's response is read up to a cap |
-| `GOSSIP-007` | S2 | Beacon | enforced | A corrupt parent state is read once per group of data columns |
+| `GOSSIP-007` | S2 | Beacon | enforced | An unreadable parent state is read once per group of data columns |
