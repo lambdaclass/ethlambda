@@ -1218,8 +1218,9 @@ sync committee votes have no fork-choice effect.
 - **`POST /eth/v1/validator/sync_committee_subscriptions`** takes
   `[{validator_index, sync_committee_indices, until_epoch}]`. The subnet of a
   position is `index / SYNC_SUBCOMMITTEE_SIZE`; entries are grouped by subnet
-  keeping the latest `until_epoch` (exclusive), clamped to the end of the next
-  sync committee period, and handed to P2P, which joins the subnets
+  keeping the latest `until_epoch` (exclusive), clamped to the end of the sync
+  committee period after the wall clock's or the head's, whichever is later, and
+  handed to P2P, which joins the subnets
   immediately. A position at or above `SYNC_COMMITTEE_SIZE` is a `400` and
   nothing is joined. A node forgets these on restart, so a client repeats them
   every epoch. `sync_committee_selections` (distributed validators) is not
@@ -1227,7 +1228,10 @@ sync committee votes have no fork-choice effect.
 
 **Block production.** The block at slot `N` packs only what is pooled for
 `(N - 1, parent_root)`: per subcommittee the best contribution, extended by
-pooled direct messages at uncovered positions. The result is verified exactly
+pooled direct messages at uncovered positions. The signatures are copied out
+under the pool's lock and combined after it is released
+(`SyncCommitteePool::snapshot_sync_aggregate`), so gossip never waits on a
+proposal's BLS aggregation. The result is verified exactly
 as `process_sync_aggregate` will check it, against the state the block is built
 on; if it fails, or nothing is pooled, the block carries the empty aggregate.
 Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the

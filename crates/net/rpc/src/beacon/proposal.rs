@@ -1213,10 +1213,12 @@ fn pack(
     // verified exactly as `process_sync_aggregate` will check it against the
     // state the block is built on; a candidate that fails becomes the empty
     // aggregate rather than a block the chain would refuse.
-    let candidate = sync_pool
+    // Copied out under the lock and aggregated after it, like the attestations.
+    let snapshot = sync_pool
         .lock()
         .expect("sync committee pool lock poisoned")
-        .sync_aggregate(slot - 1, head_root);
+        .snapshot_sync_aggregate(slot - 1, head_root);
+    let candidate = snapshot.aggregate();
     let sync_aggregate = candidate.map_or_else(empty_sync_aggregate, |candidate| {
         verified_sync_aggregate(state, candidate)
     });

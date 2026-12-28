@@ -865,7 +865,8 @@ struct SyncCommitteeSubscription {
 ///
 /// The subnet of a position is `index / SYNC_SUBCOMMITTEE_SIZE`. Entries are
 /// grouped by subnet keeping the latest `until_epoch`, which is clamped to the
-/// end of the next sync committee period: a longer request would keep the node
+/// end of the sync committee period after the wall clock's or the head's,
+/// whichever is later: a longer request would keep the node
 /// validating a subnet's gossip well past anything a duty lookahead can need.
 /// A position outside the committee is a `400` and nothing is joined.
 async fn post_sync_committee_subscriptions(
@@ -880,8 +881,17 @@ async fn post_sync_committee_subscriptions(
     let Ok(subscriptions) = serde_json::from_slice::<Vec<SyncCommitteeSubscription>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    let wall_epoch: Epoch = compute_epoch_at_slot(wall_slot(&store));
-    let clamp = (compute_sync_committee_period(wall_epoch) + 2)
+    // The later of the clock and the head: duties are read off the head state,
+    // so a clock behind it must not cut short what they ask for, and a head
+    // behind the clock must not either.
+    // Without a readable head, the clock alone.
+    let head_slot = store
+        .try_beacon_head()
+        .ok()
+        .flatten()
+        .map_or(0, |(slot, _)| slot);
+    let epoch: Epoch = compute_epoch_at_slot(wall_slot(&store).max(head_slot));
+    let clamp = (compute_sync_committee_period(epoch) + 2)
         .saturating_mul(preset::epochs_per_sync_committee_period());
 
     let mut until_by_subnet: BTreeMap<u64, Epoch> = BTreeMap::new();
@@ -2045,6 +2055,28 @@ mod tests {
         assert_eq!(
             *fixture.network.sync_subscriptions.lock().unwrap(),
             vec![(0, 250.min(clamp)), (1, 100.min(clamp)), (3, clamp)]
+        );
+    }
+
+    /// A clock still in the period before the head's does not cut short a
+    /// subscription for the period after the head's, which the head state's
+    /// duties already name.
+    #[tokio::test]
+    async fn a_clock_behind_the_head_does_not_cut_a_subscription_short() {
+        let period = preset::epochs_per_sync_committee_period();
+        let probe = fixture();
+        let wall_epoch = compute_epoch_at_slot(wall_slot(&probe.store));
+        let head_period = compute_sync_committee_period(wall_epoch) + 1;
+        let fixture = fixture_at(Some(head_period * period));
+        let until = (head_period + 2) * period;
+        let body = serde_json::json!([
+            { "validator_index": "1", "sync_committee_indices": ["0"], "until_epoch": until.to_string() },
+        ]);
+        let (status, _) = subscribe(&fixture, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            *fixture.network.sync_subscriptions.lock().unwrap(),
+            vec![(0, until)]
         );
     }
 
