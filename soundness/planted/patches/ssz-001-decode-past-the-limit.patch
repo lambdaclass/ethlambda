@@ -1,0 +1,16 @@
+# Planted bug: an encoding of more values than the limit is decoded
+# Invariant: SSZ-001
+# Expect: flat_list::tests::a_list_past_the_limit_is_refused
+diff --git a/crates/common/ssz-tree/src/flat_list.rs b/crates/common/ssz-tree/src/flat_list.rs
+index bc1ff22e9..643a34ea4 100644
+--- a/crates/common/ssz-tree/src/flat_list.rs
++++ b/crates/common/ssz-tree/src/flat_list.rs
+@@ -242,7 +242,7 @@ impl<T: Value, L: Length> SszDecode for FlatListOf<T, L> {
+         // Checked before anything is decoded, so an oversized input costs
+         // nothing.
+         let count = encoded_count::<T>(bytes)?;
+-        if count > L::get() {
++        if false && count > L::get() {
+             return Err(DecodeError::InvalidByteLength {
+                 expected: L::get(),
+                 got: count,

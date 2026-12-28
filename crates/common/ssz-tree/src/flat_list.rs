@@ -928,6 +928,30 @@ mod tests {
         check_rebase::<ProgressiveFlatList<u8>>();
     }
 
+    /// Values appended to a list already hashed, across the ends of a chunk, a
+    /// page and a progressive subtree, are in its next root. A clone taken
+    /// before each keeps its own.
+    fn check_append<S: Subject<Item = u8>>() {
+        for len in [0, 31, 32, 160, 672, PAGE - 1, PAGE, 10_912] {
+            let mut model = sparse(len);
+            let mut list = S::build(model.clone());
+            for value in 1..=3 {
+                list.commit();
+                let before = list.clone();
+                list.append(value).unwrap();
+                model.push(value);
+                check(&list, &model);
+                check(&before, &model[..model.len() - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_append_changes_the_root_and_not_a_clone() {
+        check_append::<FlatList<u8, LIMIT>>();
+        check_append::<ProgressiveFlatList<u8>>();
+    }
+
     #[test]
     fn a_write_that_changes_nothing_keeps_sharing() {
         let list = FlatList::<u8, LIMIT>::build(sparse(5_000));
@@ -1005,9 +1029,13 @@ mod tests {
         }
     }
 
+    /// Not `should_panic`: `planted/run.sh` looks for a failed test under its
+    /// plain name.
     #[test]
-    #[should_panic(expected = "encodes as zeros")]
     fn zeros_of_a_nonzero_default_is_refused() {
-        let _ = FlatList::<One, LIMIT>::zeros(1);
+        let panic = std::panic::catch_unwind(|| FlatList::<One, LIMIT>::zeros(1).is_ok())
+            .expect_err("a list of nonzero defaults");
+        let message = panic.downcast_ref::<&str>().expect("a message");
+        assert!(message.contains("encodes as zeros"), "{message}");
     }
 }

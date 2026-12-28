@@ -3,6 +3,27 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S2 — flat participation lists
+
+`SSZ-001` joins S2, which now has 36 enforced invariants of 63. Its row is in the
+`S2 invariants` table under "Foundation, S0 network and Beacon API bounds, S2
+light client and rewards".
+
+- Epoch participation is kept in flat pages, in every fork from Altair on. Their
+  roots and encodings are held to those of the tree lists and of `libssz`'s own.
+- `ethlib_manifest.toml` lists two more references, 77 of 18 invariants.
+
+15 tests, seven patches. The property tests of random operations run beside them but
+are not registered, since the drift guard does not find a test `proptest!` writes.
+
+### Evidence
+
+- The 15 tests registered for `SSZ-001`, in `ethlambda-ssz-tree` and
+  `ethlambda-types`, pass by exact name.
+- Each of its 7 planted patches, applied by hand, fails its expected test.
+- `./soundness/verify.sh --full` has not been recorded with `SSZ-001` in the
+  registry.
+
 ## EthLib references and differential vectors
 
 `ethlib_refs` are checked against EthLib itself now, not only for their shape,
@@ -2472,6 +2493,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `GOSSIP-005` | Beacon | `join_aggregator_subnets` skipped a duty on a subnet the node already backbones, but votes are pooled only for the subnets recorded there, so an aggregator whose committee fell on one of the 2 backbone subnets of 64 found no votes of others to aggregate. | Every duty's subnet is recorded; only the topic's join, leave and move at a fork boundary skip a backbone subnet, which its digest's own topics carry. |
 | `API-010` | Beacon | `produceBlockV3` built on whatever head it found, where `produceBlockV4` refuses an optimistic one, and the build started ahead of the slot did the same. All three calls that start a build took the `payloadId` of a `forkchoiceUpdated` answer without reading its status. | Both endpoints answer `503` on a head whose payload is not `VALID`, before anything is built or bid for, and no build starts ahead on one. The engine client hands back a build id only beside `VALID`, for V3 and V4. |
 | `SYNC-003` | Shared | Checkpoint sync collected each response whole, whatever its length, with no bound but the read timeout, which every byte resets: a peer could send without end, or a byte now and then, and take startup's memory or its time. | Bodies are read chunk by chunk, up to 1 GiB for a state and `MAX_PAYLOAD_SIZE` for a block or an envelope, on both chains; a longer `Content-Length` is refused first. A request may take 30 minutes in all. Either failure moves on to the next URL. |
+| `SSZ-001` | Beacon | Epoch participation moved from a tree of nodes to flat pages that keep their own hashes, and a root trusts every hash not marked stale. A write, an append or a rebase that misses a mark, or shares the wrong page, gives a wrong state root, and the node refuses valid blocks. | Every write and append marks its chunk, a rebase shares a page only when its values are equal, and random sequences of operations give the roots and encodings of the lists of nodes built from the same values, bounded and progressive. A list past its limit, a partial value and a nonzero default are refused. |
 
 ### Evidence
 

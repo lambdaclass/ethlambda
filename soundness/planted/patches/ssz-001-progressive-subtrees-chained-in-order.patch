@@ -1,0 +1,16 @@
+# Planted bug: the progressive root chains its subtrees from the first instead of from the last
+# Invariant: SSZ-001
+# Expect: flat_list::tests::progressive_boundaries
+diff --git a/crates/common/ssz-tree/src/flat_list.rs b/crates/common/ssz-tree/src/flat_list.rs
+index bc1ff22e9..38e63ee98 100644
+--- a/crates/common/ssz-tree/src/flat_list.rs
++++ b/crates/common/ssz-tree/src/flat_list.rs
+@@ -511,7 +511,7 @@ impl<T: Value> SszDecode for ProgressiveFlatList<T> {
+ impl<T: Value> HashTreeRoot for ProgressiveFlatList<T> {
+     /// Ignores `hasher` and uses SHA-256: see the crate docs.
+     fn hash_tree_root(&self, _hasher: &impl Sha256Hasher) -> Hash256 {
+-        let chain = self.subtrees.iter().rev().fold([0u8; 32], |rest, subtree| {
++        let chain = self.subtrees.iter().fold([0u8; 32], |rest, subtree| {
+             hash_nodes(&Sha2Hasher, &subtree.root(), &rest)
+         });
+         mix_in_length(&Sha2Hasher, &chain, self.len)
