@@ -3694,17 +3694,23 @@ impl BlockChainServer {
         // one would be a whole block body copied and dropped unread. Beacon
         // bodies carry an execution payload, which makes that the largest
         // single allocation on the import path.
-        let block_for_reaggregate = match &signed_block {
-            SignedBeaconBlock::Lean(lean_block) if self.sync_status.duties_allowed() => {
-                Some(lean_block.clone())
-            }
-            _ => None,
+        let (block_for_reaggregate, attestations) = match &signed_block {
+            SignedBeaconBlock::Lean(lean_block) => (
+                self.sync_status
+                    .duties_allowed()
+                    .then(|| lean_block.clone()),
+                lean_block.message.body.attestations.len(),
+            ),
+            SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_) => (None, 0),
         };
         timings.guards_end = Some(Instant::now());
-        let attestations = match &signed_block {
-            SignedBeaconBlock::Lean(lean) => lean.message.body.attestations.len(),
-            _ => 0,
-        };
         let (timings, outcome) = self.process_block(signed_block, timings).await;
         self.log_import_report(slot, block_root, attestations, &outcome, timings);
         match outcome {

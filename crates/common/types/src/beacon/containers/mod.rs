@@ -420,7 +420,14 @@ impl BeaconState {
                 <crate::block::BlockHeader as SszEncode>::fixed_size(),
                 <crate::checkpoint::Checkpoint as SszEncode>::fixed_size(),
             ]),
-            _ => largest(&[
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_) => largest(&[
                 <shared::RandaoMixes as SszEncode>::fixed_size(),
                 <shared::BlockRoots as SszEncode>::fixed_size(),
                 <altair::SyncCommittee as SszEncode>::fixed_size(),
@@ -1363,12 +1370,23 @@ impl BeaconState {
                 }
                 return;
             }
-            _ => return,
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Lean(_) => return,
         };
         match self {
             BeaconState::Electra(state) => state.pending_deposits.rebase_on(base_deposits),
             BeaconState::Fulu(state) => state.pending_deposits.rebase_on(base_deposits),
-            _ => {}
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Gloas(_)
+            | BeaconState::Lean(_) => {}
         }
     }
 
@@ -1933,7 +1951,14 @@ impl SignedBeaconBlock {
         let fork = self.fork_name();
         match self {
             SignedBeaconBlock::Lean(block) => block,
-            _ => beacon_value_unreachable("block", fork),
+            SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_) => beacon_value_unreachable("block", fork),
         }
     }
 

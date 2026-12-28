@@ -36,7 +36,7 @@ use crate::beacon::helpers::altair::compute_sync_committee_period;
 use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::preset;
 use crate::beacon::primitives::{BlsPubkey, Bytes32, HashTreeRoot as _, Root, Slot};
-use crate::beacon::{lean_block_unreachable, lean_fork_unreachable};
+use crate::beacon::{lean_block_unreachable, lean_fork_unreachable, lean_state_unreachable};
 
 // ---------------------------------------------------------------------------
 // Merkle proofs
@@ -175,7 +175,14 @@ impl FieldTree {
     fn of_state(state: &BeaconState, field_roots: &[Root]) -> Self {
         match state {
             BeaconState::Gloas(_) => Self::Progressive(ProgressiveTree::of_container(field_roots)),
-            _ => Self::Ordinary(MerkleTree::of_container(field_roots)),
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_) => Self::Ordinary(MerkleTree::of_container(field_roots)),
+            BeaconState::Lean(_) => lean_state_unreachable("FieldTree::of_state"),
         }
     }
 

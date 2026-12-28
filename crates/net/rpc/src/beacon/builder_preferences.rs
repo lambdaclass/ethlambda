@@ -498,7 +498,17 @@ fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
         .and_then(ForkName::parse);
     match fork {
         Some(ForkName::Gloas) => Ok(()),
-        _ => Err(ApiError::BadRequest(
+        Some(
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Lean,
+        )
+        | None => Err(ApiError::BadRequest(
             "Eth-Consensus-Version is required and must name gloas",
         )),
     }

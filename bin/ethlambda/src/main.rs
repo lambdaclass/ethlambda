@@ -2278,7 +2278,14 @@ fn first_config_difference(
             // Phase0's version is the only one not named after its fork.
             let field = match fork {
                 ForkName::Phase0 => "genesis_fork_version".to_string(),
-                _ => format!("{fork}_fork_version"),
+                ForkName::Altair
+                | ForkName::Bellatrix
+                | ForkName::Capella
+                | ForkName::Deneb
+                | ForkName::Electra
+                | ForkName::Fulu
+                | ForkName::Gloas => format!("{fork}_fork_version"),
+                ForkName::Lean => unreachable!("ForkName::ALL excludes Lean"),
             };
             (
                 field,
