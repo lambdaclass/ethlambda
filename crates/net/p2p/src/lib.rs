@@ -4997,6 +4997,8 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub(crate) struct RecordingChain {
         pub(crate) announcements: std::sync::Mutex<Vec<ethlambda_network_api::BlockAnnouncement>>,
+        /// How each block handed over is said to have arrived.
+        pub(crate) sources: std::sync::Mutex<Vec<ethlambda_network_api::BlockSource>>,
         pub(crate) aggregates: std::sync::Mutex<
             Vec<(
                 ethlambda_types::beacon::containers::SignedAggregateAndProof,
@@ -5017,11 +5019,12 @@ pub(crate) mod test_support {
         fn new_block(
             &self,
             _block: ethlambda_types::beacon::containers::SignedBeaconBlock,
-            _source: ethlambda_network_api::BlockSource,
+            source: ethlambda_network_api::BlockSource,
             _arrival: ethlambda_network_api::BlockArrival,
             announcement: ethlambda_network_api::BlockAnnouncement,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.announcements.lock().unwrap().push(announcement);
+            self.sources.lock().unwrap().push(source);
             Ok(())
         }
         fn new_attestation(
