@@ -978,15 +978,55 @@ only.
 An entry is left out when its `auth` is empty or for another slot, or when an
 earlier entry has the same `url` and auth data. None is asked when no bid could
 be used (the proposer's fee recipient or the parent payload's gas limit is
-unknown) or when the circuit breaker trips (the `--builder-fallback-*` flags;
-counted in `lean_beacon_builder_fallback_total`). The breaker keeps out only
-requested bids: pooled ones still compete.
+unknown), when it is too late in the slot (below), or when the circuit breaker
+trips (counted in `lean_beacon_builder_fallback_total`).
+
+**The circuit breaker** (`beacon/builder_flow/breaker.rs`, `check_gloas`) counts
+*withheld payloads*, not empty slots: from gloas a builder that fails leaves a
+block without its payload. A payload counts as withheld when the state still
+holds its builder's payment (`builder_pending_payments`) and the block's votes
+reached the builder payment quorum, so the builder owed it. A self-build, a block
+few attested to and one whose proposer was slashed never count, nor does a bid
+that pays only off chain, which the state does not record. The head block's
+payload is not judged until a later block has counted the votes for it. The
+breaker trips on more than `--builder-fallback-skips` withheld payloads in a row,
+more than `--builder-fallback-skips-per-epoch` in the epoch's worth of slots
+before the proposal, or a finalized checkpoint more than
+`--builder-fallback-epochs-since-finalization` epochs back.
+
+Besides, **each builder that withheld a payload** since the start of the previous
+epoch is not trusted, until that is no longer so: one to two epochs. All of this
+is read off the head state, so it survives a restart and follows a reorg.
+
+A bid that is not trusted, requested or pooled, because the breaker tripped or
+because of who made it, is built on only when there is neither a local payload
+nor a trusted bid: a block whose payload may be withheld beats no block.
 
 A builder that refuses, fails, answers `204` (no bid) or does not answer in time
-costs the block nothing but its bid. A request gets `--builder-bid-timeout`
-(500 ms by default, builder-specs' `BUILDER_PROPOSAL_DELAY_TOLERANCE`), and
-resolving the builder's host name gets the same again, so the builders hold up a
-block by at most twice that. The URLs come from the request, so they are held to
+costs the block nothing but its bid. A builder is given `--builder-bid-timeout`
+(500 ms by default, builder-specs' `BUILDER_PROPOSAL_DELAY_TOLERANCE`) in
+`X-Timeout-Ms`, and its answer is waited for 150 ms longer, so one that uses all
+its time is still heard. Resolving the builder's host name, when it is not known
+already, gets `--builder-bid-timeout` of its own. The wait ends sooner in two
+cases:
+
+- 1667 basis points into the slot (2 s of 12), whatever the flag says. A builder
+  asked with less time left than the flag gives is told the shorter time, and none
+  is asked when there is none left.
+- As soon as the local payload is in, when the execution client asks for it to be
+  used over any bid (`shouldOverrideBuilder`).
+
+**Warm connections.** Bid requests, warm-ups and signed blocks share one HTTP
+client per builder (at most 256), which keeps one idle connection for 30 s and is
+rebuilt, its host name resolved and checked again, after 60 s. Two seconds before
+a slot (half a slot, if shorter) the node sends `GET
+{url}/eth/v1/builder/status` to each builder that accepted
+[builder preferences](#builder-preferences) for it, so the bid request finds the
+connection open (`beacon/builder_warmup.rs`). The answer is ignored. A validator
+client that sends no builder preferences gets no warm-up, and its bid requests
+connect at the slot.
+
+The URLs come from the request, so they are held to
 the same egress policy as [builder preferences](#builder-preferences)
 (`--allow-private-builder-urls` included), an answer may hold at most 512 KiB,
 and at most 256 bid requests are in flight across every production; an entry past
@@ -1188,9 +1228,11 @@ caller chooses. It is bounded on every side:
 - **How much.** At most four submissions are forwarded at once, each with at
   most 16 requests in flight. An admitted submission's body must arrive within
   10 s (else a `400`), so a caller that stalls mid-body cannot hold one of the
-  four. Each request builds its own HTTP client, which keeps no idle
+  four. A builder's HTTP client lives for the submission and keeps no idle
   connection: a connection closes once its answer is read, so a submission
-  holds at most 16 connections and none outlives its request. A builder whose name is slow to resolve holds up only
+  holds at most 16 connections and none outlives its request. A builder that
+  accepted is contacted once more, shortly before the entry's slot (see
+  [Requesting bids](#requesting-bids-from-builders)). A builder whose name is slow to resolve holds up only
   its own entries. System DNS lookups run on blocking threads, at most 16 at
   once across every submission; one that outlives its timeout keeps its slot
   until it returns, so slow lookups cannot pile up threads. A connection gets

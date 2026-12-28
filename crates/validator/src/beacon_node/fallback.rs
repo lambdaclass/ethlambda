@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
+use ethlambda_types::beacon::builder::{BuilderPreferencesEntry, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::SingleAttestation;
@@ -1602,6 +1602,18 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
             }
             other => other,
         }
+    }
+
+    /// To every node, for the reason the trait gives. Quiet: the caller reports
+    /// it once.
+    async fn submit_builder_preferences(&self, entries: &[BuilderPreferencesEntry]) -> Result<()> {
+        self.try_all_quiet(
+            "submit_builder_preferences",
+            "some builder of this proposal was not told its preferences",
+            |node| node.submit_builder_preferences(entries),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Fails over like any query: the envelope the node cached is only on the

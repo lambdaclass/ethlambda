@@ -540,6 +540,7 @@ where
     .with_preferences(preferences.clone())
     .with_tasks(tasks.clone())
     .with_performance(performance);
+    let proposal = Arc::new(proposal);
     // The proposer preparations' per-slot re-send. The epoch's own send is
     // `refresh_epoch`'s.
     let preparations = Arc::new(Preparations::new(beacon_node.clone(), settings.clone()));
@@ -909,6 +910,22 @@ where
             // loop, since it is single-flight and a slow node must not delay this
             // slot's duties.
             tokio::spawn(preferences.clone().poll(slot, store.clone()));
+
+            // The builders of the proposals ahead, off the loop too: the node
+            // waits on each builder before it answers.
+            let upcoming: Vec<_> = duties
+                .proposals_after(slot)
+                .into_iter()
+                .filter(|duty| doppelganger_cleared(&context, &duty.pubkey))
+                .collect();
+            if !upcoming.is_empty() {
+                let (proposal, store) = (proposal.clone(), store.clone());
+                tokio::spawn(async move {
+                    proposal
+                        .submit_builder_preferences(slot, upcoming, &store)
+                        .await
+                });
+            }
 
             // What a refresh run ahead of the block left owing, now that the
             // block is out. See `send_owed`.

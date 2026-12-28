@@ -613,6 +613,17 @@ impl<B: BeaconNodeApi> DutiesService<B> {
             .find(|duty| duty.slot == slot && self.serves(duty.validator_index))
     }
 
+    /// This client's proposer duties after `slot`, in every epoch held, with
+    /// [`Self::proposer_at_slot`]'s filter.
+    pub fn proposals_after(&self, slot: Slot) -> Vec<ProposerDutyDto> {
+        self.proposers
+            .values()
+            .flat_map(|epoch| &epoch.duties)
+            .filter(|duty| duty.slot > slot && self.serves(duty.validator_index))
+            .cloned()
+            .collect()
+    }
+
     /// The proposer duty for `slot` that [`Self::proposer_at_slot`] holds
     /// back because its validator is slashed, so the duty loop can say why
     /// the slot gets no block. The schedule is usually fetched an epoch ahead,

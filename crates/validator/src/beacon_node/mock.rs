@@ -5,7 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedValidatorRegistrationV1};
+use ethlambda_types::beacon::builder::{
+    BlindedBeaconBlock, BuilderPreferencesEntry, SignedValidatorRegistrationV1,
+};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::{
@@ -111,6 +113,9 @@ pub struct MockBeaconNode {
     /// Every proposer preferences batch `submit_proposer_preferences`
     /// received, with the fork it was sent under, in call order.
     pub submitted_preferences: Mutex<Vec<(ForkName, Vec<gloas::SignedProposerPreferences>)>>,
+    /// Every batch `submit_builder_preferences` was called with, refused ones
+    /// included, in call order.
+    pub builder_preferences: Mutex<Vec<Vec<BuilderPreferencesEntry>>>,
     /// Proposal slots whose preference the mock refuses, as a node does one it
     /// holds with other content: a call carrying any of them is an `Err` and
     /// records nothing, like the node's 400 for the whole call.
@@ -1488,6 +1493,14 @@ impl BeaconNodeApi for MockBeaconNode {
             .expect("lock")
             .extend(registrations.iter().cloned());
         Ok(())
+    }
+
+    async fn submit_builder_preferences(&self, entries: &[BuilderPreferencesEntry]) -> Result<()> {
+        self.builder_preferences
+            .lock()
+            .expect("lock")
+            .push(entries.to_vec());
+        self.guard("submit_builder_preferences")
     }
 
     async fn submit_proposer_preferences(

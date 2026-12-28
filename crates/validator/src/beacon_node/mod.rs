@@ -8,7 +8,7 @@
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
+use ethlambda_types::beacon::builder::{BuilderPreferencesEntry, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::constants::BLS_WITHDRAWAL_PREFIX;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
@@ -751,6 +751,17 @@ pub trait BeaconNodeApi: Send + Sync {
         fork: ForkName,
         preferences: &[gloas::SignedProposerPreferences],
     ) -> Result<Delivery>;
+
+    /// Tell the builders of upcoming gloas proposals the most execution payment
+    /// each may count on, through the node: it submits each entry to the
+    /// builder its URL names, and knows from it which builders to open a
+    /// connection to before the slot.
+    ///
+    /// `Ok` when every builder accepted. Otherwise an `Err`, although the
+    /// builders that did accept hold theirs. Any node may be the one asked for
+    /// the block, so failover sends it to every node, which has each builder
+    /// told once per node; a repeat replaces what the builder held.
+    async fn submit_builder_preferences(&self, entries: &[BuilderPreferencesEntry]) -> Result<()>;
 
     /// The envelope the node cached for the self-built payload of the block
     /// whose root is `block_root`, proposed at `slot`.

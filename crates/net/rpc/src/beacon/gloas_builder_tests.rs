@@ -13,6 +13,7 @@ use super::super::{BidRules, FeeRecipientSource, check_requested_bid};
 use super::*;
 use crate::beacon::{
     builder_flow::breaker::FallbackThresholds,
+    builder_warmup::warm,
     gloas_builder::{
         GloasBuilders,
         fake_builder::{FakeBuilder, reaching_private_builders},
@@ -257,6 +258,141 @@ async fn a_builder_past_the_timeout_is_not_waited_for() {
     assert_eq!(slow.seen()[0].headers["x-timeout-ms"], "100");
 }
 
+/// A builder that uses all the time it was given still has its answer read.
+#[tokio::test]
+async fn an_answer_sent_right_at_the_timeout_is_still_taken() {
+    let world = world();
+    let engine = fake_engine(GWEI, false).await;
+    let bid = world.bid(5, address(RECIPIENT));
+    let given = Duration::from_millis(200);
+    let punctual = FakeBuilder::start(given, move || json_answer(&bid)).await;
+    let builders = GloasBuilders {
+        bid_timeout: given,
+        ..reaching_private_builders()
+    };
+
+    let reply = produce_with(&world, &engine, builders, vec![entry(&punctual.url)]).await;
+
+    assert_eq!(punctual.seen()[0].headers["x-timeout-ms"], "200");
+    assert!(!self_built(&reply));
+}
+
+/// The slot's cutoff bounds the wait whatever `--builder-bid-timeout` allows,
+/// the builder is told so, and past it none is asked. The test clock is a
+/// second or more into the slot.
+#[tokio::test]
+async fn no_bid_is_waited_for_past_the_slots_cutoff() {
+    let world = world();
+    let engine = fake_engine(GWEI, false).await;
+    let bid = world.bid(5, address(RECIPIENT));
+    let builder = builder_of(&bid).await;
+    let cut_at = |cutoff_bps| GloasBuilders {
+        cutoff_bps,
+        ..reaching_private_builders()
+    };
+
+    // Six seconds into the slot, with ten allowed.
+    let reply = produce_with(&world, &engine, cut_at(5_000), vec![entry(&builder.url)]).await;
+    assert!(!self_built(&reply));
+    let given = builder.seen()[0].headers["x-timeout-ms"].clone();
+    let given: u64 = given.to_str().unwrap().parse().unwrap();
+    assert!(given < 5_000, "{given}");
+
+    // Half a second into the slot, which has passed.
+    let reply = produce_with(&world, &engine, cut_at(417), vec![entry(&builder.url)]).await;
+    assert!(self_built(&reply));
+    assert_eq!(builder.seen().len(), 1);
+}
+
+/// A local payload that asks to override the builders is built on whatever
+/// they bid, so the block does not wait to hear it.
+#[tokio::test]
+async fn a_local_override_ends_the_wait_for_bids() {
+    let world = world();
+    let engine = fake_engine(GWEI, true).await;
+    let bid = world.bid(5, address(RECIPIENT));
+    let slow = FakeBuilder::start(Duration::from_secs(60), move || json_answer(&bid)).await;
+    let builders = GloasBuilders {
+        bid_timeout: Duration::from_secs(60),
+        ..reaching_private_builders()
+    };
+
+    let started = std::time::Instant::now();
+    let reply = produce_with(&world, &engine, builders, vec![entry(&slow.url)]).await;
+
+    assert!(self_built(&reply));
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// The connection opened ahead of the slot carries the bid request.
+#[tokio::test]
+async fn a_warmed_builder_is_asked_over_the_connection_already_open() {
+    let world = world();
+    let engine = fake_engine(GWEI, false).await;
+    let builder = builder_of(&world.bid(5, address(RECIPIENT))).await;
+    let builders = reaching_private_builders();
+    builders
+        .warm_ups
+        .note(builder.url.as_bytes(), SLOT, SLOT - 1);
+
+    warm(&builders, SLOT).await;
+    assert_eq!(builder.seen()[0].path, "/eth/v1/builder/status");
+
+    let reply = produce_with(&world, &engine, builders, vec![entry(&builder.url)]).await;
+    assert!(!self_built(&reply));
+    assert_eq!(builder.seen().len(), 2);
+    assert_eq!(builder.connections(), 1);
+}
+
+/// [`world`] on a chain where the test builder withheld the payloads of the
+/// `count` slots before the head.
+fn world_with_withheld(count: u64) -> World {
+    let mut state = chain_state();
+    let BeaconState::Gloas(inner) = &mut state else {
+        unreachable!("built as gloas")
+    };
+    for slot in HEAD_SLOT - count..HEAD_SLOT {
+        // The previous epoch's slots are the first half of the list.
+        let payment = &mut inner.builder_pending_payments[slot as usize];
+        payment.weight = u64::MAX;
+        payment.withdrawal.amount = 1;
+        payment.withdrawal.builder_index = 0;
+    }
+    let world = World::build(chain_config(), state, SLOT);
+    world.prepare_proposer(address(RECIPIENT));
+    world.reveal_parent_payload();
+    world
+}
+
+/// A builder that withheld a payload is not built on, though it is asked (which
+/// builder a URL is shows only in its bid), unless the slot would have no block
+/// at all. The breaker, which trips on many, keeps out every builder.
+#[tokio::test]
+async fn a_builder_that_withheld_a_payload_is_built_on_only_as_a_last_resort() {
+    let engine = fake_engine(GWEI, false).await;
+    let wary = || GloasBuilders {
+        fallback: FallbackThresholds::DEFAULT,
+        ..reaching_private_builders()
+    };
+    for (withheld, asked) in [(0, true), (1, true), (9, false)] {
+        let world = world_with_withheld(withheld);
+        let bid = world.bid(5, address(RECIPIENT));
+        let builder = builder_of(&bid).await;
+        let entries = vec![entry(&builder.url)];
+
+        let reply = produce_with(&world, &engine, wary(), entries.clone()).await;
+        assert_eq!(self_built(&reply), withheld > 0, "{withheld} withheld");
+        assert_eq!(!builder.seen().is_empty(), asked, "{withheld} withheld");
+
+        // The same bid from gossip.
+        world.prime_bid(&bid);
+        let reply = produce_with(&world, &engine, wary(), Vec::new()).await;
+        assert_eq!(self_built(&reply), withheld > 0, "{withheld} withheld");
+        let reply = produce_with(&world, &dead_engine(), wary(), Vec::new()).await;
+        assert_eq!(produced_block_bid(&reply), bid.message);
+    }
+}
+
 /// The rules a requested bid is held to, each by its label. The signature is
 /// the one gossip checks on a pooled bid and nothing else checks on this one.
 #[test]
@@ -456,15 +592,6 @@ async fn builders_are_left_alone_when_no_bid_could_be_used() {
     unprepared.reveal_parent_payload();
     let reply = produce_asking(&unprepared, &engine, vec![asked.clone()]).await;
     assert!(self_built(&reply));
-
-    // The breaker is tripped: the test chain's early slots look empty.
-    let wary = GloasBuilders {
-        fallback: FallbackThresholds::DEFAULT,
-        ..reaching_private_builders()
-    };
-    assert!(self_built(
-        &produce_with(&ready, &engine, wary, vec![asked.clone()]).await
-    ));
 
     // Private addresses are refused unless the operator allows them.
     let guarded = GloasBuilders {

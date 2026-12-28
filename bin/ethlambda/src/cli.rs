@@ -513,7 +513,8 @@ pub(crate) struct MainnetOptions {
 
     /// How long gloas block production waits for a bid from the builders the
     /// validator client's request names, in milliseconds, all asked at once.
-    /// Also sent to them as `X-Timeout-Ms`. Needs no `--builder`, whose
+    /// Also sent to them as `X-Timeout-Ms`; answers are waited for 150 ms
+    /// longer, but never past 2 s into a 12 s slot. Needs no `--builder`, whose
     /// builder is asked before gloas only.
     #[arg(
         long,
@@ -523,14 +524,14 @@ pub(crate) struct MainnetOptions {
     pub(crate) builder_bid_timeout: u64,
 
     /// Ask no builder for a bid after more than this many consecutive empty
-    /// slots right before the proposal (the circuit breaker). Holds for
-    /// `--builder`'s builder and, on gloas, for those the validator client's
-    /// request names, which is why it needs no `--builder`.
+    /// slots right before the proposal (the circuit breaker). On gloas it
+    /// counts payloads their builders withheld in a row instead, and holds for
+    /// every external bid, which is why it needs no `--builder`.
     #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.skips)]
     pub(crate) builder_fallback_skips: u64,
 
-    /// The same after more than this many empty slots in the epoch's worth of
-    /// slots before the proposal.
+    /// The same after more than this many empty slots (on gloas, withheld
+    /// payloads) in the epoch's worth of slots before the proposal.
     #[arg(long, default_value_t = ethlambda_rpc::FallbackThresholds::DEFAULT.skips_per_epoch)]
     pub(crate) builder_fallback_skips_per_epoch: u64,
 

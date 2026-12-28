@@ -542,6 +542,13 @@ pub async fn start_beacon_rpc_server(
     }
     spawn_index_backfill(store.clone(), shutdown.clone());
     spawn_light_client_backfill(store.clone(), LIGHT_CLIENT_BACKFILL_IDLE, shutdown.clone());
+    let gloas_builders = beacon::gloas_builder::GloasBuilders {
+        egress: egress.clone(),
+        bid_timeout: handles.builder_bid_timeout,
+        fallback: handles.builder_fallback,
+        ..Default::default()
+    };
+    beacon::builder_warmup::spawn(store.clone(), gloas_builders.clone(), shutdown.clone());
     let own_version = Arc::new(handles.client_version);
     // Warmed now, so `/eth/v2/node/version` can name the execution client
     // from its first request on without ever waiting for it.
@@ -562,11 +569,8 @@ pub async fn start_beacon_rpc_server(
         .layer(Extension(handles.engine))
         .layer(Extension(handles.events))
         .layer(Extension(handles.identity))
-        .layer(Extension(beacon::gloas_builder::GloasBuilders {
-            egress: egress.clone(),
-            bid_timeout: handles.builder_bid_timeout,
-            fallback: handles.builder_fallback,
-        }))
+        .layer(Extension(gloas_builders.warm_ups.clone()))
+        .layer(Extension(gloas_builders))
         .layer(Extension(egress))
         .layer(Extension(execution_version))
         .layer(Extension(beacon::graffiti::OwnVersion(own_version)));

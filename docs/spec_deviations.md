@@ -273,15 +273,20 @@ the Beacon API, or by asking the builders its validator client names
   local build under the entry's own terms. A signed block that commits to a
   requested bid is also submitted to that builder, named by `Eth-Builder-Url`.
 - **ethlambda:** the same, except that some entries are never asked:
-  - none, when the circuit breaker trips (too many empty slots, or finality too
-    far behind; the `--builder-fallback-*` flags). builder-specs asks for such a
-    breaker and leaves its conditions to the client. It also says to build
-    exclusively locally once it fires, in text older than p2p bids; here the
-    pooled p2p bids still compete, and an operator turns those away with a
-    factor of `0` or a `min_bid`;
+  - none, when the circuit breaker trips (too many withheld payloads, or
+    finality too far behind; the `--builder-fallback-*` flags). builder-specs
+    asks for such a breaker and leaves its conditions to the client;
+  - none, once it is too late in the slot to wait for a bid (2 s of 12);
   - none, when no bid could be checked: the proposer's fee recipient or the
     parent payload's gas limit is unknown;
   - one whose URL the egress policy refuses (next section).
+- **Bids that are not trusted are a last resort.** builder-specs says to build
+  exclusively locally once the breaker fires. Here a pooled p2p bid is still built
+  on then if there is no local payload, since the alternative is no block. The
+  same goes for the bids, requested or pooled, of a builder that withheld a
+  payload it was charged for in the current or previous epoch, breaker or not.
+  A payload revealed in time but skipped by the next proposer reads the same in
+  the state, so its builder is distrusted for that long too.
 - **Only the head is built on**, so no bid is requested for the head's parent (a
   proposer reorg).
 - **`Eth-Consensus-Block-Value` stays `0`**, because the consensus reward is not
@@ -1226,6 +1231,11 @@ signature, whichever way the node answered. Three departures:
   configured boost factor (default `100`) and `--builder-min-bid` (default
   `0`), with or without `--builder-proposals`, and no builders
   (`--self-build-only`: `0` and `2^64 - 1`).
+- **Builder preferences** (`submitBuilderPreferences`) go to the builders a key's
+  configuration names, through every beacon node, for each of its proposals in
+  the proposer duties held (this epoch's and the next one's): once per proposal,
+  again if the configuration or the proposer changes, and once more in the slot
+  before the proposal if some builder did not take it.
   Validators with no fee recipient are not registered either (the field is
   required), and only validators the beacon node resolved, pending or active,
   are signed for: the flashbots relay refuses a whole batch over an exited or

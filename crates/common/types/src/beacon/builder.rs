@@ -458,6 +458,34 @@ pub struct BuilderPreferencesRequest {
     pub auth: SignedBuilderRequestAuth,
 }
 
+/// beacon-APIs' `Gloas.BuilderPreferencesEntry`: one proposer's preferences
+/// for one builder, as a validator client gives them to its beacon node.
+///
+/// Not the block-production [`BuilderEntry`], which a validator client sends
+/// with `produceBlockV4`. `Debug` leaves out the URL, which may carry a
+/// credential in its path, and the auth data (see [`BuilderRequestAuth`]).
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode, serde::Serialize, serde::Deserialize)]
+pub struct BuilderPreferencesEntry {
+    pub proposer_pubkey: BlsPubkey,
+    /// The UTF-8 bytes of the URL in SSZ, the string itself in JSON.
+    #[serde(with = "url_text")]
+    pub url: SszList<u8, MAX_BUILDER_URL_SIZE>,
+    pub auth: SignedBuilderRequestAuth,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub max_execution_payment: u64,
+}
+
+impl std::fmt::Debug for BuilderPreferencesEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BuilderPreferencesEntry")
+            .field("proposer_pubkey", &self.proposer_pubkey)
+            .field("url_len", &self.url.len())
+            .field("auth", &self.auth)
+            .field("max_execution_payment", &self.max_execution_payment)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use libssz::{SszDecode as _, SszEncode as _};

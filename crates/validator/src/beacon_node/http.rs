@@ -31,7 +31,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::{BuilderConfig, SignedValidatorRegistrationV1};
+use ethlambda_types::beacon::builder::{
+    BuilderConfig, BuilderPreferencesEntry, SignedValidatorRegistrationV1,
+};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::{Attestation, SingleAttestation};
@@ -94,6 +96,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// up to 10 s for the answer before replying; a client that gave up at 8 s
 /// would report a failure for a registration the node went on to install.
 pub(crate) const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// How long `builder_preferences` may take: ethlambda's node gives a submission
+/// to its builders 15 s before it answers which did not take theirs.
+const BUILDER_PREFERENCES_TIMEOUT: Duration = Duration::from_secs(17);
 
 /// How much of a failed answer's body is read. Enough for a pool submission's
 /// 400, which lists each refused entry and is parsed for them.
@@ -1653,6 +1659,18 @@ impl BeaconNodeApi for HttpBeaconNode {
             .post_ssz_first(submission, &preferences.to_vec())
             .await?;
         reply.accepted().map(|_| Delivery::Everywhere)
+    }
+
+    async fn submit_builder_preferences(&self, entries: &[BuilderPreferencesEntry]) -> Result<()> {
+        let submission = SszFirst {
+            timeout: Some(BUILDER_PREFERENCES_TIMEOUT),
+            ..SszFirst::to(
+                "/eth/v1/validator/builder_preferences",
+                Some(ForkName::Gloas.as_str()),
+            )
+        };
+        let reply = self.post_ssz_first(submission, &entries.to_vec()).await?;
+        reply.accepted().map(|_| ())
     }
 
     async fn execution_payload_envelope(

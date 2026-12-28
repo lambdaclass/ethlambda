@@ -908,8 +908,9 @@ pub fn get_builder_payment_quorum_threshold(state: &BeaconState) -> Result<Gwei>
 /// [`get_builder_payment_quorum_threshold`] for a caller that already holds
 /// the total active balance: the epoch's single pass, which has it from its
 /// registry scan and must use the total from before the effective-balance
-/// updates it has already applied by the time it settles the payments.
-pub(crate) fn builder_payment_quorum_threshold_for(total_active_balance: Gwei) -> Result<Gwei> {
+/// updates it has already applied by the time it settles the payments. Block
+/// production's circuit breaker too, which has it from the store's cache.
+pub fn builder_payment_quorum_threshold_for(total_active_balance: Gwei) -> Result<Gwei> {
     let per_slot_balance = total_active_balance / preset::slots_per_epoch();
     let quorum = per_slot_balance
         .checked_mul(constants::BUILDER_PAYMENT_THRESHOLD_NUMERATOR)

@@ -11,6 +11,11 @@
 //! credentials, no redirects, no proxy, connections pinned to the addresses
 //! checked), and neither a URL nor auth data is logged.
 //!
+//! A builder is asked at the start of the slot, when a DNS lookup and a TLS
+//! handshake can cost it the bid. So the calls share one client per builder
+//! ([`KeptClients`]), and `builder_warmup` opens the connection before the slot
+//! when the proposer's preferences told this node which builders to expect.
+//!
 //! No failure here costs the proposer its block. An entry that cannot be
 //! asked, or whose builder does not answer in time, yields no bid; a signed
 //! block that cannot be handed over still reaches its builder over gossip.
@@ -43,13 +48,25 @@ use super::builder_client::{ACCEPT_SSZ_FIRST, JSON_CONTENT_TYPE, is_ssz, unix_mi
 use super::builder_config::usable_entries;
 use super::builder_flow::breaker::FallbackThresholds;
 use super::builder_preferences::{
-    BuilderClients, BuilderEgress, builder_endpoint, refusal, transport_failure,
+    BuilderEgress, KeptClients, builder_endpoint, refusal, transport_failure,
 };
+use super::builder_warmup::WarmUps;
 use crate::metrics::observe_builder_request;
 
 /// builder-specs' `BUILDER_PROPOSAL_DELAY_TOLERANCE`, the default of
 /// `--builder-bid-timeout`.
 pub const DEFAULT_BID_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How much longer than the `X-Timeout-Ms` it was given a builder is waited
+/// for. A builder told 500 ms may use all of it, and its answer still has to
+/// travel; Lodestar measured 3.4% of Hoodi's bids arriving after the 500 ms.
+const BID_GRACE: Duration = Duration::from_millis(150);
+
+/// How far into its slot a block may still wait for bids, in basis points: 2 s
+/// of a 12 s slot, Lighthouse's `BUILDER_BID_DEADLINE_BPS`. The block needs the
+/// rest of the time to the attestation deadline (a quarter of the slot) to be
+/// signed and to reach the attesters, whatever `--builder-bid-timeout` says.
+pub(crate) const BID_CUTOFF_BPS: u64 = 1667;
 
 /// How long handing a signed block to its builder may take, lookup included.
 /// Nothing waits on it.
@@ -75,11 +92,16 @@ static BLOCK_SUBMISSIONS: Semaphore = Semaphore::const_new(16);
 #[derive(Debug, Clone)]
 pub(crate) struct GloasBuilders {
     pub(crate) egress: BuilderEgress,
-    /// How long one bid request may take, also sent as `X-Timeout-Ms`.
-    /// Resolving the builder's name has the same bound, on its own.
+    /// How long a builder is given to answer a bid request, sent as
+    /// `X-Timeout-Ms`; the request waits [`BID_GRACE`] longer. Resolving the
+    /// builder's name has the same bound, on its own.
     pub(crate) bid_timeout: Duration,
+    /// [`BID_CUTOFF_BPS`], but for tests.
+    pub(crate) cutoff_bps: u64,
     /// The circuit breaker's thresholds, shared with fulu's builder flow.
     pub(crate) fallback: FallbackThresholds,
+    pub(crate) clients: KeptClients,
+    pub(crate) warm_ups: WarmUps,
 }
 
 impl Default for GloasBuilders {
@@ -87,7 +109,10 @@ impl Default for GloasBuilders {
         Self {
             egress: BuilderEgress::default(),
             bid_timeout: DEFAULT_BID_TIMEOUT,
+            cutoff_bps: BID_CUTOFF_BPS,
             fallback: FallbackThresholds::DEFAULT,
+            clients: KeptClients::default(),
+            warm_ups: WarmUps::default(),
         }
     }
 }
@@ -98,6 +123,8 @@ pub(crate) struct BidQuery {
     pub(crate) parent_hash: ExecutionBlockHash,
     pub(crate) parent_root: H256,
     pub(crate) proposer: BlsPubkey,
+    /// When the block stops waiting for bids ([`BID_CUTOFF_BPS`]).
+    pub(crate) cutoff: tokio::time::Instant,
 }
 
 /// A bid a builder answered with, not yet checked.
@@ -163,42 +190,53 @@ impl GloasBuilders {
         config: &BuilderConfig,
         query: &BidQuery,
     ) -> Vec<RequestedBid> {
-        let clients = BuilderClients::default();
-        let requests = usable_entries(config, query.slot).map(|(index, entry)| {
-            let clients = &clients;
-            async move {
-                let started = Instant::now();
-                let answer = self.request_bid(clients, entry, query).await;
-                let outcome = match &answer {
-                    Ok(Some(_)) => "ok",
-                    Ok(None) => "no_bid",
-                    Err(err) => err.outcome,
-                };
-                observe_builder_request("get_execution_payload_bid", outcome, started.elapsed());
-                let slot = query.slot;
-                match answer {
-                    Ok(Some((signed, url))) => Some(RequestedBid {
-                        entry: index,
-                        signed,
-                        url,
-                    }),
-                    Ok(None) => {
-                        debug!(%slot, entry = index, "The builder has no bid");
-                        None
-                    }
-                    Err(err) => {
-                        warn!(%slot, entry = index, reason = %err.reason, "A builder gave no bid");
-                        None
-                    }
+        if self.time_for_bid(query).is_none() {
+            info!(slot = %query.slot, "Too late in the slot to wait for bids; asking no builder");
+            return Vec::new();
+        }
+        let requests = usable_entries(config, query.slot).map(|(index, entry)| async move {
+            let started = Instant::now();
+            let answer = self.request_bid(entry, query).await;
+            let outcome = match &answer {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "no_bid",
+                Err(err) => err.outcome,
+            };
+            observe_builder_request("get_execution_payload_bid", outcome, started.elapsed());
+            let slot = query.slot;
+            match answer {
+                Ok(Some((signed, url))) => Some(RequestedBid {
+                    entry: index,
+                    signed,
+                    url,
+                }),
+                Ok(None) => {
+                    debug!(%slot, entry = index, "The builder has no bid");
+                    None
+                }
+                Err(err) => {
+                    warn!(%slot, entry = index, reason = %err.reason, "A builder gave no bid");
+                    None
                 }
             }
         });
         join_all(requests).await.into_iter().flatten().collect()
     }
 
+    /// How long a builder asked now is told it has: `--builder-bid-timeout`, or
+    /// what is left before the cutoff once [`BID_GRACE`] is kept back. `None`
+    /// when that is nothing.
+    fn time_for_bid(&self, query: &BidQuery) -> Option<Duration> {
+        let left = query
+            .cutoff
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(BID_GRACE);
+        let given = left.min(self.bid_timeout);
+        (given.as_millis() > 0).then_some(given)
+    }
+
     async fn request_bid(
         &self,
-        clients: &BuilderClients,
         entry: &BuilderEntry,
         query: &BidQuery,
     ) -> Result<Option<(SignedExecutionPayloadBid, HeaderValue)>, CallError> {
@@ -219,9 +257,12 @@ impl GloasBuilders {
         let _permit = BID_REQUESTS
             .try_acquire()
             .map_err(|_| CallError::not_sent("too many bid requests are in flight"))?;
-        let client = tokio::time::timeout(
-            self.bid_timeout,
-            clients.of(&self.egress, &target.authority),
+        let lookup_deadline = query
+            .cutoff
+            .min(tokio::time::Instant::now() + self.bid_timeout);
+        let client = tokio::time::timeout_at(
+            lookup_deadline,
+            self.clients.of(&self.egress, &target.authority),
         )
         .await
         .map_err(|_| CallError::not_sent("the builder's host name did not resolve in time"))?
@@ -229,13 +270,16 @@ impl GloasBuilders {
         // The auth goes out exactly as the validator client signed it.
         let body = serde_json::to_vec(&entry.auth)
             .map_err(|_| CallError::not_sent("could not encode the request"))?;
+        let given = self
+            .time_for_bid(query)
+            .ok_or_else(|| CallError::not_sent("it is too late in the slot to wait for a bid"))?;
         let response = client
             .post(target.endpoint)
-            .timeout(self.bid_timeout)
+            .timeout(given + BID_GRACE)
             .header("eth-consensus-version", ForkName::Gloas.as_str())
             .header(header::CONTENT_TYPE, JSON_CONTENT_TYPE)
             .header(header::ACCEPT, ACCEPT_SSZ_FIRST)
-            .header("x-timeout-ms", self.bid_timeout.as_millis().to_string())
+            .header("x-timeout-ms", given.as_millis().to_string())
             .header("date-milliseconds", unix_millis().to_string())
             .body(body)
             .send()
@@ -317,7 +361,8 @@ impl GloasBuilders {
         let _permit = BLOCK_SUBMISSIONS
             .try_acquire()
             .map_err(|_| CallError::not_sent("too many blocks are being handed over"))?;
-        let client = BuilderClients::default()
+        let client = self
+            .clients
             .of(&self.egress, &target.authority)
             .await
             .map_err(CallError::not_sent)?;
@@ -399,13 +444,17 @@ fn fork_named(version: &str) -> Option<ForkName> {
 /// A stand-in builder, for the tests of the routes that reach one.
 #[cfg(test)]
 pub(crate) mod fake_builder {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use axum::{
         Router,
         body::Bytes,
         http::{HeaderMap, Uri},
         response::Response,
+        serve::ListenerExt as _,
     };
 
     use super::*;
@@ -423,6 +472,7 @@ pub(crate) mod fake_builder {
     pub(crate) struct FakeBuilder {
         pub(crate) url: String,
         seen: Arc<Mutex<Vec<Seen>>>,
+        connections: Arc<AtomicUsize>,
     }
 
     impl FakeBuilder {
@@ -447,8 +497,22 @@ pub(crate) mod fake_builder {
                     answer()
                 }
             });
+            let connections: Arc<AtomicUsize> = Arc::default();
+            let opened = connections.clone();
+            let listener = listener.tap_io(move |_| {
+                opened.fetch_add(1, Ordering::SeqCst);
+            });
             tokio::spawn(async move { axum::serve(listener, app).await });
-            Self { url, seen }
+            Self {
+                url,
+                seen,
+                connections,
+            }
+        }
+
+        /// How many connections were opened to it.
+        pub(crate) fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
         }
 
         pub(crate) fn seen(&self) -> Vec<Seen> {
@@ -456,18 +520,20 @@ pub(crate) mod fake_builder {
         }
     }
 
-    /// Builders on private addresses allowed, which every fake one is, and a
-    /// breaker that never trips.
+    /// Builders on private addresses allowed, which every fake one is, a breaker
+    /// that never trips, and a cutoff no loaded test machine reaches.
     pub(crate) fn reaching_private_builders() -> GloasBuilders {
         GloasBuilders {
             egress: BuilderEgress::new(true),
             // Long enough for a loaded test machine.
             bid_timeout: Duration::from_secs(10),
+            cutoff_bps: 1_000_000,
             fallback: FallbackThresholds {
                 skips: u64::MAX,
                 skips_per_epoch: u64::MAX,
                 epochs_since_finalization: u64::MAX,
             },
+            ..GloasBuilders::default()
         }
     }
 }

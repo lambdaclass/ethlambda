@@ -27,6 +27,7 @@ pub(crate) mod builder_client;
 pub(crate) mod builder_config;
 pub(crate) mod builder_flow;
 pub(crate) mod builder_preferences;
+pub(crate) mod builder_warmup;
 pub(crate) mod builders;
 pub(crate) mod coalesce;
 pub(crate) mod config;
