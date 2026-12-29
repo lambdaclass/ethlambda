@@ -62,7 +62,7 @@ const CHECKPOINT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The most bytes read as a state, on either chain: about three times a mainnet
 /// `BeaconState`. No message bound covers one, since states never travel over
 /// libp2p. Blocks and envelopes do, so they are held to `MAX_PAYLOAD_SIZE`.
-const MAX_STATE_SIZE: usize = 1024 * 1024 * 1024;
+pub(crate) const MAX_STATE_SIZE: usize = 1024 * 1024 * 1024;
 
 /// Path of the finalized-state endpoint (relative to the peer's API base URL).
 const FINALIZED_STATE_PATH: &str = "/lean/v0/states/finalized";
@@ -326,7 +326,10 @@ pub enum BodyError {
 /// neither its `Content-Length` nor the stream behind it is taken on trust: a
 /// longer declared length is refused before anything is read, and a longer
 /// stream as soon as the chunk that crosses `max` arrives, without being kept.
-async fn read_body(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, BodyError> {
+pub(crate) async fn read_body(
+    mut response: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, BodyError> {
     let declared = response.content_length().unwrap_or(0);
     let declared = usize::try_from(declared)
         .ok()
@@ -1609,7 +1612,7 @@ mod tests {
 
 /// The anchor-envelope fast path, against a one-shot HTTP server.
 #[cfg(test)]
-mod anchor_envelope_tests {
+pub(crate) mod anchor_envelope_tests {
     use super::*;
     use libssz::SszEncode as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1617,7 +1620,7 @@ mod anchor_envelope_tests {
 
     /// Serves `status` and `body` to every request until dropped, and returns
     /// the base URL. The request line is captured on the channel.
-    async fn serve(
+    pub(crate) async fn serve(
         status: &'static str,
         body: Vec<u8>,
     ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
@@ -1721,7 +1724,7 @@ mod anchor_envelope_tests {
     /// Serves one response with `head` for its headers and then zeros for as
     /// long as they are read, and returns the base URL and how many bytes of
     /// body were sent.
-    async fn serve_without_end(
+    pub(crate) async fn serve_without_end(
         head: &'static str,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

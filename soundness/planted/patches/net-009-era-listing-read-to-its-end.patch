@@ -1,0 +1,16 @@
+# Planted bug: an era host's index page is read whatever its length
+# Invariant: NET-009
+# Expect: era::download::tests::an_index_page_is_read_up_to_its_cap
+diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
+index 7410d47b0..8614ab295 100644
+--- a/bin/ethlambda/src/era/download.rs
++++ b/bin/ethlambda/src/era/download.rs
+@@ -127,7 +127,7 @@ async fn fetch_listing(url: &str) -> eyre::Result<String> {
+         .await
+         .and_then(|response| response.error_for_status())
+         .wrap_err_with(|| format!("listing {url}"))?;
+-    let page = read_body(response, MAX_LISTING_BYTES)
++    let page = read_body(response, usize::MAX)
+         .await
+         .wrap_err_with(|| format!("reading the listing at {url}"))?;
+     Ok(String::from_utf8_lossy(&page).into_owned())

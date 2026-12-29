@@ -16,10 +16,14 @@ use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, ETAG, HeaderValue, IF_RANGE, RANGE};
 use tracing::{info, warn};
 
-use crate::checkpoint_sync::build_client;
+use crate::checkpoint_sync::{BodyError, build_client, read_body};
 
 /// Log a download's progress this often, in bytes.
 const PROGRESS_EVERY: u64 = 200 * 1024 * 1024;
+
+/// The most bytes read of an index page. Mainnet's is about 256 KiB, some 150
+/// bytes per era.
+const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
 /// Attempts per file (or listing) before giving up. With the client's 15 s
 /// read timeout and the delay below this rides out about four minutes of the
@@ -66,7 +70,12 @@ pub(super) fn parse_listing(page: &str, network: &str) -> BTreeMap<u64, String> 
 /// Whether another attempt could succeed: a transport failure (timeout, reset,
 /// truncated body) or a server-side status, but not a 404 or a full disk.
 fn is_transient(err: &eyre::Report) -> bool {
-    err.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+    let failed = match err.downcast_ref() {
+        Some(BodyError::Read(err)) => Some(err),
+        Some(BodyError::TooLarge { .. }) => None,
+        None => err.downcast_ref::<reqwest::Error>(),
+    };
+    failed.is_some_and(|err| {
         // A malformed URL or a redirect loop is the same next time.
         if err.is_builder() || err.is_redirect() {
             return false;
@@ -104,21 +113,24 @@ async fn with_retries<T>(
 
 pub(super) async fn list_remote(network: &str) -> eyre::Result<BTreeMap<u64, String>> {
     let url = host(network);
-    let page = with_retries(RETRY_DELAY, async || {
-        build_client()?
-            .get(&url)
-            .send()
-            .await
-            .and_then(|response| response.error_for_status())
-            .wrap_err_with(|| format!("listing {url}"))?
-            .text()
-            .await
-            .wrap_err_with(|| format!("reading the listing at {url}"))
-    })
-    .await?;
+    let page = with_retries(RETRY_DELAY, async || fetch_listing(&url).await).await?;
     let listing = parse_listing(&page, network);
     ensure!(!listing.is_empty(), "{url} lists no {network} era files");
     Ok(listing)
+}
+
+/// One attempt at the index page at `url`, of at most [`MAX_LISTING_BYTES`].
+async fn fetch_listing(url: &str) -> eyre::Result<String> {
+    let response = build_client()?
+        .get(url)
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .wrap_err_with(|| format!("listing {url}"))?;
+    let page = read_body(response, MAX_LISTING_BYTES)
+        .await
+        .wrap_err_with(|| format!("reading the listing at {url}"))?;
+    Ok(String::from_utf8_lossy(&page).into_owned())
 }
 
 /// The file for `era` already in `dir`, if any.
@@ -251,6 +263,7 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint_sync::anchor_envelope_tests::serve;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
@@ -267,6 +280,37 @@ mod tests {
         assert_eq!(listing.len(), 2);
         assert_eq!(listing[&290], "mainnet-00290-deadbeef.era");
         assert!(!listing.contains_key(&1));
+    }
+
+    /// An index page past the cap is refused for good, one at the cap is read,
+    /// and one cut off on its way is asked for again.
+    #[tokio::test]
+    async fn an_index_page_is_read_up_to_its_cap() {
+        let (url, _) = serve("200 OK", vec![b' '; MAX_LISTING_BYTES + 1]).await;
+        let refused = fetch_listing(&url).await.map(|page| page.len());
+        let refused = refused.expect_err("past the cap");
+        assert!(matches!(
+            refused.downcast_ref(),
+            Some(BodyError::TooLarge {
+                max: MAX_LISTING_BYTES
+            })
+        ));
+        assert!(!is_transient(&refused));
+
+        let (url, _) = serve("200 OK", vec![b' '; MAX_LISTING_BYTES]).await;
+        assert_eq!(fetch_listing(&url).await.unwrap().len(), MAX_LISTING_BYTES);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let cut = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123";
+            socket.write_all(cut).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let cut_off = fetch_listing(&url).await.expect_err("cut off");
+        assert!(is_transient(&cut_off), "{cut_off:#}");
     }
 
     #[test]

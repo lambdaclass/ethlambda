@@ -4453,27 +4453,44 @@ id = "NET-009"
 milestone = "S2"
 chain = "shared"
 status = "enforced"
-title = "What a signer, a telemetry server or an execution client answers is read up to a bound"
+title = "What a remote server answers is read up to a bound and reported on one line"
 summary = """
 A remote signer's answer is read up to 16 KiB, a telemetry server's error answer
 up to 4 KiB and an execution client's answer up to 128 MiB, whatever length it
-declares or none. One past the bound is refused, or cut where it only explains a
-failure. The text of it that reaches an error or the log is cut short, on one line
-and with no terminal escape in it.
+declares or none. An era host's index page is read up to 16 MiB, and a block and a
+state fetched for a benchmark corpus up to the caps checkpoint sync holds them to.
+One past the bound is refused, or cut where it only explains a failure. The text
+of an answer that reaches an error or the log, a builder's to its preferences
+included, is cut short, on one line and with no terminal escape or bidirectional
+mark in it.
 """
 covers = [
+    "bin/ethlambda/src/benchmark/import/source.rs",
+    "bin/ethlambda/src/era/download.rs",
     "crates/common/telemetry/src/writer.rs",
     "crates/net/engine/src/client.rs",
+    "crates/net/rpc/src/beacon/builder_preferences.rs",
     "crates/validator/src/keys/web3signer.rs",
 ]
-min_executed = 6
+min_executed = 9
 planted_patches = [
+    "net-009-builder-text-reported-raw.patch",
     "net-009-engine-answer-unbounded.patch",
     "net-009-engine-message-logged-raw.patch",
+    "net-009-era-listing-read-to-its-end.patch",
+    "net-009-imported-block-read-to-its-end.patch",
     "net-009-signer-answer-read-to-its-end.patch",
     "net-009-signer-text-logged-raw.patch",
     "net-009-telemetry-body-read-to-its-end.patch",
     "net-009-telemetry-text-logged-raw.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "benchmark::import::source::tests::blocks_and_states_are_each_read_up_to_their_own_cap",
+    "era::download::tests::an_index_page_is_read_up_to_its_cap",
 ]
 
 [[invariant.tests]]
@@ -4482,6 +4499,13 @@ target = "lib"
 names = [
     "client::tests::an_answer_past_the_limit_is_refused",
     "client::tests::an_error_message_is_kept_on_one_line",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::builder_preferences::tests::a_builders_message_is_reported_on_one_line",
 ]
 
 [[invariant.tests]]
