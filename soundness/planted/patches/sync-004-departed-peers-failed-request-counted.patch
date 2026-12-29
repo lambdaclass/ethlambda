@@ -2,16 +2,16 @@
 # Invariant: SYNC-004
 # Expect: req_resp::handlers::tests::an_honest_peers_late_answer_after_its_block_imported_is_dropped
 diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
-index a8bd91dec..d36241557 100644
+index 7dd71db59..8140a82c3 100644
 --- a/crates/net/p2p/src/req_resp/handlers.rs
 +++ b/crates/net/p2p/src/req_resp/handlers.rs
-@@ -3126,9 +3126,6 @@ fn fail_recorded_range_request(
+@@ -3122,9 +3122,6 @@ fn fail_recorded_range_request(
          debug!(%peer, end_slot, "A range request from a session that has ended failed");
-         return;
+         return false;
      }
 -    if drop_departed_peers_batch(server, peer, end_slot) {
--        return;
+-        return true;
 -    }
      fail_range_request(server, peer, end_slot);
+     false
  }
- 

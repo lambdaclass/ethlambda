@@ -1878,8 +1878,8 @@ starts, above the cursor, not by what is on record for its sender
 (`links_below_the_gap`): a peer that left the session and joined it again before
 its batch arrived has nothing on record. What comes of a batch whose peer is not
 in the session any more, blocks, an empty answer or a failure, is dropped and the
-batch asked for again (`drop_departed_peers_batch`), and whatever comes back for a
-session that has ended is dropped too.
+batch asked at once of a peer still in it (`drop_departed_peers_batch`), and
+whatever comes back for a session that has ended is dropped too.
 
 A peer is judged for what it owes the session as it leaves, not when its answer
 arrives (`peer_heads::fail_owed_answers`): alone in the session, it ends it, and

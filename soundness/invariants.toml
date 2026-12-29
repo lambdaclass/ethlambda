@@ -3792,7 +3792,8 @@ before the slots it answered empty, or none of them is forwarded and it is
 failed. That holds for every batch asked for from above the session's cursor,
 whatever is on record for its sender. An answer or a failure from a session that
 has ended moves no later one, and one whose peer has left the session, empty or
-not, only has the batch asked for again: what the peer owed was judged as it left.
+not, only has the batch asked at once of a peer still in it: what the peer owed was
+judged as it left.
 
 The peer is failed when it answers empty at the very head it claims, when it
 takes its claim back, disconnects or turns up on another fork digest with its word
@@ -3817,7 +3818,7 @@ covers = [
     "crates/net/p2p/src/peer_heads.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 30
+min_executed = 31
 planted_patches = [
     "sync-004-any-peer-walks-first.patch",
     "sync-004-claim-imported-below-the-batch-unpunished.patch",
@@ -3827,7 +3828,9 @@ planted_patches = [
     "sync-004-contradicted-peer-not-asked-again.patch",
     "sync-004-contradicted-peer-not-failed.patch",
     "sync-004-departed-beacon-peers-empty-answer-counted.patch",
+    "sync-004-departed-lean-peers-failed-batch-left-idle.patch",
     "sync-004-departed-peers-empty-answer-counted.patch",
+    "sync-004-departed-peers-failed-batch-left-idle.patch",
     "sync-004-departed-peers-failed-request-counted.patch",
     "sync-004-disconnect-sheds-empty-answers.patch",
     "sync-004-disconnect-sheds-its-batch.patch",
@@ -3867,6 +3870,7 @@ names = [
     "req_resp::handlers::tests::a_block_that_never_imports_fails_no_peer_that_answered_it_empty",
     "req_resp::handlers::tests::a_claim_imported_from_below_the_batch_leaves_it_behind",
     "req_resp::handlers::tests::a_claim_imported_inside_the_gap_takes_the_empty_answers_back",
+    "req_resp::handlers::tests::a_departed_peers_failed_range_request_is_asked_of_another_peer_at_once",
     "req_resp::handlers::tests::a_gap_asked_of_several_peers_asks_for_its_columns_once",
     "req_resp::handlers::tests::a_gap_costs_no_honest_peer_its_standing",
     "req_resp::handlers::tests::a_held_head_is_judged_by_its_blocks_slot_not_the_claimed_one",

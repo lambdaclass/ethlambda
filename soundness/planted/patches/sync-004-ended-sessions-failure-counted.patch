@@ -2,15 +2,15 @@
 # Invariant: SYNC-004
 # Expect: req_resp::handlers::tests::a_beacon_answer_from_an_ended_session_moves_no_later_one
 diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
-index bda3801e8..27aae5c93 100644
+index 7dd71db59..f3bfeb426 100644
 --- a/crates/net/p2p/src/req_resp/handlers.rs
 +++ b/crates/net/p2p/src/req_resp/handlers.rs
-@@ -3113,7 +3113,7 @@ fn fail_recorded_range_request(
+@@ -3118,7 +3118,7 @@ fn fail_recorded_range_request(
          debug!(%peer, end_slot, "A BeaconBlocksByRange request sent outside a range session failed");
-         return;
+         return false;
      }
 -    if session_has_ended(server, session) {
 +    if server.range_sync_state.is_none() {
          debug!(%peer, end_slot, "A range request from a session that has ended failed");
-         return;
+         return false;
      }

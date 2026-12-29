@@ -552,7 +552,7 @@ async fn handle_outbound_response(
                 Some(PendingRequestKind::Range {
                     end_slot, session, ..
                 }) => {
-                    fail_recorded_range_request(server, &peer, end_slot, session);
+                    end_failed_range_request(server, &peer, end_slot, session, ctx).await;
                 }
                 Some(PendingRequestKind::Root(root)) => {
                     // An error response completes the exchange, so
@@ -628,13 +628,8 @@ async fn handle_outbound_failure(
             end_slot,
             session,
         }) => {
-            fail_recorded_range_request(server, &peer, end_slot, session);
-            debug!(
-                %peer,
-                start_slot,
-                end_slot,
-                "BlocksByRange request failed; retry is disabled"
-            );
+            debug!(%peer, start_slot, end_slot, "BlocksByRange request failed");
+            end_failed_range_request(server, &peer, end_slot, session, ctx).await;
         }
         Some(PendingRequestKind::Columns(asks)) => {
             handle_column_fetch_failure(server, SentColumnRequest { peer, asks }, ctx);
@@ -3111,25 +3106,49 @@ fn session_has_ended(server: &P2PServer, session: Option<u64>) -> bool {
 /// for that request. Nor does the failure of a request whose session has ended
 /// ([`session_has_ended`]): it would end the running session's own batch. One
 /// whose peer has left the session ends the batch alone, as its answer would
-/// ([`drop_departed_peers_batch`]).
+/// ([`drop_departed_peers_batch`]). Returns whether it was that one, for the
+/// caller to have the batch asked for again.
 fn fail_recorded_range_request(
     server: &mut P2PServer,
     peer: &PeerId,
     end_slot: u64,
     session: Option<u64>,
-) {
+) -> bool {
     if session.is_none() {
         debug!(%peer, end_slot, "A BeaconBlocksByRange request sent outside a range session failed");
-        return;
+        return false;
     }
     if session_has_ended(server, session) {
         debug!(%peer, end_slot, "A range request from a session that has ended failed");
-        return;
+        return false;
     }
     if drop_departed_peers_batch(server, peer, end_slot) {
-        return;
+        return true;
     }
     fail_range_request(server, peer, end_slot);
+    false
+}
+
+/// [`fail_recorded_range_request`] for a request that ended with no answer to
+/// take, on either chain. The batch of a peer that had left the session is
+/// asked of another at once, as when that peer answers late: it is nobody's
+/// failure, and nothing else would go on with the session before the next
+/// `Status`.
+async fn end_failed_range_request(
+    server: &mut P2PServer,
+    peer: &PeerId,
+    end_slot: u64,
+    session: Option<u64>,
+    ctx: &Context<P2PServer>,
+) {
+    if !fail_recorded_range_request(server, peer, end_slot, session) {
+        return;
+    }
+    if server.wire.is_beacon() {
+        request_next_beacon_range_batch(server, ctx).await;
+    } else {
+        request_next_range_batch(server).await;
+    }
 }
 
 /// Retire one failed attempt at fetching `root`: `request_id`, sent to
@@ -5862,7 +5881,7 @@ async fn retire_unanswered(
         }
         PendingRequestKind::Range {
             end_slot, session, ..
-        } => fail_recorded_range_request(server, &peer, end_slot, session),
+        } => end_failed_range_request(server, &peer, end_slot, session, ctx).await,
         PendingRequestKind::Columns(asks) => {
             handle_column_fetch_failure(server, SentColumnRequest { peer, asks }, ctx);
         }
@@ -11947,6 +11966,95 @@ pub(crate) mod tests {
                 assert_eq!(server.peer_heads.failure_streak(&peer), 0, "empty: {empty}");
             }
             assert!(forwarded_slots(&mut seen).is_empty());
+        }
+    }
+
+    /// A range request that ends with no answer after its peer left the session
+    /// has its batch asked of the peer still there at once, on either chain and
+    /// whichever way it ends, rather than leave the session idle until the next
+    /// `Status`. One whose peer is still in the session is that peer's failure,
+    /// and waits for that `Status`.
+    #[tokio::test]
+    async fn a_departed_peers_failed_range_request_is_asked_of_another_peer_at_once() {
+        let context = elsewhere().await;
+        let ctx = context.context();
+        let over = ConnectionId::new_unchecked(1);
+        for (beacon, how, departs) in [true, false].into_iter().flat_map(|beacon| {
+            ["failed", "refused", "answered with columns"]
+                .into_iter()
+                .flat_map(move |how| [(beacon, how, true), (beacon, how, false)])
+        }) {
+            let what = format!("beacon: {beacon}, {how}, departs: {departs}");
+            let (peer, other) = (PeerId::random(), PeerId::random());
+            let (mut server, protocol) = if beacon {
+                let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, u64::MAX);
+                let server = crate::test_support::unconnected_beacon_server(config, 0).await;
+                (server, ReqRespProtocol::BeaconBlocksByRange)
+            } else {
+                (
+                    unconnected_server().await,
+                    ReqRespProtocol::LeanBlocksByRange,
+                )
+            };
+            for id in [peer, other] {
+                let inbound = ConnectionDirection::Inbound;
+                server.connected_peers.insert(id, inbound);
+            }
+            let mut state = RangeSyncState::new(10..401, peer, 400);
+            state.merge_peer(other, 300, 301);
+            state.batch_sent(peer, 137, Instant::now());
+            let session = Some(state.id);
+            server.range_sync_state = Some(state);
+            let id = request_id(&server, protocol).await;
+            let batch = PendingRequestKind::Range {
+                start_slot: 10,
+                end_slot: 137,
+                session,
+            };
+            server.outbound_requests.insert(id, batch);
+            if departs {
+                server.connected_peers.remove(&peer);
+                peer_heads::forget(&mut server, &peer);
+            }
+
+            let outcome = match how {
+                "failed" => OutboundOutcome::Failed {
+                    connection_id: Some(over),
+                    error: request_response::OutboundFailure::ConnectionClosed,
+                },
+                "refused" => OutboundOutcome::Answered {
+                    connection_id: over,
+                    response: Response::error(ResponseCode::SERVER_ERROR, error_message("busy")),
+                },
+                _ => OutboundOutcome::Answered {
+                    connection_id: over,
+                    response: Response::success(ResponsePayload::DataColumnSidecars(Vec::new())),
+                },
+            };
+            let end = OutboundEnd {
+                peer,
+                request_id: id,
+                outcome,
+            };
+            handle_outbound_end(&mut server, end, &ctx).await;
+
+            let state = server.range_sync_state.as_ref().expect("the other's");
+            assert!(!state.peer_set.contains_key(&peer), "{what}");
+            assert_eq!(state.in_flight, departs, "{what}");
+            assert_eq!(state.batch_owed_by(&other).is_some(), departs, "{what}");
+            assert_eq!(state.current_range.start, 10, "{what}");
+            let asked = |kind: &PendingRequestKind| {
+                matches!(kind, PendingRequestKind::Range { start_slot: 10, session: sent_for, .. }
+                    if *sent_for == session)
+            };
+            let requests = server.outbound_requests.values();
+            assert_eq!(
+                requests.filter(|kind| asked(kind)).count(),
+                usize::from(departs),
+                "{what}"
+            );
+            assert_eq!(server.peer_heads.failure_streak(&peer), 1, "{what}");
+            assert_eq!(server.peer_heads.failure_streak(&other), 0, "{what}");
         }
     }
 
