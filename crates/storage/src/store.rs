@@ -2240,7 +2240,16 @@ fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
     let (&selector, ssz) = value.split_first()?;
     match ForkName::from_selector(selector) {
         Some(ForkName::Lean) | None => return None,
-        Some(_) => {}
+        Some(
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas,
+        ) => {}
     }
     let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
     if offset < SIGNED_BEACON_BLOCK_MIN_FIXED_LEN {
@@ -4732,7 +4741,16 @@ impl Store {
     ) -> Result<(), Error> {
         let proposer_key = match &block {
             SignedBeaconBlock::Lean(_) => None,
-            beacon_block => Some((beacon_block.slot(), beacon_block.proposer_index())),
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
+                Some((beacon_block.slot(), beacon_block.proposer_index()))
+            }
         };
         // Read before the batch opens, never while it is: the finalized slot,
         // and the parked-proposer row this block joins.
@@ -4752,7 +4770,14 @@ impl Store {
             SignedBeaconBlock::Lean(signed_block) => {
                 write_signed_block(batch.as_mut(), &root, signed_block);
             }
-            beacon_block => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 // The whole signed block, in one row, through the same
                 // `write_beacon_block` `insert_signed_block`'s beacon arm
                 // uses: no `BlockBodies` row (a beacon block has no
@@ -4902,7 +4927,14 @@ impl Store {
 
                 Some(block)
             }
-            beacon_block => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 let slot = beacon_block.slot();
                 let parent_root = beacon_block.parent_root();
 
@@ -6443,7 +6475,14 @@ impl Store {
         // its header; an advanced anchor is hashed once, here.
         let api_state = match &state {
             BeaconState::Lean(_) => None,
-            beacon => {
+            beacon @ (BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_)) => {
                 let (state_root, location) = StateLocation::of(root, beacon);
                 self.recent_state_locations
                     .lock()

@@ -658,7 +658,17 @@ pub(crate) fn fork_epoch_key(fork: ForkName) -> String {
 pub(crate) fn fork_version_key(fork: ForkName) -> String {
     match fork {
         ForkName::Phase0 => "GENESIS_FORK_VERSION".to_string(),
-        other => format!("{}_FORK_VERSION", other.as_str().to_uppercase()),
+        ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Gloas => {
+            format!("{}_FORK_VERSION", fork.as_str().to_uppercase())
+        }
+        // On no beacon schedule, so no response has it.
+        ForkName::Lean => "LEAN_FORK_VERSION".to_string(),
     }
 }
 

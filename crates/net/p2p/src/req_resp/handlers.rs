@@ -715,10 +715,17 @@ fn lean_blocks(blocks: Vec<SignedBeaconBlock>) -> Vec<SignedBlock> {
         .into_iter()
         .filter_map(|block| match block {
             SignedBeaconBlock::Lean(block) => Some(block),
-            other => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 debug!(
-                    slot = other.slot(),
-                    fork = %other.fork_name(),
+                    slot = beacon_block.slot(),
+                    fork = %beacon_block.fork_name(),
                     "Dropping a non-lean block from a lean block response"
                 );
                 None

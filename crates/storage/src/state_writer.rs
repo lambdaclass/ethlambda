@@ -1221,7 +1221,14 @@ impl StateWriter {
                 .expect("parent state must exist to diff against");
                 plan_lean_state_write(lean.clone(), parent.expect_lean())
             }
-            beacon_state => {
+            beacon_state @ (BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_)) => {
                 let slot = beacon_state.slot();
                 let parent_root = beacon_state.latest_block_header().parent_root;
                 let interval = beacon_state.fork_name().snapshot_interval();
@@ -1259,7 +1266,14 @@ impl StateWriter {
         // `state.slot()`: a beacon anchor state can be advanced past its block.
         let block_slot = match &*request.state {
             BeaconState::Lean(lean) => lean.latest_block_header.slot,
-            beacon_state => beacon_state.latest_block_header().slot,
+            beacon_state @ (BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_)) => beacon_state.latest_block_header().slot,
         };
         let key = encode_slot_root_key(block_slot, &root);
         let mut batch = self.backend.begin_write().expect("write batch");

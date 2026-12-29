@@ -1945,7 +1945,14 @@ impl BlockChainServer {
             // and gossip overlap at the tip make that the common case, not a
             // rare one.
             _ if !is_new => ImportOutcome::Imported,
-            beacon_block => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 let config = self.store.config();
                 // Cloned out before `fork_choice::on_block` below takes
                 // `&mut self.store`: an owned `Arc` handle, rather than a

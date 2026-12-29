@@ -275,7 +275,14 @@ impl BeaconState {
     pub fn expect_lean(&self) -> &crate::state::State {
         match self {
             BeaconState::Lean(state) => state,
-            other => beacon_value_unreachable("state", other.fork_name()),
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_) => beacon_value_unreachable("state", self.fork_name()),
         }
     }
 
