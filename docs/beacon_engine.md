@@ -601,7 +601,8 @@ Each call is attempted `ENGINE_MAX_ATTEMPTS` times, with a per-attempt timeout o
 `ENGINE_TIMEOUT` and a backoff starting at `ENGINE_INITIAL_BACKOFF` and doubling.
 An RPC *error* is not retried: that is the execution client answering, with a
 refusal but an answer, so asking again would get the same refusal and burn the
-ladder for nothing.
+ladder for nothing. An answer of more than 128 MiB (`MAX_ANSWER_BYTES`) is a failed
+attempt, and an RPC error's message is kept on one line, up to 1 KiB of it.
 
 `engine_getPayloadV5` and `engine_getPayloadV6` have no ladder: one attempt at
 `ENGINE_GET_PAYLOAD_TIMEOUT` (1 s). execution-apis #958 removed the method's

@@ -14,7 +14,7 @@ unreachable ClickHouse costs bounded memory (the oldest rows are dropped first).
 A batch ClickHouse rejects as malformed (HTTP 400) is dropped instead, since
 retrying it would block every later row. Refusals are logged at `warn` on the
 first and then at most once a minute, with the batches and rows dropped since
-the last report, so a table whose schema the rows do not fit stays visible. A
+the last report and up to 512 bytes of what ClickHouse said, on one line, so a table whose schema the rows do not fit stays visible. A
 row field the table lacks is ignored rather than refusing the batch
 (`input_format_skip_unknown_fields`), so a table created by an older layout
 still takes the columns it has.

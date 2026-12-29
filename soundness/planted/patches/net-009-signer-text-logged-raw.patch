@@ -1,0 +1,16 @@
+# Planted bug: a remote signer's error text is reported as it came
+# Invariant: NET-009
+# Expect: keys::web3signer::tests::a_failed_answers_text_is_reported_on_one_line
+diff --git a/crates/validator/src/keys/web3signer.rs b/crates/validator/src/keys/web3signer.rs
+index 146b2e5c9..bf85bd53b 100644
+--- a/crates/validator/src/keys/web3signer.rs
++++ b/crates/validator/src/keys/web3signer.rs
+@@ -207,7 +207,7 @@ impl Web3Signer {
+             return Err(failed(format!(
+                 "remote signer {} answered {status}: {}",
+                 self.base_url,
+-                one_line(body.trim(), MAX_LOGGED_BODY)
++                body.trim().chars().take(MAX_LOGGED_BODY - 3).collect::<String>()
+             )));
+         }
+         if !whole {

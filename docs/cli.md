@@ -1510,6 +1510,10 @@ registration send starts after the slot's block, and each chunk of it gets the
 same 2-second budget; a registration that fails to sign is left out until the
 next epoch's send.
 
+At most 16 KiB of an answer is read, and a longer one is a failure to sign. What
+the signer says of its own failure is logged on one line, control characters
+written out, up to 200 bytes of it.
+
 From gloas, each builder in a validator's builder configuration (see the
 keymanager's [`builder_config`](#builder-configuration)) is sent with the
 proposer's `BuilderRequestAuth` for the slot, which the signer signs as
