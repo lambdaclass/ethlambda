@@ -616,8 +616,21 @@ pub(crate) fn observe(
     // A head at or below slots the peer answered empty takes its word back,
     // and so does one past the clock. Counted as a failure, or a peer could
     // answer empty, lower its claim, raise it, and take batch after batch.
-    if report == Report::Future || takes_empty_answers_back(server, &peer, head_slot, &head_root) {
-        fail_unsettled_empty_answers(server, &peer);
+    // So is leaving a batch behind: a peer could be asked for one, say it has
+    // nothing to give before answering, and claim a new head a slot later.
+    let withdrawn = match report {
+        Report::Future => true,
+        Report::Held => {
+            takes_empty_answers_back(server, &peer, head_slot, &head_root)
+                || leaves_batch_behind(server, &peer, &head_root)
+        }
+        Report::Counted | Report::Disconnected => {
+            takes_empty_answers_back(server, &peer, head_slot, &head_root)
+                || drops_below_the_cursor(server, &peer, head_slot)
+        }
+    };
+    if withdrawn {
+        fail_owed_answers(server, &peer);
     }
     // Not synced from on a head it merged in before: one claiming the future
     // is not to be believed about the present, and one whose head this node
@@ -652,6 +665,44 @@ fn takes_empty_answers_back(
         .ok()
         .flatten();
     head_slot <= through || stored_slot.is_some_and(|slot| slot <= through)
+}
+
+/// Whether `peer`, whose head is the block `root` this node holds, leaves the
+/// batch it was asked for behind it: the block is from below the batch's last
+/// slot.
+///
+/// One from there or above shows the batch imported some other way: the peer
+/// claimed the block, gossip delivered it, and nobody needs the batch any more.
+/// Judged by the slot of the block on record, as empty answers are, and not by
+/// the claim on record: a peer could name a block about to import at a slot it
+/// made up. A read that fails is this node's doing, and held against nobody.
+fn leaves_batch_behind(server: &P2PServer, peer: &PeerId, root: &H256) -> bool {
+    let Some(through) = batch_owed_by(server, peer) else {
+        return false;
+    };
+    server
+        .store
+        .stored_block_slot(root)
+        .inspect_err(
+            |err| warn!(%err, "Block slot lookup failed; not judging the batch a peer leaves"),
+        )
+        .is_ok_and(|slot| slot.is_none_or(|slot| slot < through))
+}
+
+/// Whether a claim at `head_slot` puts `peer` below the slots the session asks
+/// for next, with a batch asked of it on a higher one: merged in, it would take
+/// the peer out of the session ([`RangeSyncState::merge_peer`]).
+fn drops_below_the_cursor(server: &P2PServer, peer: &PeerId, head_slot: u64) -> bool {
+    batch_owed_by(server, peer).is_some()
+        && server
+            .range_sync_state
+            .as_ref()
+            .is_some_and(|state| head_slot < state.current_range.start)
+}
+
+/// The last slot of the batch in flight, if `peer` owes the session it.
+fn batch_owed_by(server: &P2PServer, peer: &PeerId) -> Option<u64> {
+    server.range_sync_state.as_ref()?.batch_owed_by(peer)
 }
 
 /// The last slot `peer` answered empty through, if nothing has settled its
@@ -718,14 +769,23 @@ fn fail_unsettled_empty_answers(server: &mut P2PServer, peer: &PeerId) {
     }
 }
 
-/// Count `peer`'s empty answers through slot `through` as a failure, and take
-/// it out of the range session. Outside of any answer, so the batch in flight,
-/// which may be another peer's, stays out.
+/// Fail `peer`, which takes its claim back or is gone, for what it owes the
+/// session: the slots it answered empty with nothing to settle its word yet,
+/// and the batch in flight, if it was asked for it. Once for both.
+fn fail_owed_answers(server: &mut P2PServer, peer: &PeerId) {
+    let owed = unsettled_through(server, peer).max(batch_owed_by(server, peer));
+    if let Some(through) = owed {
+        fail_empty_answers(server, peer, through);
+    }
+}
+
+/// Count `peer`'s answers through slot `through`, empty or never given, as a
+/// failure, and take it out of the range session. Outside of any answer, so the
+/// batch in flight, which may be another peer's, stays out.
 ///
-/// Counted whether or not the peer is still connected, unlike the failure of a
-/// request its disconnect cut short: these are answers it gave.
+/// Counted whether or not the peer is still connected.
 fn fail_empty_answers(server: &mut P2PServer, peer: &PeerId, through: u64) {
-    debug!(%peer, through, "Failing a peer for empty range answers it did not bear out");
+    debug!(%peer, through, "Failing a peer for range answers it did not bear out or give");
     // Out of the session before the failure publishes the network head, which
     // looks at every peer with empty answers and would fail this one again.
     let end_slot = session_head(server, peer).map_or(through, |head| head.max(through));
@@ -747,9 +807,10 @@ fn session_head(server: &P2PServer, peer: &PeerId) -> Option<u64> {
 /// (`end_range_session`): answered after a later session started, one would
 /// complete that session's batch instead.
 ///
-/// Holds nothing against the peer. One whose empty answers are not settled is
-/// failed for them by the caller ([`fail_unsettled_empty_answers`]), unless its
-/// head is one this node holds from above them.
+/// Holds nothing against the peer. One that leaves empty answers unsettled, or
+/// the batch in flight behind, is failed for them by the caller
+/// ([`fail_owed_answers`]), unless its head is one this node holds from above
+/// them. What the peer still answers is dropped, whatever it left for.
 fn leave_range_session(server: &mut P2PServer, peer: &PeerId) {
     let emptied = server.range_sync_state.as_mut().is_some_and(|state| {
         state.remove_peer(peer);
@@ -761,15 +822,17 @@ fn leave_range_session(server: &mut P2PServer, peer: &PeerId) {
 }
 
 /// Forget a disconnected peer's head and its place in the range session,
-/// and republish the network head. Its batch in flight, if any, fails on
+/// and republish the network head. Its batch in flight, if any, ends on
 /// its own (libp2p reports the closed connection to each request), so with
 /// other peers left the session needs nothing more; with none left it ends.
 ///
-/// Empty answers it leaves unsettled are a failure: a peer that comes back
-/// would otherwise be asked first again, on the same claim, for as many
-/// batches as it likes to reconnect for.
+/// Empty answers it leaves unsettled are a failure, and so is a batch it was
+/// asked for and has not answered: a peer that comes back would otherwise be
+/// asked first again, on the same claim, for as many batches as it likes to
+/// reconnect for. An honest peer whose connection dropped pays one cooldown for
+/// it.
 pub(crate) fn forget(server: &mut P2PServer, peer: &PeerId) {
-    fail_unsettled_empty_answers(server, peer);
+    fail_owed_answers(server, peer);
     server.peer_heads.forget(peer);
     leave_range_session(server, peer);
     publish(server);
@@ -778,10 +841,10 @@ pub(crate) fn forget(server: &mut P2PServer, peer: &PeerId) {
 /// Drop `peer`'s claim and republish the network head, for a peer whose
 /// latest `Status` came from a fork digest this node does not sync from: its
 /// earlier report is not about the chain being followed any more, and
-/// neither is the head it joined the range session on. Empty answers it leaves
-/// unsettled are a failure, as on a disconnect ([`forget`]).
+/// neither is the head it joined the range session on. What it owes the session
+/// is a failure, as on a disconnect ([`forget`]).
 pub(crate) fn drop_claim(server: &mut P2PServer, peer: &PeerId) {
-    fail_unsettled_empty_answers(server, peer);
+    fail_owed_answers(server, peer);
     leave_range_session(server, peer);
     if server.peer_heads.drop_claim(peer) {
         publish(server);
@@ -820,9 +883,8 @@ pub(crate) fn clear_suspects(server: &mut P2PServer, head_slot: u64, wall_slot: 
 /// Note a failed range request from `peer`, whose last slot is `end_slot`,
 /// which starts or extends its cooldown, and republish the network head
 /// without its claim. Only while it is connected: libp2p reports a closed
-/// connection before the request it failed, so a failure noted after
-/// `forget` would outlive the peer and hold back its next connection's
-/// handshake.
+/// connection before the request it failed, and what a peer that disconnects
+/// owes the range session is counted then, once ([`forget`]).
 pub(crate) fn note_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot: u64) {
     if server.connected_peers.contains_key(peer) {
         record_range_failure(server, peer, end_slot);
@@ -862,7 +924,7 @@ fn record_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot: u64) {
 /// fetched by root, a lighter branch imported later) is no lead any more, and
 /// is dropped here rather than counting until the peer's next `Status`; its
 /// peer leaves the range session, as on a `Status` showing that head, and is
-/// failed if the head takes its empty answers back.
+/// failed if the head takes its empty answers back or leaves its batch behind.
 /// Checked from the top, so a publish normally costs one lookup. The claims of
 /// the peers with empty answers to settle are checked wherever they stand, at
 /// one more each: such a peer would otherwise wait below any higher claim.
@@ -901,14 +963,15 @@ pub(crate) fn publish(server: &mut P2PServer) {
     // Last, since each failure publishes again. That finds none of these
     // peers: their claims are gone.
     for peer in taken_back {
-        fail_unsettled_empty_answers(server, &peer);
+        fail_owed_answers(server, &peer);
     }
 }
 
 /// Drop `peer`'s claim, whose head this node now holds. The peer goes in
-/// `taken_back` if that head takes its empty answers back, and otherwise leaves
-/// the range session, as on a `Status` showing a held head: it has nothing left
-/// to give.
+/// `taken_back` if that head takes its empty answers back or is from below the
+/// batch asked of it, and otherwise leaves the range session, as on a `Status`
+/// showing a held head: it has nothing left to give, and its answer to that
+/// batch, on its way, is not held against it.
 fn drop_held_claim(
     server: &mut P2PServer,
     peer: PeerId,
@@ -917,7 +980,9 @@ fn drop_held_claim(
     taken_back: &mut Vec<PeerId>,
 ) {
     server.peer_heads.drop_claim(&peer);
-    if takes_empty_answers_back(server, &peer, head_slot, root) {
+    if takes_empty_answers_back(server, &peer, head_slot, root)
+        || leaves_batch_behind(server, &peer, root)
+    {
         taken_back.push(peer);
     } else {
         leave_range_session(server, &peer);

@@ -986,6 +986,8 @@ pub(crate) struct RangeSyncState {
     /// or when the peer leaves before that.
     empty_through: HashMap<PeerId, EmptyAnswers>,
     pub(crate) in_flight: bool,
+    /// The peer asked for the batch in flight, and the batch's last slot.
+    asked: Option<(PeerId, u64)>,
     /// Whom the session is waiting on, and since when: the peer asked for the
     /// batch in flight, or `None` while the next batch is held back for
     /// import. The wait is held against no other peer's empty answers; see
@@ -1062,6 +1064,7 @@ impl RangeSyncState {
             peer_set: HashMap::from([(peer, peer_head)]),
             empty_through: HashMap::new(),
             in_flight: false,
+            asked: None,
             waiting_on: None,
             envelopes_pending: false,
             custody_wait_since: None,
@@ -1087,9 +1090,11 @@ impl RangeSyncState {
         }
     }
 
-    /// Note that `peer` was asked at `now` for the session's next batch.
-    pub(crate) fn batch_sent(&mut self, peer: PeerId, now: Instant) {
+    /// Note that `peer` was asked at `now` for the session's next batch, whose
+    /// last slot is `through`.
+    pub(crate) fn batch_sent(&mut self, peer: PeerId, through: u64, now: Instant) {
         self.in_flight = true;
+        self.asked = Some((peer, through));
         self.wait_on(Some(peer), now);
     }
 
@@ -1119,7 +1124,17 @@ impl RangeSyncState {
     /// Note that the batch in flight is over: answered, failed or dropped.
     pub(crate) fn end_batch(&mut self) {
         self.in_flight = false;
+        self.asked = None;
         self.end_wait(Instant::now());
+    }
+
+    /// The last slot of the batch in flight, if `peer` is in the session and
+    /// was asked for it. A peer that left owes it no longer: that was settled
+    /// when it left.
+    pub(crate) fn batch_owed_by(&self, peer: &PeerId) -> Option<u64> {
+        self.asked
+            .filter(|(asked, _)| asked == peer && self.peer_set.contains_key(peer))
+            .map(|(_, through)| through)
     }
 
     /// Whether the next batch is currently held back, for custody or import.

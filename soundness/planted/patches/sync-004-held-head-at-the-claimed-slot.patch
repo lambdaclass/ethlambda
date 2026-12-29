@@ -2,10 +2,10 @@
 # Invariant: SYNC-004
 # Expect: req_resp::handlers::tests::a_held_head_is_judged_by_its_blocks_slot_not_the_claimed_one
 diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
-index f9040495e..16a1057cc 100644
+index 01803b9f9..cd480cfc5 100644
 --- a/crates/net/p2p/src/peer_heads.rs
 +++ b/crates/net/p2p/src/peer_heads.rs
-@@ -651,7 +651,7 @@ fn takes_empty_answers_back(
+@@ -664,7 +664,7 @@ fn takes_empty_answers_back(
          .inspect_err(|err| warn!(%err, "Block slot lookup failed; judging a peer's head by the slot it claims"))
          .ok()
          .flatten();
@@ -13,4 +13,4 @@ index f9040495e..16a1057cc 100644
 +    head_slot <= through || stored_slot.is_some_and(|_| false)
  }
  
- /// The last slot `peer` answered empty through, if nothing has settled its
+ /// Whether `peer`, whose head is the block `root` this node holds, leaves the

@@ -1,0 +1,16 @@
+# Planted bug: a peer whose claimed block gossip delivered is failed for the batch it was asked for
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::an_honest_peers_late_answer_after_its_block_imported_is_dropped
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index 01803b9f9..df170fcaf 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -686,7 +686,7 @@ fn leaves_batch_behind(server: &P2PServer, peer: &PeerId, root: &H256) -> bool {
+         .inspect_err(
+             |err| warn!(%err, "Block slot lookup failed; not judging the batch a peer leaves"),
+         )
+-        .is_ok_and(|slot| slot.is_none_or(|slot| slot < through))
++        .is_ok_and(|slot| slot.is_none_or(|_| through > 0))
+ }
+ 
+ /// Whether a claim at `head_slot` puts `peer` below the slots the session asks

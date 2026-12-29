@@ -1,0 +1,19 @@
+# Planted bug: an empty beacon answer from a peer that left the session cleanly is counted as a failure
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::an_honest_beacon_peers_late_answer_after_its_block_imported_is_dropped
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index a8bd91dec..f22d28c44 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -5541,7 +5541,10 @@ async fn handle_beacon_blocks_by_range_response(
+         );
+         return;
+     }
+-    if session.is_some() && drop_departed_peers_batch(server, &peer, end_slot) {
++    if session.is_some()
++        && !blocks.is_empty()
++        && drop_departed_peers_batch(server, &peer, end_slot)
++    {
+         request_next_beacon_range_batch(server, ctx).await;
+         return;
+     }

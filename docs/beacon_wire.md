@@ -1864,16 +1864,31 @@ past the gap. If not, none of it is forwarded, the peer is failed, and the gap
 is asked of the next peer from its start. The rule goes by where the batch
 starts, above the cursor, not by what is on record for its sender
 (`links_below_the_gap`): a peer that left the session and joined it again before
-its batch arrived has nothing on record. A batch whose sender is not in the
-session when it arrives is dropped and asked for again
-(`drop_departed_peers_batch`), and whatever comes back for a session that has
-ended is dropped too, an empty answer or a failure included.
+its batch arrived has nothing on record. What comes of a batch whose peer is not
+in the session any more, blocks, an empty answer or a failure, is dropped and the
+batch asked for again (`drop_departed_peers_batch`), and whatever comes back for a
+session that has ended is dropped too.
 
-The word fails the peer when its answer is empty at the very head it claims,
-when a `Status` lowers the claim into the gap, and when the peer leaves the
-session with it unsettled, by disconnecting or on another fork digest: the
-failure outlives the connection, so reconnecting does not put the peer first in
-line again. A claimed head whose block this node has is at that block's slot,
+A peer is judged for what it owes the session as it leaves, not when its answer
+arrives (`peer_heads::fail_owed_answers`): alone in the session, it ends it, and
+its request with it. It owes the slots it answered empty with nothing to settle
+its word yet, and the batch in flight, if it was asked for it
+(`RangeSyncState::batch_owed_by`). Leaving with either is one failure: on a head
+past the clock, on another fork digest, by disconnecting, or on a head that takes
+its claim back. Otherwise two peers could take every batch in turn, leave with it,
+and claim a new head a slot later. The failure outlives the connection, so
+reconnecting does not put the peer first in line again, and an honest peer whose
+connection drops with a batch out sits out one cooldown for it.
+
+The one that leaves clean is the peer whose chain this node has reached some other
+way: its claimed block, or the one a later `Status` names, is imported, and is at
+the batch's last slot or above and above every slot it answered empty
+(`peer_heads::leaves_batch_behind`). Gossip delivering a block while a batch for it
+is out is ordinary, and the late answer, though empty, is a true one.
+
+The word fails the peer when its answer is empty at the very head it claims, and
+when a `Status` lowers the claim into the gap. So does a claim lowered below the
+slots the session asks for next, with a batch out. A claimed head whose block this node has is at that block's slot,
 whatever slot the `Status` gives it (`peer_heads::takes_empty_answers_back`), so
 naming an old block at a slot above the gap lowers the claim too, and so does a
 claim whose block is imported later from inside the gap. `publish` looks for the

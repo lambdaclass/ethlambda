@@ -2,14 +2,14 @@
 # Invariant: SYNC-004
 # Expect: req_resp::handlers::tests::a_claim_imported_inside_the_gap_takes_the_empty_answers_back
 diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
-index f9040495e..2408a1359 100644
+index 01803b9f9..905f40ce6 100644
 --- a/crates/net/p2p/src/peer_heads.rs
 +++ b/crates/net/p2p/src/peer_heads.rs
-@@ -901,7 +901,8 @@ pub(crate) fn publish(server: &mut P2PServer) {
+@@ -963,7 +963,8 @@ pub(crate) fn publish(server: &mut P2PServer) {
      // Last, since each failure publishes again. That finds none of these
      // peers: their claims are gone.
      for peer in taken_back {
--        fail_unsettled_empty_answers(server, &peer);
+-        fail_owed_answers(server, &peer);
 +        debug!(%peer, "A peer took its empty answers back");
 +        leave_range_session(server, &peer);
      }

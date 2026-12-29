@@ -1,0 +1,16 @@
+# Planted bug: a disconnect takes the batch a peer was asked for with it, held against nobody
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_that_withdraws_with_a_batch_out_is_failed_for_it_once
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index dcfe37110..03d589cec 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -832,7 +832,7 @@ fn leave_range_session(server: &mut P2PServer, peer: &PeerId) {
+ /// reconnect for. An honest peer whose connection dropped pays one cooldown for
+ /// it.
+ pub(crate) fn forget(server: &mut P2PServer, peer: &PeerId) {
+-    fail_owed_answers(server, peer);
++    fail_unsettled_empty_answers(server, peer);
+     server.peer_heads.forget(peer);
+     leave_range_session(server, peer);
+     publish(server);

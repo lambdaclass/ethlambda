@@ -100,13 +100,16 @@ head trails the wall clock **and** its peers report a head ahead of it.
   when it lowers its claim into them (a head whose block this node has counts at
   that block's slot, not at the claimed one), when the peer leaves the session
   first, or when nothing settles it within a stall window, not counting the time
-  spent waiting on other peers. Peers that have answered for the fewest slots
+  spent waiting on other peers. A peer that leaves the session with a batch asked
+  of it unanswered fails for that too, unless this node has imported its chain
+  through the batch meanwhile. Peers that have answered for the fewest slots
   are asked first, so one that answers empty takes one batch before every other
   peer has been asked for the same slots. Four costs: a gap is asked of each
   peer in the session in turn; a peer whose blocks above the gap build on a
   branch this node has none of is failed, leaving that branch to the parent
   lookups of gossiped blocks; an honest peer that disconnects while its empty
-  answers stand sits out a refresh interval when it returns; and a valid block
+  answers stand, or a batch asked of it is out, sits out a refresh interval when
+  it returns; and a valid block
   of a branch the chain left, delivered by another peer from inside the gap,
   counts against the peers that follow the chain. The cost: if the node's own
   import stalls for a window (an execution client down), the honest peers
