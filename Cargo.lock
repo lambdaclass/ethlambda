@@ -2274,6 +2274,7 @@ dependencies = [
  "secp256k1 0.30.0",
  "sha2 0.10.9",
  "snap",
+ "socket2",
  "spawned-concurrency",
  "thiserror 2.0.21",
  "tokio",

@@ -63,6 +63,10 @@ snap = "1.1"
 # `disconnect_cause` to say why a TCP peer's connection ended.
 either = "1"
 
+# Sizes the QUIC listener's kernel buffers, which libp2p has no option for. The
+# release libp2p-quic uses. See `udp_buffers`.
+socket2 = "0.6"
+
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 thiserror.workspace = true

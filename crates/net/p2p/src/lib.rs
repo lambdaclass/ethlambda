@@ -140,6 +140,7 @@ mod peer_lifecycle;
 mod req_resp;
 mod subscription_filter;
 pub(crate) mod swarm_adapter;
+mod udp_buffers;
 
 pub use libp2p::PeerId;
 
@@ -1645,6 +1646,7 @@ fn build_swarm_with_filter(
             addr: quic_addr,
             source,
         })?;
+    udp_buffers::enlarge(listening_socket);
     // Same port number as the QUIC listener above: TCP and UDP are separate
     // namespaces, so this cannot collide with it.
     let tcp_addr = Multiaddr::empty()

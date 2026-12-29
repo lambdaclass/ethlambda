@@ -2102,6 +2102,35 @@ dial rather than ending it. The TCP transport offers mplex alongside yamux
 because mainnet peers answer `na` to a yamux-only proposal; see the `muxers`
 module in `crates/net/p2p/src/lib.rs` for that measurement.
 
+#### QUIC socket buffers
+
+Every QUIC peer shares one UDP socket, and a burst that overflows its kernel
+buffer is dropped, which QUIC takes for congestion. At startup the node asks
+for 32 MiB in each direction (`udp_buffers::enlarge`), on `beacon` and `node`
+alike. libp2p-quic has no option for this yet, so the socket is looked up among
+the process's own descriptors by its address.
+
+The OS has the last word. Linux grants no more than `net.core.rmem_max` and
+`net.core.wmem_max`, and the node logs a warning with the sizes it got when they
+fall short. To allow the full size:
+
+```bash
+printf 'net.core.rmem_max=33554432\nnet.core.wmem_max=33554432\n' \
+  | sudo tee /etc/sysctl.d/99-quic-buffers.conf
+sudo sysctl --system
+```
+
+- The size is a ceiling on what may queue, not memory set aside. Linux counts
+  its own bookkeeping too, so the most the two buffers can hold is 128 MiB, and
+  only while the node falls behind its traffic. In a container that counts
+  towards the memory limit.
+- Linux reports twice the size asked for, so `ss -uanm` shows `rb67108864`. The
+  `d` field on the same line counts the packets the socket has dropped.
+- A buffer already at least as large, from a raised `net.core.rmem_default`,
+  is left as it is.
+- With `--gossipsub-port 0` the port is not known in advance and the buffers
+  keep their default size.
+
 A node behind NAT with no inbound UDP can only ever be the dialer, and peers
 fill up: expect to wait for a peer that stays, and expect a first connection to
 be refused with a `Goodbye`.
