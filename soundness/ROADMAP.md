@@ -191,7 +191,8 @@ Enforced:
   (`FC-005`).
 - Serve no block that was parked or taken out of fork choice, by request or by
   route, import neither one of the latter again nor a child of it, judge no
-  column or envelope against it, and drop what was waiting on it (`FC-003`).
+  column or envelope against it, publish no envelope for it, and drop what was
+  waiting on it (`FC-003`).
 - Report no optimistic block as fast confirmed, neither at an epoch's start nor
   after a restart (`FC-004`).
 - Refuse a column whose parent is off the finalized chain before that parent is
@@ -231,11 +232,13 @@ Enforced:
   bears it out settles in its favour, and hold a peer to the batch it leaves a
   range session with (`SYNC-004`).
 - Answer a scan that does not read to its end with an error, never with the rows
-  before the failure (`STORE-006`).
+  before the failure, and an index row that does not decode with one too, never a
+  panic or a missing row (`STORE-006`).
 - Go on rebuilding new blocks' columns however long finality stands still
   (`DA-009`).
-- Read what a remote signer, a telemetry server or the execution client answers up
-  to a bound, and log its text on one line (`NET-009`).
+- Read what a remote signer, a telemetry server, the execution client, an era host
+  or a benchmark's beacon node answers up to a bound, and report its text and a
+  builder's on one line (`NET-009`).
 
 Planned:
 
@@ -353,6 +356,6 @@ rule each chain's own path enforces).
 | `GOSSIP-007` | S2 | Beacon | enforced | An unreadable parent state is read once per group of data columns |
 | `SYNC-008` | S2 | Shared | enforced | A peer's head past the clock counts only while the report is fresh |
 | `MET-001` | S2 | Shared | enforced | A resumed node's slot gauges start at its store's slots |
-| `STORE-006` | S2 | Shared | enforced | A scan that does not read to its end is an error, never a short answer |
+| `STORE-006` | S2 | Shared | enforced | An index row that does not read is an error, never a short answer or a missing row |
 | `DA-009` | S2 | Beacon | enforced | A supernode rebuilds new blocks' columns however long finality stands still |
-| `NET-009` | S2 | Shared | enforced | What a signer, a telemetry server or an execution client answers is read up to a bound |
+| `NET-009` | S2 | Shared | enforced | What a remote server answers is read up to a bound and reported on one line |

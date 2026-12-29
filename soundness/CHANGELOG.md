@@ -8,7 +8,7 @@ were run, with the counts they printed, are recorded here.
 `STORE-006`, `DA-009` and `NET-009` join S2: 79 enforced invariants, 17 in S0, 10
 in S1 and 52 in S2. Their rows are in the `S2 invariants` table under "Foundation,
 S0 network and Beacon API bounds, S2 light client and rewards". `SYNC-004`,
-`PEER-009`, `DA-004`, `NET-008` and `API-011` are extended:
+`PEER-009`, `DA-004`, `NET-008`, `API-011` and `FC-003` are extended:
 
 - `SYNC-004`: a peer that takes its claim back with a batch asked of it unanswered
   is failed for the batch as it leaves. Its answer was dropped with nothing held
@@ -20,6 +20,9 @@ S0 network and Beacon API bounds, S2 light client and rewards". `SYNC-004`,
   above leaves with nothing held against it, and what still comes of the batch, an
   empty answer or a failure included, only has it asked for again. An empty answer
   was judged before its sender was looked for in the session, and failed it.
+- `SYNC-004`: a request that fails after its peer left the session has its batch
+  asked at once of a peer still in it, on either chain, as a late answer has. The
+  session sat idle until the next `Status`.
 - `PEER-009`: a column on a parent from before finality is excused as a finality
   disagreement only when its header's signature verifies against a recent state.
   It was excused on its parent alone, so anybody could make one up.
@@ -29,8 +32,11 @@ S0 network and Beacon API bounds, S2 light client and rewards". `SYNC-004`,
   for, as block and column answers are.
 - `API-011`: a published block's, blinded block's or envelope's body is read under a
   permit that stays with it until it is decoded.
+- `FC-003`: the envelope route waits for a block fork choice admitted, not for any
+  with a post-state, which a block an `INVALID` verdict evicted keeps: its envelope
+  was published.
 
-21 tests, 31 patches. Ten patches are refreshed, nine for the lines around them and
+31 tests, 44 patches. Eleven patches are refreshed, ten for the lines around them and
 one for the `Result` the block index now returns, their mutations unchanged. The
 matches over `ForkName`, `BeaconState` or
 `SignedBeaconBlock` that caught the remaining forks in a binding, or in `Some(_)`,
@@ -38,12 +44,12 @@ name them too.
 
 ### Evidence
 
-- The 30 tests registered for `SYNC-004`, the 7 for `PEER-009`, the 32 for
-  `DA-004`, the 10 for `NET-008`, the 13 for `API-011`, the 3 for `STORE-006`, the
-  one for `DA-009` and the 6 for `NET-009` pass by exact name.
-- 32 of 32 planted patches of `SYNC-004`, 8 of 8 of `PEER-009`, 26 of 26 of
-  `DA-004`, 8 of 8 of `NET-008`, 13 of 13 of `API-011`, 5 of 5 of `STORE-006`, 3 of
-  3 of `DA-009` and 6 of 6 of `NET-009` are killed.
+- The 31 tests registered for `SYNC-004`, the 7 for `PEER-009`, the 32 for
+  `DA-004`, the 10 for `NET-008`, the 13 for `API-011`, the 11 for `FC-003`, the 10
+  for `STORE-006`, the one for `DA-009` and the 9 for `NET-009` pass by exact name.
+- 34 of 34 planted patches of `SYNC-004`, 8 of 8 of `PEER-009`, 26 of 26 of
+  `DA-004`, 8 of 8 of `NET-008`, 13 of 13 of `API-011`, 10 of 10 of `FC-003`, 12 of
+  12 of `STORE-006`, 3 of 3 of `DA-009` and 9 of 9 of `NET-009` are killed.
 
 ### Remaining limitations
 
@@ -53,14 +59,19 @@ name them too.
   chain moves to a lower head this node holds, sits out one cooldown.
 - `SYNC-004`: what a departed peer still answers is not looked at, so an invalid
   answer from one that left clean is held against nobody.
+- `SYNC-004`: a request that fails while its peer is still in the session leaves the
+  session idle until the next `Status`, whoever else is in it.
+- `FC-003`: an envelope whose own payload the execution client refused is still
+  published: its block stays in fork choice, and gossip has no rule against it.
 - `PEER-009`: with no recent state cached, a column on a parent from before
   finality is ignored, whatever its signature.
 - `API-011`: a caller that sends a body slowly holds its place for up to 10 s, and
   four of them on the block routes hold back another block for that long.
 - `STORE-006` covers the scans of the live chain, a block's columns and the
-  unrealized justifications. A point read that fails still panics where it did.
-- `NET-009` covers the three clients named. The era and benchmark downloads, which
-  an operator runs by hand, read their answers whole.
+  unrealized justifications, and the point reads of the first and the last. Any
+  other point read that fails still panics where it did.
+- `NET-009`: an era file is written to disk for as long as its host sends it, if the
+  host declares no length, within the 30 minutes one attempt may take.
 
 ## S1, S2 — what a range answer proves, and whose fault a column is
 
@@ -2643,7 +2654,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `ERA-001` | Beacon | An era download that stalled or was cut short failed the whole replay. Resuming one can join parts of two files, or leave a gap or an overlap where the host sends another part than the one asked for. | A resumed request names the file its first bytes came from. A whole file sent instead replaces them, and a part is appended only when it runs from where the download stopped to the file's end. Attempts are bounded, and a file the host does not have is not asked for again. |
 | `NET-006` | Shared | Gossipsub counts bytes per full topic name, and by default counts up to 50 topics this node never joined. A topic name is the sender's to write, so serving those counters as they are lets a peer add series and choose their labels. | Bytes are summed by topic kind under a fixed set of labels, a topic of no known kind has none, and only topics this node joined are counted. |
 | `FC-005` | Beacon | An all-zero `latestValidHash` walked past every unfinalized block onto the finalized one, which keeps its cached payload hash and which no verdict removes. `invalidate_subtree` and `condemn_gloas_payload` then refused it and removed nothing, so a head the execution client had refused stayed the head for good. | Both walks stop above finality and answer the earliest block, or payload, there. The refused branch goes whole, the finalized block stays, and that the verdict reached it is logged as an error. |
-| `FC-003` | Shared | Block answers to peers and the lean block routes read the block row, which a block parked for its parent has too. A beacon block an `INVALID` verdict removed from fork choice keeps its post-state and Beacon API summary, which import, gossip and `has_admitted_block` each read as "imported": it was served, its children were imported on it, and what was waiting on it was released later. | Answers and routes go through `has_admitted_block`, which refuses a block whose verdict is `INVALID` unless it is a gloas block still in fork choice or finalized. `Store::is_evicted_block` tells an evicted block, import, gossip and the envelope path refuse it, and each evicting verdict drops what was held on what it evicted. |
+| `FC-003` | Shared | Block answers to peers and the lean block routes read the block row, which a block parked for its parent has too. A beacon block an `INVALID` verdict removed from fork choice keeps its post-state and Beacon API summary, which import, gossip and `has_admitted_block` each read as "imported": it was served, its children were imported on it, what was waiting on it was released later, and the envelope route published its envelope. | Answers and routes go through `has_admitted_block`, which refuses a block whose verdict is `INVALID` unless it is a gloas block still in fork choice or finalized. `Store::is_evicted_block` tells an evicted block, import, gossip and the envelope path refuse it, the envelope route waits for an admitted block, and each evicting verdict drops what was held on what it evicted. |
 | `FC-004` | Beacon | The epoch-start restart from the observed justified checkpoint and the root restored after a restart are the two ways a root is confirmed that never ask `is_one_confirmed`, the only place that looks at the execution client's verdict. | Neither root is reported while its block is optimistic. The restored one is kept until its verdict is in. |
 | `GOSSIP-002` | Beacon | The column chain checks advanced a parent past its lookahead before asking whether it is on the finalized chain, with no bound on the epochs, for any header a validator signed, and read the state of a parent from before finality to refuse it. Proposer preferences, judged before their signature, scanned all of `LiveChain` and advanced their dependent state without bound. | A parent at or below finality is refused on its block row, one off the finalized chain before it is advanced, and one other than the head past 16 epochs is ignored. A dependent root is answered from the head's state or a seek past the dependent slot, and a dependent state advances at most four epochs. |
 | `DA-005` | Beacon | A gloas root was held to the slot of the first sidecar parked for it, and that slot is the sender's word. One sidecar naming a wrong slot had every honest gossiped column of the block dropped. | The block's stored row decides once there is one, and what was parked under another slot is dropped. Until then the columns that lost are remembered and asked for by root when the block imports. |
@@ -2659,7 +2670,7 @@ The Makefile's two test halves at `9e5ee06c`:
 | `API-010` | Beacon | `produceBlockV3` built on whatever head it found, where `produceBlockV4` refuses an optimistic one, and the build started ahead of the slot did the same. All three calls that start a build took the `payloadId` of a `forkchoiceUpdated` answer without reading its status. | Both endpoints answer `503` on a head whose payload is not `VALID`, before anything is built or bid for, and no build starts ahead on one. The engine client hands back a build id only beside `VALID`, for V3 and V4. |
 | `SYNC-003` | Shared | Checkpoint sync collected each response whole, whatever its length, with no bound but the read timeout, which every byte resets: a peer could send without end, or a byte now and then, and take startup's memory or its time. | Bodies are read chunk by chunk, up to 1 GiB for a state and `MAX_PAYLOAD_SIZE` for a block or an envelope, on both chains; a longer `Content-Length` is refused first. A request may take 30 minutes in all. Either failure moves on to the next URL. |
 | `SSZ-001` | Beacon | Epoch participation moved from a tree of nodes to flat pages that keep their own hashes, and a root trusts every hash not marked stale. A write, an append or a rebase that misses a mark, or shares the wrong page, gives a wrong state root, and the node refuses valid blocks. | Every write and append marks its chunk, a rebase shares a page only when its values are equal, and random sequences of operations give the roots and encodings of the lists of nodes built from the same values, bounded and progressive. A list past its limit, a partial value and a nonzero default are refused. |
-| `SYNC-004` | Shared | A range answer with no block failed its peer and moved nothing, so range sync never passed a batch-long run of missed slots, and the honest peers asked for it became suspects whose claims stopped counting. | An empty answer below the head its sender claims moves that peer's own next request alone. It is settled by the peer's next blocks, which must build on a block from before the slots, or else by a failure: another peer's block in the slots, once it imports, an empty answer at the claimed head, a claim taken back, the peer leaving, or a stall window with nothing to settle it, not counting the time spent on other peers. A head whose block this node has is judged by the block's slot, not the claimed one. A batch from above the cursor has to link below it whoever sent it, and one from a peer that has left is dropped. |
+| `SYNC-004` | Shared | A range answer with no block failed its peer and moved nothing, so range sync never passed a batch-long run of missed slots, and the honest peers asked for it became suspects whose claims stopped counting. | An empty answer below the head its sender claims moves that peer's own next request alone. It is settled by the peer's next blocks, which must build on a block from before the slots, or else by a failure: another peer's block in the slots, once it imports, an empty answer at the claimed head, a claim taken back, the peer leaving, or a stall window with nothing to settle it, not counting the time spent on other peers. A head whose block this node has is judged by the block's slot, not the claimed one. A batch from above the cursor has to link below it whoever sent it, and one from a peer that has left is dropped and asked at once of another. |
 | `SYNC-005` | Beacon | The genesis block was rebuilt with an empty body at every fork, but a gloas genesis block carries the state's own payload bid, so the node refused the genesis of a network that starts at gloas, Ephemery's among them. | The body follows the header's `body_root`: the state's bid, or empty where the header commits to an empty body. |
 | `SYNC-006` | Beacon | Range sync fetched on while import fell behind. The chain actor holds 512 envelopes for blocks not yet imported and dropped the rest, and each was then asked for by root when its child came up. | The next batch waits while three handed over are not imported, judged by each batch's last block. |
 | `VC-001` | Beacon | Outside distributed mode a subscription round sent every duty held, those whose slot had passed included. Nimbus answers the first one two slots old with a 400 and drops the entries after it, so a round sent mid-epoch, to a node just let back in or after a reorg, was lost whole or in part. | A round names the duties from the first slot still to be served on, and is not sent when none is left. |
@@ -2672,9 +2683,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `GOSSIP-007` | Beacon | A parent state that could not be read was read again, and failed again, once for every data column of a block: up to 128 times on one validation permit. | The first read that fails, whatever the error, drops the whole group; the next group reads again. |
 | `SYNC-008` | Shared | A connected peer that once reported a head past the wall clock and then stopped answering stayed in the `future` count and the slow-clock majority for good. | Such a report ages out with the others. |
 | `MET-001` | Shared | A node resuming a data directory reported head, justified and finalized slot 0 until its first tick ended. | The slot gauges are read from the store before the metrics server starts. |
-| `STORE-006` | Shared | Eight scans dropped the rows a backend iterator failed on, so a failure partway gave the blocks before it as the whole live chain: fork choice lost branches, the equivocation check before a publish passed a slot it had not read, and a resume brought optimistic blocks back as validated ones. | A scan returns the failure. The head, votes, invalidations and prunes wait for one that reads, the equivocation check is a `500`, and the resume fails. |
+| `STORE-006` | Shared | Eight scans dropped the rows a backend iterator failed on, so a failure partway gave the blocks before it as the whole live chain: fork choice lost branches, the equivocation check before a publish passed a slot it had not read, and a resume brought optimistic blocks back as validated ones, or forgot the payloads refused before it. A key or a value of the wrong length panicked its reader, and a block's own entry that did not read was taken for a missing one. | A scan returns the failure. The head, votes, invalidations and prunes wait for one that reads, the equivocation check is a `500`, and the resume fails. A row that does not decode is the same failure. |
 | `DA-009` | Beacon | The record of blocks a reconstruction was tried for refused new blocks at 4,096 until finality moved, so after some 13.7 hours without it a supernode rebuilt nothing more. | A new block takes the place of the oldest one that ended for good, else of the oldest waiting for another try, never of one with a job. |
-| `NET-009` | Shared | A remote signer's answer, a telemetry server's error and an execution client's answer were read to their end, whatever their length, and their text went into errors and the log as it came. | Answers are read up to 16 KiB, 4 KiB and 128 MiB, and the text kept is cut short, on one line, control characters written out. |
+| `NET-009` | Shared | A remote signer's answer, a telemetry server's error and an execution client's answer were read to their end, whatever their length, and so were an era host's index page and a benchmark corpus's blocks and states. Their text went into errors and the log as it came, and a builder's kept its bidirectional marks and line separators. | Answers are read up to 16 KiB, 4 KiB and 128 MiB, an index page up to 16 MiB, a block and a state up to checkpoint sync's caps, and the text kept is cut short, on one line, control characters written out. |
 
 ### Evidence
 
