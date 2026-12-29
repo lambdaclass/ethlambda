@@ -994,7 +994,8 @@ lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a `415`), with
 The envelope's block is waited for, polling every 50 ms for up to 4 seconds,
 since a validator client publishes the envelope right after the block returns,
 which is before the chain actor has imported it; a block still unknown after
-that is a `400` (`unknown block`). The 4 seconds bound the wait for the block
+that is a `400` (`unknown block`), as is one an `INVALID` verdict took out of fork
+choice. The 4 seconds bound the wait for the block
 to appear. Loading a block found stored (its decode and its post-state) is
 bounded by its own deadline, the wait's or 2 seconds after the look that found
 it, whichever is later: it queues for a publish permit no later than that, and
@@ -1602,9 +1603,9 @@ imported. A handler given a block root by its caller therefore reads the block
 through `Store::get_admitted_block` (or `blocks::load`/`blocks::locate` in
 `beacon/blocks.rs`), never `Store::get_signed_block`: a parked block has the
 same `BlockHeaders` row an imported one has, and `get_signed_block` would hand
-it out. (The envelope publish's wait for its block reads `get_signed_block`
-together with the block's post-state, which only an import writes, so it cannot
-find a parked block either.)
+it out. So does a block an `INVALID` verdict took out of fork choice, whose
+post-state stays stored too: the envelope publish waits for an admitted block, not
+for one with a post-state.
 
 `GET /eth/v2/beacon/blocks/{block_id}` with `Accept:
 application/octet-stream` serves the block's SSZ as it is stored, never

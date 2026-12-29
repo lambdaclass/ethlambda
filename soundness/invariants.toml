@@ -2860,7 +2860,8 @@ each read as imported somewhere. Block answers to peers, by range and by root on
 both chains, and the lean block routes serve only blocks `has_admitted_block`
 admits, which leaves both out. The chain actor imports neither an evicted block
 again nor a child of one, gossip and the actor drop columns and envelopes naming
-one, and a verdict drops whatever was already waiting on what it evicted. A gloas
+one, the Beacon API publishes no envelope for one, and a verdict drops whatever
+was already waiting on what it evicted. A gloas
 block whose own payload was refused stays in fork choice and is still served, and
 so is a finalized block whose rows were pruned.
 """
@@ -2870,15 +2871,17 @@ covers = [
     "crates/blockchain/src/beacon_payloads.rs",
     "crates/blockchain/src/lib.rs",
     "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
     "crates/net/rpc/src/blocks.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 10
+min_executed = 11
 planted_patches = [
     "fc-003-blocks-held-on-an-evicted-parent-kept.patch",
     "fc-003-child-of-an-evicted-block-imported.patch",
     "fc-003-column-of-an-evicted-block-judged.patch",
     "fc-003-evicted-blocks-envelope-judged.patch",
+    "fc-003-evicted-blocks-envelope-published.patch",
     "fc-003-finalized-block-read-as-evicted.patch",
     "fc-003-parked-block-served-by-root.patch",
     "fc-003-parked-lean-block-served-over-http.patch",
@@ -2899,6 +2902,7 @@ names = [
 crate = "ethlambda-rpc"
 target = "lib"
 names = [
+    "beacon::gloas_proposal::tests::an_envelope_for_an_evicted_block_is_a_400_and_not_gossiped",
     "tests::blocks::a_block_never_imported_is_not_served",
     "tests::blocks::get_block_by_slot_returns_json",
 ]

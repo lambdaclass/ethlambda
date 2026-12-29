@@ -1747,8 +1747,9 @@ pub(crate) fn parse_root(text: &str) -> Option<H256> {
 /// The block and its post-state for `root`, waiting up to `timeout` for the
 /// chain actor to import them.
 ///
-/// Each look is the cheap one: whether the block's row and its post-state are
-/// stored (point reads, no decode). Only once both are does one task on the
+/// Each look is the cheap one: whether the block is admitted
+/// ([`Store::has_admitted_block`]) and its post-state stored (point reads, no
+/// decode). Only once both are does one task on the
 /// blocking pool, under `admission`'s publish gate, decode the block and load
 /// the state, so a publish waiting for its block takes no permit while it
 /// waits and is never refused by a busy gate for a look that found nothing. A
@@ -1812,15 +1813,16 @@ struct WaitBounds {
     load_grace: Duration,
 }
 
-/// The block and its post-state for `root`, as stored.
+/// The block and its post-state for `root`, as stored. `None` for a block an
+/// `INVALID` verdict took out of fork choice, which keeps both: peers are not
+/// to be sent an envelope for it.
 fn load_block_and_state(
     store: &Store,
     root: H256,
 ) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)> {
-    match (store.get_signed_block(&root), store.get_state(&root)) {
-        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
-        _ => None,
-    }
+    let block = store.get_admitted_block(&root).ok().flatten()?;
+    let state = store.get_state(&root).ok().flatten()?;
+    Some((block, state))
 }
 
 /// [`wait_for_block_polling`] within `bounds`, a found block loaded by
@@ -1842,7 +1844,9 @@ where
     let deadline = Instant::now() + bounds.timeout;
     let mut imports = events.map(|events| events.subscribe_topics(&[Topic::Block]));
     loop {
-        if store.try_has_block(&root).unwrap_or(false) && store.has_state(&root).unwrap_or(false) {
+        if store.has_admitted_block(&root).unwrap_or(false)
+            && store.has_state(&root).unwrap_or(false)
+        {
             let load_deadline = deadline.max(Instant::now() + bounds.load_grace);
             let (reader, load) = (store.clone(), load.clone());
             let found = admission
@@ -1932,8 +1936,9 @@ struct EnvelopeQuery {
 /// `POST /eth/v1/beacon/execution_payload_envelopes`, JSON or SSZ by
 /// `Content-Type`.
 ///
-/// The envelope must fulfill the bid of a gloas block this node holds (waiting
-/// briefly for the block, see [`BLOCK_WAIT`]), naming the bid's builder, gas
+/// The envelope must fulfill the bid of a gloas block this node has imported
+/// (waiting briefly for the block, see [`BLOCK_WAIT`]) and that no `INVALID`
+/// verdict has taken out of fork choice since, naming the bid's builder, gas
 /// limit and block hash, with a payload that hashes to that block hash
 /// (`compute_execution_block_hash`), carry the proposer's signature
 /// under `DOMAIN_BEACON_BUILDER`, pass the rest of gossip's rules
@@ -4632,6 +4637,41 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert!(network.envelopes.lock().unwrap().is_empty());
+    }
+
+    /// A block an `INVALID` verdict took out of fork choice keeps its row and
+    /// its post-state, and its envelope is refused as an unknown block's is. The
+    /// same envelope went out while the block was in fork choice.
+    #[tokio::test]
+    async fn an_envelope_for_an_evicted_block_is_a_400_and_not_gossiped() {
+        use ethlambda_state_transition::beacon::fork_choice;
+
+        let (mut store, signed) = committed_envelope(&state_to_build_on(), |_| {});
+        let root = signed.message.beacon_block_root;
+        let level = EnvelopeValidation::Gossip;
+        let (status, message, published) = post_envelope_at(&store, &signed, level).await;
+        assert_eq!(
+            (status, published),
+            (StatusCode::ACCEPTED, 1),
+            "in fork choice: {message}"
+        );
+
+        assert_eq!(
+            fork_choice::invalidate_subtree(&mut store, root).unwrap(),
+            1
+        );
+        assert!(!store.block_index().unwrap().contains_key(&root));
+        assert!(store.get_signed_block(&root).unwrap().is_some());
+        assert!(store.has_state(&root).unwrap());
+        for level in EVERY_LEVEL {
+            let (status, message, published) = post_envelope_at(&store, &signed, level).await;
+            assert_eq!(
+                (status, published),
+                (StatusCode::BAD_REQUEST, 0),
+                "{level:?}: {message}"
+            );
+            assert!(message.contains("unknown block"), "{level:?}: {message}");
+        }
     }
 
     #[tokio::test]
