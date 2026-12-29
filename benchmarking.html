@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -381,8 +381,10 @@ one before its history, and <code>fetch</code> cannot tell those apart from the 
 alone. So it refuses a <code>--to</code> past the source’s head, and checks that every
 block names the previous one as its parent: a block missing from the middle of
 the range, or a reorg between two requests, stops the fetch instead of turning
-into a replay that fails many minutes later. A fetch that fails removes the
-corpus directory if it was the one that created it.</p>
+into a replay that fails many minutes later. So does an answer larger than
+checkpoint sync would take: a block past the gossip payload size, or a state past
+1 GiB. A fetch that fails removes the corpus directory if it was the one that
+created it.</p>
 <pre><code class="language-bash">ethlambda benchmark import fetch \
   --url http://127.0.0.1:5052 \
   --from 9123456 --to 9133456 \

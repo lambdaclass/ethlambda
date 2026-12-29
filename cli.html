@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -238,9 +238,10 @@ one <code>CommonOptions</code> struct flattened into each.</p>
 <tbody>
 <tr><td><code>--data-dir</code></td><td><code>./data</code></td><td>RocksDB directory. Both sub-commands open one here now: <code>node</code>’s live chain state, and <code>beacon</code>’s checkpoint-synced (or resumed) anchor</td></tr>
 <tr><td><code>--gossipsub-port</code></td><td><code>9001</code></td><td>Port for libp2p gossip: UDP for QUIC and TCP for the noise+yamux fallback, same number on both, since they are separate namespaces. Binding TCP puts it in the HTTP servers’ namespace, so it must differ from <code>--api-port</code> and <code>--metrics-port</code> as well as from <code>--discovery.port</code></td></tr>
-<tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address for both HTTP servers</td></tr>
+<tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address of the API server, and of the metrics server without <code>--metrics-address</code></td></tr>
+<tr><td><code>--metrics-address</code></td><td><code>--http-address</code></td><td>Bind address of the metrics server, so a Prometheus on another host can scrape it while the API stays on loopback</td></tr>
 <tr><td><code>--api-port</code></td><td><code>5052</code></td><td>API server port. <code>beacon</code> binds it too, off its own anchored store rather than an empty one; the lean-shaped <code>/lean/v0</code> routes still don’t answer for it (see <a href="#beacon-flags"><code>beacon</code> flags</a> below)</td></tr>
-<tr><td><code>--metrics-port</code></td><td><code>5054</code></td><td>Metrics and debug server port. Equal to <code>--api-port</code> merges the routers onto one listener</td></tr>
+<tr><td><code>--metrics-port</code></td><td><code>5054</code></td><td>Metrics and debug server port. Equal to <code>--api-port</code>, on the same address, merges the routers onto one listener</td></tr>
 <tr><td><code>--enable-heap-profiling</code></td><td>off</td><td>Serve jemalloc heap dumps at <code>/debug/jemalloc/heap</code> on the metrics port, <code>404</code> otherwise. The port takes no authentication and a dump names the process’s memory map, so turn it on only where untrusted hosts cannot reach the port; warned of at startup. See <a href="./rpc.html#metrics--debug-server-5054">Metrics &amp; Debug Server</a></td></tr>
 <tr><td><code>--node-key</code></td><td><code>&lt;data-dir&gt;/node.key</code></td><td>Hex file holding the secp256k1 key that is this node’s libp2p and discv5 identity. When omitted, the key stored in <code>--data-dir</code> as <code>node.key</code> is used, generated and stored there (mode <code>0600</code>) on the directory’s first start, so the PeerId and the discv5 node id stay the same across restarts until the directory is wiped. The ENR’s text does not: the record is signed anew at every start, at a higher <code>seq</code> (see <a href="./discovery.html">Peer discovery</a>)</td></tr>
 <tr><td><code>--checkpoint-sync-url</code></td><td>see below</td><td>API base URLs, tried in order until one answers. Supplies <code>node</code>’s starting state on the lean API, and <code>beacon</code>’s anchor on a standard Beacon API; required on a fresh <code>beacon</code> data directory only for a built-in network, since a loaded network anchors at its own <code>genesis.ssz</code> instead. See <a href="checkpoint_sync.html"><code>checkpoint_sync.md</code></a></td></tr>
@@ -317,8 +318,9 @@ from a normal build.</p>
 <tr><td><code>--execution-endpoint</code></td><td>none</td><td>Base URL of the execution client’s Engine API endpoint, e.g. <code>http://127.0.0.1:8551</code>. Must be given together with <code>--execution-jwt-secret</code></td></tr>
 <tr><td><code>--execution-jwt-secret</code></td><td>none</td><td>File holding the 32-byte hex JWT secret shared with the execution client</td></tr>
 <tr><td><code>--safe-slots-to-import-optimistically</code></td><td>the specification’s own value</td><td>How far behind the wall clock a block must be before it may be imported optimistically on age alone</td></tr>
-<tr><td><code>--always-prepare-payload</code></td><td>off</td><td>Publish the <code>payload_attributes</code> event for every slot, not only for proposers a validator client registered through <code>prepare_beacon_proposer</code>. For an external block builder reading this node’s event stream (ethereum-package’s buildoor). With <code>--execution-endpoint</code> it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer’s signed preferences on gloas, else <code>--fallback-fee-recipient</code>, else the zero address. Lighthouse’s flag of the same name</td></tr>
+<tr><td><code>--always-prepare-payload</code></td><td>off</td><td>Publish the <code>payload_attributes</code> event for every slot, not only for proposers a validator client registered through <code>prepare_beacon_proposer</code> or, on gloas, submitted signed preferences for. For an external block builder reading this node’s event stream (ethereum-package’s buildoor). With <code>--execution-endpoint</code> it also has the execution client start a payload build for every slot, a third of a slot ahead, whether or not anything is subscribed to the event stream. For a proposer no validator client registered, that build pays the fee recipient of the proposer’s signed preferences on gloas, else <code>--fallback-fee-recipient</code>, else the zero address. Lighthouse’s flag of the same name</td></tr>
 <tr><td><code>--disable-eip-8560</code></td><td>off (EIP-8560 enforced)</td><td>Stop enforcing EIP-8560 (temporarily disable attester slashings). Enforced, from the network’s <code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> on: a block carrying an attester slashing fails import, is REJECTed on <code>beacon_block</code> gossip and refused by <code>POST /eth/v2/beacon/blocks</code>; produced blocks carry none; <code>attester_slashing</code> gossip is IGNOREd and not relayed; and <code>POST /eth/v2/beacon/pool/attester_slashings</code> answers <code>400</code>. With the flag the node behaves as one without EIP-8560, which forks it off a network that enforces it as soon as a block carrying a slashing is proposed. Logged at warn at startup. See <a href="./spec_deviations.html#eip-8560-attester-slashings-disabled">spec_deviations.md</a></td></tr>
+<tr><td><code>--disable-graffiti-client-versions</code></td><td>off (versions appended)</td><td>Leave the graffiti of produced blocks as the validator client sent it, instead of appending the execution client’s and this client’s codes and commits (see <a href="rpc.html#validator-endpoints"><code>rpc.md</code></a>). A block requested without graffiti then has an empty one. It does not change what <code>/eth/v1/node/version</code>, <code>/eth/v2/node/version</code> or the p2p agent string report. Lighthouse’s <code>--private</code>, Lodestar’s <code>--graffitiAppend=false</code> and Grandine’s <code>--disable-blockprint-graffiti</code> are the counterparts for graffiti</td></tr>
 <tr><td><code>--fallback-fee-recipient</code></td><td>none</td><td>Execution address (20 bytes of hex, <code>0x</code> optional) a locally built payload pays when no validator client named a fee recipient for the proposer through <code>prepare_beacon_proposer</code> or a builder registration (and, on gloas, no signed proposer preferences name one). Without it such a payload pays the zero address and its fees are lost. The zero address itself is accepted but reported at error at startup, since a proposal that falls back to it logs only at debug. It does not register the proposer: <code>payload_attributes</code> events still need <code>prepare_beacon_proposer</code> or <code>--always-prepare-payload</code>. Lighthouse’s beacon-node <code>--suggested-fee-recipient</code></td></tr>
 <tr><td><code>--builder</code></td><td>none</td><td>Base URL of a builder API endpoint, normally MEV-Boost (e.g. <code>http://127.0.0.1:18550</code>). Without it every block is built locally</td></tr>
 <tr><td><code>--builder-header-timeout</code></td><td><code>1000</code></td><td>Milliseconds block production waits for the builder’s bid; also sent to the builder as <code>X-Timeout-Ms</code>. Requires <code>--builder</code></td></tr>
@@ -869,7 +871,8 @@ duty loop that a skipped node was let back in.</p>
 <tr><td><code>--broadcast</code></td><td>none</td><td>Signed messages to send to every beacon node on this client’s chain at once instead of the first that accepts them, comma-separated: <code>attestations</code> (attestations, aggregates, payload attestations), <code>blocks</code> (blocks and envelopes, never a blinded block), <code>sync-committee</code> (messages and contributions). <code>subscriptions</code> and <code>none</code> are accepted, as Lighthouse takes them, and change nothing, since subscriptions, fee recipients, builder registrations and proposer preferences always go to every node. See <a href="#ranking-and-broadcast">Ranking and broadcast</a></td></tr>
 <tr><td><code>--validators-dir</code></td><td>required</td><td>Directory holding the EIP-2335 keystores and <code>validator_definitions.yml</code>, which also lists the keys a remote signer holds (see <a href="#remote-signing-web3signer">Remote signing</a>). Without that file, keystores in the Lighthouse layout (<code>&lt;0xpubkey&gt;/voting-keystore.json</code>, password in <code>--secrets-dir/&lt;0xpubkey&gt;</code>) are discovered and the file is written</td></tr>
 <tr><td><code>--secrets-dir</code></td><td>required</td><td>Directory holding one password file per keystore, named after the validator’s public key</td></tr>
-<tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address for the metrics and keymanager servers</td></tr>
+<tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address of the keymanager server, and of the metrics server without <code>--metrics-address</code></td></tr>
+<tr><td><code>--metrics-address</code></td><td><code>--http-address</code></td><td>Bind address of the metrics server</td></tr>
 <tr><td><code>--metrics-port</code></td><td><code>5064</code></td><td>Prometheus metrics port</td></tr>
 <tr><td><code>--keymanager-port</code></td><td><code>5062</code></td><td>Keymanager API port. Only bound with <code>--enable-keymanager</code></td></tr>
 <tr><td><code>--suggested-fee-recipient</code></td><td>none</td><td>Execution address to receive block rewards, <code>0x</code>-prefixed, for every validator the keymanager API gives no address of its own. Optional, and startup warns when it is absent: without it the beacon node pays its own fallback address (on ethlambda, <code>beacon --fallback-fee-recipient</code>), which is the zero address unless its operator set one, and may not be yours. The addresses reach each beacon node as one <code>prepare_beacon_proposer</code> request every slot, listing each validator that has an index on chain and an address, as Lighthouse’s validator client sends it. The zero address is accepted, as every other client accepts it, but reported at error at startup: it burns the rewards, and builder registrations and proposer preferences sign it for the builder to pay</td></tr>
@@ -900,7 +903,10 @@ for this epoch and the next, fetches this epoch’s proposer duties (from fulu
 the next epoch’s too, through the v2 endpoint, since the state’s proposer
 lookahead fixes them an epoch ahead), subscribes
 to the committee subnets the attester duties need, and registers each
-validator’s fee recipient with the beacon node. The subscription also tells the
+validator’s fee recipient with the beacon node. A subscription round, sent at
+the epoch’s start or again in the middle of it, leaves out the duties whose
+slot has passed: a Nimbus node refuses the request at the first one two slots
+old, and drops the rest. The subscription also tells the
 node which committees this client will aggregate for, which it has to know in
 advance so it can collect the votes.</p>
 <p>That refresh normally runs after the epoch’s first block, beside the slot’s other
@@ -1612,6 +1618,9 @@ epoch, the one its domain comes from. Like the subscriptions, the epoch’s full
 registration send starts after the slot’s block, and each chunk of it gets the
 same 2-second budget; a registration that fails to sign is left out until the
 next epoch’s send.</p>
+<p>At most 16 KiB of an answer is read, and a longer one is a failure to sign. What
+the signer says of its own failure is logged on one line, control characters
+written out, up to 200 bytes of it.</p>
 <p>From gloas, each builder in a validator’s builder configuration (see the
 keymanager’s <a href="#builder-configuration"><code>builder_config</code></a>) is sent with the
 proposer’s <code>BuilderRequestAuth</code> for the slot, which the signer signs as
@@ -1916,7 +1925,8 @@ read of it fails, takes the validator’s own graffiti, else none.</p>
 <p>With none of them, the block request carries no <code>graffiti</code> parameter and the
 beacon node applies its own default. An ethlambda beacon node reads an absent
 graffiti as an empty one and appends both clients’ codes and commits to it,
-as it does to any graffiti (see <a href="rpc.html#validator-endpoints"><code>rpc.md</code></a>).</p>
+as it does to any graffiti unless it runs with
+<code>--disable-graffiti-client-versions</code> (see <a href="rpc.html#validator-endpoints"><code>rpc.md</code></a>).</p>
 <p><code>--graffiti-file</code> takes Lighthouse’s format, so a file written for
 Lighthouse’s flag works unchanged:</p>
 <pre><code class="language-text">default: ethlambda

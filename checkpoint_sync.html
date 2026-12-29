@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -266,6 +266,10 @@ slots, which is where the chain checks drop every other block’s columns. So
 the finalized block’s own columns are exempt from that rule
 (<code>column::chain_checks_gloas</code>); without the exemption such an anchor never gets
 its payload, and the node never imports past it.</p>
+<p>For such an advanced anchor state the envelope is checked against the block’s
+slot, state root and epoch, read from the state’s <code>latest_block_header</code>, not
+the state’s own (<code>verify_execution_payload_envelope</code>, see
+<a href="spec_deviations.html#the-envelope-check-reads-the-cached-state-root">spec_deviations.md</a>).</p>
 <h3 id="failure-and-success"><a class="header" href="#failure-and-success">Failure and success</a></h3>
 <p>A fetch that fails (network error, decoding error, verification failure) is retried before the node gives up. One attempt tries every URL in order and takes the first anchor that verifies; up to five attempts are made, five seconds apart, whatever the failure (<code>fetch_anchor_with_retry</code> on <code>node</code>, <code>fetch_beacon_anchor_with_retry</code> on <code>beacon</code>). On <code>node</code>, a state and block that do not pair are also fetched again from the same URL, up to three times in all and one second apart, before that attempt moves to the next URL. <code>beacon</code> has no such inner loop: a mismatched pair fails that URL for the attempt. When the fifth attempt fails too, the node logs the last error and exits; restart it to try again.</p>
 <p>Nothing is written for an anchor until it has been fetched and verified. <code>beacon</code> then writes the whole anchor in one atomic batch, so a write that fails (a full disk, say) leaves every row the directory had as it was and adds none. It is reported as <code>AnchorWrite</code> rather than as a mismatched pair. An anchor whose times do not fit the millisecond clock the store keeps is refused before that write, as <code>AnchorClockOverflow</code>. A data directory with no chain in it therefore still has none after a failed <code>beacon</code> checkpoint sync. That covers the anchor’s own batch, not everything startup may write. A directory that already holds a chain is first opened to resume from, which on either chain can move its head back to a block whose state was saved, and on <code>beacon</code> can store the network’s current config over the old one, before the node finds it too far behind and fetches a replacement anchor (see <a href="#restarts-and-existing-state">Restarts and Existing State</a>). Those writes stay if the checkpoint sync then fails.</p>

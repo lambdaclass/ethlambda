@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -193,7 +193,7 @@ unreachable ClickHouse costs bounded memory (the oldest rows are dropped first).
 A batch ClickHouse rejects as malformed (HTTP 400) is dropped instead, since
 retrying it would block every later row. Refusals are logged at <code>warn</code> on the
 first and then at most once a minute, with the batches and rows dropped since
-the last report, so a table whose schema the rows do not fit stays visible. A
+the last report and up to 512 bytes of what ClickHouse said, on one line, so a table whose schema the rows do not fit stays visible. A
 row field the table lacks is ignored rather than refusing the batch
 (<code>input_format_skip_unknown_fields</code>), so a table created by an older layout
 still takes the columns it has.</p>
@@ -240,7 +240,7 @@ interface. A rejected URL is never echoed back, since it may hold a password.</p
 <tr><td><code>slot</code>, <code>slot_start_date_time</code></td><td>The block’s slot and when it started</td></tr>
 <tr><td><code>time_into_slot_ms</code></td><td>Offset from the slot start; NULL outside the two slots after it (catch-up, backfill)</td></tr>
 <tr><td><code>block_root</code></td><td><code>0x</code>-prefixed</td></tr>
-<tr><td><code>source</code></td><td>Blocks: <code>gossip</code>, <code>sync</code> (<code>replay</code> comes only from the offline benchmark and replay commands, which never install telemetry). Columns: <code>gossip</code>, <code>by_root</code>, <code>by_range</code>, <code>local</code>, <code>recheck</code></td></tr>
+<tr><td><code>source</code></td><td>Blocks: <code>gossip</code>, <code>sync</code>, <code>local</code> for a proposal a validator client published through this node’s Beacon API (<code>replay</code> comes only from the offline benchmark and replay commands, which never install telemetry). Columns: <code>gossip</code>, <code>by_root</code>, <code>by_range</code>, <code>local</code>, <code>recheck</code></td></tr>
 <tr><td><code>verdict</code></td><td><code>el_end</code> rows: <code>Valid</code>, <code>Optimistic</code>, <code>Invalid</code>. <code>import_end</code> rows: <code>Imported</code>, <code>Failed</code>. NULL on every other row</td></tr>
 <tr><td><code>column_index</code></td><td><code>column_*</code> rows only</td></tr>
 </tbody>
@@ -260,7 +260,7 @@ wait the transition did not hide. The only block that writes no rows is lean’s
 crossed no wire and carries no source. A block re-delivered after waiting for
 its slot reports under its original source and adds <code>defer_start</code> and
 <code>defer_end</code>. On <code>beacon</code>, a proposal handed over by a validator client enters
-as <code>gossip</code>, starting at the hand-off, with no <code>decode_*</code> rows.</p>
+as <code>local</code>, starting at the hand-off, with no <code>decode_*</code> rows.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -358,42 +358,25 @@ of 16,384, and one that finds it full is counted as dropped.</p>
 </div>
 <h2 id="known-gaps"><a class="header" href="#known-gaps">Known gaps</a></h2>
 <ul>
-<li>
-<p>On a node with a validator client, its own beacon proposals appear under
-<code>source = 'gossip'</code> with near-zero arrival latency. Filter them out by their
-missing <code>decode_*</code> rows when comparing with another client.</p>
-</li>
-<li>
-<p>A held block keeps its arrival marks (<code>import_start</code>, <code>decode_*</code>,
+<li>A held block keeps its arrival marks (<code>import_start</code>, <code>decode_*</code>,
 <code>queue_*</code>, <code>defer_*</code>, <code>admit_*</code>, the starts of its waits) across the
 hold, but the sections after them (<code>guards_*</code>, <code>da_check_*</code>, the import
 itself) are the final pass’s: an earlier pass’s failed check is not
-written.</p>
-</li>
-<li>
-<p>A block re-delivered while held reports the last delivery as its
-<code>import_start</code>, not the first (the import timing histogram does the same).</p>
-</li>
-<li>
-<p>Some blocks released from a hold carry no timings and write no rows, e.g.
+written.</li>
+<li>A block re-delivered while held reports the last delivery as its
+<code>import_start</code>, not the first (the import timing histogram does the same).</li>
+<li>Some blocks released from a hold carry no timings and write no rows, e.g.
 one held again by the execution client after its columns arrived. A block
 the execution client could not judge, or that is not an optimistic
-candidate, writes no rows either.</p>
-</li>
-<li>
-<p>An ancestor read back from storage (mainly after a restart) reports that
-read as its <code>import_start</code>.</p>
-</li>
-<li>
-<p>On gloas the payload goes to the execution client with its envelope, not
+candidate, writes no rows either.</li>
+<li>An ancestor read back from storage (mainly after a restart) reports that
+read as its <code>import_start</code>.</li>
+<li>On gloas the payload goes to the execution client with its envelope, not
 the block, so gloas blocks have no <code>el_*</code> rows; a gloas block held for its
-parent’s payload has no wait section of its own.</p>
-</li>
-<li>
-<p>Lean’s <code>fc_head_end</code> is the end of its head update plus the bookkeeping an
+parent’s payload has no wait section of its own.</li>
+<li>Lean’s <code>fc_head_end</code> is the end of its head update plus the bookkeeping an
 import ends with (events, eviction, table sizes), sub-millisecond in
-practice; beacon’s <code>block_atts_end</code> takes the same bookkeeping.</p>
-</li>
+practice; beacon’s <code>block_atts_end</code> takes the same bookkeeping.</li>
 </ul>
 <h2 id="a-query-to-start-from"><a class="header" href="#a-query-to-start-from">A query to start from</a></h2>
 <p>Per-block arrival to attestable, in milliseconds:</p>

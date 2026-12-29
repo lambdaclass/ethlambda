@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -198,13 +198,14 @@ carry. Roots are serialized as <code>0x</code>-prefixed hex strings on both.</p>
 <tr><th>Flag</th><th>Default</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address shared by both servers</td></tr>
+<tr><td><code>--http-address</code></td><td><code>127.0.0.1</code></td><td>Bind address of the API server, and of the metrics server without <code>--metrics-address</code></td></tr>
 <tr><td><code>--api-port</code></td><td><code>5052</code></td><td>API server port</td></tr>
+<tr><td><code>--metrics-address</code></td><td><code>--http-address</code></td><td>Bind address of the metrics &amp; debug server</td></tr>
 <tr><td><code>--metrics-port</code></td><td><code>5054</code></td><td>Metrics &amp; debug server port</td></tr>
 </tbody>
 </table>
 </div>
-<p>If <code>--api-port</code> and <code>--metrics-port</code> are equal, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind.</p>
+<p>If both servers have the same address and port, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind. One port on two different addresses is two servers as well, but is refused at startup when one address is a wildcard covering the other (<code>0.0.0.0</code> and <code>127.0.0.1</code>), since the port can be bound only once.</p>
 <p>Both servers speak HTTP/1.1, and HTTP/2 over cleartext (<code>h2c</code>) to a client
 that opens with HTTP/2’s preface (prior knowledge, e.g. <code>curl --http2-prior-knowledge</code>); there is no TLS and no <code>Upgrade: h2c</code>. Every
 accepted connection has <code>TCP_NODELAY</code> set, so a small answer is not held back
@@ -241,7 +242,8 @@ answers <code>/eth/v1</code> and is a <code>404</code> on <code>/lean/v0</code>.
 validator client, which is why <code>--http-address</code> defaults to <code>127.0.0.1</code>. Bind
 it anywhere else only behind something that decides who may call, such as a
 firewall rule or an authenticating reverse proxy, and never expose it to the
-internet.</p>
+internet. For a Prometheus on another host, move only the metrics server with
+<code>--metrics-address</code>: the API stays on loopback.</p>
 <p><strong>What the node checks for itself.</strong> Nothing it gossips on a caller’s behalf
 is taken on the caller’s word. A published block’s proposer signature and KZG
 proofs, an envelope’s signature and KZG proofs, attestations, aggregates, sync
@@ -441,7 +443,7 @@ data: {"slot":128,"block":"0x1a2b…","state":"0x3c4d…"}
 <h3 id="get-leanv0nodesyncing"><a class="header" href="#get-leanv0nodesyncing"><code>GET /lean/v0/node/syncing</code></a></h3>
 <pre><code class="language-json">{ "is_syncing": false, "head_slot": 1024, "sync_distance": 1, "finalized_slot": 986 }
 </code></pre>
-<p><code>is_syncing</code> is the node’s own stateful sync decision, updated each tick and after each block arrival: true while the head trails the wall clock and the head the node’s peers report in <code>Status</code> is ahead of it, with hysteresis. With no peer ahead (a stalled network, or no peers, including right after startup before any peer has reported) it is false. It is also false once peers have claimed a lead for a whole stall window in all (<code>SyncThresholds::LEAN.stall_window</code>, 16 slots) while the head stayed flat, until the head next advances, and a peer that has just failed to serve a range request does not count towards the lead while it cools down. It is the same signal that gates validator duties and drives the <code>lean_node_sync_status</code> metric, so the endpoint, the gate, and the metric always agree.</p>
+<p><code>is_syncing</code> is the node’s own stateful sync decision, updated each tick and after each block arrival: true while the head trails the wall clock and the head the node’s peers report in <code>Status</code> is ahead of it, with hysteresis. With no peer ahead (a stalled network, or no peers, including right after startup before any peer has reported) it is false. It is also false once peers have claimed a lead for more than a stall window in all (<code>SyncThresholds::LEAN.stall_window</code>, 16 slots) while the head stayed flat, until the head next advances, and a peer that has just failed to serve a range request does not count towards the lead while it cools down. It is the same signal that gates validator duties and drives the <code>lean_node_sync_status</code> metric, so the endpoint, the gate, and the metric always agree.</p>
 <p><code>sync_distance</code> is the raw number of slots between the node’s current head and the current wall-clock slot, computed per request. Because <code>is_syncing</code> carries hysteresis and stall handling and is not recomputed from <code>sync_distance</code>, the two can point different ways near the threshold or during a network-wide stall.</p>
 <h3 id="get--post-leanv0adminaggregator"><a class="header" href="#get--post-leanv0adminaggregator"><code>GET</code> / <code>POST /lean/v0/admin/aggregator</code></a></h3>
 <p>Toggle the aggregator role at runtime without restarting the node (hot-standby model, ported from leanSpec PR #636).</p>
@@ -916,8 +918,9 @@ on after <code>EL_VERSION_TIMEOUT</code>, and is left out when it cannot be had
 (<code>hello LA3c4d</code>). A request without <code>graffiti</code> is read as an empty one, so
 its block carries the suffix alone (<code>RH1a2bLA3c4d</code>). The
 suffix shrinks rather than cutting the validator’s text short, in
-Lighthouse’s tiers, and is appended to every block with no opt-out; the
-<code>graffiti_policy</code> parameter Lighthouse’s validator client sends is not read.
+Lighthouse’s tiers, and is appended to every block unless the node runs with
+<code>--disable-graffiti-client-versions</code>, which leaves the graffiti as sent and
+does not ask the execution client for its version; the <code>graffiti_policy</code> parameter Lighthouse’s validator client sends is not read.
 <code>LA</code> is ethlambda’s own code: <code>identification.md</code> reserves none for it and
 lets an unlisted client pick any two letters no listed client uses.</p>
 </li>
@@ -1175,7 +1178,8 @@ commits to blobs.</li>
 <p>The envelope’s block is waited for, polling every 50 ms for up to 4 seconds,
 since a validator client publishes the envelope right after the block returns,
 which is before the chain actor has imported it; a block still unknown after
-that is a <code>400</code> (<code>unknown block</code>). The 4 seconds bound the wait for the block
+that is a <code>400</code> (<code>unknown block</code>), as is one an <code>INVALID</code> verdict took out of fork
+choice. The 4 seconds bound the wait for the block
 to appear. Loading a block found stored (its decode and its post-state) is
 bounded by its own deadline, the wait’s or 2 seconds after the look that found
 it, whichever is later: it queues for a publish permit no later than that, and
@@ -1246,7 +1250,10 @@ preference’s slot); <code>fulu</code> is accepted as leniency towards one that
 wall clock’s fork. Each entry runs the gossip rules in order; an entry already
 cached, identical, succeeds without a republish, including one gossip cached
 while this copy was being validated. Accepted entries are cached
-(the first per <code>(proposal slot, dependent root)</code> wins) and gossiped; an
+(the first per <code>(proposal slot, dependent root)</code> wins) and gossiped, and the
+node prepares a payload for their proposer ahead of the slot, as
+<code>prepare_beacon_proposer</code> has it do (see <code>payload_attributes</code> under
+<a href="#get-ethv1events"><code>GET /eth/v1/events</code></a>); an
 entry whose publish the network actor does not take is taken back out of
 the cache (only if the cache still holds that very message) and fails, so
 a retry is published rather than answered as cached. Requests submitting
@@ -1291,7 +1298,7 @@ received. A builder’s <code>202</code> is success.</p>
 <tbody>
 <tr><td>Request headers</td><td><code>Eth-Consensus-Version: gloas</code> (required: missing or anything else is a <code>400</code>). <code>Content-Type</code> <code>application/json</code> (or none) or <code>application/octet-stream</code>; anything else is a <code>415</code></td></tr>
 <tr><td><code>200</code></td><td>Every entry was accepted by its builder</td></tr>
-<tr><td><code>400</code></td><td>An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit’s worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: <code>{code, message, failures: [{index, message}]}</code>, the others still submitted. An entry fails on its own for a URL that is not <code>http</code>/<code>https</code> with a host, carries credentials, a query or a fragment, an empty <code>auth.message.data</code>, an address that is not publicly routable (below), a builder that answers anything but <code>202</code> (its message, at most 256 characters of the first 8 KiB, control characters blanked), a transport error, or the batch deadline</td></tr>
+<tr><td><code>400</code></td><td>An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit’s worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: <code>{code, message, failures: [{index, message}]}</code>, the others still submitted. An entry fails on its own for a URL that is not <code>http</code>/<code>https</code> with a host, carries credentials, a query or a fragment, an empty <code>auth.message.data</code>, an address that is not publicly routable (below), a builder that answers anything but <code>202</code> (its message, at most 256 bytes of the first 8 KiB, on one line: line breaks, control characters and bidirectional marks are written as escapes), a transport error, or the batch deadline</td></tr>
 <tr><td><code>503</code></td><td>The node is syncing, or four submissions are already being forwarded. Both are answered before the body is read</td></tr>
 </tbody>
 </table>
@@ -1399,8 +1406,9 @@ neither do covered ones. The failure shape is the same as above.</li>
 <li><strong><code>POST /eth/v1/validator/sync_committee_subscriptions</code></strong> takes
 <code>[{validator_index, sync_committee_indices, until_epoch}]</code>. The subnet of a
 position is <code>index / SYNC_SUBCOMMITTEE_SIZE</code>; entries are grouped by subnet
-keeping the latest <code>until_epoch</code> (exclusive), clamped to the end of the next
-sync committee period, and handed to P2P, which joins the subnets
+keeping the latest <code>until_epoch</code> (exclusive), clamped to the end of the sync
+committee period after the wall clock’s or the head’s, whichever is later, and
+handed to P2P, which joins the subnets
 immediately. A position at or above <code>SYNC_COMMITTEE_SIZE</code> is a <code>400</code> and
 nothing is joined. A node forgets these on restart, so a client repeats them
 every epoch. <code>sync_committee_selections</code> (distributed validators) is not
@@ -1408,7 +1416,10 @@ served; beacon-APIs lets a node leave it out.</li>
 </ul>
 <p><strong>Block production.</strong> The block at slot <code>N</code> packs only what is pooled for
 <code>(N - 1, parent_root)</code>: per subcommittee the best contribution, extended by
-pooled direct messages at uncovered positions. The result is verified exactly
+pooled direct messages at uncovered positions. The signatures are copied out
+under the pool’s lock and combined after it is released
+(<code>SyncCommitteePool::snapshot_sync_aggregate</code>), so gossip never waits on a
+proposal’s BLS aggregation. The result is verified exactly
 as <code>process_sync_aggregate</code> will check it, against the state the block is built
 on; if it fails, or nothing is pooled, the block carries the empty aggregate.
 Fulu (<code>blocks/{slot}</code>) and gloas (<code>produceBlockV4</code>) do the same, and the
@@ -1750,9 +1761,9 @@ imported. A handler given a block root by its caller therefore reads the block
 through <code>Store::get_admitted_block</code> (or <code>blocks::load</code>/<code>blocks::locate</code> in
 <code>beacon/blocks.rs</code>), never <code>Store::get_signed_block</code>: a parked block has the
 same <code>BlockHeaders</code> row an imported one has, and <code>get_signed_block</code> would hand
-it out. (The envelope publish’s wait for its block reads <code>get_signed_block</code>
-together with the block’s post-state, which only an import writes, so it cannot
-find a parked block either.)</p>
+it out. So does a block an <code>INVALID</code> verdict took out of fork choice, whose
+post-state stays stored too: the envelope publish waits for an admitted block, not
+for one with a post-state.</p>
 <p><code>GET /eth/v2/beacon/blocks/{block_id}</code> with <code>Accept: application/octet-stream</code> serves the block’s SSZ as it is stored, never
 encoded again: the stored row is the block’s fork selector and then its SSZ,
 so the answer is those bytes, under the fork the selector names. The bytes are
@@ -2043,6 +2054,8 @@ both full at once can use every core:</p>
 <tr><td>Blocking jobs: registry scans, large encodings, block and blob reads</td><td>half the cores, rounded up, 1 to 6</td></tr>
 <tr><td>Validator duties (proposer v1 and v2, attester, sync committee, <code>liveness</code>, <code>aggregate_attestation</code>, <code>sync_committee_contribution</code>)</td><td>half the cores, rounded up, 1 to 6</td></tr>
 <tr><td>Block production (<code>produceBlockV3</code>/<code>V4</code>) and the execution payload envelope <code>GET</code> (<code>proposal_jobs</code>)</td><td>2</td></tr>
+<tr><td>Block and blinded block bodies, taken before the body is read and held until it is decoded</td><td>4</td></tr>
+<tr><td>Execution payload envelope bodies, likewise</td><td>4</td></tr>
 <tr><td>Block, blinded block and execution payload envelope publishes</td><td>2</td></tr>
 <tr><td>Execution payload envelope publishes in progress, the wait for the block included</td><td>8</td></tr>
 <tr><td>Builder registrations (<code>register_validator</code>), taken before the body is read</td><td>2</td></tr>
@@ -2062,8 +2075,12 @@ nor answer it <code>503</code>; the publish gate has the same queue and deadline
 flood of publishes is still refused. An envelope waiting for its block gives its
 publish permit back meanwhile, for up to 4 s, still holding the envelope, its
 blobs and an event subscription, so its whole publish also takes one of 8 places
-of its own. A builder registration takes its permit before its body is read, and
-the body then has 10 s to arrive. Validator duty and pool submissions
+of its own. A published body may be 64 MiB, so it is not read until it holds a
+permit: a request that gets none is a <code>503</code> with its body unread, after the checks
+of its query and headers. The permit is not a publish one, which a slow sender
+would hold while its body arrives, and blocks and envelopes have separate gates, so
+slow or waiting envelopes keep no block out. A builder registration takes its
+permit before its body is read too, and each such body then has 10 s to arrive. Validator duty and pool submissions
 (attestation batches, aggregates, payload attestations, operations and
 execution payload bids) run their checks, signatures included, under a
 submission gate of their own, so heavy reads saturating the job gate cannot
@@ -2420,7 +2437,11 @@ fulu or later. Without an execution client to start a build for, it is
 computed only while a client is subscribed to <code>payload_attributes</code> itself
 (or to every event); one following other topics alone does not start it.</li>
 <li><strong>For whom</strong>: proposers some validator client named through
-<code>prepare_beacon_proposer</code> or a builder registration, or every proposer with
+<code>prepare_beacon_proposer</code> or a builder registration; on gloas also the
+proposer of a slot whose signed preferences were submitted to this node
+through <code>POST /eth/v1/validator/proposer_preferences</code>, which the Beacon API
+has replace <code>prepare_beacon_proposer</code> (preferences only heard on gossip do not
+count, since every proposer sends them); or every proposer with
 <code>beacon --always-prepare-payload</code>, which an external builder reading this
 stream (ethereum-package’s buildoor) needs.</li>
 <li><strong>The build starts here too.</strong> With an execution client, the same

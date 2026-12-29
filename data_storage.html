@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e9bf202a.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -798,6 +798,16 @@ covered.</p>
 deserializing a single block. It contains the finalized anchor plus all
 non-finalized blocks, and is pruned as finalization advances (the finalized
 block itself is kept) on both chains.</p>
+<p>A scan of it is whole or an error: <code>get_live_chain</code>, <code>block_index</code>,
+<code>block_index_at_slot</code>, <code>get_block_roots</code> and <code>max_live_chain_slot</code> return the
+failure of a row that did not read, since the rows before it look like the whole
+table. A key of any other length than a slot and a root is such a row, and so is a
+point read that fails (<code>live_chain_entry</code>), never a missing entry. Callers then leave undone what they needed the index for, and log it: the
+head stays where it is, votes and invalidations are not applied, a publish asking
+for the equivocation check is a <code>500</code>, and a resume fails, in
+<code>Store::from_db_state</code> or reading back the payloads refused before it
+(<code>seed_resumed_payload_statuses</code>). A prune
+whose scan fails deletes nothing, and the next finalization scans again.</p>
 <p>The pruning horizon differs by chain because the two store their finalized
 checkpoint’s slot differently. Lean’s is always a real block’s own slot, so
 <code>update_checkpoints</code> prunes to it directly. A beacon checkpoint’s stored slot
@@ -879,7 +889,7 @@ the keys the first time it looks at a block and updated as it writes, since
 it is the only writer of this table.
 Duplicate checks, the custody completeness check and the reconstruction
 threshold read the mask, not the table. A mask is only ever made from a
-complete key scan (<code>data_column_indices_for_strict</code>): a scan that fails
+complete key scan (<code>data_column_indices_for</code>): a scan that fails
 partway keeps no entry, and the next look reads again. New columns are
 written in one <code>WriteBatch</code> per delivery (<code>Store::put_data_columns</code>), never
 below the retention prune’s floor. Because presence is read from the mask,
@@ -1074,7 +1084,9 @@ fatal: it falls back to <code>store.beacon_justified_checkpoint()</code> and log
 <code>debug</code> rather than raising. That is safe because the fallback only affects whether the block
 counts as viable in <code>filter_block_tree</code> (<code>voting_source.epoch == store.justified.epoch</code> is always true for it), never how much weight it
 casts once it does. <code>is_ffg_competitive</code> still raises on a miss: nothing in
-production calls it.</p>
+production calls it. A row that is there but does not read or decode is not a
+miss: <code>Store::unrealized_justification</code> returns the error, and the head stays
+where it is rather than be computed on the fallback.</p>
 <p>Pruned on finalization, on the same horizon <code>LiveChain</code> is (the finalized
 block’s own slot, read from <code>BlockHeaders</code> via <code>block_entry</code>, not the stored
 checkpoint’s epoch-start slot — see <a href="#livechain">LiveChain</a> above for why):
