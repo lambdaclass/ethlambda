@@ -1802,6 +1802,11 @@ the finalized block's own:
   chain actor's own mailbox: stored and the held envelope released, with
   nothing gossiped.
 
+The blocks tried are remembered until finality passes them, 4,096 of them at most
+(`MAX_TRACKED_RECONSTRUCTIONS`). Past that a new block takes the place of the
+oldest one with no job queued or running, so a node goes on rebuilding however
+long finality stands still.
+
 Counted in `lean_data_column_reconstructions_total{outcome}`,
 `lean_data_columns_reconstructed_total`, `lean_data_column_reconstruction_seconds`,
 `lean_reconstructed_columns_refused_total{reason}` and, for what p2p did with

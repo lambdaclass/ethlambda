@@ -4367,3 +4367,34 @@ names = [
     "store::tests::a_resume_whose_live_chain_does_not_read_fails",
     "store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer",
 ]
+
+
+[[invariant]]
+id = "DA-009"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A supernode rebuilds new blocks' columns however long finality stands still"
+summary = """
+The record of blocks a reconstruction was tried for is pruned at finality and
+capped between two finalizations. At the cap a new block takes the place of the
+oldest one that has ended for good, or else of the oldest waiting for another
+try, and never of one whose job is queued or running, which a second job would
+otherwise run beside. The record stays at its cap.
+"""
+covers = [
+    "crates/blockchain/src/beacon_reconstruction.rs",
+]
+min_executed = 1
+planted_patches = [
+    "da-009-full-record-refuses-new-blocks.patch",
+    "da-009-record-grows-past-its-cap.patch",
+    "da-009-running-block-forgotten.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_reconstruction::tests::a_full_record_gives_a_new_block_the_oldest_ones_place",
+]
