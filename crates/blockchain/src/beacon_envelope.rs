@@ -4076,7 +4076,7 @@ pub(crate) mod tests {
         }
         let mut restarted = server;
 
-        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, true);
+        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, true).unwrap();
         assert_eq!(
             restarted.store.beacon_block_payload_status(r),
             PayloadStatusEnum::Syncing
@@ -4088,7 +4088,7 @@ pub(crate) mod tests {
             PayloadStatusEnum::Valid
         );
 
-        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, false);
+        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, false).unwrap();
         assert_eq!(
             restarted.store.beacon_block_payload_status(p),
             PayloadStatusEnum::Valid

@@ -79,7 +79,7 @@ mod beacon_columns;
 pub mod beacon_engine;
 mod beacon_envelope;
 mod beacon_payloads;
-pub use beacon_payloads::checkpoint_hash;
+pub use beacon_payloads::{checkpoint_hash, seed_resumed_payload_statuses};
 mod beacon_reconstruction;
 pub mod block_builder;
 pub(crate) mod coverage;
@@ -366,6 +366,10 @@ impl BlockChain {
     /// `safe_slots_to_import_optimistically` is
     /// `--safe-slots-to-import-optimistically`.
     ///
+    /// `store` comes with its payload verdicts read back
+    /// ([`seed_resumed_payload_statuses`]), which can fail and is the caller's
+    /// to run before it records anything of this start.
+    ///
     /// `preparation` says which proposers the `payload_attributes` event is
     /// published for: the fee recipients the Beacon API records, shared with
     /// it, and `--always-prepare-payload`.
@@ -416,7 +420,7 @@ impl BlockChain {
     /// and an inert `payload_attributes` publisher.
     #[allow(clippy::too_many_arguments)]
     fn start_actor(
-        mut store: Store,
+        store: Store,
         sync_status: SyncStatusTracker,
         sync_status_controller: SyncStatusController,
         events: EventBus,
@@ -427,12 +431,6 @@ impl BlockChain {
         payload_attributes: payload_attributes::PayloadAttributesPublisher,
     ) -> BlockChain {
         let genesis_time = store.config().genesis_time;
-
-        // Payloads verified before a restart have no recorded verdict, since
-        // the map is scratch; see `seed_resumed_payload_statuses`.
-        if matches!(duties, ChainDuties::Beacon) {
-            beacon_payloads::seed_resumed_payload_statuses(&mut store, engine.is_some());
-        }
 
         // `sidecars_awaiting_parent` starts empty below, and it is the only
         // index into `Table::PendingDataColumns`. Anything a previous run

@@ -2,15 +2,15 @@
 # Invariant: STORE-006
 # Expect: store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer
 diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
-index 7ec47af88..f7529fae0 100644
+index 199071730..f80b18394 100644
 --- a/crates/storage/src/store.rs
 +++ b/crates/storage/src/store.rs
-@@ -4338,7 +4338,7 @@ impl Store {
+@@ -4348,7 +4348,7 @@ impl Store {
          // Keys are sorted by slot (big-endian encoding) so we can stop early
          let mut keys_to_delete = Vec::new();
          for row in view.prefix_iterator(Table::LiveChain, &[])? {
 -            let (key, _) = row?;
 +            let Ok((key, _)) = row else { break };
-             if decode_slot_root_key(&key).0 >= finalized_slot {
+             if decode_slot_root_key(&key)?.0 >= finalized_slot {
                  break;
              }

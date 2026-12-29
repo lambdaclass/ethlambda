@@ -655,9 +655,12 @@ block itself is kept) on both chains.
 A scan of it is whole or an error: `get_live_chain`, `block_index`,
 `block_index_at_slot`, `get_block_roots` and `max_live_chain_slot` return the
 failure of a row that did not read, since the rows before it look like the whole
-table. Callers then leave undone what they needed the index for, and log it: the
+table. A key of any other length than a slot and a root is such a row, and so is a
+point read that fails (`live_chain_entry`), never a missing entry. Callers then leave undone what they needed the index for, and log it: the
 head stays where it is, votes and invalidations are not applied, a publish asking
-for the equivocation check is a `500`, and `Store::from_db_state` fails. A prune
+for the equivocation check is a `500`, and a resume fails, in
+`Store::from_db_state` or reading back the payloads refused before it
+(`seed_resumed_payload_statuses`). A prune
 whose scan fails deletes nothing, and the next finalization scans again.
 
 The pruning horizon differs by chain because the two store their finalized
@@ -961,7 +964,9 @@ fatal: it falls back to `store.beacon_justified_checkpoint()` and logs at
 counts as viable in `filter_block_tree` (`voting_source.epoch ==
 store.justified.epoch` is always true for it), never how much weight it
 casts once it does. `is_ffg_competitive` still raises on a miss: nothing in
-production calls it.
+production calls it. A row that is there but does not read or decode is not a
+miss: `Store::unrealized_justification` returns the error, and the head stays
+where it is rather than be computed on the fallback.
 
 Pruned on finalization, on the same horizon `LiveChain` is (the finalized
 block's own slot, read from `BlockHeaders` via `block_entry`, not the stored

@@ -4336,7 +4336,7 @@ id = "STORE-006"
 milestone = "S2"
 chain = "shared"
 status = "enforced"
-title = "A scan that does not read to its end is an error, never a short answer"
+title = "An index row that does not read is an error, never a short answer or a missing row"
 summary = """
 A backend iterator can fail partway, and the rows it gave by then look like the
 whole table. Every scan of the live chain answers with the failure instead: the
@@ -4345,19 +4345,44 @@ so do the scan of a block's columns and the two finality prunes, which then
 delete nothing. What needed the index is left undone rather than done on part of
 it: the head and the safe target stay, votes and invalidations are not applied,
 the equivocation check before a publish is a server error, and a resume fails
-rather than bring an optimistic block back as a validated one.
+rather than bring an optimistic block back as a validated one or forget which
+payloads were refused.
+
+A live chain key of another length than a slot and a root's, or an unrealized
+justification that does not decode, is such a failure too, not a panic. So is a
+block's own live chain entry that does not read, which is not one it does not
+have: an aggregate whose vote block's entry fails to read is not judged by it. Nor
+is a justification that does not decode one never recorded: the head is not
+computed with the justified checkpoint in its place.
 """
 covers = [
+    "crates/blockchain/src/beacon_payloads.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs",
     "crates/net/rpc/src/beacon/publication.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 3
+min_executed = 10
 planted_patches = [
     "store-006-column-indices-cut-short.patch",
+    "store-006-corrupt-entry-read-as-missing.patch",
+    "store-006-corrupt-justification-falls-back.patch",
+    "store-006-corrupt-justification-panics.patch",
+    "store-006-failed-read-taken-for-a-missing-entry.patch",
     "store-006-live-chain-scan-cut-short.patch",
     "store-006-prune-by-a-partial-scan.patch",
+    "store-006-refused-payloads-forgotten-by-a-failed-resume.patch",
     "store-006-resume-over-a-partial-scan.patch",
+    "store-006-short-key-panics.patch",
     "store-006-unread-slot-passes-the-equivocation-check.patch",
+    "store-006-unread-vote-block-off-its-chain.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_payloads::tests::a_restart_whose_block_index_does_not_read_fails",
 ]
 
 [[invariant.tests]]
@@ -4371,8 +4396,20 @@ names = [
 crate = "ethlambda-storage"
 target = "lib"
 names = [
+    "store::tests::a_corrupt_unrealized_justification_is_an_error_not_a_panic",
+    "store::tests::a_live_chain_entry_is_read_by_root",
+    "store::tests::a_live_chain_key_of_another_length_is_an_error_not_a_panic",
     "store::tests::a_resume_whose_live_chain_does_not_read_fails",
     "store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer",
+    "store::tests::beacon_api_index::api_reads_return_errors_rather_than_panicking",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::fork_choice::tests::get_voting_source_fails_on_a_corrupt_unrealized_justification",
+    "beacon::gossip::aggregate::tests::a_vote_block_whose_live_chain_row_does_not_read_is_an_error",
 ]
 
 

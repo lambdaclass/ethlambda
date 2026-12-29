@@ -584,7 +584,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     // The one place the two chains diverge. Everything above is shared setup;
     // everything below is shared startup and, in `wait_for_shutdown`, shared
     // teardown.
-    let setup = match network {
+    let mut setup = match network {
         // The full lean consensus node: a chain actor with validator duties, a
         // RocksDB store, checkpoint sync and the `/lean/v0` API.
         Network::Lean(lean) => {
@@ -1072,6 +1072,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             custody_record,
         } => {
             check_custody_set(&custody_columns)?;
+            // Payloads verified before a restart have no recorded verdict,
+            // since the map is scratch.
+            ethlambda_blockchain::seed_resumed_payload_statuses(&mut setup.store, engine.is_some())
+                .wrap_err("failed to read back the payload verdicts")?;
             // The last fallible step is behind us and the chain actor, the
             // only importer of blocks and columns, starts next: from here on
             // this start holds its custody set, so the next start compares

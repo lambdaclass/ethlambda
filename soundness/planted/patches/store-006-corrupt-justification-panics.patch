@@ -1,0 +1,16 @@
+# Planted bug: an unrealized justification row that does not decode panics its reader
+# Invariant: STORE-006
+# Expect: store::tests::a_corrupt_unrealized_justification_is_an_error_not_a_panic
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 199071730..61ee60ddc 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1380,7 +1380,7 @@ fn decode_unrealized_justification_value(
+     bytes
+         .split_first_chunk()
+         .and_then(|(slot, checkpoint)| {
+-            let checkpoint = BeaconCheckpoint::from_ssz_bytes(checkpoint).ok()?;
++            let checkpoint = BeaconCheckpoint::from_ssz_bytes(checkpoint).expect("valid checkpoint");
+             Some((u64::from_be_bytes(*slot), checkpoint))
+         })
+         .ok_or_else(|| Error::CorruptIndex(format!("unrealized justification {root}")))

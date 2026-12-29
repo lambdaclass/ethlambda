@@ -1153,7 +1153,7 @@ mod gossip_rule_tests {
         chain
             .store
             .delete_live_chain_entries(&[(parent_slot, parent)]);
-        assert!(chain.store.live_chain_entry(&parent).is_none());
+        assert!(chain.store.live_chain_entry(&parent).unwrap().is_none());
         assert_ne!(
             chain.store.api_execution_verdict(&parent).unwrap(),
             Some(ExecutionVerdict::Invalid)
@@ -1184,7 +1184,7 @@ mod gossip_rule_tests {
             .store
             .insert_live_chain_entry(first_slot, first, second);
         assert_eq!(
-            chain.store.live_chain_entry(&first),
+            chain.store.live_chain_entry(&first).unwrap(),
             Some((first_slot, second))
         );
 

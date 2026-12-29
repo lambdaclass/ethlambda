@@ -1510,11 +1510,9 @@ pub fn will_current_target_be_justified(fcr_store: &FastConfirmationStore) -> Re
 /// `store.unrealized_justifications[root]`, falling back to the store's
 /// justified checkpoint for a block with none recorded (see the module
 /// documentation).
-fn unrealized_justification(fcr_store: &FastConfirmationStore, root: Root) -> Checkpoint {
-    fcr_store
-        .store
-        .unrealized_justification(&root)
-        .unwrap_or_else(|| fcr_store.store.beacon_justified_checkpoint())
+fn unrealized_justification(fcr_store: &FastConfirmationStore, root: Root) -> Result<Checkpoint> {
+    let recorded = fork_choice::unrealized_justification(fcr_store.store, &root)?;
+    Ok(recorded.unwrap_or_else(|| fcr_store.store.beacon_justified_checkpoint()))
 }
 
 /// `fork_choice::get_voting_source` for a block of the live chain.
@@ -1570,9 +1568,9 @@ pub fn find_latest_confirmed_descendant(
         && get_voting_source(fcr_store, fcr_store.previous_slot_head)?.epoch + 2 >= current_epoch
         && (is_start_slot_at_epoch(current_slot)
             || (will_no_conflicting_checkpoint_be_justified(fcr_store)?
-                && (unrealized_justification(fcr_store, fcr_store.previous_slot_head).epoch + 1
+                && (unrealized_justification(fcr_store, fcr_store.previous_slot_head)?.epoch + 1
                     >= current_epoch
-                    || unrealized_justification(fcr_store, head).epoch + 1 >= current_epoch)));
+                    || unrealized_justification(fcr_store, head)?.epoch + 1 >= current_epoch)));
     if reconfirm_previous_epoch {
         // Get suffix of the canonical chain
         let canonical_roots = get_ancestor_roots(fcr_store, head, confirmed_root)?;
@@ -1605,7 +1603,7 @@ pub fn find_latest_confirmed_descendant(
     }
 
     if is_start_slot_at_epoch(current_slot)
-        || unrealized_justification(fcr_store, head).epoch + 1 >= current_epoch
+        || unrealized_justification(fcr_store, head)?.epoch + 1 >= current_epoch
     {
         // Get suffix of the canonical chain
         let canonical_roots = get_ancestor_roots(fcr_store, head, confirmed_root)?;
@@ -1683,7 +1681,7 @@ pub fn get_latest_confirmed(fcr_store: &FastConfirmationStore) -> Result<Root> {
     let observed_justified_block_slot = get_block_slot(fcr_store, observed.root)?;
     let is_observed_justified_block_epoch_ok =
         compute_epoch_at_slot(observed_justified_block_slot) + 1 == current_epoch;
-    let is_head_unrealized_justified_ok = observed == unrealized_justification(fcr_store, head);
+    let is_head_unrealized_justified_ok = observed == unrealized_justification(fcr_store, head)?;
     let is_confirmed_block_stale =
         get_block_slot(fcr_store, confirmed_root)? < observed_justified_block_slot;
     if is_epoch_start

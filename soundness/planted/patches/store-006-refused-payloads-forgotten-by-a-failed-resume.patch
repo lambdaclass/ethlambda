@@ -1,0 +1,16 @@
+# Planted bug: a restart whose block index does not read forgets the payloads refused before it
+# Invariant: STORE-006
+# Expect: beacon_payloads::tests::a_restart_whose_block_index_does_not_read_fails
+diff --git a/crates/blockchain/src/beacon_payloads.rs b/crates/blockchain/src/beacon_payloads.rs
+index 19ac440d7..8bc321f44 100644
+--- a/crates/blockchain/src/beacon_payloads.rs
++++ b/crates/blockchain/src/beacon_payloads.rs
+@@ -653,7 +653,7 @@ pub fn seed_resumed_payload_statuses(
+     // the verified set does not name the payload, and only its persisted
+     // record still refuses it. Read after the loop above, which removes blocks
+     // and records more refusals.
+-    for (root, (slot, _parent)) in store.block_index()? {
++    for (root, (slot, _parent)) in store.block_index().unwrap_or_default() {
+         if !matches!(
+             store.api_execution_verdict(&root),
+             Ok(Some(ExecutionVerdict::Invalid))

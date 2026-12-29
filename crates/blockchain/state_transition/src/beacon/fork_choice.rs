@@ -852,6 +852,14 @@ pub fn block_index(store: &Store) -> Result<HashMap<Root, (Slot, Root)>> {
         .map_err(|err| Error::Storage(Box::new(err)))
 }
 
+/// [`Store::unrealized_justification`], a read that failed as this module's
+/// [`Error`].
+pub(crate) fn unrealized_justification(store: &Store, root: &Root) -> Result<Option<Checkpoint>> {
+    store
+        .unrealized_justification(root)
+        .map_err(|err| Error::Storage(Box::new(err)))
+}
+
 /// Removes `invalid_root` and every descendant from fork choice, returning how
 /// many blocks were removed.
 ///
@@ -2055,7 +2063,7 @@ pub fn get_voting_source(
     let block_epoch = compute_epoch_at_slot(block_slot);
 
     if current_epoch > block_epoch {
-        if let Some(checkpoint) = store.unrealized_justification(&block_root) {
+        if let Some(checkpoint) = unrealized_justification(store, &block_root)? {
             return Ok(checkpoint);
         }
         let justified = store.beacon_justified_checkpoint();
@@ -3320,16 +3328,12 @@ pub fn is_shuffling_stable(slot: Slot) -> bool {
 /// `should_override_forkchoice_update`, neither of which any production path
 /// calls yet.
 pub fn is_ffg_competitive(store: &Store, head_root: Root, parent_root: Root) -> Result<bool> {
-    let head = store
-        .unrealized_justification(&head_root)
-        .ok_or(Error::SpecAssert(
-            "head_root in store.unrealized_justifications",
-        ))?;
-    let parent = store
-        .unrealized_justification(&parent_root)
-        .ok_or(Error::SpecAssert(
-            "parent_root in store.unrealized_justifications",
-        ))?;
+    let head = unrealized_justification(store, &head_root)?.ok_or(Error::SpecAssert(
+        "head_root in store.unrealized_justifications",
+    ))?;
+    let parent = unrealized_justification(store, &parent_root)?.ok_or(Error::SpecAssert(
+        "parent_root in store.unrealized_justifications",
+    ))?;
     Ok(head == parent)
 }
 
@@ -8104,7 +8108,7 @@ mod tests {
             .insert_signed_block(block_root, block(0, Root::ZERO))
             .unwrap();
         assert_eq!(
-            store.unrealized_justification(&block_root),
+            store.unrealized_justification(&block_root).unwrap(),
             None,
             "the test must exercise a genuine miss"
         );
@@ -8112,6 +8116,43 @@ mod tests {
         let voting_source =
             get_voting_source(&store, &store.block_index().unwrap(), block_root, &config).unwrap();
         assert_eq!(voting_source, store.beacon_justified_checkpoint());
+    }
+
+    /// A recorded unrealized justification that does not decode is this node's
+    /// failure, not a miss: the justified checkpoint a miss falls back to would
+    /// have the block vote for something its own state never said.
+    #[test]
+    fn get_voting_source_fails_on_a_corrupt_unrealized_justification() {
+        let config = Config::active();
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = store_anchored_at_on(Arc::clone(&backend), Root::ZERO);
+        store
+            .set_time_ms(seconds_to_milliseconds(
+                config.seconds_per_slot * preset::slots_per_epoch() * 2,
+            ))
+            .unwrap();
+        let block_root = Root::repeat_byte(5);
+        store
+            .insert_signed_block(block_root, block(0, Root::ZERO))
+            .unwrap();
+        let index = store.block_index().unwrap();
+        let source = |store: &Store| get_voting_source(store, &index, block_root, &config);
+        assert_eq!(
+            source(&store).unwrap(),
+            store.beacon_justified_checkpoint(),
+            "a miss falls back"
+        );
+
+        let mut batch = backend.begin_write().unwrap();
+        let corrupt = vec![(block_root.0.to_vec(), vec![1; 3])];
+        batch
+            .put_batch(
+                ethlambda_storage::Table::BeaconUnrealizedJustifications,
+                corrupt,
+            )
+            .unwrap();
+        batch.commit().unwrap();
+        assert!(matches!(source(&store), Err(Error::Storage(_))));
     }
 
     #[test]
@@ -8236,7 +8277,7 @@ mod tests {
         let mut resumed = resume(backend);
         assert_eq!(resumed.beacon_head().map(|(_, root)| root), Some(b));
         assert!(
-            resumed.unrealized_justification(&b).is_some(),
+            resumed.unrealized_justification(&b).unwrap().is_some(),
             "the persisted entry must survive the restart, before the in-memory \
              cache has been refilled by anything"
         );
@@ -8300,9 +8341,9 @@ mod tests {
 
         // The chain moves on from b after the restart; c gets a fresh entry.
         let c = import_unchecked(&mut resumed, block(anchor_slot + 4, b), post_state, &config);
-        assert!(resumed.unrealized_justification(&c).is_some());
+        assert!(resumed.unrealized_justification(&c).unwrap().is_some());
         assert!(
-            resumed.unrealized_justification(&f).is_some(),
+            resumed.unrealized_justification(&f).unwrap().is_some(),
             "f's entry was persisted before the restart and nothing has pruned it"
         );
 
@@ -8341,7 +8382,7 @@ mod tests {
         );
         store.delete_unrealized_justification(a);
         assert_eq!(
-            store.unrealized_justification(&a),
+            store.unrealized_justification(&a).unwrap(),
             None,
             "the test must exercise a genuine miss, table and cache both"
         );
@@ -9175,8 +9216,8 @@ mod tests {
             observed(&mut plain, root, &config)
         );
         assert_eq!(
-            store.unrealized_justification(&root),
-            plain.unrealized_justification(&root)
+            store.unrealized_justification(&root).unwrap(),
+            plain.unrealized_justification(&root).unwrap()
         );
     }
 

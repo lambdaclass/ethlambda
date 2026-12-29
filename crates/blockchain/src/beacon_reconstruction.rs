@@ -1442,24 +1442,27 @@ pub(crate) mod tests {
         assert_eq!(masks.get(SLOT, &ROOT), Some(mask_of([0, 1, 2, 5])));
     }
 
-    /// A backend whose key scans of `DataColumns` fail while `failing` is
-    /// set, as a RocksDB iterator whose blob file cannot be read does.
-    struct FlakyColumnScans {
-        inner: InMemoryBackend,
-        failing: Arc<AtomicBool>,
+    /// A backend whose scans of `table` fail while `failing` is set, as a
+    /// RocksDB iterator whose blob file cannot be read does.
+    pub(crate) struct FailingScans {
+        pub(crate) inner: InMemoryBackend,
+        pub(crate) table: Table,
+        pub(crate) failing: Arc<AtomicBool>,
     }
 
-    struct FlakyColumnView<'a> {
+    struct FailingScanView<'a> {
         inner: Box<dyn StorageReadView + 'a>,
+        table: Table,
         failing: Arc<AtomicBool>,
     }
 
     type BackendError = Box<dyn std::error::Error + Send + Sync>;
 
-    impl StorageBackend for FlakyColumnScans {
+    impl StorageBackend for FailingScans {
         fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
-            Ok(Box::new(FlakyColumnView {
+            Ok(Box::new(FailingScanView {
                 inner: self.inner.begin_read()?,
+                table: self.table,
                 failing: Arc::clone(&self.failing),
             }))
         }
@@ -1469,13 +1472,13 @@ pub(crate) mod tests {
         }
     }
 
-    impl FlakyColumnView<'_> {
+    impl FailingScanView<'_> {
         fn fails(&self, table: Table) -> bool {
-            table == Table::DataColumns && self.failing.load(Ordering::SeqCst)
+            table == self.table && self.failing.load(Ordering::SeqCst)
         }
     }
 
-    impl StorageReadView for FlakyColumnView<'_> {
+    impl StorageReadView for FailingScanView<'_> {
         fn read(
             &self,
             table: Table,
@@ -1531,8 +1534,9 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_column_scan_is_never_kept_as_the_blocks_mask() {
         let failing = Arc::new(AtomicBool::new(false));
-        let backend = Arc::new(FlakyColumnScans {
+        let backend = Arc::new(FailingScans {
             inner: InMemoryBackend::default(),
+            table: Table::DataColumns,
             failing: Arc::clone(&failing),
         });
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);

@@ -1348,11 +1348,14 @@ fn pruned_or_left(table: &'static str, pruned: Result<usize, Error>) -> usize {
         .unwrap_or(0)
 }
 
-/// Decode a slot||root key (LiveChain / BlockProof) from bytes.
-fn decode_slot_root_key(bytes: &[u8]) -> (u64, H256) {
-    let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
-    let root = H256::from_slice(&bytes[8..]);
-    (slot, root)
+/// Decode a slot||root key (LiveChain / BlockProof) from bytes. One of another
+/// length is corrupt at rest, and fails the scan that met it.
+fn decode_slot_root_key(bytes: &[u8]) -> Result<(u64, H256), Error> {
+    bytes
+        .split_first_chunk()
+        .filter(|(_, root)| root.len() == HASH_SIZE)
+        .map(|(slot, root)| (u64::from_be_bytes(*slot), H256::from_slice(root)))
+        .ok_or_else(|| Error::CorruptIndex(format!("slot and root key {}", bytes.escape_ascii())))
 }
 
 /// Encode a `Table::BeaconUnrealizedJustifications` value: the block's own
@@ -1369,11 +1372,18 @@ fn encode_unrealized_justification_value(slot: u64, checkpoint: BeaconCheckpoint
     bytes
 }
 
-/// The inverse of [`encode_unrealized_justification_value`].
-fn decode_unrealized_justification_value(bytes: &[u8]) -> (u64, BeaconCheckpoint) {
-    let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
-    let checkpoint = BeaconCheckpoint::from_ssz_bytes(&bytes[8..]).expect("valid checkpoint");
-    (slot, checkpoint)
+/// The inverse of [`encode_unrealized_justification_value`], for `root`'s row.
+fn decode_unrealized_justification_value(
+    root: &H256,
+    bytes: &[u8],
+) -> Result<(u64, BeaconCheckpoint), Error> {
+    bytes
+        .split_first_chunk()
+        .and_then(|(slot, checkpoint)| {
+            let checkpoint = BeaconCheckpoint::from_ssz_bytes(checkpoint).ok()?;
+            Some((u64::from_be_bytes(*slot), checkpoint))
+        })
+        .ok_or_else(|| Error::CorruptIndex(format!("unrealized justification {root}")))
 }
 
 fn encode_block_root_key(slot: u64) -> Vec<u8> {
@@ -3313,7 +3323,7 @@ impl Store {
             for slot in slots {
                 for table in [Table::StateDiffs, Table::States] {
                     for key in view.prefix_keys(table, &slot.to_be_bytes())? {
-                        with_state.push(decode_slot_root_key(&key?).1);
+                        with_state.push(decode_slot_root_key(&key?)?.1);
                     }
                 }
             }
@@ -4296,7 +4306,7 @@ impl Store {
         view.prefix_iterator(Table::LiveChain, prefix)?
             .map(|row| {
                 let (key, value) = row?;
-                let (slot, root) = decode_slot_root_key(&key);
+                let (slot, root) = decode_slot_root_key(&key)?;
                 let parent_root = H256::from_ssz_bytes(&value)
                     .map_err(|_| Error::CorruptIndex(format!("LiveChain {slot}/{root}")))?;
                 Ok((root, (slot, parent_root)))
@@ -4310,7 +4320,7 @@ impl Store {
         let mut highest = None;
         for row in view.prefix_iterator(Table::LiveChain, &[])? {
             let (key, _) = row?;
-            highest = highest.max(Some(decode_slot_root_key(&key).0));
+            highest = highest.max(Some(decode_slot_root_key(&key)?.0));
         }
         Ok(highest)
     }
@@ -4321,7 +4331,7 @@ impl Store {
     pub fn get_block_roots(&self) -> Result<HashSet<H256>, Error> {
         let view = self.backend.begin_read()?;
         view.prefix_iterator(Table::LiveChain, &[])?
-            .map(|row| Ok(decode_slot_root_key(&row?.0).1))
+            .map(|row| Ok(decode_slot_root_key(&row?.0)?.1))
             .collect()
     }
 
@@ -4339,7 +4349,7 @@ impl Store {
         let mut keys_to_delete = Vec::new();
         for row in view.prefix_iterator(Table::LiveChain, &[])? {
             let (key, _) = row?;
-            if decode_slot_root_key(&key).0 >= finalized_slot {
+            if decode_slot_root_key(&key)?.0 >= finalized_slot {
                 break;
             }
             keys_to_delete.push(key.into_vec());
@@ -7295,7 +7305,7 @@ impl Store {
         let mut finalized_visited = false;
         for row in view.prefix_iterator(Table::LiveChain, &[])? {
             let (key, _) = row?;
-            let (slot, root) = decode_slot_root_key(&key);
+            let (slot, root) = decode_slot_root_key(&key)?;
             if slot < floor {
                 continue;
             }
@@ -8317,7 +8327,9 @@ impl Store {
     /// `None` can still come back genuinely, in the narrow crash window that
     /// table's doc comment describes; `get_voting_source` is the caller that
     /// falls back for it rather than treating this as unreachable.
-    pub fn unrealized_justification(&self, root: &H256) -> Option<BeaconCheckpoint> {
+    ///
+    /// A row that does not read or decode is an error, never that `None`.
+    pub fn unrealized_justification(&self, root: &H256) -> Result<Option<BeaconCheckpoint>, Error> {
         if let Some(checkpoint) = self
             .beacon
             .lock()
@@ -8326,13 +8338,13 @@ impl Store {
             .get(root)
             .copied()
         {
-            return Some(checkpoint);
+            return Ok(Some(checkpoint));
         }
 
-        let view = self.backend.begin_read().expect("read view");
-        view.get(Table::BeaconUnrealizedJustifications, &root.to_ssz())
-            .expect("get")
-            .map(|bytes| decode_unrealized_justification_value(&bytes).1)
+        let view = self.backend.begin_read()?;
+        view.get(Table::BeaconUnrealizedJustifications, &root.to_ssz())?
+            .map(|bytes| Ok(decode_unrealized_justification_value(root, &bytes)?.1))
+            .transpose()
     }
 
     /// Records `root`'s unrealized justification, persisting it to
@@ -8404,35 +8416,34 @@ impl Store {
         finalized_block_slot: u64,
     ) -> Result<usize, Error> {
         let view = self.backend.begin_read()?;
-        let mut keys_to_delete = Vec::new();
+        let mut pruned = Vec::new();
         for row in view.prefix_iterator(Table::BeaconUnrealizedJustifications, &[])? {
             let (key, value) = row?;
-            if decode_unrealized_justification_value(&value).0 < finalized_block_slot {
-                keys_to_delete.push(key.into_vec());
+            let root = H256::from_ssz_bytes(&key)
+                .map_err(|_| Error::CorruptIndex("unrealized justification key".to_owned()))?;
+            if decode_unrealized_justification_value(&root, &value)?.0 < finalized_block_slot {
+                pruned.push(root);
             }
         }
         drop(view);
 
-        let count = keys_to_delete.len();
-        if count == 0 {
+        if pruned.is_empty() {
             return Ok(0);
         }
 
         let mut batch = self.backend.begin_write()?;
         batch.delete_batch(
             Table::BeaconUnrealizedJustifications,
-            keys_to_delete.clone(),
+            pruned.iter().map(|root| root.to_ssz()).collect(),
         )?;
         batch.commit()?;
 
         let mut scratch = self.beacon.lock().unwrap();
-        for key in &keys_to_delete {
-            scratch
-                .unrealized_justifications
-                .remove(&H256::from_slice(key));
+        for root in &pruned {
+            scratch.unrealized_justifications.remove(root);
         }
 
-        Ok(count)
+        Ok(pruned.len())
     }
 
     /// Deletes `root`'s unrealized-justification row and its in-memory cache
@@ -9101,22 +9112,24 @@ impl Store {
     /// `root`'s `LiveChain` row, its slot and parent root, by two point reads
     /// (the block's slot from its own row, then the row under that slot and
     /// `root`) rather than a scan. `None` when no block is stored under `root`
-    /// or it has no row: finality has pruned it, or it was never indexed.
+    /// or it has no row: finality has pruned it, or it was never indexed. A row
+    /// that does not read or decode is an error, never that `None`.
     ///
     /// For a gossip check that walks a few parents back from a vote block,
     /// where [`Self::block_index`] would scan every unfinalized block.
-    pub fn live_chain_entry(&self, root: &H256) -> Option<(u64, H256)> {
-        let slot = self.stored_block_slot(root).ok().flatten()?;
-        let view = self.backend.begin_read().ok()?;
+    pub fn live_chain_entry(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+        let Some(slot) = self.stored_block_slot(root)? else {
+            return Ok(None);
+        };
+        let view = self.backend.begin_read()?;
         let key = encode_slot_root_key(slot, root);
-        let parent = view
-            .read_with(Table::LiveChain, &key, |bytes| {
-                H256::from_ssz_bytes(bytes).ok()
-            })
-            .ok()
-            .flatten()
-            .flatten()?;
-        Some((slot, parent))
+        match view.read_with(Table::LiveChain, &key, |bytes| {
+            H256::from_ssz_bytes(bytes).ok()
+        })? {
+            Some(Some(parent)) => Ok(Some((slot, parent))),
+            Some(None) => Err(Error::CorruptIndex(format!("LiveChain {slot}/{root}"))),
+            None => Ok(None),
+        }
     }
 
     /// `root`'s ancestor at `slot` along `LiveChain`: the first block at or
@@ -11199,7 +11212,10 @@ mod tests {
         assert_eq!(store.time_ms().expect("time"), time_ms);
         assert_eq!(store.beacon_head(), Some((70, root)));
         assert_eq!(store.anchor_slot(), 96);
-        assert_eq!(store.unrealized_justification(&root), Some(checkpoint));
+        assert_eq!(
+            store.unrealized_justification(&root).unwrap(),
+            Some(checkpoint)
+        );
         assert_eq!(store.block_timeliness(&root), Some([true, true]));
         let cached = store.cached_state(CacheKey::BlockState(root));
         assert_eq!(cached.as_deref(), Some(&state));
@@ -15649,19 +15665,30 @@ mod tests {
     }
 
     /// A stored block's `LiveChain` row is found by point reads; a root with
-    /// no stored block has none.
+    /// no stored block has none, and a row that does not decode is an error.
     #[test]
     fn a_live_chain_entry_is_read_by_root() {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
-        let mut store = beacon_test_store(backend);
+        let mut store = beacon_test_store(Arc::clone(&backend));
         let parent = H256::repeat_byte(1);
         let indexed = H256::repeat_byte(2);
         store
             .insert_signed_block(indexed, beacon_test_block(11, parent))
             .expect("insert block");
 
-        assert_eq!(store.live_chain_entry(&indexed), Some((11, parent)));
-        assert_eq!(store.live_chain_entry(&H256::repeat_byte(4)), None);
+        assert_eq!(
+            store.live_chain_entry(&indexed).unwrap(),
+            Some((11, parent))
+        );
+        let unknown = H256::repeat_byte(4);
+        assert_eq!(store.live_chain_entry(&unknown).unwrap(), None);
+
+        let mut batch = backend.begin_write().unwrap();
+        let corrupt = vec![(encode_slot_root_key(11, &indexed), vec![1; 31])];
+        batch.put_batch(Table::LiveChain, corrupt).unwrap();
+        batch.commit().unwrap();
+        let entry = store.live_chain_entry(&indexed);
+        assert!(matches!(entry, Err(Error::CorruptIndex(_))), "{entry:?}");
     }
 
     /// The walk by point reads finds the first block at or below the slot,
@@ -16467,13 +16494,21 @@ mod tests {
         };
 
         store.set_unrealized_justification(root, slot, cp);
-        assert_eq!(store.unrealized_justification(&root), Some(cp));
-        assert_eq!(store.unrealized_justification(&H256::from([3u8; 32])), None);
-        assert_eq!(store.clone().unrealized_justification(&root), Some(cp));
+        assert_eq!(store.unrealized_justification(&root).unwrap(), Some(cp));
+        assert_eq!(
+            store
+                .unrealized_justification(&H256::from([3u8; 32]))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.clone().unrealized_justification(&root).unwrap(),
+            Some(cp)
+        );
 
         let reopened = beacon_test_store(backend);
         assert_eq!(
-            reopened.unrealized_justification(&root),
+            reopened.unrealized_justification(&root).unwrap(),
             Some(cp),
             "a fresh store's empty cache must fall through to the persisted row"
         );
@@ -16529,16 +16564,19 @@ mod tests {
             .expect("advance finalized");
 
         assert_eq!(
-            store.unrealized_justification(&anchor_root),
+            store.unrealized_justification(&anchor_root).unwrap(),
             None,
             "entries below the finalized block must be pruned"
         );
         assert!(
-            store.unrealized_justification(&root_31).is_some(),
+            store.unrealized_justification(&root_31).unwrap().is_some(),
             "the finalized block's own entry must survive"
         );
         assert!(
-            store.unrealized_justification(&head_root).is_some(),
+            store
+                .unrealized_justification(&head_root)
+                .unwrap()
+                .is_some(),
             "entries above the finalized block must remain"
         );
     }
@@ -18290,6 +18328,81 @@ mod tests {
         assert_eq!(store.data_column_indices_for(9, &first).unwrap(), [3, 5]);
         assert_eq!(store.prune_unrealized_justifications(10).unwrap(), 2);
         assert_eq!(store.prune_live_chain(10).unwrap(), 2);
+    }
+
+    /// A `LiveChain` key of any length but a slot and a root's is corrupt at
+    /// rest. Every scan that meets it says so, the resume included, rather than
+    /// panic on it or make a root up, and a prune deletes nothing.
+    #[test]
+    fn a_live_chain_key_of_another_length_is_an_error_not_a_panic() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(Arc::clone(&backend));
+        let root = H256::repeat_byte(1);
+        store
+            .insert_signed_block(root, gloas_test_block(9, H256::ZERO))
+            .expect("insert block");
+        let whole = encode_slot_root_key(9, &root);
+        let long = [whole.as_slice(), &[0]].concat();
+        for key in [&whole[..0], &whole[..3], &whole[..8], &whole[..39], &long] {
+            let what = format!("a key of {} bytes", key.len());
+            let corrupt = |scanned: Result<(), Error>| {
+                assert!(matches!(scanned, Err(Error::CorruptIndex(_))), "{what}");
+            };
+            let mut batch = backend.begin_write().unwrap();
+            let row = vec![(key.to_vec(), H256::ZERO.to_ssz())];
+            batch.put_batch(Table::LiveChain, row).unwrap();
+            batch.commit().unwrap();
+
+            corrupt(store.get_live_chain().map(drop));
+            corrupt(store.block_index().map(drop));
+            corrupt(store.get_block_roots().map(drop));
+            corrupt(store.max_live_chain_slot().map(drop));
+            corrupt(store.prune_live_chain(10).map(drop));
+            // Its scan is of the slot's own prefix.
+            if key.len() >= 8 {
+                corrupt(store.block_index_at_slot(9).map(drop));
+            }
+            corrupt(Store::from_db_state(Arc::clone(&backend)).map(drop));
+
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .delete_batch(Table::LiveChain, vec![key.to_vec()])
+                .unwrap();
+            batch.commit().unwrap();
+            assert_eq!(store.block_index().unwrap().len(), 1, "{what}");
+        }
+    }
+
+    /// An unrealized justification row that does not decode is an error, not a
+    /// panic, nor a block with none recorded, whose vote falls back to the
+    /// justified checkpoint. The prune that meets one deletes nothing.
+    #[test]
+    fn a_corrupt_unrealized_justification_is_an_error_not_a_panic() {
+        let table = Table::BeaconUnrealizedJustifications;
+        let root = H256::repeat_byte(1);
+        let whole = encode_unrealized_justification_value(9, BeaconCheckpoint::default());
+        for (key, value) in [
+            (root.to_ssz(), whole[..3].to_vec()),
+            (root.to_ssz(), whole[..20].to_vec()),
+            (vec![1; 31], whole),
+        ] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let kept = H256::repeat_byte(0);
+            store.set_unrealized_justification(kept, 9, BeaconCheckpoint::default());
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(table, vec![(key.clone(), value)]).unwrap();
+            batch.commit().unwrap();
+
+            if key.len() == HASH_SIZE {
+                let read = store.unrealized_justification(&root);
+                assert!(matches!(read, Err(Error::CorruptIndex(_))), "{read:?}");
+            }
+            let pruned = store.prune_unrealized_justifications(10);
+            assert!(matches!(pruned, Err(Error::CorruptIndex(_))), "{pruned:?}");
+            let view = backend.begin_read().unwrap();
+            assert!(view.get(table, &kept.to_ssz()).unwrap().is_some());
+        }
     }
 
     /// A resume that lost a block's row would bring an optimistic block back as
@@ -20583,6 +20696,10 @@ mod tests {
                 Err(Error::Storage(_))
             ));
             assert!(matches!(store.try_has_block(&root), Err(Error::Storage(_))));
+            assert!(matches!(
+                store.live_chain_entry(&root),
+                Err(Error::Storage(_))
+            ));
             assert!(matches!(
                 store.get_execution_payload_envelope(&root),
                 Err(Error::Storage(_))
