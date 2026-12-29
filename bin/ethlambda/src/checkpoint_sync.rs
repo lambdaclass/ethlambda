@@ -250,13 +250,13 @@ pub enum CheckpointSyncError {
     #[error("peer served no block at the anchor slot {slot}")]
     AnchorBlockMissing { slot: u64 },
     // Only a built-in network reaches this: a `--network <dir>` network
-    // anchors at the directory's own `genesis.ssz`. Every built-in network is
-    // a live chain and this follower imports nothing at startup, so anchoring
-    // there would park it at slot 0 while claiming to follow it.
+    // anchors at the directory's own `genesis.ssz`. The binary carries no
+    // genesis state for these networks, and each is a live chain whose whole
+    // history would have to be fetched and replayed.
     #[error(
         "a built-in network has no genesis-sync path, so a fresh data directory needs \
-         --checkpoint-sync-url; a network loaded with --network <dir> anchors at its own \
-         genesis.ssz instead"
+         --checkpoint-sync-url; to replay the chain from genesis instead, load the network's \
+         published files with --network <dir>, which anchors at the directory's genesis.ssz"
     )]
     BeaconGenesisSync,
     /// The buffer served for the finalized beacon state is too short to hold
