@@ -3,6 +3,65 @@
 What each milestone changed and the evidence run for it. Only commands that
 were run, with the counts they printed, are recorded here.
 
+## S0, S1, S2 — what a peer owes as it leaves, and reads that end early
+
+`STORE-006`, `DA-009` and `NET-009` join S2: 79 enforced invariants, 17 in S0, 10
+in S1 and 52 in S2. Their rows are in the `S2 invariants` table under "Foundation,
+S0 network and Beacon API bounds, S2 light client and rewards". `SYNC-004`,
+`PEER-009`, `DA-004`, `NET-008` and `API-011` are extended:
+
+- `SYNC-004`: a peer that takes its claim back with a batch asked of it unanswered
+  is failed for the batch as it leaves. Its answer was dropped with nothing held
+  against it, and alone in the session it ended the session and its request with
+  it, so two peers could take every batch in turn and claim a new head a slot
+  later. That goes for a held head from below the batch, one past the clock,
+  another fork digest, a claim lowered below the session's cursor and a disconnect.
+- `SYNC-004`: a peer whose claimed block this node imports from the batch's end or
+  above leaves with nothing held against it, and what still comes of the batch, an
+  empty answer or a failure included, only has it asked for again. An empty answer
+  was judged before its sender was looked for in the session, and failed it.
+- `PEER-009`: a column on a parent from before finality is excused as a finality
+  disagreement only when its header's signature verifies against a recent state.
+  It was excused on its parent alone, so anybody could make one up.
+- `DA-004`: columns that go back to waiting after a peer took the ask for them and
+  failed it wait on from where they were.
+- `NET-008`: an envelope answer, by root or by range, is held to the number asked
+  for, as block and column answers are.
+- `API-011`: a published block's, blinded block's or envelope's body is read under a
+  permit that stays with it until it is decoded.
+
+21 tests, 31 patches. Ten patches are refreshed, nine for the lines around them and
+one for the `Result` the block index now returns, their mutations unchanged. The
+matches over `ForkName`, `BeaconState` or
+`SignedBeaconBlock` that caught the remaining forks in a binding, or in `Some(_)`,
+name them too.
+
+### Evidence
+
+- The 30 tests registered for `SYNC-004`, the 7 for `PEER-009`, the 32 for
+  `DA-004`, the 10 for `NET-008`, the 13 for `API-011`, the 3 for `STORE-006`, the
+  one for `DA-009` and the 6 for `NET-009` pass by exact name.
+- 32 of 32 planted patches of `SYNC-004`, 8 of 8 of `PEER-009`, 26 of 26 of
+  `DA-004`, 8 of 8 of `NET-008`, 13 of 13 of `API-011`, 5 of 5 of `STORE-006`, 3 of
+  3 of `DA-009` and 6 of 6 of `NET-009` are killed.
+
+### Remaining limitations
+
+- `./soundness/verify.sh --full` has not been recorded with all 79 in the
+  registry.
+- `SYNC-004`: an honest peer whose connection drops with a batch out, or whose
+  chain moves to a lower head this node holds, sits out one cooldown.
+- `SYNC-004`: what a departed peer still answers is not looked at, so an invalid
+  answer from one that left clean is held against nobody.
+- `PEER-009`: with no recent state cached, a column on a parent from before
+  finality is ignored, whatever its signature.
+- `API-011`: a caller that sends a body slowly holds its place for up to 10 s, and
+  four of them on the block routes hold back another block for that long.
+- `STORE-006` covers the scans of the live chain, a block's columns and the
+  unrealized justifications. A point read that fails still panics where it did.
+- `NET-009` covers the three clients named. The era and benchmark downloads, which
+  an operator runs by hand, read their answers whole.
+
 ## S1, S2 — what a range answer proves, and whose fault a column is
 
 `SYNC-004`, `PEER-009` and `DA-004` are extended. No invariant changed status,
@@ -2613,6 +2672,9 @@ The Makefile's two test halves at `9e5ee06c`:
 | `GOSSIP-007` | Beacon | A parent state that could not be read was read again, and failed again, once for every data column of a block: up to 128 times on one validation permit. | The first read that fails, whatever the error, drops the whole group; the next group reads again. |
 | `SYNC-008` | Shared | A connected peer that once reported a head past the wall clock and then stopped answering stayed in the `future` count and the slow-clock majority for good. | Such a report ages out with the others. |
 | `MET-001` | Shared | A node resuming a data directory reported head, justified and finalized slot 0 until its first tick ended. | The slot gauges are read from the store before the metrics server starts. |
+| `STORE-006` | Shared | Eight scans dropped the rows a backend iterator failed on, so a failure partway gave the blocks before it as the whole live chain: fork choice lost branches, the equivocation check before a publish passed a slot it had not read, and a resume brought optimistic blocks back as validated ones. | A scan returns the failure. The head, votes, invalidations and prunes wait for one that reads, the equivocation check is a `500`, and the resume fails. |
+| `DA-009` | Beacon | The record of blocks a reconstruction was tried for refused new blocks at 4,096 until finality moved, so after some 13.7 hours without it a supernode rebuilt nothing more. | A new block takes the place of the oldest one that ended for good, else of the oldest waiting for another try, never of one with a job. |
+| `NET-009` | Shared | A remote signer's answer, a telemetry server's error and an execution client's answer were read to their end, whatever their length, and their text went into errors and the log as it came. | Answers are read up to 16 KiB, 4 KiB and 128 MiB, and the text kept is cut short, on one line, control characters written out. |
 
 ### Evidence
 
