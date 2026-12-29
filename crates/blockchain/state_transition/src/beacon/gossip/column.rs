@@ -121,7 +121,9 @@ pub fn stateful_checks(store: &Store, sidecar: &DataColumnSidecar) -> Outcome {
         return match recent_signature(store, signed_header) {
             RecentSignature::Verified => Outcome::Queue(reason),
             RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
-            RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
+            RecentSignature::UnknownProposer | RecentSignature::Unjudged => {
+                Outcome::Ignore(IgnoreReason::SignatureUnverified)
+            }
         };
     };
     if let Err(outcome) =
@@ -547,8 +549,9 @@ fn judge_header(
     // Before the state read, which for an old parent is a rebuild from
     // storage: its block row alone says it cannot be on the finalized chain.
     if is_settled_off_the_finalized_chain(store, header.parent_root) {
-        return Ok(Err(ChainVerdict::Drop(Outcome::Reject(
-            RejectReason::FinalizedNotAncestor,
+        return Ok(Err(ChainVerdict::Drop(off_the_finalized_chain(
+            store,
+            signed_header,
         ))));
     }
     let parent_state = match store
@@ -569,10 +572,10 @@ fn judge_header(
             RecentSignature::Forged => {
                 ChainVerdict::Drop(Outcome::Reject(RejectReason::BadSignature))
             }
-            RecentSignature::Unjudged if parks_unverified => {
+            RecentSignature::UnknownProposer | RecentSignature::Unjudged if parks_unverified => {
                 ChainVerdict::AwaitParent(HeaderSignature::Unverified)
             }
-            RecentSignature::Unjudged => {
+            RecentSignature::UnknownProposer | RecentSignature::Unjudged => {
                 ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::SignatureUnverified))
             }
         }));
@@ -586,13 +589,33 @@ fn judge_header(
     }
 }
 
+/// Why a header whose parent [`is_settled_off_the_finalized_chain`] is refused.
+///
+/// `FinalizedNotAncestor` only for one its proposer signed. That reason alone
+/// says a header may be a valid one of a branch its sender still follows, and
+/// the p2p layer holds it against no sender, so a header made up on any old
+/// block must not get it: it would carry columns of any size at no cost. A
+/// proposer the recent state does not hold is as made up. A validator activates
+/// only once its own branch finalizes it, so none can propose on a branch
+/// finality left that the finalized chain never heard of.
+///
+/// With no recent state cached the header is not judged, as any other is not.
+fn off_the_finalized_chain(store: &Store, signed_header: &SignedBeaconBlockHeader) -> Outcome {
+    match recent_signature(store, signed_header) {
+        RecentSignature::Verified => Outcome::Reject(RejectReason::FinalizedNotAncestor),
+        RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
+        RecentSignature::UnknownProposer => Outcome::Reject(RejectReason::UnknownProposer),
+        RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
+    }
+}
+
 /// Whether the block at `parent_root` sits at or below the finalized epoch's
 /// start slot and is not the finalized block: no descendant of it that skips
 /// the finalized block is one this node will import, whatever signed it.
 ///
 /// Costs a few point reads: the walk behind [`finalized_ancestry`] ends at its
 /// first block for a parent this low, so a header can be asked this before
-/// anything about it is checked. A parent above that slot, not stored, or
+/// its parent's state is read. A parent above that slot, not stored, or
 /// whose place cannot be told answers `false`, and is judged in full.
 fn is_settled_off_the_finalized_chain(store: &Store, parent_root: Root) -> bool {
     let finalized = store.beacon_finalized_checkpoint();
@@ -936,8 +959,10 @@ enum RecentSignature {
     Verified,
     /// Not signed with it: forged.
     Forged,
-    /// No cached state holds the validator the header names, or no state is
-    /// cached to look it up in.
+    /// The recent state does not hold the validator the header names: newer
+    /// than that state, or made up.
+    UnknownProposer,
+    /// No state is cached to look the validator up in.
     Unjudged,
 }
 
@@ -950,7 +975,8 @@ enum RecentSignature {
 /// whether this proposer is the *expected* one for the slot. So a validator's
 /// signature over any header of its own passes; signing two for one slot is
 /// a proposer slashing. A proposer newer than the state is
-/// [`RecentSignature::Unjudged`], not forged: the state cannot answer for it.
+/// [`RecentSignature::UnknownProposer`], not forged: the state cannot answer for
+/// it.
 ///
 /// Read only through [`Store::cached_state`], as the gossip rules read states
 /// (see [`stateful_checks`]). The finalized checkpoint's state stands in when
@@ -974,7 +1000,7 @@ fn recent_signature(store: &Store, signed_header: &SignedBeaconBlockHeader) -> R
         Ok(()) => RecentSignature::Verified,
         Err(Outcome::Reject(RejectReason::BadSignature)) => RecentSignature::Forged,
         // `UnknownProposer`, the only other error it reports.
-        Err(_) => RecentSignature::Unjudged,
+        Err(_) => RecentSignature::UnknownProposer,
     }
 }
 
@@ -2355,11 +2381,13 @@ mod tests {
         batch.put_batch(Table::States, corrupt).expect("put state");
         batch.commit().expect("commit");
         let slot = compute_start_slot_at_epoch(FINALIZED_EPOCH) + 5;
+        let config = store.config();
+        let recent = fulu_parent(3);
+        let head = store.head().expect("a head");
+        store.cache_state(CacheKey::BlockState(head), Arc::new(recent.clone()));
         let judged = |parent_root| {
-            let mut card = sidecar(slot, 1, 0);
-            card.signed_block_header.message.parent_root = parent_root;
-            let header = card.signed_block_header;
-            judge_header(&store, &header, true)
+            let header = signed_child(&recent, parent_root, slot, 1, 1, &config);
+            judge_header(&store, &header.signed_block_header, true)
         };
 
         for parent_root in [Root::ZERO, fork_base] {
@@ -2379,6 +2407,46 @@ mod tests {
                 "{parent_root:?} is judged in full"
             );
         }
+    }
+
+    /// Only a header its proposer signed is refused for finality alone, which
+    /// the p2p layer holds against nobody. One made up on an old parent is
+    /// refused for what it is, whichever validator it names.
+    #[test]
+    fn a_header_made_up_on_a_parent_below_finality_is_not_excused_by_it() {
+        let PastAFork {
+            store, fork_base, ..
+        } = store_finalized_past_a_fork();
+        let config = store.config();
+        let slot = compute_start_slot_at_epoch(FINALIZED_EPOCH) + 5;
+        let recent = fulu_parent(3);
+        let judged = |card: &DataColumnSidecar| {
+            judge_header(&store, &card.signed_block_header, true)
+                .unwrap_or_else(|_| panic!("judged"))
+        };
+        let refused = |reason| Err(ChainVerdict::Drop(Outcome::Reject(reason)));
+        let good = signed_child(&recent, fork_base, slot, 1, 1, &config);
+
+        // No state to check it by: not judged, whoever signed it.
+        assert_eq!(
+            judged(&good),
+            Err(ChainVerdict::Drop(Outcome::Ignore(
+                IgnoreReason::SignatureUnverified
+            )))
+        );
+
+        let head = store.head().expect("a head");
+        store.cache_state(CacheKey::BlockState(head), Arc::new(recent.clone()));
+        assert_eq!(judged(&good), refused(RejectReason::FinalizedNotAncestor));
+
+        let mut unsigned = good.clone();
+        unsigned.signed_block_header.signature = Default::default();
+        assert_eq!(judged(&unsigned), refused(RejectReason::BadSignature));
+        let another = signed_child(&recent, fork_base, slot, 1, 2, &config);
+        assert_eq!(judged(&another), refused(RejectReason::BadSignature));
+        let mut nobody = good;
+        nobody.signed_block_header.message.proposer_index = ValidatorIndex::MAX;
+        assert_eq!(judged(&nobody), refused(RejectReason::UnknownProposer));
     }
 
     /// Past the parent's lookahead the parent has to be advanced to name the

@@ -1,0 +1,16 @@
+# Planted bug: a column whose header names no validator is excused for its old parent
+# Invariant: PEER-009
+# Expect: beacon::gossip::column::tests::a_header_made_up_on_a_parent_below_finality_is_not_excused_by_it
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+index 75e889117..e3c0a08d7 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -604,7 +604,7 @@ fn off_the_finalized_chain(store: &Store, signed_header: &SignedBeaconBlockHeade
+     match recent_signature(store, signed_header) {
+         RecentSignature::Verified => Outcome::Reject(RejectReason::FinalizedNotAncestor),
+         RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
+-        RecentSignature::UnknownProposer => Outcome::Reject(RejectReason::UnknownProposer),
++        RecentSignature::UnknownProposer => Outcome::Reject(RejectReason::FinalizedNotAncestor),
+         RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
+     }
+ }

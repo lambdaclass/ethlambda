@@ -10093,6 +10093,104 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same with columns that go through the chain checks: one naming a
+    /// parent from before finality, off the finalized chain, costs its sender
+    /// nothing if its proposer signed it, and one made up on that parent is
+    /// held against its sender, whichever validator it names.
+    #[tokio::test]
+    async fn a_column_made_up_on_an_old_parent_is_held_against_its_sender() {
+        use crate::beacon::column_checks::tests::RecordingChain;
+        use ethlambda_state_transition::beacon::constants::DOMAIN_BEACON_PROPOSER;
+        use ethlambda_state_transition::beacon::helpers::misc::{
+            compute_domain, compute_signing_root,
+        };
+        use ethlambda_state_transition::beacon::helpers::test_state::{
+            sign_for, with_signing_validators_at,
+        };
+
+        const PROPOSER: u64 = 7;
+        const FINALIZED: u64 = 32;
+        let mut state = with_signing_validators_at(ForkName::Fulu, 16);
+        state.apply_pending_mutations();
+        let state = Arc::new(state);
+        for (what, proposer, signer, held) in [
+            ("signed", PROPOSER, Some(PROPOSER), false),
+            ("unsigned", PROPOSER, None, true),
+            ("signed by another", PROPOSER, Some(PROPOSER + 1), true),
+            ("naming no validator", u64::MAX, Some(PROPOSER), true),
+        ] {
+            for by_root in [false, true] {
+                let what = format!("{what}, by root: {by_root}");
+                let peer = PeerId::random();
+                let config = Config::mainnet();
+                let mut server =
+                    crate::test_support::unconnected_beacon_server(config.clone(), FINALIZED).await;
+                server
+                    .connected_peers
+                    .insert(peer, ConnectionDirection::Inbound);
+                server.peer_custody.insert(peer, vec![1]);
+                let (sender, mut forwarded) = tokio::sync::mpsc::unbounded_channel();
+                server.blockchain = Some(Arc::new(RecordingChain(sender)));
+                let head = server.store.head().expect("a head");
+                server
+                    .store
+                    .cache_state(ethlambda_storage::CacheKey::BlockState(head), state.clone());
+                // Not the finalized block, and from before it.
+                let old = fulu_block_at(5);
+                let old_root = old.message_hash_tree_root();
+                server
+                    .store
+                    .insert_signed_block(old_root, old)
+                    .expect("insert");
+
+                let mut sidecar = crate::test_support::valid_shaped_sidecar(FINALIZED + 8, 1);
+                let header = &mut sidecar.signed_block_header;
+                header.message.parent_root = old_root;
+                header.message.proposer_index = proposer;
+                if let Some(signer) = signer {
+                    let epoch =
+                        header.message.slot / ethlambda_types::beacon::preset::slots_per_epoch();
+                    let version = config.fork_version(config.fork_at_epoch(epoch));
+                    let validators = state.genesis_validators_root();
+                    let domain = compute_domain(DOMAIN_BEACON_PROPOSER, version, validators);
+                    let message = compute_signing_root(header.message.hash_tree_root(), domain);
+                    header.signature = sign_for(signer as usize, message);
+                }
+                let sidecar = DataColumnSidecar::Fulu(sidecar);
+                let root = sidecar.block_root();
+
+                if by_root {
+                    let lookup = column_lookup(vec![1], &[(1, peer)]);
+                    server.pending_column_requests.insert(root, lookup);
+                    let (_, reports) =
+                        taken(&mut server, peer, &[ask(root, &[1])], vec![sidecar]).await;
+                    assert_eq!(reports.len(), 1, "{what}");
+                    for report in &reports {
+                        report_column_request(&mut server, report);
+                    }
+                } else {
+                    let (reports, mut reported) = tokio::sync::mpsc::unbounded_channel();
+                    let asked = RangeAsked {
+                        peer,
+                        stay: None,
+                        start_slot: FINALIZED,
+                        end_slot: FINALIZED + 10,
+                        columns: &[1],
+                    };
+                    take_column_range_answer(&server, asked, vec![sidecar], move |verdicts| {
+                        let _ = reports.send(verdicts);
+                    });
+                    let verdicts = reported.recv().await.expect("checked");
+                    assert!(verdicts[0].1.is_rejected(), "{what}: {verdicts:?}");
+                    settle_range_columns(&mut server, peer, None, &verdicts);
+                }
+                assert_eq!(server.bad_column_peers.contains_key(&peer), held, "{what}");
+                assert_eq!(could_be_asked(&mut server, peer, 1), !held, "{what}");
+                assert!(forwarded.try_recv().is_err(), "{what}: none is kept");
+            }
+        }
+    }
+
     /// A combined answer is refused whole, whichever block the fault is
     /// about: none of it is checked, not even what it had for a block it
     /// answered as asked, and every block the request named writes its sender

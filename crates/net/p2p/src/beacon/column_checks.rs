@@ -261,9 +261,11 @@ impl ColumnVerdict {
 
     /// Whether the checks refused the sidecar for what it is, which no honest
     /// peer serves: every refusal but [`RejectReason::FinalizedNotAncestor`].
-    /// That one is about the chain this node finalized. The column may be a
-    /// valid one of a branch its sender still follows, and is refused before
-    /// its signature and proofs are looked at.
+    /// That one is about the chain this node finalized: the column may be a
+    /// valid one of a branch its sender still follows. The checks give it only
+    /// to a fulu header whose signature they verified, so nobody can claim it
+    /// with a header made up, and never to a gloas sidecar, which is judged
+    /// against a block this node has imported and carries no signature.
     pub(crate) fn is_forged(&self) -> bool {
         self.is_rejected()
             && *self != Self::Dropped(Outcome::Reject(RejectReason::FinalizedNotAncestor))

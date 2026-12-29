@@ -1705,7 +1705,12 @@ node its proof checks. Only a refusal of the column itself counts
 reasons are this node's, nor one of a branch that conflicts with this node's
 finalized checkpoint (`FinalizedNotAncestor`): it may be valid, and its sender on
 the other branch. That refusal still ends the peer's part in the block's lookup,
-and is still a `REJECT` on gossip, as the specification has it.
+and is still a `REJECT` on gossip, as the specification has it. A header gets it
+only once its signature verifies. A parent from before finality is refused before
+its state is read, so there the signature is checked against a recent cached state
+(`column::off_the_finalized_chain`): a header not signed by the proposer it names
+is a `BadSignature`, one naming no validator an `UnknownProposer`, and both are held
+against the sender. With no recent state cached the column is ignored.
 Reconnecting does not clear it, and the `metadata/3` answer such a peer then
 gives sets off no `ask_new_custodian`: the lookup would go to the other peers
 again. A column parked for its block and refused only

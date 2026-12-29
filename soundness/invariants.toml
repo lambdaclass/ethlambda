@@ -4015,26 +4015,41 @@ custodian, as a peer of unknown custody or beyond its custody, and across a
 reconnect. Nor does what it says it keeps set off a lookup from the other
 peers. A column ignored, parked or never judged is held against nobody, and nor is
 one refused only because its branch conflicts with this node's finalized
-checkpoint: it may be a valid one that its sender follows.
+checkpoint: it may be a valid one that its sender follows. That reason is given
+only to a header whose proposer signed it, checked against a recent state without
+reading the parent's. One made up on an old parent, unsigned, signed by another or
+naming no validator, is refused for that and held against its sender. A gloas
+column carries no signature and is never refused for finality.
 """
 covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
     "crates/net/p2p/src/beacon/column_checks.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 5
+min_executed = 7
 planted_patches = [
     "peer-009-by-range-refusal-forgotten.patch",
     "peer-009-by-root-refusal-forgotten.patch",
     "peer-009-excluded-peer-sets-off-a-lookup.patch",
     "peer-009-finality-disagreement-punished.patch",
     "peer-009-ignored-columns-punished.patch",
+    "peer-009-made-up-header-excused-by-finality.patch",
     "peer-009-unknown-custody-still-asked.patch",
+    "peer-009-unknown-proposer-excused-by-finality.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::column::tests::a_header_made_up_on_a_parent_below_finality_is_not_excused_by_it",
 ]
 
 [[invariant.tests]]
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "req_resp::handlers::tests::a_column_made_up_on_an_old_parent_is_held_against_its_sender",
     "req_resp::handlers::tests::a_finality_disagreement_is_not_held_against_a_columns_sender",
     "req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect",
     "req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again",
