@@ -50,6 +50,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::Deref,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -57,7 +58,7 @@ use std::{
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -1950,6 +1951,10 @@ struct EnvelopeQuery {
 /// node's own execution client's (see the check).
 /// `broadcast_validation` adds the consensus checks, and the equivocation
 /// check after them (see [`EnvelopeValidation`]).
+///
+/// The body is read only once it holds an `envelope_bodies` permit, a `503`
+/// with it unread when none comes free in time, and holds it until it is
+/// decoded.
 // An axum handler takes each extractor as an argument.
 #[allow(clippy::too_many_arguments)]
 async fn post_envelope(
@@ -1960,18 +1965,26 @@ async fn post_envelope(
     admission: Option<Extension<RpcAdmission>>,
     Query(query): Query<EnvelopeQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let validation = match EnvelopeValidation::parse(query.broadcast_validation.as_deref()) {
         Ok(validation) => validation,
         Err(err) => return err.into_response(),
+    };
+    if let Err(err) = envelope_body_form(&headers) {
+        return err.into_response();
+    }
+    let admission = RpcAdmission::of(admission);
+    let body = match admission.envelope_bodies.read_body(request).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
     };
     post_envelope_emitting(
         &store,
         &p2p,
         &cache,
         events.as_deref(),
-        &RpcAdmission::of(admission),
+        &admission,
         &headers,
         body,
         BLOCK_WAIT,
@@ -2004,6 +2017,29 @@ async fn post_envelope_waiting(
     .await
 }
 
+/// How an envelope's body is encoded, and whether its blobs came with it, or
+/// why its headers are refused.
+fn envelope_body_form(headers: &HeaderMap) -> Result<(BodyEncoding, bool), ApiError> {
+    if consensus_version(headers) != Some(ForkName::Gloas) {
+        return Err(ApiError::BadRequest("Eth-Consensus-Version must be gloas"));
+    }
+    let encoding = BodyEncoding::from_headers(headers)?;
+    let blob_data_included = match headers
+        .get("eth-blob-data-included")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "Eth-Blob-Data-Included must be true or false",
+            ));
+        }
+    };
+    Ok((encoding, blob_data_included))
+}
+
+/// [`post_envelope`] once its body is read, dropping it once it is decoded.
 #[allow(clippy::too_many_arguments)]
 async fn post_envelope_emitting(
     store: &Store,
@@ -2012,27 +2048,13 @@ async fn post_envelope_emitting(
     events: Option<&EventBus>,
     admission: &RpcAdmission,
     headers: &HeaderMap,
-    body: Bytes,
+    body: impl Deref<Target = [u8]> + Send + 'static,
     block_wait: Duration,
     validation: EnvelopeValidation,
 ) -> Response {
-    if consensus_version(headers) != Some(ForkName::Gloas) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas").into_response();
-    }
-    let encoding = match BodyEncoding::from_headers(headers) {
-        Ok(encoding) => encoding,
+    let (encoding, blob_data_included) = match envelope_body_form(headers) {
+        Ok(form) => form,
         Err(err) => return err.into_response(),
-    };
-    let blob_data_included = match headers
-        .get("eth-blob-data-included")
-        .and_then(|value| value.to_str().ok())
-    {
-        Some("true") => true,
-        Some("false") => false,
-        _ => {
-            return ApiError::BadRequest("Eth-Blob-Data-Included must be true or false")
-                .into_response();
-        }
     };
     // Held until the answer: the decoded envelope, its blobs and an event
     // subscription wait here for the block with no publish permit, so this is
@@ -4540,6 +4562,50 @@ mod tests {
         let read = submit(b"not an envelope".to_vec(), Duration::ZERO).await;
         assert_eq!(read, StatusCode::BAD_REQUEST);
         assert_eq!(admission.envelope_publishes.available(), 1);
+    }
+
+    /// With every body permit taken and no room to wait, an envelope is a `503`
+    /// with its body never read, and one refused for its headers takes no permit.
+    /// Blocks taking all of theirs hold back no envelope.
+    #[tokio::test]
+    async fn an_envelope_past_the_body_gate_is_refused_with_its_body_unread() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+
+        let (store, _anchor) = beacon_store_with_config(state_to_build_on(), config());
+        let admission = RpcAdmission {
+            block_bodies: Gate::new("block bodies", 1, 0, Duration::ZERO),
+            envelope_bodies: Gate::new("envelope bodies", 1, 0, Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let network: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(network))
+            .layer(Extension(admission.clone()));
+        let post = |included: Option<&str>, body: Body| {
+            let (headers, _) = envelope_request(included, Vec::new());
+            let mut request = Request::post("/eth/v1/beacon/execution_payload_envelopes")
+                .body(body)
+                .unwrap();
+            *request.headers_mut() = headers;
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let _blocks = admission.block_bodies.try_enter().unwrap();
+
+        let held = admission.envelope_bodies.try_enter().unwrap();
+        let unread = crate::test_utils::unreadable_body;
+        assert_eq!(
+            post(Some("false"), unread()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(post(None, unread()).await, StatusCode::BAD_REQUEST);
+
+        // The control: read once a permit is free, which it gives back.
+        drop(held);
+        let read = post(Some("false"), Body::from("not an envelope")).await;
+        assert_eq!(read, StatusCode::BAD_REQUEST);
+        assert_eq!(admission.envelope_bodies.available(), 1);
     }
 
     #[tokio::test]

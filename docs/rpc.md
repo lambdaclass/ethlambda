@@ -1925,6 +1925,8 @@ both full at once can use every core:
 | Blocking jobs: registry scans, large encodings, block and blob reads | half the cores, rounded up, 1 to 6 |
 | Validator duties (proposer v1 and v2, attester, sync committee, `liveness`, `aggregate_attestation`, `sync_committee_contribution`) | half the cores, rounded up, 1 to 6 |
 | Block production (`produceBlockV3`/`V4`) and the execution payload envelope `GET` (`proposal_jobs`) | 2 |
+| Block and blinded block bodies, taken before the body is read and held until it is decoded | 4 |
+| Execution payload envelope bodies, likewise | 4 |
 | Block, blinded block and execution payload envelope publishes | 2 |
 | Execution payload envelope publishes in progress, the wait for the block included | 8 |
 | Builder registrations (`register_validator`), taken before the body is read | 2 |
@@ -1942,8 +1944,12 @@ nor answer it `503`; the publish gate has the same queue and deadline, so a
 flood of publishes is still refused. An envelope waiting for its block gives its
 publish permit back meanwhile, for up to 4 s, still holding the envelope, its
 blobs and an event subscription, so its whole publish also takes one of 8 places
-of its own. A builder registration takes its permit before its body is read, and
-the body then has 10 s to arrive. Validator duty and pool submissions
+of its own. A published body may be 64 MiB, so it is not read until it holds a
+permit: a request that gets none is a `503` with its body unread, after the checks
+of its query and headers. The permit is not a publish one, which a slow sender
+would hold while its body arrives, and blocks and envelopes have separate gates, so
+slow or waiting envelopes keep no block out. A builder registration takes its
+permit before its body is read too, and each such body then has 10 s to arrive. Validator duty and pool submissions
 (attestation batches, aggregates, payload attestations, operations and
 execution payload bids) run their checks, signatures included, under a
 submission gate of their own, so heavy reads saturating the job gate cannot

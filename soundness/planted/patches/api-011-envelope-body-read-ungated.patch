@@ -1,0 +1,16 @@
+# Planted bug: a published envelope's body is read whatever the number in memory
+# Invariant: API-011
+# Expect: beacon::gloas_proposal::tests::an_envelope_past_the_body_gate_is_refused_with_its_body_unread
+diff --git a/crates/net/rpc/src/beacon/gloas_proposal.rs b/crates/net/rpc/src/beacon/gloas_proposal.rs
+index 7bf5d507e..39dd0673d 100644
+--- a/crates/net/rpc/src/beacon/gloas_proposal.rs
++++ b/crates/net/rpc/src/beacon/gloas_proposal.rs
+@@ -1975,7 +1975,7 @@ async fn post_envelope(
+         return err.into_response();
+     }
+     let admission = RpcAdmission::of(admission);
+-    let body = match admission.envelope_bodies.read_body(request).await {
++    let body = match RpcAdmission::default().envelope_bodies.read_body(request).await {
+         Ok(body) => body,
+         Err(refusal) => return refusal,
+     };

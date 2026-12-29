@@ -20,8 +20,7 @@
 
 use axum::{
     Extension, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -85,7 +84,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
-use crate::beacon::admission::RpcAdmission;
+use crate::beacon::admission::{AdmittedBody, RpcAdmission};
 use crate::beacon::bid_selection::wei_u128;
 use crate::beacon::blinded_blocks::{self, ProposalClaim, PublishedProposals, finalized_slot};
 use crate::beacon::builder_client::VersionedBid;
@@ -175,6 +174,8 @@ pub(crate) fn routes() -> Router<Store> {
 /// the block to the chain actor to import. The
 /// full import runs there.
 ///
+/// The body is read only once it holds a `block_bodies` permit, a `503` with
+/// it unread when none comes free in time, and holds it until it is decoded.
 /// Admitted through the API's publish gate (`publish_jobs`, apart from the
 /// job gate reads and pool submissions share, so they cannot hold a proposal
 /// back) before anything expensive: the body is decoded, the parent's state
@@ -187,7 +188,7 @@ async fn post_block(
     admission: Option<Extension<RpcAdmission>>,
     query: Result<Query<BroadcastQuery>, QueryRejection>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let Ok(Query(query)) = query else {
         return ApiError::BadRequest("invalid query").into_response();
@@ -208,6 +209,10 @@ async fn post_block(
         Err(err) => return err.into_response(),
     };
     let admission = RpcAdmission::of(admission);
+    let body = match admission.block_bodies.read_body(request).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
     if fork == Some(ForkName::Gloas) {
         return post_gloas_block(
             &store, &p2p, &published, &admission, encoding, body, validation,
@@ -217,7 +222,7 @@ async fn post_block(
     let checking = store.clone();
     let checked = admission
         .publish_jobs
-        .run_blocking(move || check_fulu_block(&checking, encoding, &body, validation))
+        .run_blocking(move || check_fulu_block(&checking, encoding, body, validation))
         .await;
     let (signed_block, sidecars) = match checked {
         Ok(Ok((signed_block, sidecars, elapsed))) => {
@@ -258,7 +263,7 @@ async fn post_block(
 fn check_fulu_block(
     store: &Store,
     encoding: BodyEncoding,
-    body: &[u8],
+    body: AdmittedBody,
     validation: BroadcastValidation,
 ) -> Result<
     (
@@ -268,11 +273,13 @@ fn check_fulu_block(
     ),
     ApiError,
 > {
-    let contents = encoding
-        .decode::<FuluSignedBlockContents>(body)
-        .ok_or(ApiError::BadRequest(
-            "the body is not fulu SignedBlockContents",
-        ))?;
+    let contents =
+        encoding
+            .decode::<FuluSignedBlockContents>(&body)
+            .ok_or(ApiError::BadRequest(
+                "the body is not fulu SignedBlockContents",
+            ))?;
+    drop(body);
     // Before the parent's state is advanced: a fulu body at a gloas slot would
     // run `upgrade_to_gloas` only to be refused afterwards.
     let config = store.config();
@@ -431,13 +438,13 @@ async fn post_gloas_block(
     published: &PublishedProposals,
     admission: &RpcAdmission,
     encoding: BodyEncoding,
-    body: Bytes,
+    body: AdmittedBody,
     validation: BroadcastValidation,
 ) -> Response {
     let checking = store.clone();
     let checked = admission
         .publish_jobs
-        .run_blocking(move || check_gloas_block(&checking, encoding, &body, validation))
+        .run_blocking(move || check_gloas_block(&checking, encoding, body, validation))
         .await;
     let block = match checked {
         Ok(Ok(block)) => block,
@@ -468,14 +475,15 @@ async fn post_gloas_block(
 fn check_gloas_block(
     store: &Store,
     encoding: BodyEncoding,
-    body: &[u8],
+    body: AdmittedBody,
     validation: BroadcastValidation,
 ) -> Result<containers::SignedBeaconBlock, ApiError> {
     let signed = encoding
-        .decode::<containers::gloas::SignedBeaconBlock>(body)
+        .decode::<containers::gloas::SignedBeaconBlock>(&body)
         .ok_or(ApiError::BadRequest(
             "the body is not a gloas SignedBeaconBlock",
         ))?;
+    drop(body);
     let block = containers::SignedBeaconBlock::Gloas(signed);
     let config = store.config();
     require_gloas_slot(
@@ -3930,6 +3938,51 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
         assert_eq!(json["message"], blinded_blocks::NOT_202);
         assert_eq!(world.relay.blinded_blocks(), [block]);
+    }
+
+    /// With every body permit taken and no room to wait, a block, blinded or
+    /// not, is a `503` with its body never read, and one refused for its headers
+    /// takes no permit. Envelopes taking all of theirs hold back no block.
+    #[tokio::test]
+    async fn a_block_past_the_body_gate_is_refused_with_its_body_unread() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+
+        let world = builder_world(true, SyncStatus::Synced).await;
+        let admission = RpcAdmission {
+            block_bodies: Gate::new("block bodies", 1, 0, Duration::ZERO),
+            envelope_bodies: Gate::new("envelope bodies", 1, 0, Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let app = publish_app(&world).layer(Extension(admission.clone()));
+        let request = |route: &str, fork: &str, body: Body| {
+            Request::post(route)
+                .header("content-type", "application/octet-stream")
+                .header("eth-consensus-version", fork)
+                .body(body)
+                .unwrap()
+        };
+        let _envelopes = admission.envelope_bodies.try_enter().unwrap();
+
+        for (route, fork) in [
+            ("/eth/v2/beacon/blocks", "fulu"),
+            ("/eth/v2/beacon/blocks", "gloas"),
+            ("/eth/v2/beacon/blinded_blocks", "fulu"),
+        ] {
+            let held = admission.block_bodies.try_enter().unwrap();
+            let unread = crate::test_utils::unreadable_body();
+            let (status, _) = respond(app.clone(), request(route, fork, unread)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route} {fork}");
+            let unread = crate::test_utils::unreadable_body();
+            let (status, _) = respond(app.clone(), request(route, "deneb", unread)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {fork}");
+
+            // The control: read once a permit is free, which it gives back.
+            drop(held);
+            let body = Body::from("not a block");
+            let (status, _) = respond(app.clone(), request(route, fork, body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {fork}");
+            assert_eq!(admission.block_bodies.available(), 1, "{route} {fork}");
+        }
     }
 
     /// The blinded route takes the publish limit, not axum's 2 MiB default.

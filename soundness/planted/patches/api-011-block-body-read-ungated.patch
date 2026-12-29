@@ -1,0 +1,16 @@
+# Planted bug: a published block's body is read whatever the number in memory
+# Invariant: API-011
+# Expect: beacon::proposal::tests::a_block_past_the_body_gate_is_refused_with_its_body_unread
+diff --git a/crates/net/rpc/src/beacon/proposal.rs b/crates/net/rpc/src/beacon/proposal.rs
+index 88cfe87fc..4e82a3c91 100644
+--- a/crates/net/rpc/src/beacon/proposal.rs
++++ b/crates/net/rpc/src/beacon/proposal.rs
+@@ -209,7 +209,7 @@ async fn post_block(
+         Err(err) => return err.into_response(),
+     };
+     let admission = RpcAdmission::of(admission);
+-    let body = match admission.block_bodies.read_body(request).await {
++    let body = match RpcAdmission::default().block_bodies.read_body(request).await {
+         Ok(body) => body,
+         Err(refusal) => return refusal,
+     };

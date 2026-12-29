@@ -1,0 +1,20 @@
+# Planted bug: a publish's body gives its permit back once read, and waits for its decode with none
+# Invariant: API-011
+# Expect: beacon::admission::tests::a_read_body_holds_its_permit_until_it_is_dropped
+diff --git a/crates/net/rpc/src/beacon/admission.rs b/crates/net/rpc/src/beacon/admission.rs
+index 4b2bae85b..407da5a39 100644
+--- a/crates/net/rpc/src/beacon/admission.rs
++++ b/crates/net/rpc/src/beacon/admission.rs
+@@ -216,9 +216,11 @@ impl Gate {
+     pub(crate) async fn read_body(&self, request: Request) -> Result<AdmittedBody, Response> {
+         let permit = self.enter().await.map_err(IntoResponse::into_response)?;
+         let bytes = read_admitted_body(request).await?;
++        drop(permit);
++        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned();
+         Ok(AdmittedBody {
+             bytes,
+-            _permit: permit,
++            _permit: permit.expect("a semaphore of its own"),
+         })
+     }
+ 

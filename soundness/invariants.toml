@@ -3472,7 +3472,9 @@ An execution payload envelope publish holds one of a few places from before its
 decode to its answer, the wait for its block included, so the envelopes, blobs
 and event subscriptions waiting are bounded. A builder registration takes its
 permit before its body is read, and is a 503 with the body unread once the queue
-is full. Proposer preferences are decoded and checked under a submission permit.
+is full. So does a published block, blinded block or envelope, whose permit stays
+with the body until it is decoded; blocks and envelopes have a gate each, apart
+from the ones their checks run under, so envelopes sent slowly keep no block out. Proposer preferences are decoded and checked under a submission permit.
 The gloas payment queues, the builder registry, the operation pool's lists and a
 block's envelope are encoded and held under the medium-response gate until sent.
 A peer id longer than any there can be is refused before its quadratic decode,
@@ -3481,19 +3483,26 @@ at a time until its bytes are sent, and a failure names no cause.
 """
 covers = [
     "crates/net/rpc/src/beacon/admission.rs",
+    "crates/net/rpc/src/beacon/blinded_blocks.rs",
     "crates/net/rpc/src/beacon/builders.rs",
     "crates/net/rpc/src/beacon/envelopes.rs",
     "crates/net/rpc/src/beacon/gloas_proposal.rs",
     "crates/net/rpc/src/beacon/gloas_states.rs",
     "crates/net/rpc/src/beacon/node.rs",
     "crates/net/rpc/src/beacon/operations.rs",
+    "crates/net/rpc/src/beacon/proposal.rs",
     "crates/net/rpc/src/beacon/proposer_preferences.rs",
     "crates/net/rpc/src/beacon/registrations.rs",
     "crates/net/rpc/src/heap_profiling.rs",
     "crates/net/rpc/src/lib.rs",
 ]
-min_executed = 10
+min_executed = 13
 planted_patches = [
+    "api-011-blinded-block-body-read-ungated.patch",
+    "api-011-block-body-read-ungated.patch",
+    "api-011-body-permit-freed-once-read.patch",
+    "api-011-envelope-bodies-share-the-block-gate.patch",
+    "api-011-envelope-body-read-ungated.patch",
     "api-011-envelope-waits-unbounded.patch",
     "api-011-registration-body-read-before-its-permit.patch",
     "api-011-preferences-under-the-read-gate.patch",
@@ -3508,7 +3517,10 @@ planted_patches = [
 crate = "ethlambda-rpc"
 target = "lib"
 names = [
+    "beacon::admission::tests::a_read_body_holds_its_permit_until_it_is_dropped",
+    "beacon::gloas_proposal::tests::an_envelope_past_the_body_gate_is_refused_with_its_body_unread",
     "beacon::gloas_proposal::tests::envelopes_waiting_for_their_blocks_are_bounded",
+    "beacon::proposal::tests::a_block_past_the_body_gate_is_refused_with_its_body_unread",
     "beacon::registrations::tests::a_request_past_the_queue_is_refused_with_its_body_unread",
     "beacon::registrations::tests::a_walk_beyond_the_bound_waits_for_a_permit",
     "beacon::proposer_preferences::tests::preferences_are_admitted_through_the_submission_gate",

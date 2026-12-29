@@ -601,6 +601,15 @@ pub(crate) mod test_utils {
         primitives::{H256, HashTreeRoot as _},
         state::{JustificationValidators, JustifiedSlots, State, StateConfig},
     };
+
+    /// A request body that is never to be asked for: polling it panics.
+    pub(crate) fn unreadable_body() -> axum::body::Body {
+        axum::body::Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("a body refused unread was read")
+            },
+        ))
+    }
     use libssz::SszEncode;
 
     /// Build the API router the way tests do, with placeholder client version
