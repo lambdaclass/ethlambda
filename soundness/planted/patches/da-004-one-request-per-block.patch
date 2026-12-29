@@ -2,10 +2,10 @@
 # Invariant: DA-004
 # Expect: tests::held_roots_re_asked_together_cost_each_peer_one_request
 diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
-index 6489b5b9..65b38a22 100644
+index 6b354e365..10a19134f 100644
 --- a/crates/net/p2p/src/lib.rs
 +++ b/crates/net/p2p/src/lib.rs
-@@ -3292,12 +3292,12 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
+@@ -3431,16 +3431,16 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
              None => missing.push((block_root, columns)),
          }
      }
@@ -14,6 +14,10 @@ index 6489b5b9..65b38a22 100644
 +        let mut batch = ColumnBatch::default();
          server.unasked_columns.remove(&block_root);
          queue_missing_columns(server, block_root, columns, &mut batch);
+         // Asked for again, so a wait that starts now starts anew.
+         if let Some(pending) = server.pending_column_requests.get_mut(&block_root) {
+             pending.unasked_since = None;
+         }
 +        send_column_batch(server, batch).await;
      }
 -    send_column_batch(server, batch).await;

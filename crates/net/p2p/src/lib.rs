@@ -537,6 +537,10 @@ pub(crate) struct PendingColumnRequest {
     /// The block's slot, the other half of the store's column key, read once
     /// when a retry first checks the store.
     pub(crate) slot: Option<u64>,
+    /// Since when its columns had been waiting for a peer that keeps them, for
+    /// a lookup that such a peer set off ([`ask_new_custodian`]) and the chain
+    /// actor has not asked for since. What it ends without waits on from there.
+    pub(crate) unasked_since: Option<Instant>,
 }
 
 impl PendingColumnRequest {
@@ -552,6 +556,7 @@ impl PendingColumnRequest {
             retry_due: false,
             last_asked: Instant::now(),
             slot: None,
+            unasked_since: None,
         }
     }
 
@@ -3430,6 +3435,10 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
     for (block_root, columns) in missing {
         server.unasked_columns.remove(&block_root);
         queue_missing_columns(server, block_root, columns, &mut batch);
+        // Asked for again, so a wait that starts now starts anew.
+        if let Some(pending) = server.pending_column_requests.get_mut(&block_root) {
+            pending.unasked_since = None;
+        }
     }
     send_column_batch(server, batch).await;
 }
@@ -3493,7 +3502,7 @@ fn queue_missing_columns(
         server.pending_column_requests.remove(&block_root);
     }
     if !queue_column_lookup(server, block_root, columns.clone(), batch) {
-        remember_unasked_columns(server, block_root, columns);
+        remember_unasked_columns(server, block_root, columns, Instant::now());
     }
 }
 
@@ -3501,20 +3510,25 @@ fn queue_missing_columns(
 /// which the chain actor asks again for a block it still holds.
 const UNASKED_COLUMNS_KEPT: Duration = Duration::from_secs(30);
 
-/// Keep `columns` of `block_root` for [`ask_new_custodian`], beside the ones
-/// already kept: an ask for some of a block's columns that reached nobody leaves
-/// the others waiting. An entry still counts from when it was first made, so
-/// asks that keep failing do not keep it past [`UNASKED_COLUMNS_KEPT`].
+/// Keep `columns` of `block_root`, waiting since `since`, for
+/// [`ask_new_custodian`], beside the ones already kept: an ask for some of a
+/// block's columns that reached nobody leaves the others waiting. An entry still
+/// counts from when it was first made, so asks that keep failing, whether or not
+/// a peer took them, do not keep it past [`UNASKED_COLUMNS_KEPT`].
 pub(crate) fn remember_unasked_columns(
     server: &mut P2PServer,
     block_root: H256,
     columns: Vec<u64>,
+    since: Instant,
 ) {
     let unasked = &mut server.unasked_columns;
     unasked.retain(|_, (since, _)| since.elapsed() < UNASKED_COLUMNS_KEPT);
+    if since.elapsed() >= UNASKED_COLUMNS_KEPT {
+        return;
+    }
     let (_, kept) = unasked
         .entry(block_root)
-        .or_insert_with(|| (Instant::now(), Vec::new()));
+        .or_insert_with(|| (since, Vec::new()));
     for column in columns {
         if !kept.contains(&column) {
             kept.push(column);
@@ -3531,14 +3545,14 @@ pub(crate) fn remember_unasked_columns(
 /// Each peer sets this off once per column it announces, and what is asked for
 /// is no longer unasked, so a peer cannot repeat a request by answering again.
 pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
-    let mut wanted: Vec<(H256, Vec<u64>)> = Vec::new();
+    let mut wanted: Vec<(H256, Instant, Vec<u64>)> = Vec::new();
     server.unasked_columns.retain(|root, (since, columns)| {
         let now_kept: Vec<u64> = columns
             .extract_if(.., |column| learned.contains(column))
             .collect();
         let fresh = since.elapsed() < UNASKED_COLUMNS_KEPT;
         if fresh && !now_kept.is_empty() {
-            wanted.push((*root, now_kept));
+            wanted.push((*root, *since, now_kept));
         }
         // Kept while the ask is made even with no column left in it: if the
         // ask reaches nobody, the columns go back in with their wait running
@@ -3560,7 +3574,7 @@ pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
     for root in open {
         queue_unasked_columns(server, root, &mut batch);
     }
-    for (root, mut columns) in wanted {
+    for (root, since, mut columns) in wanted {
         // Gossip may have delivered some since.
         if let Some(slot) = server.store.stored_block_slot(&root).ok().flatten()
             && let Ok(stored) = server.store.data_column_indices_for(slot, &root)
@@ -3568,7 +3582,11 @@ pub(crate) async fn ask_new_custodian(server: &mut P2PServer, learned: &[u64]) {
             columns.retain(|column| !stored.contains(column));
         }
         if !columns.is_empty() {
+            let running = server.pending_column_requests.contains_key(&root);
             queue_missing_columns(server, root, columns, &mut batch);
+            if !running && let Some(pending) = server.pending_column_requests.get_mut(&root) {
+                pending.unasked_since = Some(since);
+            }
         }
     }
     send_column_batch(server, batch).await;
@@ -8935,7 +8953,7 @@ mod tests {
             .checked_sub(UNASKED_COLUMNS_KEPT + Duration::from_secs(1))
             .expect("the clock is past the window");
         server.unasked_columns.insert(root, (old, vec![2]));
-        remember_unasked_columns(&mut server, root, vec![1, 1]);
+        remember_unasked_columns(&mut server, root, vec![1, 1], Instant::now());
         let (kept_since, kept) = &server.unasked_columns[&root];
         assert!(*kept_since > old);
         assert_eq!(*kept, vec![1]);
@@ -8957,6 +8975,51 @@ mod tests {
             ask_new_custodian(&mut server, &[1]).await;
             assert!(server.outbound_requests.is_empty(), "nobody is connected");
             assert_eq!(server.unasked_columns[&root], (since, vec![1]));
+        }
+    }
+
+    /// Nor does an ask that a peer took and failed: the lookup it set off ends
+    /// with nobody left to ask, and its columns wait on from where they were. A
+    /// wait that has run out by then is over, and one the chain actor asked for
+    /// again meanwhile starts anew.
+    #[tokio::test]
+    async fn an_ask_its_peer_failed_does_not_start_the_wait_over() {
+        let ago = |seconds: u64| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(seconds))
+                .expect("the clock is past it")
+        };
+        for (asked_again, run_out) in [(false, false), (true, false), (false, true)] {
+            let (mut server, holder, silent) = column_server().await;
+            server.connected_peers.remove(&silent);
+            let root = H256::repeat_byte(0x77);
+            let since = ago(1);
+            server.unasked_columns.insert(root, (since, vec![1]));
+            ask_new_custodian(&mut server, &[1]).await;
+            assert_eq!(column_requests(&server), vec![vec![(root, vec![1])]]);
+            assert!(server.unasked_columns.is_empty(), "asked");
+            if asked_again {
+                fetch_missing_columns(&mut server, root, vec![1]).await;
+            }
+
+            // Its request failed, and it is the only peer there is.
+            let pending = server.pending_column_requests.get_mut(&root).unwrap();
+            pending.failed_peers.insert(holder);
+            pending.asked.clear();
+            if run_out {
+                pending.unasked_since = Some(ago(UNASKED_COLUMNS_KEPT.as_secs()));
+            }
+            let mut batch = ColumnBatch::default();
+            queue_unasked_columns(&mut server, root, &mut batch);
+            send_column_batch(&mut server, batch).await;
+
+            assert!(server.pending_column_requests.is_empty());
+            let kept = server.unasked_columns.get(&root);
+            assert_eq!(kept.is_none(), run_out, "asked again: {asked_again}");
+            if let Some((kept_since, kept)) = kept {
+                assert_eq!(*kept, vec![1]);
+                assert_eq!(*kept_since == since, !asked_again);
+            }
         }
     }
 

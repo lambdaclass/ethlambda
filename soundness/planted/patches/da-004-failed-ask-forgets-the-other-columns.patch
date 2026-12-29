@@ -2,13 +2,13 @@
 # Invariant: DA-004
 # Expect: tests::a_failed_ask_for_one_column_keeps_the_others_waiting
 diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
-index 4a4d65a03..eaee5e89e 100644
+index d55a892c7..c697d3fea 100644
 --- a/crates/net/p2p/src/lib.rs
 +++ b/crates/net/p2p/src/lib.rs
-@@ -3381,6 +3381,7 @@ pub(crate) fn remember_unasked_columns(
+@@ -3529,6 +3529,7 @@ pub(crate) fn remember_unasked_columns(
      let (_, kept) = unasked
          .entry(block_root)
-         .or_insert_with(|| (Instant::now(), Vec::new()));
+         .or_insert_with(|| (since, Vec::new()));
 +    kept.clear();
      for column in columns {
          if !kept.contains(&column) {

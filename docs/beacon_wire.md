@@ -1695,7 +1695,9 @@ asked for at once (`ask_new_custodian`), so the wait is for a custodian and not
 for the next slot. A peer sets this off once per column it announces. An ask for
 some of a block's columns that reaches nobody puts them back beside the others
 (`remember_unasked_columns`), and the 30 s go on from where they were, also when
-it was for the last of them.
+it was for the last of them, and also when a peer took the ask and failed it
+(`PendingColumnRequest::unasked_since`). Only the chain actor asking again starts
+them anew.
 
 A peer whose answer, by root or by range, carried a column the chain checks
 refused is not asked for any column for 30 minutes (`BAD_COLUMN_COOLDOWN`), as a

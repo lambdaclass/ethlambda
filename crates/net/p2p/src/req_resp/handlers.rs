@@ -3646,6 +3646,7 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
     let Some(pending) = server.pending_column_requests.remove(&block_root) else {
         return;
     };
+    let since = pending.unasked_since.unwrap_or_else(Instant::now);
     match why {
         Retirement::Complete => {
             trace!(%block_root, "Every column of this data column lookup has arrived");
@@ -3666,7 +3667,7 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
                 "No connected peer is left to ask for these columns; leaving them to the next re-ask"
             );
             metrics::inc_data_column_fetch_failure("no_custodian");
-            crate::remember_unasked_columns(server, block_root, missing);
+            crate::remember_unasked_columns(server, block_root, missing, since);
         }
         // The old lookup cleared its written-off peers and asked them all
         // again; the next re-ask's fresh lookup does that now, a slot later.
@@ -3678,12 +3679,12 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
                 "Every connected peer failed this lookup; leaving its columns to the next re-ask"
             );
             metrics::inc_data_column_fetch_failure("peers_exhausted");
-            crate::remember_unasked_columns(server, block_root, missing);
+            crate::remember_unasked_columns(server, block_root, missing, since);
         }
         // Counted as `no_peers` where the send found nobody connected.
         Retirement::NoPeers => {
             debug!(%block_root, "No connected peers to ask for this lookup's columns");
-            crate::remember_unasked_columns(server, block_root, pending.columns);
+            crate::remember_unasked_columns(server, block_root, pending.columns, since);
         }
         // Not counted: no peer failed it, and the send said what did.
         Retirement::NotSent => {
