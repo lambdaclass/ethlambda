@@ -730,7 +730,7 @@ fn check_head_against_reference(store: &Store, config: &Config) -> Result<(), St
                 .map_err(|err| format!("reference gloas_get_head: {err:?}"))?
         }
         ForkRules::PreGloas => {
-            let index = store.block_index();
+            let index = store.block_index().unwrap();
             let root = fork_choice::compute_head(store, &index, config)
                 .map_err(|err| format!("reference compute_head: {err:?}"))?;
             ForkChoiceNode {
@@ -756,7 +756,7 @@ fn check_head_against_reference(store: &Store, config: &Config) -> Result<(), St
 /// at every `head` check of every fixture, the cache has followed each vote,
 /// block and equivocation the fixture fed the store.
 fn check_cached_weights(store: &Store, config: &Config, rules: ForkRules) -> Result<(), String> {
-    let index = store.block_index();
+    let index = store.block_index().unwrap();
     let committees = store.committee_cache();
     let cached = fork_choice::cached_node_weights(store, &index, config, &committees, rules)
         .map_err(|err| format!("cached_node_weights: {err:?}"))?;
@@ -774,7 +774,7 @@ fn check_cached_weights(store: &Store, config: &Config, rules: ForkRules) -> Res
 /// Checks that every payload link `on_block` recorded is what decoding the block
 /// and its parent gives: the walk reads the link instead of the blocks.
 fn check_payload_links(store: &Store) -> Result<(), String> {
-    for root in store.block_index().into_keys() {
+    for root in store.block_index().unwrap().into_keys() {
         let Some(link) = store.payload_link(&root) else {
             continue;
         };
@@ -898,7 +898,7 @@ fn check_viable_for_head(
     config: &Config,
     committees: &CommitteeCache,
 ) -> Result<(), String> {
-    let index = store.block_index();
+    let index = store.block_index().unwrap();
     let nodes = fork_choice::get_filtered_node_tree(store, &index, config).map_err(|err| {
         format!("viable_for_head_roots_and_weights: get_filtered_node_tree: {err:?}")
     })?;
@@ -1043,7 +1043,7 @@ fn check_node_weights_against_the_spec(
     if ForkRules::of(fork) != ForkRules::Gloas {
         return Ok(());
     }
-    let index = store.block_index();
+    let index = store.block_index().unwrap();
     let nodes = fork_choice::get_filtered_node_tree(store, &index, config)
         .map_err(|err| format!("get_filtered_node_tree: {err:?}"))?;
     let walked =
@@ -1101,7 +1101,7 @@ fn check_node_weights_against_the_spec(
 /// two for every block in the filtered tree puts the snapshot against the spec
 /// path on every fixture, whatever the fixture asserts.
 fn check_weights_against_the_spec(store: &Store, config: &Config) -> Result<(), String> {
-    let index = store.block_index();
+    let index = store.block_index().unwrap();
     let tree = fork_choice::get_filtered_block_tree(store, &index, config)
         .map_err(|err| format!("get_filtered_block_tree: {err:?}"))?;
     let weights = fork_choice::compute_weights(store, &index, config)
@@ -1218,7 +1218,7 @@ fn run_fast_confirmation(
     let head = fork_choice::get_head_node(store, config)
         .map_err(|err| format!("get_head for on_fast_confirmation: {err:?}"))?
         .root;
-    let mut fcr_store = FastConfirmationStore::new(store, config, *variables, head);
+    let mut fcr_store = FastConfirmationStore::new(store, config, *variables, head).unwrap();
     fast_confirmation::on_fast_confirmation(&mut fcr_store)
         .map_err(|err| format!("on_fast_confirmation: {err:?}"))?;
     *variables = fcr_store.variables();

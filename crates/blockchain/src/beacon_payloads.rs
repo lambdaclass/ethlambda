@@ -27,8 +27,6 @@
 //! execution_block_hash` is `None` for gloas on purpose, so the helpers here
 //! read the bid.
 
-use std::collections::HashMap;
-
 use ethlambda_engine::ForkchoiceStateV1;
 use ethlambda_state_transition::beacon::fork_choice::{
     self, PayloadStatus, PayloadStatusEnum, PayloadValidity,
@@ -637,8 +635,7 @@ pub(crate) fn seed_resumed_payload_statuses(store: &mut Store, engine_configured
             .and_then(|block| bid_of(&block).map(|bid| bid.block_hash));
         match hash {
             Some(hash) => {
-                let index = store.block_index();
-                drop_full_node(store, root, hash, &index);
+                drop_full_node(store, root, hash);
             }
             // No payload hash to find its children by, but its own FULL node
             // still goes.
@@ -651,7 +648,13 @@ pub(crate) fn seed_resumed_payload_statuses(store: &mut Store, engine_configured
     // the verified set does not name the payload, and only its persisted
     // record still refuses it. Read after the loop above, which removes blocks
     // and records more refusals.
-    for (root, (slot, _parent)) in store.block_index() {
+    let live = store
+        .block_index()
+        .inspect_err(|err| {
+            error!(%err, "Reading the block index failed; payloads refused before this start are asked about again")
+        })
+        .unwrap_or_default();
+    for (root, (slot, _parent)) in live {
         if !matches!(
             store.api_execution_verdict(&root),
             Ok(Some(ExecutionVerdict::Invalid))
@@ -749,13 +752,11 @@ impl BlockChainServer {
         latest_valid_hash: Option<ExecutionBlockHash>,
     ) -> bool {
         let condemned = resolve_invalid_payload(&self.store, holder, latest_valid_hash);
-        let index = self.store.block_index();
-        let mut removed = self.condemn_gloas_payload(condemned, &index);
+        let mut removed = self.condemn_gloas_payload(condemned);
         // The holder's own payload is invalid whichever ancestor the verdict
         // reached; when it is a gloas payload it must not stay FULL.
         if condemned != holder {
-            let index = self.store.block_index();
-            removed |= self.condemn_gloas_payload(holder, &index);
+            removed |= self.condemn_gloas_payload(holder);
         }
         if removed {
             self.discard_blocks_held_on_evicted_parents();
@@ -769,12 +770,12 @@ impl BlockChainServer {
     /// A pre-gloas `root` takes the block-level path instead: its payload is
     /// the block's, so the whole subtree goes. Refuses a block at or below
     /// finality, like [`fork_choice::invalidate_subtree`].
-    fn condemn_gloas_payload(&mut self, root: H256, index: &HashMap<H256, (u64, H256)>) -> bool {
+    fn condemn_gloas_payload(&mut self, root: H256) -> bool {
         let Some(block) = self.store.get_signed_block(&root).ok().flatten() else {
             return false;
         };
         let Some(bid) = bid_of(&block) else {
-            return fork_choice::invalidate_subtree(&mut self.store, root) > 0;
+            return remove_subtree(&mut self.store, root);
         };
         let hash = bid.block_hash;
         let slot = block.slot();
@@ -805,7 +806,7 @@ impl BlockChainServer {
             self.publish_envelope_queues();
         }
 
-        drop_full_node(&mut self.store, root, hash, index)
+        drop_full_node(&mut self.store, root, hash)
     }
 }
 
@@ -818,13 +819,22 @@ impl BlockChainServer {
 /// The store's half of condemning a payload, which a restart redoes for a
 /// payload recorded `INVALID` whose envelope is still stored
 /// ([`seed_resumed_payload_statuses`]); the caller checks finality first.
-fn drop_full_node(
-    store: &mut Store,
-    root: H256,
-    hash: ExecutionBlockHash,
-    index: &HashMap<H256, (u64, H256)>,
-) -> bool {
+///
+/// The FULL node goes whether or not the block index reads. Without the index
+/// no child is looked for, which is logged.
+fn drop_full_node(store: &mut Store, root: H256, hash: ExecutionBlockHash) -> bool {
     let mut removed = store.remove_verified_payload(&root);
+    let index = match store.block_index() {
+        Ok(index) => index,
+        Err(err) => {
+            error!(
+                %err,
+                block_root = %ShortRoot(&root.0),
+                "Reading the block index failed; the blocks built on a refused payload stay"
+            );
+            return removed;
+        }
+    };
     // Imported children whose bid names this payload as their parent's.
     let full_children: Vec<H256> = index
         .iter()
@@ -840,9 +850,21 @@ fn drop_full_node(
         })
         .collect();
     for child in full_children {
-        removed |= fork_choice::invalidate_subtree(store, child) > 0;
+        removed |= remove_subtree(store, child);
     }
     removed
+}
+
+/// [`fork_choice::invalidate_subtree`], as whether anything left fork choice.
+/// One that failed removed nothing, and is logged.
+fn remove_subtree(store: &mut Store, root: H256) -> bool {
+    match fork_choice::invalidate_subtree(store, root) {
+        Ok(removed) => removed > 0,
+        Err(err) => {
+            error!(%err, block_root = %ShortRoot(&root.0), "Invalidating a branch failed");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1783,7 +1805,7 @@ pub(crate) mod tests {
         );
         assert!(!store.has_verified_payload(&b3), "{case}");
         assert!(!fork_choice::is_payload_verified(store, b3), "{case}");
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(index.contains_key(&b3), "{case}: the block stays");
         assert!(!index.contains_key(&full), "{case}: the FULL child goes");
         assert!(index.contains_key(&empty), "{case}: the EMPTY child stays");
@@ -1835,7 +1857,7 @@ pub(crate) mod tests {
         server.apply_gloas_forkchoice_verdict(full, head_hash, &invalid);
 
         assert_condemned(&server.store, b3, full, empty, "all zeroes");
-        assert!(server.store.block_index().contains_key(&finalized));
+        assert!(server.store.block_index().unwrap().contains_key(&finalized));
         assert_ne!(
             server.store.beacon_block_payload_status(finalized),
             PayloadStatusEnum::Invalid,
@@ -1984,7 +2006,7 @@ pub(crate) mod tests {
             PayloadStatusEnum::Invalid
         );
         assert!(store.has_verified_payload(&b2));
-        assert!(store.block_index().contains_key(&b3));
+        assert!(store.block_index().unwrap().contains_key(&b3));
     }
 
     /// A persisted record that does not read is not taken for a verdict:

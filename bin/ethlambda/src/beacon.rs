@@ -191,7 +191,13 @@ impl StartupCustody {
 /// after the highest block the directory holds, not after the head: a stored
 /// block on a branch that is not the head's was imported with the old set's
 /// columns only, and may become canonical after the restart.
-pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
+///
+/// Fails when the blocks the directory holds do not all read: a highest one
+/// missed would claim columns for slots the old set never kept.
+pub fn startup_custody(
+    store: &Store,
+    flag: u64,
+) -> Result<StartupCustody, ethlambda_storage::Error> {
     let required = store.validator_custody_count();
     let group_count = flag
         .max(required.unwrap_or(0))
@@ -211,8 +217,7 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
     // and the head is never below the finalized block, so this is the
     // highest block the directory holds.
     let highest_stored = store
-        .max_live_chain_slot()
-        .expect("live chain scan")
+        .max_live_chain_slot()?
         .max(store.beacon_head().map(|(head_slot, _)| head_slot));
     let next_slot = highest_stored.map_or(anchor_slot, |slot| slot + 1);
     let previous = store.custody_record();
@@ -230,10 +235,10 @@ pub fn startup_custody(store: &Store, flag: u64) -> StartupCustody {
         );
     }
 
-    StartupCustody {
+    Ok(StartupCustody {
         group_count,
         since_slot,
-    }
+    })
 }
 
 /// The first slot from which a directory holds every column of `held`
@@ -522,7 +527,7 @@ mod tests {
 
         // Fresh directory, default flag: the flag's count, held since the
         // anchor, and recorded at its sampling size.
-        let first = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let first = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(
             first,
             StartupCustody {
@@ -547,7 +552,7 @@ mod tests {
         // Validators required 8: the count rises, but 8 groups were already
         // held (the sampling size of 4), so the slot does not move.
         store.raise_validator_custody_count(8);
-        let second = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let second = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(second.group_count, 8);
         assert_eq!(second.since_slot, 64);
         store.set_custody_record(second.record());
@@ -556,7 +561,7 @@ mod tests {
         // from the slot after the highest stored block, which is not the
         // head's (there is no head here).
         store.raise_validator_custody_count(64);
-        let third = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let third = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(third.group_count, 64);
         assert_eq!(third.since_slot, 81);
         store.set_custody_record(third.record());
@@ -570,13 +575,13 @@ mod tests {
 
         // A flag above the requirement wins.
         store_block_at(&mut store, 90);
-        let fourth = startup_custody(&store, 128);
+        let fourth = startup_custody(&store, 128).unwrap();
         assert_eq!(fourth.group_count, 128);
         assert_eq!(fourth.since_slot, 91);
 
         // That start failed before recording its custody, so the next one
         // still compares against the 64 groups held since slot 81.
-        let fifth = startup_custody(&store, CUSTODY_REQUIREMENT);
+        let fifth = startup_custody(&store, CUSTODY_REQUIREMENT).unwrap();
         assert_eq!(fifth.group_count, 64);
         assert_eq!(fifth.since_slot, 81);
     }

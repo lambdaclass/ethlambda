@@ -566,7 +566,10 @@ fn finalized_descent(store: &Store, parent_root: Root) -> Result<FinalizedDescen
         return Ok(FinalizedDescent::Descends);
     }
     let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let index = store.block_index();
+    let index = store.block_index().map_err(|err| {
+        warn!(%err, "Reading the block index failed");
+        ApiError::Internal("store read failed")
+    })?;
     let mut root = parent_root;
     let mut previous_slot: Option<Slot> = None;
     loop {
@@ -1118,7 +1121,7 @@ mod gossip_rule_tests {
     async fn a_parent_whose_payload_was_found_invalid_is_refused_leaving_the_slot_free() {
         let mut chain = Chain::new();
         let parent = chain.import(chain.anchor_root, chain.anchor_slot + 1);
-        assert_eq!(invalidate_subtree(&mut chain.store, parent), 1);
+        assert_eq!(invalidate_subtree(&mut chain.store, parent).unwrap(), 1);
 
         let slot = chain.anchor_slot + 2;
         let refused = chain.blinded_on(parent, slot, |_| {});
@@ -1248,7 +1251,7 @@ mod gossip_rule_tests {
         };
         assert!(recheck(&chain.store).is_ok());
 
-        assert_eq!(invalidate_subtree(&mut chain.store, parent), 1);
+        assert_eq!(invalidate_subtree(&mut chain.store, parent).unwrap(), 1);
         match recheck(&chain.store) {
             Err(ApiError::BadRequestDetail(message)) => {
                 assert_eq!(message, gossip("ignore: parent_payload_invalid"))

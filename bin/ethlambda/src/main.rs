@@ -770,7 +770,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                      packs them into the blocks it produces"
                 );
             }
-            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
+            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count())?;
 
             let params =
                 beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;

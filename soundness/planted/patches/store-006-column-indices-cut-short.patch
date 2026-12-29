@@ -1,0 +1,16 @@
+# Planted bug: a scan of a block's columns that fails partway answers with the columns before the failure
+# Invariant: STORE-006
+# Expect: store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 7ec47af88..2d8d0b97d 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -8749,7 +8749,7 @@ impl Store {
+             .prefix_keys(Table::DataColumns, &prefix)
+             .map_err(Error::Storage)?
+         {
+-            let key = key.map_err(Error::Storage)?;
++            let Ok(key) = key else { break };
+             let index_bytes: [u8; 8] = key
+                 .get(key.len().saturating_sub(8)..)
+                 .and_then(|bytes| bytes.try_into().ok())

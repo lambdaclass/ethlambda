@@ -3298,7 +3298,13 @@ pub(crate) mod tests {
         // its EMPTY branch stay.
         assert!(!server.envelopes.is_block_held(&root(FULL_CHILD)));
         assert!(!server.store.has_state(&root(FULL_CHILD)).unwrap());
-        assert!(server.store.block_index().contains_key(&root(FULL_PARENT)));
+        assert!(
+            server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&root(FULL_PARENT))
+        );
         assert_eq!(head(&server), (root(FULL_PARENT), PayloadStatus::Empty));
 
         // A second delivery is not asked about again, and a later block that
@@ -3617,7 +3623,13 @@ pub(crate) mod tests {
             server.store.beacon_block_payload_status(root(FULL_PARENT)),
             PayloadStatusEnum::Invalid
         );
-        assert!(server.store.block_index().contains_key(&root(FULL_PARENT)));
+        assert!(
+            server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&root(FULL_PARENT))
+        );
         assert_eq!(head(&server), (root(FULL_PARENT), PayloadStatus::Empty));
     }
 
@@ -3657,11 +3669,23 @@ pub(crate) mod tests {
         server
             .store
             .insert_live_chain_entry(child_slot, child_root, root(FULL_PARENT));
-        assert!(server.store.block_index().contains_key(&child_root));
+        assert!(
+            server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&child_root)
+        );
 
         server.notify_forkchoice_updated().await;
 
-        assert!(!server.store.block_index().contains_key(&child_root));
+        assert!(
+            !server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&child_root)
+        );
     }
 
     fn count(mock: &Arc<std::sync::Mutex<MockState>>, method: &str) -> usize {
@@ -4029,7 +4053,7 @@ pub(crate) mod tests {
 
         server.condemn_payload_chain(p, None);
 
-        let index = server.store.block_index();
+        let index = server.store.block_index().unwrap();
         assert!(!server.store.has_verified_payload(&p));
         assert!(index.contains_key(&p), "the block stays");
         assert!(!index.contains_key(&full), "the FULL child goes");

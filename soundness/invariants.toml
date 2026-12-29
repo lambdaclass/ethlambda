@@ -4277,3 +4277,48 @@ target = "test:chain_metrics"
 names = [
     "a_resumed_store_seeds_the_slot_gauges",
 ]
+
+
+[[invariant]]
+id = "STORE-006"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A scan that does not read to its end is an error, never a short answer"
+summary = """
+A backend iterator can fail partway, and the rows it gave by then look like the
+whole table. Every scan of the live chain answers with the failure instead: the
+fork choice's block index, one slot's, the block roots and the highest slot; and
+so do the scan of a block's columns and the two finality prunes, which then
+delete nothing. What needed the index is left undone rather than done on part of
+it: the head and the safe target stay, votes and invalidations are not applied,
+the equivocation check before a publish is a server error, and a resume fails
+rather than bring an optimistic block back as a validated one.
+"""
+covers = [
+    "crates/net/rpc/src/beacon/publication.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 3
+planted_patches = [
+    "store-006-column-indices-cut-short.patch",
+    "store-006-live-chain-scan-cut-short.patch",
+    "store-006-prune-by-a-partial-scan.patch",
+    "store-006-resume-over-a-partial-scan.patch",
+    "store-006-unread-slot-passes-the-equivocation-check.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::publication::tests::a_slot_whose_blocks_do_not_read_is_not_cleared_of_equivocation",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::a_resume_whose_live_chain_does_not_read_fails",
+    "store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer",
+]

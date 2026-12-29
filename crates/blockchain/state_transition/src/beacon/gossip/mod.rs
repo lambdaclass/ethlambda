@@ -1298,7 +1298,10 @@ mod tests {
 
         // What a late `INVALID` does to a block above finality: its
         // `LiveChain` row goes, its `BlockHeaders` row stays.
-        assert_eq!(fork_choice::invalidate_subtree(&mut store, descendant), 1);
+        assert_eq!(
+            fork_choice::invalidate_subtree(&mut store, descendant).unwrap(),
+            1
+        );
         assert_eq!(
             finalized_ancestry(&store, descendant),
             FinalizedAncestry::Unknown
@@ -1535,7 +1538,10 @@ mod tests {
             );
         }
 
-        assert_eq!(fork_choice::invalidate_subtree(&mut store, descendant), 1);
+        assert_eq!(
+            fork_choice::invalidate_subtree(&mut store, descendant).unwrap(),
+            1
+        );
         assert_eq!(
             vote_descends_from_finalized(&gossip_store, &state, descendant),
             Err(Outcome::Ignore(IgnoreReason::AncestryUnknown))
@@ -1621,7 +1627,7 @@ mod tests {
             fork_base,
             fork_tip,
         } = store_finalized_past_a_fork();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         let epoch_start = compute_start_slot_at_epoch(FINALIZED_EPOCH);
         let roots = [
             Root::ZERO,

@@ -90,8 +90,10 @@ pub fn rejection_reason(err: &StoreError) -> Option<RejectionReason> {
         // Internal failures with no spec counterpart: the spec has no undecodable
         // registry pubkey, no aggregation step inside validation, no state that
         // can go missing behind a known block, and no slot width limit (its
-        // slots are unbounded where ours narrow to the XMSS epoch's u32).
-        StoreError::PubkeyDecodingFailed(_)
+        // slots are unbounded where ours narrow to the XMSS epoch's u32), and no
+        // storage to fail.
+        StoreError::Storage(_)
+        | StoreError::PubkeyDecodingFailed(_)
         | StoreError::SignatureAggregationFailed(_)
         | StoreError::MissingTargetState(_)
         | StoreError::SlotOutOfRange(_) => return None,

@@ -287,7 +287,9 @@ pub fn is_bid_compatible_with_head(
                 // The head's own slot is the only one the equivocation check
                 // reads, so this seeks to it rather than building the whole
                 // live index: no part of the bid is authenticated yet.
-                let index = store.block_index_at_slot(slot);
+                let index = store
+                    .block_index_at_slot(slot)
+                    .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?;
                 return fork_choice::is_proposer_equivocation(store, &index, node.root)
                     .map_err(internal);
             }

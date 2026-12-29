@@ -61,7 +61,8 @@ pub(crate) struct BroadcastQuery {
 /// A `503` when neither holds a competitor but the parked-block index cannot
 /// vouch for the slot (its bound dropped keys at or above it, or a row did
 /// not read): the check fails closed rather than pass a block it could not
-/// check. A competitor found either way is still the definite answer.
+/// check. A `500` when the fork choice's index does not read, for the same
+/// reason. A competitor found either way is still the definite answer.
 pub(crate) fn proposer_equivocates(
     store: &Store,
     slot: Slot,
@@ -76,7 +77,11 @@ pub(crate) fn proposer_equivocates(
             true
         }
     };
-    for candidate in store.block_index_at_slot(slot).into_keys() {
+    let at_slot = store.block_index_at_slot(slot).map_err(|err| {
+        tracing::warn!(%err, "Reading the slot's blocks failed");
+        ApiError::Internal("store read failed")
+    })?;
+    for candidate in at_slot.into_keys() {
         if candidate == root {
             continue;
         }
@@ -138,6 +143,9 @@ pub(crate) fn block_imported(store: &Store, root: H256) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethlambda_storage::{
+        StorageBackend, StorageReadView, StorageWriteBatch, Table, backend::InMemoryBackend,
+    };
 
     #[test]
     fn the_levels_parse_and_anything_else_is_a_400() {
@@ -186,7 +194,10 @@ mod tests {
         });
         let parked_root = parked.message_hash_tree_root();
         store.insert_pending_block(parked_root, parked).unwrap();
-        assert!(store.block_index_at_slot(slot).is_empty(), "never admitted");
+        assert!(
+            store.block_index_at_slot(slot).unwrap().is_empty(),
+            "never admitted"
+        );
 
         let ours = H256::repeat_byte(1);
         assert!(proposer_equivocates(&store, slot, proposer, ours).unwrap());
@@ -248,6 +259,97 @@ mod tests {
             proposer_equivocates(&store, first_slot, proposer, ours).unwrap(),
             "a competitor the fork choice holds answers before the 503"
         );
+    }
+
+    type BackendError = Box<dyn std::error::Error + Send + Sync>;
+
+    /// A backend whose `LiveChain` scans fail once armed, past their first row,
+    /// as a RocksDB iterator does at a block that does not read.
+    #[derive(Default)]
+    struct FailingScans {
+        inner: InMemoryBackend,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    struct FailingScanView<'a> {
+        inner: Box<dyn StorageReadView + 'a>,
+        failing: bool,
+    }
+
+    impl StorageBackend for FailingScans {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            Ok(Box::new(FailingScanView {
+                inner: self.inner.begin_read()?,
+                failing: self.failing.load(std::sync::atomic::Ordering::SeqCst),
+            }))
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl StorageReadView for FailingScanView<'_> {
+        fn read(
+            &self,
+            table: Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: Table,
+            prefix: &[u8],
+        ) -> Result<
+            Box<dyn Iterator<Item = Result<ethlambda_storage::StorageEntry, BackendError>> + '_>,
+            BackendError,
+        > {
+            let rows = self.inner.prefix_iterator(table, prefix)?;
+            if !self.failing || table != Table::LiveChain {
+                return Ok(rows);
+            }
+            let failure = std::iter::once(Err(BackendError::from("the scan failed")));
+            Ok(Box::new(rows.take(1).chain(failure)))
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<ethlambda_storage::StorageEntry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// A slot whose blocks do not all read cannot be cleared of a competing
+    /// one: a `500`, and no broadcast, rather than a pass on the rows before the
+    /// one that failed.
+    #[test]
+    fn a_slot_whose_blocks_do_not_read_is_not_cleared_of_equivocation() {
+        use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+        use ethlambda_types::beacon::{config::Config, fork::ForkName};
+
+        let backend = std::sync::Arc::new(FailingScans::default());
+        let state = with_signing_validators_at(ForkName::Fulu, 64);
+        let slot = state.slot();
+        let (store, head_root) = crate::test_utils::beacon_store_with_config_on(
+            backend.clone(),
+            state,
+            Config::mainnet(),
+        );
+        let nobodys = 63;
+        assert!(!proposer_equivocates(&store, slot, nobodys, head_root).unwrap());
+
+        backend
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            proposer_equivocates(&store, slot, nobodys, head_root),
+            Err(ApiError::Internal(_))
+        ));
     }
 
     #[tokio::test]

@@ -479,7 +479,7 @@ fn payload_attestation_data(
 
     let blob_data_available = commitment_count == 0 || store.has_verified_payload(&root) || {
         let present = store
-            .data_column_indices_for_strict(slot, &root)
+            .data_column_indices_for(slot, &root)
             .map_err(|_| ApiError::Internal("store read failed"))?;
         custody_columns
             .iter()

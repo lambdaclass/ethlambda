@@ -1594,7 +1594,7 @@ mod tests {
             assert!(record.checkpoints.is_some());
             assert_eq!(record.hashes.bid_parent, None);
         }
-        assert!(store.publish_fork_choice_snapshot(&store.block_index()));
+        assert!(store.publish_fork_choice_snapshot(&store.block_index().unwrap()));
         let response = crate::beacon::debug::routes()
             .with_state(store.clone())
             .oneshot(

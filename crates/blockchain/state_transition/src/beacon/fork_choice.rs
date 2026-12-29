@@ -845,6 +845,13 @@ pub fn error_finalized_history_condemned(reached: Root) {
     );
 }
 
+/// [`Store::block_index`], a scan that failed as this module's [`Error`].
+pub fn block_index(store: &Store) -> Result<HashMap<Root, (Slot, Root)>> {
+    store
+        .block_index()
+        .map_err(|err| Error::Storage(Box::new(err)))
+}
+
 /// Removes `invalid_root` and every descendant from fork choice, returning how
 /// many blocks were removed.
 ///
@@ -885,8 +892,11 @@ pub fn error_finalized_history_condemned(reached: Root) {
 /// ([`get_proposer_head`] has no callers outside this file), but wiring up a
 /// beacon proposer duty would make it reachable, and it should get
 /// `compute_node_weights`' treatment first.
-pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
-    let index = store.block_index();
+///
+/// Removes nothing, and says so, when the block index does not read: what is
+/// left of a partial one would hide a doomed descendant.
+pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> Result<usize> {
+    let index = block_index(store)?;
 
     // A condemned root at or below finality means the execution client and this
     // node disagree about finalized history, which is an operator emergency, not
@@ -911,7 +921,7 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
              The execution and consensus layers disagree about finalized history and \
              this node needs operator attention"
         );
-        return 0;
+        return Ok(0);
     }
 
     let mut children: HashMap<Root, Vec<Root>> = HashMap::new();
@@ -932,7 +942,7 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
     }
 
     if doomed.is_empty() {
-        return 0;
+        return Ok(0);
     }
 
     for (_slot, root) in &doomed {
@@ -942,7 +952,7 @@ pub fn invalidate_subtree(store: &mut Store, invalid_root: Root) -> usize {
         store.record_execution_verdict(*root, ExecutionVerdict::Invalid);
     }
     store.delete_live_chain_entries(&doomed);
-    doomed.len()
+    Ok(doomed.len())
 }
 
 /// Clears `root` and every optimistic ancestor from `optimistic_roots`.
@@ -971,9 +981,15 @@ pub fn mark_validated(store: &mut Store, root: Root) {
     // (each finalization advance prunes it below the finalized block's own
     // slot), which still grows with every block for as long as finality
     // stalls.
+    //
+    // An index that does not read leaves the ancestors optimistic, the safe
+    // side, until the next verdict on a descendant walks them again.
     let mut cursor = root;
-    if store.has_beacon_optimistic_roots() {
-        let index = store.block_index();
+    if store.has_beacon_optimistic_roots()
+        && let Ok(index) = store.block_index().inspect_err(|err| {
+            error!(%err, "Reading the block index failed; leaving a validated block's ancestors optimistic")
+        })
+    {
         while let Some((_slot, parent)) = index.get(&cursor).copied() {
             if !store.is_beacon_optimistic(parent) {
                 break;
@@ -2913,6 +2929,7 @@ pub fn cached_node_weights(
     };
     let weights = store
         .proto_array_weights(index, &balances, bound, weight_rules)
+        .map_err(|err| Error::Storage(Box::new(err)))?
         .map_err(|err| match err {
             ProtoArrayError::MissingLink(root) => link_errors
                 .remove(&root)
@@ -3109,7 +3126,7 @@ fn walk_head(
 /// the committees of a weak parent's slot, and this runs every slot, so a
 /// cache of its own would recompute every committee on every call.
 pub fn get_head_node(store: &Store, config: &Config) -> Result<ForkChoiceNode> {
-    get_head_node_with_index(store, config, &store.block_index())
+    get_head_node_with_index(store, config, &block_index(store)?)
 }
 
 /// [`get_head_node`] over an `index` the caller built
@@ -3146,7 +3163,7 @@ pub fn get_head_node_with_index(
 /// that is empty whenever the head did not move, set against a whole weighted
 /// tree walk.
 pub fn get_head(store: &mut Store, config: &Config) -> Result<Root> {
-    let index = store.block_index();
+    let index = block_index(store)?;
     get_head_with_index(store, config, &index)
 }
 
@@ -3356,7 +3373,7 @@ pub fn is_head_weak(
     committees: &CommitteeCache,
 ) -> Result<bool> {
     let balances = justified_balances(store, config)?;
-    let index = store.block_index();
+    let index = block_index(store)?;
     let attestation_score = snapshot_attestation_score(store, &index, head_root, &balances)?;
     let &(head_slot, _) = index
         .get(&head_root)
@@ -3433,7 +3450,7 @@ pub fn is_parent_strong(store: &Store, root: Root, config: &Config) -> Result<bo
     let (_, parent_root) = store
         .block_entry(&root)
         .ok_or(Error::SpecAssert("root in store.blocks"))?;
-    let index = store.block_index();
+    let index = block_index(store)?;
     let parent_weight = snapshot_attestation_score(store, &index, parent_root, &balances)?;
     Ok(parent_weight > parent_threshold)
 }
@@ -3544,7 +3561,7 @@ pub fn get_proposer_head(
 
     // Re-org more aggressively if there is a proposer equivocation in the
     // previous slot.
-    let index = store.block_index();
+    let index = block_index(store)?;
     let proposer_equivocation = is_proposer_equivocation(store, &index, head_root)?;
 
     if head_late
@@ -4223,7 +4240,7 @@ pub fn should_apply_proposer_boost(
         return Ok(false);
     }
     let balances = justified_balances(store, config)?;
-    let index = store.block_index();
+    let index = block_index(store)?;
     should_apply_proposer_boost_with(
         store,
         config,
@@ -4510,7 +4527,7 @@ pub fn gloas_get_head(
     config: &Config,
     committees: &CommitteeCache,
 ) -> Result<ForkChoiceNode> {
-    let index = store.block_index();
+    let index = block_index(store)?;
     let nodes = get_filtered_node_tree(store, &index, config)?;
     let justified_root = store.beacon_justified_checkpoint().root;
     if nodes.is_empty() {
@@ -5362,7 +5379,7 @@ pub fn validate_on_attestation(
         rules,
         is_from_block,
         config,
-        &store.block_index(),
+        &block_index(store)?,
     )
 }
 
@@ -6026,7 +6043,7 @@ pub fn on_block_speculative(
     // rather than three times over. Once `block_root` itself joins the store
     // below, one `insert` keeps this index in step with it instead of
     // re-scanning for that alone.
-    let mut index = store.block_index();
+    let mut index = block_index(store)?;
     // Not from the future, later than the finalized epoch's first slot, and on
     // the finalized chain. Shared with `speculate_transition`, so a block
     // refused here never got a transition there either.
@@ -6166,7 +6183,7 @@ pub fn on_block_speculative(
     // rejected block while still requiring its whole branch to disappear, so it
     // cannot be deferred to a success path that never runs.
     if let PayloadValidity::Invalidated { latest_valid_hash } = payload_validity {
-        let index = store.block_index();
+        let index = block_index(store)?;
         // `block_root` is not in `index`: this block never imported, which is
         // why `resolve_invalid_block` takes `parent_root` separately and starts
         // the walk there. The `None` and unfindable cases answer `block_root`,
@@ -6175,7 +6192,7 @@ pub fn on_block_speculative(
         // tree.
         let condemned =
             resolve_invalid_block(store, &index, block_root, parent_root, *latest_valid_hash);
-        let removed = invalidate_subtree(store, condemned);
+        let removed = invalidate_subtree(store, condemned)?;
         warn!(
             block_root = %ShortRoot(&block_root.0),
             condemned = %ShortRoot(&condemned.0),
@@ -7443,7 +7460,7 @@ mod tests {
 
         let snapshot = justified_balances(&store, &config).expect("a hit");
         assert_eq!(snapshot.checkpoint(), next);
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         compute_weights(&store, &index, &config).expect("pre-gloas weights");
         for rules in [ForkRules::PreGloas, ForkRules::Gloas] {
             compute_node_weights(&store, &index, &config, &committees, rules)
@@ -7473,7 +7490,7 @@ mod tests {
             let justified_state =
                 checkpoint_state(store, &store.beacon_justified_checkpoint(), &config)
                     .expect("justified state");
-            let index = store.block_index();
+            let index = store.block_index().unwrap();
             let mut weight =
                 get_attestation_score(store, &index, anchor_root, &justified_state).expect("score");
             let head_state = store.get_state(&anchor_root).expect("get").expect("state");
@@ -7821,7 +7838,7 @@ mod tests {
             "the checkpoint must have actually advanced for pruning to run"
         );
 
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(
             !index.contains_key(&genesis_root),
             "the anchor is below the finalized block's own slot and must be pruned"
@@ -8058,7 +8075,7 @@ mod tests {
         store.insert_state(block_root, state).unwrap();
 
         let voting_source =
-            get_voting_source(&store, &store.block_index(), block_root, &config).unwrap();
+            get_voting_source(&store, &store.block_index().unwrap(), block_root, &config).unwrap();
         assert_eq!(
             voting_source, unrealized,
             "a block from a prior epoch must vote its pulled-up (unrealized) checkpoint"
@@ -8093,7 +8110,7 @@ mod tests {
         );
 
         let voting_source =
-            get_voting_source(&store, &store.block_index(), block_root, &config).unwrap();
+            get_voting_source(&store, &store.block_index().unwrap(), block_root, &config).unwrap();
         assert_eq!(voting_source, store.beacon_justified_checkpoint());
     }
 
@@ -8998,7 +9015,7 @@ mod tests {
             "no import has run yet"
         );
         assert!(
-            !store.block_index().contains_key(&block_root),
+            !store.block_index().unwrap().contains_key(&block_root),
             "a held block carries no LiveChain entry"
         );
 
@@ -9066,7 +9083,7 @@ mod tests {
             .get_state(&block_root)
             .expect("get")
             .map(|state| state.hash_tree_root());
-        let mut roots: Vec<Root> = store.block_index().keys().copied().collect();
+        let mut roots: Vec<Root> = store.block_index().unwrap().keys().copied().collect();
         roots.sort();
         (
             post_state_root,
@@ -9507,7 +9524,7 @@ mod tests {
     #[test]
     fn a_named_latest_valid_hash_condemns_the_child_of_the_last_valid_block() {
         let store = store_with_two_branches();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         // b2 is rejected and block_0's payload is the last valid one. Walking
         // up b2's own chain, the child of block_0 is b0, so b0 and everything
@@ -9526,7 +9543,7 @@ mod tests {
     #[test]
     fn the_walk_stays_on_the_rejected_blocks_own_branch() {
         let store = store_with_two_branches();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         // a0 is also a child of block_0, and must never be the answer for a
         // block on chain b.
@@ -9544,7 +9561,7 @@ mod tests {
     #[test]
     fn a_null_latest_valid_hash_condemns_only_the_block_in_question() {
         let store = store_with_two_branches();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         let condemned = resolve_invalid_block(&store, &index, CHAIN_B2, CHAIN_B1, None);
 
@@ -9554,7 +9571,7 @@ mod tests {
     #[test]
     fn an_unfindable_latest_valid_hash_behaves_as_null() {
         let store = store_with_two_branches();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         let condemned = resolve_invalid_block(
             &store,
@@ -9570,7 +9587,7 @@ mod tests {
     #[test]
     fn a_zero_latest_valid_hash_condemns_the_whole_execution_branch() {
         let store = store_with_two_branches();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         // Every block on this chain carries a payload, so the deepest indexed
         // ancestor is block_0 itself.
@@ -9585,11 +9602,11 @@ mod tests {
         store.insert_beacon_optimistic_root(CHAIN_B0, 2);
         store.insert_beacon_optimistic_root(CHAIN_B1, 3);
 
-        let removed = invalidate_subtree(&mut store, CHAIN_B0);
+        let removed = invalidate_subtree(&mut store, CHAIN_B0).unwrap();
 
         assert_eq!(removed, 2);
 
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         // Chain b is gone.
         assert!(!index.contains_key(&CHAIN_B0));
         assert!(!index.contains_key(&CHAIN_B1));
@@ -9605,10 +9622,10 @@ mod tests {
     fn invalidating_a_leaf_removes_only_that_leaf() {
         let mut store = store_with_two_branches();
 
-        let removed = invalidate_subtree(&mut store, CHAIN_B1);
+        let removed = invalidate_subtree(&mut store, CHAIN_B1).unwrap();
 
         assert_eq!(removed, 1);
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(!index.contains_key(&CHAIN_B1));
         assert!(index.contains_key(&CHAIN_B0));
     }
@@ -9619,10 +9636,10 @@ mod tests {
 
         // The `None`/unfindable `latestValidHash` case condemns the rejected
         // block itself, which never imported and so has no row.
-        let removed = invalidate_subtree(&mut store, CHAIN_B2);
+        let removed = invalidate_subtree(&mut store, CHAIN_B2).unwrap();
 
         assert_eq!(removed, 0);
-        assert_eq!(store.block_index().len(), 4);
+        assert_eq!(store.block_index().unwrap().len(), 4);
     }
 
     /// The checkpoint root is the last block at *or before* its epoch
@@ -9637,19 +9654,19 @@ mod tests {
         store.insert_live_chain_entry(2, CHAIN_B0, BLOCK_0);
         store.insert_live_chain_entry(3, CHAIN_B1, CHAIN_B0);
 
-        let removed = invalidate_subtree(&mut store, CHAIN_B0);
+        let removed = invalidate_subtree(&mut store, CHAIN_B0).unwrap();
 
         assert_eq!(
             removed, 0,
             "obeying this would delete every row from finality upward and \
              leave `get_head` nothing to compute a head from"
         );
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(index.contains_key(&CHAIN_B0));
         assert!(index.contains_key(&CHAIN_B1));
 
         // Not a blanket refusal: an unfinalized descendant still goes.
-        assert_eq!(invalidate_subtree(&mut store, CHAIN_B1), 1);
+        assert_eq!(invalidate_subtree(&mut store, CHAIN_B1).unwrap(), 1);
     }
 
     /// `F -- b1 -- b2`, plus `a1`, a sibling of `b1`: every block carries a
@@ -9676,7 +9693,7 @@ mod tests {
     #[test]
     fn a_zero_latest_valid_hash_evicts_the_branch_above_the_finalized_block() {
         let mut store = store_with_a_finalized_payload();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         // As `forkchoiceUpdated` asks, about an imported head, and as an
         // import does, about a block the index does not hold.
@@ -9687,8 +9704,8 @@ mod tests {
             );
         }
 
-        assert_eq!(invalidate_subtree(&mut store, CHAIN_B0), 2);
-        let index = store.block_index();
+        assert_eq!(invalidate_subtree(&mut store, CHAIN_B0).unwrap(), 2);
+        let index = store.block_index().unwrap();
         assert!(index.contains_key(&BLOCK_0), "the finalized block stays");
         assert!(index.contains_key(&CHAIN_A0), "the sibling branch stays");
         assert!(!index.contains_key(&CHAIN_B0));
@@ -9706,7 +9723,7 @@ mod tests {
         store.insert_live_chain_entry(0, below, Root::ZERO);
         store.insert_beacon_el_block_hash(below, 0, below_hash);
         store.insert_live_chain_entry(2, BLOCK_0, below);
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
 
         assert_eq!(
             resolve_invalid_block(&store, &index, CHAIN_B1, CHAIN_B0, Some(below_hash)),
@@ -9729,7 +9746,7 @@ mod tests {
             resolve_invalid_block(&store, &index, BLOCK_0, below, Some(Root::ZERO)),
             BLOCK_0
         );
-        assert_eq!(invalidate_subtree(&mut store, BLOCK_0), 0);
+        assert_eq!(invalidate_subtree(&mut store, BLOCK_0).unwrap(), 0);
     }
 
     /// The floor under [`resolve_invalid_block`]: whatever names a block at
@@ -9744,10 +9761,10 @@ mod tests {
         update_checkpoints(&mut store, finalized, finalized);
 
         // Every row in the fixture is below the epoch-1 start slot.
-        let removed = invalidate_subtree(&mut store, CHAIN_B0);
+        let removed = invalidate_subtree(&mut store, CHAIN_B0).unwrap();
 
         assert_eq!(removed, 0);
-        assert_eq!(store.block_index().len(), 4);
+        assert_eq!(store.block_index().unwrap().len(), 4);
     }
 
     #[test]
@@ -9883,7 +9900,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        let blocks = store.block_index();
+        let blocks = store.block_index().unwrap();
         let node = ForkChoiceNode {
             root: a_root,
             payload_status: PayloadStatus::Pending,
@@ -10396,7 +10413,7 @@ mod tests {
             "the first gloas block's fulu parent is a single-variant FULL node"
         );
 
-        let blocks = store.block_index();
+        let blocks = store.block_index().unwrap();
         let pending_fulu = ForkChoiceNode {
             root: fulu_root,
             payload_status: PayloadStatus::Pending,
@@ -11167,7 +11184,7 @@ mod tests {
             Some("parent_root in store.blocks"),
             "the gate reads the boosted block's parent, which is gone"
         );
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         let boosted = ForkChoiceNode {
             root: boost_root,
             payload_status: PayloadStatus::Pending,
@@ -12037,7 +12054,7 @@ mod tests {
             .unwrap();
         let store = &tree.store;
         let committees = store.committee_cache();
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         let walked = get_head_node(store, &config)
             .unwrap_or_else(|err| panic!("seed {seed} slot {current_slot}: walk failed: {err:?}"));
 
@@ -12336,7 +12353,7 @@ mod tests {
 
                     let store = &tree.store;
                     let context = format!("seed {seed} slot {current_slot} step {step}");
-                    let index = store.block_index();
+                    let index = store.block_index().unwrap();
                     store
                         .proto_array_diff_against_rebuild(&index)
                         .unwrap_or_else(|err| panic!("{context}: {err}"));
@@ -12398,7 +12415,7 @@ mod tests {
             tree.store
                 .set_time_ms(current_slot * config.slot_duration_ms)
                 .unwrap();
-            let index = tree.store.block_index();
+            let index = tree.store.block_index().unwrap();
             get_head_node(&tree.store, &config)
                 .unwrap_or_else(|err| panic!("seed {seed}: {err:?}"));
             assert!(
@@ -12413,6 +12430,7 @@ mod tests {
             let raw = tree
                 .store
                 .proto_array_weights(&index, &balances, bound, WeightRules::Gloas)
+                .unwrap()
                 .unwrap();
             let mut seen = std::collections::HashSet::new();
             for block in &snapshot.blocks {
@@ -12571,7 +12589,7 @@ mod tests {
             });
         }
 
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         let committees = store.committee_cache();
         let rules = ForkRules::PreGloas;
         let mean = |f: &mut dyn FnMut()| {
@@ -12682,7 +12700,7 @@ mod tests {
                 tree.store
                     .set_time_ms(current_slot * config.slot_duration_ms)
                     .unwrap();
-                let index = tree.store.block_index();
+                let index = tree.store.block_index().unwrap();
                 let justified = tree.store.beacon_justified_checkpoint().root;
 
                 let mut by_scan = HashMap::new();
@@ -12771,7 +12789,7 @@ mod tests {
                     .set_time_ms(current_slot * config.slot_duration_ms)
                     .unwrap();
 
-                let index = store.block_index();
+                let index = store.block_index().unwrap();
                 let filtered = get_filtered_block_tree(&store, &index, &config).unwrap();
                 assert_eq!(
                     filtered.len(),
@@ -12810,7 +12828,7 @@ mod tests {
             .unwrap();
         store.delete_live_chain_entries(&[(0, justified_root)]);
 
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(!index.contains_key(&justified_root));
         assert_eq!(index[&child_root], (1, justified_root));
         assert_eq!(
@@ -12993,7 +13011,7 @@ mod tests {
     /// root too.
     fn finalize_at_justified(tree: &mut RandomTree) -> Checkpoint {
         let justified = tree.store.beacon_justified_checkpoint();
-        let (justified_slot, _) = tree.store.block_index()[&justified.root];
+        let (justified_slot, _) = tree.store.block_index().unwrap()[&justified.root];
         let finalized = Checkpoint {
             epoch: justified_slot.div_ceil(preset::slots_per_epoch()),
             root: justified.root,
@@ -13009,7 +13027,7 @@ mod tests {
     /// not that block itself.
     fn keep_only_a_live_boost(tree: &mut RandomTree, finalized_root: Root) {
         let boost_root = tree.store.proposer_boost_root();
-        let index = tree.store.block_index();
+        let index = tree.store.block_index().unwrap();
         if boost_root == finalized_root
             || (!boost_root.is_zero()
                 && !descends_from_justified(&index, boost_root, finalized_root))
@@ -13165,7 +13183,7 @@ mod tests {
         if boost_root.is_zero() {
             return false;
         }
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         let (slot, parent_root) = index[&boost_root];
         if index[&parent_root].0 + 1 < slot {
             return false;
@@ -13811,7 +13829,7 @@ mod tests {
                 Some(EIP_8560_ASSERTION)
             );
             assert!(!store.has_state(&root).expect("get"));
-            assert!(!store.block_index().contains_key(&root));
+            assert!(!store.block_index().unwrap().contains_key(&root));
             assert!(store.equivocating_indices().is_empty());
 
             store.set_enforce_eip_8560(false);

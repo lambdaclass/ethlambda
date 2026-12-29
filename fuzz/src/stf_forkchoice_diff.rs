@@ -369,7 +369,7 @@ fn fork_choice(input: &mut Input) -> Outcome {
         "get_head_node and the specification's get_head disagree"
     );
 
-    let index = store.block_index();
+    let index = store.block_index().unwrap();
     let crate_reference = compute_head(&store, &index, &scenario.config)
         .unwrap_or_else(|err| panic!("compute_head failed on a well-formed store: {err}"));
     assert_eq!(

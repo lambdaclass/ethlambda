@@ -210,9 +210,7 @@ pub(crate) fn has_every_column(present: u128, custody: &[u64]) -> bool {
 /// `Table::DataColumns` alone. A read that fails is an error, never the mask
 /// of whatever keys were read before it.
 pub(crate) fn stored_mask(store: &Store, slot: u64, root: &H256) -> Result<u128, StorageError> {
-    store
-        .data_column_indices_for_strict(slot, root)
-        .map(mask_of)
+    store.data_column_indices_for(slot, root).map(mask_of)
 }
 
 /// The stored columns of each block, one bit per column; see the module

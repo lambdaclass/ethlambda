@@ -2794,7 +2794,12 @@ mod tests {
                 containers::SignedBeaconBlock::Gloas(other.clone()),
             )
             .unwrap();
-        assert!(store.block_index_at_slot(other.message.slot).is_empty());
+        assert!(
+            store
+                .block_index_at_slot(other.message.slot)
+                .unwrap()
+                .is_empty()
+        );
         let network = Arc::new(RecordingNetwork::default());
         let post = gloas_poster(store, &network);
 
