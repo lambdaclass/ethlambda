@@ -1231,10 +1231,10 @@ bounded by the fork its context bytes name, and one whose context is no digest
 the protocol has items at is refused before its length is read. Each of these
 ends the stream.
 
-An answer as a whole is held to its request. The codec that wrote a block or
-column request reads its answer too, and refuses one chunk more than the request
-asked for (`Request::items_asked`), where the protocol's ceiling alone would let
-a peer asked for one block send 128. It also reads at most a budget of SSZ:
+An answer as a whole is held to its request. The codec that wrote a block,
+column or envelope request reads its answer too, and refuses one chunk more than
+the request asked for (`Request::items_asked`), where the protocol's ceiling alone
+would let a peer asked for one block send 128. It also reads at most a budget of SSZ:
 `BLOCKS_RESPONSE_BYTE_BUDGET` (128 MiB) of blocks, on both chains, and
 `COLUMNS_RESPONSE_BYTE_BUDGET` (512 MiB) of sidecars, the item that crosses it
 kept. An answer over its budget is cut, not refused, since a valid range can
@@ -1366,9 +1366,9 @@ decoded before it goes out, as a by-range row is, and one that does not decode
 ends the answer where it is. A named block whose own row does not say its slot
 fails the plan instead, and the request is answered with a server error.
 
-Reading an answer is bounded the same way. A peer may send
-`MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
-whatever was asked, and the reader holds every decoded envelope until the
+Reading an answer is bounded the same way. A peer asked for
+`MAX_REQUEST_PAYLOADS` envelopes may send as many chunks of `MAX_PAYLOAD_SIZE`
+to either protocol, and the reader holds every decoded envelope until the
 stream ends. So it stops reading once `ENVELOPE_RESPONSE_BYTE_BUDGET` (the same
 16 MiB) of envelopes has come in, keeping the one that crosses the budget, and
 returns what it read: under 26 MiB of SSZ an answer. That bounds bytes, not
@@ -1377,8 +1377,8 @@ memory: decoded, an empty transaction is a 24-byte `Vec` where its SSZ is a
 counted. An answer cut there reads as a
 short one, and a by-range requester asks again for the slots after its last
 envelope, as it does when the server stopped at its own budget. The count is a
-limit of another kind: a chunk past `MAX_REQUEST_PAYLOADS` fails the response,
-and nothing read before it is kept.
+limit of another kind: a chunk past what the request asked for, or past
+`MAX_REQUEST_PAYLOADS`, fails the response, and nothing read before it is kept.
 
 What was read is then judged whole against the request, before any envelope is
 checked or forwarded. A by-root answer may carry one envelope per root asked,

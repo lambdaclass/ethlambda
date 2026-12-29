@@ -372,6 +372,7 @@ impl libp2p::request_response::Codec for Codec {
                     label,
                     &context.config,
                     context.genesis_validators_root,
+                    self.asked,
                 )
                 .await?;
                 Ok(lean_encoding::chunked_response(
@@ -2122,12 +2123,25 @@ mod tests {
             },
         ]);
 
+        let envelopes: Vec<_> = (0..3)
+            .map(|offset| envelope_at(gloas_slot() + offset, offset as u8 + 1))
+            .collect();
+        let envelopes_by_range =
+            Request::ExecutionPayloadEnvelopesByRange(ExecutionPayloadEnvelopesByRangeRequest {
+                start_slot: gloas_slot(),
+                count: 2,
+            });
+        let envelopes_by_root =
+            Request::ExecutionPayloadEnvelopesByRoot(vec![Root::ZERO, Root::repeat_byte(1)]);
+
         let blocks = |count: usize| ResponsePayload::Blocks(beacon_blocks[..count].to_vec());
         let lean = |count: usize| ResponsePayload::Blocks(lean_blocks[..count].to_vec());
         let columns =
             |count: usize| ResponsePayload::DataColumnSidecars(sidecars[..count].to_vec());
+        let envelopes =
+            |count: usize| ResponsePayload::ExecutionPayloadEnvelopes(envelopes[..count].to_vec());
         type Answer<'a> = &'a dyn Fn(usize) -> ResponsePayload;
-        let cases: [(&str, &Request, Codec, Answer); 6] = [
+        let cases: [(&str, &Request, Codec, Answer); 8] = [
             (protocols::BLOCKS_BY_RANGE_V2, &by_range, codec(), &blocks),
             (protocols::BLOCKS_BY_ROOT_V2, &by_root, codec(), &blocks),
             (
@@ -2153,6 +2167,18 @@ mod tests {
                 &columns_by_root,
                 codec_for(config.clone()),
                 &columns,
+            ),
+            (
+                protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_V1,
+                &envelopes_by_range,
+                codec_for(gloas_config()),
+                &envelopes,
+            ),
+            (
+                protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1,
+                &envelopes_by_root,
+                codec_for(gloas_config()),
+                &envelopes,
             ),
         ];
         for (protocol, request, codec, answer) in cases {

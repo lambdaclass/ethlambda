@@ -3378,8 +3378,8 @@ A raw snappy preamble declaring more than its data can decompress to is refused
 before the output is allocated, on the message id's path too, which runs on the
 swarm task for every message of an RPC; the bound is the format's own, so no
 valid block is refused. An answer may carry at most as many items as its request
-asked for, on every protocol that answers in chunks, and is read only up to a
-byte budget. A block range answer cut at the budget covers the slots up to its
+asked for, on every protocol that answers in chunks, envelopes included, and is
+read only up to a byte budget. A block range answer cut at the budget covers the slots up to its
 last block alone, on both chains, so range sync asks for the rest rather than
 taking it as empty. A peer has a bounded number of streams open on one fetch
 protocol: twice what the beacon specification lets both sides have, and 32 on
@@ -3404,6 +3404,7 @@ planted_patches = [
     "net-008-block-budget-not-applied.patch",
     "net-008-cut-batch-covers-its-whole-range.patch",
     "net-008-fetch-streams-four-times-over.patch",
+    "net-008-envelope-asked-count-ignored.patch",
     "net-008-envelope-reads-unbounded.patch",
 ]
 
