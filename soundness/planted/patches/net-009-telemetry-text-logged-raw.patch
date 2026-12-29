@@ -1,0 +1,16 @@
+# Planted bug: a telemetry server's error text is logged as it came
+# Invariant: NET-009
+# Expect: writer::tests::a_failures_text_is_kept_on_one_line
+diff --git a/crates/common/telemetry/src/writer.rs b/crates/common/telemetry/src/writer.rs
+index 8f9b11e77..e164e135e 100644
+--- a/crates/common/telemetry/src/writer.rs
++++ b/crates/common/telemetry/src/writer.rs
+@@ -394,7 +394,7 @@ async fn execute(request: RequestBuilder, is_insert: bool) -> Result<(), Failure
+     // would pass for the log's own.
+     let body = read_error_body(response).await;
+     Err(Failure {
+-        message: format!("{status}: {}", one_line(body.trim(), MAX_BODY_IN_MESSAGE)),
++        message: format!("{status}: {}", body.trim().chars().take(MAX_BODY_IN_MESSAGE - 3).collect::<String>()),
+         rejected: is_insert && status == reqwest::StatusCode::BAD_REQUEST,
+     })
+ }

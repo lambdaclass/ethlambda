@@ -1,0 +1,21 @@
+# Planted bug: a telemetry server's error answer is held whole
+# Invariant: NET-009
+# Expect: writer::tests::a_failures_body_is_read_up_to_its_bound
+diff --git a/crates/common/telemetry/src/writer.rs b/crates/common/telemetry/src/writer.rs
+index 8f9b11e77..b3aa7b9c3 100644
+--- a/crates/common/telemetry/src/writer.rs
++++ b/crates/common/telemetry/src/writer.rs
+@@ -403,11 +403,8 @@ async fn execute(request: RequestBuilder, is_insert: bool) -> Result<(), Failure
+ /// broke off.
+ async fn read_error_body(mut response: Response) -> String {
+     let mut body = Vec::new();
+-    while body.len() < MAX_ERROR_BODY_BYTES
+-        && let Ok(Some(chunk)) = response.chunk().await
+-    {
+-        let room = MAX_ERROR_BODY_BYTES - body.len();
+-        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
++    while let Ok(Some(chunk)) = response.chunk().await {
++        body.extend_from_slice(&chunk);
+     }
+     String::from_utf8_lossy(&body).into_owned()
+ }

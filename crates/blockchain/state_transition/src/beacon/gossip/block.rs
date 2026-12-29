@@ -815,7 +815,10 @@ mod tests {
         // With the parent's row in place, the same block passes outright.
         assert_eq!(stateful_checks(&store, &block, block_root), Outcome::Accept);
 
-        assert_eq!(fork_choice::invalidate_subtree(&mut store, descendant), 1);
+        assert_eq!(
+            fork_choice::invalidate_subtree(&mut store, descendant).unwrap(),
+            1
+        );
         assert_eq!(
             stateful_checks(&store, &block, block_root),
             Outcome::Queue(QueueReason::ParentNotReady)

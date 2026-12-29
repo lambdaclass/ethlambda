@@ -1,0 +1,14 @@
+# Planted bug: an unreadable parent state is read again for every column of its block.
+# Invariant: GOSSIP-007
+# Expect: beacon::gossip::column::tests::a_group_reads_an_unreadable_parent_state_once
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -416,7 +416,6 @@
+                         "Could not read a data column's parent state; dropping its group"
+                     );
+                     let dropped = Err(ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal)));
+-                    self.headers.insert(key, dropped);
+                     dropped
+                 }
+                 // The parent's state is not cached and the store is already

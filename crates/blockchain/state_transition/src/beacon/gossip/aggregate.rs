@@ -57,6 +57,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lru::LruCache;
+use tracing::warn;
 
 use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
@@ -600,7 +601,14 @@ pub fn recheck_with_evicted_state(
     // The cheap gates first, so an aggregate no read would be allowed for
     // costs no BLS check: whether a read could happen now, then the chain
     // walk's few point reads.
-    if !store.gossip_read_open(&root, pace) || !on_fork_choice_chain(store, aggregate) {
+    if !store.gossip_read_open(&root, pace) {
+        return Err(unavailable);
+    }
+    let on_chain = on_fork_choice_chain(store, aggregate).map_err(|err| {
+        warn!(%err, "Could not walk back from an aggregate's vote block");
+        Outcome::Ignore(IgnoreReason::Internal)
+    })?;
+    if !on_chain {
         return Err(unavailable);
     }
     let Some(registry) = cached_registry_state(store) else {
@@ -636,7 +644,7 @@ pub fn recheck_with_evicted_state(
 /// target epoch's first slot: the rule [`committee_checks`] answers from the
 /// vote state, answered from `LiveChain` instead, before that state is read
 /// back. `false` also when the walk leaves `LiveChain`, as for a block
-/// finality has pruned.
+/// finality has pruned; a row that does not read is an error.
 ///
 /// Walked parent by parent with point reads ([`Store::live_chain_entry`]),
 /// not a scan of the whole index: the target's epoch is the vote's, in the
@@ -646,16 +654,19 @@ pub fn recheck_with_evicted_state(
 /// The finalized checkpoint's ancestry is left to the checks run on the
 /// state read back: `LiveChain` holds no block below the finalized one, so
 /// only a branch that split off above it could fail there.
-fn on_fork_choice_chain(store: &Store, aggregate: &SignedAggregateAndProof) -> bool {
+fn on_fork_choice_chain(
+    store: &Store,
+    aggregate: &SignedAggregateAndProof,
+) -> Result<bool, ethlambda_storage::Error> {
     let (target_epoch, target_root) = aggregate.target();
     let target_start = compute_start_slot_at_epoch(target_epoch);
     let mut root = aggregate.data().beacon_block_root;
     loop {
-        let Some((slot, parent)) = store.live_chain_entry(&root) else {
-            return false;
+        let Some((slot, parent)) = store.live_chain_entry(&root)? else {
+            return Ok(false);
         };
         if slot <= target_start {
-            return root == target_root;
+            return Ok(root == target_root);
         }
         root = parent;
     }
@@ -815,7 +826,9 @@ pub fn validate(
 mod tests {
     use super::*;
     use crate::beacon::containers::electra;
-    use crate::beacon::gossip::test_support::{seen_aggregates, slot_start_ms, store};
+    use crate::beacon::gossip::test_support::{
+        insert_indexed_block, seen_aggregates, slot_start_ms, store,
+    };
     use crate::beacon::primitives::Slot;
 
     fn capacity(n: usize) -> NonZeroUsize {
@@ -862,6 +875,42 @@ mod tests {
                 root: Root::repeat_byte(2),
             },
         }
+    }
+
+    // -- The walk back from the vote block --------------------------------
+
+    /// A vote block whose `LiveChain` row does not read is this node's failure,
+    /// told apart from one off its target's chain or with no row.
+    #[test]
+    fn a_vote_block_whose_live_chain_row_does_not_read_is_an_error() {
+        use ethlambda_storage::{StorageBackend as _, Table, backend::InMemoryBackend};
+        use ethlambda_types::checkpoint::Checkpoint;
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let config = Config::mainnet();
+        let mut store = Store::init_beacon(
+            backend.clone(),
+            0,
+            config,
+            Root::ZERO,
+            Checkpoint::default(),
+            0,
+        );
+        let [vote_block, target] = [1, 2].map(Root::repeat_byte);
+        let aggregate = aggregate_with(1, 7, 0, &[true]);
+        assert!(!on_fork_choice_chain(&store, &aggregate).unwrap());
+        let start = compute_start_slot_at_epoch(1);
+        insert_indexed_block(&mut store, start, target, Root::ZERO);
+        insert_indexed_block(&mut store, start + 1, vote_block, target);
+        assert!(on_fork_choice_chain(&store, &aggregate).unwrap());
+
+        let row = [(start + 1).to_be_bytes().as_slice(), &vote_block.0].concat();
+        let mut batch = backend.begin_write().unwrap();
+        batch
+            .put_batch(Table::LiveChain, vec![(row, vec![1; 3])])
+            .unwrap();
+        batch.commit().unwrap();
+        assert!(on_fork_choice_chain(&store, &aggregate).is_err());
     }
 
     // -- PackedBits / superset semantics --------------------------------

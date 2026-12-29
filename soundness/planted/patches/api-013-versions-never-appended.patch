@@ -1,0 +1,16 @@
+# Planted bug: no block names its clients, whatever the operator asked for
+# Invariant: API-013
+# Expect: beacon::validator_client_tests::a_block_request_without_graffiti_gets_the_version_suffix_alone
+diff --git a/crates/net/rpc/src/beacon/graffiti.rs b/crates/net/rpc/src/beacon/graffiti.rs
+index f00ba7d56..e8bf0e64a 100644
+--- a/crates/net/rpc/src/beacon/graffiti.rs
++++ b/crates/net/rpc/src/beacon/graffiti.rs
+@@ -146,7 +146,7 @@ pub(crate) fn with_client_versions(
+     el: Option<&ClientVersionV1>,
+     own: &OwnVersion,
+ ) -> Bytes32 {
+-    if !own.in_graffiti {
++    if own.in_graffiti || !own.in_graffiti {
+         return graffiti;
+     }
+     let padding = graffiti

@@ -1,0 +1,16 @@
+# Planted bug: a peer lowers its claim out of the session's range, and leaves its batch behind for free
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_that_withdraws_with_a_batch_out_is_failed_for_it_once
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index 01803b9f9..201ebbf41 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -697,7 +697,7 @@ fn drops_below_the_cursor(server: &P2PServer, peer: &PeerId, head_slot: u64) ->
+         && server
+             .range_sync_state
+             .as_ref()
+-            .is_some_and(|state| head_slot < state.current_range.start)
++            .is_some_and(|_| false)
+ }
+ 
+ /// The last slot of the batch in flight, if `peer` owes the session it.

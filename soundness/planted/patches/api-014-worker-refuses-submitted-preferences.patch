@@ -1,0 +1,15 @@
+# Planted bug: the worker prepares only for a prepare_beacon_proposer registration.
+# Invariant: API-014
+# Expect: payload_attributes::tests::submitted_preferences_have_the_node_prepare_for_their_proposer
+diff --git a/crates/blockchain/src/payload_attributes.rs b/crates/blockchain/src/payload_attributes.rs
+--- a/crates/blockchain/src/payload_attributes.rs
++++ b/crates/blockchain/src/payload_attributes.rs
+@@ -691,7 +691,7 @@ pub(crate) fn next_payload(
+                 let market = &preparation.builder_market;
+                 market.preferences_submitted(proposal_slot, signed.message.dependent_root)
+             });
+-            if !submitted && !prepares_for(proposal.proposer) {
++            if !prepares_for(proposal.proposer) {
+                 return Ok(None);
+             }
+             let (fee_recipient, _) = gloas_fee_recipient(

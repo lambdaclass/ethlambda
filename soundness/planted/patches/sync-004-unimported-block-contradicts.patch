@@ -1,0 +1,16 @@
+# Planted bug: a block another peer delivered fails the peers that answered its slot empty before it imports
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_block_that_never_imports_fails_no_peer_that_answered_it_empty
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index f9040495e..8990b3ab6 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -697,7 +697,7 @@ pub(crate) fn fail_contradicted_peers(server: &mut P2PServer) {
+                 .inspect_err(|err| warn!(%err, "Block lookup failed; taking the block for one not imported yet"))
+                 .unwrap_or(false)
+         });
+-        if imported {
++        if imported || contradiction.through > 0 {
+             let through = contradicted.entry(contradiction.peer).or_default();
+             *through = contradiction.through.max(*through);
+         }

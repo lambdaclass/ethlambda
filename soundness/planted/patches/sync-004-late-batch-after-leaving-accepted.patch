@@ -1,0 +1,16 @@
+# Planted bug: a batch from a peer that left the session is taken as the session's own
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_batch_from_a_peer_that_left_the_session_is_dropped
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index bda3801e8..f5243939f 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1754,7 +1754,7 @@ fn drop_departed_peers_batch(
+     let departed = server
+         .range_sync_state
+         .as_mut()
+-        .filter(|state| !state.peer_set.contains_key(peer));
++        .filter(|state| state.peer_set.is_empty());
+     let Some(state) = departed else {
+         return false;
+     };

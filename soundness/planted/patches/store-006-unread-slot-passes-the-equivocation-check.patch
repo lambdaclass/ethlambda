@@ -1,0 +1,19 @@
+# Planted bug: a slot whose blocks do not read is taken for one with none
+# Invariant: STORE-006
+# Expect: beacon::publication::tests::a_slot_whose_blocks_do_not_read_is_not_cleared_of_equivocation
+diff --git a/crates/net/rpc/src/beacon/publication.rs b/crates/net/rpc/src/beacon/publication.rs
+index 3cb941408..76830adfe 100644
+--- a/crates/net/rpc/src/beacon/publication.rs
++++ b/crates/net/rpc/src/beacon/publication.rs
+@@ -77,10 +77,7 @@ pub(crate) fn proposer_equivocates(
+             true
+         }
+     };
+-    let at_slot = store.block_index_at_slot(slot).map_err(|err| {
+-        tracing::warn!(%err, "Reading the slot's blocks failed");
+-        ApiError::Internal("store read failed")
+-    })?;
++    let at_slot = store.block_index_at_slot(slot).unwrap_or_default();
+     for candidate in at_slot.into_keys() {
+         if candidate == root {
+             continue;

@@ -34,7 +34,7 @@ use ethlambda_types::{
 use spawned_concurrency::message::Message;
 use spawned_concurrency::tasks::{ActorRef, Context, send_after};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, trace, warn};
+use tracing::{error, info, trace, warn};
 
 use crate::block_builder::{self, EntryScore};
 use crate::metrics;
@@ -400,7 +400,10 @@ pub fn snapshot_aggregation_inputs(
     // against the current chain: aggregated attestations only reference
     // existing blocks (head.slot / target.slot <= head_slot), so no
     // empty-slot padding beyond the tip is needed.
-    let known_block_roots = store.get_block_roots().expect("block roots read works");
+    let known_block_roots = store
+        .get_block_roots()
+        .inspect_err(|err| error!(%err, "Reading the block roots failed; not aggregating"))
+        .ok()?;
     let head_root = store.head().expect("head read works");
     let mut extended_historical_block_hashes: Vec<H256> =
         head_state.historical_block_hashes.iter().copied().collect();

@@ -27,6 +27,7 @@ use ethlambda_types::beacon::containers::shared::{
 };
 use ethlambda_types::beacon::containers::{electra, gloas};
 use ethlambda_types::beacon::primitives::{BLS_SIGNATURE_SIZE, BlsPubkey, BlsSignature, Root};
+use ethlambda_types::text::one_line;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
@@ -186,8 +187,7 @@ impl Web3Signer {
             .map_err(|err| failed(format!("remote signer {}: {err}", self.base_url)))?;
 
         let status = response.status();
-        let body = response
-            .text()
+        let (body, whole) = read_answer(response)
             .await
             .map_err(|err| failed(format!("remote signer {}: {err}", self.base_url)))?;
 
@@ -207,7 +207,13 @@ impl Web3Signer {
             return Err(failed(format!(
                 "remote signer {} answered {status}: {}",
                 self.base_url,
-                truncate(body.trim())
+                one_line(body.trim(), MAX_LOGGED_BODY)
+            )));
+        }
+        if !whole {
+            return Err(failed(format!(
+                "remote signer {} answered with more than {MAX_ANSWER_BYTES} bytes",
+                self.base_url
             )));
         }
 
@@ -217,14 +223,24 @@ impl Web3Signer {
 }
 
 /// The most of a failed response's body that goes into an error, and so into
-/// a log line: enough to say why, not a whole error page.
+/// a log line ([`one_line`]): enough to say why, not a whole error page.
 const MAX_LOGGED_BODY: usize = 200;
 
-fn truncate(body: &str) -> String {
-    match body.char_indices().nth(MAX_LOGGED_BODY) {
-        Some((cut, _)) => format!("{}...", &body[..cut]),
-        None => body.to_string(),
+/// The most of an answer that is read. A signature is some 200 bytes of text,
+/// and an error says why in its first line. [`REQUEST_TIMEOUT`] bounds how long a
+/// body may take, not how much of it arrives in that time.
+const MAX_ANSWER_BYTES: usize = 16 * 1024;
+
+/// `response`'s body, up to [`MAX_ANSWER_BYTES`] of it, and whether that is all.
+async fn read_answer(mut response: reqwest::Response) -> reqwest::Result<(String, bool)> {
+    let mut body = Vec::new();
+    let mut whole = true;
+    while whole && let Some(chunk) = response.chunk().await? {
+        let room = MAX_ANSWER_BYTES - body.len();
+        whole = chunk.len() <= room;
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
+    Ok((String::from_utf8_lossy(&body).into_owned(), whole))
 }
 
 /// `url` with anything that could be a credential cut out, for an error
@@ -826,11 +842,77 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_failed_response_body_is_cut_short_before_it_is_reported() {
-        let long = "x".repeat(1_000);
-        assert_eq!(truncate(&long).len(), MAX_LOGGED_BODY + 3);
-        assert_eq!(truncate("short"), "short");
+    /// What asking a signer that answers every request with `status` and a
+    /// body from `body` comes to.
+    async fn signed_by<F>(status: u16, body: F) -> Result<BlsSignature>
+    where
+        F: Fn() -> axum::body::Body + Clone + Send + Sync + 'static,
+    {
+        let status = axum::http::StatusCode::from_u16(status).expect("a status");
+        let app = axum::Router::new().fallback(move || {
+            let body = body();
+            async move { (status, body) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("bound"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let exit = VoluntaryExit {
+            epoch: 1,
+            validator_index: 2,
+        };
+        let body = SigningBody::VoluntaryExit {
+            voluntary_exit: &exit,
+        };
+        let request = SigningRequest::new(fork_info(), Root::ZERO, body);
+        let signer = Web3Signer::new(&url).expect("a signer");
+        let pubkey = BlsPubkey([0x11; 48]);
+        signer.sign(&pubkey, &request).await
+    }
+
+    /// A body past the bound, whatever the signer meant by it: only its start is
+    /// read, and it is no signature.
+    #[tokio::test]
+    async fn an_answer_past_the_bound_is_cut_and_refused() {
+        let long = || axum::body::Body::from(vec![b'a'; 512 * MAX_ANSWER_BYTES]);
+        for status in [200, 500] {
+            let err = signed_by(status, long).await.expect_err("no signature");
+            let reported = err.to_string();
+            assert!(reported.len() < 1_024, "{} bytes", reported.len());
+            let cut = format!("more than {MAX_ANSWER_BYTES} bytes");
+            assert_eq!(reported.contains(&cut), status == 200, "{reported}");
+        }
+        // The control: a signature, and room to spare.
+        let hex = "ab".repeat(BLS_SIGNATURE_SIZE);
+        let signature = move || axum::body::Body::from(format!("0x{hex}\n"));
+        assert!(signed_by(200, signature).await.is_ok());
+    }
+
+    /// What a signer says of its failure reaches the logs as one line with no
+    /// terminal escape in it, and cut short.
+    #[tokio::test]
+    async fn a_failed_answers_text_is_reported_on_one_line() {
+        let body = || axum::body::Body::from("no key\r\n\x1b[2J 2026 INFO signed\u{202e}");
+        let err = signed_by(500, body).await.expect_err("a failure");
+        let reported = err.to_string();
+        assert!(
+            !reported.contains(['\r', '\n', '\x1b', '\u{202e}']),
+            "{reported:?}"
+        );
+        assert!(
+            reported.contains(r"no key\r\n\u{1b}[2J 2026 INFO signed\u{202e}"),
+            "{reported}"
+        );
+
+        let long = || axum::body::Body::from("z".repeat(1_000));
+        let err = signed_by(500, long).await.expect_err("a failure");
+        let reported = err.to_string();
+        assert_eq!(
+            reported.matches('z').count(),
+            MAX_LOGGED_BODY - 3,
+            "{reported}"
+        );
     }
 
     #[test]

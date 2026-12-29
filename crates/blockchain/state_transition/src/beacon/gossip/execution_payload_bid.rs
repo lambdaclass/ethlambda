@@ -42,7 +42,7 @@ use crate::beacon::helpers::gloas::{
     can_builder_cover_bid, get_pending_balance_to_withdraw_for_builder, is_active_builder,
 };
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
-use crate::beacon::lean_boundary::lean_state_unreachable;
+use crate::beacon::lean_boundary::{lean_block_unreachable, lean_state_unreachable};
 use crate::beacon::preset;
 use crate::beacon::primitives::{Epoch, ExecutionBlockHash, Root, Slot};
 use crate::beacon::stf;
@@ -214,20 +214,27 @@ fn head_view(store: &Store) -> Result<HeadView, Outcome> {
                 bid_parent_hash: inner.latest_execution_payload_bid.parent_block_hash,
                 bid_block_hash: inner.latest_execution_payload_bid.block_hash,
             }),
-            other => match pre_gloas_payload(other) {
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_) => match pre_gloas_payload(&state) {
                 Some((block_hash, _)) => Ok(HeadView::PreGloas {
                     root: node.root,
                     block_hash,
                 }),
                 None => Err(Outcome::Ignore(IgnoreReason::NotOnHeadBranch)),
             },
+            BeaconState::Lean(_) => lean_state_unreachable("execution_payload_bid::head_view"),
         };
     }
     let block = store
         .get_signed_block(&node.root)
         .map_err(|_| internal())?
         .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))?;
-    match block {
+    match &block {
         SignedBeaconBlock::Gloas(block) => {
             let bid = &block.message.body.signed_execution_payload_bid.message;
             Ok(HeadView::Gloas {
@@ -238,13 +245,20 @@ fn head_view(store: &Store) -> Result<HeadView, Outcome> {
                 bid_block_hash: bid.block_hash,
             })
         }
-        other => match other.execution_block_hash() {
+        SignedBeaconBlock::Phase0(_)
+        | SignedBeaconBlock::Altair(_)
+        | SignedBeaconBlock::Bellatrix(_)
+        | SignedBeaconBlock::Capella(_)
+        | SignedBeaconBlock::Deneb(_)
+        | SignedBeaconBlock::Electra(_)
+        | SignedBeaconBlock::Fulu(_) => match block.execution_block_hash() {
             Some(block_hash) => Ok(HeadView::PreGloas {
                 root: node.root,
                 block_hash,
             }),
             None => Err(Outcome::Ignore(IgnoreReason::NotOnHeadBranch)),
         },
+        SignedBeaconBlock::Lean(_) => lean_block_unreachable("execution_payload_bid::head_view"),
     }
 }
 
@@ -287,7 +301,9 @@ pub fn is_bid_compatible_with_head(
                 // The head's own slot is the only one the equivocation check
                 // reads, so this seeks to it rather than building the whole
                 // live index: no part of the bid is authenticated yet.
-                let index = store.block_index_at_slot(slot);
+                let index = store
+                    .block_index_at_slot(slot)
+                    .map_err(|_| Outcome::Ignore(IgnoreReason::Internal))?;
                 return fork_choice::is_proposer_equivocation(store, &index, node.root)
                     .map_err(internal);
             }

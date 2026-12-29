@@ -69,6 +69,15 @@
 //! progress at once has a gate of its own around the whole of each
 //! (`envelope_publishes`).
 //!
+//! A publish's body is admitted before it is read. It runs to tens of
+//! megabytes ([`super::MAX_PUBLISH_BODY_BYTES`]), so read first and admitted
+//! after, any number of them could be in memory at once. Its permit stays with
+//! the bytes until they are decoded and dropped ([`AdmittedBody`]), the wait
+//! for a `publish_jobs` permit included. It is no `publish_jobs` permit, which
+//! a caller sending its body slowly would then hold, and the bodies of blocks
+//! (`block_bodies`) and of envelopes (`envelope_bodies`) have a gate each, so
+//! envelopes sent slowly, or waiting for a place, keep no block out.
+//!
 //! Validator duty and pool submissions are admitted apart from reads too: the
 //! checks of a submitted attestation batch, aggregate, payload attestation,
 //! operation or execution payload bid run under a `submission_jobs` permit,
@@ -93,6 +102,7 @@
 
 use std::{
     convert::Infallible,
+    ops::Deref,
     sync::{
         Arc, LazyLock,
         atomic::{AtomicUsize, Ordering},
@@ -199,6 +209,17 @@ impl Gate {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) | Err(_) => Err(self.saturated()),
         }
+    }
+
+    /// Read `request`'s body under one of this gate's permits, taken before any
+    /// of it is read and kept with the bytes ([`read_admitted_body`]).
+    pub(crate) async fn read_body(&self, request: Request) -> Result<AdmittedBody, Response> {
+        let permit = self.enter().await.map_err(IntoResponse::into_response)?;
+        let bytes = read_admitted_body(request).await?;
+        Ok(AdmittedBody {
+            bytes,
+            _permit: permit,
+        })
     }
 
     /// Run `work` on the blocking pool under one of this gate's permits,
@@ -316,6 +337,11 @@ pub(crate) struct AdmissionLimits {
     /// Concurrent validator duty computations (proposer, attester and sync
     /// committee duties, and aggregate attestations).
     pub(crate) duty_jobs: usize,
+    /// Bodies of block and blinded block publishes in memory at once, from the
+    /// first byte read to the end of their decode.
+    pub(crate) block_bodies: usize,
+    /// Bodies of execution payload envelope publishes, likewise.
+    pub(crate) envelope_bodies: usize,
     /// Concurrent block, blinded block and execution payload envelope
     /// publishes, from the body's decode to the last check.
     pub(crate) publish_jobs: usize,
@@ -366,6 +392,8 @@ impl Default for AdmissionLimits {
             state_exports: 1,
             jobs: half_the_cores(parallelism),
             duty_jobs: half_the_cores(parallelism),
+            block_bodies: 4,
+            envelope_bodies: 4,
             publish_jobs: 2,
             envelope_publishes: 8,
             proposal_jobs: 2,
@@ -435,6 +463,21 @@ pub(crate) async fn read_admitted_body(request: Request) -> Result<Bytes, Respon
         .map_err(IntoResponse::into_response)
 }
 
+/// A request body with the permit it was read under ([`Gate::read_body`]),
+/// released when the bytes are dropped.
+pub(crate) struct AdmittedBody {
+    bytes: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Deref for AdmittedBody {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// How many requests may queue behind a busy gate.
 pub(crate) const MAX_WAITING: usize = 32;
 /// How many requests may queue behind the two read gates, `jobs` and
@@ -459,6 +502,8 @@ pub(crate) struct RpcAdmission {
     pub(crate) state_exports: Gate,
     pub(crate) jobs: Gate,
     pub(crate) duty_jobs: Gate,
+    pub(crate) block_bodies: Gate,
+    pub(crate) envelope_bodies: Gate,
     pub(crate) publish_jobs: Gate,
     pub(crate) envelope_publishes: Gate,
     pub(crate) proposal_jobs: Gate,
@@ -492,6 +537,13 @@ impl RpcAdmission {
             state_exports: Gate::new("state_exports", limits.state_exports, 4, MAX_EXPORT_WAIT),
             jobs: Gate::new("jobs", limits.jobs, MAX_READ_WAITING, MAX_WAIT),
             duty_jobs: Gate::new("duty_jobs", limits.duty_jobs, MAX_READ_WAITING, MAX_WAIT),
+            block_bodies: Gate::new("block_bodies", limits.block_bodies, MAX_WAITING, MAX_WAIT),
+            envelope_bodies: Gate::new(
+                "envelope_bodies",
+                limits.envelope_bodies,
+                MAX_WAITING,
+                MAX_WAIT,
+            ),
             publish_jobs: Gate::new("publish_jobs", limits.publish_jobs, MAX_WAITING, MAX_WAIT),
             envelope_publishes: Gate::new(
                 "envelope_publishes",
@@ -772,6 +824,7 @@ pub(crate) fn permit_body(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Body 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt as _;
 
     #[tokio::test]
@@ -1201,6 +1254,32 @@ mod tests {
         assert!(saturated.publish_jobs.try_enter().is_err());
         drop(job);
         assert_eq!(saturated.jobs.run_blocking(|| 1).await.unwrap(), 1);
+    }
+
+    /// A body holds its permit from before its first byte is read until its
+    /// bytes are dropped, and one that did not arrive gives it back.
+    #[tokio::test]
+    async fn a_read_body_holds_its_permit_until_it_is_dropped() {
+        let gate = Gate::new("bodies", 1, 0, Duration::ZERO);
+        let request = |body| Request::post("/").body(body).unwrap();
+
+        let body = gate.read_body(request(Body::from("block"))).await;
+        let body = body.unwrap_or_else(|_| panic!("admitted"));
+        assert_eq!(&*body, b"block");
+        assert_eq!(gate.available(), 0);
+        let refused = gate.read_body(request(Body::from("another"))).await;
+        let refused = refused.err().expect("no permit is free");
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(body);
+        assert_eq!(gate.available(), 1);
+
+        let broken = futures_util::stream::once(async { Err::<Bytes, _>("cut short") });
+        let failed = gate.read_body(request(Body::from_stream(broken))).await;
+        assert_eq!(
+            failed.err().map(|refusal| refusal.status()),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(gate.available(), 1);
     }
 
     /// Half the cores, rounded up, never none and never more than six.

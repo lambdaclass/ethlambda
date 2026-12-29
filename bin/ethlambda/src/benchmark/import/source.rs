@@ -9,10 +9,11 @@
 //! takes `&impl CorpusSource`, and `fetch` does the same), so there is no
 //! reason to pay for `async-trait`'s boxing.
 
-use ethlambda_p2p::beacon::decode;
+use ethlambda_p2p::{MAX_PAYLOAD_SIZE, beacon::decode};
 use ethlambda_types::beacon::config::Config;
 
 use super::corpus::hex_root;
+use crate::checkpoint_sync::{MAX_STATE_SIZE, read_body};
 
 /// How many epochs [`resolve_anchor`] steps back past an empty first slot
 /// before giving up.
@@ -149,8 +150,9 @@ impl HttpSource {
     }
 
     /// GET `url` with an `application/octet-stream` accept header, mapping a
-    /// `404` to `None`. Any other non-2xx status is an error.
-    async fn fetch_bytes(&self, url: &str) -> eyre::Result<Option<Vec<u8>>> {
+    /// `404` to `None`. Any other non-2xx status is an error, and so is a body
+    /// of more than `max` bytes.
+    async fn fetch_bytes(&self, url: &str, max: usize) -> eyre::Result<Option<Vec<u8>>> {
         let response = self
             .client
             .get(url)
@@ -160,8 +162,7 @@ impl HttpSource {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let bytes = response.error_for_status()?.bytes().await?;
-        Ok(Some(bytes.to_vec()))
+        Ok(Some(read_body(response.error_for_status()?, max).await?))
     }
 
     /// Fetch and decode the block the Beacon API's block-id grammar names
@@ -171,7 +172,10 @@ impl HttpSource {
     /// uses, so a `parent_root` this method hands back compares equal to the
     /// `root` of the block it names.
     async fn fetch_block(&self, id: &str) -> eyre::Result<Option<(BlockRef, Vec<u8>)>> {
-        let Some(bytes) = self.fetch_bytes(&self.block_url(id)).await? else {
+        let Some(bytes) = self
+            .fetch_bytes(&self.block_url(id), MAX_PAYLOAD_SIZE)
+            .await?
+        else {
             return Ok(None);
         };
         let block = decode::decode_block(&self.config, &bytes)
@@ -209,7 +213,7 @@ impl CorpusSource for HttpSource {
 
     async fn block_bytes_by_root(&self, root: &str) -> eyre::Result<Vec<u8>> {
         let url = self.block_url(root);
-        self.fetch_bytes(&url)
+        self.fetch_bytes(&url, MAX_PAYLOAD_SIZE)
             .await?
             .ok_or_else(|| eyre::eyre!("block {root} not found at {url}"))
     }
@@ -219,7 +223,7 @@ impl CorpusSource for HttpSource {
         // A source having no historical state this old is the most likely
         // failure in practice: most beacon nodes only serve recent states.
         // Name the endpoint so the operator knows which one to check.
-        self.fetch_bytes(&url)
+        self.fetch_bytes(&url, MAX_STATE_SIZE)
             .await?
             .ok_or_else(|| eyre::eyre!("state at slot {slot} not found at {url}"))
     }
@@ -228,6 +232,10 @@ impl CorpusSource for HttpSource {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::checkpoint_sync::{
+        BodyError,
+        anchor_envelope_tests::{serve, serve_without_end},
+    };
     use std::collections::HashMap;
 
     /// Mainnet's epoch length, so the slot numbers below read the way a real
@@ -324,6 +332,34 @@ pub(crate) mod tests {
         async fn state_bytes_at_slot(&self, _slot: u64) -> eyre::Result<Vec<u8>> {
             Ok(crate::beacon::mainnet_genesis_state()?.to_ssz())
         }
+    }
+
+    /// A block is read up to the size one can be gossiped at, and a state,
+    /// larger than any block, up to its own cap.
+    #[tokio::test]
+    async fn blocks_and_states_are_each_read_up_to_their_own_cap() {
+        let source = |url| HttpSource::new(url, Config::mainnet()).unwrap();
+        let past_a_block = vec![0; MAX_PAYLOAD_SIZE + 1];
+        let too_large = |err: eyre::Report, cap| match err.downcast_ref() {
+            Some(BodyError::TooLarge { max }) => *max == cap,
+            _ => false,
+        };
+
+        let (url, _) = serve("200 OK", past_a_block.clone()).await;
+        let block = source(url).block_bytes_by_root("0x00").await;
+        let refused = block.map(|bytes| bytes.len()).unwrap_err();
+        assert!(too_large(refused, MAX_PAYLOAD_SIZE));
+        let (url, _) = serve("200 OK", past_a_block.clone()).await;
+        let block = source(url).block_with_bytes_at_slot(1).await;
+        assert!(too_large(block.unwrap_err(), MAX_PAYLOAD_SIZE));
+
+        let (url, _) = serve("200 OK", past_a_block.clone()).await;
+        let state = source(url).state_bytes_at_slot(1).await.unwrap();
+        assert_eq!(state.len(), past_a_block.len());
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 1073741825\r\n\r\n";
+        let (url, _) = serve_without_end(head).await;
+        let state = source(url).state_bytes_at_slot(1).await;
+        assert!(too_large(state.unwrap_err(), MAX_STATE_SIZE));
     }
 
     #[tokio::test]

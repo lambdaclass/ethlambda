@@ -1,0 +1,16 @@
+# Planted bug: another peer's block in slots answered empty is held against nobody
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index f9040495e..183ba6b52 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -706,7 +706,7 @@ pub(crate) fn fail_contradicted_peers(server: &mut P2PServer) {
+         .contradictions
+         .retain(|contradiction| !contradicted.contains_key(&contradiction.peer));
+     for (peer, through) in contradicted {
+-        fail_empty_answers(server, &peer, through);
++        debug!(%peer, through, "Another peer's block contradicts empty answers");
+     }
+ }
+ 

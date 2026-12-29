@@ -1,0 +1,16 @@
+# Planted bug: a column of a branch this node finalized away from is held against its sender
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::a_finality_disagreement_is_not_held_against_a_columns_sender
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index bda3801e8..a8017f5d8 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2068,7 +2068,7 @@ fn hold_bad_columns_against(
+ ) {
+     let refused = verdicts
+         .iter()
+-        .filter(|(_, verdict)| verdict.is_forged())
++        .filter(|(_, verdict)| verdict.is_rejected())
+         .count();
+     if refused == 0 {
+         return;

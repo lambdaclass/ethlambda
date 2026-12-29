@@ -1,0 +1,14 @@
+# Planted bug: a resumed node reports head, justified and finalized slot 0 until its first tick ends.
+# Invariant: MET-001
+# Expect: a_resumed_store_seeds_the_slot_gauges
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -500,7 +500,6 @@ impl BlockChain {
+ /// The current slot is among them because dashboards subtract the head from it.
+ pub fn seed_chain_metrics(store: &Store) {
+     metrics::update_current_slot(wall_clock_slot(store));
+-    publish_chain_slots(store);
+     // Lean-only: a beacon store keeps no safe target.
+     if store.chain() == Chain::Lean {
+         metrics::update_safe_target_slot(store.safe_target_slot());

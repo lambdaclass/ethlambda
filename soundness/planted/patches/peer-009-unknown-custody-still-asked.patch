@@ -1,0 +1,16 @@
+# Planted bug: a peer that served a forged column is still asked while its custody is unknown
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 78b8e2068..ffb93861c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4461,7 +4461,7 @@ fn peers_of_unknown_custody(server: &P2PServer) -> Vec<PeerId> {
+     server
+         .connected_peers
+         .keys()
+-        .filter(|peer| !server.peer_custody.contains_key(peer) && may_ask_for_columns(server, peer))
++        .filter(|peer| !server.peer_custody.contains_key(peer) && !server.lifecycles.is_closing(peer))
+         .copied()
+         .collect()
+ }

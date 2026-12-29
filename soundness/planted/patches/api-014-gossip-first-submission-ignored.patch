@@ -1,0 +1,17 @@
+# Planted bug: a submission gossip was ahead of registers nobody.
+# Invariant: API-014
+# Expect: beacon::proposer_preferences::tests::submitting_preferences_gossip_already_brought_marks_them
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -452,7 +452,9 @@ async fn post_proposer_preferences(
+ /// success. Held ones are marked as submitted here, which has the node prepare
+ /// payloads for their proposer, whether gossip or a request recorded them.
+ fn holds(market: &SharedBuilderMarket, signed: &SignedProposerPreferences) -> bool {
+-    market.note_preferences_submitted(signed)
++    let message = &signed.message;
++    let held = market.preferences(message.proposal_slot, message.dependent_root);
++    held.as_ref() == Some(signed)
+ }
+ 
+ /// Validate, record and publish each entry, in order. Every check of whether

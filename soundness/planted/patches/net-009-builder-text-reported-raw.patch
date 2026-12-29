@@ -1,0 +1,21 @@
+# Planted bug: a builder's error text is reported with what reorders or breaks a line in it
+# Invariant: NET-009
+# Expect: beacon::builder_preferences::tests::a_builders_message_is_reported_on_one_line
+diff --git a/crates/net/rpc/src/beacon/builder_preferences.rs b/crates/net/rpc/src/beacon/builder_preferences.rs
+index bd3c06fa3..ffc7c8588 100644
+--- a/crates/net/rpc/src/beacon/builder_preferences.rs
++++ b/crates/net/rpc/src/beacon/builder_preferences.rs
+@@ -863,7 +863,12 @@ async fn diagnostic(mut response: reqwest::Response) -> String {
+         .ok()
+         .and_then(|json| json.get("message")?.as_str().map(str::to_owned))
+         .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+-    one_line(message.trim(), MAX_DIAGNOSTIC_BYTES)
++    message
++        .trim()
++        .chars()
++        .take(MAX_DIAGNOSTIC_BYTES)
++        .map(|c| if c.is_control() { ' ' } else { c })
++        .collect()
+ }
+ 
+ #[cfg(test)]

@@ -950,9 +950,13 @@ impl QueueField {
     }
 
     fn too_early(self) -> ApiError {
-        match self.since() {
-            ForkName::Fulu => ApiError::BadRequest("the requested state is prior to Fulu"),
-            _ => ApiError::BadRequest("the requested state is prior to Electra"),
+        match self {
+            Self::ProposerLookahead => ApiError::BadRequest("the requested state is prior to Fulu"),
+            Self::PendingDeposits
+            | Self::PendingConsolidations
+            | Self::PendingPartialWithdrawals => {
+                ApiError::BadRequest("the requested state is prior to Electra")
+            }
         }
     }
 
@@ -983,7 +987,16 @@ impl QueueField {
             }
             (Self::ProposerLookahead, BeaconState::Fulu(s)) => s.proposer_lookahead.to_ssz(),
             (Self::ProposerLookahead, BeaconState::Gloas(s)) => s.proposer_lookahead.to_ssz(),
-            _ => return None,
+            (Self::ProposerLookahead, BeaconState::Electra(_))
+            | (
+                _,
+                BeaconState::Phase0(_)
+                | BeaconState::Altair(_)
+                | BeaconState::Bellatrix(_)
+                | BeaconState::Capella(_)
+                | BeaconState::Deneb(_)
+                | BeaconState::Lean(_),
+            ) => return None,
         })
     }
 }
@@ -1030,7 +1043,16 @@ impl Serialize for QueueView<'_> {
             (QueueField::ProposerLookahead, BeaconState::Gloas(s)) => {
                 quoted_u64_seq::serialize(&s.proposer_lookahead, serializer)
             }
-            _ => Err(S::Error::custom("the state's fork has no such field")),
+            (QueueField::ProposerLookahead, BeaconState::Electra(_))
+            | (
+                _,
+                BeaconState::Phase0(_)
+                | BeaconState::Altair(_)
+                | BeaconState::Bellatrix(_)
+                | BeaconState::Capella(_)
+                | BeaconState::Deneb(_)
+                | BeaconState::Lean(_),
+            ) => Err(S::Error::custom("the state's fork has no such field")),
         }
     }
 }
@@ -1572,7 +1594,7 @@ mod tests {
             assert!(record.checkpoints.is_some());
             assert_eq!(record.hashes.bid_parent, None);
         }
-        assert!(store.publish_fork_choice_snapshot(&store.block_index()));
+        assert!(store.publish_fork_choice_snapshot(&store.block_index().unwrap()));
         let response = crate::beacon::debug::routes()
             .with_state(store.clone())
             .oneshot(

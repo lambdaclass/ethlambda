@@ -1,0 +1,16 @@
+# Planted bug: a peer not asked for columns sets off a lookup when it says what it keeps
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::a_peer_not_asked_for_columns_sets_off_no_lookup_by_reconnecting
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 09b204dd7..1d9f8d62d 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -336,7 +336,7 @@ async fn handle_outbound_response(
+                 let learned = handle_metadata_response(server, peer, metadata);
+                 // A peer that may not be asked is no new custodian: the lookup
+                 // would go to the others again, and start the columns' wait over.
+-                if may_ask_for_columns(server, &peer) {
++                if server.connected_peers.contains_key(&peer) {
+                     crate::ask_new_custodian(server, &learned).await;
+                 }
+                 // A peer's custody usually becomes known here, so

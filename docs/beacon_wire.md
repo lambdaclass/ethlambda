@@ -553,9 +553,22 @@ here as on most of mainnet.
 | `beacon_aggregate_and_proof` | 0.5 | scored |
 | `beacon_attestation_{0..63}` | 1/64 each | scored |
 | `voluntary_exit`, `proposer_slashing`, `attester_slashing` | 0.05 each | off |
+| `data_column_sidecar_{0..127}` | invalid messages (P4) only | off |
 
-Columns, sync committee contributions and BLS changes carry no topic
-parameters. Only Prysm scores columns. Contributions and BLS changes were left
+Columns are scored for invalid messages and nothing else
+(`ScoreSettings::column_topic_params`): a mesh peer earns nothing on them and
+owes no deliveries, since how many arrive depends on the blobs in the blocks.
+One invalid column costs 107.5, what one invalid message costs on every other
+scored topic. The penalty grows with the square of the count on one subnet and
+adds up across subnets, and the count decays over 50 epochs. Relaying one block
+whose 128 columns are all invalid costs 13,760, which mutes the peer without
+disconnecting it; a second such block, or 13 invalid columns on one subnet,
+puts it below the graylist. Only a `Reject` is charged, never this node's own
+failure to judge a column, which is an `Ignore`. A gloas column rejected after
+its block imports is charged to every peer that sent it.
+
+Sync committee contributions and BLS changes carry no topic
+parameters. Contributions and BLS changes were left
 out while this node had no consumer for them and `Ignore`d every one: a
 delivery is only credited once accepted, so scoring P3 there would have
 penalized every mesh peer for this node's own gap. Both are validated and
@@ -563,8 +576,11 @@ pooled now (see [Gossip](#gossip)), and still carry no parameters. All
 64 attestation subnets get parameters, not just the backbone ones, because
 aggregator duties join others at runtime.
 
-Three differences from lighthouse:
+Four differences from lighthouse:
 
+- **Column topics have parameters**, as above. Lighthouse leaves them out and
+  charges its application-level peer score instead, which this node does not
+  have.
 - `mesh_n` is this node's `D` (8), not lighthouse's 5. It only enters the
   first-message-delivery cap.
 - **P3 waits for this node to keep up.** Lighthouse joins these topics only
@@ -878,6 +894,14 @@ for: a v1 body on a v2 stream is eight bytes short and the codec refuses to
 write it, which drops the connection of every peer that opens the handshake on
 `status/2`.
 
+This node asks in `status/2`, at the handshake and at every refresh, because
+that is the only version that tells either side the other's
+`earliest_available_slot`. A peer that refuses the stream is asked again at once
+in `status/1` (`on_status_failure`), and in `status/1` for the rest of its
+connection (`PeerHeads::status_version`); its next connection opens on
+`status/2` again. A peer asking in `status/1` does not count as refusing: it may
+speak both. One that refuses both versions is not refreshed any more.
+
 ### The MetaData sequence number
 
 `MetaData`'s `seq_number`, which `ping/1` carries in both directions, moves up
@@ -1070,7 +1094,7 @@ on either chain, whichever side dialed (`crates/net/p2p/src/peer_lifecycle.rs`):
 | Liveness | the first connection, and every answer to a request of this node's | the next answer | probed at 45, 60 and 75 s (`ping/1`; `Status` on lean), disconnected at 90 s (`unresponsive`) |
 
 A second transport, `identify`, gossip and the peer's own requests move neither.
-The retry on `status/2` after a refused `status/1` runs inside the same 25 s. A
+The retry on `status/1` after a refused `status/2` runs inside the same 25 s. A
 probe goes out at each of 45, 60 and 75 s whatever became of the one before, and
 on lean, where the probe is a `Status`, beside a refresh that may still be out, so
 three probe rounds go unanswered before every close for silence. After the process
@@ -1207,10 +1231,10 @@ bounded by the fork its context bytes name, and one whose context is no digest
 the protocol has items at is refused before its length is read. Each of these
 ends the stream.
 
-An answer as a whole is held to its request. The codec that wrote a block or
-column request reads its answer too, and refuses one chunk more than the request
-asked for (`Request::items_asked`), where the protocol's ceiling alone would let
-a peer asked for one block send 128. It also reads at most a budget of SSZ:
+An answer as a whole is held to its request. The codec that wrote a block,
+column or envelope request reads its answer too, and refuses one chunk more than
+the request asked for (`Request::items_asked`), where the protocol's ceiling alone
+would let a peer asked for one block send 128. It also reads at most a budget of SSZ:
 `BLOCKS_RESPONSE_BYTE_BUDGET` (128 MiB) of blocks, on both chains, and
 `COLUMNS_RESPONSE_BYTE_BUDGET` (512 MiB) of sidecars, the item that crosses it
 kept. An answer over its budget is cut, not refused, since a valid range can
@@ -1342,9 +1366,9 @@ decoded before it goes out, as a by-range row is, and one that does not decode
 ends the answer where it is. A named block whose own row does not say its slot
 fails the plan instead, and the request is answered with a server error.
 
-Reading an answer is bounded the same way. A peer may send
-`MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE` to either protocol,
-whatever was asked, and the reader holds every decoded envelope until the
+Reading an answer is bounded the same way. A peer asked for
+`MAX_REQUEST_PAYLOADS` envelopes may send as many chunks of `MAX_PAYLOAD_SIZE`
+to either protocol, and the reader holds every decoded envelope until the
 stream ends. So it stops reading once `ENVELOPE_RESPONSE_BYTE_BUDGET` (the same
 16 MiB) of envelopes has come in, keeping the one that crosses the budget, and
 returns what it read: under 26 MiB of SSZ an answer. That bounds bytes, not
@@ -1353,8 +1377,8 @@ memory: decoded, an empty transaction is a 24-byte `Vec` where its SSZ is a
 counted. An answer cut there reads as a
 short one, and a by-range requester asks again for the slots after its last
 envelope, as it does when the server stopped at its own budget. The count is a
-limit of another kind: a chunk past `MAX_REQUEST_PAYLOADS` fails the response,
-and nothing read before it is kept.
+limit of another kind: a chunk past what the request asked for, or past
+`MAX_REQUEST_PAYLOADS`, fails the response, and nothing read before it is kept.
 
 What was read is then judged whole against the request, before any envelope is
 checked or forwarded. A by-root answer may carry one envelope per root asked,
@@ -1664,6 +1688,37 @@ peer may hold more than it custodies. At mainnet's `CUSTODY_REQUIREMENT` a peer
 holds 8 of 128 columns, so this is the difference between a request that can be
 answered and one that usually cannot.
 
+A column with nobody left to ask for it, as for the first lookups after a start,
+is remembered (`P2PServer::unasked_columns`) for 30 s or until the chain actor's
+next per-slot re-ask. A `metadata/3` answer that shows a peer to keep it has it
+asked for at once (`ask_new_custodian`), so the wait is for a custodian and not
+for the next slot. A peer sets this off once per column it announces. An ask for
+some of a block's columns that reaches nobody puts them back beside the others
+(`remember_unasked_columns`), and the 30 s go on from where they were, also when
+it was for the last of them, and also when a peer took the ask and failed it
+(`PendingColumnRequest::unasked_since`). Only the chain actor asking again starts
+them anew.
+
+A peer whose answer, by root or by range, carried a column the chain checks
+refused is not asked for any column for 30 minutes (`BAD_COLUMN_COOLDOWN`), as a
+custodian or otherwise (`may_ask_for_columns`): every forged column costs this
+node its proof checks. Only a refusal of the column itself counts
+(`ColumnVerdict::is_forged`), not a column ignored, parked or never judged, whose
+reasons are this node's, nor one of a branch that conflicts with this node's
+finalized checkpoint (`FinalizedNotAncestor`): it may be valid, and its sender on
+the other branch. That refusal still ends the peer's part in the block's lookup,
+and is still a `REJECT` on gossip, as the specification has it. A header gets it
+only once its signature verifies. A parent from before finality is refused before
+its state is read, so there the signature is checked against a recent cached state
+(`column::off_the_finalized_chain`): a header not signed by the proposer it names
+is a `BadSignature`, one naming no validator an `UnknownProposer`, and both are held
+against the sender. With no recent state cached the column is ignored.
+Reconnecting does not clear it, and the `metadata/3` answer such a peer then
+gives sets off no `ask_new_custodian`: the lookup would go to the other peers
+again. A column parked for its block and refused only
+when it is checked again is held against nobody, since its sender is not kept.
+The peer stays connected and is still asked for blocks.
+
 Several custodians usually hold a column, and which of them is asked is settled
 (`CustodyLedger::turn`, in `beacon/coverage.rs`) in this order: one not asked for this column yet, one the column is not cooling
 down for, one this lookup has heard no miss from, the one given the fewest of
@@ -1675,7 +1730,7 @@ A custodian that answers a by-root request with nothing at all, for a block olde
 than the previous slot that its `Status` claims to serve, is remembered for it.
 Three different blocks within 120 s put that column behind that peer's other
 custodians for 60 s; with no other custodian it is still asked. Anything else,
-including a short answer, a refused sidecar or a range answer, is not held
+including a short answer or a range answer, is no strike
 against it, and neither is an answer that ended in an error chunk, which
 decodes to `Response::Error` and is neither an empty answer nor a sign of life.
 Delivering the
@@ -1749,6 +1804,11 @@ the finalized block's own:
   chain actor's own mailbox: stored and the held envelope released, with
   nothing gossiped.
 
+The blocks tried are remembered until finality passes them, 4,096 of them at most
+(`MAX_TRACKED_RECONSTRUCTIONS`). Past that a new block takes the place of the
+oldest one with no job queued or running, so a node goes on rebuilding however
+long finality stands still.
+
 Counted in `lean_data_column_reconstructions_total{outcome}`,
 `lean_data_columns_reconstructed_total`, `lean_data_column_reconstruction_seconds`,
 `lean_reconstructed_columns_refused_total{reason}` and, for what p2p did with
@@ -1804,6 +1864,73 @@ resolves a gossiped block's missing parent. Only a `ByRoot` block may be refused
 because every pending block waiting on it contradicts it (it was fetched for
 them); a range-synced one is never vetoed by its waiting children.
 
+A range answer with no block moves only its sender. An honest chain can skip
+every slot of a batch, and a peer that does not serve the head it claims answers
+the same way, so the peer is asked for the slots above on its own word
+(`RangeSyncState::note_empty_answer`), while the session's cursor and
+`range_fetched_through` stay where they are. The first block it then delivers
+has to build on one from before the slots it answered empty: the last block
+range sync handed to the actor (`P2PServer::range_tail`), or any this node has
+imported (`builds_below`). If it does, the batch is taken and the cursor moves
+past the gap. If not, none of it is forwarded, the peer is failed, and the gap
+is asked of the next peer from its start. The rule goes by where the batch
+starts, above the cursor, not by what is on record for its sender
+(`links_below_the_gap`): a peer that left the session and joined it again before
+its batch arrived has nothing on record. What comes of a batch whose peer is not
+in the session any more, blocks, an empty answer or a failure, is dropped and the
+batch asked at once of a peer still in it (`drop_departed_peers_batch`), and
+whatever comes back for a session that has ended is dropped too.
+
+A peer is judged for what it owes the session as it leaves, not when its answer
+arrives (`peer_heads::fail_owed_answers`): alone in the session, it ends it, and
+its request with it. It owes the slots it answered empty with nothing to settle
+its word yet, and the batch in flight, if it was asked for it
+(`RangeSyncState::batch_owed_by`). Leaving with either is one failure: on a head
+past the clock, on another fork digest, by disconnecting, or on a head that takes
+its claim back. Otherwise two peers could take every batch in turn, leave with it,
+and claim a new head a slot later. The failure outlives the connection, so
+reconnecting does not put the peer first in line again, and an honest peer whose
+connection drops with a batch out sits out one cooldown for it.
+
+The one that leaves clean is the peer whose chain this node has reached some other
+way: its claimed block, or the one a later `Status` names, is imported, and is at
+the batch's last slot or above and above every slot it answered empty
+(`peer_heads::leaves_batch_behind`). Gossip delivering a block while a batch for it
+is out is ordinary, and the late answer, though empty, is a true one.
+
+The word fails the peer when its answer is empty at the very head it claims, and
+when a `Status` lowers the claim into the gap. So does a claim lowered below the
+slots the session asks for next, with a batch out. A claimed head whose block this node has is at that block's slot,
+whatever slot the `Status` gives it (`peer_heads::takes_empty_answers_back`), so
+naming an old block at a slot above the gap lowers the claim too, and so does a
+claim whose block is imported later from inside the gap. `publish` looks for the
+latter among all peers with empty answers to settle, not only at the highest
+claim.
+
+Another peer's block inside the gap fails the peers that answered it empty, but
+only once it imports (`P2PServer::contradictions`,
+`peer_heads::fail_contradicted_peers`). Handed over, it is as much its sender's
+word as the empty answer was, and one forged block would otherwise fail every
+honest peer that reported a real gap. Each is held to the batch's first block,
+the one certain to lie in all of their gaps, and looked up once a slot with
+`Store::has_admitted_block`. Until then those peers are asked after the others at
+the same slot, and still asked: left out, they would leave the session with
+nobody but the block's sender. If the watermark drops back to the head, or the
+head passes everything handed over, the block is given up on and nobody is
+failed.
+
+A word nothing settles for a stall window fails its peer as well, less the time
+the session was waiting on another peer's answer or holding a batch back for its
+own import (`RangeSyncState::overdue_empty_answers`). Peers are asked for a gap
+in turn, so a slow one would otherwise run out the window of all the honest ones
+behind it. Its own answers count, so it runs out its own.
+
+The peer that has answered for the fewest slots is asked first (`next_batch`), so
+one answering empty takes one batch per turn of the others. The gap's columns are
+asked for once, with the first request for its blocks. Lean does the same,
+less the columns; see also the stall window in
+[spec_deviations.md](./spec_deviations.md).
+
 Range sync is paced by `P2PServer::range_fetched_through`, the highest slot
 handed to the actor, not by the store's head. Delivery is a message and import
 is work, so the store trails a delivered batch by the whole actor mailbox.
@@ -1842,6 +1969,17 @@ stopping the count until it passes its old reading again. Each drop
 at the same head doubles the wait before the next. A peer that fails a range request is not
 synced towards again for a refresh interval, since its own `Status` requests
 are not rate limited and the highest head gets the next batch.
+
+A beacon session also waits for import. The chain actor holds at most
+`MAX_ENVELOPES_AWAITING_IMPORT` (512, four batches) gloas envelopes for blocks
+it has not imported, and one dropped past that is asked for again by root when
+its block's child comes up, a round trip per block. So the next batch is held
+back while `MAX_RANGE_BATCHES_AWAITING_IMPORT` (3) batches handed over are not
+imported (`range_import_is_behind`), and looked at again every
+`RANGE_BATCH_IMPORT_POLL` (500 ms). Each batch is judged by its last block, not
+by the head's distance, which says nothing about a branch the head has not
+switched to and overstates a span of missed slots. Batches that never import are
+forgotten when the watermark drops back to the head.
 
 Each peer is also re-asked for its `Status` every half epoch, so the head it
 reported at the handshake does not go stale for the sync gate (see

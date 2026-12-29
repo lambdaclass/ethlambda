@@ -1,0 +1,17 @@
+# Planted bug: only a corrupt parent state drops the whole group, so a failed read is repeated.
+# Invariant: GOSSIP-007
+# Expect: beacon::gossip::column::tests::a_group_reads_an_unreadable_parent_state_once
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -416,7 +416,9 @@
+                         "Could not read a data column's parent state; dropping its group"
+                     );
+                     let dropped = Err(ChainVerdict::Drop(Outcome::Ignore(IgnoreReason::Internal)));
+-                    self.headers.insert(key, dropped);
++                    if matches!(&err, ethlambda_storage::Error::StateRebuild(e) if matches!(**e, ethlambda_storage::Error::CorruptState { .. })) {
++                        self.headers.insert(key, dropped);
++                    }
+                     dropped
+                 }
+                 // The parent's state is not cached and the store is already

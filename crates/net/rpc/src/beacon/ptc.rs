@@ -415,7 +415,14 @@ fn bid_commitment_count(block: &SignedBeaconBlock) -> Option<usize> {
                 .blob_kzg_commitments
                 .len(),
         ),
-        _ => None,
+        SignedBeaconBlock::Phase0(_)
+        | SignedBeaconBlock::Altair(_)
+        | SignedBeaconBlock::Bellatrix(_)
+        | SignedBeaconBlock::Capella(_)
+        | SignedBeaconBlock::Deneb(_)
+        | SignedBeaconBlock::Electra(_)
+        | SignedBeaconBlock::Fulu(_)
+        | SignedBeaconBlock::Lean(_) => None,
     }
 }
 
@@ -472,7 +479,7 @@ fn payload_attestation_data(
 
     let blob_data_available = commitment_count == 0 || store.has_verified_payload(&root) || {
         let present = store
-            .data_column_indices_for_strict(slot, &root)
+            .data_column_indices_for(slot, &root)
             .map_err(|_| ApiError::Internal("store read failed"))?;
         custody_columns
             .iter()
@@ -900,7 +907,17 @@ pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiErro
     };
     match value.to_str().ok().and_then(ForkName::parse) {
         Some(ForkName::Gloas) => Ok(()),
-        _ => Err(ApiError::BadRequest(
+        Some(
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Lean,
+        )
+        | None => Err(ApiError::BadRequest(
             "Eth-Consensus-Version must name gloas",
         )),
     }

@@ -1,6 +1,6 @@
 # Metrics
 
-We collect various metrics and serve them via a Prometheus-compatible HTTP endpoint at `http://<http_address>:<metrics_port>/metrics` (default: `http://127.0.0.1:5054/metrics`).
+We collect various metrics and serve them via a Prometheus-compatible HTTP endpoint at `http://<metrics_address>:<metrics_port>/metrics`, where the address is `--http-address`'s unless `--metrics-address` is set (default: `http://127.0.0.1:5054/metrics`).
 
 For the Lean Chain, a ready-to-use Grafana + Prometheus monitoring stack with pre-configured [leanMetrics](https://github.com/leanEthereum/leanMetrics) dashboards is available in [lean-quickstart](https://github.com/blockblaz/lean-quickstart).
 
@@ -77,6 +77,11 @@ other platforms do not export them.
 | `lean_latest_known_aggregated_payloads` | Gauge | Number of known aggregated payload items | On `latest_known_aggregated_payloads` update | | | ✅ |
 | `lean_committee_signatures_aggregation_time_seconds` | Histogram | Time taken to aggregate committee signatures | On committee signatures aggregation | | 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2, 3, 4 | ✅ |
 | `lean_node_sync_status` | Gauge | Node sync status | On node sync status change | status=idle,syncing,synced | | ✅ |
+
+`lean_head_slot`, `lean_current_slot`, `lean_safe_target_slot`,
+`lean_latest_justified_slot` and `lean_latest_finalized_slot` are read from the
+store before the metrics server starts, so a node resuming a data directory
+never reports slot 0 for them.
 
 ## State Transition Metrics
 
@@ -290,7 +295,7 @@ samples nothing and publishes no series here.
 | `lean_peers_by_direction` | Gauge | Connected peers by the direction the connection was opened in | On every connection established and closed | direction=inbound,outbound |
 | `lean_swarm_established_connections` | Gauge | Established connections as libp2p itself counts them | On the swarm's own metric tick | direction=inbound,outbound |
 | `lean_custody_column_peers` | Gauge | Connected peers known to custody each data column this node samples | On every connection established and closed, and whenever a peer's custody is recorded from its `metadata/3` answer or its ENR `cgc` | column=`<index>` |
-| `lean_sync_peers_held_back` | Gauge | Peers whose `Status` head does not count towards the sync gate's network head: suspects (range blocks that never imported, or range requests that kept failing) peers cooling down from a failed range request, and connected peers whose latest `Status` head sat past the wall clock (each peer under one reason). Suspects and cooling peers include peers since disconnected, whose history outlives the connection. A count that keeps climbing while the node reads as syncing is fresh identities claiming a lead; `future` for most connected peers points at this node's own clock running slow | On every publish of the network head, at least once a slot | reason=suspect,cooling,future |
+| `lean_sync_peers_held_back` | Gauge | Peers whose `Status` head does not count towards the sync gate's network head: suspects (range blocks that never imported, or range requests that kept failing), peers cooling down from a failed range request, and connected peers whose latest `Status` head sat past the wall clock and is no older than a report's lifetime (each peer under one reason). Suspects and cooling peers include peers since disconnected, whose history outlives the connection. A count that keeps climbing while the node reads as syncing is fresh identities claiming a lead; `future` for most connected peers points at this node's own clock running slow | On every publish of the network head, at least once a slot | reason=suspect,cooling,future |
 
 ### Block Import Timing
 
@@ -312,7 +317,7 @@ On the beacon wire, `decode` for `source="gossip"` spans more than its name says
 
 Before lambdaclass/ethlambda#917 a beacon block reported `engine` where it now reports `el_wait`, and one `stf` section where it now reports `cl` and `store` (`stf` was `cl` plus `store`, less `writer_wait`). A query over both needs both names; lean's `stf` is unchanged.
 
-The `source` label has two values, `gossip` and `sync` (req/resp backfill). Two populations are deliberately absent. A block re-delivered to itself because its slot had not started reports under the source it first arrived on, since the hold is already visible as its `defer` section and a third label value would take the block out of the population it belongs to for every section it has left. A block this node built itself is not measured at all: it crossed no wire, so it has no `decode` and an empty `queue` taken when the import began. Both still appear in the log, which names them `deferred` and `local`.
+The `source` label has three values: `gossip`, `sync` (req/resp backfill), and `local`, a proposal a validator client published through this node's Beacon API. Two populations are deliberately absent. A block re-delivered to itself because its slot had not started reports under the source it first arrived on, since the hold is already visible as its `defer` section and a label value of its own would take the block out of the population it belongs to for every section it has left. A block a lean node built itself is not measured at all: it crossed no wire, so it has no `decode` and an empty `queue` taken when the import began. Both still appear in the log, which names them `deferred` and `local`.
 
 Series appear as blocks arrive rather than being seeded, since a third of the phases are beacon-only and a lean node can never write to them.
 
@@ -859,7 +864,7 @@ spec.
 | `lean_engine_blobs_to_columns_seconds` | Histogram | Time to build custody data column sidecars from execution-client blobs | On each build that reaches the cell computation, off the actor thread | | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0 |
 | `lean_engine_blob_columns_refused_total` | Counter | Data columns built from execution-client blobs that the chain checks refused, so neither published nor stored | On each built column refused, once; a column another route stored meanwhile is not counted | reason=kzg,wrong_proposer,inclusion_proof,... (the refusing rule's label) | |
 | `lean_data_columns_from_execution_layer_total` | Counter | Data column sidecars built from the execution client's blobs, by what p2p did with them | On each hand-over, once per result, incremented by the column count | result=published,no_digest,already_seen,not_custody | |
-| `lean_data_column_reconstructions_total` | Counter | A supernode's data column reconstructions, per block, by outcome | On scheduling or turning one away, and once per run with how it ended (`read_failed`, `task_failed`, `check_failed` and `lost` are retried, up to three tries per block, as is a `reconstructed` run whose chain checks could not judge some column) | outcome=scheduled,complete,reconstructed,refused,failed,finalized,untracked,busy,read_failed,task_failed,check_failed,lost | |
+| `lean_data_column_reconstructions_total` | Counter | A supernode's data column reconstructions, per block, by outcome | On scheduling or turning one away, and once per run with how it ended (`read_failed`, `task_failed`, `check_failed` and `lost` are retried, up to three tries per block, as is a `reconstructed` run whose chain checks could not judge some column) | outcome=scheduled,complete,reconstructed,refused,failed,finalized,busy,read_failed,task_failed,check_failed,lost | |
 | `lean_data_columns_reconstructed_total` | Counter | Data column sidecars rebuilt by reconstruction that passed the chain checks and were handed over | On each reconstruction that rebuilt something, by the column count | | |
 | `lean_data_column_reconstruction_seconds` | Histogram | Time to read a block's stored columns, rebuild the missing ones and check them | On each reconstruction that ran | | 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8 |
 | `lean_reconstructed_columns_refused_total` | Counter | Rebuilt data columns the chain checks refused, so neither published nor stored | On each rebuilt column refused; one stored meanwhile is not counted | reason=kzg,... (the refusing rule's label) | |
@@ -883,7 +888,8 @@ here are that counter's reason labels, except `already_seen`, which here
 counts a sidecar repeating a block and column index already in the same call
 (one peer's answer, say), dropped without being judged. `internal` also counts
 the sidecars a panic inside the checks cost, which are dropped (each one
-whose own checks panicked, or a whole group or KZG sub-batch whose task did).
+whose own checks panicked, or a whole group or KZG sub-batch whose task did),
+and the sidecars dropped because their parent's stored state did not read back.
 The chain actor stores what reaches it without checking it again.
 
 **Watch `lean_blocks_held_for_columns`.** It is the first symptom of a stalled

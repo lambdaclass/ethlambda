@@ -1,0 +1,14 @@
+# Planted bug: a head past the clock is kept until its peer reports again or leaves.
+# Invariant: SYNC-008
+# Expect: peer_heads::tests::a_head_past_the_clock_is_forgotten_after_a_reports_lifetime
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -261,7 +261,6 @@ impl PeerHeads {
+     /// counted was dropped.
+     pub(crate) fn expire(&mut self, wall_slot: u64, lifetime: u64) -> bool {
+         let fresh = |reported_at: u64| reported_at.saturating_add(lifetime) >= wall_slot;
+-        self.future.retain(|_, reported_at| fresh(*reported_at));
+         let before = self.heads.len();
+         self.heads.retain(|_, claim| fresh(claim.reported_at));
+         self.heads.len() != before

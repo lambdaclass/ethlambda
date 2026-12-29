@@ -1,0 +1,16 @@
+# Planted bug: the peer with the highest head is asked first, however much it answered empty
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..845e7f403 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1192,7 +1192,7 @@ impl RangeSyncState {
+             .filter(|(_, start, head)| head >= start)
+             .min_by_key(|(peer, start, head)| {
+                 let contradicted = contradictions.iter().any(|c| c.peer == *peer);
+-                (*start, contradicted, std::cmp::Reverse(*head))
++                (std::cmp::Reverse(*head), contradicted, *start)
+             })?;
+         let batch_end = start
+             .saturating_add(MAX_REQUEST_BLOCKS)

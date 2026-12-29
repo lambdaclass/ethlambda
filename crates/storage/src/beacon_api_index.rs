@@ -634,8 +634,18 @@ impl Store {
             return Ok(Some(summary));
         }
         match self.get_admitted_block(root)? {
+            None => Ok(None),
             Some(SignedBeaconBlock::Lean(_)) => Err(Error::CorruptBlock(*root)),
-            block => Ok(block.map(|block| BlockSummary::of(&block))),
+            Some(
+                block @ (SignedBeaconBlock::Phase0(_)
+                | SignedBeaconBlock::Altair(_)
+                | SignedBeaconBlock::Bellatrix(_)
+                | SignedBeaconBlock::Capella(_)
+                | SignedBeaconBlock::Deneb(_)
+                | SignedBeaconBlock::Electra(_)
+                | SignedBeaconBlock::Fulu(_)
+                | SignedBeaconBlock::Gloas(_)),
+            ) => Ok(Some(BlockSummary::of(&block))),
         }
     }
 

@@ -1,0 +1,16 @@
+# Planted bug: a live chain row that does not decode is taken for a missing one
+# Invariant: STORE-006
+# Expect: store::tests::a_live_chain_entry_is_read_by_root
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 199071730..ac73e1e6b 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -9127,7 +9127,7 @@ impl Store {
+             H256::from_ssz_bytes(bytes).ok()
+         })? {
+             Some(Some(parent)) => Ok(Some((slot, parent))),
+-            Some(None) => Err(Error::CorruptIndex(format!("LiveChain {slot}/{root}"))),
++            Some(None) => Ok(None),
+             None => Ok(None),
+         }
+     }

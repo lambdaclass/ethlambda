@@ -1,0 +1,26 @@
+# Planted bug: an execution client's error message is kept as it came
+# Invariant: NET-009
+# Expect: client::tests::an_error_message_is_kept_on_one_line
+diff --git a/crates/net/engine/src/client.rs b/crates/net/engine/src/client.rs
+index d7f0800dc..7a685b88f 100644
+--- a/crates/net/engine/src/client.rs
++++ b/crates/net/engine/src/client.rs
+@@ -550,13 +550,11 @@ impl EngineClient {
+                     .and_then(|code| code.as_i64())
+                     .unwrap_or(0),
+                 // Logged, so on one line and with no terminal escape in it.
+-                message: one_line(
+-                    error
+-                        .get("message")
+-                        .and_then(|message| message.as_str())
+-                        .unwrap_or("(no message)"),
+-                    MAX_ERROR_MESSAGE,
+-                ),
++                message: error
++                    .get("message")
++                    .and_then(|message| message.as_str())
++                    .unwrap_or("(no message)")
++                    .to_string(),
+             });
+         }
+ 

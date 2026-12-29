@@ -1,0 +1,16 @@
+# Planted bug: a column whose header nobody signed is excused for its old parent
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::a_column_made_up_on_an_old_parent_is_held_against_its_sender
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/column.rs b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+index 75e889117..3814ab515 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/column.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/column.rs
+@@ -603,7 +603,7 @@ fn judge_header(
+ fn off_the_finalized_chain(store: &Store, signed_header: &SignedBeaconBlockHeader) -> Outcome {
+     match recent_signature(store, signed_header) {
+         RecentSignature::Verified => Outcome::Reject(RejectReason::FinalizedNotAncestor),
+-        RecentSignature::Forged => Outcome::Reject(RejectReason::BadSignature),
++        RecentSignature::Forged => Outcome::Reject(RejectReason::FinalizedNotAncestor),
+         RecentSignature::UnknownProposer => Outcome::Reject(RejectReason::UnknownProposer),
+         RecentSignature::Unjudged => Outcome::Ignore(IgnoreReason::SignatureUnverified),
+     }

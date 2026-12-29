@@ -682,6 +682,10 @@ pub fn get_execution_requests_list(requests: &gloas::ExecutionRequests) -> Vec<V
 /// and a non-self-build one reads `builder_index` into `state.builders`;
 /// either can be out of range for a caller that has not already checked it,
 /// which this reports rather than folding into "signature invalid".
+///
+/// The domain is the one of the block's epoch, not the state's: the same for
+/// a block's own post-state, and the epoch the builder signed under for a
+/// state advanced past its block (see [`verify_execution_payload_envelope`]).
 pub fn verify_execution_payload_envelope_signature(
     state: &BeaconState,
     signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
@@ -702,7 +706,8 @@ pub fn verify_execution_payload_envelope_signature(
             .pubkey
     };
 
-    let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, None);
+    let block_epoch = compute_epoch_at_slot(state.latest_block_header().slot);
+    let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, Some(block_epoch));
     let signing_root = compute_signing_root(signed_envelope.message.hash_tree_root(), domain);
     Ok(bls::verify(
         &pubkey,
@@ -726,6 +731,12 @@ pub fn verify_execution_payload_envelope_signature(
 /// [`ExecutionEngine`]'s own doc for why the versioned hashes below are
 /// computed but never themselves checked against anything beyond the
 /// engine's own opaque verdict.
+///
+/// `state` may be past its block's slot: a checkpoint anchor's is, when the
+/// first slot of the finalized epoch is empty. The specification only ever
+/// passes the block's own post-state, so where it reads `state.slot` this
+/// reads the slot of `state.latest_block_header`, which is the same slot
+/// there. Nothing else read here changes in a slot without a block.
 pub fn verify_execution_payload_envelope(
     state: &BeaconState,
     signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
@@ -758,8 +769,15 @@ pub fn verify_execution_payload_envelope(
     // state's envelope would be rejected. `compute_state_root` returns the
     // cached value directly once it is set and only falls back to a fresh
     // hash while it is still zero, so both shapes resolve to the same root.
+    //
+    // A state past its block's slot has a root of its own, which the block
+    // never committed to. `process_slot` filled the block's into the header on
+    // the way out of that slot, so the header is complete as it is.
     let mut header = state.latest_block_header().clone();
-    header.state_root = state.compute_state_root();
+    let block_slot = header.slot;
+    if state.slot() == block_slot {
+        header.state_root = state.compute_state_root();
+    }
     verify(
         envelope.beacon_block_root == header.hash_tree_root(),
         "verify_execution_payload_envelope: envelope.beacon_block_root == hash_tree_root(header)",
@@ -795,7 +813,7 @@ pub fn verify_execution_payload_envelope(
 
     // Verify the execution payload is valid.
     verify(
-        payload.slot_number == state.slot(),
+        payload.slot_number == block_slot,
         "verify_execution_payload_envelope: payload.slot_number == state.slot",
     )?;
     verify(
@@ -803,8 +821,7 @@ pub fn verify_execution_payload_envelope(
         "verify_execution_payload_envelope: payload.parent_hash == state.latest_block_hash",
     )?;
     verify(
-        payload.timestamp
-            == super::bellatrix::compute_timestamp_at_slot(state, state.slot(), config),
+        payload.timestamp == super::bellatrix::compute_timestamp_at_slot(state, block_slot, config),
         "verify_execution_payload_envelope: payload.timestamp == compute_time_at_slot(state, state.slot)",
     )?;
     verify(
@@ -1994,7 +2011,21 @@ mod tests {
         blst::min_pk::SecretKey,
         gloas::ExecutionPayloadEnvelope,
     ) {
-        let mut state = gloas_state_with_validators(1);
+        consistent_envelope_message_on(gloas_state_with_validators(1), tweak_bid, tweak_message)
+    }
+
+    /// [`consistent_envelope_message`] over the block's post-state `state`,
+    /// whose validator 0 proposed the block.
+    fn consistent_envelope_message_on(
+        mut state: BeaconState,
+        tweak_bid: impl FnOnce(&mut gloas::ExecutionPayloadBid),
+        tweak_message: impl FnOnce(&mut gloas::ExecutionPayloadEnvelope),
+    ) -> (
+        BeaconState,
+        Config,
+        blst::min_pk::SecretKey,
+        gloas::ExecutionPayloadEnvelope,
+    ) {
         let secret = crate::beacon::helpers::test_state::secret_key_for(0);
         state.validator_mut(0).unwrap().pubkey = BlsPubkey(secret.sk_to_pk().to_bytes());
 
@@ -2153,6 +2184,69 @@ mod tests {
 
         verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid())
             .expect("a stored state's cached header.state_root must still match the envelope");
+    }
+
+    /// A signed envelope and its block's state, moved on by the state
+    /// transition through an empty slot into the next epoch: what a checkpoint
+    /// source serves when the finalized epoch's first slot is empty.
+    fn envelope_and_state_past_its_block()
+    -> (BeaconState, Config, gloas::SignedExecutionPayloadEnvelope) {
+        // Every slot of an epoch needs a payload committee.
+        let validators = 2 * preset::slots_per_epoch() as usize;
+        let mut state = gloas_state_with_validators(validators);
+        let boundary = crate::beacon::helpers::misc::compute_start_slot_at_epoch(
+            get_current_epoch(&state) + 1,
+        );
+        *state.slot_mut() = boundary - 1;
+        let (mut state, _, secret, message) = consistent_envelope_message_on(state, |_| {}, |_| {});
+        let signed = sign_envelope(&state, &secret, message);
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 0);
+        crate::beacon::stf::process_slots(&mut state, boundary, &config)
+            .expect("the state advances into the next epoch");
+        assert_eq!(state.slot(), state.latest_block_header().slot + 1);
+        (state, config, signed)
+    }
+
+    #[test]
+    fn a_state_past_its_block_still_verifies_the_blocks_envelope() {
+        let (state, config, signed) = envelope_and_state_past_its_block();
+        verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid())
+            .expect("the envelope is checked against its block, not the empty slot after it");
+    }
+
+    #[test]
+    fn an_envelope_of_the_empty_slot_is_rejected() {
+        let (state, config, mut signed) = envelope_and_state_past_its_block();
+        let secret = crate::beacon::helpers::test_state::secret_key_for(0);
+        signed.message.payload.slot_number = state.slot();
+        let signed = sign_envelope(&state, &secret, signed.message);
+        let result =
+            verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid());
+        assert!(
+            matches!(
+                result,
+                Err(Error::SpecAssert(
+                    "verify_execution_payload_envelope: payload.slot_number == state.slot"
+                ))
+            ),
+            "expected the slot check to fail, got {result:?}"
+        );
+    }
+
+    /// The empty slot can be a fork's first: the state then has the new fork's
+    /// version, and the envelope is signed under the one before it.
+    #[test]
+    fn a_state_past_a_fork_checks_the_signature_under_the_blocks_fork() {
+        let (mut state, config, signed) = envelope_and_state_past_its_block();
+        let epoch = get_current_epoch(&state);
+        let fork = state.fork_mut();
+        fork.previous_version = fork.current_version;
+        fork.current_version = [0xfe; 4];
+        fork.epoch = epoch;
+        verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid())
+            .expect("the block's epoch is before the fork");
     }
 
     #[test]

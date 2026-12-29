@@ -333,11 +333,10 @@ fn syncnets(wire: &BeaconWire) -> SyncnetsBits {
 
 /// Open the handshake on a newly established connection.
 ///
-/// `status/1` rather than `status/2`: every mainnet client still answers v1,
-/// and the throwaway probe that proved this path completed its handshake on v1.
-/// A peer that has dropped v1 refuses the stream with "the remote supports none
-/// of the requested protocols", which is what [`retry_status_on_other_version`]
-/// answers.
+/// On `status/2`: only a v2 exchange tells either side the other's
+/// `earliest_available_slot`, which is what says whom to ask for history. A
+/// peer without v2 refuses the stream with "the remote supports none of the
+/// requested protocols", which is what [`retry_status_on_v1`] answers.
 ///
 /// Sent over the connections the peer holds now and no others, so one still
 /// queued when the peer leaves and comes back is dropped rather than asked of
@@ -468,21 +467,20 @@ pub(crate) fn record_metadata_seq(server: &mut P2PServer, peer: PeerId, seq_numb
         });
 }
 
-/// Re-open a refused `status/1` request on `status/2`.
+/// Re-open a refused `status/2` request on `status/1`.
 ///
 /// A peer that supports neither version was never going to talk to us, and one
-/// retry cannot loop: the caller retries only a refused `status/1`, and this
-/// sends `status/2`. A refresh asks in the version the peer last answered in,
-/// so a peer that has dropped v1 is asked in v2 from then on rather than
-/// refused and retried every time.
+/// retry cannot loop: the caller retries only a refused `status/2`, and this
+/// sends `status/1`. A peer that refused v2 is asked in v1 for the rest of its
+/// connection, rather than refused and retried at every refresh.
 ///
 /// Sends the cached `Status` (see `P2PServer::beacon_status_v2`).
-pub async fn retry_status_on_other_version(server: &mut P2PServer, peer_id: PeerId) {
+pub async fn retry_status_on_v1(server: &mut P2PServer, peer_id: PeerId) {
     let Some(status) = server.beacon_status_v2() else {
         return;
     };
-    let status = status_in_version(&status, StatusVersion::V2);
-    debug!(%peer_id, "Retrying the beacon handshake on status/2");
+    let status = status_in_version(&status, StatusVersion::V1);
+    debug!(%peer_id, "Retrying the beacon handshake on status/1");
     send_status(server, peer_id, status).await;
 }
 

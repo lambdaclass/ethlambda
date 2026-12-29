@@ -79,7 +79,7 @@ mod beacon_columns;
 pub mod beacon_engine;
 mod beacon_envelope;
 mod beacon_payloads;
-pub use beacon_payloads::checkpoint_hash;
+pub use beacon_payloads::{checkpoint_hash, seed_resumed_payload_statuses};
 mod beacon_reconstruction;
 pub mod block_builder;
 pub(crate) mod coverage;
@@ -96,6 +96,9 @@ pub mod reaggregate;
 pub mod spec_test_runner;
 pub mod store;
 mod sync_status;
+
+/// What [`Store::block_index`] gives: each live block's root, slot and parent.
+type BlockIndex = HashMap<H256, (u64, H256)>;
 
 pub struct BlockChain {
     handle: ActorRef<BlockChainServer>,
@@ -363,6 +366,10 @@ impl BlockChain {
     /// `safe_slots_to_import_optimistically` is
     /// `--safe-slots-to-import-optimistically`.
     ///
+    /// `store` comes with its payload verdicts read back
+    /// ([`seed_resumed_payload_statuses`]), which can fail and is the caller's
+    /// to run before it records anything of this start.
+    ///
     /// `preparation` says which proposers the `payload_attributes` event is
     /// published for: the fee recipients the Beacon API records, shared with
     /// it, and `--always-prepare-payload`.
@@ -413,7 +420,7 @@ impl BlockChain {
     /// and an inert `payload_attributes` publisher.
     #[allow(clippy::too_many_arguments)]
     fn start_actor(
-        mut store: Store,
+        store: Store,
         sync_status: SyncStatusTracker,
         sync_status_controller: SyncStatusController,
         events: EventBus,
@@ -424,12 +431,6 @@ impl BlockChain {
         payload_attributes: payload_attributes::PayloadAttributesPublisher,
     ) -> BlockChain {
         let genesis_time = store.config().genesis_time;
-
-        // Payloads verified before a restart have no recorded verdict, since
-        // the map is scratch; see `seed_resumed_payload_statuses`.
-        if matches!(duties, ChainDuties::Beacon) {
-            beacon_payloads::seed_resumed_payload_statuses(&mut store, engine.is_some());
-        }
 
         // `sidecars_awaiting_parent` starts empty below, and it is the only
         // index into `Table::PendingDataColumns`. Anything a previous run
@@ -490,6 +491,52 @@ impl BlockChain {
     pub fn actor_ref(&self) -> &ActorRef<BlockChainServer> {
         &self.handle
     }
+}
+
+/// Give the slot gauges `store`'s values, for a node about to serve its metrics.
+///
+/// The chain actor sets them at the end of its first tick, which comes after
+/// the metrics server is up, and at genesis when that is still ahead. Until
+/// then a node resuming a data directory would report slot 0 for all of them.
+/// The current slot is among them because dashboards subtract the head from it.
+pub fn seed_chain_metrics(store: &Store) {
+    metrics::update_current_slot(wall_clock_slot(store));
+    publish_chain_slots(store);
+    // Lean-only: a beacon store keeps no safe target.
+    if store.chain() == Chain::Lean {
+        metrics::update_safe_target_slot(store.safe_target_slot());
+    }
+}
+
+/// Push `store`'s head, justified and finalized slots to their gauges.
+fn publish_chain_slots(store: &Store) {
+    metrics::update_head_slot(head_slot(store).unwrap_or(0));
+    let latest_justified_slot = store
+        .latest_justified()
+        .expect("Error: Latest justified checkpoint does not exist")
+        .slot;
+    metrics::update_latest_justified_slot(latest_justified_slot);
+    let latest_finalized_slot = store
+        .latest_finalized()
+        .expect("Error: Latest finalized checkpoint does not exist")
+        .slot;
+    metrics::update_latest_finalized_slot(latest_finalized_slot);
+}
+
+/// `store`'s head slot: `Store::head_slot` on lean, `Store::beacon_head` on
+/// beacon, which decode different tables. `None` on a beacon store with no
+/// head recorded yet.
+fn head_slot(store: &Store) -> Option<u64> {
+    match store.chain() {
+        Chain::Lean => Some(store.head_slot()),
+        Chain::Beacon => store.beacon_head().map(|(slot, _)| slot),
+    }
+}
+
+/// The slot the wall clock is in on `store`'s grid, zero before genesis.
+fn wall_clock_slot(store: &Store) -> u64 {
+    let time_config = store.config().time_grid();
+    unix_now_ms().saturating_sub(time_config.genesis_time_ms()) / time_config.milliseconds_per_slot
 }
 
 /// GenServer that sequences all blockchain updates.
@@ -1279,23 +1326,9 @@ impl BlockChainServer {
     /// Push the head, justified and finalized slots to their gauges.
     ///
     /// The two places a tick or an import can move any of the three
-    /// ([`Self::on_tick`] and [`Self::process_block`]) refresh all three, so
-    /// they read the chain the same way: head through [`Self::head_slot`],
-    /// which is the only spelling of that dispatch.
+    /// ([`Self::on_tick`] and [`Self::process_block`]) refresh all three.
     fn refresh_chain_metrics(&self) {
-        metrics::update_head_slot(self.head_slot());
-        let latest_justified_slot = self
-            .store
-            .latest_justified()
-            .expect("Error: Latest justified checkpoint does not exist")
-            .slot;
-        metrics::update_latest_justified_slot(latest_justified_slot);
-        let latest_finalized_slot = self
-            .store
-            .latest_finalized()
-            .expect("Error: Latest finalized checkpoint does not exist")
-            .slot;
-        metrics::update_latest_finalized_slot(latest_finalized_slot);
+        publish_chain_slots(&self.store);
     }
 
     /// Run this tick's validator duties, the interval grid `on_tick` sits on.
@@ -1432,22 +1465,6 @@ impl BlockChainServer {
                     self.propose_block(next_slot, validator_id).await;
                 }
             }
-        }
-    }
-
-    /// This chain's head slot: [`Self::known_head_slot`], zero on a beacon
-    /// store with no head recorded yet.
-    fn head_slot(&self) -> u64 {
-        self.known_head_slot().unwrap_or(0)
-    }
-
-    /// This chain's head slot: `Store::head_slot` on lean,
-    /// `Store::beacon_head` on beacon, which decode different tables. `None`
-    /// on a beacon store with no head recorded yet.
-    fn known_head_slot(&self) -> Option<u64> {
-        match self.store.chain() {
-            Chain::Lean => Some(self.store.head_slot()),
-            Chain::Beacon => self.store.beacon_head().map(|(slot, _)| slot),
         }
     }
 
@@ -1926,7 +1943,14 @@ impl BlockChainServer {
             // and gossip overlap at the tip make that the common case, not a
             // rare one.
             _ if !is_new => ImportOutcome::Imported,
-            beacon_block => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 let config = self.store.config();
                 // Cloned out before `fork_choice::on_block` below takes
                 // `&mut self.store`: an owned `Arc` handle, rather than a
@@ -2234,15 +2258,17 @@ impl BlockChainServer {
                     .store
                     .get_state(&block_root)
                     .expect("DB read should succeed");
-                match block_state {
-                    Some(block_state) => {
+                match (block_state, self.live_block_index()) {
+                    // Its votes stay out rather than be judged on an index
+                    // with blocks missing.
+                    (Some(_), None) => {}
+                    (Some(block_state), Some(index)) => {
                         // One `Table::LiveChain` scan for the whole body, not
                         // one per attestation: the table carries a row per
                         // unfinalized block, and every attestation in the
                         // block asks the same question of it, so building the
                         // index once is what keeps that a single scan rather
                         // than one per attestation.
-                        let index = self.store.block_index();
                         for attestation in &attestations {
                             let _ = fork_choice::on_block_attestation(
                                 &mut self.store,
@@ -2264,7 +2290,7 @@ impl BlockChainServer {
                     // `validate_on_attestation`'s "target.root in store.blocks"
                     // check rejects it. Expected, not a defect, so this warns
                     // once and skips the body rather than failing the import.
-                    None => {
+                    (None, _) => {
                         warn!(
                             %slot,
                             block_root = %ShortRoot(&block_root.0),
@@ -2720,9 +2746,7 @@ impl BlockChainServer {
     /// either, since `Config::lean` takes it from the network config file
     /// rather than leaving it a placeholder beside a compile-time constant.
     fn wall_clock_slot(&self) -> u64 {
-        let time_config = self.store.config().time_grid();
-        unix_now_ms().saturating_sub(time_config.genesis_time_ms())
-            / time_config.milliseconds_per_slot
+        wall_clock_slot(&self.store)
     }
 
     /// Bring the light client data in line with the head just computed and
@@ -2786,7 +2810,7 @@ impl BlockChainServer {
     /// slot, and imports recompute the head many times a slot.
     async fn recompute_beacon_head_with(&mut self, run_fast_confirmation: bool) -> HeadTimings {
         let (mut timings, index) = self.update_head_keeping_index();
-        if run_fast_confirmation && !timings.head_failed {
+        if run_fast_confirmation && let Some(index) = index {
             self.run_fast_confirmation(index);
         }
         if let Some((start, end)) = self.notify_forkchoice_updated().await {
@@ -2854,8 +2878,19 @@ impl BlockChainServer {
             return;
         }
 
-        let index = self.store.block_index();
-        self.apply_beacon_aggregate(&aggregate, &attesting_indices, &index, Some(arrival));
+        if let Some(index) = self.live_block_index() {
+            self.apply_beacon_aggregate(&aggregate, &attesting_indices, &index, Some(arrival));
+        }
+    }
+
+    /// [`ethlambda_storage::Store::block_index`], or `None`, logged, when it
+    /// does not read: whatever wanted it is left out of fork choice, not judged
+    /// on part of it.
+    fn live_block_index(&self) -> Option<BlockIndex> {
+        self.store
+            .block_index()
+            .inspect_err(|err| error!(%err, "Reading the block index failed"))
+            .ok()
     }
 
     /// Apply one already-verified aggregate to fork choice and record what
@@ -2990,8 +3025,9 @@ impl BlockChainServer {
         self.beacon_aggregates.prune(current_epoch, finalized_slot);
 
         let ready = self.beacon_aggregates.take_ready(current_slot);
-        if !ready.is_empty() {
-            let index = self.store.block_index();
+        if !ready.is_empty()
+            && let Some(index) = self.live_block_index()
+        {
             for entry in ready {
                 // Re-checked rather than trusted from when it was held: an
                 // aggregate applied in the meantime may already cover this one, and
@@ -3040,33 +3076,39 @@ impl BlockChainServer {
     /// [`Self::update_head_from_fork_choice`], also handing back the
     /// [`ethlambda_storage::Store::block_index`] the head computation walked,
     /// so the Fast Confirmation Rule run right after it does not scan
-    /// `LiveChain` again.
-    fn update_head_keeping_index(&mut self) -> (HeadTimings, HashMap<H256, (u64, H256)>) {
+    /// `LiveChain` again. `None` when the head was not computed.
+    fn update_head_keeping_index(&mut self) -> (HeadTimings, Option<BlockIndex>) {
         let _timing = metrics::time_beacon_head_compute();
         let mut timings = HeadTimings {
             head_start: Some(Instant::now()),
             ..HeadTimings::default()
         };
         let config = self.store.config();
-        let index = self.store.block_index();
-        if let Err(err) = fork_choice::get_head_with_index(&mut self.store, &config, &index) {
-            // An invalidated justified checkpoint reaches here:
-            // `filter_block_tree` fails its `block_root in store.blocks` assert
-            // once the justified root's row is gone. `optimistic-sync.md`
-            // sanctions alerting and refusing rather than degrading, which is
-            // what this does: the head simply does not move.
-            warn!(%err, "Failed to compute beacon head");
-            timings.head_end = Some(Instant::now());
-            timings.head_failed = true;
-            // The head did not move, but the clock did. Judged on the head
-            // slot judged last, which takes no decode of the head block.
-            let head_slot = self
-                .store
-                .judged_head_slot()
-                .or_else(|| self.known_head_slot());
-            self.judge_sync_status(self.wall_clock_slot(), head_slot);
-            return (timings, index);
-        }
+        let computed = fork_choice::block_index(&self.store).and_then(|index| {
+            fork_choice::get_head_with_index(&mut self.store, &config, &index)?;
+            Ok(index)
+        });
+        let index = match computed {
+            Ok(index) => index,
+            Err(err) => {
+                // An invalidated justified checkpoint reaches here:
+                // `filter_block_tree` fails its `block_root in store.blocks` assert
+                // once the justified root's row is gone. `optimistic-sync.md`
+                // sanctions alerting and refusing rather than degrading, which is
+                // what this does: the head simply does not move.
+                warn!(%err, "Failed to compute beacon head");
+                timings.head_end = Some(Instant::now());
+                timings.head_failed = true;
+                // The head did not move, but the clock did. Judged on the head
+                // slot judged last, which takes no decode of the head block.
+                let head_slot = self
+                    .store
+                    .judged_head_slot()
+                    .or_else(|| head_slot(&self.store));
+                self.judge_sync_status(self.wall_clock_slot(), head_slot);
+                return (timings, None);
+            }
+        };
         timings.head_end = Some(Instant::now());
         timings.head_ok = true;
         // The Beacon API's fork-choice debug routes read this picture rather
@@ -3080,7 +3122,7 @@ impl BlockChainServer {
         }
         self.pin_head_shufflings(head);
         self.judge_sync_status(self.wall_clock_slot(), head.map(|(slot, _)| slot));
-        (timings, index)
+        (timings, Some(index))
     }
 
     /// Run the Fast Confirmation Rule once and publish its `fast_confirmation`
@@ -3102,7 +3144,7 @@ impl BlockChainServer {
     ///
     /// `index` is the [`ethlambda_storage::Store::block_index`] the head
     /// computation just walked, handed on so the run does not scan again.
-    fn run_fast_confirmation(&mut self, index: HashMap<H256, (u64, H256)>) {
+    fn run_fast_confirmation(&mut self, index: BlockIndex) {
         let Some((head_slot, head_root)) = self.store.beacon_head() else {
             return;
         };
@@ -3273,7 +3315,11 @@ impl BlockChainServer {
                 fork_choice::mark_validated(&mut self.store, head_root);
             }
             fork_choice::PayloadValidity::Invalidated { latest_valid_hash } => {
-                let index = self.store.block_index();
+                // The next `forkchoiceUpdated` names the same head, and is
+                // answered the same.
+                let Some(index) = self.live_block_index() else {
+                    return;
+                };
                 let parent_root = index
                     .get(&head_root)
                     .map(|(_slot, parent)| *parent)
@@ -3289,7 +3335,13 @@ impl BlockChainServer {
                 // here: this verdict is about a block already imported, which is
                 // why an invalidation reached through `forkchoiceUpdated` can
                 // remove the head itself rather than only its descendants.
-                let removed = fork_choice::invalidate_subtree(&mut self.store, condemned);
+                let removed = match fork_choice::invalidate_subtree(&mut self.store, condemned) {
+                    Ok(removed) => removed,
+                    Err(err) => {
+                        error!(%err, condemned = %ShortRoot(&condemned.0), "Invalidating a branch failed");
+                        return;
+                    }
+                };
                 warn!(
                     condemned = %ShortRoot(&condemned.0),
                     removed,
@@ -3602,9 +3654,12 @@ impl BlockChainServer {
                             // block a by-root answer carried counts as
                             // fetched by root: this ancestor was not, so no
                             // block waiting on it may veto it
-                            // (`refuse_before_transition`).
+                            // (`refuse_before_transition`). Nor is an
+                            // ancestor of a published block one this node
+                            // published.
                             fresh.source = timings.source.map(|source| match source {
                                 BlockSource::ByRoot => BlockSource::Sync,
+                                BlockSource::Local => BlockSource::Gossip,
                                 source => source,
                             });
                             fresh
@@ -3677,17 +3732,23 @@ impl BlockChainServer {
         // one would be a whole block body copied and dropped unread. Beacon
         // bodies carry an execution payload, which makes that the largest
         // single allocation on the import path.
-        let block_for_reaggregate = match &signed_block {
-            SignedBeaconBlock::Lean(lean_block) if self.sync_status.duties_allowed() => {
-                Some(lean_block.clone())
-            }
-            _ => None,
+        let (block_for_reaggregate, attestations) = match &signed_block {
+            SignedBeaconBlock::Lean(lean_block) => (
+                self.sync_status
+                    .duties_allowed()
+                    .then(|| lean_block.clone()),
+                lean_block.message.body.attestations.len(),
+            ),
+            SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_) => (None, 0),
         };
         timings.guards_end = Some(Instant::now());
-        let attestations = match &signed_block {
-            SignedBeaconBlock::Lean(lean) => lean.message.body.attestations.len(),
-            _ => 0,
-        };
         let (timings, outcome) = self.process_block(signed_block, timings).await;
         self.log_import_report(slot, block_root, attestations, &outcome, timings);
         match outcome {
@@ -4925,11 +4986,11 @@ impl BlockChainServer {
     }
 
     /// [`Self::judge_sync_status`] off the head read through
-    /// [`Self::known_head_slot`], which is where the per-chain part of that lives
+    /// [`head_slot`], which is where the per-chain part of that lives
     /// (lean's `Store::head_slot` and beacon's `Store::beacon_head` decode
     /// different tables). For a caller that has not just read the head.
     fn update_sync_status(&mut self, current_slot: u64) {
-        let head_slot = self.known_head_slot();
+        let head_slot = head_slot(&self.store);
         self.judge_sync_status(current_slot, head_slot);
     }
 
@@ -7277,7 +7338,7 @@ mod tests {
             &invalid_with_no_valid_ancestor(),
         );
 
-        let index = server.store.block_index();
+        let index = server.store.block_index().unwrap();
         assert!(index.contains_key(&finalized), "the finalized block stays");
         assert!(index.contains_key(&a1), "the sibling branch stays");
         assert!(!index.contains_key(&b1));
@@ -7311,7 +7372,7 @@ mod tests {
 
         store.repair_head().expect("repair");
 
-        assert!(!store.block_index().contains_key(&leaf_root));
+        assert!(!store.block_index().unwrap().contains_key(&leaf_root));
         let head = fork_choice::get_head(&mut store, &config).expect("a head");
         assert!([b2, a1].contains(&head));
     }
@@ -7400,7 +7461,7 @@ mod tests {
         assert!(server.pending_blocks.is_empty(), "nothing left waiting");
         assert!(server.pending_block_parents.is_empty());
         assert!(!server.store.has_block(&child_root), "not even parked");
-        let index = server.store.block_index();
+        let index = server.store.block_index().unwrap();
         assert!(!index.contains_key(&b2));
         assert!(!index.contains_key(&child_root));
         assert_eq!(server.store.head().expect("head"), a1);
@@ -9560,7 +9621,8 @@ mod tests {
         let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
         let (store, anchor_state, a, b) = forked_store_with_votes(&config);
         let weight = |store: &Store, root| {
-            fork_choice::get_weight(store, &store.block_index(), root, &config).expect("weighed")
+            fork_choice::get_weight(store, &store.block_index().unwrap(), root, &config)
+                .expect("weighed")
         };
         let mut server = beacon_server(store);
         let balance = weight(&server.store, a) / 2;

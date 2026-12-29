@@ -1044,6 +1044,7 @@ mod tests {
                 "envelopes",
                 &config,
                 genesis_validators_root,
+                envelopes.len(),
                 budget,
             )
             .await

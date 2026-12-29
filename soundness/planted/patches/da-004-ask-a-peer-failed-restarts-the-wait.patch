@@ -1,0 +1,16 @@
+# Planted bug: an ask that a peer took and failed starts the wait of a block's unasked columns over
+# Invariant: DA-004
+# Expect: tests::an_ask_its_peer_failed_does_not_start_the_wait_over
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index cb8531b49..a8c62b381 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3653,7 +3653,7 @@ fn retire_column_lookup(server: &mut P2PServer, block_root: H256, why: Retiremen
+     let Some(pending) = server.pending_column_requests.remove(&block_root) else {
+         return;
+     };
+-    let since = pending.unasked_since.unwrap_or_else(Instant::now);
++    let since = Instant::now();
+     match why {
+         Retirement::Complete => {
+             trace!(%block_root, "Every column of this data column lookup has arrived");

@@ -53,7 +53,14 @@ pub(crate) fn snapshot_state_slot(bytes: &[u8]) -> Option<u64> {
     let (tag, ssz) = bytes.split_first()?;
     match ForkName::from_selector(*tag)? {
         ForkName::Lean => None,
-        _ => BeaconState::slot_from_ssz(ssz).ok(),
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Gloas => BeaconState::slot_from_ssz(ssz).ok(),
     }
 }
 

@@ -359,6 +359,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
         Network::Lean(lean) => Some(lean.node_id.clone()),
         Network::Mainnet { .. } => None,
     };
+    let metrics_socket = common.metrics_socket();
     let telemetry_url = common.telemetry_clickhouse_url;
     let telemetry_client_name = common.telemetry_client_name;
 
@@ -395,13 +396,14 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     let rpc_config = RpcConfig {
         http_address: common.http_address,
         api_port: common.api_port,
+        metrics_address: metrics_socket.ip(),
         metrics_port: common.metrics_port,
         version: version::client_version(),
         heap_profiling: common.enable_heap_profiling,
     };
     if common.enable_heap_profiling {
         warn!(
-            address = %SocketAddr::new(common.http_address, common.metrics_port),
+            address = %metrics_socket,
             "Serving jemalloc heap dumps at /debug/jemalloc/heap, unauthenticated"
         );
     }
@@ -504,6 +506,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
              for a proposer no validator client named a fee recipient for burns its fees."
         );
     }
+    let graffiti_client_versions = match &network {
+        Network::Lean(_) => false,
+        Network::Mainnet { mainnet, .. } => !mainnet.disable_graffiti_client_versions,
+    };
     let allow_private_builder_urls = match &network {
         Network::Lean(_) => false,
         Network::Mainnet { mainnet, .. } => mainnet.allow_private_builder_urls,
@@ -578,7 +584,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     // The one place the two chains diverge. Everything above is shared setup;
     // everything below is shared startup and, in `wait_for_shutdown`, shared
     // teardown.
-    let setup = match network {
+    let mut setup = match network {
         // The full lean consensus node: a chain actor with validator duties, a
         // RocksDB store, checkpoint sync and the `/lean/v0` API.
         Network::Lean(lean) => {
@@ -727,7 +733,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                 network = %source.name(),
                 gossipsub_port = common.gossipsub_port,
                 http_address = %common.http_address,
-                metrics_port = common.metrics_port,
+                metrics_address = %metrics_socket,
                 discovery_port = common.discovery.port,
                 advertise_ip = ?common.discovery.advertise_ip,
                 "Resolved network configuration"
@@ -764,7 +770,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                      packs them into the blocks it produces"
                 );
             }
-            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
+            let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count())?;
 
             let params =
                 beacon::wire_params(&source, node_id, custody, attached_validators.clone())?;
@@ -1005,6 +1011,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
     // beacon directory never carries, so calling one panicked that request.
     let serves_beacon_api = setup.store.chain() == ethlambda_storage::Chain::Beacon;
 
+    // Before the metrics server starts, so no scrape sees a slot 0 that the
+    // chain actor's first tick would then replace.
+    ethlambda_blockchain::seed_chain_metrics(&setup.store);
+
     let http = tokio::spawn(async move {
         let served = if serves_beacon_api {
             ethlambda_rpc::start_beacon_rpc_server(
@@ -1023,6 +1033,7 @@ async fn run_node(options: Options) -> eyre::Result<()> {
                     engine: rpc_engine,
                     events: rpc_events,
                     client_version: version::engine_client_version(),
+                    graffiti_client_versions,
                     identity: rpc_identity,
                     builder,
                     builder_fallback,
@@ -1061,6 +1072,10 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             custody_record,
         } => {
             check_custody_set(&custody_columns)?;
+            // Payloads verified before a restart have no recorded verdict,
+            // since the map is scratch.
+            ethlambda_blockchain::seed_resumed_payload_statuses(&mut setup.store, engine.is_some())
+                .wrap_err("failed to read back the payload verdicts")?;
             // The last fallible step is behind us and the chain actor, the
             // only importer of blocks and columns, starts next: from here on
             // this start holds its custody set, so the next start compares
@@ -2267,7 +2282,14 @@ fn first_config_difference(
             // Phase0's version is the only one not named after its fork.
             let field = match fork {
                 ForkName::Phase0 => "genesis_fork_version".to_string(),
-                _ => format!("{fork}_fork_version"),
+                ForkName::Altair
+                | ForkName::Bellatrix
+                | ForkName::Capella
+                | ForkName::Deneb
+                | ForkName::Electra
+                | ForkName::Fulu
+                | ForkName::Gloas => format!("{fork}_fork_version"),
+                ForkName::Lean => unreachable!("ForkName::ALL excludes Lean"),
             };
             (
                 field,
@@ -2621,7 +2643,8 @@ fn anchor_store_error(err: BeaconError) -> checkpoint_sync::CheckpointSyncError 
 /// fork whose body cannot derive `Default`, in `ethlambda-types`), so
 /// rebuilding it here and letting `get_forkchoice_store` check the header
 /// hash is what proves this reconstruction matches what the state actually
-/// describes, rather than assuming it.
+/// describes, rather than assuming it. A gloas genesis body is not quite
+/// empty: see [`gloas_genesis_body`].
 fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
     let header = state.latest_block_header();
     let slot = header.slot;
@@ -2709,7 +2732,7 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
                 proposer_index,
                 parent_root,
                 state_root,
-                body: gloas::BeaconBlockBody::empty(),
+                body: gloas_genesis_body(state),
             },
             signature: Default::default(),
         }),
@@ -2721,6 +2744,24 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
             unreachable!("a beacon network's genesis state is never ForkName::Lean")
         }
     }
+}
+
+/// The body of a gloas genesis block.
+///
+/// Its bid is the state's own `latest_execution_payload_bid`, as the genesis
+/// generators build it (Ephemery's among them), after the specification's
+/// `create_signed_genesis_block` test helper. A state whose header commits to
+/// an empty body, as earlier generators wrote it, gets that body instead. The
+/// header's `body_root` says which; `get_forkchoice_store` checks the block
+/// against it either way.
+fn gloas_genesis_body(state: &BeaconState) -> gloas::BeaconBlockBody {
+    let mut body = gloas::BeaconBlockBody::empty();
+    if let BeaconState::Gloas(gloas) = state
+        && gloas.latest_block_header.body_root != body.hash_tree_root()
+    {
+        body.signed_execution_payload_bid.message = gloas.latest_execution_payload_bid.clone();
+    }
+    body
 }
 
 /// Reject an `--aggregate-subnet-ids` value that names no subnet.
@@ -4059,6 +4100,44 @@ validators:
                 "invariant broke at fork {fork:?}"
             );
         }
+    }
+
+    /// A gloas genesis block carries the state's own latest bid, and the
+    /// state's header commits to that body: the anchor block has to be that
+    /// block, or the node refuses its own network's genesis, as it did
+    /// Ephemery's. The bid here is shaped like Ephemery's, naming the execution
+    /// genesis block and no payload of its own.
+    #[test]
+    fn a_gloas_genesis_block_carries_the_states_latest_bid() {
+        let config = Config::mainnet();
+        let mut state = beacon::mainnet_genesis_state().unwrap();
+        for fork in ForkName::ALL.into_iter().skip(1) {
+            state =
+                ethlambda_state_transition::beacon::upgrade::upgrade_state(&state, fork, &config)
+                    .unwrap_or_else(|err| panic!("upgrade to {fork:?} failed: {err}"));
+        }
+        let bid = gloas::ExecutionPayloadBid {
+            parent_block_hash: H256::repeat_byte(0x52),
+            gas_limit: 60_000_000,
+            ..Default::default()
+        };
+        let mut body = gloas::BeaconBlockBody::empty();
+        body.signed_execution_payload_bid.message = bid.clone();
+        let BeaconState::Gloas(gloas) = &mut state else {
+            panic!("the last fork is gloas");
+        };
+        gloas.latest_execution_payload_bid = bid.clone();
+        gloas.latest_block_header.body_root = body.hash_tree_root();
+
+        let block = genesis_anchor_block(&state);
+        let mut header = state.latest_block_header().clone();
+        header.state_root = state.hash_tree_root();
+        assert_eq!(block.message_hash_tree_root(), header.hash_tree_root());
+        let SignedBeaconBlock::Gloas(block) = block else {
+            panic!("a gloas state's block is gloas");
+        };
+        let carried = block.message.body.signed_execution_payload_bid.message;
+        assert_eq!(carried, bid);
     }
 
     #[test]

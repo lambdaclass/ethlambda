@@ -1,0 +1,15 @@
+# Planted bug: a forged column served by range costs its sender nothing
+# Invariant: PEER-009
+# Expect: req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 78b8e2068..a0c4d590d 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4746,7 +4746,6 @@ pub(crate) fn settle_range_columns(
+     stay: Option<Stay>,
+     verdicts: &[(u64, ColumnVerdict)],
+ ) {
+-    hold_bad_columns_against(server, peer, verdicts);
+     if !stay.is_some_and(|stay| server.lifecycles.is_in_stay(&peer, stay)) {
+         return;
+     }

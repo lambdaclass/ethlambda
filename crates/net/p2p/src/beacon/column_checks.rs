@@ -72,7 +72,7 @@ use ethlambda_network_api::P2PToBlockChainRef;
 use ethlambda_state_transition::beacon::gossip::column::{
     self, ChainPrechecks, ChainVerdict, HeaderSignature, PendingKzg,
 };
-use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome};
+use ethlambda_state_transition::beacon::gossip::{IgnoreReason, Outcome, RejectReason};
 use ethlambda_storage::Store;
 use ethlambda_telemetry::BlockEvent;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
@@ -257,6 +257,18 @@ impl ColumnVerdict {
     /// something it should not have.
     pub(crate) fn is_rejected(&self) -> bool {
         matches!(self, Self::Dropped(Outcome::Reject(_)))
+    }
+
+    /// Whether the checks refused the sidecar for what it is, which no honest
+    /// peer serves: every refusal but [`RejectReason::FinalizedNotAncestor`].
+    /// That one is about the chain this node finalized: the column may be a
+    /// valid one of a branch its sender still follows. The checks give it only
+    /// to a fulu header whose signature they verified, so nobody can claim it
+    /// with a header made up, and never to a gloas sidecar, which is judged
+    /// against a block this node has imported and carries no signature.
+    pub(crate) fn is_forged(&self) -> bool {
+        self.is_rejected()
+            && *self != Self::Dropped(Outcome::Reject(RejectReason::FinalizedNotAncestor))
     }
 
     /// How good a verdict is for the column, so the better of two copies'
@@ -548,9 +560,9 @@ fn precheck_group(
         // `.expect()` on a DB error, say) costs that one sidecar, dropped and
         // counted as `internal`. `ChainPrechecks` keeps an answer only once it
         // is complete, so the next sidecar works it out again. The
-        // parent-state read returns its error instead, and the checks drop the
-        // sidecar for it as `internal` without unwinding, remembering nothing
-        // either.
+        // parent-state read returns its error instead, and the checks drop
+        // every sidecar of the group that needs it as `internal`, without
+        // unwinding or reading again.
         let precheck = catch_unwind(AssertUnwindSafe(|| prechecks.check(&sidecar)));
         let verdict = match precheck {
             Ok(Ok(kzg)) => {

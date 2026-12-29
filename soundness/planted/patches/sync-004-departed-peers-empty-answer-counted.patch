@@ -1,0 +1,16 @@
+# Planted bug: an empty answer from a peer that left the session cleanly is counted as a failure
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::an_honest_peers_late_answer_after_its_block_imported_is_dropped
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index a8bd91dec..3378e9b50 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1619,7 +1619,7 @@ pub(crate) async fn finish_lean_blocks_by_range_response(
+         );
+         return;
+     }
+-    if drop_departed_peers_batch(server, &peer, end_slot) {
++    if !blocks.is_empty() && drop_departed_peers_batch(server, &peer, end_slot) {
+         request_next_range_batch(server).await;
+         return;
+     }

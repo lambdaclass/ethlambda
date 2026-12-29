@@ -1,0 +1,15 @@
+# Planted bug: a claim imported from inside the gap is settled only once it is the highest
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_claim_imported_inside_the_gap_takes_the_empty_answers_back
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index f9040495e..a4994b6d3 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -882,6 +882,7 @@ pub(crate) fn publish(server: &mut P2PServer) {
+         .unwrap_or_default();
+     for peer in unsettled {
+         if let Some((head_slot, root)) = server.peer_heads.claim(&peer)
++            && server.peer_heads.top_claim(wall_slot, interval).is_some_and(|top| top.0 == peer)
+             && holds_block(&server.store, &root)
+         {
+             drop_held_claim(server, peer, head_slot, &root, &mut taken_back);

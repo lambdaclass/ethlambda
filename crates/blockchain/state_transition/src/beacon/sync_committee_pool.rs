@@ -939,6 +939,7 @@ impl SyncCommitteePool {
             messages,
         }
     }
+
     /// The aggregate for a block at `slot + 1` whose parent is
     /// `beacon_block_root`: per subcommittee, [`Self::contribution`]'s bits at
     /// `subcommittee * SYNC_SUBCOMMITTEE_SIZE + i`, the signatures combined.
@@ -946,37 +947,28 @@ impl SyncCommitteePool {
     /// when they add up to the point at infinity: altair's
     /// `process_sync_committee_contributions` then packs the empty aggregate
     /// (consensus-specs #5906), which is what the caller makes of `None`.
+    ///
+    /// Aggregates while the caller holds the pool's lock; block production
+    /// takes [`Self::snapshot_sync_aggregate`] under the lock and aggregates
+    /// after releasing it.
     pub fn sync_aggregate(&self, slot: Slot, beacon_block_root: Root) -> Option<SyncAggregate> {
-        let mut bits = <SyncAggregate as Default>::default().sync_committee_bits;
-        let mut signatures = Vec::new();
-        for subcommittee in 0..SYNC_COMMITTEE_SUBNET_COUNT as u64 {
-            let Some(contribution) = self.contribution(slot, beacon_block_root, subcommittee)
-            else {
-                continue;
-            };
-            let mut any = false;
-            for position in 0..sync_subcommittee_size() {
-                if contribution.aggregation_bits.get(position).unwrap_or(false) {
-                    bits.set(
-                        subcommittee as usize * sync_subcommittee_size() + position,
-                        true,
-                    )
-                    .expect("the position is below the committee size");
-                    any = true;
-                }
-            }
-            if any {
-                signatures.push(contribution.signature);
-            }
+        self.snapshot_sync_aggregate(slot, beacon_block_root)
+            .aggregate()
+    }
+
+    /// What [`Self::sync_aggregate`] combines, copied out so the BLS
+    /// aggregations run after the pool's lock is released
+    /// ([`SyncAggregateSnapshot::aggregate`]).
+    pub fn snapshot_sync_aggregate(
+        &self,
+        slot: Slot,
+        beacon_block_root: Root,
+    ) -> SyncAggregateSnapshot {
+        SyncAggregateSnapshot {
+            subcommittees: std::array::from_fn(|subcommittee| {
+                self.snapshot_contribution(slot, beacon_block_root, subcommittee as u64)
+            }),
         }
-        if signatures.is_empty() {
-            return None;
-        }
-        let sync_committee_signature = bls::bls_aggregate_signatures(&signatures).ok().flatten()?;
-        Some(SyncAggregate {
-            sync_committee_bits: bits,
-            sync_committee_signature,
-        })
     }
 
     /// Drop every slot before `slot`, from the pooled objects, the seen caches,
@@ -1068,6 +1060,49 @@ impl ContributionSnapshot {
             }
         }
         Some(contribution)
+    }
+}
+
+/// A block's sync aggregate's worth of the pool, copied out by
+/// [`SyncCommitteePool::snapshot_sync_aggregate`]: up to five BLS aggregations
+/// that gossip inserts would otherwise wait on.
+#[derive(Debug, Clone)]
+pub struct SyncAggregateSnapshot {
+    /// By subcommittee index.
+    subcommittees: [ContributionSnapshot; SYNC_COMMITTEE_SUBNET_COUNT],
+}
+
+impl SyncAggregateSnapshot {
+    /// The aggregate, exactly as [`SyncCommitteePool::sync_aggregate`]
+    /// answers. Aggregates BLS signatures, so call it off the lock and off an
+    /// async worker.
+    pub fn aggregate(self) -> Option<SyncAggregate> {
+        let mut bits = <SyncAggregate as Default>::default().sync_committee_bits;
+        let mut signatures = Vec::new();
+        for (subcommittee, snapshot) in self.subcommittees.into_iter().enumerate() {
+            let Some(contribution) = snapshot.aggregate() else {
+                continue;
+            };
+            let mut any = false;
+            for position in 0..sync_subcommittee_size() {
+                if contribution.aggregation_bits.get(position).unwrap_or(false) {
+                    bits.set(subcommittee * sync_subcommittee_size() + position, true)
+                        .expect("the position is below the committee size");
+                    any = true;
+                }
+            }
+            if any {
+                signatures.push(contribution.signature);
+            }
+        }
+        if signatures.is_empty() {
+            return None;
+        }
+        let sync_committee_signature = bls::bls_aggregate_signatures(&signatures).ok().flatten()?;
+        Some(SyncAggregate {
+            sync_committee_bits: bits,
+            sync_committee_signature,
+        })
     }
 }
 
@@ -1296,6 +1331,71 @@ mod tests {
             signing_root,
             &aggregate.sync_committee_signature
         ));
+    }
+
+    /// The snapshot is fixed when it is taken, so what gossip inserts while
+    /// the block's aggregate is computed changes neither its bits nor its
+    /// signature.
+    #[test]
+    fn a_sync_aggregate_snapshot_does_not_see_later_inserts() {
+        let state = state_with_committees(sync_committee_size_for_tests());
+        let mut pool = SyncCommitteePool::default();
+        let (first, first_seats) = message_for(&state, 0, root());
+        pool.insert_message(&first, &first_seats);
+        let snapshot = pool.snapshot_sync_aggregate(SLOT, root());
+        let expected = pool.sync_aggregate(SLOT, root()).expect("one message");
+
+        let other = sync_subcommittee_size() as u64;
+        let (second, second_seats) = message_for(&state, other, root());
+        pool.insert_message(&second, &second_seats);
+        assert_eq!(snapshot.aggregate(), Some(expected.clone()));
+        assert_ne!(pool.sync_aggregate(SLOT, root()), Some(expected));
+    }
+
+    /// How long a proposal keeps the pool's lock, aggregating under it and
+    /// only copying: a full committee's messages, alone and over a held
+    /// contribution missing one member per subcommittee.
+    #[test]
+    #[ignore = "a measurement; run in a release build with --ignored --nocapture"]
+    fn sync_aggregate_lock_hold() {
+        let size = sync_committee_size_for_tests();
+        let state = state_with_committees(size);
+        let messages: Vec<_> = (0..size as u64)
+            .map(|index| message_for(&state, index, root()))
+            .collect();
+        let mut pool = SyncCommitteePool::default();
+        for (message, seats) in &messages {
+            pool.insert_message(message, seats);
+        }
+        let median = |run: &dyn Fn()| {
+            let mut times: Vec<_> = (0..201)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    run();
+                    start.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[times.len() / 2]
+        };
+        let report = |name: &str, pool: &SyncCommitteePool| {
+            let aggregating = median(&|| {
+                std::hint::black_box(pool.sync_aggregate(SLOT, root()));
+            });
+            let copying = median(&|| {
+                std::hint::black_box(pool.snapshot_sync_aggregate(SLOT, root()));
+            });
+            println!("{name}: lock held {aggregating:?} aggregating, {copying:?} copying");
+        };
+        report("messages alone", &pool);
+        for (subcommittee, members) in messages.chunks(sync_subcommittee_size()).enumerate() {
+            let members: Vec<_> = members[1..]
+                .iter()
+                .map(|(message, seats)| (message, seats))
+                .collect();
+            pool.insert_contribution(pool_contribution(&members, subcommittee as u64));
+        }
+        report("contributions, one member short", &pool);
     }
 
     #[test]

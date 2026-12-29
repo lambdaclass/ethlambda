@@ -1,0 +1,17 @@
+# Planted bug: a request that fails after its peer left the session is counted against the peer
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::an_honest_peers_late_answer_after_its_block_imported_is_dropped
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 7dd71db59..8140a82c3 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3122,9 +3122,6 @@ fn fail_recorded_range_request(
+         debug!(%peer, end_slot, "A range request from a session that has ended failed");
+         return false;
+     }
+-    if drop_departed_peers_batch(server, peer, end_slot) {
+-        return true;
+-    }
+     fail_range_request(server, peer, end_slot);
+     false
+ }

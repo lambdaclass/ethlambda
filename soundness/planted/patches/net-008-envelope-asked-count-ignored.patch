@@ -1,0 +1,16 @@
+# Planted bug: an envelope answer may carry as many as any request could ask for
+# Invariant: NET-008
+# Expect: req_resp::codec::tests::an_answer_of_more_items_than_its_request_asked_for_is_refused
+diff --git a/crates/net/p2p/src/beacon/encoding.rs b/crates/net/p2p/src/beacon/encoding.rs
+index a22799f4d..2719eec5d 100644
+--- a/crates/net/p2p/src/beacon/encoding.rs
++++ b/crates/net/p2p/src/beacon/encoding.rs
+@@ -898,7 +898,7 @@ where
+ {
+     let limits = ChunkLimits {
+         has_context: true,
+-        max_chunks: asked.min(protocols::MAX_REQUEST_PAYLOADS as usize),
++        max_chunks: asked.max(protocols::MAX_REQUEST_PAYLOADS as usize),
+         max_bytes: Some(budget),
+     };
+     let schedule = ForkSchedule::new(config, genesis_validators_root);
