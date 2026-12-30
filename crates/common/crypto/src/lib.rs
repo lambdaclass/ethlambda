@@ -166,6 +166,33 @@ impl SignerSet {
     }
 }
 
+/// A raw XMSS signature paired with the `(message, slot, public_key)` claim
+/// it signed, for direct inclusion in a Type-2 merge without first wrapping
+/// it in a singleton Type-1 SNARK.
+#[derive(Clone)]
+pub struct RawXmssClaim {
+    pub message: H256,
+    pub slot: u32,
+    pub public_key: ValidatorPublicKey,
+    pub signature: ValidatorSignature,
+}
+
+impl RawXmssClaim {
+    pub fn new(
+        message: H256,
+        slot: u32,
+        public_key: ValidatorPublicKey,
+        signature: ValidatorSignature,
+    ) -> Self {
+        Self {
+            message,
+            slot,
+            public_key,
+            signature,
+        }
+    }
+}
+
 /// Error type for signature aggregation operations.
 #[derive(Debug, Error)]
 pub enum AggregationError {
@@ -511,22 +538,45 @@ pub fn verify_aggregated_signature(
 pub fn merge_type_1s_into_type_2(
     type_1s: Vec<(SignerSet, ByteList512KiB)>,
 ) -> Result<ByteList512KiB, AggregationError> {
-    if type_1s.is_empty() {
+    merge_type_1s_and_raw_into_type_2(type_1s, Vec::new())
+}
+
+/// Merge Type-1 multi-signatures and raw XMSS signatures into a single Type-2
+/// proof in one SNARK call.
+///
+/// `leanvm::aggregate` handles both recursive child proofs and raw XMSS
+/// signatures in a single proof, avoiding a separate singleton Type-1 wrap for
+/// raw signatures such as the block proposer's signature.
+pub fn merge_type_1s_and_raw_into_type_2(
+    type_1s: Vec<(SignerSet, ByteList512KiB)>,
+    raw: Vec<RawXmssClaim>,
+) -> Result<ByteList512KiB, AggregationError> {
+    if type_1s.is_empty() && raw.is_empty() {
         return Err(AggregationError::EmptyInput);
     }
 
     #[cfg(feature = "shadow-integration")]
     if crate::shadow_cost::fake_xmss() {
         let merge_n = type_1s.len();
-        let count_bytes = type_1s.len().to_le_bytes();
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(type_1s.len() + 1);
+        let agg_n = raw.len();
+        let child_count_bytes = merge_n.to_le_bytes();
+        let raw_count_bytes = agg_n.to_le_bytes();
+        let raw_slots: Vec<[u8; 4]> = raw.iter().map(|c| c.slot.to_le_bytes()).collect();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(merge_n + raw.len() * 2 + 2);
         for (_, proof) in &type_1s {
             parts.push(proof.iter().as_slice());
         }
-        parts.push(&count_bytes);
+        for (claim, slot_bytes) in raw.iter().zip(&raw_slots) {
+            parts.push(&claim.message.0);
+            parts.push(slot_bytes);
+        }
+        parts.push(&child_count_bytes);
+        parts.push(&raw_count_bytes);
         let dummy =
             crate::shadow_cost::fill_fake_proof(crate::shadow_cost::fake_proof_size(), &parts);
-        crate::shadow_cost::sleep(crate::shadow_cost::merge_delay(merge_n));
+        crate::shadow_cost::sleep(
+            crate::shadow_cost::merge_delay(merge_n) + crate::shadow_cost::aggregate_delay(agg_n),
+        );
         return Ok(dummy);
     }
 
@@ -540,8 +590,21 @@ pub fn merge_type_1s_into_type_2(
         })
         .collect::<Result<_, _>>()?;
 
-    let merged = prove(move || aggregate(&type_1s_native, vec![], vec![], &[], None, LOG_INV_RATE))
-        .map_err(aggregation_failed)?;
+    let raw_xmss: RawXmss = raw
+        .into_iter()
+        .map(|claim| {
+            (
+                claim.public_key.into_inner(),
+                claim.slot,
+                claim.message.0,
+                claim.signature.into_inner(),
+            )
+        })
+        .collect();
+
+    let merged =
+        prove(move || aggregate(&type_1s_native, raw_xmss, vec![], &[], None, LOG_INV_RATE))
+            .map_err(aggregation_failed)?;
 
     compress_to_byte_list(&merged)
 }
@@ -991,5 +1054,45 @@ mod tests {
 
         verify_type_2_signature(merged.iter().as_slice(), &components)
             .expect("verify type-2 over two messages at one slot");
+    }
+
+    #[test]
+    fn merge_type_1s_and_raw_rejects_empty_input() {
+        let err = merge_type_1s_and_raw_into_type_2(vec![], vec![])
+            .expect_err("empty input must be rejected");
+        assert!(matches!(err, AggregationError::EmptyInput));
+    }
+
+    /// Merging an attestation Type-1 proof together with a raw proposer XMSS
+    /// signature in a single SNARK call produces a Type-2 proof that verifies
+    /// identically to wrapping the proposer signature first.
+    #[test]
+    #[ignore = "too slow"]
+    fn test_merge_type_1s_and_raw_into_type_2_round_trip() {
+        init();
+        let att_msg = H256::from([0x11u8; 32]);
+        let block_msg = H256::from([0x22u8; 32]);
+        let att_slot: u32 = 7;
+        let block_slot: u32 = 8;
+
+        let (att_pk, att_sig) = generate_keypair_and_sign(301, 5, att_slot, &att_msg);
+        let (prop_pk, prop_sig) = generate_keypair_and_sign(302, 5, block_slot, &block_msg);
+
+        let att_type_1 =
+            aggregate_signatures(vec![att_pk.clone()], vec![att_sig], &att_msg, att_slot)
+                .expect("type-1 attestation");
+
+        let att_claim = claim(att_msg, att_slot, &att_pk);
+        let prop_claim = RawXmssClaim::new(block_msg, block_slot, prop_pk.clone(), prop_sig);
+
+        let merged = merge_type_1s_and_raw_into_type_2(
+            vec![(att_claim.clone(), att_type_1)],
+            vec![prop_claim],
+        )
+        .expect("single-snark type-2 merge with raw proposer");
+
+        let expected_components = vec![att_claim, claim(block_msg, block_slot, &prop_pk)];
+        verify_type_2_signature(merged.iter().as_slice(), &expected_components)
+            .expect("verify type-2 built from type-1 + raw");
     }
 }
