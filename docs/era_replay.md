@@ -80,7 +80,9 @@ ethlambda replay-era --network <mainnet|sepolia|hoodi|dir> --era-dir <dir> \
 Every era needs two files, its own and its predecessor's: about 1.5 GB for a
 recent mainnet era. The command logs one line per era start and end and a
 progress line every 512 blocks, and exits non-zero on any failure, after
-writing the report. A mismatch names the era, slot, expected and actual roots.
+writing the report. Exit code 3 means the era files could not be downloaded, so
+nothing was replayed; a failed replay exits with 1. A mismatch names the era,
+slot, expected and actual roots.
 
 The e2store reader (`bin/ethlambda/src/era/e2store.rs`) reads the trailing slot
 indices first and then seeks to single records, so a file is never held in memory
@@ -109,7 +111,9 @@ the first fulu era, and `561+562` is the same for gloas (epoch 143616). Sepolia
 
 Each job uploads its `report.json`. A scheduled run's result goes to Slack through
 `ci_slack_notifications.yml`: a failure lists the commit that was replayed, each failing entry
-with the step it failed at, and the run URL. Manual dispatch takes an `image` and
+with the step it failed at, and the run URL. An entry whose files could not be
+downloaded fails at `Download era files from <network>.era.nimbus.team`, not at
+`Replay`. Manual dispatch takes an `image` and
 an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.
 `mainnet:290 hoodi:199 hoodi:9@512`.

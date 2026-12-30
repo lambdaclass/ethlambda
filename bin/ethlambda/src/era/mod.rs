@@ -29,6 +29,19 @@ pub(crate) enum EraArg {
     Latest,
 }
 
+/// Exit code when the era files could not be downloaded, so nothing was
+/// replayed. `era_replay.yml` reads it to tell a host that is down from a
+/// failed replay, which exits with 1.
+const DOWNLOAD_FAILED: i32 = 3;
+
+/// The downloaded value, or an exit with [`DOWNLOAD_FAILED`].
+fn or_exit<T>(download: eyre::Result<T>) -> T {
+    download.unwrap_or_else(|err| {
+        eprintln!("Error: {err:?}");
+        std::process::exit(DOWNLOAD_FAILED)
+    })
+}
+
 fn parse_era(value: &str) -> Result<EraArg, String> {
     if value == "latest" {
         return Ok(EraArg::Latest);
@@ -97,7 +110,7 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
 
     // Resolve `latest` and check the numbers before downloading gigabytes.
     let remote = if options.download {
-        Some(runtime.block_on(download::list_remote(&name))?)
+        Some(or_exit(runtime.block_on(download::list_remote(&name))))
     } else {
         None
     };
@@ -133,7 +146,7 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
                 let file_name = remote.get(&era).ok_or_else(|| {
                     eyre!("{} does not list {name} era {era}", download::host(&name))
                 })?;
-                runtime.block_on(download::fetch(&name, file_name, &options.era_dir))?
+                or_exit(runtime.block_on(download::fetch(&name, file_name, &options.era_dir)))
             }
         };
         paths.insert(era, path);
