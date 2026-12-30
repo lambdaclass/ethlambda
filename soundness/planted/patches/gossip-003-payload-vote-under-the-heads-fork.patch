@@ -1,6 +1,6 @@
 # Planted bug: a payload attestation is judged under the fork the head state is still in
 # Invariant: GOSSIP-003
-# Expect: beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind
+# Expect: beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_states_is_behind
 diff --git a/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs b/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
 --- a/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
 +++ b/crates/blockchain/state_transition/src/beacon/gossip/payload_attestation.rs
