@@ -296,7 +296,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                key.cache_to_bytes().len(),
+                key.cache_to_bytes().unwrap().len(),
                 xmss_cache_size(&leaves),
                 "{leaves:?}"
             );

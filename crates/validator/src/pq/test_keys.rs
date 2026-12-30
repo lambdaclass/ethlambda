@@ -18,7 +18,7 @@ use ethlambda_types::beacon::primitives::{VrfRoot, XmssPubkey};
 
 use super::erc8517::{self, AccountPath, AccountSeed, Role};
 use super::key_files::{KEY_RECORD_SIZE, LEANVM_RELEASE, vrf_cache_size, xmss_cache_size};
-use super::keystore::{Erc8519Keystore, Kdf};
+use super::keystore::{Erc8519Keystore, Identity, Kdf};
 
 /// What a key directory holds.
 #[derive(Debug, Clone)]
@@ -137,14 +137,19 @@ pub fn write_key_directory(root: &Path, spec: &KeySpec) -> KeyDirectory {
         let name = format!("0x{}", hex::encode(key.pubkey.0));
         let keystore = Erc8519Keystore::encrypt(
             &key.account_seed,
-            spec.password.as_bytes(),
+            &spec.password,
             Kdf::Pbkdf2 {
                 salt: vec![7; 32],
                 iterations: 1,
             },
             [9; 16],
             key.pubkey,
-            key.path,
+            Identity {
+                chain_id: spec.chain_id,
+                role: Role::Validator,
+                vrf_root: Some(key.vrf_root),
+            },
+            Some(key.path),
             "00000000-0000-0000-0000-000000000000",
             "",
         )
@@ -181,6 +186,7 @@ fn build_account(spec: &KeySpec, account: u64) -> (GeneratedKey, Vec<u8>, Vec<u8
         chain_id: spec.chain_id,
         role: Role::Validator,
         account,
+        generation: None,
     };
     let account_seed = account_seed(spec.family, account);
     let xmss_seed = erc8517::xmss_seed(&account_seed);
@@ -200,7 +206,7 @@ fn build_account(spec: &KeySpec, account: u64) -> (GeneratedKey, Vec<u8>, Vec<u8
             vrf_root,
             account_seed,
         },
-        xmss.cache_to_bytes(),
+        xmss.cache_to_bytes().expect("a pruned key has one"),
         vrf_record,
     )
 }

@@ -916,9 +916,11 @@ a loaded network may start at `IZAR_FORK_EPOCH: 0`. The validator client
 signs PQ duties too (`crates/validator/src/pq/`, below).
 
 - Validator client keys: ERC-8519 v5 `leanxmss` keystores (`pq::keystore`;
-  pbkdf2 or scrypt with `dklen` 64, AES-256-CTR, the password as raw bytes)
-  hold the ERC-8517 account seed, which `pq::erc8517` expands into the
-  leanXMSS and leanVRF seeds. Discovered in the nested layout pq-keys writes
+  pbkdf2 or scrypt with `dklen` 64, AES-256-CTR, the network, role, public
+  key and VRF root under the checksum; the two earlier drafts' checksums are
+  read with a warning) hold the ERC-8517 account seed, which `pq::erc8517`
+  expands into the leanXMSS and leanVRF seeds. A key over every leaf and slot
+  loads from ERC-8519's `.xmsscache` and `.vrfcache` (`pq::level_caches`). Discovered in the nested layout pq-keys writes
   (`<0xpubkey>/voting-keystore.json`) or Teku's flat one (`<0xpubkey>.json`,
   password `<0xpubkey>.txt`); a definitions entry naming a 40-byte key is a
   PQ key, never loaded into the BLS store. Both trees load from

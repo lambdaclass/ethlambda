@@ -315,7 +315,7 @@ impl Keystore {
 ///
 /// Wrapped in [`Zeroizing`] since this buffer holds the operator's password
 /// in a form directly usable by the KDF.
-fn normalize_password(password: &str) -> Zeroizing<Vec<u8>> {
+pub(crate) fn normalize_password(password: &str) -> Zeroizing<Vec<u8>> {
     use unicode_normalization::UnicodeNormalization as _;
     Zeroizing::new(
         password

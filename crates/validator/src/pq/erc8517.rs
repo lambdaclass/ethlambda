@@ -49,7 +49,8 @@ impl Role {
         }
     }
 
-    fn level(self) -> u64 {
+    /// Its level in a path, and its number in a keystore.
+    pub fn level(self) -> u64 {
         match self {
             Self::Validator => 0,
             Self::Builder => 1,
@@ -57,12 +58,15 @@ impl Role {
     }
 }
 
-/// `m/5326/3600/<chain_id>/<role>/<account>`, every level hardened.
+/// `m/5326/3600/<chain_id>/<role>/<account>`, every level hardened, and the
+/// `/<generation>` of a rotated key that ethereum/ERCs #2454 appends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AccountPath {
     pub chain_id: u64,
     pub role: Role,
     pub account: u64,
+    /// `None` for a path of the five levels ERC-8517 has without #2454.
+    pub generation: Option<u64>,
 }
 
 impl fmt::Display for AccountPath {
@@ -73,7 +77,9 @@ impl fmt::Display for AccountPath {
             self.chain_id,
             self.role.level(),
             self.account
-        )
+        )?;
+        self.generation
+            .map_or(Ok(()), |generation| write!(f, "/{generation}"))
     }
 }
 
@@ -81,7 +87,7 @@ impl FromStr for AccountPath {
     type Err = String;
 
     /// Reads the path the way the key generator writes it: five decimal
-    /// levels after `m`, without the hardened marker. The chain ID must be in
+    /// levels after `m`, or six with a generation, without the hardened marker. The chain ID must be in
     /// `[1, 2^31)`, the account below `2^31`, and the role one ERC-8517
     /// defines.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
@@ -97,8 +103,12 @@ impl FromStr for AccountPath {
                     .map_err(|_| bad("a level is not a number"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let [purpose, coin_type, chain_id, role, account] = numbers[..] else {
-            return Err(bad("it does not have five levels"));
+        let (levels, generation) = match numbers[..] {
+            [.., generation] if numbers.len() == 6 => (&numbers[..5], Some(generation)),
+            _ => (&numbers[..], None),
+        };
+        let &[purpose, coin_type, chain_id, role, account] = levels else {
+            return Err(bad("it does not have five or six levels"));
         };
         if purpose != PURPOSE || coin_type != COIN_TYPE {
             return Err(bad("its purpose and coin type are not 5326/3600"));
@@ -109,6 +119,9 @@ impl FromStr for AccountPath {
         if account >= HARDENED_OFFSET {
             return Err(bad("its account is not below 2^31"));
         }
+        if generation.is_some_and(|generation| generation >= HARDENED_OFFSET) {
+            return Err(bad("its generation is not below 2^31"));
+        }
         let role = match role {
             0 => Role::Validator,
             1 => Role::Builder,
@@ -118,6 +131,7 @@ impl FromStr for AccountPath {
             chain_id,
             role,
             account,
+            generation,
         })
     }
 }
@@ -211,11 +225,15 @@ mod tests {
                 AccountPath {
                     chain_id,
                     role,
-                    account
+                    account,
+                    generation: None,
                 }
             );
             assert_eq!(path.to_string(), text);
         }
+        let rotated: AccountPath = "m/5326/3600/1/0/4/2".parse().unwrap();
+        assert_eq!((rotated.account, rotated.generation), (4, Some(2)));
+        assert_eq!(rotated.to_string(), "m/5326/3600/1/0/4/2");
     }
 
     #[test]
@@ -225,7 +243,8 @@ mod tests {
             "m",
             "5326/3600/1/0/0",
             "m/5326/3600/1/0",
-            "m/5326/3600/1/0/0/0",
+            "m/5326/3600/1/0/0/0/0",
+            "m/5326/3600/1/0/0/2147483648",
             "m/12381/3600/1/0/0",
             "m/5326/60/1/0/0",
             "m/5326/3600/0/0/0",

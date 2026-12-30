@@ -997,14 +997,37 @@ arguments.
 
 | File | What it holds | Checked against |
 |---|---|---|
-| `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the ERC-8517 path `m/5326/3600/<chain>/0/<account>`, the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, as raw bytes |
+| `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the network's `chain_id`, the `role` (0, a validator), the `vrf_root`, the ERC-8517 path `m/5326/3600/<chain>/0/<account>` (or `""` when unknown), the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, encoded as for an EIP-2335 keystore (NFKD, control characters and so a trailing newline dropped); the network and role; the trees' roots |
+| `<keystore>.xmsscache` (or `.treecache`), `<keystore>.vrfcache` | ERC-8519's caches, for a key over every leaf and slot: level 10 to 16 of the leanXMSS tree, level 16 of the VRF tree | The keystore's public key and `vrf_root`, which they must hash to; the seed, from which the first and last node are rebuilt |
 | `<fp>-<chain>-validator.json` | `leanvm` (`0.25`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
 | `<fp>-<chain>-validator.bin` | 80 bytes per account: the key, then the VRF root | The keystore's key; the VRF tree's root |
 | `<fp>-<chain>-validator.xmss` | Each account's leanXMSS tree cache: level 10 of the tree | The key's root, which it must hash to; the seed, from which its first and last node are rebuilt |
 | `<fp>-<chain>-validator.vrf` | Each account's VRF root and tree cache | The root, which it must hash to; the seed, whose first and last slot must open under it |
 
+**Keystore formats.** The final ERC-8519 format (ethereum/ERCs #2446) puts the
+public key, the VRF root, the network and the role under the password's
+checksum. A keystore with any of `chain_id`, `role` and `vrf_root` is held to it
+in full, and one for another network or role is refused: at load when
+`--network` names the network, else once the beacon node has served its
+`DEPOSIT_CHAIN_ID`, before anything signs. Keystores of the two earlier drafts,
+which eth2-val-tools and the first devnets write, have none of the three fields.
+They still load, each with a warning; their checksum covers the ciphertext and
+at most the public key, so their network is only their path's word and another
+one is warned about, not refused. Without key files a key covers all `2^32`
+leaves and slots, as the ERC has it; key files name the shorter ranges devnet
+keys are built over.
+
+**Caches beside a keystore.** They are read only for a key over every leaf or
+slot, after the key files' and the precomputed ones. One of an unknown version,
+an unsupported level or the wrong length, or one that does not hash to the
+keystore's root, is ignored with a warning and the tree built instead, which
+takes hours. A key loaded from its `.xmsscache` rebuilds the subtree under one
+stored node, 8,192 one-time keys at level 13, for the first signature in it.
+
 The keystore's account seed is expanded by ERC-8517 into the leanXMSS and VRF
-seeds. The public key's parameter half is checked against the seed and the leaf
+seeds. A path may carry the key-rotation level of ethereum/ERCs #2454, still
+open (`m/5326/3600/<chain>/<role>/<account>/<generation>`). This client reads
+paths and never derives an account seed from a mnemonic. The public key's parameter half is checked against the seed and the leaf
 range first, which takes one hash, so a wrong keystore or range is refused at
 once rather than after a build that takes hours over the full range. A cache
 over another range than the parameters file names is refused, since the two
@@ -1012,7 +1035,7 @@ files are then of different keys. A cache that is only damaged is ignored with a
 warning and the tree built instead, but one that hashes to the keystore's public
 key and is not the seed's tree is refused: no key built from the seed would end
 on that public key either. A key that does not end on the keystore's public key,
-or a VRF tree whose root is not the one the key files name, is refused too.
+or a VRF tree whose root is not the one the keystore records or the key files name, is refused too.
 Rebuilding the two ends of the cached level takes about a tenth of a second
 whatever the range. A cache that differs from the seed's tree only in the middle
 passes it, under a public key that is then not the seed's. Such a key has no

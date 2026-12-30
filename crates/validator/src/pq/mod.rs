@@ -12,6 +12,8 @@
 //!   holds, and the two seeds it expands into.
 //! - [`key_files`]: eth2-val-tools' `pq-keys` output, whose caches load the
 //!   trees without building them.
+//! - [`level_caches`]: the cache files ERC-8519 puts beside a keystore, for
+//!   keys over every leaf and slot.
 //! - [`remote_caches`]: ethereum-package's precomputed caches by account
 //!   (`--xmss-cache-url`, `--vrf-state-url`), for key files that hold none.
 //! - [`leaf_counter`]: the rules that keep a leaf from signing twice.
@@ -25,6 +27,7 @@ pub mod key_files;
 pub mod keys;
 pub mod keystore;
 pub mod leaf_counter;
+pub mod level_caches;
 pub mod remote_caches;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_keys;

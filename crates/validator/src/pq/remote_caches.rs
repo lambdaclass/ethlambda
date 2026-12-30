@@ -411,6 +411,7 @@ mod tests {
             chain_id: 1,
             role: super::super::erc8517::Role::Validator,
             account,
+            generation: None,
         };
         let (root, cache) = states.vrf_record(&account(2), None).expect("account 2");
         assert_eq!(root, VrfRoot([3; 40]));

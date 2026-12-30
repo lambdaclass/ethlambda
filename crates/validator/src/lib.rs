@@ -445,6 +445,10 @@ where
         };
         let options = pq::LoadOptions {
             validators_dir: config.validators_dir.clone(),
+            chain_id: config
+                .network
+                .as_ref()
+                .map(|network| network.chain.config.deposit_chain_id),
             key_files_dirs: config.pq_key_files_dirs.clone(),
             xmss_caches: cache_file(
                 pq::remote_caches::CacheKind::Xmss,
@@ -527,6 +531,7 @@ where
         })
         .await?;
     settings.set_gas_limit_schedule(spec.gas_limit_schedule.clone());
+    pq_keys.check_network(spec.deposit_chain_id)?;
     // After the preset is adopted and before any duty runs, so every proposal
     // duty this client discovers is measured. From the answers above alone:
     // measuring asks the beacon node nothing.

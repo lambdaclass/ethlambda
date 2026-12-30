@@ -28,6 +28,8 @@
 //! outside its range. The secret is a 32-byte seed; what [`SecretKey`] keeps
 //! beside it is one level of the tree, which [`SecretKey::cache_to_bytes`]
 //! saves and [`SecretKey::from_cache_bytes`] reloads without rehashing.
+//! A full key also loads from any level of [`CACHE_LEVELS`]
+//! ([`SecretKey::from_level`]), as ERC-8519's `.xmsscache` files store it.
 //!
 //! # What ties a cache to its seed
 //!
@@ -47,7 +49,11 @@
 //! cache, a leaf index wider than the scheme's, is checked here and turned
 //! into a [`LeanXmssError`] or a `false`, never a panic.
 
+mod level_key;
+
 use std::ops::RangeInclusive;
+
+pub use level_key::LEVELS as CACHE_LEVELS;
 
 use ethlambda_types::beacon::constants::{
     XMSS_KEY_LEAVES, XMSS_LEAF_INDEX_SIZE, XMSS_MESSAGE_SIZE, XMSS_PUBLIC_KEY_SIZE,
@@ -253,6 +259,51 @@ pub fn cache_leaf_indices(cache: &[u8]) -> Option<RangeInclusive<LeafIndex>> {
     Some(LeafIndex::from_le_bytes(*first)..=LeafIndex::from_le_bytes(*last))
 }
 
+/// The scheme's derivation of a secret, or of a surrogate node, at `address`.
+fn secrets(
+    seed: &Seed,
+    public_param: &internals::PublicParam,
+    address: &internals::Adrs,
+    out: &mut [u8],
+) {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+
+    let mut hasher = sha3::Shake256::default();
+    hasher.update(public_param);
+    hasher.update(address);
+    hasher.update(seed);
+    hasher.finalize_xof().read(out);
+}
+
+/// The starts of the chains of the one-time key at `leaf`, into `out`, which
+/// the caller wipes.
+fn one_time_secrets(
+    seed: &Seed,
+    public_param: &internals::PublicParam,
+    leaf: LeafIndex,
+    out: &mut [internals::Digest; internals::V],
+) {
+    let address = internals::adrs(internals::ADRS_WOTS_PRF, leaf, 0, 0);
+    secrets(seed, public_param, &address, out.as_flattened_mut());
+}
+
+/// The tree's node over the one-time key at `leaf`.
+fn one_time_leaf(
+    seed: &Seed,
+    public_param: &internals::PublicParam,
+    leaf: LeafIndex,
+) -> internals::Digest {
+    let mut values = [[0u8; internals::N]; internals::V];
+    one_time_secrets(seed, public_param, leaf, &mut values);
+    let mut ends = [[0u8; internals::N]; internals::V];
+    let steps = internals::CHAIN_LEN - 1;
+    for (chain, (start, end)) in values.iter().zip(&mut ends).enumerate() {
+        *end = internals::chain(public_param, leaf, chain, 0, steps, *start);
+    }
+    internals::wipe(values.as_flattened_mut());
+    internals::wots_pk(public_param, leaf, &ends)
+}
+
 /// Node `j` of [`CACHED_LEVEL`] as `seed` gives it, for the key of public
 /// parameter `public_param` over `leaves`: rebuilt from the one-time keys
 /// below it, at most `2^10`. The scheme's own rule: a node with no leaf of
@@ -264,38 +315,10 @@ fn cached_node(
     leaves: &RangeInclusive<LeafIndex>,
     j: LeafIndex,
 ) -> internals::Digest {
-    use sha3::Shake256;
-    use sha3::digest::{ExtendableOutput, Update, XofReader};
-
-    let secrets = |address: &internals::Adrs, out: &mut [u8]| {
-        let mut hasher = Shake256::default();
-        hasher.update(public_param);
-        hasher.update(address);
-        hasher.update(seed);
-        hasher.finalize_xof().read(out);
-    };
-    let one_time_leaf = |leaf: LeafIndex| {
-        let mut values = [[0u8; internals::N]; internals::V];
-        let address = internals::adrs(internals::ADRS_WOTS_PRF, leaf, 0, 0);
-        secrets(&address, values.as_flattened_mut());
-        let mut ends = [[0u8; internals::N]; internals::V];
-        for (chain, (start, end)) in values.iter().zip(&mut ends).enumerate() {
-            *end = internals::chain(
-                public_param,
-                leaf,
-                chain,
-                0,
-                internals::CHAIN_LEN - 1,
-                *start,
-            );
-        }
-        internals::wipe(values.as_flattened_mut());
-        internals::wots_pk(public_param, leaf, &ends)
-    };
     let surrogate = |level: usize, index: u32| {
         let mut out: internals::Digest = [0; internals::N];
         let address = internals::adrs(internals::ADRS_SURROGATE, 0, level as u32, index);
-        secrets(&address, &mut out);
+        secrets(seed, public_param, &address, &mut out);
         out
     };
     // Whether a leaf of the range is below node `index` of `level`.
@@ -309,7 +332,7 @@ fn cached_node(
         .map(|offset| {
             let leaf = first_leaf + offset;
             if leaves.contains(&leaf) {
-                one_time_leaf(leaf)
+                one_time_leaf(seed, public_param, leaf)
             } else {
                 surrogate(0, leaf)
             }
@@ -336,8 +359,15 @@ fn cached_node(
 
 /// A leanXMSS secret key with its tree, over every leaf of its range.
 ///
-/// The seed is wiped when the key is dropped (leanVM's own `Drop`).
-pub struct SecretKey(scheme::LeanXmssExpandedSecretKey);
+/// The seed is wiped when the key is dropped.
+pub struct SecretKey(Expanded);
+
+enum Expanded {
+    /// The scheme's own, from its level 10 up.
+    Scheme(scheme::LeanXmssExpandedSecretKey),
+    /// A full key's, from another level up.
+    Level(level_key::LevelKey),
+}
 
 impl std::fmt::Debug for SecretKey {
     /// The public key and the range only: the seed is secret.
@@ -364,7 +394,7 @@ impl SecretKey {
         let first = leaf_index(first)?;
         let last = leaf_index(last)?;
         scheme::LeanXmssExpandedSecretKey::pruned(seed, first..=last)
-            .map(Self)
+            .map(|key| Self(Expanded::Scheme(key)))
             .ok_or(empty)
     }
 
@@ -384,7 +414,7 @@ impl SecretKey {
         cache: &[u8],
     ) -> Result<Self, LeanXmssError> {
         let key = scheme::LeanXmssExpandedSecretKey::from_cache_bytes(seed, &public_key.0, cache)
-            .map(Self)
+            .map(|key| Self(Expanded::Scheme(key)))
             .ok_or(LeanXmssError::CacheMismatch)?;
         let leaves = key.leaf_indices();
         // `from_cache_bytes` read as many whole nodes as the range has.
@@ -404,18 +434,51 @@ impl SecretKey {
         Ok(key)
     }
 
-    /// The key's range and one level of its tree, which hold no secret.
-    pub fn cache_to_bytes(&self) -> Vec<u8> {
-        self.0.cache_to_bytes()
+    /// The full key of `seed`, over every leaf, from the nodes of one level of
+    /// its tree, node 0 first: ERC-8519's cache. `level` must be one of
+    /// [`CACHE_LEVELS`].
+    ///
+    /// `public_key` and the nodes are held to each other and to the seed as
+    /// [`Self::from_cache_bytes`] holds them, and every node a signature's
+    /// path goes through is rebuilt from the seed before it signs, so a
+    /// forged one is [`LeanXmssError::CacheNotOfSeed`] then. The first
+    /// signature under a node rebuilds its `2^level` leaves.
+    pub fn from_level(
+        seed: &Seed,
+        public_key: &PublicKey,
+        level: usize,
+        nodes: &[u8],
+    ) -> Result<Self, LeanXmssError> {
+        let (nodes, []) = nodes.as_chunks::<{ internals::N }>() else {
+            return Err(LeanXmssError::CacheMismatch);
+        };
+        level_key::LevelKey::load(seed, public_key.0, level, nodes.to_vec())
+            .map(|key| Self(Expanded::Level(key)))
+    }
+
+    /// The key's range and one level of its tree, which hold no secret: what
+    /// [`Self::from_cache_bytes`] reads. `None` for a key loaded from another
+    /// level ([`Self::from_level`]), which does not hold this one.
+    pub fn cache_to_bytes(&self) -> Option<Vec<u8>> {
+        match &self.0 {
+            Expanded::Scheme(key) => Some(key.cache_to_bytes()),
+            Expanded::Level(_) => None,
+        }
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(self.0.public_key())
+        PublicKey(match &self.0 {
+            Expanded::Scheme(key) => key.public_key(),
+            Expanded::Level(key) => key.public_key(),
+        })
     }
 
     /// The leaf indices the key can sign at.
     pub fn leaf_indices(&self) -> RangeInclusive<LeafIndex> {
-        self.0.leaf_indices()
+        match &self.0 {
+            Expanded::Scheme(key) => key.leaf_indices(),
+            Expanded::Level(_) => 0..=LeafIndex::MAX,
+        }
     }
 
     /// `xmss_sign`: the signature of `message` at `leaf_index`.
@@ -435,7 +498,10 @@ impl SecretKey {
                 last: *leaves.end(),
             });
         }
-        Ok(Signature(scheme::sign(&self.0, message, leaf_index)))
+        match &self.0 {
+            Expanded::Scheme(key) => Ok(Signature(scheme::sign(key, message, leaf_index))),
+            Expanded::Level(key) => key.sign(message, leaf_index),
+        }
     }
 }
 
@@ -646,7 +712,7 @@ mod tests {
     fn a_key_reloads_from_its_cache_and_refuses_another_s() {
         let sk = key(0..=9);
         let pk = sk.public_key();
-        let cache = sk.cache_to_bytes();
+        let cache = sk.cache_to_bytes().unwrap();
 
         let reloaded = SecretKey::from_cache_bytes(&SEED, &pk, &cache).unwrap();
         assert_eq!(reloaded.public_key(), pk);
@@ -678,7 +744,7 @@ mod tests {
         let top = u32::MAX;
         for leaves in [0..=0, 0..=15, 7..=1023, 1000..=3000, top - 1030..=top] {
             let key = key(u64::from(*leaves.start())..=u64::from(*leaves.end()));
-            let cache = key.cache_to_bytes();
+            let cache = key.cache_to_bytes().unwrap();
             assert_eq!(cache_leaf_indices(&cache), Some(leaves.clone()));
             let public_key = key.public_key();
             let public_param = internals::pk_public_param(&public_key.0);
@@ -714,7 +780,7 @@ mod tests {
     fn a_cache_and_public_key_that_agree_but_are_not_the_seeds_are_refused() {
         let leaves = 0..=3000;
         let key = key(leaves);
-        let cache = key.cache_to_bytes();
+        let cache = key.cache_to_bytes().unwrap();
         let last_node = cache.len() - internals::N;
         for (at, leaf_index) in [(CACHE_RANGE_SIZE, 0), (last_node, 3000)] {
             let mut forged = cache.clone();

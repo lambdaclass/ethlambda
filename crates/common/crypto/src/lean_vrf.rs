@@ -36,6 +36,10 @@ const _: [(); VRF_PROOF_SIZE] = [(); size_of::<tree::VrfProof>()];
 /// from.
 pub const VRF_SEED_SIZE: usize = 32;
 
+/// The level of a full tree a [`VrfKey`] keeps: the one ERC-8519's `.vrfcache`
+/// stores by default, so [`VrfKey::from_level`] loads that level alone.
+pub const CACHE_LEVEL: usize = VRF_TREE_DEPTH / 2;
+
 /// A validator's VRF seed.
 pub type VrfSeed = [u8; VRF_SEED_SIZE];
 
@@ -115,6 +119,17 @@ impl VrfKey {
         // open under the root with the seed's own secrets.
         let slots = cache_slots(cache).ok_or(LeanVrfError::CacheMismatch)?;
         Ok(Self { inner, slots })
+    }
+
+    /// The full tree of `seed` under `root`, over every slot, from its nodes at
+    /// [`CACHE_LEVEL`], node 0 first. Checked as [`Self::from_cache_bytes`]
+    /// checks its own cache.
+    pub fn from_level(seed: VrfSeed, root: &VrfRoot, nodes: &[u8]) -> Result<Self, LeanVrfError> {
+        let mut cache = Vec::with_capacity(8 + nodes.len());
+        cache.extend_from_slice(&0u32.to_le_bytes());
+        cache.extend_from_slice(&u32::MAX.to_le_bytes());
+        cache.extend_from_slice(nodes);
+        Self::from_cache_bytes(seed, root, &cache)
     }
 
     /// The tree's range and one cached layer, which hold no secret.
@@ -444,6 +459,63 @@ mod tests {
         assert!(VrfKey::from_cache_bytes(SEED, &root, &cache[..cache.len() - 1]).is_err());
         assert!(VrfKey::from_cache_bytes(SEED, &root, &cache[..7]).is_err());
         assert!(VrfKey::from_cache_bytes(SEED, &root, &[]).is_err());
+    }
+
+    /// The first node of ERC-8519's level 16 cache vector, whose VRF seed is
+    /// ERC-8517's test case 0: the sibling, at height 16, of the slot past its
+    /// subtree. The file's other 65,535 nodes take hours to build.
+    #[test]
+    fn the_ercs_cache_starts_with_our_first_node() {
+        let seed: VrfSeed =
+            hex::decode("e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let key = VrfKey::pruned(seed, 0..=(1 << 16)).unwrap();
+        let node = key.proof(1 << 16).unwrap()[1 + CACHE_LEVEL];
+        assert_eq!(hex::encode(&node[..6]), "ba65f4b62fe6");
+    }
+
+    /// A full tree whose first and last nodes at [`CACHE_LEVEL`] are the
+    /// seed's and the rest made up: it opens where it is the seed's, and is
+    /// refused when either end, the root or the length is not.
+    #[test]
+    fn a_full_tree_loads_from_its_level_and_refuses_anothers() {
+        let last = u64::from(u32::MAX);
+        let first_node = key(0..=(1 << 16)).proof(1 << 16).unwrap()[1 + CACHE_LEVEL];
+        let last_node = key(last - (1 << 16)..=last)
+            .proof(last - (1 << 16))
+            .unwrap()[1 + CACHE_LEVEL];
+        let mut nodes = vec![[7u8; VRF_VALUE_SIZE]; 1 << 16];
+        nodes[0] = first_node;
+        nodes[(1 << 16) - 1] = last_node;
+        let root_of = |nodes: &[VrfValue]| {
+            let mut level = nodes.to_vec();
+            while level.len() > 1 {
+                level = level
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[left, right]| shake40(&[left, right]))
+                    .collect();
+            }
+            VrfRoot(level[0])
+        };
+        let root = root_of(&nodes);
+        let loaded = VrfKey::from_level(SEED, &root, nodes.as_flattened()).unwrap();
+        assert_eq!((loaded.root(), loaded.slots()), (root, 0..=last));
+        for slot in [0, 65_535, last] {
+            let proof = loaded.proof(slot).unwrap();
+            assert!(verify_proof(&root, slot, &proof), "{slot}");
+        }
+
+        let short = &nodes.as_flattened()[40..];
+        assert!(VrfKey::from_level(SEED, &root, short).is_err());
+        assert!(VrfKey::from_level([1; 32], &root, nodes.as_flattened()).is_err());
+        nodes[0][0] ^= 1;
+        assert!(VrfKey::from_level(SEED, &root, nodes.as_flattened()).is_err());
+        let forged = root_of(&nodes);
+        assert!(VrfKey::from_level(SEED, &forged, nodes.as_flattened()).is_err());
     }
 
     #[test]

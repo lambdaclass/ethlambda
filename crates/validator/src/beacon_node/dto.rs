@@ -930,6 +930,11 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
         duration_ms.or_else(|| seconds.map(|s| s * 1_000)),
         "SLOT_DURATION_MS (or SECONDS_PER_SLOT)",
     )?;
+    // Compared with the network an ERC-8519 keystore records. Every node serves
+    // it; one that did not would have leanXMSS keys refused, never signed with.
+    if let Some(chain_id) = spec_u64(value, "DEPOSIT_CHAIN_ID")? {
+        config.deposit_chain_id = chain_id;
+    }
     if slot_duration_ms == 0 {
         return Err(Error::Decode(
             "config/spec: the slot duration is 0".to_string(),
