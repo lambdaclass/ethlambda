@@ -874,7 +874,6 @@ fn pq_state(count: usize) -> pq::BeaconState {
         earliest_exit_epoch: heze.earliest_exit_epoch,
         consolidation_balance_to_consume: heze.consolidation_balance_to_consume,
         earliest_consolidation_epoch: heze.earliest_consolidation_epoch,
-        pending_deposits: heze.pending_deposits,
         pending_partial_withdrawals: heze.pending_partial_withdrawals,
         pending_consolidations: heze.pending_consolidations,
         proposer_lookahead: heze.proposer_lookahead,
@@ -892,6 +891,7 @@ fn pq_state(count: usize) -> pq::BeaconState {
             .try_into()
             .expect("built at exactly ATTESTING_SET_EPOCHS"),
         core_entry_balance: 0,
+        pending_validator_deposits: Default::default(),
     }
 }
 

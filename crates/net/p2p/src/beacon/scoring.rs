@@ -910,8 +910,8 @@ mod tests {
 
         let votes = topic(&pq, "beacon_attestation_0");
         assert_eq!(votes.topic_weight, BEACON_AGGREGATE_PROOF_WEIGHT);
-        // 8,192 attesters an epoch: 256 a slot, two mesh shares of them.
-        let per_slot = 8_192.0 / slots_per_epoch() as f64;
+        // 6,144 attesters an epoch: 192 a slot, two mesh shares of them.
+        let per_slot = 6_144.0 / slots_per_epoch() as f64;
         assert_close(
             votes.first_message_deliveries_cap,
             decay_convergence(

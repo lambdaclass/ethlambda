@@ -3063,8 +3063,7 @@ impl BlockChainServer {
     /// `on_attester_slashing` checks both attestations again, against the
     /// justified state rather than the head state gossip judged them under,
     /// so this costs two aggregate signature checks on the actor's thread,
-    /// or at PQ one per attester, at most
-    /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` in all. That is
+    /// or at PQ one per attester. That is
     /// affordable because few arrive: neither producer sends one that slashes
     /// no validator it has not already seen slashed. One that fails the checks
     /// changes nothing, as for a block's own. Like an aggregate's votes, the
@@ -3074,28 +3073,23 @@ impl BlockChainServer {
     /// has the same fields, and its `is_valid_indexed_attestation` makes the
     /// same checks.
     ///
-    /// While EIP-8560 applies at the store's current epoch (never from
-    /// Izar on), a BLS slashing is dropped without running `on_attester_slashing`. Gossip
+    /// While EIP-8560 applies at the store's current epoch, a slashing is
+    /// dropped without running `on_attester_slashing`. Gossip
     /// and the Beacon API already refuse such a slashing before it gets here;
     /// this covers one validated just before the store's clock crossed
-    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and delivered just after. A leanXMSS slashing exists
-    /// only from Izar on, where they are enabled again, so it is never held to
-    /// the store's clock: gossip accepts one up to the clock disparity
-    /// allowance before `IZAR_FORK_EPOCH`, when that clock can still read heze.
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and delivered just after.
     fn on_wire_attester_slashing(&mut self, slashing: WireAttesterSlashing) {
         let config = self.store.config();
+        let current_epoch = fork_choice::get_current_store_epoch(&self.store, &config);
+        if self.store.eip_8560_applies(current_epoch) {
+            debug!(
+                current_epoch,
+                "Not applying an attester slashing: EIP-8560 disables attester slashings"
+            );
+            return;
+        }
         let slashing = match slashing {
-            WireAttesterSlashing::Electra(op) => {
-                let current_epoch = fork_choice::get_current_store_epoch(&self.store, &config);
-                if self.store.eip_8560_applies(current_epoch) {
-                    debug!(
-                        current_epoch,
-                        "Not applying an attester slashing: EIP-8560 disables attester slashings"
-                    );
-                    return;
-                }
-                fork_choice::AttesterSlashing::Electra(*op)
-            }
+            WireAttesterSlashing::Electra(op) => fork_choice::AttesterSlashing::Electra(*op),
             WireAttesterSlashing::Pq(op) => fork_choice::AttesterSlashing::Pq(*op),
         };
         match fork_choice::on_attester_slashing(&mut self.store, &slashing, &config) {
@@ -9499,9 +9493,10 @@ mod tests {
         );
     }
 
-    /// A PQ slashing from the wire counts too, one leanXMSS signature per
-    /// attester, and from the upgrade's first slot on: the justified
-    /// checkpoint is still heze's, whose block state has no leanXMSS keys.
+    /// Without EIP-8560 a PQ slashing from the wire counts too, one leanXMSS
+    /// signature per attester, and from the upgrade's first slot on: the
+    /// justified checkpoint is still heze's, whose block state has no leanXMSS
+    /// keys.
     #[test]
     fn a_pq_wire_attester_slashing_counts_from_the_upgrades_first_slot() {
         use ethlambda_state_transition::beacon::heze_test_chain;
@@ -9518,6 +9513,7 @@ mod tests {
         let slashing = chain::double_vote(&state, data, &signers, &[1, 2, 5], &[1, 2, 6]);
 
         let mut server = beacon_server(store);
+        server.store.set_enforce_eip_8560(false);
         server.on_wire_attester_slashing(WireAttesterSlashing::Pq(Box::new(slashing)));
 
         assert_eq!(server.store.equivocating_indices(), HashSet::from([1, 2]));
@@ -9526,9 +9522,7 @@ mod tests {
     /// While EIP-8560 applies at the store's current epoch, a slashing from
     /// the wire leaves fork choice alone, even one gossip or the Beacon API
     /// let through just before the clock crossed
-    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`. Before it, or with enforcement off, it is applied as ever. At Izar a
-    /// leanXMSS one is applied with enforcement on:
-    /// `a_pq_wire_attester_slashing_counts_from_the_upgrades_first_slot`.
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`. Before it, or with enforcement off, it is applied as ever.
     #[test]
     fn a_wire_attester_slashing_is_not_applied_while_eip_8560_applies() {
         let config = Config::mainnet()

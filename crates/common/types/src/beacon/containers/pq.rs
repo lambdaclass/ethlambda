@@ -34,7 +34,8 @@
 //! [`AttesterSlashing`] (through [`IndexedAttestation`]) and the PTC window
 //! (through `PTC_SIZE_IZAR`). The execution-layer request containers the
 //! specification re-declares with `Bytes48` keys and `Bytes96` signatures
-//! encode and merkleize exactly as gloas's do, so gloas's are used.
+//! encode and merkleize exactly as gloas's do, so gloas's are used; the two
+//! deposit requests of the post-quantum contract (EIP-8394) are new here.
 //!
 //! # Two registry records with the shared shape in memory
 //!
@@ -71,8 +72,9 @@ use super::gloas::{
     self, AggregationBits, AttestingIndices, BuilderIndex, BuilderPendingPayments,
     BuilderPendingWithdrawals, EpochParticipation, ExecutionPayload, ExecutionPayloadAvailability,
     ExecutionPayloadBid, InactivityScores, PayloadAttestationData, PendingConsolidations,
-    PendingDeposits, PendingPartialWithdrawals, ProposerPreferences, Withdrawals,
+    PendingPartialWithdrawals, ProposerPreferences, Withdrawals,
 };
+use super::heze;
 use super::shared::{
     self, AttestationData, BeaconBlockHeader, BlockRoots, Checkpoint, Fork, HistoricalRoots,
     HistoricalSummaries, JustificationBits, ProgressiveBalances, RandaoMixes, Slashings,
@@ -105,10 +107,9 @@ pub type VrfProof = SszVector<Bytes40, { VRF_TREE_DEPTH + 1 }>;
 /// MAX_ATTESTATIONS_IZAR`).
 pub type Attestations =
     PresetProgressiveList<Attestation, Const<{ preset::MAX_ATTESTATIONS_IZAR }>>;
-/// The attester slashings a block carries (`AttesterSlashings`, `LIMIT =
-/// MAX_ATTESTER_SLASHINGS_IZAR`, which the presets disagree on).
+/// The attester slashings a block carries: electra's bound, PQ's element.
 pub type AttesterSlashings =
-    PresetProgressiveList<AttesterSlashing, preset::MaxAttesterSlashingsIzar>;
+    PresetProgressiveList<AttesterSlashing, Const<{ preset::MAX_ATTESTER_SLASHINGS_ELECTRA }>>;
 /// The proposer slashings a block carries: gloas's bound, PQ's element.
 pub type ProposerSlashings =
     PresetProgressiveList<ProposerSlashing, Const<{ preset::MAX_PROPOSER_SLASHINGS }>>;
@@ -119,6 +120,27 @@ pub type AttestingSetIndices = PresetProgressiveList<ValidatorIndex, preset::Att
 /// The attesting sets of the previous, current and next epochs, at the
 /// position of the epoch modulo `ATTESTING_SET_EPOCHS`.
 pub type AttestingSets = SszVector<AttestingSet, { preset::ATTESTING_SET_EPOCHS }>;
+
+/// The legacy builder deposits of an execution payload (EIP-8394).
+pub type LegacyBuilderDepositRequests = PresetProgressiveList<
+    LegacyBuilderDepositRequest,
+    Const<{ preset::MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD as usize }>,
+>;
+/// The validator deposits of an execution payload (EIP-8394).
+pub type ValidatorDepositRequests = PresetProgressiveList<
+    ValidatorDepositRequest,
+    Const<{ preset::MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD as usize }>,
+>;
+/// The builder deposits of an execution payload (EIP-8394).
+pub type BuilderDepositRequests = PresetProgressiveList<
+    BuilderDepositRequest,
+    Const<{ preset::MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD as usize }>,
+>;
+/// Deposits under XMSS keys waiting for epoch processing (EIP-8394).
+pub type PendingValidatorDeposits = ethlambda_ssz_tree::ProgressiveList<
+    PendingValidatorDeposit,
+    std::collections::BTreeMap<usize, PendingValidatorDeposit>,
+>;
 
 /// The payload timeliness committee of a slot, `PTC_SIZE_IZAR` members.
 pub type PayloadTimelinessCommittee = PresetVector<ValidatorIndex, preset::PtcSizeIzar>;
@@ -531,16 +553,162 @@ impl serde::Serialize for Builders {
 // Execution-layer requests
 // ---------------------------------------------------------------------------
 
-/// Heze's container, unchanged. The request containers the specification
-/// re-declares with `Bytes48`/`Bytes96` are byte-for-byte heze's, so the same
-/// requests have the same root on both sides of the upgrade (consensus-specs
-/// #6069).
+/// A builder deposit request of the contract before Izar's (EIP-8394):
+/// gloas's request, encoded and merkleized the same.
+pub type LegacyBuilderDepositRequest = gloas::BuilderDepositRequest;
+
+/// A validator deposit request of the post-quantum deposit contract
+/// (EIP-8394). It carries no signature: whoever holds the XMSS key's funds
+/// names the address they return to.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+pub struct ValidatorDepositRequest {
+    pub pubkey: XmssPubkey,
+    pub vrf_root: VrfRoot,
+    pub execution_address: ExecutionAddress,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub max_effective_balance: Gwei,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub amount: Gwei,
+}
+
+/// A builder deposit request of the post-quantum deposit contract (EIP-8394).
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+pub struct BuilderDepositRequest {
+    pub pubkey: XmssPubkey,
+    pub execution_address: ExecutionAddress,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub amount: Gwei,
+}
+
+/// A deposit waiting for epoch processing under the XMSS key it is for:
+/// a [`ValidatorDepositRequest`] and the slot it was queued at, or a legacy
+/// deposit postponed until its validator is withdrawable.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, SszEncode, SszDecode, HashTreeRoot,
+)]
+pub struct PendingValidatorDeposit {
+    pub pubkey: XmssPubkey,
+    pub vrf_root: VrfRoot,
+    pub execution_address: ExecutionAddress,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub max_effective_balance: Gwei,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub amount: Gwei,
+    #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
+    pub slot: Slot,
+}
+
+/// Heze's requests with the two of the post-quantum deposit contract at the
+/// end (EIP-8394), and heze's `builder_deposits` renamed
+/// `legacy_builder_deposits`.
 ///
-/// Heze's PQ registration lists are kept but no longer processed: they let
-/// the first block after the upgrade carry the requests of a full parent from
-/// before it, and are empty for every later parent, since the execution layer
-/// no longer produces them.
-pub use super::heze::ExecutionRequests;
+/// Three lists are kept but no longer processed: the legacy builder deposits
+/// and heze's two PQ registration lists. They let the first block after the
+/// upgrade carry the requests of a full parent from before it, whose bid
+/// committed to heze's container ([`ExecutionRequests::to_heze`]).
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    SszEncode,
+    SszDecode,
+    HashTreeRoot,
+)]
+#[ssz(progressive_container)]
+pub struct ExecutionRequests {
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub deposits: gloas::DepositRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub withdrawals: gloas::WithdrawalRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub consolidations: gloas::ConsolidationRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub legacy_builder_deposits: LegacyBuilderDepositRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub builder_exits: gloas::BuilderExitRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub validator_pq_registrations: heze::ValidatorPqRegistrationRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub builder_pq_registrations: heze::BuilderPqRegistrationRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub validator_deposits: ValidatorDepositRequests,
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub builder_deposits: BuilderDepositRequests,
+}
+
+impl ExecutionRequests {
+    /// These requests as heze's container, or `None` when they carry a deposit
+    /// of the post-quantum contract, which that container has no field for.
+    ///
+    /// For the block after the fork whose parent is a full heze block:
+    /// `process_parent_execution_payload` compares the root of this value with
+    /// the parent bid's `execution_requests_root`.
+    pub fn to_heze(&self) -> Option<heze::ExecutionRequests> {
+        if !self.validator_deposits.is_empty() || !self.builder_deposits.is_empty() {
+            return None;
+        }
+        Some(heze::ExecutionRequests {
+            deposits: self.deposits.clone(),
+            withdrawals: self.withdrawals.clone(),
+            consolidations: self.consolidations.clone(),
+            builder_deposits: self.legacy_builder_deposits.clone(),
+            builder_exits: self.builder_exits.clone(),
+            validator_pq_registrations: self.validator_pq_registrations.clone(),
+            builder_pq_registrations: self.builder_pq_registrations.clone(),
+        })
+    }
+}
+
+impl From<gloas::ExecutionRequests> for ExecutionRequests {
+    fn from(requests: gloas::ExecutionRequests) -> Self {
+        heze::ExecutionRequests::from(requests).into()
+    }
+}
+
+/// A heze payload's requests in this fork's container: what a proposer
+/// building on a full parent from before the fork puts in
+/// `parent_execution_requests`.
+impl From<heze::ExecutionRequests> for ExecutionRequests {
+    fn from(requests: heze::ExecutionRequests) -> Self {
+        Self {
+            deposits: requests.deposits,
+            withdrawals: requests.withdrawals,
+            consolidations: requests.consolidations,
+            legacy_builder_deposits: requests.builder_deposits,
+            builder_exits: requests.builder_exits,
+            validator_pq_registrations: requests.validator_pq_registrations,
+            builder_pq_registrations: requests.builder_pq_registrations,
+            validator_deposits: Default::default(),
+            builder_deposits: Default::default(),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The payload envelope and the bid
@@ -934,14 +1102,14 @@ pub struct SignedBeaconBlock {
 /// PQ registrations (EIP-8530), with the attesting sets and the core entry
 /// budget (EIP-8558). 42 fields over 50 positions, in the specification's
 /// order: heze's reshaped, then the attesting sets at 48 and the core entry
-/// budget at 49.
+/// budget at 49 and the pending validator deposits at 50 (EIP-8394).
 ///
 /// Positions 8, 9 and 10 (`eth1_data`, `eth1_data_votes`,
 /// `eth1_deposit_index`), 22 and 23 (`current_sync_committee`,
 /// `next_sync_committee`), 28 (`deposit_requests_start_index`), 46 and 47
 /// (`validator_pq_registrations`, `builder_pq_registrations`) are inactive:
 /// the specification's
-/// `active_fields(width=50, gaps=(8, 9, 10, 22, 23, 28, 46, 47))`. Every
+/// `active_fields(width=51, gaps=(8, 9, 10, 22, 23, 28, 46, 47))`. Every
 /// other field sits where heze has it.
 ///
 /// `validators` and `builders` hold each XMSS key in its 48-byte request form
@@ -956,8 +1124,8 @@ pub struct SignedBeaconBlock {
     active_fields = [
         1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
-        1, 1
+        1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0,
+        1, 1, 1
     ]
 )]
 pub struct BeaconState {
@@ -1041,8 +1209,8 @@ pub struct BeaconState {
     pub consolidation_balance_to_consume: Gwei,
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub earliest_consolidation_epoch: Epoch,
-    #[serde(with = "crate::beacon::serde_helpers::seq")]
-    pub pending_deposits: PendingDeposits,
+    // Position 34 was `pending_deposits`: a deposit of the contract from
+    // before the fork is refunded instead.
     #[serde(with = "crate::beacon::serde_helpers::seq")]
     pub pending_partial_withdrawals: PendingPartialWithdrawals,
     #[serde(with = "crate::beacon::serde_helpers::seq")]
@@ -1077,6 +1245,10 @@ pub struct BeaconState {
     /// The entry budget kept for waiting core entrants.
     #[serde(with = "crate::beacon::serde_helpers::quoted_or_bare")]
     pub core_entry_balance: Gwei,
+
+    // -- Deposits under XMSS keys (EIP-8394) --
+    #[serde(with = "crate::beacon::serde_helpers::seq")]
+    pub pending_validator_deposits: PendingValidatorDeposits,
 }
 
 #[cfg(test)]
@@ -1558,10 +1730,10 @@ pub(crate) mod tests {
         assert_eq!(from_json, block);
     }
 
-    /// The message is heze's, field for field, so only the signature tells the
-    /// two signed envelopes apart.
+    /// The requests make the message heze's no longer, even when both hold none
+    /// (EIP-8394).
     #[test]
-    fn an_envelope_round_trips_and_shares_hezes_message_root() {
+    fn an_envelope_round_trips_and_has_a_message_root_of_its_own() {
         let envelope = SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope {
                 payload: super::super::json_tests::gloas_payload(),
@@ -1583,10 +1755,43 @@ pub(crate) mod tests {
             beacon_block_root: Root::repeat_byte(4),
             parent_beacon_block_root: Root::repeat_byte(5),
         };
-        assert_eq!(
+        assert_ne!(
             envelope.message.hash_tree_root(),
             heze_message.hash_tree_root()
         );
+    }
+
+    /// Heze's requests go into this fork's container and back unchanged, their
+    /// builder deposits under the legacy name; a deposit of the new contract
+    /// has no place in heze's.
+    #[test]
+    fn hezes_requests_convert_both_ways() {
+        let mut requests = heze::ExecutionRequests::default();
+        requests.builder_exits.push(Default::default()).unwrap();
+        requests.builder_deposits.push(Default::default()).unwrap();
+        requests
+            .builder_pq_registrations
+            .push(Default::default())
+            .unwrap();
+        let mut converted = ExecutionRequests::from(requests.clone());
+        assert_eq!(converted.legacy_builder_deposits.len(), 1);
+        assert!(converted.builder_deposits.is_empty());
+        assert_eq!(converted.to_heze(), Some(requests));
+        converted.builder_deposits.push(Default::default()).unwrap();
+        assert_eq!(converted.to_heze(), None);
+        let bytes = converted.to_ssz();
+        assert_eq!(
+            ExecutionRequests::from_ssz_bytes(&bytes).unwrap(),
+            converted
+        );
+    }
+
+    /// The records the deposit contract returns, packed without padding.
+    #[test]
+    fn the_deposit_requests_have_the_contracts_sizes() {
+        assert_eq!(ValidatorDepositRequest::default().to_ssz().len(), 116);
+        assert_eq!(BuilderDepositRequest::default().to_ssz().len(), 68);
+        assert_eq!(PendingValidatorDeposit::default().to_ssz().len(), 124);
     }
 
     /// A PQ state with `count` validators, every vector at its preset length
@@ -1642,7 +1847,6 @@ pub(crate) mod tests {
             earliest_exit_epoch: 0,
             consolidation_balance_to_consume: 0,
             earliest_consolidation_epoch: 0,
-            pending_deposits: Default::default(),
             pending_partial_withdrawals: Default::default(),
             pending_consolidations: Default::default(),
             proposer_lookahead: vec![0; preset::proposer_lookahead_length()]
@@ -1667,6 +1871,7 @@ pub(crate) mod tests {
                 .try_into()
                 .expect("built at exactly ATTESTING_SET_EPOCHS"),
             core_entry_balance: 5,
+            pending_validator_deposits: Default::default(),
         }
     }
 
@@ -1677,8 +1882,6 @@ pub(crate) mod tests {
         let decoded = BeaconState::from_ssz_bytes(&bytes).unwrap();
         assert_eq!(decoded, state);
         assert_eq!(decoded.hash_tree_root(), state.hash_tree_root());
-        // The last field is the fixed-size core entry budget, at the end of
-        // the fixed part, which the attesting sets' offset precedes.
         assert!(bytes.len() > 3 * 153);
         let json = serde_json::to_value(&state).unwrap();
         for removed in [
@@ -1706,6 +1909,13 @@ pub(crate) mod tests {
         let root = state.hash_tree_root();
         let mut changed = state.clone();
         changed.core_entry_balance = 6;
+        assert_ne!(changed.hash_tree_root(), root);
+        let mut changed = state.clone();
+        changed
+            .pending_validator_deposits
+            .push(PendingValidatorDeposit::default())
+            .unwrap();
+        changed.pending_validator_deposits.apply_updates();
         assert_ne!(changed.hash_tree_root(), root);
         let mut changed = state.clone();
         changed.attesting_sets[0].orbit_candidate_count = 1;

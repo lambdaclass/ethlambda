@@ -12,24 +12,17 @@
 
 use crate::beacon::containers::pq;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Bytes32, Epoch, ExecutionAddress, Gwei};
+use crate::beacon::primitives::{Epoch, ExecutionAddress, Gwei};
 
-/// `bytes_to_uint16`: two bytes read little-endian.
-pub fn bytes_to_uint16(data: [u8; 2]) -> u16 {
-    u16::from_le_bytes(data)
-}
-
-/// The sweep threshold a deposit asks for through its withdrawal credentials
-/// (`get_validator_from_deposit`): bytes 1 and 2, in increments of
-/// `EFFECTIVE_BALANCE_INCREMENT`. A request below `MIN_ACTIVATION_BALANCE`,
-/// zero included, or above `MAX_EFFECTIVE_BALANCE_IZAR`, gets the maximum.
-pub fn deposit_sweep_threshold(withdrawal_credentials: &Bytes32) -> Gwei {
-    let increments = bytes_to_uint16([withdrawal_credentials.0[1], withdrawal_credentials.0[2]]);
-    let requested = Gwei::from(increments) * preset::EFFECTIVE_BALANCE_INCREMENT;
-    if !(preset::MIN_ACTIVATION_BALANCE..=preset::MAX_EFFECTIVE_BALANCE_IZAR).contains(&requested) {
-        preset::MAX_EFFECTIVE_BALANCE_IZAR
+/// The maximum effective balance of the validator a deposit asking for
+/// `requested` creates (`get_validator_from_deposit`): `requested` rounded
+/// down to an increment, or `MAX_EFFECTIVE_BALANCE_IZAR` when it is below
+/// `MIN_ACTIVATION_BALANCE`, zero included, or above that maximum.
+pub fn deposit_max_effective_balance(requested: Gwei) -> Gwei {
+    if (preset::MIN_ACTIVATION_BALANCE..=preset::MAX_EFFECTIVE_BALANCE_IZAR).contains(&requested) {
+        requested - requested % preset::EFFECTIVE_BALANCE_INCREMENT
     } else {
-        requested
+        preset::MAX_EFFECTIVE_BALANCE_IZAR
     }
 }
 
@@ -81,37 +74,24 @@ pub fn sweep_amount(validator: &pq::Validator, balance: Gwei, epoch: Epoch) -> O
 mod tests {
     use super::*;
 
-    fn credentials(prefix: u8, increments: u16) -> Bytes32 {
-        let mut credentials = Bytes32::ZERO;
-        credentials.0[0] = prefix;
-        credentials.0[1..3].copy_from_slice(&increments.to_le_bytes());
-        credentials
-    }
-
     #[test]
-    fn a_deposit_names_its_sweep_threshold_in_increments() {
-        // 2,048 ETH, little-endian in bytes 1 and 2.
-        assert_eq!(
-            deposit_sweep_threshold(&credentials(0x02, 2_048)),
-            2_048_000_000_000
-        );
-        assert_eq!(
-            deposit_sweep_threshold(&credentials(0x01, 32)),
-            32_000_000_000
-        );
-        assert_eq!(
-            deposit_sweep_threshold(&credentials(0x01, 8_192)),
-            preset::MAX_EFFECTIVE_BALANCE_IZAR
-        );
-    }
-
-    #[test]
-    fn an_out_of_range_or_zero_request_gets_the_maximum() {
-        for increments in [0, 1, 31, 8_193, u16::MAX] {
+    fn a_deposit_names_its_maximum_in_increments_within_range() {
+        const ETH: Gwei = 1_000_000_000;
+        let maximum = preset::MAX_EFFECTIVE_BALANCE_IZAR;
+        for (requested, granted) in [
+            (32 * ETH, 32 * ETH),
+            (2_048 * ETH, 2_048 * ETH),
+            (33 * ETH - 1, 32 * ETH),
+            (maximum, maximum),
+            (0, maximum),
+            (32 * ETH - 1, maximum),
+            (maximum + 1, maximum),
+            (u64::MAX, maximum),
+        ] {
             assert_eq!(
-                deposit_sweep_threshold(&credentials(0x02, increments)),
-                preset::MAX_EFFECTIVE_BALANCE_IZAR,
-                "{increments}"
+                deposit_max_effective_balance(requested),
+                granted,
+                "{requested}"
             );
         }
     }

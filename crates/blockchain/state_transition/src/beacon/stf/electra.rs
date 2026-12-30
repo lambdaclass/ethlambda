@@ -1620,23 +1620,9 @@ pub fn process_consolidation_request(
     let source_validator = state.validator(source_index)?;
     let target_validator = state.validator(target_index)?;
     if is_izar {
-        // [Modified in Izar]: the source's execution address, and a target
-        // whose sweep threshold takes both balances, within an increment,
-        // in place of the credential checks.
+        // [Modified in Izar]: the source's execution address, in place of the
+        // credential checks.
         if state.pq_validator(source_index)?.execution_address() != request.source_address {
-            return Ok(());
-        }
-        let consolidated_balance = state
-            .balance(source_index)?
-            .checked_add(state.balance(target_index)?)
-            .ok_or(Error::ArithmeticOverflow(
-                "process_consolidation_request: balances[source] + balances[target]",
-            ))?;
-        let target_ceiling = state
-            .pq_validator(target_index)?
-            .max_effective_balance()
-            .saturating_add(preset::EFFECTIVE_BALANCE_INCREMENT);
-        if consolidated_balance > target_ceiling {
             return Ok(());
         }
     } else {

@@ -416,10 +416,11 @@ pub(crate) struct MainnetOptions {
     /// slashings), which is on by default.
     ///
     /// With enforcement on, from the network's
-    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` until `IZAR_FORK_EPOCH` this node refuses a block carrying an attester slashing (on import, as
-    /// gossip's `REJECT`, and on `POST /eth/v2/beacon/blocks`), ignores
-    /// attester slashings on their own (gossip and the Beacon API pool) and
-    /// packs none into the blocks it produces. With this flag the node behaves as if it did not implement
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` on this node refuses a block
+    /// carrying an attester slashing (on import, as gossip's `REJECT`, and on
+    /// `POST /eth/v2/beacon/blocks`), ignores attester slashings on their own
+    /// (gossip and the Beacon API pool) and packs none into the blocks it
+    /// produces. With this flag the node behaves as if it did not implement
     /// EIP-8560, including for blocks it refused while it was on. Not
     /// persisted: it holds for this run only.
     #[arg(long)]

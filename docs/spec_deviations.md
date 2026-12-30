@@ -636,23 +636,20 @@ processing here even where the specification never reaches the failing check.
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
 fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.4`, #6043
-and #6072), and Izar takes it back out. ethlambda follows both and enforces them
-by default; the flag, and the points below that say so, are its own.
+and #6072) and kept by every later fork. ethlambda enforces it by default; the
+flag, and the points below that say so, are its own.
 
 - **When it applies:** from `ATTESTER_SLASHINGS_DISABLED_EPOCH`, a `Config`
-  key, up to, but not including, `IZAR_FORK_EPOCH`. A `config.yaml` without the
-  key never disables attester slashings, the one key whose absence does not mean
-  mainnet's value. No fork before fulu has the rule, whatever the key says. A network that schedules no
-  Izar has no end to it. The bounds live in one place,
-  `Store::eip_8560_applies(epoch)`.
-  - A block is subject when its own slot's epoch is in the window, whenever it
-    is processed: a fulu block carrying a slashing still imports after the
-    epoch, and a heze one is still refused once the clock is past Izar.
-  - A standalone attester slashing is subject while the wall clock is in the
-    window. Gossip and the Beacon API pool read it with
+  key, on. A `config.yaml` without the key never disables attester slashings,
+  the one key whose absence does not mean mainnet's value. No fork before fulu
+  has the rule, whatever the key says. `Store::eip_8560_applies(epoch)` is the
+  one place that decides.
+  - A block is subject by its own slot's epoch, whenever it is processed: a
+    block from before the epoch carrying a slashing still imports after it.
+  - A standalone attester slashing is subject by the wall clock. Gossip and the Beacon API pool read it with
     `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added, as the specification's
-    `is_future_epoch` does at both ends, so the window opens and closes 500 ms
-    before each epoch's first slot (`operations::attester_slashings_disabled`).
+    `is_future_epoch` does, so the rule starts 500 ms before the epoch's first
+    slot (`operations::attester_slashings_disabled`).
     It is read when a slashing arrives and again when its checks finish.
 - **What it changes:**
   - `on_block` fails for a subject block whose body carries an attester
@@ -668,22 +665,13 @@ by default; the flag, and the points below that say so, are its own.
     fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the
     slashing with a `400` before any other check.
   - Other operations are unchanged.
-- **At Izar** every one of those takes attester slashings again: PQ blocks
-  carrying leanXMSS slashings import, pass gossip and are produced, and a
-  leanXMSS slashing on its own is validated, pooled, relayed and given to fork
-  choice.
-- **The wall clock decides, not the topic's digest.** The specification has one
-  rule per fork's topic. The two readings differ for one message only: a
-  slashing on heze's topic, still held for the epochs after the boundary. Heze's
-  rule goes on ignoring it; here the topic's other rules judge it. With a PQ
-  head they ignore it too, since PQ's registry cannot verify a BLS slashing;
-  while the head is still a heze block a valid one is pooled and relayed.
-- **The chain actor's guard:** `on_wire_attester_slashing` also drops a BLS
-  slashing while the window holds the store's own clock, for one validated just
-  before `GLOAS_FORK_EPOCH` and delivered just after. The specification has no
-  such check in `on_attester_slashing`. A leanXMSS slashing is never held to it:
-  gossip accepts one up to 500 ms before `IZAR_FORK_EPOCH`, when that clock can
-  still read heze.
+- **At Izar** nothing changes: consensus-specs #6135 (after `v1.7.4`, whose
+  Izar took attester slashings back) keeps them disabled, so the epoch has no
+  end. The state transition still processes a leanXMSS slashing.
+- **The chain actor's guard:** `on_wire_attester_slashing` also drops a
+  slashing, BLS or leanXMSS, while the rule applies at the store's own clock,
+  for one validated just before the epoch and delivered just after. The
+  specification has no such check in `on_attester_slashing`.
 - **The state transition is unchanged.** `state_transition` and gloas's
   `process_attester_slashing` still process a slashing, as the specification's
   do; EIP-8560 is enforced around them, in fork choice, gossip, block production
@@ -698,7 +686,7 @@ by default; the flag, and the points below that say so, are its own.
   `Config`, and a block imported while enforcement was off stays imported after
   a restart with it on.
 - **Spec tests:** the harnesses run with enforcement on, as the node does; the
-  `v1.7.4` vectors cover fulu's, gloas's, heze's and Izar's sides of it.
+  `v1.7.4` vectors cover fulu's, gloas's and heze's sides of it.
 - **Unknown parent:** the `beacon_block` rule runs right after the seen check,
   as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
   unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid
@@ -1050,8 +1038,9 @@ message's slot and the signing domain from the config's fork schedule.
 - **Specification:** `p2p-interface.md`'s `get_sync_subcommittee_pubkeys` and
   `validator.md`'s `compute_subnets_for_sync_committee` pick the committee by
   the message's `slot + 1` (consensus-specs #5838, v1.7.0-beta.5; `state.slot +
-  1` before it), as ethlambda always has, but `get_domain(state, ..)` takes the
-  fork version from `state.fork`.
+  1` before it), as ethlambda always has. Until `v1.7.4`, `get_domain(state,
+  ..)` took the fork version from `state.fork`; consensus-specs #6110 takes it
+  from the schedule, as here.
 - **ethlambda:** the domain comes from `Config`'s schedule at the message's
   epoch (`helpers::sync_committee`), and the validator client signs with the
   same domain. When the head is in the message's fork the answer is the

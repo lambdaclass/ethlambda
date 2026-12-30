@@ -346,7 +346,7 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `GET` | `/eth/v1/beacon/states/{state_id}/randao` | JSON | The RANDAO mix of `?epoch` (default: the state's) |
 | `GET`, `POST` | `/eth/v1/beacon/states/{state_id}/validator_balances` | JSON or SSZ | Balances, all or by id (`GET`: at most 64 `?id`s, else `414`; `POST`: a JSON array) |
 | `POST` | `/eth/v1/beacon/states/{state_id}/validator_identities` | JSON or SSZ | `index`, `pubkey`, `activation_epoch`, all or by id (a JSON array) |
-| `GET` | `/eth/v1/beacon/states/{state_id}/pending_deposits` | JSON or SSZ | The electra deposit queue, versioned; before electra a `400` |
+| `GET` | `/eth/v1/beacon/states/{state_id}/pending_deposits` | JSON or SSZ | The electra deposit queue, versioned; before electra, and from Izar on (EIP-8394 removes it), a `400` |
 | `GET` | `/eth/v1/beacon/states/{state_id}/pending_consolidations` | JSON or SSZ | The electra consolidation queue, versioned |
 | `GET` | `/eth/v1/beacon/states/{state_id}/pending_partial_withdrawals` | JSON or SSZ | The electra partial withdrawal queue, in queue order, versioned |
 | `GET` | `/eth/v1/beacon/states/{state_id}/proposer_lookahead` | JSON or SSZ | The fulu proposer lookahead, preset-sized, versioned; before fulu a `400` |
@@ -877,18 +877,17 @@ the chain actor writes, so no request waits on the actor.
 - **EIP-8560** (temporarily disable attester slashings; on unless the node runs
   with `--disable-eip-8560`, see
   [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled))
-  changes three routes from `ATTESTER_SLASHINGS_DISABLED_EPOCH` until
-  `IZAR_FORK_EPOCH`; at PQ they take, pack and publish attester slashings
-  as before that:
-  - `POST pool/attester_slashings`, while the wall clock is in that window (read
+  changes three routes from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, Izar
+  included:
+  - `POST pool/attester_slashings`, from that epoch on by the wall clock (read
     as gossip reads it, 500 ms ahead), answers `400` with `attester slashing
     refused: ignore: attester_slashings_disabled` before anything else: an
     attester slashing already pooled is refused too, rather than answered `200`,
     and nothing is pooled, gossiped, emitted or given to fork choice. `GET`
     still lists what the pool held before that.
   - Block production (`produceBlockV3` and `V4`) packs no attester slashing
-    into a block of that window, whatever the pool holds.
-  - `POST beacon/blocks` refuses a block of that window that carries an attester
+    into a block from that epoch on, whatever the pool holds.
+  - `POST beacon/blocks` refuses a block from that epoch on that carries an attester
     slashing at every `broadcast_validation` level, with `400` (`the block
     fails gossip validation: reject: attester_slashings_disabled`), and
     broadcasts nothing.
@@ -1553,17 +1552,21 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
 consensus-specs `v1.7.4`.
 
-Izar's keys (consensus-specs `specs/izar`, at `v1.7.4`): the `Config` fields
+Izar's keys (consensus-specs `specs/izar`, at `b118d368`): the `Config` fields
 `IZAR_FORK_VERSION`, `IZAR_FORK_EPOCH`, `CORE_SIZE`, `CORE_SIZE_MAX`,
-`CORE_SIZE_CYCLE_EPOCHS`, `ORBIT_SIZE`,
+`CORE_SIZE_CYCLE_EPOCHS`, `CORE_SIZE_HOLD_EPOCHS`, `ORBIT_SIZE`,
 `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY`, `ATTESTATION_SUBNET_COUNT_IZAR`
 and `SUBNETS_PER_NODE_IZAR`; the nine preset keys of `presets/*/izar.yaml`
 (`PTC_SIZE_IZAR`, `ATTESTING_SET_EPOCHS`, `ATTESTING_SET_LIMIT`,
-`MAX_EFFECTIVE_BALANCE_IZAR`, `MAX_ATTESTATIONS_IZAR`, the three
-`MAX_*_SIGNATURES_PER_BLOCK`, `MAX_ATTESTER_SLASHINGS_IZAR`); and the constants
+`MAX_EFFECTIVE_BALANCE_IZAR`, `MAX_ATTESTATIONS_IZAR`, the two
+`MAX_*_SIGNATURES_PER_BLOCK`, `MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD`
+and `MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD`); and the constants
+`LEGACY_BUILDER_DEPOSIT_REQUEST_TYPE` (`"0x03"`),
+`VALIDATOR_DEPOSIT_REQUEST_TYPE` (`"0x07"`),
 `DOMAIN_ORBIT`,
 `XMSS_SIGNATURE_SIZE`, `VRF_TREE_DEPTH`, `TIMELY_SOURCE_WEIGHT_IZAR` and
-`TIMELY_HEAD_WEIGHT_IZAR`. The older `PQ` names some of them had are read from
+`TIMELY_HEAD_WEIGHT_IZAR`. `BUILDER_DEPOSIT_REQUEST_TYPE` stays gloas's `"0x03"`,
+though Izar gives that name to `0x08`. The older `PQ` names some of them had are read from
 a `config.yaml` when Izar's are absent and are not reported (see
 [the deviation](spec_deviations.md#izars-config-keys-are-also-read-under-their-older-pq-names)).
 

@@ -145,7 +145,9 @@ pub(crate) fn orbit_params(chain: &Chain<'_>, now: SystemTime) -> orbit::ChainPa
         limits: orbit::SignatureLimits {
             total: preset::max_attestation_signatures_per_block(),
             orbit: preset::max_orbit_attestation_signatures_per_block(),
-            attester_slashing: preset::max_attester_slashing_signatures_per_block(),
+            // They have no budget of their own since consensus-specs #6135, and
+            // a block carries none under EIP-8560.
+            attester_slashing: 0,
             xmss_signature_bytes: XMSS_SIGNATURE_SIZE as u64,
         },
     }

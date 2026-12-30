@@ -9,7 +9,7 @@
 //! | `GET /randao` | an epoch's RANDAO mix |
 //! | `GET`, `POST /validator_balances` | balances, all or by id (JSON or SSZ) |
 //! | `POST /validator_identities` | index, pubkey and activation epoch (JSON or SSZ) |
-//! | `GET /pending_deposits` | the electra deposit queue (JSON or SSZ, versioned) |
+//! | `GET /pending_deposits` | the electra deposit queue (JSON or SSZ, versioned), a `400` from Izar on |
 //! | `GET /pending_consolidations` | the electra consolidation queue (versioned) |
 //! | `GET /pending_partial_withdrawals` | the electra partial withdrawal queue (versioned) |
 //! | `GET /proposer_lookahead` | the fulu proposer lookahead (versioned) |
@@ -965,7 +965,6 @@ impl QueueField {
             (Self::PendingDeposits, BeaconState::Fulu(s)) => s.pending_deposits.to_ssz(),
             (Self::PendingDeposits, BeaconState::Gloas(s)) => s.pending_deposits.to_ssz(),
             (Self::PendingDeposits, BeaconState::Heze(s)) => s.pending_deposits.to_ssz(),
-            (Self::PendingDeposits, BeaconState::Pq(s)) => s.pending_deposits.to_ssz(),
             (Self::PendingConsolidations, BeaconState::Electra(s)) => {
                 s.pending_consolidations.to_ssz()
             }
@@ -1022,9 +1021,6 @@ impl Serialize for QueueView<'_> {
                 seq::serialize(&s.pending_deposits, serializer)
             }
             (QueueField::PendingDeposits, BeaconState::Heze(s)) => {
-                seq::serialize(&s.pending_deposits, serializer)
-            }
-            (QueueField::PendingDeposits, BeaconState::Pq(s)) => {
                 seq::serialize(&s.pending_deposits, serializer)
             }
             (QueueField::PendingConsolidations, BeaconState::Electra(s)) => {
@@ -1093,6 +1089,13 @@ async fn queue(
     let fork = resolved.state.fork_name();
     if fork < field.since() || fork == ForkName::Lean {
         return Err(field.too_early());
+    }
+    // Izar's own queue holds other records, which the Beacon API has no
+    // endpoint for yet.
+    if matches!(field, QueueField::PendingDeposits) && fork == ForkName::Pq {
+        return Err(ApiError::BadRequest(
+            "Izar has no pending_deposits (EIP-8394)",
+        ));
     }
     let encode = move || {
         let state = resolved.state.as_ref();
@@ -2262,6 +2265,26 @@ mod tests {
             .json();
             assert_eq!(withdrawals["data"][0]["validator_index"], "9");
             assert_eq!(withdrawals["data"][1]["validator_index"], "4");
+        }
+    }
+
+    /// Izar removes `pending_deposits` and keeps the other queues.
+    #[tokio::test]
+    async fn izar_has_no_pending_deposits() {
+        use ethlambda_state_transition::beacon::pq_test_chain::{self as chain, Signers};
+
+        let spe = preset::slots_per_epoch();
+        let config = chain::config(2 * spe, spe);
+        let signers = Signers::new(4 * spe as usize, 1, 1);
+        let anchor = chain::genesis(&signers, &config, &[]);
+        let store = chain::store(&anchor, &config);
+        for (path, status) in [
+            ("pending_deposits", StatusCode::BAD_REQUEST),
+            ("pending_consolidations", StatusCode::OK),
+            ("pending_partial_withdrawals", StatusCode::OK),
+        ] {
+            let uri = format!("/eth/v1/beacon/states/head/{path}");
+            assert_eq!(get(&store, &uri).await.status, status, "{path}");
         }
     }
 

@@ -11,8 +11,8 @@
 //! inactivity scores and the rewards and penalties (participation weighed
 //! against the previous epoch's attesting set, an orbit validator's rewards
 //! and penalties scaled by its orbit's candidate count over its size, PQ's
-//! flag weights), and the pending deposit queue (XMSS keys, legacy deposits
-//! exited at once). Every other step is the shared one, which reads the
+//! flag weights), and the pending deposits (those of the post-quantum deposit
+//! contract, matched by XMSS key). Every other step is the shared one, which reads the
 //! attesting set wherever the specification's `get_active_validator_indices`
 //! does (see `helpers::pq`).
 
@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::beacon::config::Config;
 use crate::beacon::constants::{self, FAR_FUTURE_EPOCH};
-use crate::beacon::containers::{BeaconState, electra, pq};
+use crate::beacon::containers::{BeaconState, pq};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::helpers::accessors::{get_current_epoch, get_previous_epoch};
 use crate::beacon::helpers::electra::pending_queue_fields;
@@ -31,13 +31,12 @@ use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
 use crate::beacon::helpers::pq::{
     self as pq_helpers, compute_attesting_set, compute_core_indices_and_update_churn,
-    compute_deposit_pubkey, compute_deposit_vrf_root, compute_ranked_core, get_attesting_set,
-    get_core_target_balance, get_eligible_validator_indices, get_total_core_balance,
-    get_unslashed_participating_indices, is_legacy_pubkey, set_attesting_set, total_balance_of,
+    compute_ranked_core, get_attesting_set, get_core_target_balance,
+    get_eligible_validator_indices, get_total_core_balance, get_unslashed_participating_indices,
+    pq_state_mut, set_attesting_set, starts_core_size, total_balance_of,
 };
 use crate::beacon::preset;
-use crate::beacon::primitives::{BlsPubkey, Gwei, ValidatorIndex, VrfRoot, XmssPubkey};
-use crate::beacon::stf::epoch::electra::skips_bls_credential_deposit;
+use crate::beacon::primitives::{BlsPubkey, Gwei, ValidatorIndex};
 
 /// `process_epoch` (modified in PQ), in the specification's order.
 pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
@@ -264,165 +263,119 @@ pub fn process_rewards_and_penalties(state: &mut BeaconState, config: &Config) -
 // Pending deposits
 // ---------------------------------------------------------------------------
 
-/// `process_pending_deposits` (modified in PQ): gloas's activation churn and
-/// queue, each deposit matched to a validator by the XMSS key it is for
-/// (`compute_deposit_pubkey`), and applied by
-/// [`apply_pending_deposit`].
+/// `process_pending_deposits` (modified in Izar, EIP-8394): the deposits of the
+/// post-quantum contract, within gloas's activation churn, each matched to a
+/// validator by its XMSS key. One for a known key tops its first holder up,
+/// and another creates the validator it describes. One for an exiting
+/// validator is postponed to the end of the queue.
 pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Result<()> {
     let next_epoch = get_current_epoch(state) + 1;
     let churn_limit = get_activation_churn_limit(state, config)?;
     let finalized_slot = compute_start_slot_at_epoch(state.finalized_checkpoint().epoch);
-    let (available_for_processing, deposits) = {
-        let mut fields = pending_queue_fields(state, "process_pending_deposits")?;
-        let available = fields
-            .deposit_balance_to_consume()
-            .checked_add(churn_limit)
-            .ok_or(Error::ArithmeticOverflow(
-                "deposit_balance_to_consume + get_activation_churn_limit(state)",
-            ))?;
-        (available, fields.take_pending_deposits())
-    };
+    let available_for_processing = pending_queue_fields(state, "process_pending_deposits")?
+        .deposit_balance_to_consume()
+        .checked_add(churn_limit)
+        .ok_or(Error::ArithmeticOverflow(
+            "deposit_balance_to_consume + get_activation_churn_limit(state)",
+        ))?;
+
+    let mut queue = core::mem::take(
+        &mut pq_state_mut(state, "process_pending_deposits")?.pending_validator_deposits,
+    )
+    .to_vec();
 
     // The registry's keys, by their 48-byte form: the first holder of each,
     // as `validator_pubkeys.index(pubkey)` reads it. Kept up to date as
-    // deposits append validators.
+    // deposits append validators, and not built when no deposit is due.
     let mut registry: HashMap<BlsPubkey, ValidatorIndex> = HashMap::new();
-    for (index, validator) in state.iter_validators().enumerate() {
-        registry
-            .entry(validator.pubkey)
-            .or_insert(index as ValidatorIndex);
+    if queue
+        .first()
+        .is_some_and(|deposit| deposit.slot <= finalized_slot)
+    {
+        for (index, validator) in state.iter_validators().enumerate() {
+            registry
+                .entry(validator.pubkey)
+                .or_insert(index as ValidatorIndex);
+        }
     }
 
     let mut processed_amount: Gwei = 0;
-    let mut next_deposit_index = 0usize;
-    let mut deposits_to_postpone: Vec<electra::PendingDeposit> = Vec::new();
+    let mut postponed = Vec::new();
+    let mut processed = 0usize;
     let mut is_churn_limit_reached = false;
 
-    for deposit in &deposits {
+    for (position, deposit) in queue.iter().enumerate() {
         if deposit.slot > finalized_slot {
             break;
         }
-        if next_deposit_index >= preset::MAX_PENDING_DEPOSITS_PER_EPOCH as usize {
+        if position >= preset::MAX_PENDING_DEPOSITS_PER_EPOCH as usize {
             break;
         }
-        let pubkey = compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials);
-        let (is_validator_exited, is_validator_withdrawn) =
-            match registry.get(&pubkey.to_request_key()) {
-                Some(&index) => {
-                    let validator = state.validator(index)?;
-                    (
-                        validator.exit_epoch < FAR_FUTURE_EPOCH,
-                        validator.withdrawable_epoch < next_epoch,
-                    )
-                }
-                None => (false, false),
-            };
+        let key = deposit.pubkey.to_request_key();
+        let holder = registry.get(&key).copied();
+        let (is_validator_exited, is_validator_withdrawn) = match holder {
+            Some(index) => {
+                let validator = state.validator(index)?;
+                (
+                    validator.exit_epoch < FAR_FUTURE_EPOCH,
+                    validator.withdrawable_epoch < next_epoch,
+                )
+            }
+            None => (false, false),
+        };
 
-        if is_validator_withdrawn {
-            apply_pending_deposit(state, deposit, &mut registry, config)?;
-        } else if is_validator_exited {
-            deposits_to_postpone.push(deposit.clone());
+        if is_validator_exited && !is_validator_withdrawn {
+            postponed.push(deposit.clone());
         } else {
-            match processed_amount.checked_add(deposit.amount) {
-                Some(sum) if sum <= available_for_processing => {
-                    processed_amount = sum;
-                    apply_pending_deposit(state, deposit, &mut registry, config)?;
+            // A withdrawn validator's deposit never becomes active, so it
+            // takes no churn.
+            if !is_validator_withdrawn {
+                match processed_amount.checked_add(deposit.amount) {
+                    Some(sum) if sum <= available_for_processing => processed_amount = sum,
+                    _ => {
+                        is_churn_limit_reached = true;
+                        break;
+                    }
                 }
-                _ => {
-                    is_churn_limit_reached = true;
-                    break;
+            }
+            match holder {
+                Some(index) => increase_balance(state, index, deposit.amount)?,
+                None => {
+                    registry.insert(key, state.validator_count() as ValidatorIndex);
+                    add_validator_to_registry(state, deposit)?;
                 }
             }
         }
-        next_deposit_index += 1;
+        processed = position + 1;
     }
 
-    let remaining: Vec<electra::PendingDeposit> = deposits
-        .into_iter()
-        .skip(next_deposit_index)
-        .chain(deposits_to_postpone)
-        .collect();
-    let deposit_balance_to_consume = if is_churn_limit_reached {
-        available_for_processing - processed_amount
-    } else {
-        0
-    };
-    let mut fields = pending_queue_fields(state, "process_pending_deposits")?;
-    fields.set_pending_deposits(remaining)?;
-    *fields.deposit_balance_to_consume_mut() = deposit_balance_to_consume;
+    *pending_queue_fields(state, "process_pending_deposits")?.deposit_balance_to_consume_mut() =
+        if is_churn_limit_reached {
+            available_for_processing - processed_amount
+        } else {
+            0
+        };
+    queue.drain(..processed);
+    queue.extend(postponed);
+    pq_state_mut(state, "process_pending_deposits")?.pending_validator_deposits = queue.into();
     Ok(())
 }
 
-/// `apply_pending_deposit` (modified in Izar): credits the validator holding
-/// the XMSS key the deposit is for, or creates one, with no signature check
-/// (an XMSS deposit carries none). No validator is created with BLS withdrawal
-/// credentials, unless the deposit was processed before Heze, and
-/// one created by a legacy deposit is exited at once, without consuming exit
-/// churn, so its balance is refunded through the sweep.
-///
-/// `registry` maps each held key's 48-byte form to its first holder; a new
-/// validator is added to it.
-pub fn apply_pending_deposit(
-    state: &mut BeaconState,
-    deposit: &electra::PendingDeposit,
-    registry: &mut HashMap<BlsPubkey, ValidatorIndex>,
-    config: &Config,
-) -> Result<()> {
-    let pubkey = compute_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials);
-    if let Some(&index) = registry.get(&pubkey.to_request_key()) {
-        return increase_balance(state, index, deposit.amount);
-    }
-    // Do not create validators with BLS withdrawal credentials, except from
-    // deposits processed before Heze.
-    if skips_bls_credential_deposit(deposit, config) {
-        return Ok(());
-    }
-    let index = state.validator_count() as ValidatorIndex;
-    add_validator_to_registry(
-        state,
-        pubkey,
-        compute_deposit_vrf_root(deposit),
-        deposit.withdrawal_credentials,
-        deposit.amount,
-    )?;
-    registry.insert(pubkey.to_request_key(), index);
-    if is_legacy_pubkey(&deposit.pubkey) {
-        let epoch = get_current_epoch(state);
-        let validator = state.validator_mut(index)?;
-        validator.exit_epoch = epoch;
-        validator.withdrawable_epoch = epoch
-            .checked_add(config.min_validator_withdrawability_delay)
-            .ok_or(Error::ArithmeticOverflow(
-                "apply_pending_deposit: epoch + MIN_VALIDATOR_WITHDRAWABILITY_DELAY",
-            ))?;
-    }
-    Ok(())
-}
-
-/// `get_validator_from_deposit` (modified in Izar): a fresh validator for
-/// `pubkey` with `vrf_root`, paying out to the credentials' address, its
-/// maximum effective balance the sweep threshold the credentials name in
-/// bytes 1 and 2 (or the maximum, see [`izar::deposit_sweep_threshold`]),
-/// and its effective balance the deposit rounded down to an increment and
-/// capped at that threshold.
-pub fn get_validator_from_deposit(
-    pubkey: XmssPubkey,
-    vrf_root: VrfRoot,
-    withdrawal_credentials: crate::beacon::primitives::Bytes32,
-    amount: Gwei,
-) -> pq::Validator {
-    let sweep_threshold = izar::deposit_sweep_threshold(&withdrawal_credentials);
-    let effective_balance =
-        (amount - amount % preset::EFFECTIVE_BALANCE_INCREMENT).min(sweep_threshold);
+/// `get_validator_from_deposit` (modified in Izar): a fresh validator for the
+/// deposit's keys, paying out to its address, with the maximum effective
+/// balance it asks for ([`izar::deposit_max_effective_balance`]) and its
+/// effective balance the amount rounded down to an increment and capped at
+/// that maximum.
+pub fn get_validator_from_deposit(deposit: &pq::PendingValidatorDeposit) -> pq::Validator {
+    let maximum = izar::deposit_max_effective_balance(deposit.max_effective_balance);
+    let amount = deposit.amount;
     pq::Validator::from(pq::ValidatorRecord {
         version: constants::VALIDATOR_RECORD_VERSION,
-        pubkey,
-        vrf_root,
-        execution_address: crate::beacon::primitives::ExecutionAddress::from_slice(
-            &withdrawal_credentials.0[12..],
-        ),
-        max_effective_balance: sweep_threshold,
-        effective_balance,
+        pubkey: deposit.pubkey,
+        vrf_root: deposit.vrf_root,
+        execution_address: deposit.execution_address,
+        max_effective_balance: maximum,
+        effective_balance: (amount - amount % preset::EFFECTIVE_BALANCE_INCREMENT).min(maximum),
         slashed: false,
         activation_eligibility_epoch: FAR_FUTURE_EPOCH,
         activation_epoch: FAR_FUTURE_EPOCH,
@@ -431,18 +384,13 @@ pub fn get_validator_from_deposit(
     })
 }
 
-/// `add_validator_to_registry` (modified in PQ): appends a validator for
-/// `pubkey` with `vrf_root`, its balance, and empty participation and
-/// inactivity entries.
+/// `add_validator_to_registry` (modified in Izar): appends the deposit's
+/// validator, its balance, and empty participation and inactivity entries.
 pub fn add_validator_to_registry(
     state: &mut BeaconState,
-    pubkey: XmssPubkey,
-    vrf_root: VrfRoot,
-    withdrawal_credentials: crate::beacon::primitives::Bytes32,
-    amount: Gwei,
+    deposit: &pq::PendingValidatorDeposit,
 ) -> Result<()> {
-    let validator = get_validator_from_deposit(pubkey, vrf_root, withdrawal_credentials, amount);
-    state.push_pq_validator(validator, amount)?;
+    state.push_pq_validator(get_validator_from_deposit(deposit), deposit.amount)?;
     pending_queue_fields(state, "add_validator_to_registry")?
         .push_empty_participation_and_inactivity()
 }
@@ -453,18 +401,21 @@ pub fn add_validator_to_registry(
 
 /// `process_attesting_set_update` (new in PQ, EIP-8558): fixes the attesting
 /// set of the epoch after next, its core through
-/// [`compute_core_indices_and_update_churn`], or [`compute_ranked_core`] while
-/// the core size cycles, and its orbit drawn from the other candidates.
+/// [`compute_core_indices_and_update_churn`], and its orbit drawn from the
+/// other candidates. While the core size cycles, the core is ranked when a
+/// size starts ([`compute_ranked_core`]) and the epoch before's otherwise.
 pub fn process_attesting_set_update(state: &mut BeaconState, config: &Config) -> Result<()> {
     let epoch = get_current_epoch(state)
         .checked_add(preset::MIN_SEED_LOOKAHEAD + 1)
         .ok_or(Error::ArithmeticOverflow(
             "process_attesting_set_update: current_epoch + MIN_SEED_LOOKAHEAD + 1",
         ))?;
-    let core = if config.core_size_cycles() {
+    let core = if !config.core_size_cycles() {
+        compute_core_indices_and_update_churn(state, epoch, config)?
+    } else if starts_core_size(epoch, config) {
         compute_ranked_core(state, epoch, config)?
     } else {
-        compute_core_indices_and_update_churn(state, epoch, config)?
+        get_attesting_set(state, epoch - 1)?.core.to_vec()
     };
     let set = compute_attesting_set(state, epoch, core, config)?;
     set_attesting_set(state, set)

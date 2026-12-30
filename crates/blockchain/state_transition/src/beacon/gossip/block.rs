@@ -60,9 +60,8 @@ pub fn cheap_checks(
 }
 
 /// [REJECT] (EIP-8560) A block subject to EIP-8560, one whose slot's epoch
-/// is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar on a node
-/// enforcing it ([`Store::eip_8560_applies`]), carries no attester slashing. Izar removes the rule from the topic, so a
-/// PQ block may carry them.
+/// is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` on a node enforcing it
+/// ([`Store::eip_8560_applies`]), carries no attester slashing.
 ///
 /// Only the body is read, so every caller runs it before anything reads a
 /// state. Fork choice refuses the same blocks on import
@@ -76,8 +75,8 @@ fn eip_8560_rule(store: &Store, block: &SignedBeaconBlock) -> Result<(), RejectR
     Ok(())
 }
 
-/// [REJECT] [New in Izar] (EIP-8558) A PQ block's attestations, and its
-/// attester slashings, carry no more signatures than a block may, and one for
+/// [REJECT] [New in Izar] (EIP-8558) A PQ block's attestations carry
+/// no more signatures than a block may, and one for
 /// each attester they name (consensus-specs #6076). No list
 /// type bounds the total, so the rule counts them after decoding, as block
 /// processing does. Every other operation and request count is a limit of its
@@ -124,8 +123,7 @@ fn cheap_checks_gloas(
     if seen.contains(slot, block.proposer_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
-    // [REJECT] [Removed in Izar:EIP8560] The block contains no attester
-    // slashings.
+    // [REJECT] [EIP8560] The block contains no attester slashings.
     eip_8560_rule(store, block).map_err(Outcome::Reject)?;
     // [IGNORE] The block is not from a future slot.
     if is_future_slot(&config, slot, now_ms) {
@@ -1231,12 +1229,10 @@ mod tests {
         assert_eq!(check(ForkName::Electra, 0), (Ok(()), future));
     }
 
-    /// EIP-8560's rule runs through heze; Izar removes it. The
-    /// same slot-33 heze body is rejected in a heze epoch and passes once the
-    /// schedule puts the slot at or past `IZAR_FORK_EPOCH`, while a schedule
-    /// with Izar one epoch later still rejects it.
+    /// EIP-8560's rule has no end (consensus-specs #6135): the same slot-33
+    /// heze body is rejected whatever Izar's epoch.
     #[test]
-    fn eip_8560_applies_through_heze_and_ends_at_izar() {
+    fn eip_8560_applies_from_heze_on_whatever_izars_epoch() {
         use crate::beacon::ForkName;
         use crate::beacon::containers::heze;
 
@@ -1267,6 +1263,6 @@ mod tests {
         let disabled = Err(Outcome::Reject(RejectReason::AttesterSlashingsDisabled));
         assert_eq!(judged(None), disabled, "Izar unscheduled");
         assert_eq!(judged(Some(epoch + 1)), disabled, "heze's last epoch");
-        assert_eq!(judged(Some(epoch)), Ok(()), "Izar's first epoch");
+        assert_eq!(judged(Some(epoch)), disabled, "Izar's first epoch");
     }
 }

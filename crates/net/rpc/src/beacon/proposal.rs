@@ -1325,11 +1325,12 @@ fn build_chosen(
 /// the pool's lock.
 ///
 /// No attester slashing when EIP-8560 applies to the block, whose slot's
-/// epoch is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar on a node enforcing it ([`Store::eip_8560_applies`]): a
+/// epoch is at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` on a node
+/// enforcing it ([`Store::eip_8560_applies`]): a
 /// block subject to it that carried one would be invalid. The pool keeps them;
 /// a block before the epoch, or one built with `--disable-eip-8560`, still packs
-/// them. A PQ block takes its leanXMSS slashings from the pool itself
-/// (`gloas_proposal::body_candidates`), Izar having enabled them again.
+/// them. A PQ block takes its leanXMSS slashings from the pool itself, by the
+/// same rule (`gloas_proposal::body_candidates`).
 pub(crate) fn operation_candidates(store: &Store, slot: Slot) -> Operations {
     let without_attester_slashings = store.eip_8560_applies(compute_epoch_at_slot(slot));
     let pool = store.operation_pool();

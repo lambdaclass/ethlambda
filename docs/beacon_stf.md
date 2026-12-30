@@ -904,9 +904,8 @@ request types `0x05`/`0x06` in the list.
 ## PQ (Izar)
 
 **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at
-`v1.7.4`; #6044 merged PQ Orbit
-into it, #6056 dropped EIP-8205;
-orb-devnet-1) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
+`b118d368`, ahead of the pinned `v1.7.4` and on the way to `v1.7.5`; #6044
+merged PQ Orbit into it, #6056 dropped EIP-8205; orb-devnet-2) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
 Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
 and selector 9 inside it. It lives in
 `helpers/pq.rs`, `stf/pq.rs`, `stf/epoch/pq.rs`, `upgrade_to_pq` and
@@ -1047,16 +1046,19 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
 - A slot's committees must seat a PTC, so `CORE_SIZE + ORBIT_SIZE` (and the
   registry) needs at least `SLOTS_PER_EPOCH` validators.
 - **The core size sweep** (orb-devnet-2, consensus-specs branch
-  `orbit-measurements-v1.7.3`): `Config::compute_core_size(epoch)` grows the
-  core from `CORE_SIZE` to `CORE_SIZE_MAX` in steps of 1,024 validators (32 a
-  slot), over `CORE_SIZE_CYCLE_EPOCHS` epochs, then starts again. That is 160
-  to 640 attesters a slot with the devnet's 4,096, 19,456 and 16. A cycle of 1,
-  the built-in default, keeps `CORE_SIZE`: only a network's `config.yaml` turns
-  the sweep on. Its limits are compiled in for mainnet: `ATTESTING_SET_LIMIT`
-  32,768 and `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` 1,600, over v1.7.4's 16,384
-  and 1,024. A network whose peak core and orbit exceed the limit is refused at
-  startup (`check_attesting_set_sizes`). A state stores the core sorted by
-  validator index (#6116), where that branch, on `v1.7.3`, stores rank order.
+  `orbit-measurements-v1.7.4`): `Config::compute_core_size(epoch)` grows the
+  core from `CORE_SIZE` to `CORE_SIZE_MAX` in `CORE_SIZE_CYCLE_EPOCHS` sizes, a
+  whole number of attesters a slot apart, each held for
+  `CORE_SIZE_HOLD_EPOCHS` epochs, then starts again. That is 160 to 640
+  attesters a slot in steps of 32 with the devnet's 4,096, 19,456, 16 and 2,
+  over 32 epochs. The first epoch of a size ranks its core with no entry budget
+  (`compute_ranked_core`) and the rest copy it (`starts_core_size`); the orbit
+  is drawn every epoch. A cycle of 1, the built-in default, keeps `CORE_SIZE`
+  and the churn rules: only a network's `config.yaml` turns the sweep on. Its
+  limits are compiled in for mainnet: `ATTESTING_SET_LIMIT` 32,768 and
+  `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` 1,600, over Izar's 16,384 and 576. A
+  network whose peak core and orbit exceed the limit is refused at startup
+  (`check_attesting_set_sizes`).
 - `beacon::pq_test_chain` (`test-utils`) builds a chain with real keys,
   from a PQ genesis or across the upgrade from a heze anchor
   (`heze_anchor`; `a_chain_crossing_the_upgrade_finalizes_on_the_registered_keys`).
@@ -1078,9 +1080,23 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   preregistrations left it in consensus-specs #6056.) Those rules sit inside electra's
   functions behind `fork == ForkName::Pq` (withdrawals and the sweep through
   `helpers/izar.rs`, withdrawal and consolidation requests, effective
-  balances). `v1.7.3` removed the voluntary exit (`0x07`) and
-  set-sweep-threshold (`0x08`) requests (#6069), so PQ's `ExecutionRequests`
-  is heze's and a pre-fork parent's bid is checked like any other.
+  balances).
+- **Deposits come from a new contract** (EIP-8394, #6117, #6128). PQ's
+  `ExecutionRequests` has nine lists: heze's seven, its builder deposits
+  renamed to `legacy_builder_deposits` (`0x03`), then `validator_deposits`
+  (`0x07`) and `builder_deposits` (`0x08`), which name an XMSS key and an
+  address and carry no signature. A validator deposit waits in
+  `pending_validator_deposits`, the state's last field, and
+  `process_pending_deposits` applies it within gloas's churn; the state has no
+  `pending_deposits`. A deposit of either old contract is refunded to the
+  address in its credentials (`queue_legacy_deposit_refund`): a builder
+  withdrawal under `BUILDER_INDEX_DEPOSIT_REFUND`, a reserved index that no
+  registry entry holds. Builder withdrawals take at most half of a payload, and
+  the sweep of an exited builder keeps back all it owes. A parent from before
+  the fork committed to heze's seven lists, so its bid is checked against
+  those (`to_heze`), and it can hold no new deposit.
+- **Attester slashings stay disabled** (#6135); see
+  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled).
 - The PQ registry element (`pq::Validator`) keeps the shared record in
   memory with `withdrawal_credentials` set to `pq::NO_WITHDRAWAL_CREDENTIALS`
   (`0xff` x 32), beside `version`, `execution_address` and
@@ -1093,8 +1109,7 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   `max_effective_balance()` (the effective balance's ceiling) instead. A
   validator with a zero execution address is never withdrawable, partially
   or fully (#6019): its balance stays locked in the state.
-- Legacy keys (`compute_legacy_xmss_pubkey`, `compute_legacy_vrf_root`,
-  `compute_deposit_pubkey` of a BLS key) are the BLS key's first 40 bytes
+- Legacy keys (`compute_legacy_xmss_pubkey`) are the BLS key's first 40 bytes
   (#6111), and its legacy VRF root is zero (#6109). A builder exit request
   naming a BLS key is ignored, and gossip and block production compare a
   request's whole 48-byte key with the builder's prefixed one
@@ -1108,10 +1123,11 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   without churn, from activated, unslashed sources into registered,
   non-exiting targets, each moving what fits below the target's threshold
   less the source's pending partial withdrawals (no pending consolidation
-  survives); deposits renamed; legacy validators' partial withdrawals
-  dropped; legacy validators exited, withdrawable no sooner than the full
-  delay; effective balances updated; builder payments settled against the
-  heze state's quorum. The upgrade's cases, one by one, are `upgrade.rs`'s
+  survives); legacy validators' partial withdrawals dropped; legacy
+  validators exited, withdrawable no sooner than the full delay; builder
+  payments settled against the heze state's quorum; pending deposits refunded,
+  a top-up's to its validator's address if it has one; effective balances
+  updated. The upgrade's cases, one by one, are `upgrade.rs`'s
   `izar_case` tests; the request rules (address, duplicate key,
   overwrite) are heze's own tests.
 
@@ -1426,7 +1442,9 @@ that is not ignored passes on both presets:
 | `make test-beacon-mainnet` | 12,784 | 0 | 816 | 1,734 | 13 | 1,395 | 33 |
 | `make test-beacon-minimal` | 72,653 | 0 | 2,500 | 10,595 | 209 | 7,758 | 238 |
 
-These are the full target counts at `v1.7.4`, pinned by
+These counts are from before PQ moved past the release: about 2,000 of its
+minimal cases and 1,100 of its mainnet ones are now ignored too (see below).
+They are the full target counts at `v1.7.4`, pinned by
 `CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 11,097 spec
 cases, 1,072 state-transition `--lib` tests and 615 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
@@ -1471,6 +1489,14 @@ not ignored runs. The ignored cases are deliberate exclusions:
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
+- PQ's cases, but for the `ssz_static` ones of containers that kept their
+  shape: the release's are v1.7.4's and the rules are `b118d368`'s
+  (`izar_cases_are_stale`). Until v1.7.5 is out, generate them from a
+  consensus-specs checkout and name the tree in `BEACON_SPEC_FIXTURES`:
+  `make test reftests=true fork=izar preset=minimal` there, then
+  `BEACON_SPEC_PRESET=minimal BEACON_SPEC_FIXTURES=<checkout>/reftests cargo
+  test -p ethlambda-state-transition --test beacon_spec_tests --profile
+  release-fast --features beacon-spec-tests -- izar`.
 - Three mainnet `ssz_limit` cases of `AttestingSet` and `AttestingSetIndices`
   (`ssz_static.rs`'s `SWEPT_LIMITS`): they want one index past v1.7.4's
   `ATTESTING_SET_LIMIT` refused, and the core size sweep doubles the limit.

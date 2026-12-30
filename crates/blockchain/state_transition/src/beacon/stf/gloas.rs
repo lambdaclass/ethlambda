@@ -66,11 +66,11 @@ use crate::beacon::helpers::electra::{g2_point_at_infinity, get_committee_indice
 use crate::beacon::helpers::gloas::{
     add_builder_to_registry, can_builder_cover_bid, convert_builder_index_to_validator_index,
     convert_validator_index_to_builder_index, get_attestation_participation_flag_indices,
-    get_indexed_attestation, get_indexed_payload_attestation, gloas_attestation_signature_set,
-    gloas_state, gloas_state_ref, indexed_attestation_signature_set,
-    indexed_payload_attestation_signature_set, initiate_builder_exit, is_active_builder,
-    is_attestation_same_slot, is_builder_index, is_builder_withdrawal_credential,
-    settle_builder_payment,
+    get_indexed_attestation, get_indexed_payload_attestation,
+    get_pending_balance_to_withdraw_for_builder, gloas_attestation_signature_set, gloas_state,
+    gloas_state_ref, indexed_attestation_signature_set, indexed_payload_attestation_signature_set,
+    initiate_builder_exit, is_active_builder, is_attestation_same_slot, is_builder_index,
+    is_builder_withdrawal_credential, settle_builder_payment,
 };
 use crate::beacon::helpers::misc::{compute_domain, compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
@@ -233,7 +233,7 @@ pub fn get_builder_withdrawals(
     mut withdrawal_index: WithdrawalIndex,
     prior_withdrawals: &[capella::Withdrawal],
 ) -> Result<(Vec<capella::Withdrawal>, WithdrawalIndex, u64)> {
-    let withdrawals_limit = preset::max_withdrawals_per_payload() - 1;
+    let withdrawals_limit = builder_withdrawals_limit(state);
     verify(
         prior_withdrawals.len() <= withdrawals_limit,
         "get_builder_withdrawals: len(prior_withdrawals) <= withdrawals_limit",
@@ -262,6 +262,16 @@ pub fn get_builder_withdrawals(
     }
 
     Ok((withdrawals, withdrawal_index, processed_count))
+}
+
+/// How many withdrawals of a payload the pending builder withdrawals may take:
+/// all but one, and from Izar on half, so that the refunds of legacy deposits
+/// leave room for the others (EIP-8394).
+fn builder_withdrawals_limit(state: &BeaconState) -> usize {
+    match state.fork_name() {
+        ForkName::Pq => preset::max_withdrawals_per_payload() / 2,
+        _ => preset::max_withdrawals_per_payload() - 1,
+    }
 }
 
 /// `get_builder_balance_after_withdrawals` (gloas `beacon-chain.md`): a
@@ -301,6 +311,7 @@ pub fn get_builder_balance_after_withdrawals<'a>(
 /// withdrawn on top of the whole balance. consensus-specs #5695 (first in
 /// v1.7.0-beta.3) added that, alongside settling the parent's payment
 /// before its requests; until then the sweep withdrew the whole balance.
+/// From Izar on it is the balance less everything the builder owes.
 pub fn get_builders_sweep_withdrawals(
     state: &BeaconState,
     mut withdrawal_index: WithdrawalIndex,
@@ -332,12 +343,27 @@ pub fn get_builders_sweep_withdrawals(
                     index: builder_index as usize,
                     len: inner.builders.len(),
                 })?;
-        let balance = get_builder_balance_after_withdrawals(
-            builder.balance,
-            builder_index,
-            prior_withdrawals.iter().chain(&withdrawals),
-        );
-        if builder.withdrawable_epoch <= epoch && balance > 0 {
+        // Only a withdrawable builder's balance is worked out: it can take a
+        // walk over the pending withdrawals.
+        let balance = if builder.withdrawable_epoch > epoch || builder.balance == 0 {
+            0
+        } else if inner.fork == ForkName::Pq {
+            // [Modified in Izar:EIP8394] Everything the builder owes is kept
+            // back, since it may not all fit in this payload.
+            builder
+                .balance
+                .saturating_sub(get_pending_balance_to_withdraw_for_builder(
+                    &inner,
+                    builder_index,
+                )?)
+        } else {
+            get_builder_balance_after_withdrawals(
+                builder.balance,
+                builder_index,
+                prior_withdrawals.iter().chain(&withdrawals),
+            )
+        };
+        if balance > 0 {
             withdrawals.push(capella::Withdrawal {
                 index: withdrawal_index,
                 validator_index: convert_builder_index_to_validator_index(builder_index),
@@ -433,6 +459,12 @@ pub fn apply_withdrawals(
             let builder_index =
                 convert_validator_index_to_builder_index(withdrawal.validator_index);
             let inner = gloas_state(state, "apply_withdrawals")?;
+            // [Modified in Izar:EIP8394] A refund comes out of no balance.
+            if inner.fork == ForkName::Pq
+                && builder_index == constants::BUILDER_INDEX_DEPOSIT_REFUND
+            {
+                continue;
+            }
             let len = inner.builders.len();
             let builder =
                 inner
@@ -1159,7 +1191,7 @@ pub fn envelope_execution_requests_list(envelope: &SignedExecutionPayloadEnvelop
             super::heze::get_execution_requests_list(&envelope.message.execution_requests)
         }
         SignedExecutionPayloadEnvelope::Pq(envelope) => {
-            super::heze::get_execution_requests_list(&envelope.message.execution_requests)
+            super::pq::get_execution_requests_list(&envelope.message.execution_requests)
         }
     }
 }

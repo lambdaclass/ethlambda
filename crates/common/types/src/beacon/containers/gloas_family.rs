@@ -23,7 +23,7 @@
 //!   [`BeaconState::set_ptc_window`] read and write the window at every one of
 //!   the three forks.
 //! - Each fork's own tail (heze's post-quantum registrations, PQ's attesting
-//!   sets and core entry budget), which only that fork's code reads, off its
+//!   sets, core entry budget and deposit queue), which only that fork's code reads, off its
 //!   own state.
 //!
 //! PQ's builders are its own registry type ([`pq::Builders`]), whose records
@@ -50,7 +50,7 @@ use crate::beacon::primitives::{
 /// Declares both views over one field list, and their constructors from each
 /// of the three states, so a field cannot be in one view and not the other.
 /// `builders` is outside the list: PQ's is the gloas list inside its own
-/// registry type.
+/// registry type. So is `pending_deposits`, which PQ does not have.
 macro_rules! gloas_family {
     ($($field:ident: $ty:ty),* $(,)?) => {
         /// The gloas-family fields of a gloas, heze or PQ state. See the
@@ -59,6 +59,8 @@ macro_rules! gloas_family {
             /// Which of the three forks the state is.
             pub fork: ForkName,
             pub builders: &'a Builders,
+            /// `None` at PQ, which removes the queue (EIP-8394).
+            pub pending_deposits: Option<&'a PendingDeposits>,
             $(pub $field: &'a $ty,)*
         }
 
@@ -67,6 +69,8 @@ macro_rules! gloas_family {
             /// Which of the three forks the state is.
             pub fork: ForkName,
             pub builders: &'a mut Builders,
+            /// `None` at PQ, which removes the queue (EIP-8394).
+            pub pending_deposits: Option<&'a mut PendingDeposits>,
             $(pub $field: &'a mut $ty,)*
         }
 
@@ -75,6 +79,7 @@ macro_rules! gloas_family {
                 Self {
                     fork: ForkName::Gloas,
                     builders: &state.builders,
+                    pending_deposits: Some(&state.pending_deposits),
                     $($field: &state.$field,)*
                 }
             }
@@ -83,6 +88,7 @@ macro_rules! gloas_family {
                 Self {
                     fork: ForkName::Heze,
                     builders: &state.builders,
+                    pending_deposits: Some(&state.pending_deposits),
                     $($field: &state.$field,)*
                 }
             }
@@ -91,6 +97,7 @@ macro_rules! gloas_family {
                 Self {
                     fork: ForkName::Pq,
                     builders: &state.builders,
+                    pending_deposits: None,
                     $($field: &state.$field,)*
                 }
             }
@@ -101,6 +108,7 @@ macro_rules! gloas_family {
                 Self {
                     fork: ForkName::Gloas,
                     builders: &mut state.builders,
+                    pending_deposits: Some(&mut state.pending_deposits),
                     $($field: &mut state.$field,)*
                 }
             }
@@ -109,6 +117,7 @@ macro_rules! gloas_family {
                 Self {
                     fork: ForkName::Heze,
                     builders: &mut state.builders,
+                    pending_deposits: Some(&mut state.pending_deposits),
                     $($field: &mut state.$field,)*
                 }
             }
@@ -117,6 +126,7 @@ macro_rules! gloas_family {
                 Self {
                     fork: ForkName::Pq,
                     builders: state.builders.gloas_list_mut(),
+                    pending_deposits: None,
                     $($field: &mut state.$field,)*
                 }
             }
@@ -127,6 +137,7 @@ macro_rules! gloas_family {
                 GloasFamily {
                     fork: self.fork,
                     builders: &*self.builders,
+                    pending_deposits: self.pending_deposits.as_deref(),
                     $($field: &*self.$field,)*
                 }
             }
@@ -160,7 +171,6 @@ gloas_family!(
     earliest_exit_epoch: Epoch,
     consolidation_balance_to_consume: Gwei,
     earliest_consolidation_epoch: Epoch,
-    pending_deposits: PendingDeposits,
     pending_partial_withdrawals: PendingPartialWithdrawals,
     pending_consolidations: PendingConsolidations,
     proposer_lookahead: ProposerLookahead,

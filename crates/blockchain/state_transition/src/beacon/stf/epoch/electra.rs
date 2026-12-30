@@ -665,10 +665,7 @@ pub(crate) fn apply_pending_deposit(
 /// processed at Heze or later. One processed before Heze still creates its
 /// validator (consensus-specs #6107), so its outcome does not depend on
 /// whether it is applied before or after the fork.
-pub(crate) fn skips_bls_credential_deposit(
-    deposit: &electra::PendingDeposit,
-    config: &Config,
-) -> bool {
+fn skips_bls_credential_deposit(deposit: &electra::PendingDeposit, config: &Config) -> bool {
     deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX
         && crate::beacon::helpers::misc::compute_epoch_at_slot(deposit.slot)
             >= config.fork_epoch(ForkName::Heze)

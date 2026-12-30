@@ -369,7 +369,7 @@ the other two cannot, since both presets write the same layout at the same
 version while bounding every SSZ container differently. None of the three has a
 migration path.
 
-`DB_VERSION` (`crates/storage/src/store.rs`) is 10. It is bumped whenever a
+`DB_VERSION` (`crates/storage/src/store.rs`) is 11. It is bumped whenever a
 table's key or value layout changes, and `from_db_state` refuses every other
 value rather than migrating: a lean devnet resyncs in minutes, and a wrong
 guess about an old layout corrupts silently.
@@ -385,6 +385,7 @@ guess about an old layout corrupts silently.
 | 8 | Widened heze's PQ registration material (80 bytes for a validator, 40 for a builder) and gave each registration its `slot` |
 | 9 | Izar's PQ validator record (version, execution address, sweep threshold, no credentials), the set-sweep-threshold list in PQ's `ExecutionRequests`, and the PQ state's field positions |
 | 10 | Dropped EIP-8205 (consensus-specs #6056): two fields out of the PQ state and two lists out of PQ's `ExecutionRequests`, so a PQ directory written by 9 holds states, blocks and envelopes that no longer decode |
+| 11 | EIP-8394's deposits at Izar (consensus-specs #6117, #6128): `pending_deposits` out of the PQ state and `pending_validator_deposits` into it, and two more lists in PQ's `ExecutionRequests`, so a PQ directory written by 10 holds states, blocks and envelopes that no longer decode |
 
 A `Metadata` row that an older directory simply lacks needs no bump, as long as
 its absence reads as the right answer there. The `config_*` rows above, the

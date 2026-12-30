@@ -104,8 +104,6 @@ pub struct PresetSizes {
     pub bytes_per_cell: usize,
     pub kzg_commitments_inclusion_proof_depth: usize,
     pub max_signed_execution_payload_bid_size: usize,
-    /// PQ's `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`.
-    pub max_attester_slashing_signatures: usize,
 }
 
 impl PresetSizes {
@@ -120,8 +118,6 @@ impl PresetSizes {
             preset::mainnet::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH,
         max_signed_execution_payload_bid_size:
             preset::mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
-        max_attester_slashing_signatures:
-            preset::mainnet::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK as usize,
     };
 
     /// The minimal preset's values.
@@ -135,8 +131,6 @@ impl PresetSizes {
             preset::minimal::KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH,
         max_signed_execution_payload_bid_size:
             preset::minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
-        max_attester_slashing_signatures:
-            preset::minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK as usize,
     };
 
     /// The values of the preset this process runs.
@@ -184,13 +178,14 @@ impl PresetSizes {
         2 * OFFSET + 2 * indexed
     }
 
-    /// The largest PQ attester slashing the topic accepts: two offsets, then
-    /// two `IndexedAttestation`s, each two offsets and `data`, holding
-    /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` signatures between them,
-    /// each with its attester's index.
+    /// The largest PQ attester slashing the type allows: two offsets, then two
+    /// `IndexedAttestation`s, each two offsets, `data` and every committee of
+    /// the slot's indices with a signature each. On mainnet that is above
+    /// `MAX_PAYLOAD_SIZE`.
     pub fn pq_attester_slashing(&self) -> usize {
-        let empty = 2 * OFFSET + 2 * (2 * OFFSET + ATTESTATION_DATA);
-        empty + self.max_attester_slashing_signatures * (UINT64 + XMSS_SIGNATURE_SIZE)
+        let attesters = self.max_validators_per_committee * self.max_committees_per_slot;
+        let indexed = 2 * OFFSET + ATTESTATION_DATA + attesters * (UINT64 + XMSS_SIGNATURE_SIZE);
+        2 * OFFSET + 2 * indexed
     }
 
     /// `SignedContributionAndProof`: `aggregator_index`, then
@@ -322,7 +317,9 @@ fn pq_topic_bound(sizes: &PresetSizes, kind: TopicKind, config: &Config) -> Opti
     let bound = match kind {
         TopicKind::Global(topics::BEACON_BLOCK | topics::EXECUTION_PAYLOAD) => MAX_PAYLOAD_SIZE,
         TopicKind::Global(topics::PROPOSER_SLASHING) => with_xmss(PROPOSER_SLASHING_SIZE, 2),
-        TopicKind::Global(topics::ATTESTER_SLASHING) => sizes.pq_attester_slashing(),
+        TopicKind::Global(topics::ATTESTER_SLASHING) => {
+            sizes.pq_attester_slashing().min(MAX_PAYLOAD_SIZE)
+        }
         TopicKind::Global(topics::PAYLOAD_ATTESTATION_MESSAGE) => {
             with_xmss(PAYLOAD_ATTESTATION_MESSAGE_SIZE, 1)
         }
@@ -451,9 +448,9 @@ mod tests {
         );
     }
 
-    /// PQ's bounds are exactly the largest messages its rules accept: a
-    /// slashing at the signature budget, and a bid at gloas's commitment
-    /// limit with a leanXMSS signature.
+    /// PQ's bounds are exactly the largest messages its rules accept, a bid at
+    /// gloas's commitment limit with a leanXMSS signature among them. An
+    /// attester slashing's type allows more than `MAX_PAYLOAD_SIZE`.
     #[test]
     fn the_pq_bounds_are_the_largest_acceptable_encodings() {
         use ethlambda_types::beacon::containers::AttestationData;
@@ -461,22 +458,23 @@ mod tests {
 
         let config = Config::mainnet();
         let bound = |kind| gossip_payload_bound(ForkName::Pq, kind, &config);
-        let half = preset::max_attester_slashing_signatures_per_block() / 2;
+        assert_eq!(bound(topics::ATTESTER_SLASHING), Some(MAX_PAYLOAD_SIZE));
+        // One attester a side, on sizes that small.
+        let mut sizes = PresetSizes::MINIMAL;
+        (
+            sizes.max_committees_per_slot,
+            sizes.max_validators_per_committee,
+        ) = (1, 1);
         let attestation = || pq::IndexedAttestation {
-            attesting_indices: (0..half).collect::<Vec<_>>().try_into().unwrap(),
+            attesting_indices: vec![3].try_into().unwrap(),
             data: AttestationData::default(),
-            signature: vec![XmssSignature::default(); half as usize]
-                .try_into()
-                .unwrap(),
+            signature: vec![XmssSignature::default()].try_into().unwrap(),
         };
         let slashing = pq::AttesterSlashing {
             attestation_1: attestation(),
             attestation_2: attestation(),
         };
-        assert_eq!(
-            bound(topics::ATTESTER_SLASHING),
-            Some(slashing.to_ssz().len())
-        );
+        assert_eq!(sizes.pq_attester_slashing(), slashing.to_ssz().len());
 
         let message = gloas::ExecutionPayloadBid::default();
         let bls = gloas::SignedExecutionPayloadBid {

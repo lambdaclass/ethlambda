@@ -127,8 +127,7 @@ pub async fn handle_gossip_message(
 ///
 /// One rule answers here: on the `attester_slashing` topic, EIP-8560's
 /// `[IGNORE]` comes before every other condition of the topic, so while it
-/// applies ([`gossip::operations::attester_slashings_disabled`]: in gloas and
-/// heze, not from Izar on) the message is ignored, and never relayed, before
+/// applies ([`gossip::operations::attester_slashings_disabled`]) the message is ignored, and never relayed, before
 /// it is decompressed or decoded. `None` on a lean node, which has no such
 /// topic.
 fn verdict_before_reading(server: &P2PServer, kind: &str, now_ms: u64) -> Option<Outcome> {
@@ -2344,21 +2343,6 @@ mod tests {
             triage(beacon_topics::PROPOSER_SLASHING, &bls),
             Dispatch::Report(Outcome::Reject(RejectReason::Decode))
         ));
-
-        let too_many = preset::max_attester_slashing_signatures_per_block() + 1;
-        let attestation = |indices: std::ops::Range<u64>| pq::IndexedAttestation {
-            attesting_indices: indices.collect::<Vec<_>>().try_into().unwrap(),
-            data: Default::default(),
-            signature: Default::default(),
-        };
-        let slashing = pq::AttesterSlashing {
-            attestation_1: attestation(0..too_many),
-            attestation_2: attestation(0..0),
-        };
-        assert!(matches!(
-            triage(beacon_topics::ATTESTER_SLASHING, &slashing.to_ssz()),
-            Dispatch::Report(Outcome::Reject(RejectReason::TooManySignatures))
-        ));
     }
 
     #[tokio::test]
@@ -2797,10 +2781,10 @@ mod tests {
 
     /// While EIP-8560 applies at the clock, a message on the
     /// `attester_slashing` topic is ignored before its bytes are read, from its
-    /// epoch (here gloas's) through heze; before it, from Izar on, or with enforcement off,
-    /// the bytes decide. The other operation topics are unchanged.
+    /// epoch (here gloas's) on, Izar included; before it, or with enforcement
+    /// off, the bytes decide. The other operation topics are unchanged.
     #[tokio::test]
-    async fn eip_8560_ignores_the_attester_slashing_topic_in_gloas_and_heze_only() {
+    async fn eip_8560_ignores_the_attester_slashing_topic_from_its_epoch_on() {
         let config = Config::mainnet()
             .with_fork_epoch(ForkName::Fulu, 0)
             .with_fork_epoch(ForkName::Gloas, 2)
@@ -2815,7 +2799,7 @@ mod tests {
         };
         let ignored = Some(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
         let topic = beacon_topics::ATTESTER_SLASHING;
-        for (epoch, expected) in [(1, None), (2, ignored), (3, ignored), (4, None)] {
+        for (epoch, expected) in [(1, None), (2, ignored), (3, ignored), (4, ignored)] {
             let now_ms = start(epoch);
             assert_eq!(
                 verdict_before_reading(&server, topic, now_ms),

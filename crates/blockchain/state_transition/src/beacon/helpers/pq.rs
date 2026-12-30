@@ -25,7 +25,7 @@ use ethlambda_crypto::{lean_vrf, lean_xmss};
 
 use crate::beacon::config::Config;
 use crate::beacon::constants;
-use crate::beacon::containers::{BeaconState, electra, pq};
+use crate::beacon::containers::{BeaconState, pq};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::hash::hash;
 use crate::beacon::helpers::accessors::{
@@ -125,21 +125,6 @@ pub fn is_legacy_pubkey(pubkey: &BlsPubkey) -> bool {
     XmssPubkey::is_legacy_request_key(pubkey)
 }
 
-/// The 40 bytes a legacy deposit's key is made of: `parts` concatenated,
-/// their Keccak-256 digest followed by eight zero bytes
-/// (`keccak256(data) + Bytes8()`, consensus-specs #6021).
-fn legacy_digest(parts: &[&[u8]]) -> [u8; 40] {
-    use sha3::{Digest, Keccak256};
-
-    let mut hasher = Keccak256::new();
-    for part in parts {
-        hasher.update(part);
-    }
-    let mut out = [0u8; 40];
-    out[..32].copy_from_slice(&hasher.finalize());
-    out
-}
-
 /// `compute_legacy_xmss_pubkey`: the XMSS key derived from a BLS key, its
 /// first 40 bytes (consensus-specs #6111). Nobody holds a secret for it, so
 /// nothing it would sign verifies.
@@ -147,40 +132,6 @@ pub fn compute_legacy_xmss_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
     let mut key = [0u8; 40];
     key.copy_from_slice(&pubkey.0[..40]);
     XmssPubkey(key)
-}
-
-/// `compute_deposit_pubkey` (modified in Izar): the XMSS key a validator or
-/// builder deposit naming `pubkey` with `withdrawal_credentials` is for. A
-/// legacy deposit's key is bound to its credentials, so an earlier deposit
-/// with other credentials cannot take it.
-pub fn compute_deposit_pubkey(pubkey: &BlsPubkey, withdrawal_credentials: &Bytes32) -> XmssPubkey {
-    if is_legacy_pubkey(pubkey) {
-        return XmssPubkey(legacy_digest(&[
-            &pubkey.0,
-            &withdrawal_credentials.0,
-            &[constants::LEGACY_DEPOSIT_PUBKEY_DOMAIN],
-        ]));
-    }
-    XmssPubkey::from_request_tail(pubkey)
-}
-
-/// `compute_deposit_vrf_root`: the VRF root of the validator `deposit`
-/// creates. An XMSS deposit carries it in the first 40 bytes of its
-/// signature field. A legacy one's is zero (consensus-specs #6109): the
-/// validator is exited at once and never proposes, so it is never checked.
-pub fn compute_deposit_vrf_root(deposit: &electra::PendingDeposit) -> VrfRoot {
-    if is_legacy_pubkey(&deposit.pubkey) {
-        return VrfRoot::default();
-    }
-    vrf_root_of_signature_field(&deposit.signature.0)
-}
-
-/// The VRF root an XMSS deposit (or deposit request) carries in the first 40
-/// bytes of its 96-byte signature field (`VRFRoot(signature[:40])`).
-pub fn vrf_root_of_signature_field(signature: &[u8; 96]) -> VrfRoot {
-    let mut root = [0u8; constants::VRF_ROOT_SIZE];
-    root.copy_from_slice(&signature[..constants::VRF_ROOT_SIZE]);
-    VrfRoot(root)
 }
 
 // ---------------------------------------------------------------------------
@@ -645,20 +596,17 @@ pub fn compute_core_indices_and_update_churn(
     Ok(staying)
 }
 
-/// `compute_ranked_core` (consensus-specs `orbit-measurements-v1.7.3`): the
+/// `compute_ranked_core` (consensus-specs `orbit-measurements-v1.7.4`): the
 /// best [`Config::compute_core_size`] non-exiting candidates of `epoch`, with
 /// no entry budget, sorted by validator index.
-///
-/// That branch is based on v1.7.3 and returns the core in rank order. v1.7.4
-/// stores every core sorted by index (#6116), so this one is too.
 pub fn compute_ranked_core(
     state: &BeaconState,
     epoch: Epoch,
     config: &Config,
 ) -> Result<Vec<ValidatorIndex>> {
     let core_size = config.compute_core_size(epoch).ok_or(Error::SpecAssert(
-        "compute_core_size: CORE_SIZE_CYCLE_EPOCHS >= 1, CORE_SIZE <= CORE_SIZE_MAX, \
-         both multiples of SLOTS_PER_EPOCH",
+        "compute_core_size: CORE_SIZE_CYCLE_EPOCHS >= 1, CORE_SIZE_HOLD_EPOCHS >= 1, \
+         CORE_SIZE <= CORE_SIZE_MAX, both multiples of SLOTS_PER_EPOCH",
     ))?;
     let mut eligible = Vec::new();
     for index in get_attesting_candidates(state, epoch) {
@@ -670,6 +618,13 @@ pub fn compute_ranked_core(
     core.truncate(core_size as usize);
     core.sort_unstable();
     Ok(core)
+}
+
+/// Whether the core of `epoch` is ranked anew because a size of the
+/// measurements cycle starts there. Every other epoch keeps the core of the
+/// one before it, exactly, whoever has exited since.
+pub fn starts_core_size(epoch: Epoch, config: &Config) -> bool {
+    config.core_size_cycles() && epoch.is_multiple_of(config.core_size_hold_epochs.0)
 }
 
 /// An attesting set for `epoch` with `core`, and its orbit drawn from the
@@ -704,8 +659,8 @@ pub fn set_attesting_set(state: &mut BeaconState, set: pq::AttestingSet) -> Resu
 /// `initialize_attesting_sets` (`fork.md`): an empty attesting set for the
 /// epoch before the current one (if any), and the attesting sets of the
 /// current and the next epoch, whose core is the current epoch's largest
-/// non-exiting candidates with no entry budget. While the core size cycles,
-/// the next epoch ranks a core of its own instead.
+/// non-exiting candidates with no entry budget. The next epoch ranks a core of
+/// its own instead when a size of the measurements cycle starts there.
 pub fn initialize_attesting_sets(state: &mut BeaconState, config: &Config) -> Result<()> {
     let epoch = get_current_epoch(state);
     if epoch > constants::GENESIS_EPOCH {
@@ -718,7 +673,7 @@ pub fn initialize_attesting_sets(state: &mut BeaconState, config: &Config) -> Re
         )?;
     }
     let upgrade_core = compute_ranked_core(state, epoch, config)?;
-    let next_core = if config.core_size_cycles() {
+    let next_core = if starts_core_size(epoch + 1, config) {
         compute_ranked_core(state, epoch + 1, config)?
     } else {
         upgrade_core.clone()
@@ -734,52 +689,25 @@ pub fn initialize_attesting_sets(state: &mut BeaconState, config: &Config) -> Re
 // Signature budgets (EIP-8558)
 // ---------------------------------------------------------------------------
 
-/// `get_attester_slashing_signature_count`: the signatures both indexed
-/// attestations of every attester slashing in `body` carry.
-pub fn get_attester_slashing_signature_count(body: &pq::BeaconBlockBody) -> u64 {
-    body.attester_slashings
-        .iter()
-        .map(|slashing| {
-            (slashing.attestation_1.attesting_indices.len()
-                + slashing.attestation_2.attesting_indices.len()) as u64
-        })
-        .sum()
-}
-
-/// `get_attestation_signature_count`: the attestation signatures `body`
-/// carries, in its attestations and its attester slashings.
-pub fn get_attestation_signature_count(body: &pq::BeaconBlockBody) -> u64 {
-    let attestations: u64 = body
+/// `has_valid_signature_counts`: no more attestation signatures than a block
+/// can carry. Checked by block processing before any operation, and by the
+/// `beacon_block` gossip topic.
+pub fn has_valid_signature_counts(body: &pq::BeaconBlockBody) -> bool {
+    let signatures: u64 = body
         .attestations
         .iter()
         .map(|attestation| attestation.aggregation_bits.count_ones() as u64)
         .sum();
-    attestations + get_attester_slashing_signature_count(body)
-}
-
-/// `has_valid_signature_counts`: no more attestation signatures, and no more
-/// attester slashing signatures, than a block can carry. Checked by block
-/// processing before any operation, and by the `beacon_block` gossip topic.
-pub fn has_valid_signature_counts(body: &pq::BeaconBlockBody) -> bool {
-    get_attestation_signature_count(body) <= preset::max_attestation_signatures_per_block()
-        && get_attester_slashing_signature_count(body)
-            <= preset::max_attester_slashing_signatures_per_block()
+    signatures <= preset::max_attestation_signatures_per_block()
 }
 
 /// Whether each attestation of `body` has one signature for each set
-/// aggregation bit, and each attester slashing's halves one for each attesting
-/// index. [`has_valid_signature_counts`] counts attesters, not signatures, so
-/// the `beacon_block` topic asks both (consensus-specs #6076).
+/// aggregation bit. [`has_valid_signature_counts`] counts attesters, not
+/// signatures, so the `beacon_block` topic asks both (consensus-specs #6076).
 pub fn has_one_signature_per_attester(body: &pq::BeaconBlockBody) -> bool {
-    let one_each =
-        |half: &pq::IndexedAttestation| half.signature.len() == half.attesting_indices.len();
     body.attestations
         .iter()
         .all(|attestation| attestation.signature.len() == attestation.aggregation_bits.count_ones())
-        && body
-            .attester_slashings
-            .iter()
-            .all(|slashing| one_each(&slashing.attestation_1) && one_each(&slashing.attestation_2))
 }
 
 /// The validators `attestation` names, from its bits and committees.
@@ -931,27 +859,11 @@ mod tests {
         BlsPubkey(core::array::from_fn(|i| 0x80 + i as u8))
     }
 
-    /// A Keccak-256 digest computed outside this crate (`openssl dgst
-    /// -keccak-256`), followed by the eight zero bytes the derivation appends.
-    fn expected(digest_hex: &str) -> [u8; 40] {
-        let mut out = [0u8; 40];
-        out[..32].copy_from_slice(&hex::decode(digest_hex).unwrap());
-        out
-    }
-
     /// A legacy validator's key is its BLS key's first 40 bytes
-    /// (consensus-specs #6111). A legacy deposit's is `keccak256(pubkey +
-    /// credentials + 0x02) + Bytes8()` (#6021).
+    /// (consensus-specs #6111).
     #[test]
     fn legacy_keys_are_derived_from_the_bls_key() {
         let pubkey = bls_key();
         assert_eq!(compute_legacy_xmss_pubkey(&pubkey).0, pubkey.0[..40]);
-        let mut credentials = Bytes32::ZERO;
-        credentials.0[0] = 0x01;
-        credentials.0[12..].fill(0x42);
-        assert_eq!(
-            compute_deposit_pubkey(&pubkey, &credentials).0,
-            expected("53da384e2ee64599e2c93a7a96daab980faa319b94616806b168a21c34304098"),
-        );
     }
 }

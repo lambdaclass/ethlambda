@@ -62,12 +62,11 @@ pub const MAX_TRACKED_PROPOSAL_ATTEMPTS: usize = 256;
 /// configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignatureLimits {
-    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`: ordinary attestation and
-    /// attester-slashing signatures together.
+    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`.
     pub total: u64,
     /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK`.
     pub orbit: u64,
-    /// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`.
+    /// The attester slashings' own signature budget, 0 when they have none.
     pub attester_slashing: u64,
     /// The size of one XMSS signature, in bytes.
     pub xmss_signature_bytes: u64,

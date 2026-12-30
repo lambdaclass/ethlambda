@@ -465,9 +465,8 @@ before it waits for its parent) is `not_reached` / `early_gate`.
 **Packing counts what the packer assessed.** A vote the orbit cap passes over
 before its signature is looked at is not counted eligible, and the count's scope
 is then `examined`. A packer that fails before counting reports `not_reached`,
-not zero, for the votes; the attester slashings' signatures and the ordinary
-limit they leave are fixed before any vote is ranked, and stay in the block a
-failed ranking falls back to, so they are reported all the same. `selection_cut` is the instant the vote
+not zero, for the votes. The attester slashings' signatures are counted from
+the block; they have no limit of their own (0 in the configuration record). `selection_cut` is the instant the vote
 pool is copied, under its lock, after the slashing pool: nothing either pool
 takes later reaches the block. A construction reads its pools once, so a bid
 that falls back to the local build packs the same copy.

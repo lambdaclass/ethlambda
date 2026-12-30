@@ -233,9 +233,9 @@ fn a_block_with_too_many_signatures_is_rejected() {
     assert_ne!(with_signatures(limit), too_many);
 }
 
-/// Each attestation carries one signature for each set aggregation bit, and
-/// each half of an attester slashing one for each index (consensus-specs
-/// #6076): one short or one extra is rejected, whatever the parent.
+/// Each attestation carries one signature for each set aggregation bit
+/// (consensus-specs #6076): one short or one extra is rejected, whatever the
+/// parent.
 #[test]
 fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
     let scene = scene();
@@ -247,7 +247,7 @@ fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
         &Contents::default(),
         &scene.config,
     );
-    let judge = |attestation: usize, halves: [usize; 2]| {
+    let judge = |attestation: usize| {
         let signatures = |count: usize| -> pq::XmssSignatures {
             vec![XmssSignature::default(); count].try_into().unwrap()
         };
@@ -255,11 +255,6 @@ fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
         for bit in [0, 2] {
             aggregation_bits.set(bit, true).unwrap();
         }
-        let half = |count| pq::IndexedAttestation {
-            attesting_indices: vec![1, 2].try_into().unwrap(),
-            data: scene.data(),
-            signature: signatures(count),
-        };
         let mut block = pq_block(&next);
         block.message.parent_root = Root::repeat_byte(0xee);
         block.message.body.attestations = vec![pq::Attestation {
@@ -267,12 +262,6 @@ fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
             data: scene.data(),
             signature: signatures(attestation),
             committee_bits: Default::default(),
-        }]
-        .try_into()
-        .unwrap();
-        block.message.body.attester_slashings = vec![pq::AttesterSlashing {
-            attestation_1: half(halves[0]),
-            attestation_2: half(halves[1]),
         }]
         .try_into()
         .unwrap();
@@ -284,20 +273,9 @@ fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
         )
     };
     let wrong = Outcome::Reject(RejectReason::WrongSignatureCount);
-    assert_ne!(judge(2, [2, 2]), wrong);
-    for (attestation, halves) in [
-        (1, [2, 2]),
-        (3, [2, 2]),
-        (2, [1, 2]),
-        (2, [3, 2]),
-        (2, [2, 1]),
-        (2, [2, 3]),
-    ] {
-        assert_eq!(
-            judge(attestation, halves),
-            wrong,
-            "{attestation} {halves:?}"
-        );
+    assert_ne!(judge(2), wrong);
+    for signatures in [1, 3] {
+        assert_eq!(judge(signatures), wrong, "{signatures}");
     }
 }
 
@@ -771,28 +749,6 @@ fn attester_slashings_are_judged_signature_by_signature() {
         Outcome::Ignore(IgnoreReason::AlreadySeen),
         "an empty intersection has no unseen index"
     );
-}
-
-#[test]
-fn an_attester_slashing_no_block_could_carry_is_rejected() {
-    let scene = scene();
-    let limit = preset::max_attester_slashing_signatures_per_block();
-    let of_size = |total: u64| {
-        let half = total / 2;
-        let unsigned = |count: u64| pq::IndexedAttestation {
-            attesting_indices: (0..count).collect::<Vec<_>>().try_into().unwrap(),
-            data: scene.data(),
-            signature: Default::default(),
-        };
-        let slashing = pq::AttesterSlashing {
-            attestation_1: unsigned(half),
-            attestation_2: unsigned(total - half),
-        };
-        scene.judge(&BeaconOperation::PqAttesterSlashing(Box::new(slashing)))
-    };
-    let too_many = Outcome::Reject(RejectReason::TooManySignatures);
-    assert_eq!(of_size(limit + 1), too_many);
-    assert_ne!(of_size(limit), too_many);
 }
 
 #[test]

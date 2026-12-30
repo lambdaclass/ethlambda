@@ -512,6 +512,12 @@ pub fn get_execution_requests_list(requests: &heze::ExecutionRequests) -> Vec<Ve
         ),
     ];
 
+    encode_requests(typed)
+}
+
+/// The EIP-7685 elements of `typed`, each a request type, whether its list is
+/// empty and the list's encoding: an empty list contributes none.
+pub(crate) fn encode_requests<const N: usize>(typed: [(u8, bool, Vec<u8>); N]) -> Vec<Vec<u8>> {
     typed
         .into_iter()
         .filter(|(_, is_empty, _)| !is_empty)
@@ -1461,7 +1467,10 @@ mod tests {
                 state.sync_committees().unwrap().1.hash_tree_root(),
             ),
             ("latest_block_hash", *family.latest_block_hash),
-            ("pending_deposits", family.pending_deposits.hash_tree_root()),
+            (
+                "pending_deposits",
+                family.pending_deposits.unwrap().hash_tree_root(),
+            ),
             (
                 "pending_partial_withdrawals",
                 family.pending_partial_withdrawals.hash_tree_root(),

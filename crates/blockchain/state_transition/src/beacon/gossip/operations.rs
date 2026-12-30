@@ -52,7 +52,6 @@ use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::helpers::predicates::{
     is_active_validator, is_slashable_attestation_data, is_slashable_validator,
 };
-use crate::beacon::preset;
 use crate::beacon::primitives::{HashTreeRoot as _, ValidatorIndex};
 
 /// How many threads check attester slashings' signatures.
@@ -167,12 +166,6 @@ fn pq_slashed_indices(slashing: &pq::AttesterSlashing) -> Vec<ValidatorIndex> {
         .collect()
 }
 
-/// The signatures a PQ attester slashing carries, one per attesting index.
-fn slashing_signatures(slashing: &pq::AttesterSlashing) -> u64 {
-    (slashing.attestation_1.attesting_indices.len()
-        + slashing.attestation_2.attesting_indices.len()) as u64
-}
-
 impl SeenOperations {
     /// The validator indices `operation` would be the first valid one for:
     /// the validator an exit, proposer slashing or BLS change names, unless
@@ -279,21 +272,14 @@ impl SeenOperations {
 
 /// Whether EIP-8560 ignores an attester slashing that arrives on its own
 /// (gossip or the Beacon API) at `now_ms`: enforcement is on and the clock is
-/// at or past `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar ([`Store::eip_8560_applies`]).
+/// at or past `ATTESTER_SLASHINGS_DISABLED_EPOCH` ([`Store::eip_8560_applies`]).
 ///
-/// The specification's two rules, one per end of the window: fulu's
-/// `validate_attester_slashing_gossip` ignores once `is_future_epoch(store,
-/// ATTESTER_SLASHINGS_DISABLED_EPOCH, current_time_ms)` is false, and Izar's ignores until
-/// `is_future_epoch(store, IZAR_FORK_EPOCH, current_time_ms)` is. Both read
-/// the clock with the gossip disparity allowance added, so the window opens
-/// and closes `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before each epoch's first slot.
-/// Before genesis no epoch has been reached, so nothing is ignored.
-///
-/// The clock decides, not the topic's digest: a slashing on a topic of the
-/// fork before, still held around a boundary, is judged like one on the
-/// current topic. That departs from the specification only for a heze-digest
-/// slashing after Izar has begun, which heze's own rule still ignores; a PQ
-/// head ignores its BLS shape anyway (see [`stateful_checks`]).
+/// Fulu's `validate_attester_slashing_gossip`, which no later fork modifies,
+/// ignores once `is_future_epoch(store, ATTESTER_SLASHINGS_DISABLED_EPOCH,
+/// current_time_ms)` is false. That reads the clock with the gossip disparity
+/// allowance added, so the rule starts `MAXIMUM_GOSSIP_CLOCK_DISPARITY` before
+/// the epoch's first slot. Before genesis no epoch has been reached, so
+/// nothing is ignored.
 ///
 /// The one reading of the clock for this rule: the topic's gossip checks
 /// ([`cheap_checks`]), the p2p actor (ahead of decompressing a message on the
@@ -351,8 +337,7 @@ pub fn cheap_checks(
         }
         BeaconOperation::AttesterSlashing(slashing) => {
             // [IGNORE] (EIP-8560) Attester slashings are enabled: the clock is
-            // before `ATTESTER_SLASHINGS_DISABLED_EPOCH` or has reached `IZAR_FORK_EPOCH`, or
-            // enforcement is off. First, ahead of every other rule of the
+            // before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or enforcement is off. First, ahead of every other rule of the
             // topic.
             if attester_slashings_disabled(store, now_ms) {
                 return Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
@@ -396,18 +381,9 @@ pub fn cheap_checks(
             }
         }
         BeaconOperation::PqAttesterSlashing(slashing) => {
-            // [Modified in Izar:EIP8560]
-            // [IGNORE] The clock has reached `IZAR_FORK_EPOCH`, where attester
-            // slashings are enabled again. The topic is joined an epoch early.
+            // [IGNORE] (EIP-8560) As above: Izar keeps them disabled.
             if attester_slashings_disabled(store, now_ms) {
                 return Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled));
-            }
-            // [New in PQ:EIP8558]
-            // [REJECT] The slashing carries no more signatures than a block
-            // can.
-            if slashing_signatures(slashing) > preset::max_attester_slashing_signatures_per_block()
-            {
-                return Err(Outcome::Reject(RejectReason::TooManySignatures));
             }
             // [IGNORE] At least one overlapping index is unseen.
             if !seen.is_new(operation) {
@@ -1103,13 +1079,12 @@ mod tests {
         );
     }
 
-    /// EIP-8560's window over a whole schedule: closed in fulu, open through
-    /// gloas and heze, closed again from Izar on, each end the gossip clock
-    /// disparity allowance ahead of its fork's first slot. Both of the pool's
-    /// slashing shapes are ignored inside it and reach the topic's own rules
-    /// outside it.
+    /// EIP-8560 over a whole schedule: off in fulu, and on from its epoch
+    /// through gloas, heze and Izar, starting the gossip clock disparity
+    /// allowance ahead of that epoch's first slot. Both of the pool's slashing
+    /// shapes are ignored inside it and reach the topic's own rules before it.
     #[test]
-    fn eip_8560_ignores_attester_slashings_through_heze_and_not_from_izar() {
+    fn eip_8560_ignores_attester_slashings_from_its_epoch_through_izar() {
         let config = crate::beacon::config::Config::mainnet()
             .with_fork_epoch(ForkName::Fulu, 0)
             .with_fork_epoch(ForkName::Gloas, 2)
@@ -1137,9 +1112,8 @@ mod tests {
             (start(2) - DISPARITY, true, "gloas's start"),
             (start(3), true, "heze's start"),
             (start(4), true, "heze's last epoch"),
-            (start(5) - DISPARITY - 1, true, "heze's end"),
-            (start(5) - DISPARITY, false, "Izar's start"),
-            (start(6), false, "Izar"),
+            (start(5) - DISPARITY, true, "Izar's start"),
+            (start(6), true, "Izar"),
         ] {
             assert_eq!(
                 attester_slashings_disabled(&store, now_ms),

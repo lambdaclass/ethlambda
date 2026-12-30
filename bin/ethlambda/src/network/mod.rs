@@ -208,15 +208,16 @@ pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AttestingSetSizesError {
     #[error(
-        "CORE_SIZE {core_size}, CORE_SIZE_MAX {core_size_max} and CORE_SIZE_CYCLE_EPOCHS \
-         {cycle_epochs} describe no core size cycle: the cycle needs at least one epoch, and a \
-         cycle of several needs both sizes to be multiples of SLOTS_PER_EPOCH, the maximum no \
+        "CORE_SIZE {core_size}, CORE_SIZE_MAX {core_size_max}, CORE_SIZE_CYCLE_EPOCHS \
+         {cycle_epochs} and CORE_SIZE_HOLD_EPOCHS {hold_epochs} describe no core size cycle: \
+         the cycle and the hold need to be at least one, and a cycle of several needs both sizes to be multiples of SLOTS_PER_EPOCH, the maximum no \
          smaller than CORE_SIZE"
     )]
     Cycle {
         core_size: u64,
         core_size_max: u64,
         cycle_epochs: u64,
+        hold_epochs: u64,
     },
     #[error(
         "a core of {core} validators and an orbit of {orbit} do not fit in this build's \
@@ -237,6 +238,7 @@ pub(crate) fn check_attesting_set_sizes(config: &Config) -> Result<(), Attesting
             core_size: config.core_size.0,
             core_size_max: config.core_size_max.0,
             cycle_epochs: config.core_size_cycle_epochs.0,
+            hold_epochs: config.core_size_hold_epochs.0,
         });
     }
     let (core, orbit) = (config.peak_core_size(), config.orbit_size.0);

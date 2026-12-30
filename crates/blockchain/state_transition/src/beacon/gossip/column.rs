@@ -549,9 +549,9 @@ impl<'a> ChainPrechecks<'a> {
             )));
         }
         // [IGNORE] From a slot greater than the latest finalized slot, unless
-        // it is a column of the finalized block itself. Not a gloas rule:
-        // gloas has no finalized bound on sidecars, and this one stays only to
-        // bound what a parked row can name. The finalized block is exempt
+        // it is a column of the finalized block itself. The gossip rule has
+        // no exemption and runs ahead of this ([`cheap_checks_gloas`]); here
+        // the finalized block is exempt
         // because its envelope can still be waiting on these columns: a
         // checkpoint-synced anchor is the finalized block, and no child
         // building on its payload imports until its sampled columns arrive.
@@ -1064,6 +1064,12 @@ pub fn cheap_checks_gloas(
     // [IGNORE] The sidecar is not from a future slot.
     if is_future_slot(&config, sidecar.slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
+    }
+    // [IGNORE] The sidecar is from a slot greater than the latest finalized
+    // slot (consensus-specs #6122). Gossip only: [`chain_checks_gloas`] lets
+    // the finalized block's own columns through when they were asked for.
+    if sidecar.slot <= finalized_start_slot(store) {
+        return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     // [IGNORE] Already stored, fetched over req/resp before gossip delivered
     // it. Not a rule of the specification: it saves the KZG batch.
@@ -2642,6 +2648,24 @@ mod tests {
             validate_gloas(&block_columns(), &store, &gloas_sidecar(5, 0), 0, now),
             Outcome::Ignore(IgnoreReason::FutureSlot)
         );
+    }
+
+    /// The finalized slot itself is refused, whatever block the sidecar names.
+    #[test]
+    fn a_gloas_sidecar_no_later_than_the_finalized_slot_is_ignored() {
+        let store = store(32);
+        let finalized_root = store.beacon_finalized_checkpoint().root;
+        let judge = |slot| {
+            let mut sidecar = gloas_sidecar(slot, 0);
+            sidecar.beacon_block_root = finalized_root;
+            let now = slot_start_ms(&store, 40);
+            validate_gloas(&block_columns(), &store, &sidecar, 0, now)
+        };
+        for slot in [31, 32] {
+            let ignored = Outcome::Ignore(IgnoreReason::Finalized);
+            assert_eq!(judge(slot), ignored, "{slot}");
+        }
+        assert_eq!(judge(33), Outcome::Queue(QueueReason::BlockUnknown));
     }
 
     #[test]

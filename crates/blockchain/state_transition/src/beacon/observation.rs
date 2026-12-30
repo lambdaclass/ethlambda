@@ -215,12 +215,10 @@ pub struct Eligibility {
     pub complete: bool,
 }
 
-/// What packing one PQ block's votes did, the attester slashings that share
-/// their budget included, in the packer's own counting.
+/// What packing one PQ block's votes did, in the packer's own counting.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PackingObservation {
-    /// Around the choice of the attester slashings and the attestation
-    /// packer, or the packer alone when nothing started it earlier.
+    /// Around the attestation packer.
     pub started: Option<Reading>,
     pub finished: Option<Reading>,
     /// The packer returned a result.
@@ -230,12 +228,7 @@ pub struct PackingObservation {
     /// Ordinary signatures selected, by target-epoch role.
     pub selected_core: u64,
     pub selected_orbit: u64,
-    /// Signatures of both indexed sides of the attester slashings the block
-    /// carries, counted before any vote is ranked. `None`: nothing was
-    /// packed.
-    pub attester_slashing_signatures: Option<u64>,
-    /// The ordinary signature budget the packer applied, fixed with the
-    /// slashings. `None`: nothing was packed.
+    /// The signature budget the packer applied. `None`: nothing was packed.
     pub ordinary_limit: Option<u64>,
 }
 

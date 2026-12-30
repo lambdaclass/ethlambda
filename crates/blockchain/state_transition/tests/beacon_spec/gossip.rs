@@ -1099,6 +1099,7 @@ pub fn trials() -> Vec<Trial> {
             // A fork the handler's rules do not cover is ignored rather than
             // run; see [`validated_forks`].
             let ignored = !case.in_scope()
+                || (case.fork == ForkName::Pq && super::izar_cases_are_stale())
                 || !validated_forks(handler).contains(&case.fork)
                 || SKIPPED.iter().any(|(name, _)| *name == case.name);
             trials.push(super::case_trial("gossip", case, run_case).with_ignored_flag(ignored));

@@ -536,7 +536,7 @@ pub fn build_revealed(
     payload.block_hash = compute_execution_block_hash(
         &payload,
         draft.latest_block_header().parent_root,
-        &stf::heze::get_execution_requests_list(requests),
+        &stf::pq::get_execution_requests_list(requests),
     );
     let (block, pre, post) = on(Some(payload.block_hash));
     let proposer = block.proposer_index;
@@ -1010,13 +1010,11 @@ mod tests {
     fn orb_devnet_1s_genesis_seats_its_core_and_draws_an_orbit_each_epoch() {
         use std::collections::BTreeSet;
 
-        use crate::beacon::helpers::{izar::deposit_sweep_threshold, pq as pq_helpers};
+        use crate::beacon::helpers::pq as pq_helpers;
         use crate::beacon::primitives::ExecutionAddress;
 
         const ETH: Gwei = 1_000_000_000;
-        let defaults = Config::mainnet();
-        let config = config(defaults.core_size.0, defaults.orbit_size.0);
-        assert_eq!((config.core_size.0, config.orbit_size.0), (7_168, 1_024));
+        let config = config(7_168, 1_024);
 
         // The tiers interleave, so no rule passes by reading them off the
         // index order.
@@ -1025,17 +1023,9 @@ mod tests {
             3..6 => 2_048 * ETH,
             small => (32 + (index / 16 * 10 + small - 6) % 69) * ETH,
         };
-        // `0x02` credentials, one medium validator in three naming a sweep
-        // threshold of 2,048 ETH and the rest none.
-        let credentials = |index: u64| {
-            let mut credentials = Bytes32::ZERO;
-            credentials.0[0] = constants::COMPOUNDING_WITHDRAWAL_PREFIX;
-            if index % 16 == 3 {
-                credentials.0[1..3].copy_from_slice(&2_048u16.to_le_bytes());
-            }
-            credentials.0[12..].fill(0x42);
-            credentials
-        };
+        // One medium validator in three has a sweep threshold of 2,048 ETH and
+        // the rest the maximum.
+        let threshold = |index: u64| if index % 16 == 3 { 2_048 } else { 8_192 } * ETH;
         let keys: Vec<(XmssPubkey, VrfRoot)> = (0..16_000u64)
             .map(|index| {
                 let mut key = [0; 40];
@@ -1047,20 +1037,15 @@ mod tests {
         for index in 0..keys.len() as ValidatorIndex {
             let balance = effective_balance(index);
             *state.balance_mut(index).unwrap() = balance;
-            let credentials = credentials(index);
             let validator = state.pq_validator_mut(index).unwrap();
             let mut record = pq::ValidatorRecord::from(&*validator);
-            record.execution_address = ExecutionAddress::from_slice(&credentials.0[12..]);
-            record.max_effective_balance = deposit_sweep_threshold(&credentials);
+            record.execution_address = ExecutionAddress::repeat_byte(0x42);
+            record.max_effective_balance = threshold(index);
             record.effective_balance = balance;
             *validator = record.into();
         }
         crate::beacon::upgrade::initialize_pq_genesis(&mut state, &config).unwrap();
         state.apply_pending_mutations();
-        for (index, threshold) in [(0, 8_192), (3, 2_048), (4, 8_192), (6, 8_192)] {
-            let validator = state.pq_validator(index).unwrap();
-            assert_eq!(validator.max_effective_balance(), threshold * ETH);
-        }
         let address = ExecutionAddress::repeat_byte(0x42);
         let mut validators = state.iter_pq_validators().unwrap();
         assert!(validators.all(|validator| validator.execution_address() == address));
@@ -1107,6 +1092,53 @@ mod tests {
         }
         assert_ne!(sets[0].orbit, sets[1].orbit);
         assert_ne!(sets[1].orbit, sets[2].orbit);
+    }
+
+    /// The measurements cycle grows and wraps the core with a fixed orbit, and
+    /// keeps one core through each hold even when its members' rank changes
+    /// (consensus-specs `orbit-measurements-v1.7.4`, `test_core_size_cycle`).
+    #[test]
+    fn the_core_size_cycle_ranks_a_core_at_each_size_and_holds_it() {
+        use crate::beacon::config::{CoreSizeCycleEpochs, CoreSizeHoldEpochs, CoreSizeMax};
+        use crate::beacon::helpers::pq as pq_helpers;
+
+        let spe = preset::slots_per_epoch();
+        let mut config = config(spe, spe);
+        config.core_size_max = CoreSizeMax(5 * spe);
+        config.core_size_cycle_epochs = CoreSizeCycleEpochs(4);
+        config.core_size_hold_epochs = CoreSizeHoldEpochs(2);
+        let keys: Vec<(XmssPubkey, VrfRoot)> = (0..8 * spe)
+            .map(|index| {
+                let mut key = [0; 40];
+                key[..8].copy_from_slice(&index.to_le_bytes());
+                (XmssPubkey(key), VrfRoot(key))
+            })
+            .collect();
+        let mut state = genesis_with_keys(&keys, &config, &[]).post;
+        let mut cores: Vec<Vec<ValidatorIndex>> = Vec::new();
+        for epoch in 0..10 {
+            if epoch > 0 {
+                state = advance_to_slot(&state, epoch * spe, &config).unwrap();
+            }
+            let set = pq_helpers::get_attesting_set(&state, epoch).unwrap();
+            let core = set.core.to_vec();
+            assert!(core.is_sorted_by(|a, b| a < b), "epoch {epoch}");
+            assert_eq!(set.orbit.len() as u64, spe, "epoch {epoch}");
+            assert!(set.orbit.iter().all(|index| !core.contains(index)));
+            cores.push(core);
+        }
+        let sizes: Vec<u64> = cores.iter().map(|core| core.len() as u64 / spe).collect();
+        assert_eq!(sizes, [1, 1, 2, 2, 3, 3, 5, 5, 1, 1]);
+        for hold in cores.chunks(2) {
+            assert_eq!(hold[0], hold[1]);
+        }
+        // Balances tie, so a new size is another draw, not a longer one.
+        assert_ne!(cores[0], cores[8]);
+        // No entry budget is spent or saved up.
+        assert_eq!(
+            pq_helpers::pq_state(&state, "").unwrap().core_entry_balance,
+            0
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1530,23 +1562,10 @@ mod tests {
             .collect()
     }
 
-    /// An attester slashing that spends `signatures` of a block's budget.
-    fn spending(signatures: u64) -> pq::AttesterSlashing {
-        let attestation = |count: u64| pq::IndexedAttestation {
-            attesting_indices: (0..count).collect::<Vec<_>>().try_into().unwrap(),
-            data: Default::default(),
-            signature: Default::default(),
-        };
-        pq::AttesterSlashing {
-            attestation_1: attestation(signatures),
-            attestation_2: attestation(0),
-        }
-    }
-
     /// Single votes are packed one at a time, best first: what they make up
     /// is valid in a block, within every budget, the previous slot's data
-    /// first. When the block's slashings leave fewer signatures than a data
-    /// has votes, the data is cut to what is left rather than dropped.
+    /// first. When the budget left is less than a data has votes, the data is cut
+    /// to what is left rather than dropped.
     #[test]
     fn single_votes_are_packed_within_the_budgets_and_cut_to_them() {
         let pool = pool();
@@ -1554,18 +1573,12 @@ mod tests {
         let slot = head.post.slot() + 1;
         let state = advance_to_slot(&head.post, slot, &pool.config).unwrap();
         let votes = pooled(&pool);
-        let pack = |votes: &[Arc<VerifiedVote>], slashings: &[pq::AttesterSlashing]| {
-            compute_block_attestations(
-                &state,
-                votes,
-                slashings,
-                head.post.slot(),
-                &CommitteeCache::default(),
-            )
-            .expect("the votes pack")
+        let pack = |votes: &[Arc<VerifiedVote>]| {
+            compute_block_attestations(&state, votes, head.post.slot(), &CommitteeCache::default())
+                .expect("the votes pack")
         };
 
-        let packed = pack(&votes, &[]);
+        let packed = pack(&votes);
         assert!(packed.len() <= preset::MAX_ATTESTATIONS_IZAR);
         assert!(signatures(&packed) <= preset::max_attestation_signatures_per_block());
         assert_eq!(packed[0].data.slot, slot - 1, "the previous slot's first");
@@ -1576,19 +1589,28 @@ mod tests {
         let (_, _, post) = unsigned_block(&head.post, slot, &pool.signers, &contents, &pool.config);
         let post = post.expect("the block is valid");
 
-        // All but one signature of the budget spent elsewhere.
-        assert!(packed[0].signature.len() > 1);
-        let budget = preset::max_attestation_signatures_per_block();
-        let cut = pack(&votes, &[spending(budget - 1)]);
-        assert_eq!(signatures(&cut), 1);
-        assert_eq!(cut[0].data, packed[0].data);
-        assert!(pack(&votes, &[spending(budget)]).is_empty());
+        // The orbit's budget is less than its votes on one data: cut to it.
+        let orbit = |attestations: &[pq::Attestation]| {
+            let body = pq::BeaconBlockBody {
+                attestations: attestations.to_vec().try_into().unwrap(),
+                ..pq::BeaconBlockBody::empty()
+            };
+            crate::beacon::helpers::pq::get_orbit_attestation_signature_count(
+                &state,
+                &body,
+                &CommitteeCache::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            orbit(&packed),
+            preset::max_orbit_attestation_signatures_per_block()
+        );
 
         // A vote a block already included earns nothing more.
         let next = advance_to_slot(&post, slot + 1, &pool.config).unwrap();
         let again =
-            compute_block_attestations(&next, &votes, &[], slot, &CommitteeCache::default())
-                .unwrap();
+            compute_block_attestations(&next, &votes, slot, &CommitteeCache::default()).unwrap();
         let included: Vec<Root> = packed
             .iter()
             .map(|attestation| attestation.data.hash_tree_root())
@@ -1601,11 +1623,9 @@ mod tests {
 
     /// An observed packer call decides exactly what an unobserved one does,
     /// and reports its own counting: selected signatures by role, the
-    /// candidates it assessed, the slashings' signatures and the budget left,
-    /// and whether a cap left candidates unassessed. One whose ranking fails
-    /// counted no vote and reports none, not zeros, but still reports the
-    /// slashings' signatures and the budget they leave, which were fixed
-    /// before it and stay in the block.
+    /// candidates it assessed, the budget, and whether a cap left candidates
+    /// unassessed. One whose ranking fails counted no vote and reports none,
+    /// not zeros.
     #[test]
     fn an_observed_packer_packs_the_same_and_reports_its_counts() {
         use crate::beacon::observation::PackingObservation;
@@ -1616,12 +1636,11 @@ mod tests {
         let slot = head.post.slot() + 1;
         let state = advance_to_slot(&head.post, slot, &pool.config).unwrap();
         let votes = pooled(&pool);
-        let pack = |slashings: &[pq::AttesterSlashing]| {
+        let pack = || {
             let mut observed = PackingObservation::default();
             let packed = compute_block_attestations_observed(
                 &state,
                 &votes,
-                slashings,
                 head.post.slot(),
                 &CommitteeCache::default(),
                 Some(&mut observed),
@@ -1630,7 +1649,6 @@ mod tests {
             let unobserved = compute_block_attestations(
                 &state,
                 &votes,
-                slashings,
                 head.post.slot(),
                 &CommitteeCache::default(),
             )
@@ -1640,7 +1658,7 @@ mod tests {
         };
 
         let budget = preset::max_attestation_signatures_per_block();
-        let (packed, observed) = pack(&[]);
+        let (packed, observed) = pack();
         assert!(observed.completed);
         assert!(observed.started.is_some() && observed.finished.is_some());
         assert!(observed.started.unwrap().1 <= observed.finished.unwrap().1);
@@ -1648,7 +1666,6 @@ mod tests {
             observed.selected_core + observed.selected_orbit,
             signatures(&packed)
         );
-        assert_eq!(observed.attester_slashing_signatures, Some(0));
         assert_eq!(observed.ordinary_limit, Some(budget));
         // The orbit's votes exceed what a block carries. Those past the cap
         // are passed over before their signature is looked at, so they are
@@ -1680,7 +1697,6 @@ mod tests {
             let packed = compute_block_attestations_observed(
                 &state,
                 votes,
-                &[],
                 head.post.slot(),
                 &CommitteeCache::default(),
                 Some(&mut observed),
@@ -1694,14 +1710,6 @@ mod tests {
         // One the group cap left out, as on mainnet's preset, counts too.
         assert!(eligible.core >= observed.selected_core);
 
-        // One signature left: the ranking is cut short after it.
-        let (cut, observed) = pack(&[spending(budget - 1)]);
-        assert_eq!(signatures(&cut), 1);
-        assert_eq!(observed.selected_core + observed.selected_orbit, 1);
-        assert_eq!(observed.attester_slashing_signatures, Some(budget - 1));
-        assert_eq!(observed.ordinary_limit, Some(1));
-        assert!(!observed.eligible.unwrap().complete);
-
         // A vote of a validator the registry does not hold fails the ranking.
         let mut unknown = (*votes[0]).clone();
         unknown.attestation.attester_index = u64::MAX;
@@ -1711,31 +1719,13 @@ mod tests {
         assert!(!observed.completed);
         assert!(observed.started.is_some() && observed.finished.is_some());
         assert_eq!(observed.eligible, None);
-        assert_eq!(observed.attester_slashing_signatures, Some(0));
         assert_eq!(observed.ordinary_limit, Some(budget));
-        // With slashings chosen ahead of it, their signatures are reported.
-        let mut observed = PackingObservation::default();
-        let packed = compute_block_attestations_observed(
-            &state,
-            &unknown,
-            &[spending(budget - 1)],
-            head.post.slot(),
-            &CommitteeCache::default(),
-            Some(&mut observed),
-        );
-        assert!(packed.is_err());
-        assert!(!observed.completed);
-        assert_eq!(observed.eligible, None);
-        assert_eq!(observed.attester_slashing_signatures, Some(budget - 1));
-        assert_eq!(observed.ordinary_limit, Some(1));
-
         // Packing a caller started earlier keeps that start.
         let mut started = PackingObservation::default();
         let at = started.start();
         compute_block_attestations_observed(
             &state,
             &votes,
-            &[],
             head.post.slot(),
             &CommitteeCache::default(),
             Some(&mut started),
@@ -1762,7 +1752,6 @@ mod tests {
         let packed = compute_block_attestations(
             &state,
             &pooled(&pool),
-            &[],
             head.post.slot(),
             &CommitteeCache::default(),
         )
@@ -1912,7 +1901,6 @@ mod tests {
             compute_block_attestations(
                 &state,
                 &[Arc::new(vote)],
-                &[],
                 head.post.slot(),
                 &CommitteeCache::default(),
             )
@@ -1926,11 +1914,11 @@ mod tests {
         assert!(pack(elsewhere).is_empty());
     }
 
-    /// A pooled slashing is included for the validators both attestations
-    /// name and no other, split where a block's budget needs it, and not at
-    /// all once it would slash nobody.
+    /// A pooled slashing is included as it came, at most
+    /// `MAX_ATTESTER_SLASHINGS_ELECTRA` a block, and not at all once it would
+    /// slash nobody.
     #[test]
-    fn pooled_slashings_are_cut_to_the_shared_indices() {
+    fn a_pooled_slashing_is_included_while_it_slashes_somebody() {
         let pool = pool();
         let head = pool.head();
         let slot = head.post.slot() + 1;
@@ -1955,17 +1943,15 @@ mod tests {
         let (proposers, attesters) = pack_pq_slashings(
             &state,
             Vec::new(),
-            vec![slashing.clone(), slashing],
+            vec![slashing.clone(), slashing.clone()],
             &pool.config,
         );
         assert!(proposers.is_empty());
-        assert_eq!(attesters.len(), 1, "the second copy slashes nobody");
-        for attestation in [&attesters[0].attestation_1, &attesters[0].attestation_2] {
-            let indices: Vec<ValidatorIndex> =
-                attestation.attesting_indices.iter().copied().collect();
-            assert_eq!(indices, [2, 3]);
-            assert_eq!(attestation.signature.len(), 2);
-        }
+        assert_eq!(
+            attesters,
+            std::slice::from_ref(&slashing),
+            "the second copy slashes nobody"
+        );
         let contents = Contents {
             attester_slashings: attesters,
             ..Default::default()
@@ -1982,6 +1968,8 @@ mod tests {
                 .iter()
                 .all(|&index| !post.validator(index).unwrap().slashed)
         );
+        let (_, attesters) = pack_pq_slashings(&post, Vec::new(), vec![slashing], &pool.config);
+        assert!(attesters.is_empty());
     }
 
     /// The producer packs a pool of more votes than a block can carry within
@@ -2000,8 +1988,7 @@ mod tests {
             .chain(&pool.all_votes)
             .cloned()
             .collect();
-        let packed =
-            pack_pq_attestations(&state, candidates.clone(), 0, &CommitteeCache::default());
+        let packed = pack_pq_attestations(&state, candidates.clone(), &CommitteeCache::default());
         assert!(!packed.is_empty() && packed.len() <= preset::MAX_ATTESTATIONS_IZAR);
         assert!(signatures(&packed) <= preset::max_attestation_signatures_per_block());
         let orbit: u64 = packed

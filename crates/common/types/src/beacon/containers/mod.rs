@@ -670,11 +670,12 @@ tree_fields!(
     heze::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings, inactivity_scores,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
-// PQ's registry is a progressive tree of its own records; its attesting sets
-// are flat and buffer nothing.
+// PQ's registry is a progressive tree of its own records, and its own deposit
+// queue is a tree in place of `pending_deposits`; its attesting sets are flat
+// and buffer nothing.
 tree_fields!(
-    pq::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings,
-    historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
+    pq::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings, inactivity_scores,
+    historical_summaries, previous_epoch_participation, current_epoch_participation, pending_validator_deposits
 );
 
 /// Generates read and write accessors for state fields that every fork shares.
@@ -1749,10 +1750,19 @@ impl BeaconState {
     }
 
     /// Shares `pending_deposits` with `base`'s where both keep the same list
-    /// kind (electra and fulu, or both in the gloas family).
+    /// kind (electra and fulu, or gloas and heze), and
+    /// `pending_validator_deposits` where both are PQ.
     fn rebase_pending_deposits_on(&mut self, base: &BeaconState) {
+        if let (BeaconState::Pq(state), BeaconState::Pq(base)) = (&mut *self, base) {
+            state
+                .pending_validator_deposits
+                .rebase_on(&base.pending_validator_deposits);
+            return;
+        }
         if let (Some(state), Some(base)) = (self.gloas_family_mut(), base.gloas_family()) {
-            state.pending_deposits.rebase_on(base.pending_deposits);
+            if let (Some(deposits), Some(base)) = (state.pending_deposits, base.pending_deposits) {
+                deposits.rebase_on(base);
+            }
             return;
         }
         let base_deposits = match base {

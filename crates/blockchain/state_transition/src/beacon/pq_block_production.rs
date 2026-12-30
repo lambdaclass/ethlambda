@@ -1,15 +1,13 @@
 //! PQ block production (consensus-specs `specs/izar/beacon-chain.md` and
-//! `validator.md`): packing a block's attestations and attester slashings
-//! within the fork's signature budgets, and assembling the self-built block
+//! `validator.md`): packing a block's attestations within the fork's signature
+//! budgets, and assembling the self-built block
 //! and the envelope revealing its payload.
 //!
 //! A PQ block carries one leanXMSS signature per attester (EIP-8558), so what
 //! bounds a block is its signatures, not its attestations:
 //!
-//! - every attestation and attester slashing signature counts toward
-//!   `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`,
-//! - attester slashings take at most `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`
-//!   of them, and
+//! - every attestation signature counts toward
+//!   `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`, and
 //! - orbit attesters at most `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK`, so
 //!   after missed slots the room goes to the core, whose votes count toward
 //!   justification.
@@ -45,7 +43,6 @@ use super::helpers::pq::{
     get_attesting_indices, get_attesting_set, participation_flags, validator_xmss_pubkey,
     verify_xmss_signed_root,
 };
-use super::helpers::predicates::is_slashable_validator;
 use super::observation::{Eligibility, PackingObservation};
 use super::preset;
 use super::stf::{self, BlockCaches, OwnedBlockCaches};
@@ -59,8 +56,6 @@ pub struct PqBlockInputs {
     /// Candidate attestations; [`pack_pq_attestations`] keeps what fits.
     pub attestations: Vec<pq::Attestation>,
     pub proposer_slashings: Vec<pq::ProposerSlashing>,
-    /// Candidate attester slashings; [`pack_pq_attester_slashings`] keeps
-    /// what fits.
     pub attester_slashings: Vec<pq::AttesterSlashing>,
     /// The parent envelope's requests when building on its full payload;
     /// empty otherwise.
@@ -83,37 +78,6 @@ pub struct PqProduced {
     pub post: BeaconState,
 }
 
-/// The signatures an attester slashing carries, in both of its indexed
-/// attestations.
-fn slashing_signatures(slashing: &pq::AttesterSlashing) -> u64 {
-    (slashing.attestation_1.attesting_indices.len()
-        + slashing.attestation_2.attesting_indices.len()) as u64
-}
-
-/// The attester slashings of `candidates` a block can carry, in order:
-/// at most `MAX_ATTESTER_SLASHINGS_IZAR`, together within
-/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` signatures. One that does not
-/// fit is skipped, not the rest.
-pub fn pack_pq_attester_slashings(
-    candidates: Vec<pq::AttesterSlashing>,
-) -> Vec<pq::AttesterSlashing> {
-    let budget = preset::max_attester_slashing_signatures_per_block();
-    let mut used = 0u64;
-    let mut packed = Vec::new();
-    for slashing in candidates {
-        if packed.len() >= preset::max_attester_slashings_izar() {
-            break;
-        }
-        let signatures = slashing_signatures(&slashing);
-        if used + signatures > budget {
-            continue;
-        }
-        used += signatures;
-        packed.push(slashing);
-    }
-    packed
-}
-
 /// An attestation the packer may take, with its signatures by role.
 struct Candidate {
     attestation: pq::Attestation,
@@ -127,15 +91,13 @@ struct Candidate {
 /// (a target in the previous or current epoch matching the slot's, past the
 /// inclusion delay, every committee named), the ones with the most core
 /// signatures first, at most `MAX_ATTESTATIONS_IZAR`, within the
-/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` left after `slashing_signatures`,
-/// and within `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` orbit signatures.
+/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` signatures, and within `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` orbit signatures.
 ///
 /// An attestation that does not fit is skipped, not the rest: a smaller one
 /// after it may.
 pub fn pack_pq_attestations(
     state: &BeaconState,
     candidates: Vec<pq::Attestation>,
-    slashing_signatures: u64,
     committees: &CommitteeCache,
 ) -> Vec<pq::Attestation> {
     let current_epoch = get_current_epoch(state);
@@ -168,8 +130,7 @@ pub fn pack_pq_attestations(
         .collect();
     weighed.sort_by(|a, b| b.core.cmp(&a.core).then(b.total.cmp(&a.total)));
 
-    let signature_budget =
-        preset::max_attestation_signatures_per_block().saturating_sub(slashing_signatures);
+    let signature_budget = preset::max_attestation_signatures_per_block();
     let orbit_budget = preset::max_orbit_attestation_signatures_per_block();
     let (mut signatures, mut orbit) = (0u64, 0u64);
     // A pool can hold one vote twice; the second earns nothing and spends
@@ -200,60 +161,10 @@ pub fn pack_pq_attestations(
     packed
 }
 
-/// `slashing` as `validator.md` has a proposer include it: only the indices
-/// both attestations share, split into slashings of at most half of
-/// `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK` indices each. Every index has
-/// its own signature, so each part is a slashing of its own. Of the shared
-/// indices, only those `slashable` accepts are kept: the others spend
-/// signatures of the block's budget and slash nobody.
-fn split_attester_slashing(
-    slashing: &pq::AttesterSlashing,
-    slashable: impl Fn(ValidatorIndex) -> bool,
-) -> Vec<pq::AttesterSlashing> {
-    fn signed(attestation: &pq::IndexedAttestation) -> BTreeMap<ValidatorIndex, &XmssSignature> {
-        attestation
-            .attesting_indices
-            .iter()
-            .copied()
-            .zip(attestation.signature.iter())
-            .collect()
-    }
-    let first = signed(&slashing.attestation_1);
-    let second = signed(&slashing.attestation_2);
-    let shared: Vec<ValidatorIndex> = first
-        .keys()
-        .copied()
-        .filter(|index| second.contains_key(index) && slashable(*index))
-        .collect();
-    let part = |indices: &[ValidatorIndex],
-                data: containers::AttestationData,
-                signatures: &BTreeMap<ValidatorIndex, &XmssSignature>| {
-        let signature: Vec<XmssSignature> = indices
-            .iter()
-            .map(|index| signatures[index].clone())
-            .collect();
-        Some(pq::IndexedAttestation {
-            attesting_indices: indices.to_vec().try_into().ok()?,
-            data,
-            signature: signature.try_into().ok()?,
-        })
-    };
-    let limit = (preset::max_attester_slashing_signatures_per_block() / 2).max(1) as usize;
-    shared
-        .chunks(limit)
-        .filter_map(|indices| {
-            Some(pq::AttesterSlashing {
-                attestation_1: part(indices, slashing.attestation_1.data, &first)?,
-                attestation_2: part(indices, slashing.attestation_2.data, &second)?,
-            })
-        })
-        .collect()
-}
-
 /// The slashings of the pool a PQ block on `state` can carry: proposer
 /// slashings first, as block processing takes them
-/// ([`choose_pq_proposer_slashings`]), then attester slashings within their
-/// signature budget ([`choose_pq_attester_slashings`]).
+/// ([`choose_pq_proposer_slashings`]), then attester slashings
+/// ([`choose_pq_attester_slashings`]).
 pub fn pack_pq_slashings(
     state: &BeaconState,
     proposer_slashings: Vec<pq::ProposerSlashing>,
@@ -307,9 +218,10 @@ pub fn choose_pq_proposer_slashings(
 }
 
 /// The attester slashings of the pool a PQ block can carry after the proposer
-/// slashings `slashed` has applied: split as [`split_attester_slashing`] says,
-/// within `MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`, each applied before
-/// the next is tried.
+/// slashings `slashed` has applied, each applied before the next is tried.
+///
+/// A block carries any only on a node that does not enforce EIP-8560, whose
+/// pool takes them in: everywhere else that rule keeps the pool empty.
 pub fn choose_pq_attester_slashings(
     slashed: SlashedState,
     slashings: Vec<pq::AttesterSlashing>,
@@ -319,29 +231,17 @@ pub fn choose_pq_attester_slashings(
         state: mut scratch,
         active_balances,
     } = slashed;
-    let budget = preset::max_attester_slashing_signatures_per_block();
-    let mut used = 0u64;
     let mut packed = Vec::new();
     for slashing in slashings {
-        let epoch = get_current_epoch(&scratch);
-        let parts = split_attester_slashing(&slashing, |index| {
-            scratch
-                .validator(index)
-                .is_ok_and(|validator| is_slashable_validator(validator, epoch))
-        });
-        for part in parts {
-            let signatures = slashing_signatures(&part);
-            if packed.len() == preset::max_attester_slashings_izar() || used + signatures > budget {
-                continue;
-            }
-            let mut trial = scratch.clone();
-            if stf::pq::process_attester_slashing(&mut trial, &part, config, &active_balances)
-                .is_ok()
-            {
-                scratch = trial;
-                used += signatures;
-                packed.push(part);
-            }
+        if packed.len() == preset::MAX_ATTESTER_SLASHINGS_ELECTRA {
+            break;
+        }
+        let mut trial = scratch.clone();
+        if stf::pq::process_attester_slashing(&mut trial, &slashing, config, &active_balances)
+            .is_ok()
+        {
+            scratch = trial;
+            packed.push(slashing);
         }
     }
     packed
@@ -360,12 +260,11 @@ struct Ranked<'a> {
 
 /// `compute_block_attestations` (`validator.md`): the attestations the pool's
 /// `votes` make up for a block on `state` (advanced to the block's slot), in
-/// order of priority, within the signatures `attester_slashings`, the block's
-/// own, leave.
+/// order of priority.
 ///
 /// The limits count single votes: a set of votes on one data larger than
 /// what is left of the budget is cut to it, not dropped. They are
-/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` less the slashings' signatures,
+/// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` votes,
 /// `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` orbit votes, and
 /// `MAX_ATTESTATIONS_IZAR` distinct data.
 ///
@@ -380,18 +279,10 @@ struct Ranked<'a> {
 pub fn compute_block_attestations(
     state: &BeaconState,
     votes: &[Arc<VerifiedVote>],
-    attester_slashings: &[pq::AttesterSlashing],
     parent_slot: Slot,
     committees: &CommitteeCache,
 ) -> Result<Vec<pq::Attestation>> {
-    compute_block_attestations_observed(
-        state,
-        votes,
-        attester_slashings,
-        parent_slot,
-        committees,
-        None,
-    )
+    compute_block_attestations_observed(state, votes, parent_slot, committees, None)
 }
 
 /// [`compute_block_attestations`], what the call did written to `packing`
@@ -400,7 +291,6 @@ pub fn compute_block_attestations(
 pub fn compute_block_attestations_observed(
     state: &BeaconState,
     votes: &[Arc<VerifiedVote>],
-    attester_slashings: &[pq::AttesterSlashing],
     parent_slot: Slot,
     committees: &CommitteeCache,
     mut packing: Option<&mut PackingObservation>,
@@ -411,7 +301,6 @@ pub fn compute_block_attestations_observed(
     let packed = pack_ranked(
         state,
         votes,
-        attester_slashings,
         parent_slot,
         committees,
         packing.as_deref_mut(),
@@ -425,19 +314,12 @@ pub fn compute_block_attestations_observed(
 fn pack_ranked(
     state: &BeaconState,
     votes: &[Arc<VerifiedVote>],
-    attester_slashings: &[pq::AttesterSlashing],
     parent_slot: Slot,
     committees: &CommitteeCache,
     mut packing: Option<&mut PackingObservation>,
 ) -> Result<Vec<pq::Attestation>> {
-    // The chosen slashings, and so the budget they leave, are fixed before
-    // any vote is ranked: a ranking that fails leaves them in the block, and
-    // what is measured says so.
-    let slashing_signatures: u64 = attester_slashings.iter().map(slashing_signatures).sum();
-    let signature_budget =
-        preset::max_attestation_signatures_per_block().saturating_sub(slashing_signatures);
+    let signature_budget = preset::max_attestation_signatures_per_block();
     if let Some(packing) = packing.as_deref_mut() {
-        packing.attester_slashing_signatures = Some(slashing_signatures);
         packing.ordinary_limit = Some(signature_budget);
     }
     let ranked = rank_votes(state, votes, parent_slot, committees)?;
@@ -670,8 +552,7 @@ pub struct PqBidBlockInputs {
 /// The unsigned PQ block for the slot `state` has been advanced to, its
 /// state root computed, and its post-state.
 ///
-/// The attestations and attester slashings are packed within the block's
-/// signature budgets, and the block runs through PQ's `process_block` on a
+/// The attestations are packed within the block's signature budgets, and the block runs through PQ's `process_block` on a
 /// copy of `state`, which also rejects a body the network would.
 fn assemble_block(
     state: &BeaconState,
@@ -687,14 +568,7 @@ fn assemble_block(
         });
     }
     let scratch = OwnedBlockCaches::default();
-    let attester_slashings = pack_pq_attester_slashings(inputs.attester_slashings);
-    let slashing_signatures = attester_slashings.iter().map(slashing_signatures).sum();
-    let attestations = pack_pq_attestations(
-        state,
-        inputs.attestations,
-        slashing_signatures,
-        &scratch.committees,
-    );
+    let attestations = pack_pq_attestations(state, inputs.attestations, &scratch.committees);
     let body = pq::BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
         graffiti: inputs.graffiti,
@@ -702,8 +576,8 @@ fn assemble_block(
             .proposer_slashings
             .try_into()
             .map_err(|_| Error::SpecAssert("len(proposer_slashings) <= MAX_PROPOSER_SLASHINGS"))?,
-        attester_slashings: attester_slashings.try_into().map_err(|_| {
-            Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_IZAR")
+        attester_slashings: inputs.attester_slashings.try_into().map_err(|_| {
+            Error::SpecAssert("len(attester_slashings) <= MAX_ATTESTER_SLASHINGS_ELECTRA")
         })?,
         attestations: attestations
             .try_into()

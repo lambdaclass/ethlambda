@@ -637,32 +637,40 @@ own_row_key! {
     /// `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` (Izar, EIP-8530): how many
     /// epochs after the upgrade a validator with no registered PQ material,
     /// exited at the upgrade, becomes withdrawable at the latest.
-    UnregisteredValidatorWithdrawabilityDelay(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = 16_384;
+    UnregisteredValidatorWithdrawabilityDelay(Epoch) with "crate::beacon::serde_helpers::quoted_or_bare" = 2_048;
 }
 
 own_row_key! {
     /// `CORE_SIZE` (Izar, EIP-8558): how many validators the core of an
     /// attesting set holds, ranked by effective balance. Only core target
     /// votes count toward justification.
-    CoreSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 7_168;
+    CoreSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 5_120;
 }
 
 own_row_key! {
-    /// `CORE_SIZE_MAX` (consensus-specs `orbit-measurements-v1.7.3`): the core
+    /// `CORE_SIZE_MAX` (consensus-specs `orbit-measurements-v1.7.4`): the core
     /// size at the end of the measurements cycle, which starts at `CORE_SIZE`.
     /// Unused while [`CoreSizeCycleEpochs`] is one.
-    CoreSizeMax(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 7_168;
+    CoreSizeMax(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 5_120;
 }
 
 own_row_key! {
-    /// `CORE_SIZE_CYCLE_EPOCHS` (consensus-specs `orbit-measurements-v1.7.3`):
-    /// the epochs of the measurements cycle. One is the released
-    /// specification's fixed-size core.
+    /// `CORE_SIZE_CYCLE_EPOCHS` (consensus-specs `orbit-measurements-v1.7.4`):
+    /// how many core sizes the measurements cycle goes through, each kept for
+    /// [`CoreSizeHoldEpochs`]. One is the released specification's fixed-size
+    /// core.
     ///
     /// The branch's `configs/mainnet.yaml` sets 16. The default here is one,
     /// so a network whose config does not name the key keeps a fixed core: the
     /// measurements devnet turns the cycle on from its own `config.yaml`.
     CoreSizeCycleEpochs(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1;
+}
+
+own_row_key! {
+    /// `CORE_SIZE_HOLD_EPOCHS` (consensus-specs `orbit-measurements-v1.7.4`):
+    /// for how many epochs each size of the measurements cycle keeps one core.
+    /// Unused while [`CoreSizeCycleEpochs`] is one.
+    CoreSizeHoldEpochs(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 2;
 }
 
 own_row_key! {
@@ -1150,6 +1158,9 @@ pub struct Config {
     /// `CORE_SIZE_CYCLE_EPOCHS`. Stored in a row of its own: see
     /// [`CoreSizeCycleEpochs`].
     pub core_size_cycle_epochs: CoreSizeCycleEpochs,
+    /// `CORE_SIZE_HOLD_EPOCHS`. Stored in a row of its own: see
+    /// [`CoreSizeHoldEpochs`].
+    pub core_size_hold_epochs: CoreSizeHoldEpochs,
     /// `ORBIT_SIZE` (PQ). Stored in a row of its own: see [`OrbitSize`].
     pub orbit_size: OrbitSize,
 
@@ -1487,11 +1498,12 @@ impl Config {
             churn_limit_quotient_gloas: 32_768,
             max_per_epoch_activation_churn_limit_gloas: 256_000_000_000,
             unregistered_validator_withdrawability_delay: UnregisteredValidatorWithdrawabilityDelay(
-                16_384,
+                2_048,
             ),
-            core_size: CoreSize(7_168),
+            core_size: CoreSize(5_120),
             core_size_max: CoreSizeMax::default(),
             core_size_cycle_epochs: CoreSizeCycleEpochs::default(),
+            core_size_hold_epochs: CoreSizeHoldEpochs::default(),
             orbit_size: OrbitSize(1_024),
 
             proposer_score_boost: 40,
@@ -1644,11 +1656,12 @@ impl Config {
             churn_limit_quotient_gloas: 16,
             max_per_epoch_activation_churn_limit_gloas: 128_000_000_000,
             unregistered_validator_withdrawability_delay: UnregisteredValidatorWithdrawabilityDelay(
-                16_384,
+                2_048,
             ),
             core_size: CoreSize(224),
             core_size_max: CoreSizeMax::default(),
             core_size_cycle_epochs: CoreSizeCycleEpochs::default(),
+            core_size_hold_epochs: CoreSizeHoldEpochs::default(),
             orbit_size: OrbitSize(32),
 
             proposer_score_boost: 40,
@@ -1875,27 +1888,32 @@ impl Config {
         }
     }
 
-    /// Whether the core is resized and ranked afresh every epoch (the
-    /// measurements cycle) instead of keeping `CORE_SIZE` members under the
-    /// entry budget.
+    /// Whether the core is resized and ranked afresh every
+    /// `CORE_SIZE_HOLD_EPOCHS` (the measurements cycle) instead of keeping
+    /// `CORE_SIZE` members under the entry budget.
     pub fn core_size_cycles(&self) -> bool {
         self.core_size_cycle_epochs.0 != 1
     }
 
-    /// `compute_core_size` (consensus-specs `orbit-measurements-v1.7.3`): the
+    /// `compute_core_size` (consensus-specs `orbit-measurements-v1.7.4`): the
     /// target core size of `epoch`'s attesting set. It grows from `CORE_SIZE`
-    /// to `CORE_SIZE_MAX` over a cycle, in whole attesters per slot, then
-    /// starts again; the cycle is counted from epoch zero, not from the fork.
+    /// to `CORE_SIZE_MAX` over a cycle, in whole attesters per slot, holding
+    /// each size for `CORE_SIZE_HOLD_EPOCHS`, then starts again; the cycle is
+    /// counted from epoch zero, not from the fork.
     ///
-    /// `None` where the specification's assertions fail: an empty cycle, a
-    /// peak below `CORE_SIZE`, or a size that is no multiple of
+    /// `None` where the specification's assertions fail: an empty cycle or
+    /// hold, a peak below `CORE_SIZE`, or a size that is no multiple of
     /// `SLOTS_PER_EPOCH`.
     pub fn compute_core_size(&self, epoch: Epoch) -> Option<u64> {
-        let (core_size, peak, cycle) = (
+        let (core_size, peak, cycle, hold) = (
             self.core_size.0,
             self.core_size_max.0,
             self.core_size_cycle_epochs.0,
+            self.core_size_hold_epochs.0,
         );
+        if hold == 0 {
+            return None;
+        }
         if !self.core_size_cycles() {
             return Some(core_size);
         }
@@ -1911,7 +1929,7 @@ impl Config {
         // The product of two config values, so it is taken wide. The quotient
         // is at most `span_per_slot`: `phase <= cycle - 1`.
         let extra_per_slot =
-            u128::from(span_per_slot) * u128::from(epoch % cycle) / u128::from(cycle - 1);
+            u128::from(span_per_slot) * u128::from(epoch / hold % cycle) / u128::from(cycle - 1);
         Some(core_size + extra_per_slot as u64 * slots)
     }
 
@@ -2424,6 +2442,7 @@ SUBNETS_PER_NODE_IZAR: 1
         changed.core_size = CoreSize(2);
         changed.core_size_max = CoreSizeMax(6);
         changed.core_size_cycle_epochs = CoreSizeCycleEpochs(7);
+        changed.core_size_hold_epochs = CoreSizeHoldEpochs(8);
         changed.orbit_size = OrbitSize(3);
         changed.attestation_subnet_count_izar = AttestationSubnetCountIzar(4);
         changed.subnets_per_node_izar = SubnetsPerNodeIzar(5);
@@ -2444,6 +2463,7 @@ SUBNETS_PER_NODE_IZAR: 1
                 config.core_size_cycle_epochs,
                 CoreSizeCycleEpochs::default()
             );
+            assert_eq!(config.core_size_hold_epochs, CoreSizeHoldEpochs::default());
             assert_eq!(config.orbit_size, OrbitSize::default());
             assert_eq!(
                 config.attestation_subnet_count_izar,
@@ -2461,12 +2481,13 @@ SUBNETS_PER_NODE_IZAR: 1
     }
 
     /// The Izar section of `configs/mainnet.yaml` on consensus-specs
-    /// `orbit-measurements-v1.7.3` (`65328651`): 160 to 640 attesters a slot,
-    /// the orbit's 32 included, in steps of 32.
+    /// `orbit-measurements-v1.7.4` (`4f13fb1d`): 160 to 640 attesters a slot,
+    /// the orbit's 32 included, in steps of 32, two epochs at each.
     #[test]
     fn the_measurements_config_cycles_the_core_size() {
         let config: Config = serde_yaml_ng::from_str(
-            "CORE_SIZE: 4096\nCORE_SIZE_MAX: 19456\nCORE_SIZE_CYCLE_EPOCHS: 16\nORBIT_SIZE: 1024\n",
+            "CORE_SIZE: 4096\nCORE_SIZE_MAX: 19456\nCORE_SIZE_CYCLE_EPOCHS: 16\n\
+             CORE_SIZE_HOLD_EPOCHS: 2\nORBIT_SIZE: 1024\n",
         )
         .unwrap();
         assert!(config.core_size_cycles());
@@ -2474,14 +2495,17 @@ SUBNETS_PER_NODE_IZAR: 1
         // The sizes are per slot, so they read the active preset's epoch.
         let slots = slots_per_epoch();
         let span = (19_456 - 4_096) / slots;
-        for epoch in 0..40 {
-            let expected = 4_096 + span * (epoch % 16) / 15 * slots;
+        for epoch in 0..70 {
+            let expected = 4_096 + span * (epoch / 2 % 16) / 15 * slots;
             assert_eq!(config.compute_core_size(epoch), Some(expected), "{epoch}");
         }
         if slots == 32 {
             let per_slot = |epoch| (config.compute_core_size(epoch).unwrap() + 1_024) / 32;
-            let steps: Vec<u64> = (0..17).map(per_slot).collect();
-            let mut expected: Vec<u64> = (160..=640).step_by(32).collect();
+            let steps: Vec<u64> = (0..33).map(per_slot).collect();
+            let mut expected: Vec<u64> = (160..=640)
+                .step_by(32)
+                .flat_map(|size| [size, size])
+                .collect();
             expected.push(160);
             assert_eq!(steps, expected);
         }
@@ -2498,6 +2522,9 @@ SUBNETS_PER_NODE_IZAR: 1
         assert_eq!(with(4_096, 4_064, 16).compute_core_size(0), None);
         assert_eq!(with(4_097, 19_456, 16).compute_core_size(0), None);
         assert_eq!(with(4_096, 19_457, 16).compute_core_size(0), None);
+        let mut no_hold = config.clone();
+        no_hold.core_size_hold_epochs = CoreSizeHoldEpochs(0);
+        assert_eq!(no_hold.compute_core_size(0), None);
         // A fixed core asserts nothing of the peak, and its peak is itself.
         let fixed = with(4_097, 0, 1);
         assert_eq!(fixed.compute_core_size(3), Some(4_097));
@@ -2525,11 +2552,12 @@ SUBNETS_PER_NODE_IZAR: 1
         assert_eq!(json["PQ_FORK_EPOCH"], serde_json::json!("1"));
         assert_eq!(
             json["UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY"],
-            serde_json::json!("16384")
+            serde_json::json!("2048")
         );
-        assert_eq!(json["CORE_SIZE"], serde_json::json!("7168"));
-        assert_eq!(json["CORE_SIZE_MAX"], serde_json::json!("7168"));
+        assert_eq!(json["CORE_SIZE"], serde_json::json!("5120"));
+        assert_eq!(json["CORE_SIZE_MAX"], serde_json::json!("5120"));
         assert_eq!(json["CORE_SIZE_CYCLE_EPOCHS"], serde_json::json!("1"));
+        assert_eq!(json["CORE_SIZE_HOLD_EPOCHS"], serde_json::json!("2"));
         assert_eq!(json["ORBIT_SIZE"], serde_json::json!("1024"));
         assert_eq!(
             json["ATTESTATION_SUBNET_COUNT_IZAR"],

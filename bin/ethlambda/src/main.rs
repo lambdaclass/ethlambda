@@ -775,8 +775,8 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             if mainnet.disable_eip_8560 {
                 warn!(
                     "EIP-8560 enforcement is disabled (--disable-eip-8560): from \
-                     ATTESTER_SLASHINGS_DISABLED_EPOCH until IZAR_FORK_EPOCH this node imports and \
-                     relays blocks carrying attester slashings, relays attester \
+                     ATTESTER_SLASHINGS_DISABLED_EPOCH on this node imports and relays \
+                     blocks carrying attester slashings, relays attester \
                      slashings on their own and packs them into the blocks it \
                      produces"
                 );
@@ -2217,6 +2217,7 @@ fn first_config_difference(
         core_size: _,
         core_size_max: _,
         core_size_cycle_epochs: _,
+        core_size_hold_epochs: _,
         orbit_size: _,
 
         // Fork choice: weighting/timing knobs a node applies to its own view
@@ -2408,6 +2409,7 @@ fn first_config_difference(
             core_size,
             core_size_max,
             core_size_cycle_epochs,
+            core_size_hold_epochs,
             orbit_size,
         );
     }
@@ -4081,20 +4083,23 @@ validators:
     #[test]
     fn pq_parameters_may_change_only_ahead_of_pq() {
         use ethlambda_types::beacon::config::{
-            CoreSize, CoreSizeCycleEpochs, CoreSizeMax, OrbitSize,
+            CoreSize, CoreSizeCycleEpochs, CoreSizeHoldEpochs, CoreSizeMax, OrbitSize,
             UnregisteredValidatorWithdrawabilityDelay,
         };
         // A directory from before the network named PQ holds the defaults.
         let persisted = Config::mainnet();
         let scheduled = Config::mainnet().with_fork_epoch(ForkName::Pq, 500_000);
         type Change = fn(&mut Config);
-        let changes: [(&str, Change); 5] = [
+        let changes: [(&str, Change); 6] = [
             ("core_size:", |config| config.core_size = CoreSize(448)),
             ("core_size_max:", |config| {
                 config.core_size_max = CoreSizeMax(19_456)
             }),
             ("core_size_cycle_epochs:", |config| {
                 config.core_size_cycle_epochs = CoreSizeCycleEpochs(16)
+            }),
+            ("core_size_hold_epochs:", |config| {
+                config.core_size_hold_epochs = CoreSizeHoldEpochs(4)
             }),
             ("orbit_size:", |config| config.orbit_size = OrbitSize(64)),
             ("unregistered_validator_withdrawability_delay:", |config| {

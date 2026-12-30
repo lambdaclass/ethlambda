@@ -1628,8 +1628,8 @@ pub(crate) mod tests {
 
     /// A PQ chain through the actor: a block signed with leanXMSS, a child on
     /// its payload that is held until the envelope arrives, and the envelope,
-    /// PQ's container, whose deposit request takes effect in the child's state. The stored envelope and states are PQ's, and the head is the
-    /// child.
+    /// PQ's container, whose deposit request takes effect in the child's state.
+    /// The stored envelope and states are PQ's, and the head is the child.
     #[tokio::test]
     async fn a_pq_chain_imports_through_the_actor() {
         use ethlambda_state_transition::beacon::pq_test_chain::{
@@ -1642,15 +1642,13 @@ pub(crate) mod tests {
         let signers = Signers::new(4 * spe as usize, 64, 2 * spe);
         let anchor = chain::genesis(&signers, &config, &[]);
         let mut requests = pq::ExecutionRequests::default();
-        requests.deposits.push(
-            ethlambda_types::beacon::containers::electra::DepositRequest {
-                pubkey: Default::default(),
-                withdrawal_credentials: Default::default(),
+        requests
+            .validator_deposits
+            .push(pq::ValidatorDepositRequest {
                 amount: 64_000_000_000,
-                signature: Default::default(),
-                index: 0,
-            },
-        );
+                ..Default::default()
+            })
+            .unwrap();
         let (first, envelope) = chain::build_revealed(
             &anchor.post,
             1,
@@ -1708,9 +1706,14 @@ pub(crate) mod tests {
         let BeaconState::Pq(inner) = &*post else {
             panic!("a PQ state")
         };
-        assert_eq!(inner.pending_deposits.len(), 1);
+        assert_eq!(inner.pending_validator_deposits.len(), 1);
         assert_eq!(
-            inner.pending_deposits.iter().next().unwrap().amount,
+            inner
+                .pending_validator_deposits
+                .iter()
+                .next()
+                .unwrap()
+                .amount,
             64_000_000_000
         );
         let head = fork_choice::get_head_node(&server.store, &config).expect("head");

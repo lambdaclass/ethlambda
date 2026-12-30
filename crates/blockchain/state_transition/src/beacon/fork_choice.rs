@@ -5912,10 +5912,10 @@ impl SpeculativeTransition {
     }
 }
 
-/// [New in Fulu:EIP8560] [Removed in Izar:EIP8560] The check [`on_block`]
+/// [New in Fulu:EIP8560] The check [`on_block`]
 /// makes first, once the block is known not to be imported already: a block
 /// subject to EIP-8560, one whose slot's epoch is at or after
-/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar on a node enforcing it ([`Store::eip_8560_applies`]), carries no attester slashing.
+/// `ATTESTER_SLASHINGS_DISABLED_EPOCH` on a node enforcing it ([`Store::eip_8560_applies`]), carries no attester slashing.
 ///
 /// The specification asserts this after the block's finalized ancestry, here
 /// it comes first: it reads only the block, and both orders refuse it.
@@ -5923,7 +5923,7 @@ impl SpeculativeTransition {
 /// The state transition is unchanged (EIP-8560 is a soft fork), so the block
 /// is refused here, ahead of it, and its slashings never reach
 /// [`on_attester_slashing`]: the chain actor runs that only for a block
-/// `on_block` imported. A block from before the epoch, or from Izar on, is never
+/// `on_block` imported. A block from before the epoch is never
 /// subject to it, whenever it is imported. One function for both callers, so
 /// [`speculate_transition`] refuses exactly the blocks `on_block` would refuse
 /// here.
@@ -6242,7 +6242,7 @@ pub fn on_block_speculative_observed(
     }
 
     // [New in Fulu:EIP8560] A block from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on
-    // carries no attester slashing, on a node enforcing it; an Izar one may. Ahead of every read below and of the
+    // carries no attester slashing, on a node enforcing it. Ahead of every read below and of the
     // state transition, which EIP-8560 leaves unchanged.
     check_eip_8560(store, &signed_block)?;
 
@@ -14289,67 +14289,11 @@ mod tests {
             assert!(!format!("{error:?}").contains("EIP-8560"), "{error:?}");
         }
 
-        /// Izar enables attester slashings again: with enforcement on, the
-        /// first Izar block of a chain that upgrades from heze carries a
-        /// valid one, imports, and slashes the validator it names. The epoch
-        /// before it is still heze's, where the rule applies.
+        /// Izar keeps attester slashings disabled (consensus-specs #6135): a
+        /// block carrying a valid one is refused, with Izar at genesis too, and
+        /// with enforcement off imports and slashes the validator it names.
         #[test]
-        fn an_izar_block_carrying_an_attester_slashing_imports() {
-            use crate::beacon::heze_test_chain;
-            use crate::beacon::pq_test_chain::{self as chain, Contents, Signers};
-
-            let spe = preset::slots_per_epoch();
-            let signers = Signers::new(heze_test_chain::VALIDATORS, 16, 6 * spe);
-            let (anchor, config) = chain::heze_anchor(&signers, spe, spe / 2);
-            let izar_epoch = config.fork_epoch(ForkName::Pq);
-            let first_slot = compute_start_slot_at_epoch(izar_epoch);
-            let mut store = chain::store(&anchor, &config);
-            assert!(store.enforce_eip_8560(), "on by default");
-            assert!(store.eip_8560_applies(izar_epoch - 1), "heze");
-            assert!(!store.eip_8560_applies(izar_epoch), "Izar");
-
-            let first = chain::build_block(
-                &anchor.post,
-                first_slot,
-                &signers,
-                &Contents::default(),
-                &config,
-            );
-            chain::import(&mut store, &first, &config);
-            let data = chain::attestation_data(&first.post, first_slot, first.root);
-            let offender = 3;
-            let slashing =
-                chain::double_vote(&first.post, data, &signers, &[offender], &[offender]);
-            let contents = Contents {
-                attester_slashings: vec![slashing],
-                ..Default::default()
-            };
-            let second =
-                chain::build_block(&first.post, first_slot + 1, &signers, &contents, &config);
-            assert!(second.block.has_attester_slashings());
-            chain::tick_to(&mut store, first_slot + 1, &config);
-            assert!(speculates(&store, &second.block, &config));
-            chain::import(&mut store, &second, &config);
-            let post = store
-                .get_state(&second.root)
-                .expect("get")
-                .expect("imported");
-            assert!(post.validator(offender).expect("in the registry").slashed);
-            assert!(
-                !first
-                    .post
-                    .validator(offender)
-                    .expect("in the registry")
-                    .slashed
-            );
-        }
-
-        /// With Izar at genesis EIP-8560 has no epoch to apply in, not even
-        /// when `ATTESTER_SLASHINGS_DISABLED_EPOCH` is 0 too: a block carrying
-        /// an attester slashing imports with enforcement on and slashes the
-        /// validator it names.
-        #[test]
-        fn an_izar_genesis_has_attester_slashings_whatever_the_disabled_epoch() {
+        fn an_izar_block_carrying_an_attester_slashing_fails_until_enforcement_is_off() {
             use crate::beacon::pq_test_chain::{self as chain, Contents, Signers};
 
             let spe = preset::slots_per_epoch();
@@ -14360,7 +14304,7 @@ mod tests {
             let mut store = chain::store(&anchor, &config);
             assert!(store.enforce_eip_8560(), "on by default");
             for epoch in [0, 1, u64::MAX] {
-                assert!(!store.eip_8560_applies(epoch), "{epoch}");
+                assert!(store.eip_8560_applies(epoch), "{epoch}");
             }
 
             let contents = Contents::default();
@@ -14379,7 +14323,15 @@ mod tests {
                 ..Default::default()
             };
             let second = chain::build_block(&first.post, 2, &signers, &contents, &config);
-            assert!(second.block.has_attester_slashings());
+            chain::tick_to(&mut store, 2, &config);
+            assert_subject(&store, &second.block);
+            assert!(!speculates(&store, &second.block, &config));
+            assert_eq!(
+                failed_assertion(import(&mut store, second.block.clone(), &config)),
+                Some(EIP_8560_ASSERTION)
+            );
+
+            store.set_enforce_eip_8560(false);
             chain::import(&mut store, &second, &config);
             let post = store.get_state(&second.root).expect("get");
             let post = post.expect("imported");

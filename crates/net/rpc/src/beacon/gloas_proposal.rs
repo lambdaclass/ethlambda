@@ -1017,7 +1017,17 @@ async fn produce_block_response(
 }
 
 /// What the packer's own observation says, as the construction reports it.
-fn measured_packing(observed: &PackingObservation) -> orbit::Packing {
+/// `slashings` are the attester slashings the block carries beside the votes.
+fn measured_packing(
+    observed: &PackingObservation,
+    slashings: &[pq::AttesterSlashing],
+) -> orbit::Packing {
+    let slashing_signatures = slashings
+        .iter()
+        .map(|slashing| {
+            slashing.attestation_1.signature.len() + slashing.attestation_2.signature.len()
+        })
+        .sum::<usize>();
     orbit::Packing {
         started: observed.started.map(Stamp::from),
         finished: observed.finished.map(Stamp::from),
@@ -1029,7 +1039,7 @@ fn measured_packing(observed: &PackingObservation) -> orbit::Packing {
         }),
         selected_core: observed.selected_core,
         selected_orbit: observed.selected_orbit,
-        attester_slashing_selected: observed.attester_slashing_signatures,
+        attester_slashing_selected: Some(slashing_signatures as u64),
         ordinary_limit: observed.ordinary_limit,
     }
 }
@@ -2141,17 +2151,21 @@ fn body_candidates(
     let slot = prepared.state.slot();
     match (prepared.state.fork_name(), randao_reveal) {
         (ForkName::Pq, RandaoReveal::Vrf(randao_reveal)) => {
-            // Attester slashings are among them: Izar ends EIP-8560, so a PQ
-            // block may carry them (`operation_candidates` is where a gloas or
-            // heze block goes without).
-            //
+            // Without attester slashings while EIP-8560 applies to the block,
+            // as in `operation_candidates`.
+            let without_attester_slashings = store.eip_8560_applies(compute_epoch_at_slot(slot));
             // The slashings first and the votes last, so the instant the vote
             // pool is copied, under its lock, is the one that fixes the whole
             // input: nothing either pool takes after it reaches this block.
             // That instant is the measured construction's selection cut.
             let (proposer_slashings, attester_slashings) = {
                 let pool = store.operation_pool();
-                (pool.pq_proposer_slashings(), pool.pq_attester_slashings())
+                let attester_slashings = if without_attester_slashings {
+                    Vec::new()
+                } else {
+                    pool.pq_attester_slashings()
+                };
+                (pool.pq_proposer_slashings(), attester_slashings)
             };
             let votes = {
                 let pool = store.single_attestation_pool();
@@ -2288,14 +2302,11 @@ impl PqPacked {
 
 /// [`pack`] for a PQ block: the slashings against the pre-state with the
 /// parent payload applied, as block processing meets them, then the
-/// attestations the pooled votes make up (`compute_block_attestations`)
-/// within the signatures those slashings leave. The block's parent is the
+/// attestations the pooled votes make up (`compute_block_attestations`). The block's parent is the
 /// head, so the head's slot is what a head vote's timeliness is measured
 /// from.
 ///
-/// A measured construction's packing starts with the attester slashings, whose
-/// signatures come out of the attestations' budget, and leaves the proposer
-/// slashings out.
+/// A measured construction's packing is the attestations'.
 fn pack_pq(config: &Config, prepared: &Prepared, candidates: PqCandidates) -> PqPacked {
     let state = &prepared.state;
     let applied = parent_payload_applied(config, prepared);
@@ -2304,23 +2315,22 @@ fn pack_pq(config: &Config, prepared: &Prepared, candidates: PqCandidates) -> Pq
         candidates.proposer_slashings,
         config,
     );
+    let attester_slashings =
+        choose_pq_attester_slashings(slashed, candidates.attester_slashings, config);
     let mut observed = candidates.construction.as_ref().map(|construction| {
         let mut observed = PackingObservation::default();
         construction.packing_started(Stamp::from(observed.start()));
         observed
     });
-    let attester_slashings =
-        choose_pq_attester_slashings(slashed, candidates.attester_slashings, config);
     let attestations = compute_block_attestations_observed(
         state,
         &candidates.votes,
-        &attester_slashings,
         prepared.head_slot,
         &CommitteeCache::default(),
         observed.as_mut(),
     );
     if let Some((construction, observed)) = candidates.construction.as_ref().zip(observed) {
-        construction.packed(measured_packing(&observed));
+        construction.packed(measured_packing(&observed, &attester_slashings));
     }
     let attestations = attestations.unwrap_or_else(|err| {
         warn!(slot = state.slot(), %err, "Packing the pooled votes failed; proposing without attestations");

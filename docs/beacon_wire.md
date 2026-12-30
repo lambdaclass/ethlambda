@@ -404,28 +404,26 @@ block's body. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 on.
 
 EIP-8560 (temporarily disable attester slashings) changes two topics from
-`ATTESTER_SLASHINGS_DISABLED_EPOCH` until `IZAR_FORK_EPOCH`, and is
-enforced unless the node runs with `--disable-eip-8560` (see
+`ATTESTER_SLASHINGS_DISABLED_EPOCH` on, Izar included (#6135), and is enforced
+unless the node runs with `--disable-eip-8560` (see
 [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled)):
 
-- `attester_slashing`: while the wall clock is in that window, every message is
+- `attester_slashing`: from that epoch on by the wall clock, every message is
   IGNOREd (`attester_slashings_disabled`) before anything else, under any
-  digest. Both ends are read with `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added to the
-  clock, as the specification's `is_future_epoch` reads them, so the window
-  opens and closes 500 ms before each epoch's first slot. p2p answers it before
+  digest. The clock is read with `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added, as the
+  specification's `is_future_epoch` reads it, so the rule starts 500 ms before
+  the epoch's first slot. p2p answers it before
   the payload is decompressed or decoded, so an oversized or undecodable payload
   is ignored too, and nothing reaches the seen records, the operation pool or
   the chain actor. Nothing is relayed. The clock is read again when a
   slashing's checks finish, which can be seconds later, so one that arrived
-  before the window opened is IGNOREd too if they end inside it. From `IZAR_FORK_EPOCH` on, the topic's
-  own rules judge PQ's slashings; before it, a slashing on a topic of PQ's
-  digest, which is joined ahead of the fork, is ignored like any other.
-- `beacon_block`: a block whose slot is in an epoch of the window and whose body
+  before the rule started is IGNOREd too if they end after.
+- `beacon_block`: a block whose slot is in that epoch or a later one and whose body
   carries any attester slashing is REJECTed (`attester_slashings_disabled`),
   right after the already-seen IGNORE and before every other rule (#6057), so
   such a block from a future or finalized slot, or with an unknown parent, is
-  REJECTed rather than ignored or queued. A block from before that window, or from Izar on, is never subject, whenever
-  it arrives.
+  REJECTed rather than ignored or queued. A block from before that epoch is
+  never subject, whenever it arrives.
 
 `sync_committee_contribution_and_proof` and the `sync_committee_{subnet_id}`
 messages are validated in p2p on permit pools of their own

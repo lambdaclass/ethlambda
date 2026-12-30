@@ -1270,7 +1270,8 @@ pub(crate) enum PendingQueueFields<'a> {
 /// those builds pay for fields it never touches.
 pub(crate) struct GloasPendingQueues<'a> {
     deposit_balance_to_consume: &'a mut Gwei,
-    pending_deposits: &'a mut gloas::PendingDeposits,
+    /// `None` at PQ, which has no such queue (EIP-8394).
+    pending_deposits: Option<&'a mut gloas::PendingDeposits>,
     pending_partial_withdrawals: &'a mut gloas::PendingPartialWithdrawals,
     pending_consolidations: &'a mut gloas::PendingConsolidations,
     previous_epoch_participation: &'a mut gloas::EpochParticipation,
@@ -1291,6 +1292,10 @@ impl<'a> From<GloasFamilyMut<'a>> for GloasPendingQueues<'a> {
         }
     }
 }
+
+/// What queueing a pending deposit on a PQ state answers.
+const NO_PENDING_DEPOSITS: Error =
+    Error::SpecAssert("pending_deposits: the state's fork has no such queue");
 
 impl<'a> PendingQueueFields<'a> {
     /// The execution-layer deposit request index at which the state switched
@@ -1342,7 +1347,11 @@ impl<'a> PendingQueueFields<'a> {
         match self {
             PendingQueueFields::Electra(state) => state.pending_deposits.push(deposit)?,
             PendingQueueFields::Fulu(state) => state.pending_deposits.push(deposit)?,
-            PendingQueueFields::Gloas(state) => state.pending_deposits.push(deposit)?,
+            PendingQueueFields::Gloas(state) => state
+                .pending_deposits
+                .as_deref_mut()
+                .ok_or(NO_PENDING_DEPOSITS)?
+                .push(deposit)?,
         }
         Ok(())
     }
@@ -1363,9 +1372,10 @@ impl<'a> PendingQueueFields<'a> {
             PendingQueueFields::Fulu(state) => {
                 core::mem::take(&mut state.pending_deposits).to_vec()
             }
-            PendingQueueFields::Gloas(state) => {
-                core::mem::take(&mut *state.pending_deposits).to_vec()
-            }
+            PendingQueueFields::Gloas(state) => match state.pending_deposits.as_deref_mut() {
+                Some(deposits) => core::mem::take(deposits).to_vec(),
+                None => Vec::new(),
+            },
         }
     }
 
@@ -1384,7 +1394,8 @@ impl<'a> PendingQueueFields<'a> {
                 state.pending_deposits = electra::PendingDeposits::try_from(deposits)?;
             }
             PendingQueueFields::Gloas(state) => {
-                *state.pending_deposits = gloas::PendingDeposits::from(deposits);
+                **state.pending_deposits.as_mut().ok_or(NO_PENDING_DEPOSITS)? =
+                    gloas::PendingDeposits::from(deposits);
             }
         }
         Ok(())

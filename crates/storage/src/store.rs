@@ -30,9 +30,10 @@ use ethlambda_types::{
     beacon::{
         config::{
             AttestationSubnetCountIzar, AttesterSlashingsDisabledEpoch, Config, CoreSize,
-            CoreSizeCycleEpochs, CoreSizeMax, GasLimitSchedule, HezeForkEpoch, HezeForkVersion,
-            IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize, PqForkEpoch,
-            PqForkVersion, SubnetsPerNodeIzar, UnregisteredValidatorWithdrawabilityDelay,
+            CoreSizeCycleEpochs, CoreSizeHoldEpochs, CoreSizeMax, GasLimitSchedule, HezeForkEpoch,
+            HezeForkVersion, IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize,
+            PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
+            UnregisteredValidatorWithdrawabilityDelay,
         },
         constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
@@ -319,6 +320,16 @@ const CONFIG_ROWS: &[ConfigRow] = &[
         copy: |from, into| into.core_size_cycle_epochs = from.core_size_cycle_epochs,
     },
     ConfigRow {
+        name: "CORE_SIZE_HOLD_EPOCHS",
+        key: b"config_core_size_hold_epochs",
+        encode: |config| config.core_size_hold_epochs.to_row_ssz(),
+        decode: |bytes, config| {
+            config.core_size_hold_epochs = CoreSizeHoldEpochs::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.core_size_hold_epochs = from.core_size_hold_epochs,
+    },
+    ConfigRow {
         name: "ORBIT_SIZE",
         key: b"config_orbit_size",
         encode: |config| config.orbit_size.to_row_ssz(),
@@ -552,10 +563,15 @@ const KEY_DATA_COLUMNS_PRUNED_BELOW: &[u8] = b"data_columns_pruned_below";
 /// lists, so a PQ directory written by 9 holds states, blocks and envelopes
 /// that no longer decode.
 ///
+/// 11 brought EIP-8394's deposits to Izar (consensus-specs #6117, #6128): the
+/// PQ `BeaconState` lost `pending_deposits` and gained
+/// `pending_validator_deposits`, and the PQ `ExecutionRequests` gained two
+/// lists, so a PQ directory written by 10 no longer decodes.
+///
 /// A `Config` key added since 7 needs no bump: it gets a row of its own (see
 /// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
 /// version and epoch, PQ's and Izar's were added that way.
-pub const DB_VERSION: u64 = 10;
+pub const DB_VERSION: u64 = 11;
 
 /// The consensus protocol a data directory holds.
 ///
@@ -3914,24 +3930,18 @@ impl Store {
     }
 
     /// Whether EIP-8560 applies at `epoch`: enforcement is on and `epoch` is
-    /// at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before
-    /// `IZAR_FORK_EPOCH`, in a fork from fulu on, the first whose rules read
-    /// that key.
-    ///
-    /// Izar (`ForkName::Pq`) enables attester slashings again: its `on_block`,
-    /// its block gossip and its `attester_slashing` topic all drop the rule,
-    /// so at and past its epoch the answer is no, whether or not enforcement
-    /// is on. With Izar unscheduled the window has no end.
+    /// at or after `ATTESTER_SLASHINGS_DISABLED_EPOCH`, in a fork from fulu
+    /// on, the first whose rules read that key. It has no end: Izar keeps
+    /// attester slashings disabled (consensus-specs #6135).
     ///
     /// `epoch` is a block's own slot's epoch for the block and the attester
     /// slashings it carries, and the wall clock's for an attester slashing
-    /// that arrives on its own. A block from outside the window is never
+    /// that arrives on its own. A block from before the epoch is never
     /// subject to it, whenever it is processed.
     pub fn eip_8560_applies(&self, epoch: u64) -> bool {
         self.enforce_eip_8560
             && epoch >= self.config.attester_slashings_disabled_epoch.0
             && self.config.fork_at_epoch(epoch) >= ForkName::Fulu
-            && epoch < self.config.izar_fork_epoch.0
     }
 
     /// Replaces the persisted configuration with `config`, on disk and in
@@ -14037,6 +14047,7 @@ mod tests {
         config.core_size = CoreSize(448);
         config.core_size_max = CoreSizeMax(896);
         config.core_size_cycle_epochs = CoreSizeCycleEpochs(4);
+        config.core_size_hold_epochs = CoreSizeHoldEpochs(3);
         config.orbit_size = OrbitSize(64);
         config.attestation_subnet_count_izar = AttestationSubnetCountIzar(2);
         config.subnets_per_node_izar = SubnetsPerNodeIzar(2);
@@ -14113,6 +14124,7 @@ mod tests {
                 "CORE_SIZE",
                 "CORE_SIZE_MAX",
                 "CORE_SIZE_CYCLE_EPOCHS",
+                "CORE_SIZE_HOLD_EPOCHS",
                 "ORBIT_SIZE",
                 "ATTESTATION_SUBNET_COUNT_IZAR",
                 "SUBNETS_PER_NODE_IZAR",

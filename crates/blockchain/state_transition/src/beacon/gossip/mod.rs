@@ -240,7 +240,7 @@ pub enum IgnoreReason {
     /// may include (EIP-8558).
     BeforePqUpgrade,
     /// An attester slashing on its own (gossip or the Beacon API) while
-    /// EIP-8560 applies at the wall clock's epoch, in gloas or heze: ignored
+    /// EIP-8560 applies at the wall clock's epoch: ignored
     /// before any other rule of the topic, never applied to fork choice,
     /// never relayed.
     AttesterSlashingsDisabled,
@@ -411,16 +411,14 @@ pub enum RejectReason {
     SubcommitteeIndex,
     /// A PQ payload attestation's slot is before the PQ fork.
     PrePqSlot,
-    /// A PQ attester slashing carries more signatures than a block can
-    /// (`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`), or a PQ block's
-    /// attestations or attester slashings carry more in total than it may
+    /// A PQ block's attestations carry more signatures in total than it may
     /// (EIP-8558).
     TooManySignatures,
-    /// An attestation or attester slashing in a PQ block does not carry one
+    /// An attestation in a PQ block does not carry one
     /// signature for each attester it names (EIP-8558).
     WrongSignatureCount,
     /// A block subject to EIP-8560 (its slot's epoch at or after
-    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH` and before Izar) whose body carries an attester slashing.
+    /// `ATTESTER_SLASHINGS_DISABLED_EPOCH`) whose body carries an attester slashing.
     AttesterSlashingsDisabled,
 }
 

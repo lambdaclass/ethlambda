@@ -631,7 +631,7 @@ pub mod mainnet {
     /// every member's vote carries its own leanXMSS signature. Bounds the PQ
     /// `PayloadTimelinessCommittee` (`Vector<ValidatorIndex, PTC_SIZE_IZAR>`)
     /// and each row of the PQ `BeaconState.ptc_window`.
-    pub const PTC_SIZE_IZAR: usize = 32;
+    pub const PTC_SIZE_IZAR: usize = 64;
 
     /// Epochs whose attesting sets the state holds: the previous, current and
     /// next. The length of `BeaconState.attesting_sets`
@@ -649,23 +649,21 @@ pub mod mainnet {
     /// `LIMIT`).
     pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 
-    /// The most attestation signatures a block carries, in its attestations
-    /// and its attester slashings together (`has_valid_signature_counts`).
+    /// The most attestation signatures a block carries
+    /// (`has_valid_signature_counts`).
     pub const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1_600;
-
-    /// The most of [`MAX_ATTESTATION_SIGNATURES_PER_BLOCK`] a block's attester
-    /// slashings take.
-    pub const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 128;
 
     /// The most signatures of orbit validators a block's attestations carry,
     /// so that after missed slots the rest is left to the core.
-    pub const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 128;
+    pub const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 96;
 
-    /// Bounds the PQ `BeaconBlockBody.attester_slashings`
-    /// (`AttesterSlashings`, with this `LIMIT`): enough attester slashings of
-    /// one validator each, two signatures apiece, to fill
-    /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`].
-    pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 64;
+    // --- Execution requests ---
+
+    /// Bounds the PQ `ExecutionRequests.legacy_builder_deposits` (EIP-8394).
+    pub const MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: u64 = 64;
+
+    /// Bounds the PQ `ExecutionRequests.validator_deposits` (EIP-8394).
+    pub const MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD: u64 = 64;
 
     /// The most a validator's effective balance, and its sweep threshold, may
     /// reach from Izar on (EIP-8561): 8,192 ETH.
@@ -1249,23 +1247,21 @@ pub mod minimal {
     /// `LIMIT`).
     pub const MAX_ATTESTATIONS_IZAR: usize = 16;
 
-    /// The most attestation signatures a block carries, in its attestations
-    /// and its attester slashings together (`has_valid_signature_counts`). `[customized]`.
+    /// The most attestation signatures a block carries
+    /// (`has_valid_signature_counts`). `[customized]`.
     pub const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 128;
-
-    /// The most of [`MAX_ATTESTATION_SIGNATURES_PER_BLOCK`] a block's attester
-    /// slashings take. `[customized]`.
-    pub const MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64 = 64;
 
     /// The most signatures of orbit validators a block's attestations carry,
     /// so that after missed slots the rest is left to the core. `[customized]`.
     pub const MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 16;
 
-    /// Bounds the PQ `BeaconBlockBody.attester_slashings`
-    /// (`AttesterSlashings`, with this `LIMIT`): enough attester slashings of
-    /// one validator each, two signatures apiece, to fill
-    /// [`MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK`]. `[customized]`.
-    pub const MAX_ATTESTER_SLASHINGS_IZAR: usize = 32;
+    // --- Execution requests ---
+
+    /// Bounds the PQ `ExecutionRequests.legacy_builder_deposits` (EIP-8394).
+    pub const MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: u64 = 64;
+
+    /// Bounds the PQ `ExecutionRequests.validator_deposits` (EIP-8394).
+    pub const MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD: u64 = 64;
 
     /// The most a validator's effective balance, and its sweep threshold, may
     /// reach from Izar on (EIP-8561): 8,192 ETH.
@@ -1561,6 +1557,8 @@ shared! {
     MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize,
     MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
+    MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: u64,
+    MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD: u64,
     ATTESTING_SET_EPOCHS: usize,
     MAX_ATTESTATIONS_IZAR: usize,
     MAX_EFFECTIVE_BALANCE_IZAR: u64,
@@ -1630,9 +1628,7 @@ per_preset! {
     ptc_size_izar => PTC_SIZE_IZAR: usize,
     attesting_set_limit => ATTESTING_SET_LIMIT: usize,
     max_attestation_signatures_per_block => MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
-    max_attester_slashing_signatures_per_block => MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64,
     max_orbit_attestation_signatures_per_block => MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
-    max_attester_slashings_izar => MAX_ATTESTER_SLASHINGS_IZAR: usize,
 }
 
 // ================================================================
@@ -1680,7 +1676,6 @@ length_markers! {
     BuilderPendingPaymentsLength => builder_pending_payments_length,
     PtcSizeIzar => ptc_size_izar,
     AttestingSetLimit => attesting_set_limit,
-    MaxAttesterSlashingsIzar => max_attester_slashings_izar,
 }
 
 /// Preset values that a later fork retunes without changing any container's
@@ -2242,22 +2237,23 @@ mod tests {
         );
         in_both!(usize:
             PTC_SIZE_IZAR, ATTESTING_SET_EPOCHS, ATTESTING_SET_LIMIT, MAX_ATTESTATIONS_IZAR,
-            MAX_ATTESTER_SLASHINGS_IZAR,
         );
         in_both!(u64:
-            MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
-            MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+            MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
+            MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
+            MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD,
             MAX_EFFECTIVE_BALANCE_IZAR,
         );
     }
 
     /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
-    /// consensus-specs `orbit-measurements-v1.7.3` (`65328651`), key for key.
-    /// That branch raises mainnet's `ATTESTING_SET_LIMIT` (from 16,384) and
-    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (from 1,024).
+    /// consensus-specs master (`b118d368`, what v1.7.5 will be) with the values
+    /// of `orbit-measurements-v1.7.4` (`4f13fb1d`), key for key. That branch
+    /// raises mainnet's `ATTESTING_SET_LIMIT` (master's is 16,384) and
+    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (master's is 576).
     #[test]
     fn izar_values_match_the_specifications_preset_files() {
-        assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (32, 8));
+        assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (64, 8));
         assert_eq!(mainnet::ATTESTING_SET_EPOCHS, 3);
         assert_eq!(
             (mainnet::ATTESTING_SET_LIMIT, minimal::ATTESTING_SET_LIMIT),
@@ -2273,25 +2269,19 @@ mod tests {
         );
         assert_eq!(
             (
-                mainnet::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
-                minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
-            ),
-            (128, 64)
-        );
-        assert_eq!(
-            (
                 mainnet::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
                 minimal::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK
             ),
-            (128, 16)
+            (96, 16)
         );
-        assert_eq!(
-            (
-                mainnet::MAX_ATTESTER_SLASHINGS_IZAR,
-                minimal::MAX_ATTESTER_SLASHINGS_IZAR
-            ),
-            (64, 32)
-        );
+        for requests in [
+            mainnet::MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
+            minimal::MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
+            mainnet::MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD,
+            minimal::MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD,
+        ] {
+            assert_eq!(requests, 64);
+        }
         assert_eq!(
             (
                 mainnet::MAX_EFFECTIVE_BALANCE_IZAR,
@@ -2308,8 +2298,8 @@ mod tests {
 
     /// The constraints the Izar specification states between its values: a PTC
     /// redrawn at the upgrade keeps the first `PTC_SIZE_IZAR` members of
-    /// gloas's (both presets); and the attester slashing share leaves room for
-    /// two slots of attestations, for mainnet at the measurements cycle's
+    /// gloas's (both presets); and a block has room for two slots of
+    /// attestations, for mainnet at the measurements cycle's
     /// largest core and for minimal at its config's.
     #[test]
     fn pq_values_keep_the_specifications_constraints() {
@@ -2322,15 +2312,8 @@ mod tests {
         assert!(core + orbit <= mainnet::ATTESTING_SET_LIMIT as u64);
         let slots = mainnet::SLOTS_PER_EPOCH;
         let all = mainnet::MAX_ATTESTATION_SIGNATURES_PER_BLOCK;
-        let slashing = mainnet::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK;
-        assert!(all >= slashing + 2 * (core + orbit) / slots);
+        assert!(all >= 2 * (core + orbit) / slots);
         let all = minimal::MAX_ATTESTATION_SIGNATURES_PER_BLOCK;
-        let minimal_slashing = minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK;
-        assert!(all >= minimal_slashing + 2 * (224 + 32) / minimal::SLOTS_PER_EPOCH);
-        assert_eq!(2 * mainnet::MAX_ATTESTER_SLASHINGS_IZAR as u64, slashing);
-        assert_eq!(
-            2 * minimal::MAX_ATTESTER_SLASHINGS_IZAR as u64,
-            minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK
-        );
+        assert!(all >= 2 * (224 + 32) / minimal::SLOTS_PER_EPOCH);
     }
 }

@@ -190,11 +190,29 @@ pub const PQ_RUNNERS: &[&str] = &[
     "transition",
 ];
 
-/// The root of the extracted fixture tree.
+/// Names a fixture tree to run instead of the release's: the
+/// `<preset>/<fork>/<runner>/...` tree `make test reftests=true` writes in a
+/// consensus-specs checkout.
+const FIXTURES_VAR: &str = "BEACON_SPEC_FIXTURES";
+
+/// Whether the PQ cases are older than the rules here: the release's
+/// are v1.7.4's, and Izar is at consensus-specs `b118d368` (v1.7.5), which
+/// changed its state and its execution requests. `ssz_static` leaves out only
+/// the containers that changed ([`ssz_static`]). Vectors named by
+/// [`FIXTURES_VAR`] all run. Remove this once the release is v1.7.5.
+pub fn izar_cases_are_stale() -> bool {
+    std::env::var_os(FIXTURES_VAR).is_none()
+}
+
+/// The root of the extracted fixture tree, or of the one [`FIXTURES_VAR`]
+/// names.
 ///
 /// Panics rather than skipping when the fixtures are absent. A spec suite that
 /// reports success because it found nothing to run is worse than one that fails.
 pub fn fixture_root() -> PathBuf {
+    if let Some(root) = std::env::var_os(FIXTURES_VAR) {
+        return PathBuf::from(root);
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../consensus-spec-tests")
         .join("tests");
@@ -600,7 +618,8 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 /// A case whose fork this crate does not implement is marked ignored rather than
 /// run, which is what [`Case::in_scope`] gates, and so is an unsigned PQ case
 /// (`bls_setting: 2`): its stub signatures would get it rejected whatever rule
-/// it is about. The harness used to tally those
+/// it is about, and so is one from before the rules here
+/// ([`izar_cases_are_stale`]). The harness used to tally those
 /// itself and print the count; the test harness counts ignored tests already,
 /// and names each one, which is strictly more than the tally said.
 ///
@@ -612,7 +631,8 @@ pub fn case_trial(
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
     let unsigned_pq = case.fork == ForkName::Pq && fork_choice::bls_ignored(&case);
-    let ignored = !case.in_scope() || unsigned_pq;
+    let stale = case.fork == ForkName::Pq && runner != "ssz_static" && izar_cases_are_stale();
+    let ignored = !case.in_scope() || unsigned_pq || stale;
     let name = format!("{runner}/{}", case.id());
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }

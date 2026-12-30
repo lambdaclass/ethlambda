@@ -835,10 +835,8 @@ fn run(
                 let request: electra::DepositRequest = case.ssz("deposit_request");
                 electra_stf::process_deposit_request(state, &request)
             }
-            ForkName::Pq => {
-                let request: electra::DepositRequest = case.ssz("deposit_request");
-                pq_stf::process_deposit_request(state, &request)
-            }
+            // Izar refunds them instead (EIP-8394).
+            ForkName::Pq => return Err("izar has no process_deposit_request".to_owned()),
             ForkName::Lean => lean_is_not_a_fixture_fork("deposit_request"),
         },
         // PQ ignores a request naming a BLS key (EIP-8530).
@@ -867,8 +865,13 @@ fn run(
         // way the validator registry's own deposit/withdrawal/consolidation
         // requests are.
         "builder_deposit_request" if case.fork == ForkName::Pq => {
-            let request: gloas::BuilderDepositRequest = case.ssz("builder_deposit_request");
+            let request: pq::BuilderDepositRequest = case.ssz("builder_deposit_request");
             pq_stf::process_builder_deposit_request(state, &request, config)
+        }
+        // New in Izar (EIP-8394).
+        "validator_deposit_request" => {
+            let request: pq::ValidatorDepositRequest = case.ssz("validator_deposit_request");
+            pq_stf::process_validator_deposit_request(state, &request)
         }
         "builder_deposit_request" => {
             let request: gloas::BuilderDepositRequest = case.ssz("builder_deposit_request");

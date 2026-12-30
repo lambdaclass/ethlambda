@@ -62,7 +62,15 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        let config = pq_config();
+        Self::with_config(pq_config())
+    }
+
+    /// A chain EIP-8560 applies to from genesis.
+    fn disabling_attester_slashings() -> Self {
+        Self::with_config(pq_config().with_attester_slashings_disabled_epoch(0))
+    }
+
+    fn with_config(config: Config) -> Self {
         let signers = Signers::new(validators(), 8, 2 * preset::slots_per_epoch());
         let now_ms = now_ms();
         let genesis_time = now_ms / 1000 - 2 * config.slot_duration_ms / 1000;
@@ -287,6 +295,10 @@ async fn the_spec_reports_every_pq_key() {
             "CORE_SIZE_CYCLE_EPOCHS",
             config.core_size_cycle_epochs.0.to_string(),
         ),
+        (
+            "CORE_SIZE_HOLD_EPOCHS",
+            config.core_size_hold_epochs.0.to_string(),
+        ),
         ("ORBIT_SIZE", config.orbit_size.0.to_string()),
         (
             "ATTESTATION_SUBNET_COUNT_IZAR",
@@ -308,17 +320,19 @@ async fn the_spec_reports_every_pq_key() {
             preset::max_attestation_signatures_per_block().to_string(),
         ),
         (
-            "MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK",
-            preset::max_attester_slashing_signatures_per_block().to_string(),
-        ),
-        (
             "MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK",
             preset::max_orbit_attestation_signatures_per_block().to_string(),
         ),
         (
-            "MAX_ATTESTER_SLASHINGS_IZAR",
-            preset::max_attester_slashings_izar().to_string(),
+            "MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD",
+            "64".to_string(),
         ),
+        (
+            "MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD",
+            "64".to_string(),
+        ),
+        ("LEGACY_BUILDER_DEPOSIT_REQUEST_TYPE", "0x03".to_string()),
+        ("VALIDATOR_DEPOSIT_REQUEST_TYPE", "0x07".to_string()),
         ("MAX_EFFECTIVE_BALANCE_IZAR", "8192000000000".to_string()),
         ("TIMELY_SOURCE_WEIGHT_IZAR", "15".to_string()),
         ("TIMELY_HEAD_WEIGHT_IZAR", "15".to_string()),
@@ -327,8 +341,10 @@ async fn the_spec_reports_every_pq_key() {
         assert_eq!(data[key], value, "{key}");
     }
     assert_eq!(data["DOMAIN_ORBIT"], "0x12000000");
-    // Removed from Izar in consensus-specs v1.7.3.
+    // Removed from Izar in consensus-specs v1.7.3 and v1.7.5.
     for removed in [
+        "MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK",
+        "MAX_ATTESTER_SLASHINGS_IZAR",
         "VOLUNTARY_EXIT_REQUEST_TYPE",
         "SWEEP_THRESHOLD_REQUEST_TYPE",
     ] {
@@ -974,28 +990,32 @@ async fn pq_slashings_are_taken_and_bls_only_operations_refused() {
     assert_eq!(world.network.operations.lock().unwrap().len(), 1);
 }
 
-/// Izar ends EIP-8560, so with enforcement on (its default) a PQ chain takes
-/// attester slashings again: one POSTed to the pool is checked, published and
-/// pooled, and the next produced block slashes the validator it proves guilty.
+/// A PQ chain with attester slashings disabled refuses one POSTed to the pool
+/// (consensus-specs #6135). With enforcement off it is checked, published and
+/// pooled, and the next produced block carries it.
 #[tokio::test]
-async fn a_submitted_pq_attester_slashing_is_published_and_packed() {
+async fn a_submitted_pq_attester_slashing_is_taken_only_with_enforcement_off() {
     use ethlambda_types::beacon::operation::BeaconOperation;
 
-    let world = World::new();
-    assert!(world.store.enforce_eip_8560(), "on by default");
-    let app = world.app(Some(fake_engine().await));
+    let mut world = World::disabling_attester_slashings();
     let state = world.state();
     let data = chain::attestation_data(state, state.slot(), world.anchor.root);
     let slashing = chain::double_vote(state, data, &world.signers, &[2, 5], &[5]);
-    let reply = send(
-        &app,
-        post_json(
-            "/eth/v2/beacon/pool/attester_slashings",
-            Some("izar"),
-            serde_json::json!(slashing),
-        ),
-    )
-    .await;
+    let post = |app: Router| {
+        let body = serde_json::json!(slashing);
+        async move {
+            let path = "/eth/v2/beacon/pool/attester_slashings";
+            send(&app, post_json(path, Some("izar"), body)).await
+        }
+    };
+    assert!(world.store.enforce_eip_8560(), "on by default");
+    let reply = post(world.app(Some(fake_engine().await))).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(world.network.operations.lock().unwrap().is_empty());
+
+    world.store.set_enforce_eip_8560(false);
+    let app = world.app(Some(fake_engine().await));
+    let reply = post(app.clone()).await;
     assert_eq!(
         reply.status,
         StatusCode::OK,
@@ -1009,18 +1029,11 @@ async fn a_submitted_pq_attester_slashing_is_published_and_packed() {
         ))]
     );
 
-    // The packer keeps the validators who signed both votes, here 5 alone.
     let block = produce(&world, &app, 1).await.block;
     let [packed] = &block.body.attester_slashings[..] else {
         panic!("one slashing in the block");
     };
-    for (packed, posted) in [
-        (&packed.attestation_1, &slashing.attestation_1),
-        (&packed.attestation_2, &slashing.attestation_2),
-    ] {
-        assert_eq!(packed.data, posted.data);
-        assert_eq!(packed.attesting_indices[..], [5]);
-    }
+    assert_eq!(*packed, slashing);
 }
 
 /// A head still at heze, one epoch before the upgrade, asked for the PQ

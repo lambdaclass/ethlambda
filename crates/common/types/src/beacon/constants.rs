@@ -390,6 +390,11 @@ pub const MAXIMUM_GOSSIP_CLOCK_DISPARITY: u64 = 500;
 /// or a builder without a second, near-identical container.
 pub const BUILDER_INDEX_FLAG: u64 = 1 << 40;
 
+/// The builder index of a withdrawal that refunds a deposit of the contracts
+/// from before Izar (EIP-8394). No builder holds it: it has no registry entry
+/// and no balance.
+pub const BUILDER_INDEX_DEPOSIT_REFUND: u64 = BUILDER_INDEX_FLAG - 1;
+
 /// The builder index a proposer's own `ExecutionPayloadBid` carries when it
 /// is building its own payload rather than buying one from a registered
 /// builder.
@@ -435,6 +440,16 @@ pub const VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x05;
 /// The first byte identifying an execution layer request as a builder PQ
 /// registration request (heze, EIP-8483).
 pub const BUILDER_PQ_REGISTRATION_REQUEST_TYPE: u8 = 0x06;
+/// [`BUILDER_DEPOSIT_REQUEST_TYPE`] under the name it has from Izar on, where
+/// the post-quantum deposit contract's builder deposits take the old name.
+pub const LEGACY_BUILDER_DEPOSIT_REQUEST_TYPE: u8 = BUILDER_DEPOSIT_REQUEST_TYPE;
+/// The first byte identifying an execution layer request as a validator
+/// deposit of the post-quantum deposit contract (Izar, EIP-8394).
+pub const VALIDATOR_DEPOSIT_REQUEST_TYPE: u8 = 0x07;
+/// The first byte identifying an execution layer request as a builder deposit
+/// of the post-quantum deposit contract (EIP-8394): the specification's
+/// `BUILDER_DEPOSIT_REQUEST_TYPE` from Izar on, which is `0x03` before.
+pub const BUILDER_DEPOSIT_REQUEST_TYPE_IZAR: u8 = 0x08;
 
 /// Index into `store.block_timeliness[root]` for whether the block itself
 /// arrived before the (ordinary) attestation deadline: the one deadline every
@@ -524,10 +539,6 @@ pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
 /// key (`XMSS_DEPOSIT_PREFIX`, `Bytes8()`). A compressed BLS key always has
 /// the top bit of its first byte set, so no BLS key starts with it.
 pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
-
-/// Appended to a BLS key and withdrawal credentials to derive the XMSS key a
-/// legacy validator deposit is for.
-pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 
 /// The [`Validator`](super::containers::pq::Validator) record's `version`
 /// (Izar): every record the specification builds has version 0.

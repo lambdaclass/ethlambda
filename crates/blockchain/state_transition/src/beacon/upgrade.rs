@@ -1636,34 +1636,31 @@ fn initiate_legacy_validator_exits(
     Ok(())
 }
 
-/// `process_legacy_deposits` (Izar `fork.md`): the pending deposits, those for
-/// existing validators renamed to their XMSS keys, those naming an XMSS key
-/// (not valid before the upgrade) removed. A deposit for a validator that
-/// does not exist yet keeps its BLS key; the validator it creates is exited
-/// at once.
+/// `process_legacy_deposits` (Izar `fork.md`): refunds every pending deposit as
+/// a builder withdrawal, after the builder payments already there. Heze
+/// ignores a top-up's withdrawal credentials, so its refund goes to the
+/// validator's execution address when it has one.
 fn process_legacy_deposits(pre: &heze::BeaconState, post: &mut BeaconState) -> Result<()> {
-    // `validator_bls_pubkeys.index(...)`: the first validator holding a key.
-    let mut first_index: HashMap<BlsPubkey, ValidatorIndex> = HashMap::new();
-    for (index, validator) in pre.validators.iter().enumerate() {
-        first_index
-            .entry(validator.pubkey)
-            .or_insert(index as ValidatorIndex);
+    // `bls_pubkey_to_validator`: the last validator holding a key.
+    let mut credentials_of: HashMap<BlsPubkey, Bytes32> = HashMap::new();
+    if !pre.pending_deposits.is_empty() {
+        for validator in pre.validators.iter() {
+            credentials_of.insert(validator.pubkey, validator.withdrawal_credentials);
+        }
     }
-    let mut deposits: Vec<electra::PendingDeposit> = Vec::new();
     for deposit in pre.pending_deposits.iter() {
-        let pubkey = if let Some(&index) = first_index.get(&deposit.pubkey) {
-            post.pq_validator(index)?.pubkey().to_request_key()
-        } else if pq_helpers::is_legacy_pubkey(&deposit.pubkey) {
-            deposit.pubkey
-        } else {
-            continue;
-        };
-        deposits.push(electra::PendingDeposit {
-            pubkey,
-            ..deposit.clone()
-        });
+        let credentials = credentials_of
+            .get(&deposit.pubkey)
+            .filter(|credentials| {
+                matches!(
+                    credentials.0[0],
+                    constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX
+                        | constants::COMPOUNDING_WITHDRAWAL_PREFIX
+                )
+            })
+            .unwrap_or(&deposit.withdrawal_credentials);
+        crate::beacon::stf::pq::queue_legacy_deposit_refund(post, credentials, deposit.amount)?;
     }
-    pq_helpers::pq_state_mut(post, "process_legacy_deposits")?.pending_deposits = deposits.into();
     Ok(())
 }
 
@@ -1828,12 +1825,12 @@ fn builder_of_payment<'a>(
 /// sync committees and the registrations leave the state. Then, on the new
 /// state and in the specification's order: the pending and registered
 /// consolidations are applied without churn ([`process_consolidations`]), the
-/// pending deposits and partial withdrawals are carried over
-/// ([`process_legacy_deposits`], [`process_legacy_partial_withdrawals`]), the
-/// validators left with derived keys exit
-/// ([`initiate_legacy_validator_exits`]), effective balances take in what the
-/// consolidations moved, and the builder payments are settled
-/// ([`process_builder_payments`]).
+/// pending partial withdrawals are carried over
+/// ([`process_legacy_partial_withdrawals`]), the validators left with derived
+/// keys exit ([`initiate_legacy_validator_exits`]), the builder payments are
+/// settled ([`process_builder_payments`]), the pending deposits are refunded
+/// ([`process_legacy_deposits`]), and effective balances take in what the
+/// consolidations moved.
 ///
 /// It then adds the attesting sets: those of the upgrade epoch and the next
 /// are computed from the upgraded registry, then the proposer lookahead and
@@ -1910,14 +1907,15 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
         next_withdrawal_index: pre.next_withdrawal_index,
         next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
         historical_summaries: pre.historical_summaries.clone(),
-        deposit_balance_to_consume: pre.deposit_balance_to_consume,
+        // [Modified in Izar:EIP8394] The new deposit queue starts empty.
+        deposit_balance_to_consume: 0,
         exit_balance_to_consume: pre.exit_balance_to_consume,
         earliest_exit_epoch: pre.earliest_exit_epoch,
         consolidation_balance_to_consume: pre.consolidation_balance_to_consume,
         earliest_consolidation_epoch: pre.earliest_consolidation_epoch,
-        // [Modified in Izar:EIP8530] The deposits and partial withdrawals are
-        // carried over below; no pending consolidation survives.
-        pending_deposits: Default::default(),
+        // [Modified in Izar:EIP8394] Removed `pending_deposits`.
+        // [Modified in Izar:EIP8530] The partial withdrawals are carried over
+        // below; no pending consolidation survives.
         pending_partial_withdrawals: Default::default(),
         pending_consolidations: Default::default(),
         // [Modified in PQ:EIP8558] Filled below, from the upgraded state.
@@ -1941,16 +1939,19 @@ pub fn upgrade_to_pq(pre: &BeaconState, config: &Config) -> Result<BeaconState> 
             .expect("built at exactly ATTESTING_SET_EPOCHS"),
         // [New in PQ:EIP8558]
         core_entry_balance: 0,
+        // [New in Izar:EIP8394]
+        pending_validator_deposits: Default::default(),
     };
     let mut post = BeaconState::Pq(post);
 
     // [New in Izar:EIP8530:EIP8561]
     process_consolidations(pre, &mut post)?;
-    process_legacy_deposits(pre, &mut post)?;
     process_legacy_partial_withdrawals(pre, &mut post)?;
     initiate_legacy_validator_exits(pre, &mut post, config)?;
-    crate::beacon::stf::epoch::electra::process_effective_balance_updates(&mut post)?;
     process_builder_payments(pre_state, pre, &mut post)?;
+    // [New in Izar:EIP8394]
+    process_legacy_deposits(pre, &mut post)?;
+    crate::beacon::stf::epoch::electra::process_effective_balance_updates(&mut post)?;
     // The draws below read the registry many times over; fold the writes
     // above into its tree first.
     post.apply_pending_mutations();
@@ -2534,22 +2535,31 @@ mod tests {
         inner.builder_pending_payments[1] = payment(1, u64::MAX / 4);
         inner.builder_pending_payments[2] = payment(1, 0);
 
-        // Pending deposits: for validator 6 (renamed to its new key), for a
-        // key nobody holds (kept), and one naming an XMSS key (removed).
-        let deposit = |pubkey: BlsPubkey| electra::PendingDeposit {
+        // Pending deposits: for a validator (refunded to its address), for
+        // keys nobody holds, with an address and without one.
+        let deposit = |pubkey: BlsPubkey, prefix: u8, amount: u64| electra::PendingDeposit {
             pubkey,
-            withdrawal_credentials: Bytes32::repeat_byte(1),
-            amount: 1,
+            withdrawal_credentials: address_credentials(prefix, 0xdd),
+            amount,
             signature: Default::default(),
             slot: 0,
         };
-        let sixth = inner.validators.get(6).unwrap().pubkey;
+        let sixth = inner.validators.get_mut(6).unwrap();
+        sixth.withdrawal_credentials =
+            address_credentials(constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX, 0x66);
+        let sixth = sixth.pubkey;
         inner.pending_deposits = vec![
-            deposit(sixth),
-            deposit(BlsPubkey([0xb7; 48])),
-            deposit(XmssPubkey([0x42; 40]).to_request_key()),
+            deposit(sixth, constants::BLS_WITHDRAWAL_PREFIX, 1),
+            deposit(
+                BlsPubkey([0xb7; 48]),
+                constants::BUILDER_WITHDRAWAL_PREFIX,
+                2,
+            ),
+            deposit(BlsPubkey([0xb8; 48]), constants::BLS_WITHDRAWAL_PREFIX, 4),
+            deposit(XmssPubkey([0x42; 40]).to_request_key(), 1, 8),
         ]
         .into();
+        inner.deposit_balance_to_consume = 5;
         for (slot, committee) in inner.ptc_window.iter_mut().enumerate() {
             for (seat, member) in committee.iter_mut().enumerate() {
                 *member = ((slot + seat) % count) as u64;
@@ -2558,13 +2568,21 @@ mod tests {
         inner
     }
 
+    /// Withdrawal credentials with `prefix` and an address of `byte`s.
+    fn address_credentials(prefix: u8, byte: u8) -> Bytes32 {
+        let mut credentials = Bytes32::ZERO;
+        credentials.0[0] = prefix;
+        credentials.0[12..].fill(byte);
+        credentials
+    }
+
     /// The upgrade gives each validator and builder its registered keys, and
     /// keys derived from its BLS key, exited, to each validator whose
     /// registration is missing or written after finality and each builder
     /// whose registration is missing or that is exiting (a builder's needs no
     /// finality); it
-    /// keeps or drops pending deposits by the key they name, settles the
-    /// payments of builders that lost theirs, and derives the first attesting
+    /// settles the payments of builders that lost theirs, refunds the pending
+    /// deposits after them, and derives the first attesting
     /// sets, the proposer lookahead and the payload timeliness committees
     /// from the upgraded registry.
     #[test]
@@ -2633,21 +2651,25 @@ mod tests {
         assert_eq!(inner.builder_pending_payments[0].withdrawal.amount, 3);
         assert_eq!(inner.builder_pending_payments[1], Default::default());
         assert_eq!(inner.builder_pending_payments[2], Default::default());
-        let paid: Vec<u64> = inner
+        let refund = |address: ExecutionAddress, amount| {
+            (constants::BUILDER_INDEX_DEPOSIT_REFUND, address, amount)
+        };
+        let paid: Vec<(u64, ExecutionAddress, u64)> = inner
             .builder_pending_withdrawals
             .iter()
-            .map(|withdrawal| withdrawal.builder_index)
+            .map(|paid| (paid.builder_index, paid.fee_recipient, paid.amount))
             .collect();
-        assert_eq!(paid, [1]);
-
-        let keys: Vec<BlsPubkey> = inner.pending_deposits.iter().map(|d| d.pubkey).collect();
         assert_eq!(
-            keys,
+            paid,
             [
-                inner.validators.get(6).unwrap().pubkey().to_request_key(),
-                BlsPubkey([0xb7; 48])
+                (1, ExecutionAddress::ZERO, 3),
+                refund(ExecutionAddress::repeat_byte(0x66), 1),
+                refund(ExecutionAddress::repeat_byte(0xdd), 2),
+                refund(ExecutionAddress::repeat_byte(0xdd), 8),
             ]
         );
+        assert_eq!(inner.deposit_balance_to_consume, 0);
+        assert!(inner.pending_validator_deposits.is_empty());
 
         // Epoch 0's attesting set is empty; the upgrade epoch's and the next's
         // share a core of the largest non-exiting candidates, their orbits
@@ -3252,6 +3274,7 @@ mod tests {
     #[test]
     fn builders_inherit_registrations_and_payments_use_the_quorum_before_the_upgrade() {
         let mut pre = izar_case();
+        pre.pending_deposits = Default::default();
         pre.builders.get_mut(2).unwrap().deposit_epoch = FORK_EPOCH - 1;
         pre.builder_pq_registrations.get_mut(1).unwrap().slot = 0;
         // Consolidating balance no effective balance counted raises the total.
@@ -3338,8 +3361,9 @@ mod tests {
     }
 
     /// The first PQ block on a full heze parent verifies the parent's requests
-    /// against its bid like any other parent's, and heze's registration requests
-    /// are not processed.
+    /// against its bid, which committed to heze's container, and processes none
+    /// of the deposits or registrations among them; a deposit of the
+    /// post-quantum contract, which heze has no field for, is refused.
     #[test]
     fn the_first_pq_block_takes_a_full_heze_parents_requests() {
         let config = pq_config();
@@ -3353,6 +3377,15 @@ mod tests {
                 sweep_threshold: 0,
             })
             .unwrap();
+        requests.deposits.push(electra::DepositRequest {
+            pubkey: BlsPubkey([0x98; 48]),
+            withdrawal_credentials: Default::default(),
+            amount: 32_000_000_000,
+            signature: Default::default(),
+            index: 0,
+        });
+        requests.builder_deposits.push(Default::default()).unwrap();
+        let requests = requests;
         let mut pre = heze_before_the_upgrade(FORK_EPOCH);
         let block_hash = ExecutionBlockHash::repeat_byte(0x5f);
         pre.latest_execution_payload_bid = gloas::ExecutionPayloadBid {
@@ -3384,22 +3417,33 @@ mod tests {
             .map(|()| state)
         };
 
-        let applied = process(requests).unwrap();
+        let applied = process(requests.clone().into()).unwrap();
         let BeaconState::Pq(inner) = &applied else {
             panic!("a PQ state")
         };
         assert_eq!(inner.latest_block_hash, block_hash, "the parent is full");
-        assert_eq!(inner.validators, {
-            let BeaconState::Pq(before) = &post else {
-                unreachable!()
-            };
-            before.validators.clone()
-        });
+        let BeaconState::Pq(before) = &post else {
+            unreachable!()
+        };
+        assert_eq!(inner.validators, before.validators);
+        assert_eq!(inner.builders, before.builders);
+        assert!(inner.pending_validator_deposits.is_empty());
 
         assert!(matches!(
             process(pq::ExecutionRequests::default()),
             Err(Error::SpecAssert(
-                "process_parent_execution_payload: hash_tree_root(requests) == parent_bid.execution_requests_root"
+                "process_parent_execution_payload: requests_root == parent_bid.execution_requests_root"
+            ))
+        ));
+        let mut with_deposit = pq::ExecutionRequests::from(requests);
+        with_deposit
+            .validator_deposits
+            .push(Default::default())
+            .unwrap();
+        assert!(matches!(
+            process(with_deposit),
+            Err(Error::SpecAssert(
+                "process_parent_execution_payload: a pre-Izar parent has no post-quantum deposit"
             ))
         ));
     }
