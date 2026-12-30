@@ -75,7 +75,8 @@
 //!   sampled columns (`BlockChainServer::ask_execution_client_for_columns`),
 //!   with the bid's commitments, under the same age bound and budget, and
 //!   without the proposer precheck: its block has imported by then. The
-//!   sidecars are gloas's, named by the block ([`spawn_gloas_fetch`]).
+//!   sidecars are gloas's, named by the block ([`spawn_gloas_fetch`]). Not for
+//!   an envelope this node published with its columns.
 //!
 //! The cell computation is CPU-heavy, so it runs on tokio's blocking pool: off
 //! the async runtime and off the chain actor, which only ever sees the

@@ -1077,8 +1077,8 @@ What arrives together is what combines. The chain actor's once-a-slot re-ask
 of every held block and every envelope held for columns is one message
 (`fetch_blocks`, `redrive_held_columns`), as is a replay's re-ask of its
 contested keys. A block asked about on its own (a fresh hold of a block older
-than the current slot, an envelope's first hold) is a batch of one and goes
-out at once, so it waits for nothing. Retries scheduled at different times,
+than the current slot, the first hold of an envelope this node did not publish
+with its columns) is a batch of one and goes out at once, so it waits for nothing. Retries scheduled at different times,
 and the retries of answers settled after their checks, which finish one block
 at a time, still go out on their own.
 
