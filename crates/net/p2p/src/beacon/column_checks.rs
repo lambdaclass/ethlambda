@@ -943,6 +943,7 @@ pub(crate) mod tests {
                 ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
             >,
             _arrival: BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), ActorError> {
             Ok(())
         }
