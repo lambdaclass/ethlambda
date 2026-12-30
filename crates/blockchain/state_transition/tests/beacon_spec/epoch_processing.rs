@@ -44,8 +44,6 @@
 //!   `proposer_lookahead` of its own, likewise with no earlier-fork
 //!   counterpart.
 
-use std::sync::Arc;
-
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::BeaconState;
@@ -324,16 +322,15 @@ fn apply(
 }
 
 pub fn trials() -> Vec<Trial> {
-    let config = Arc::new(Config::active());
     let cases = collect_all_handlers(preset(), "epoch_processing");
     let mut trials = vec![super::discovery_trial("epoch_processing", cases.len())];
 
     for (handler, case) in cases {
-        let config = Arc::clone(&config);
         trials.push(super::case_trial("epoch_processing", case, move |case| {
             let mut state = BeaconState::from_ssz(case.fork, &case.ssz_bytes("pre"))
                 .map_err(|err| format!("the fixture's pre-state does not decode: {err:?}"))?;
 
+            let config = super::case_config(case);
             let outcome = apply(&handler, case.fork, &mut state, &config);
             super::check_transition(case, outcome, &state)
         }));

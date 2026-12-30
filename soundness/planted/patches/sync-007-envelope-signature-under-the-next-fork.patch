@@ -2,14 +2,15 @@
 # Invariant: SYNC-007
 # Expect: beacon::stf::gloas::tests::a_state_past_a_fork_checks_the_signature_under_the_blocks_fork
 diff --git a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
+index 6346258..7fcd848 100644
 --- a/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
 +++ b/crates/blockchain/state_transition/src/beacon/stf/gloas.rs
-@@ -706,7 +706,7 @@ pub fn verify_execution_payload_envelope_signature(
+@@ -712,7 +712,7 @@ pub fn verify_execution_payload_envelope_signature(
              .pubkey
      };
  
 -    let block_epoch = compute_epoch_at_slot(state.latest_block_header().slot);
 +    let block_epoch = get_current_epoch(state);
      let domain = get_domain(state, constants::DOMAIN_BEACON_BUILDER, Some(block_epoch));
-     let signing_root = compute_signing_root(signed_envelope.message.hash_tree_root(), domain);
+     let signing_root = compute_signing_root(signed_envelope.message_root(), domain);
      Ok(bls::verify(

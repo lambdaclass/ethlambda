@@ -45,6 +45,7 @@ use std::num::NonZeroUsize;
 
 use lru::LruCache;
 
+use super::execution_payload_bid::vote_committee_state;
 use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
@@ -305,7 +306,9 @@ pub fn checks_after_signature(
 
     // Committees for the target epoch, through the shared cache.
     let committees = store.committee_cache();
-    let epoch_committees = committees.committees(state, target_epoch);
+    let advanced = vote_committee_state(store, state, beacon_block_root, target_epoch)?;
+    let committee_state = advanced.as_deref().unwrap_or(state);
+    let epoch_committees = committees.committees(committee_state, target_epoch);
     // [REJECT] The committee index is within range.
     if attestation.committee_index >= epoch_committees.committees_per_slot() {
         return Err(Outcome::Reject(RejectReason::CommitteeIndex));

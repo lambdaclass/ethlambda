@@ -3,7 +3,7 @@
 //! of building its own payload.
 //!
 //! The rules are the specification's `validate_execution_payload_bid_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.3),
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.4),
 //! split like [`super::envelope`]:
 //! [`cheap_checks`] reads only the message, the market's seen state and the
 //! clock, so the p2p actor runs it inline; [`stateful_checks`] reads cached
@@ -21,8 +21,9 @@
 //!   22 read), and the cached checkpoint state of the bid's epoch otherwise.
 //! - `get_head(store)` is the head the chain actor recorded, with a fresh walk
 //!   only when none is recorded.
-//! - `seen.execution_payloads` is the market's known payloads: envelopes gossip
-//!   accepted or this node published, plus a pre-gloas parent's own payload.
+//! - The parent payload is looked up among fork choice's verified ones, as the
+//!   specification has it since consensus-specs #6103 (v1.7.4), plus a pre-gloas
+//!   parent's own payload, which `store.payloads` does not hold.
 
 use std::sync::Arc;
 
@@ -350,19 +351,55 @@ pub(crate) fn cached_checkpoint_state(
         return Some(state);
     }
     let state = store.cached_state(CacheKey::BlockState(root))?;
+    if state.slot() >= compute_start_slot_at_epoch(epoch) {
+        return store.advance_checkpoint_state(key, || Some(state));
+    }
+    advanced_checkpoint_state(store, epoch, root, &state)
+}
+
+/// [`cached_checkpoint_state`]'s advancement of `state`, `root`'s post-state
+/// from before `epoch`, wherever the caller has it from.
+fn advanced_checkpoint_state(
+    store: &Store,
+    epoch: Epoch,
+    root: Root,
+    state: &BeaconState,
+) -> Option<Arc<BeaconState>> {
     if epoch.saturating_sub(compute_epoch_at_slot(state.slot())) > MAX_GOSSIP_ADVANCE_EPOCHS {
         return None;
     }
-    let advance = || {
+    store.advance_checkpoint_state(CacheKey::CheckpointState { epoch, root }, || {
+        let mut advanced = state.clone();
         let target_slot = compute_start_slot_at_epoch(epoch);
-        if state.slot() >= target_slot {
-            return Some(state);
-        }
-        let mut advanced = (*state).clone();
         stf::process_slots(&mut advanced, target_slot, &store.config()).ok()?;
         Some(Arc::new(advanced))
+    })
+}
+
+/// `vote_state`, the post-state of a vote's `beacon_block_root`, advanced to
+/// `target_epoch` for the committees (consensus-specs #6108), or `None` when it
+/// names the same ones as it is: within `MIN_SEED_LOOKAHEAD` of the target,
+/// which is every vote on a chain that makes blocks. Further behind, its RANDAO
+/// mix for the epoch is not final yet. `IGNORE` when it is more than
+/// [`MAX_GOSSIP_ADVANCE_EPOCHS`] behind, or too many states are being advanced.
+pub(crate) fn vote_committee_state(
+    store: &Store,
+    vote_state: &BeaconState,
+    beacon_block_root: Root,
+    target_epoch: Epoch,
+) -> Result<Option<Arc<BeaconState>>, Outcome> {
+    if target_epoch <= get_current_epoch(vote_state) + preset::MIN_SEED_LOOKAHEAD {
+        return Ok(None);
+    }
+    let key = CacheKey::CheckpointState {
+        epoch: target_epoch,
+        root: beacon_block_root,
     };
-    store.advance_checkpoint_state(key, advance)
+    store
+        .cached_state(key)
+        .or_else(|| advanced_checkpoint_state(store, target_epoch, beacon_block_root, vote_state))
+        .map(Some)
+        .ok_or(Outcome::Ignore(IgnoreReason::StateUnavailable))
 }
 
 /// The exits a parent payload carried, for rule 21: the market's known payload
@@ -469,10 +506,11 @@ fn stateful_rules(
     if bid.fee_recipient != preferences.fee_recipient {
         return Err(ignore(IgnoreReason::FeeRecipientMismatch));
     }
-    // [IGNORE] The parent block hash is a known execution payload. Across the
-    // fork boundary, a pre-gloas parent's own payload counts.
-    let parent_gas_limit = match market.known_payload(bid.parent_block_hash) {
-        Some(known) => known.gas_limit,
+    // [IGNORE] The parent block hash is a verified execution payload's. One
+    // only seen on gossip may still be found invalid. Across the fork boundary,
+    // a pre-gloas parent's own payload counts.
+    let parent_gas_limit = match store.verified_payload_gas_limit(&bid.parent_block_hash) {
+        Some(gas_limit) => gas_limit,
         None => match pre_gloas_payload(&parent_state) {
             Some((block_hash, gas_limit)) if block_hash == bid.parent_block_hash => gas_limit,
             _ => return Err(ignore(IgnoreReason::ParentPayloadUnknown)),
@@ -962,6 +1000,42 @@ mod tests {
     }
 
     #[test]
+    fn a_vote_state_far_behind_its_target_is_advanced_for_the_committees() {
+        // Epoch 2, from which the state advances through real epoch ends.
+        let scene = scene_at(2 * slots_per_epoch(), |_| {});
+        let state = scene
+            .store
+            .cached_state(CacheKey::BlockState(PARENT))
+            .expect("the parent's state");
+        let epoch = get_current_epoch(&state);
+        let at = |target| vote_committee_state(&scene.store, &state, PARENT, target);
+
+        assert!(at(epoch).unwrap().is_none());
+        assert!(at(epoch + 1).unwrap().is_none());
+        assert_eq!(
+            at(epoch + 2).unwrap().expect("advanced").slot(),
+            compute_start_slot_at_epoch(epoch + 2)
+        );
+        assert_eq!(
+            at(epoch + MAX_GOSSIP_ADVANCE_EPOCHS + 1).err(),
+            Some(ignore(IgnoreReason::StateUnavailable))
+        );
+    }
+
+    /// Seen on gossip is not enough: the payload has to be verified.
+    #[test]
+    fn a_bid_on_a_payload_only_seen_on_gossip_is_ignored() {
+        let mut scene = scene();
+        assert_eq!(stateful(&scene, &scene.bid), Outcome::Accept);
+        assert!(scene.store.remove_verified_payload(&PARENT));
+        assert!(scene.market.known_payload(parent_block_hash()).is_some());
+        assert_eq!(
+            stateful(&scene, &scene.bid),
+            ignore(IgnoreReason::ParentPayloadUnknown)
+        );
+    }
+
+    #[test]
     fn a_bid_on_an_unknown_payload_is_ignored() {
         let scene = scene();
         let bid = scene.signed(|bid| bid.parent_block_hash = ExecutionBlockHash::repeat_byte(0x77));
@@ -983,17 +1057,16 @@ mod tests {
 
     #[test]
     fn a_bid_off_the_head_branch_is_ignored() {
-        let scene = scene();
-        // A known payload, but neither the head's nor its parent's.
+        let mut scene = scene();
+        // A verified payload, but neither the head's nor its parent's.
         let other = ExecutionBlockHash::repeat_byte(0x44);
-        scene
-            .market
-            .record_execution_payload(&envelope_with_gas_limit(
-                other,
-                PARENT_GAS_LIMIT,
-                PARENT,
-                vec![],
-            ));
+        let root = Root::repeat_byte(0x62);
+        insert_verified_envelope(
+            &mut scene.store,
+            root,
+            scene_parent_slot(),
+            envelope_with_gas_limit(other, PARENT_GAS_LIMIT, root, vec![]),
+        );
         let bid = scene.signed(|bid| bid.parent_block_hash = other);
         assert_eq!(
             stateful(&scene, &bid),
@@ -1096,28 +1169,15 @@ mod tests {
                 Root::repeat_byte(0x61),
                 vec![],
             ));
-        assert_eq!(
-            stateful(&scene, &scene.bid),
-            ignore(IgnoreReason::ParentPayloadUnverified)
-        );
+        assert_eq!(stateful(&scene, &scene.bid), Outcome::Accept);
 
         let exits = vec![(builder_pubkey(), ExecutionAddress::repeat_byte(1))];
-        let envelope = gloas::SignedExecutionPayloadEnvelope {
-            message: envelope_with_gas_limit(parent_block_hash(), PARENT_GAS_LIMIT, PARENT, exits),
-            signature: Default::default(),
-        };
-        // The scene's parent is a fulu-shaped block, which is all the other
-        // rules read of it. A stored envelope is its block's fork's
-        // container, so the parent that has one is a gloas block.
-        let mut parent = gloas::SignedBeaconBlock::default();
-        parent.message.slot = scene_parent_slot();
-        scene
-            .store
-            .insert_pending_block(PARENT, SignedBeaconBlock::Gloas(parent))
-            .expect("replace the parent");
-        scene
-            .store
-            .insert_verified_payload(scene_parent_slot(), &envelope.into());
+        insert_verified_envelope(
+            &mut scene.store,
+            PARENT,
+            scene_parent_slot(),
+            envelope_with_gas_limit(parent_block_hash(), PARENT_GAS_LIMIT, PARENT, exits),
+        );
         assert_eq!(
             stateful(&scene, &scene.bid),
             ignore(IgnoreReason::BuilderMayExit)

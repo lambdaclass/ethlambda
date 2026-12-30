@@ -44,8 +44,8 @@ use crate::beacon::helpers::electra::{
     initiate_validator_exit, is_eligible_for_activation_queue, pending_queue_fields,
 };
 use crate::beacon::helpers::misc::{
-    compute_activation_exit_epoch, compute_deposit_domain, compute_signing_root,
-    compute_start_slot_at_epoch,
+    compute_activation_exit_epoch, compute_deposit_domain, compute_epoch_at_slot,
+    compute_signing_root, compute_start_slot_at_epoch,
 };
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
 use crate::beacon::helpers::predicates::{is_active_validator, is_eligible_for_activation};
@@ -622,10 +622,13 @@ pub(crate) fn apply_pending_deposit(
     match existing_index {
         Some(index) => increase_balance(state, index as ValidatorIndex, deposit.amount),
         // [New in Heze:EIP8365] No new validator with BLS withdrawal
-        // credentials: the deposit is skipped without a refund, whenever it
-        // was submitted. Ahead of the signature check, as in the
-        // specification, so it costs no verification.
+        // credentials: the deposit is skipped without a refund. One processed
+        // before the fork is exempt, so its outcome does not depend on which
+        // side of the fork the queue reaches it (consensus-specs #6107). Ahead
+        // of the signature check, as in the specification, so it costs no
+        // verification.
         None if creates_no_bls_credential_validator(state.fork_name())
+            && compute_epoch_at_slot(deposit.slot) >= config.fork_epoch(ForkName::Heze)
             && deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX =>
         {
             Ok(())
@@ -656,6 +659,8 @@ pub(crate) fn apply_pending_deposit(
 /// Whether a pending deposit for an unknown key is dropped when it names BLS
 /// (`0x00`) withdrawal credentials (heze, EIP-8365), rather than creating a
 /// validator that can never be withdrawn or exited from the execution layer.
+/// Only for a deposit from the fork on: [`apply_pending_deposit`] checks its
+/// slot.
 ///
 /// Every fork that reaches [`apply_pending_deposit`] is named, so the fork
 /// after heze has to say whether it keeps the rule.

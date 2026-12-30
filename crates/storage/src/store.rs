@@ -1240,6 +1240,10 @@ pub(crate) struct BeaconScratch {
     /// `Table::ExecutionPayloadEnvelopes` for `is_payload_verified`'s
     /// membership test. The envelopes themselves are read from the table.
     pub(crate) verified_payloads: HashSet<H256>,
+    /// `verified_payloads` by execution block hash, with the block's root and
+    /// the payload's gas limit: what a builder's bid is judged on, read per
+    /// gossiped bid without decoding an envelope.
+    pub(crate) verified_payload_hashes: HashMap<ExecutionBlockHash, (H256, u64)>,
     /// Each imported block's payload link (which rules it is handled under,
     /// and which of its parent's payload branches it builds on), so the head
     /// computation reads both without decoding a block. Written by `on_block`,
@@ -7090,7 +7094,24 @@ impl Store {
             .put_batch(Table::ExecutionPayloadEnvelopes, entries)
             .expect("put execution payload envelope");
         batch.commit().expect("commit");
-        self.beacon.lock().unwrap().verified_payloads.insert(root);
+        let payload = envelope.payload();
+        let mut scratch = self.beacon.lock().unwrap();
+        scratch.verified_payloads.insert(root);
+        scratch
+            .verified_payload_hashes
+            .insert(payload.block_hash, (root, payload.gas_limit));
+    }
+
+    /// Gloas: the gas limit of the verified payload whose execution block hash
+    /// is `block_hash`, whichever block revealed it: the specification's lookup
+    /// among `store.payloads`' values. `None` when no verified payload has it.
+    pub fn verified_payload_gas_limit(&self, block_hash: &ExecutionBlockHash) -> Option<u64> {
+        self.beacon
+            .lock()
+            .unwrap()
+            .verified_payload_hashes
+            .get(block_hash)
+            .map(|&(_root, gas_limit)| gas_limit)
     }
 
     /// Gloas: forgets that `root`'s payload is verified and deletes its stored
@@ -7105,6 +7126,9 @@ impl Store {
             // The cached hash goes too: nothing may resolve a payload this
             // store no longer holds as a FULL node.
             scratch.el_block_hashes.remove(root);
+            scratch
+                .verified_payload_hashes
+                .retain(|_, (revealer, _)| revealer != root);
             scratch.verified_payloads.remove(root)
         };
         if let Some(slot) = beacon_block_slot(self.backend.as_ref(), root) {
@@ -7367,6 +7391,7 @@ impl Store {
         let view = self.backend.begin_read()?;
         let mut timeliness = HashMap::new();
         let mut payloads = HashSet::new();
+        let mut payload_hashes = HashMap::new();
         let mut gloas_roots = Vec::new();
         let mut el_hashes = Vec::new();
         let mut node_hashes = Vec::new();
@@ -7440,12 +7465,16 @@ impl Store {
             } else if unvalidated_pre_gloas_payload(view.as_ref(), &root) {
                 optimistic.push((root, slot));
             }
-            if view
+            if let Some(bytes) = view
                 .get(Table::ExecutionPayloadEnvelopes, &key)
                 .expect("get")
-                .is_some()
             {
                 payloads.insert(root);
+                if let Some(fork) = fork {
+                    let envelope = decode_stored_envelope(fork, slot, &root, &bytes)?;
+                    let payload = envelope.payload();
+                    payload_hashes.insert(payload.block_hash, (root, payload.gas_limit));
+                }
             }
         }
         // The finalized block is the window's floor, and its optimistic status
@@ -7536,6 +7565,7 @@ impl Store {
         scratch.pending_block_proposers = pending_proposers;
         scratch.block_timeliness.extend(timeliness);
         scratch.verified_payloads.extend(payloads);
+        scratch.verified_payload_hashes.extend(payload_hashes);
         // A pre-gloas block imported on `SYNCING` and not resolved before the
         // restart is optimistic still: its persisted verdict says so, and
         // without this the scratch would read it as validated, to consensus
@@ -15315,15 +15345,24 @@ mod tests {
         store.insert_verified_payload(slots_per_epoch(), &envelope);
         assert!(store.has_verified_payload(&root));
 
-        let reopened = reopen(backend);
+        let mut reopened = reopen(backend);
 
         assert!(reopened.has_verified_payload(&root));
+        let payload = envelope.payload();
+        let (block_hash, gas_limit) = (payload.block_hash, payload.gas_limit);
+        assert_eq!(
+            reopened.verified_payload_gas_limit(&block_hash),
+            Some(gas_limit)
+        );
         assert_eq!(
             reopened
                 .get_execution_payload_envelope(&root)
                 .expect("read"),
             Some(envelope)
         );
+
+        reopened.remove_verified_payload(&root);
+        assert_eq!(reopened.verified_payload_gas_limit(&block_hash), None);
     }
 
     #[test]

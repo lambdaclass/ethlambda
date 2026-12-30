@@ -209,8 +209,8 @@ mod tests {
     use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::{
         config::Config,
-        containers::BeaconState,
-        containers::gloas::{BuilderPendingPayment, BuilderPendingWithdrawal},
+        containers::gloas::{self, BuilderPendingPayment, BuilderPendingWithdrawal},
+        containers::{BeaconState, SignedBeaconBlock},
         primitives::ExecutionAddress,
     };
     use http_body_util::BodyExt as _;
@@ -250,6 +250,12 @@ mod tests {
 
         let (mut store, _) = gloas_store();
         let (slot, head_root) = store.beacon_head().expect("a head");
+        // An envelope is stored as its block's fork's container.
+        let mut block = gloas::SignedBeaconBlock::default();
+        block.message.slot = slot;
+        store
+            .insert_signed_block(head_root, SignedBeaconBlock::Gloas(block))
+            .expect("a gloas head");
         let envelope = crate::test_utils::gloas_envelope(head_root, slot).into();
         store.insert_verified_payload(slot, &envelope);
         let admission = RpcAdmission {

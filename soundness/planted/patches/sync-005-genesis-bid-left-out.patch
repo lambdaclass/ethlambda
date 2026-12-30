@@ -2,15 +2,16 @@
 # Invariant: SYNC-005
 # Expect: tests::a_gloas_genesis_block_carries_the_states_latest_bid
 diff --git a/bin/ethlambda/src/main.rs b/bin/ethlambda/src/main.rs
-index f1b1fbddd..c9202eeb2 100644
+index 2a178ebed..d496b1acf 100644
 --- a/bin/ethlambda/src/main.rs
 +++ b/bin/ethlambda/src/main.rs
-@@ -2737,7 +2737,7 @@ fn gloas_genesis_body(state: &BeaconState) -> gloas::BeaconBlockBody {
-     if let BeaconState::Gloas(gloas) = state
-         && gloas.latest_block_header.body_root != body.hash_tree_root()
-     {
--        body.signed_execution_payload_bid.message = gloas.latest_execution_payload_bid.clone();
-+        let _ = gloas;
+@@ -2783,7 +2783,8 @@ fn genesis_anchor_block(state: &BeaconState) -> SignedBeaconBlock {
+ /// describes; `get_forkchoice_store` then checks the block against the header
+ /// either way.
+ fn genesis_block_bid(state: &BeaconState, empty_body_root: H256) -> gloas::ExecutionPayloadBid {
+-    if state.latest_block_header().body_root == empty_body_root {
++    let _ = empty_body_root;
++    if true {
+         return gloas::ExecutionPayloadBid::default();
      }
-     body
- }
+     state

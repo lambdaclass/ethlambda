@@ -23,7 +23,7 @@
 //!
 //! # Which specification text
 //!
-//! The containers and the rules are consensus-specs `v1.7.3`'s, the pinned
+//! The containers and the rules are consensus-specs `v1.7.4`'s, the pinned
 //! fixture release: #5987's 80- and 40-byte PQ material, sweep threshold and
 //! consolidation registrations, #5990's slot of the latest write, #5975
 //! (registration for a validator with `0x01` credentials), #5956 (replacement
@@ -1320,11 +1320,14 @@ mod tests {
 
     #[test]
     fn a_deposit_creates_no_validator_with_bls_credentials_at_heze() {
-        let config = Config::active();
+        let config = Config::active().with_fork_epoch(ForkName::Heze, 1);
+        let fork_slot = preset::slots_per_epoch();
         let amount = preset::MIN_ACTIVATION_BALANCE;
         // Key 40 is no validator's: the test states hold default keys.
-        let bls = signed_pending_deposit(40, BLS_WITHDRAWAL_PREFIX, amount, &config);
-        let eth1 = signed_pending_deposit(41, ETH1_ADDRESS_WITHDRAWAL_PREFIX, amount, &config);
+        let mut bls = signed_pending_deposit(40, BLS_WITHDRAWAL_PREFIX, amount, &config);
+        bls.slot = fork_slot;
+        let mut eth1 = signed_pending_deposit(41, ETH1_ADDRESS_WITHDRAWAL_PREFIX, amount, &config);
+        eth1.slot = fork_slot;
 
         let mut heze_state = with_validators_at(ForkName::Heze, 8);
         apply_pending_deposit(&mut heze_state, &bls, &config).unwrap();
@@ -1332,6 +1335,13 @@ mod tests {
         apply_pending_deposit(&mut heze_state, &eth1, &config).unwrap();
         assert_eq!(heze_state.validator_count(), 9);
         assert_eq!(heze_state.validator(8).unwrap().pubkey, eth1.pubkey);
+
+        // Deposited in the last slot before the fork: exempt.
+        bls.slot = fork_slot - 1;
+        let mut exempt_state = with_validators_at(ForkName::Heze, 8);
+        apply_pending_deposit(&mut exempt_state, &bls, &config).unwrap();
+        assert_eq!(exempt_state.validator_count(), 9);
+        bls.slot = fork_slot;
 
         // Gloas, which the rule does not reach, still creates it.
         let mut gloas_state = with_validators_at(ForkName::Gloas, 8);
@@ -1341,7 +1351,7 @@ mod tests {
 
     #[test]
     fn a_top_up_with_bls_credentials_still_reaches_an_existing_validator_at_heze() {
-        let config = Config::active();
+        let config = Config::active().with_fork_epoch(ForkName::Heze, 0);
         let mut state = with_validators_at(ForkName::Heze, 8);
         let mut deposit = signed_pending_deposit(40, BLS_WITHDRAWAL_PREFIX, 7, &config);
         deposit.pubkey = BlsPubkey([3; 48]);

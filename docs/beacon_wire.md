@@ -118,7 +118,8 @@ index, and a dependent state is advanced at most four epochs. A bid is capped at
 (see the EIP-7688 bounds below). The node publishes both: a bid on the digest of
 its slot, preferences on the digest of the proposal slot, which in the epoch
 before gloas is the gloas digest already joined. Envelopes the node publishes
-itself are recorded as known payloads, since gossip never echoes them.
+itself are recorded in the market, since gossip never echoes them. A bid's parent
+payload has to be one fork choice verified; one only seen on gossip is IGNORE.
 
 This node joins that digest's topics an epoch ahead, as Lighthouse does since
 v8.3.0 and Prysm does, and so at the same moment as every peer that does: at
@@ -355,7 +356,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.3), run against the fork-choice head's post-state
+(consensus-specs v1.7.4), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. A head behind the wall
 clock's epoch is not held against the sender: see
 [spec_deviations.md](./spec_deviations.md). The seen records (the
@@ -706,15 +707,17 @@ thread, in this order:
 1. The vote's block is known (`Store::has_block`); if not, IGNORE.
 2. **Committees, signatures and ancestry all resolve against the vote block's
    own cached post-state**
-   (`store.cached_state(CacheKey::BlockState(beacon_block_root))`), not the
-   specification's head state and not the target checkpoint's state either.
-   Three reasons converge: it is the attested chain's own state, so its
-   shuffling is the one the attesters were actually assigned, where the head
-   (or a checkpoint reached by replaying a different branch) can name the
-   wrong one; it is an `O(1)` cache read rather than a lookup or a replay; and
+   (`store.cached_state(CacheKey::BlockState(beacon_block_root))`), as the
+   specification does since consensus-specs #6108 (v1.7.4; the head's before
+   it). It is the attested chain's own state, so its shuffling is the one the
+   attesters were actually assigned, where the head can name the wrong one;
+   it is an `O(1)` cache read rather than a lookup or a replay; and
    its own `block_roots` answers the ancestry questions without a
    `Store::block_index` / `LiveChain` scan, as far back as they reach
    (`SLOTS_PER_HISTORICAL_ROOT` slots: 8,192 on mainnet, 64 on minimal).
+   Only a state two or more epochs behind the target, whose RANDAO mix for that
+   epoch is not final, is advanced for the committees (`vote_committee_state`),
+   at most four epochs, IGNORE past that.
 3. The signatures that need only a pubkey, before any committee derivation: an
    aggregate's selection proof and aggregator signature, an attestation's own
    signature. An unknown validator index REJECTs here rather than paying for a

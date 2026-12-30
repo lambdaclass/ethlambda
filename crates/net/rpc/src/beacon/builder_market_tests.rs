@@ -705,6 +705,20 @@ impl World {
         self.market.record_signed_envelope(&envelope);
     }
 
+    /// [`Self::reveal_parent_payload`], with the payload verified too, as the
+    /// gossip rules ask of a bid's parent payload: the envelope of a block at
+    /// slot 1, off the head's chain.
+    fn verify_parent_payload(&mut self) {
+        self.reveal_parent_payload();
+        let parent_hash = self.prepared().inputs.head_block_hash;
+        let genesis_root = genesis_block_on(&self.config).message_hash_tree_root();
+        let revealer = self.block_at(1, genesis_root, H256::ZERO, parent_hash, 30_000_000);
+        let root = revealer.message_hash_tree_root();
+        self.store.insert_signed_block(root, revealer).unwrap();
+        let envelope = envelope_on(&self.config, root, 1, parent_hash, 30_000_000);
+        self.store.insert_verified_payload(1, &envelope);
+    }
+
     /// The latest bid of the head state: gloas's and heze's alike.
     fn state_bid(&self) -> ExecutionPayloadBid {
         self.state
@@ -2174,11 +2188,11 @@ fn bid_request(bid: &SignedExecutionPayloadBid) -> Request<Body> {
 }
 
 /// A world where a bid of builder 0 passes every rule: the preferences for the
-/// slot are cached and the parent payload is known.
+/// slot are cached and the parent payload is verified.
 fn world_ready_for_bids() -> World {
-    let world = World::bidding();
+    let mut world = World::bidding();
     world.prime_preferences(address(0xaa), 30_000_000);
-    world.reveal_parent_payload();
+    world.verify_parent_payload();
     world
 }
 

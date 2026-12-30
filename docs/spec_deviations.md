@@ -442,18 +442,16 @@ from the Beacon API, and no other way.
   often. The head record and the equivalence above give the same verdict
   without a replay.
 
-## Known execution payloads are gossip-accepted or self-published envelopes only
+## A pre-gloas parent's own payload counts for a bid
 
-- **The specification:** `seen.execution_payloads` holds a payload for every
-  envelope accepted from gossip.
-- **ethlambda:** the known payloads are the market's, a 256-entry LRU filled by
-  envelopes that passed gossip validation and by envelopes this node publishes
-  (gossip never echoes a node's own messages). They are not persisted, and an
-  envelope that was queued and verified later, or fetched by request and
-  response, does not count. After a restart bids on a pre-restart payload are
-  IGNORE until new envelopes arrive.
-- **Exception:** a pre-gloas parent's own payload counts as known, with its
-  execution payload header's gas limit, see the fork boundary entry below.
+- **The specification:** a bid's parent payload is looked up among the verified
+  ones, `store.payloads` (consensus-specs #6103, v1.7.4; before it, among those
+  seen on gossip). A pre-gloas block has no envelope, so its payload is not
+  there.
+- **ethlambda:** the same lookup (`Store::verified_payload_gas_limit`), however
+  the envelope arrived, and across restarts for unfinalized blocks. A pre-gloas
+  parent's own payload counts too, with its execution payload header's gas
+  limit, see the fork boundary entry below.
 
 ## Proposer preferences are judged off cached states only
 
@@ -1101,8 +1099,9 @@ message's slot and the signing domain from the config's fork schedule.
 - **Specification:** `p2p-interface.md`'s `get_sync_subcommittee_pubkeys` and
   `validator.md`'s `compute_subnets_for_sync_committee` pick the committee by
   the message's `slot + 1` (consensus-specs #5838, v1.7.0-beta.5; `state.slot +
-  1` before it), as ethlambda always has, but `get_domain(state, ..)` takes the
-  fork version from `state.fork`.
+  1` before it), as ethlambda always has, but at v1.7.4 `get_domain(state, ..)`
+  takes the fork version from `state.fork`. The next release is to take it from
+  the message's slot, as ethlambda does (consensus-specs #6110).
 - **ethlambda:** the domain comes from `Config`'s schedule at the message's
   epoch (`helpers::sync_committee`), and the validator client signs with the
   same domain. When the head is in the message's fork the answer is the
@@ -1137,9 +1136,10 @@ whose first slots are empty (`WallClock` in `gossip::operations`).
   invalid messages grows with their square.
 
 `payload_attestation_message` takes its domain from the schedule at the vote's
-slot too, and it and the sync committee topics look for the committee before
-the validator, so a head that cannot answer for the slot is an IGNORE whether
-or not it knows the validator.
+slot too. It is judged on the voted block's own state, as the specification has
+it since consensus-specs #6108. It and the sync committee topics look for the
+committee before the validator, so a state that cannot answer for the slot is an
+IGNORE whether or not it knows the validator.
 
 ## Sync committee subnets are joined on request, immediately
 

@@ -53,7 +53,8 @@
 //! since the order the fixture lists the leaves in is not reproducible here:
 //! `get_node_children` iterates a `HashMap`, while the generator walks dicts
 //! in insertion order.
-//! Only gloas cases name it; the walk needs gloas's payload-aware nodes.
+//! A pre-gloas case names no payload status (`get_head`'s cases since v1.7.4):
+//! [`viable_block_leaves`] walks blocks instead of payload-aware nodes there.
 //!
 //! # An `on_block` step implies more than the README documents
 //!
@@ -259,9 +260,8 @@ impl Checks {
 struct ViableLeafCheck {
     root: String,
     weight: u64,
-    /// Required on purpose: only gloas cases name this check, so a
-    /// pre-gloas-shaped leaf without a payload status fails to parse.
-    payload_status: u8,
+    /// Named from gloas on only.
+    payload_status: Option<u8>,
 }
 
 /// The expected votes of one block's payload committee, ordered by PTC
@@ -901,8 +901,39 @@ fn check_votes(
     }
 }
 
-/// Checks `viable_for_head_roots_and_weights`: the leaves of the payload-aware
-/// tree under the justified root, each with its weight and payload status.
+/// A leaf's root, weight and, from gloas on, payload status.
+type ViableLeaf = (Root, u64, Option<u8>);
+
+/// The leaves of the filtered block tree under the justified root, for a
+/// pre-gloas case, each with the specification's weight.
+fn viable_block_leaves(store: &Store, config: &Config) -> Result<Vec<ViableLeaf>, String> {
+    let index = store.block_index().unwrap();
+    let blocks = fork_choice::get_filtered_block_tree(store, &index, config).map_err(|err| {
+        format!("viable_for_head_roots_and_weights: get_filtered_block_tree: {err:?}")
+    })?;
+    let mut pending = vec![store.beacon_justified_checkpoint().root];
+    let mut leaves = Vec::new();
+    while let Some(root) = pending.pop() {
+        let before = pending.len();
+        pending.extend(
+            blocks
+                .iter()
+                .filter(|(_, (_, parent))| *parent == root)
+                .map(|(child, _)| *child)
+                .filter(|child| *child != root),
+        );
+        if pending.len() == before {
+            let weight = fork_choice::get_weight(store, &index, root, config)
+                .map_err(|err| format!("viable_for_head_roots_and_weights: get_weight: {err:?}"))?;
+            leaves.push((root, weight, None));
+        }
+    }
+    Ok(leaves)
+}
+
+/// Checks `viable_for_head_roots_and_weights`: the leaves of the tree under
+/// the justified root, each with its weight and, from gloas on, its payload
+/// status.
 ///
 /// See the module documentation for why the comparison ignores order.
 fn check_viable_for_head(
@@ -911,6 +942,45 @@ fn check_viable_for_head(
     config: &Config,
     committees: &CommitteeCache,
 ) -> Result<(), String> {
+    let current_slot = fork_choice::get_current_slot(store, config);
+    let fork = config.fork_at_epoch(current_slot / preset::slots_per_epoch());
+    let mut actual = match ForkRules::of(fork) {
+        ForkRules::PreGloas => viable_block_leaves(store, config)?,
+        ForkRules::Gloas => viable_node_leaves(store, config, committees)?,
+    };
+    let mut expected: Vec<ViableLeaf> = expected
+        .iter()
+        .map(|leaf| (parse_root(&leaf.root), leaf.weight, leaf.payload_status))
+        .collect();
+    expected.sort();
+    actual.sort();
+    if actual == expected {
+        Ok(())
+    } else {
+        let show = |leaves: &[ViableLeaf]| {
+            leaves
+                .iter()
+                .map(|(root, weight, status)| {
+                    format!("{{0x{}, {weight}, {status:?}}}", hex::encode(root.0))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Err(format!(
+            "viable_for_head_roots_and_weights: expected [{}], got [{}]",
+            show(&expected),
+            show(&actual)
+        ))
+    }
+}
+
+/// The leaves of the payload-aware tree under the justified root, from gloas
+/// on.
+fn viable_node_leaves(
+    store: &Store,
+    config: &Config,
+    committees: &CommitteeCache,
+) -> Result<Vec<ViableLeaf>, String> {
     let index = store.block_index().unwrap();
     let nodes = fork_choice::get_filtered_node_tree(store, &index, config).map_err(|err| {
         format!("viable_for_head_roots_and_weights: get_filtered_node_tree: {err:?}")
@@ -919,10 +989,9 @@ fn check_viable_for_head(
         root: store.beacon_justified_checkpoint().root,
         payload_status: PayloadStatus::Pending,
     }];
-    let mut actual: Vec<(Root, u64, u8)> = Vec::new();
+    let mut actual = Vec::new();
     // The bottom-up table the node's head computation weighs with, checked
-    // against the spec-literal weight at every leaf. This check only runs in
-    // gloas cases, so the current slot's rules are gloas's.
+    // against the spec-literal weight at every leaf.
     let walked_weights = fork_choice::compute_node_weights(
         store,
         &index,
@@ -952,35 +1021,12 @@ fn check_viable_for_head(
                     node.payload_status as u8,
                 ));
             }
-            actual.push((node.root, weight, node.payload_status as u8));
+            actual.push((node.root, weight, Some(node.payload_status as u8)));
         } else {
             pending.extend(children);
         }
     }
-    let mut expected: Vec<(Root, u64, u8)> = expected
-        .iter()
-        .map(|leaf| (parse_root(&leaf.root), leaf.weight, leaf.payload_status))
-        .collect();
-    expected.sort();
-    actual.sort();
-    if actual == expected {
-        Ok(())
-    } else {
-        let show = |leaves: &[(Root, u64, u8)]| {
-            leaves
-                .iter()
-                .map(|(root, weight, status)| {
-                    format!("{{0x{}, {weight}, {status}}}", hex::encode(root.0))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        Err(format!(
-            "viable_for_head_roots_and_weights: expected [{}], got [{}]",
-            show(&expected),
-            show(&actual)
-        ))
-    }
+    Ok(actual)
 }
 
 /// Applies one `checks` step: every field the fixture sets must match.
