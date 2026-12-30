@@ -997,11 +997,17 @@ arguments.
 
 | File | What it holds | Checked against |
 |---|---|---|
-| `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the ERC-8517 path `m/5326/3600/<chain>/0/<account>`, the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, as raw bytes |
+| `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the ERC-8517 path `m/5326/3600/<chain>/0/<account>`, the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, by the checksum (see below) |
 | `<fp>-<chain>-validator.json` | `leanvm` (`0.25`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
 | `<fp>-<chain>-validator.bin` | 80 bytes per account: the key, then the VRF root | The keystore's key; the VRF tree's root |
 | `<fp>-<chain>-validator.xmss` | Each account's leanXMSS tree cache: level 10 of the tree | The key's root, which it must hash to; the seed, from which its first and last node are rebuilt |
 | `<fp>-<chain>-validator.vrf` | Each account's VRF root and tree cache | The root, which it must hash to; the seed, whose first and last slot must open under it |
+
+A keystore's checksum is ERC-8519's current one, which covers the public key, or
+the earlier one without it, which `pq-keys` still writes. Both are version 5
+and no field tells them apart, so both are tried; the first earlier one read is
+logged as a warning. The password is normalized as EIP-2335 has it (NFKD,
+control characters stripped), and tried as raw bytes if that does not verify.
 
 The keystore's account seed is expanded by ERC-8517 into the leanXMSS and VRF
 seeds. The public key's parameter half is checked against the seed and the leaf
