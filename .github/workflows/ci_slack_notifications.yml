@@ -175,8 +175,23 @@ jobs:
           if [ -f "$RUNNER_TEMP/commit.json" ]; then
             commit=(--commit "$RUNNER_TEMP/commit.json")
           fi
+          # era_replay.yml passes a Sepolia entry it could not download, so the
+          # card says how many were never replayed.
+          note=()
+          if [ -f "$RUNNER_TEMP/jobs.jsonl" ]; then
+            skipped=$(jq -s '[.[] | select(any(.steps[]?;
+              .name == "Skip Sepolia, era files not downloaded" and .conclusion == "success"))] | length' \
+              "$RUNNER_TEMP/jobs.jsonl") || skipped=0
+            if (( skipped > 0 )); then
+              flag=--detail
+              if [ "$kind" = "workflow-success" ]; then
+                flag=--note
+              fi
+              note=("$flag" "Sepolia entries skipped, era files not downloaded: $skipped")
+            fi
+          fi
           python3 .github/scripts/format_slack_message.py "$kind" \
-            --run "$RUNNER_TEMP/run.json" "${jobs[@]}" "${commit[@]}" --output "$RUNNER_TEMP/slack.json"
+            --run "$RUNNER_TEMP/run.json" "${jobs[@]}" "${commit[@]}" "${note[@]}" --output "$RUNNER_TEMP/slack.json"
 
       # Each secret in its own variable, and the one to post to chosen by
       # name: publish_slack.sh reads only that one, so a missing secret fails

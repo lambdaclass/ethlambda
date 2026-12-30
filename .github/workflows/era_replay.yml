@@ -232,7 +232,7 @@ jobs:
             --network "$NETWORK" --era-dir /eras --download \
             --report /eras/report.json "${era_args[@]}" || code=$?
           # DOWNLOAD_FAILED in bin/ethlambda/src/era/mod.rs. Left to the next
-          # step to fail, since Slack names the step a job failed at.
+          # two steps, since Slack names the step a job failed at.
           if [[ "${code:-0}" == 3 ]]; then
             echo "download_failed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -240,12 +240,20 @@ jobs:
           exit "${code:-0}"
 
       - name: Download era files from ${{ matrix.network }}.era.nimbus.team
-        if: steps.replay.outputs.download_failed == 'true'
+        if: steps.replay.outputs.download_failed == 'true' && matrix.network != 'sepolia'
         env:
           NETWORK: ${{ matrix.network }}
         run: |
           echo "::error::could not download era files from https://$NETWORK.era.nimbus.team/, so nothing was replayed; see the Replay step's log"
           exit 1
+
+      # Sepolia's host has been down for days at a time, so there the entry is
+      # skipped instead. ci_slack_notifications.yml counts the jobs that ran
+      # this step, by its name.
+      - name: Skip Sepolia, era files not downloaded
+        if: steps.replay.outputs.download_failed == 'true' && matrix.network == 'sepolia'
+        run: |
+          echo "::warning::could not download era files from https://sepolia.era.nimbus.team/, so this entry was skipped; see the Replay step's log"
 
       - name: Name the report
         if: always()

@@ -1259,6 +1259,9 @@ class Wiring(unittest.TestCase):
         # The artifact its card's commit comes from.
         self.assertIn("name: replayed-commit\n", text)
         self.assertIn("-n replayed-commit ", self.central())
+        # The step whose jobs its card counts as skipped.
+        self.assertIn("name: Skip Sepolia, era files not downloaded\n", text)
+        self.assertIn('.name == "Skip Sepolia, era files not downloaded"', self.central())
 
     def test_daily_ci_posts_manual_runs_to_the_test_channel_only(self):
         text = workflow_text("daily_ci.yml")

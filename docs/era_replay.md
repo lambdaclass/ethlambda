@@ -113,7 +113,9 @@ Each job uploads its `report.json`. A scheduled run's result goes to Slack throu
 `ci_slack_notifications.yml`: a failure lists the commit that was replayed, each failing entry
 with the step it failed at, and the run URL. An entry whose files could not be
 downloaded fails at `Download era files from <network>.era.nimbus.team`, not at
-`Replay`. Manual dispatch takes an `image` and
+`Replay`. On Sepolia, whose host has been down for days at a time, it is skipped
+instead: the job passes with a warning, and the Slack card says how many entries
+were not replayed. Manual dispatch takes an `image` and
 an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.
 `mainnet:290 hoodi:199 hoodi:9@512`.
