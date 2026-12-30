@@ -282,6 +282,11 @@ async fn the_spec_reports_every_pq_key() {
         ("IZAR_FORK_EPOCH", "0".to_string()),
         ("IZAR_FORK_VERSION", hex_of(config.izar_fork_version.0)),
         ("CORE_SIZE", config.core_size.0.to_string()),
+        ("CORE_SIZE_MAX", config.core_size_max.0.to_string()),
+        (
+            "CORE_SIZE_CYCLE_EPOCHS",
+            config.core_size_cycle_epochs.0.to_string(),
+        ),
         ("ORBIT_SIZE", config.orbit_size.0.to_string()),
         (
             "ATTESTATION_SUBNET_COUNT_IZAR",
@@ -293,7 +298,10 @@ async fn the_spec_reports_every_pq_key() {
         ),
         ("PTC_SIZE_IZAR", preset::ptc_size_izar().to_string()),
         ("ATTESTING_SET_EPOCHS", "3".to_string()),
-        ("ATTESTING_SET_LIMIT", "16384".to_string()),
+        (
+            "ATTESTING_SET_LIMIT",
+            preset::attesting_set_limit().to_string(),
+        ),
         ("MAX_ATTESTATIONS_IZAR", "16".to_string()),
         (
             "MAX_ATTESTATION_SIGNATURES_PER_BLOCK",

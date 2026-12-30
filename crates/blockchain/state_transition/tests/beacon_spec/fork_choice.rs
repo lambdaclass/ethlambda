@@ -259,9 +259,8 @@ impl Checks {
 struct ViableLeafCheck {
     root: String,
     weight: u64,
-    /// Required on purpose: only gloas cases name this check, so a
-    /// pre-gloas-shaped leaf without a payload status fails to parse.
-    payload_status: u8,
+    /// `[New in Gloas]`; a pre-gloas leaf has none.
+    payload_status: Option<u8>,
 }
 
 /// The expected votes of one block's payload committee, ordered by PTC
@@ -918,6 +917,33 @@ fn check_votes(
     }
 }
 
+/// [`check_viable_for_head`] before gloas: the leaves of the filtered block
+/// tree, which have no payload status.
+fn check_viable_blocks(
+    expected: &[(Root, u64, Option<u8>)],
+    store: &Store,
+    config: &Config,
+) -> Result<(), String> {
+    let index = store.block_index();
+    let viable = fork_choice::get_filtered_block_tree(store, &index, config)
+        .map_err(|err| format!("viable_for_head_roots_and_weights: {err:?}"))?;
+    let parents: std::collections::HashSet<Root> =
+        viable.values().map(|&(_, parent)| parent).collect();
+    let mut actual = Vec::new();
+    for &root in viable.keys().filter(|root| !parents.contains(root)) {
+        let weight = fork_choice::get_weight(store, &index, root, config)
+            .map_err(|err| format!("viable_for_head_roots_and_weights: get_weight: {err:?}"))?;
+        actual.push((root, weight, None));
+    }
+    actual.sort();
+    if actual == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "viable_for_head_roots_and_weights: expected {expected:?}, got {actual:?}"
+    ))
+}
+
 /// Checks `viable_for_head_roots_and_weights`: the leaves of the payload-aware
 /// tree under the justified root, each with its weight and payload status.
 ///
@@ -929,6 +955,14 @@ fn check_viable_for_head(
     committees: &CommitteeCache,
 ) -> Result<(), String> {
     let index = store.block_index();
+    let mut expected: Vec<(Root, u64, Option<u8>)> = expected
+        .iter()
+        .map(|leaf| (parse_root(&leaf.root), leaf.weight, leaf.payload_status))
+        .collect();
+    expected.sort();
+    if expected.iter().all(|(_, _, status)| status.is_none()) {
+        return check_viable_blocks(&expected, store, config);
+    }
     let nodes = fork_choice::get_filtered_node_tree(store, &index, config).map_err(|err| {
         format!("viable_for_head_roots_and_weights: get_filtered_node_tree: {err:?}")
     })?;
@@ -936,7 +970,7 @@ fn check_viable_for_head(
         root: store.beacon_justified_checkpoint().root,
         payload_status: PayloadStatus::Pending,
     }];
-    let mut actual: Vec<(Root, u64, u8)> = Vec::new();
+    let mut actual: Vec<(Root, u64, Option<u8>)> = Vec::new();
     // The bottom-up table the node's head computation weighs with, checked
     // against the spec-literal weight at every leaf. This check only runs in
     // gloas cases, so the current slot's rules are gloas's.
@@ -969,25 +1003,20 @@ fn check_viable_for_head(
                     node.payload_status as u8,
                 ));
             }
-            actual.push((node.root, weight, node.payload_status as u8));
+            actual.push((node.root, weight, Some(node.payload_status as u8)));
         } else {
             pending.extend(children);
         }
     }
-    let mut expected: Vec<(Root, u64, u8)> = expected
-        .iter()
-        .map(|leaf| (parse_root(&leaf.root), leaf.weight, leaf.payload_status))
-        .collect();
-    expected.sort();
     actual.sort();
     if actual == expected {
         Ok(())
     } else {
-        let show = |leaves: &[(Root, u64, u8)]| {
+        let show = |leaves: &[(Root, u64, Option<u8>)]| {
             leaves
                 .iter()
                 .map(|(root, weight, status)| {
-                    format!("{{0x{}, {weight}, {status}}}", hex::encode(root.0))
+                    format!("{{0x{}, {weight}, {status:?}}}", hex::encode(root.0))
                 })
                 .collect::<Vec<_>>()
                 .join(", ")

@@ -898,7 +898,7 @@ mod tests {
     use super::*;
     use crate::beacon::containers::{AttestationData, BeaconBlockHeader, Checkpoint};
     use crate::beacon::fork::ForkName;
-    use crate::beacon::helpers::pq::{compute_legacy_vrf_root, get_attesting_set};
+    use crate::beacon::helpers::pq::get_attesting_set;
     use crate::beacon::helpers::test_state::{with_validators_at, xmss_pubkey_for};
     use crate::beacon::pq_test_chain::{self, Contents, Signers};
     use crate::beacon::primitives::{
@@ -1338,6 +1338,9 @@ mod tests {
         // credentials spends it too, though it creates nobody.
         config.min_per_epoch_churn_limit_electra = 96_000_000_000;
         config.churn_limit_quotient_gloas = u64::MAX;
+        // Every deposit here is a Heze one: an earlier one with BLS
+        // credentials would create a validator (consensus-specs #6107).
+        config.heze_fork_epoch = ethlambda_types::beacon::config::HezeForkEpoch(0);
         let mut state = with_validators_at(ForkName::Pq, 8);
         let epoch = get_current_epoch(&state);
         state.validator_mut(6).unwrap().exit_epoch = epoch + 3;
@@ -1389,7 +1392,7 @@ mod tests {
         );
         assert_eq!(
             pq_helpers::validator_vrf_root(&state, 9).unwrap(),
-            compute_legacy_vrf_root(&legacy)
+            crate::beacon::primitives::VrfRoot::default()
         );
         let exited = state.validator(9).unwrap();
         assert_eq!(exited.exit_epoch, epoch);

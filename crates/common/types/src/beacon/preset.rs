@@ -640,8 +640,8 @@ pub mod mainnet {
 
     /// Bounds a core's and an orbit's validator indices
     /// (`AttestingSetIndices`, `ProgressiveList[ValidatorIndex]` with this
-    /// `LIMIT`). `CORE_SIZE + ORBIT_SIZE` must not exceed it.
-    pub const ATTESTING_SET_LIMIT: usize = 16_384;
+    /// `LIMIT`). The largest core and the orbit must fit in it together.
+    pub const ATTESTING_SET_LIMIT: usize = 32_768;
 
     // --- Max operations per block ---
 
@@ -651,7 +651,7 @@ pub mod mainnet {
 
     /// The most attestation signatures a block carries, in its attestations
     /// and its attester slashings together (`has_valid_signature_counts`).
-    pub const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1_024;
+    pub const MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64 = 1_600;
 
     /// The most of [`MAX_ATTESTATION_SIGNATURES_PER_BLOCK`] a block's attester
     /// slashings take.
@@ -1240,7 +1240,7 @@ pub mod minimal {
 
     /// Bounds a core's and an orbit's validator indices
     /// (`AttestingSetIndices`, `ProgressiveList[ValidatorIndex]` with this
-    /// `LIMIT`). `CORE_SIZE + ORBIT_SIZE` must not exceed it.
+    /// `LIMIT`). The largest core and the orbit must fit in it together.
     pub const ATTESTING_SET_LIMIT: usize = 16_384;
 
     // --- Max operations per block ---
@@ -1562,7 +1562,6 @@ shared! {
     MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     ATTESTING_SET_EPOCHS: usize,
-    ATTESTING_SET_LIMIT: usize,
     MAX_ATTESTATIONS_IZAR: usize,
     MAX_EFFECTIVE_BALANCE_IZAR: u64,
 }
@@ -1629,6 +1628,7 @@ per_preset! {
     max_signed_aggregate_and_proof_size => MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize,
     max_attester_slashing_size => MAX_ATTESTER_SLASHING_SIZE: usize,
     ptc_size_izar => PTC_SIZE_IZAR: usize,
+    attesting_set_limit => ATTESTING_SET_LIMIT: usize,
     max_attestation_signatures_per_block => MAX_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
     max_attester_slashing_signatures_per_block => MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK: u64,
     max_orbit_attestation_signatures_per_block => MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK: u64,
@@ -1679,6 +1679,7 @@ length_markers! {
     PtcWindowLength => ptc_window_length,
     BuilderPendingPaymentsLength => builder_pending_payments_length,
     PtcSizeIzar => ptc_size_izar,
+    AttestingSetLimit => attesting_set_limit,
     MaxAttesterSlashingsIzar => max_attester_slashings_izar,
 }
 
@@ -2251,19 +2252,24 @@ mod tests {
     }
 
     /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
-    /// consensus-specs master (`5a6e0025`), key for key.
+    /// consensus-specs `orbit-measurements-v1.7.3` (`65328651`), key for key.
+    /// That branch raises mainnet's `ATTESTING_SET_LIMIT` (from 16,384) and
+    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (from 1,024).
     #[test]
     fn izar_values_match_the_specifications_preset_files() {
         assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (32, 8));
         assert_eq!(mainnet::ATTESTING_SET_EPOCHS, 3);
-        assert_eq!(mainnet::ATTESTING_SET_LIMIT, 16_384);
+        assert_eq!(
+            (mainnet::ATTESTING_SET_LIMIT, minimal::ATTESTING_SET_LIMIT),
+            (32_768, 16_384)
+        );
         assert_eq!(mainnet::MAX_ATTESTATIONS_IZAR, 16);
         assert_eq!(
             (
                 mainnet::MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
                 minimal::MAX_ATTESTATION_SIGNATURES_PER_BLOCK
             ),
-            (1_024, 128)
+            (1_600, 128)
         );
         assert_eq!(
             (
@@ -2302,12 +2308,9 @@ mod tests {
 
     /// The constraints the Izar specification states between its values: a PTC
     /// redrawn at the upgrade keeps the first `PTC_SIZE_IZAR` members of
-    /// gloas's (both presets); and, for mainnet with the shipped configs'
-    /// `CORE_SIZE` and `ORBIT_SIZE`, the attester slashing share leaves room
-    /// for two slots of attestations, and the orbit's share is the same
-    /// multiple of its per-slot signatures as the whole budget is. The
-    /// minimal preset's budgets are sized for the smaller attesting sets a
-    /// minimal network configures, not the shipped 7168 and 1024.
+    /// gloas's (both presets); and the attester slashing share leaves room for
+    /// two slots of attestations, for mainnet at the measurements cycle's
+    /// largest core and for minimal at its config's.
     #[test]
     fn pq_values_keep_the_specifications_constraints() {
         const {
@@ -2315,16 +2318,15 @@ mod tests {
             assert!(minimal::PTC_SIZE_IZAR <= minimal::PTC_SIZE);
         }
 
-        let (core, orbit) = (7_168u64, 1_024u64);
+        let (core, orbit) = (19_456u64, 1_024u64);
         assert!(core + orbit <= mainnet::ATTESTING_SET_LIMIT as u64);
         let slots = mainnet::SLOTS_PER_EPOCH;
         let all = mainnet::MAX_ATTESTATION_SIGNATURES_PER_BLOCK;
         let slashing = mainnet::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK;
         assert!(all >= slashing + 2 * (core + orbit) / slots);
-        assert_eq!(
-            all / ((core + orbit) / slots),
-            mainnet::MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK / (orbit / slots)
-        );
+        let all = minimal::MAX_ATTESTATION_SIGNATURES_PER_BLOCK;
+        let minimal_slashing = minimal::MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK;
+        assert!(all >= minimal_slashing + 2 * (224 + 32) / minimal::SLOTS_PER_EPOCH);
         assert_eq!(2 * mainnet::MAX_ATTESTER_SLASHINGS_IZAR as u64, slashing);
         assert_eq!(
             2 * minimal::MAX_ATTESTER_SLASHINGS_IZAR as u64,

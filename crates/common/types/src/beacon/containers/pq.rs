@@ -115,8 +115,7 @@ pub type ProposerSlashings =
 
 /// The validator indices of a core or an orbit (`AttestingSetIndices`,
 /// `LIMIT = ATTESTING_SET_LIMIT`).
-pub type AttestingSetIndices =
-    PresetProgressiveList<ValidatorIndex, Const<{ preset::ATTESTING_SET_LIMIT }>>;
+pub type AttestingSetIndices = PresetProgressiveList<ValidatorIndex, preset::AttestingSetLimit>;
 /// The attesting sets of the previous, current and next epochs, at the
 /// position of the epoch modulo `ATTESTING_SET_EPOCHS`.
 pub type AttestingSets = SszVector<AttestingSet, { preset::ATTESTING_SET_EPOCHS }>;
@@ -787,9 +786,8 @@ pub struct PayloadAttestationMessage {
 // The attesting set (EIP-8558)
 // ---------------------------------------------------------------------------
 
-/// The validators that attest at `epoch`: the core, in core rank order (best
-/// first) as of the last update that ranked it, and the orbit, sorted by
-/// validator index, drawn from `orbit_candidate_count` candidates.
+/// The validators that attest at `epoch`: the core and the orbit, each
+/// sorted by validator index, the orbit drawn from `orbit_candidate_count` candidates.
 #[derive(
     Debug,
     Clone,
@@ -1744,7 +1742,7 @@ pub(crate) mod tests {
         // The list refuses to grow past its limit, so an oversized one exists
         // only as bytes: eight per index.
         let bytes = |count: usize| vec![0; 8 * count];
-        let limit = preset::ATTESTING_SET_LIMIT;
+        let limit = preset::attesting_set_limit();
         assert!(AttestingSetIndices::try_from(vec![0; limit + 1]).is_err());
         assert!(AttestingSetIndices::from_ssz_bytes(&bytes(limit)).is_ok());
         assert!(AttestingSetIndices::from_ssz_bytes(&bytes(limit + 1)).is_err());

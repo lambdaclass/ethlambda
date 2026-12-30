@@ -5,7 +5,7 @@
 //! The rules are the specification's `validate_payload_attestation_message_gossip`
 //! (`specs/gloas/p2p-interface.md`), split like [`super::envelope`]'s:
 //! [`cheap_checks`] reads the message, the clock, the seen cache and the
-//! config; [`stateful_checks`] reads the voted block and the head state's
+//! config; [`stateful_checks`] reads the voted block and its state's
 //! committee and verifies the signature.
 //!
 //! Deliberate departures from the specification:
@@ -14,8 +14,9 @@
 //!   specification rejects it, until a bad-block cache exists. An unseen block
 //!   is `IGNORE` as the specification says; nothing is queued, since the vote
 //!   is only valid within its own slot.
-//! - The head state is read from the state cache, never rebuilt. A miss is
-//!   `IGNORE`, like the other topics' uncached states.
+//! - The voted block's state is read from the state cache, never rebuilt. A
+//!   miss is `IGNORE`, like the other topics' uncached states. The block is of
+//!   the current slot, so its state was cached moments ago.
 
 use std::num::NonZeroUsize;
 
@@ -28,7 +29,7 @@ use crate::beacon::bls;
 use crate::beacon::constants::DOMAIN_PTC_ATTESTER;
 use crate::beacon::containers::PayloadAttestationMessage;
 use crate::beacon::fork::ForkName;
-use crate::beacon::fork_choice::{self, Store};
+use crate::beacon::fork_choice::Store;
 use crate::beacon::helpers::accessors::get_domain;
 use crate::beacon::helpers::gloas::get_ptc;
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
@@ -102,7 +103,7 @@ pub fn cheap_checks(
     Ok(())
 }
 
-/// The rules that need the voted block and the head state. Runs on a blocking
+/// The rules that need the voted block and its state. Runs on a blocking
 /// thread.
 pub fn stateful_checks(store: &Store, message: &PayloadAttestationMessage) -> Outcome {
     match stateful_checks_with(store, message, &mut VerifyNow) {
@@ -153,20 +154,9 @@ fn stateful_checks_with(
         return Err(Outcome::Ignore(IgnoreReason::BlockNotAtSlot));
     }
 
-    // The committee is read off the head state, as the specification says.
-    // `head` is the root alone: `beacon_head` would decode the whole head block
-    // for a slot nothing here reads.
-    let state = if message.is_pq() {
-        // [Modified in PQ:EIP8558] `get_head_state`: a head from before the
-        // upgrade is advanced across it, for its committees and XMSS keys.
-        fork_choice::get_head_state(store, &store.config()).ok()
-    } else {
-        let Ok(head_root) = store.head() else {
-            return Err(Outcome::Ignore(IgnoreReason::Internal));
-        };
-        store.cached_state(CacheKey::BlockState(head_root))
-    };
-    let Some(state) = state else {
+    // The committee is read off the voted block's state (consensus-specs
+    // #6108). The block is at the vote's slot, so at PQ the state is a PQ one.
+    let Some(state) = store.cached_state(CacheKey::BlockState(data.beacon_block_root)) else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
     // [REJECT] The validator index is valid.
@@ -174,7 +164,7 @@ fn stateful_checks_with(
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
     // [REJECT] The validator is a member of the payload timeliness committee.
-    // A slot the head's committee window cannot answer is not the sender's fault.
+    // A slot the state's committee window cannot answer is not the sender's fault.
     let Ok(ptc) = get_ptc(&state, data.slot, &store.config()) else {
         return Err(Outcome::Ignore(IgnoreReason::PtcUnavailable));
     };
@@ -326,24 +316,27 @@ mod tests {
         );
     }
 
+    /// The committee is the voted block's own, whatever the head: here the
+    /// head (the anchor root) has no state at all.
     #[test]
-    fn a_vote_is_ignored_when_the_head_state_is_not_cached() {
-        let mut store = store(0);
+    fn a_vote_is_judged_on_the_voted_blocks_state_not_the_heads() {
+        let mut store = gloas_store();
         store
             .insert_pending_block(BLOCK_ROOT, fulu_block(5))
             .expect("insert the block");
-        // Only the voted block has a state; the head (the anchor root) has none.
         store
             .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
             .expect("insert the state");
+        let mut message = message(5);
+        message.validator_index = 8;
         assert_eq!(
-            stateful_checks(&store, &message(5)),
-            Outcome::Ignore(IgnoreReason::StateUnavailable)
+            stateful_checks(&store, &message),
+            Outcome::Reject(RejectReason::UnknownValidator)
         );
     }
 
     #[test]
-    fn a_vote_outside_the_head_states_committee_window_is_ignored_with_its_own_reason() {
+    fn a_vote_outside_the_voted_states_committee_window_is_ignored_with_its_own_reason() {
         let mut store = gloas_store();
         let slot = 10 * preset::slots_per_epoch();
         store
@@ -352,34 +345,9 @@ mod tests {
         store
             .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
             .expect("insert the voted block's state");
-        let head = store.head().expect("head root");
-        store
-            .insert_state(head, with_validators_at(ForkName::Gloas, 8))
-            .expect("insert the head state");
         assert_eq!(
             stateful_checks(&store, &message(slot)),
             Outcome::Ignore(IgnoreReason::PtcUnavailable)
-        );
-    }
-
-    #[test]
-    fn a_validator_the_head_state_lacks_is_rejected() {
-        let mut store = gloas_store();
-        store
-            .insert_pending_block(BLOCK_ROOT, fulu_block(5))
-            .expect("insert the block");
-        store
-            .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
-            .expect("insert the voted block's state");
-        let head = store.head().expect("head root");
-        store
-            .insert_state(head, with_validators_at(ForkName::Gloas, 8))
-            .expect("insert the head state");
-        let mut message = message(5);
-        message.validator_index = 8;
-        assert_eq!(
-            stateful_checks(&store, &message),
-            Outcome::Reject(RejectReason::UnknownValidator)
         );
     }
 

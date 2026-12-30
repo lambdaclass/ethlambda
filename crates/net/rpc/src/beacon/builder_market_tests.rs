@@ -682,25 +682,34 @@ impl World {
         assert!(self.market.record_bid(bid.clone()));
     }
 
-    /// The parent payload bids are judged against becomes known to gossip, as
-    /// its envelope arriving would make it.
+    /// The payload bids are judged against becomes known to gossip and
+    /// verified, as its envelope imported would make it: the genesis block's,
+    /// the head block being empty.
     fn reveal_parent_payload(&self) {
-        self.record_parent_payload(30_000_000);
+        let genesis_root = genesis_block_on(&self.config).message_hash_tree_root();
+        let envelope = self.parent_payload_of(genesis_root, 0, 30_000_000);
+        self.market.record_signed_envelope(&envelope);
+        self.store.clone().insert_verified_payload(0, &envelope);
     }
 
     /// The builder market records a payload under the hash of the one bids
     /// are judged against, at `gas_limit`, as recording any envelope claiming
     /// that hash would: an envelope of the head's fork, for the head block.
     fn record_parent_payload(&self, gas_limit: u64) {
-        let prepared = self.prepared();
-        let envelope = envelope_on(
-            &self.config,
-            self.head_root,
-            HEAD_SLOT,
-            prepared.inputs.head_block_hash,
-            gas_limit,
-        );
+        let envelope = self.parent_payload_of(self.head_root, HEAD_SLOT, gas_limit);
         self.market.record_signed_envelope(&envelope);
+    }
+
+    /// An envelope of the block `root` at `slot` for the payload the slot's
+    /// block builds on.
+    fn parent_payload_of(
+        &self,
+        root: H256,
+        slot: u64,
+        gas_limit: u64,
+    ) -> containers::SignedExecutionPayloadEnvelope {
+        let head_block_hash = self.prepared().inputs.head_block_hash;
+        envelope_on(&self.config, root, slot, head_block_hash, gas_limit)
     }
 
     /// The latest bid of the head state: gloas's and heze's alike.

@@ -364,7 +364,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.3), run against the fork-choice head's post-state
+(consensus-specs v1.7.4), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. The seen records (the
 first valid exit or credential change per validator, proposer slashing per
 proposer, and the validators an attester slashing slashes) live in
@@ -745,13 +745,13 @@ thread, in this order:
 1. The vote's block is known (`Store::has_block`); if not, IGNORE.
 2. **Committees, signatures and ancestry all resolve against the vote block's
    own cached post-state**
-   (`store.cached_state(CacheKey::BlockState(beacon_block_root))`), not the
-   specification's head state and not the target checkpoint's state either.
-   Three reasons converge: it is the attested chain's own state, so its
-   shuffling is the one the attesters were actually assigned, where the head
-   (or a checkpoint reached by replaying a different branch) can name the
-   wrong one; it is an `O(1)` cache read rather than a lookup or a replay; and
-   its own `block_roots` answers the ancestry questions without a
+   (`store.cached_state(CacheKey::BlockState(beacon_block_root))`), as the
+   specification does since consensus-specs #6108. It is the attested chain's
+   own state, so its shuffling is the one the attesters were actually assigned,
+   where the head can name the wrong one. When empty epochs lie between the vote
+   block and the target, the committees come from that state processed to the
+   target epoch (`execution_payload_bid::committee_state`), after the
+   signatures of step 3. Its own `block_roots` answers the ancestry questions without a
    `Store::block_index` / `LiveChain` scan, as far back as they reach
    (`SLOTS_PER_HISTORICAL_ROOT` slots: 8,192 on mainnet, 64 on minimal).
 3. The signatures that need only a pubkey, before any committee derivation: an
@@ -828,18 +828,19 @@ node has never seen does not start a lookup for that block: it waits for
 gossip or sync to bring it. See `crates/net/p2p/src/beacon/parked_votes.rs`.
 
 At PQ the order differs (`gossip::pq_attestation`): the committees and the
-attester's leanXMSS key come from the head state processed to the target epoch,
-as the specification says, and the vote block's state is read last, for its
-ancestry, which step 6 answers the same way, the finalized checkpoint past
-the state's `block_roots` window included. A vote there is the only copy
+attester's leanXMSS key come from the vote block's state processed to the target
+epoch, always, since a PQ state holds three epochs' attesting sets; one that no
+longer holds the target epoch's answers IGNORE. Ancestry is step 6's, the
+finalized checkpoint past the state's `block_roots` window included. A vote there is the only copy
 outside a block, since PQ has no
 aggregates, so a state that has left the cache is read back from storage
 (`Store::get_state`) rather than the vote ignored. Only a block with no stored
 state, one still importing, answers IGNORE and is parked. What the reads can
 cost is bounded by the validation pool's permits, by the store, which rebuilds a
-state once however many checks wait for it, and by the order: no vote reaches
-the vote block's state before its signature verified, and an attester has one
-such vote an epoch. An accepted vote is handed to the chain actor for fork
+state once however many checks wait for it, and by the order: a vote whose
+state would have to be rebuilt or advanced has its signature verified first,
+under the head's key for its attester if need be
+(`verify_ahead_of_state_work`), and an attester has one such vote an epoch. An accepted vote is handed to the chain actor for fork
 choice and into the pool block production packs from; before PQ an accepted
 subnet attestation is relayed and goes no further.
 

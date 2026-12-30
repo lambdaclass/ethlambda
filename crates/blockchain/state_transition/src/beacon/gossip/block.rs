@@ -370,7 +370,7 @@ pub fn publication_checks(
 
 /// `state.latest_block_hash`, for a gloas state. `None` for an earlier fork,
 /// which has none: its parent counts as full, so no caller asks.
-fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
+pub(super) fn latest_block_hash(state: &BeaconState) -> Option<ExecutionBlockHash> {
     match state {
         BeaconState::Gloas(state) => Some(state.latest_block_hash),
         BeaconState::Heze(state) => Some(state.latest_block_hash),

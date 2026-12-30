@@ -903,12 +903,6 @@ fn check_window_against_vote_states(
                 continue;
             }
         };
-        if attestation.data.target.epoch > compute_epoch_at_slot(state.slot()) + 1 {
-            verdicts[position] = Some(Err(
-                "the voted block is too far behind the target epoch to check".into(),
-            ));
-            continue;
-        }
         match attestation::attester_signature_unverified(store, &state, attestation) {
             Ok(held) => {
                 unverified.push(held);

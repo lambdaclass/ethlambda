@@ -1,5 +1,5 @@
 //! Containers whose shape is specific to heze (consensus-specs
-//! `specs/heze` at v1.7.3: the registration shape of #5987 and #5990, which
+//! `specs/heze` at v1.7.4: the registration shape of #5987 and #5990, which
 //! hegota-devnet-1 runs).
 //!
 //! Heze is gloas with three EIPs:
@@ -928,7 +928,7 @@ mod tests {
     }
 
     /// The root of a payload without requests, which every bid on one commits
-    /// to, a genesis state's included. The value is consensus-specs v1.7.3's
+    /// to, a genesis state's included. The value is consensus-specs v1.7.4's
     /// `ssz_static` vector (heze's and izar's `ExecutionRequests`, `ssz_nil`):
     /// a list more or less in the container is another root.
     #[test]

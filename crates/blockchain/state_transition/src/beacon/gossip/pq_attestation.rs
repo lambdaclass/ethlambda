@@ -8,12 +8,12 @@
 //! - There is one attestation subnet and no aggregate topic (EIP-8558), so
 //!   every vote reaches the node here, and an accepted one goes both to fork
 //!   choice and to the pool the block producer packs from.
-//! - The committees come from the head state processed to the target epoch,
-//!   not from the voted block's own post-state: a PQ state holds the
-//!   attesting sets of three epochs only, and the voted block's state can be
-//!   older than that.
-//! - The epoch rules run before any committee is read, and a vote whose
-//!   target is before the upgrade is ignored: no block may include one.
+//! - The committees come from the voted block's post-state processed to the
+//!   target epoch (consensus-specs #6108). A PQ state holds the attesting sets
+//!   of three epochs only, so a vote whose block's state no longer holds the
+//!   target epoch's is ignored.
+//! - A vote whose target is before the upgrade is ignored: no block may
+//!   include one.
 //!
 //! Deviations from the specification are [`super::attestation`]'s: a voted
 //! block without a stored post-state is `IGNORE` rather than `REJECT`, since
@@ -30,12 +30,13 @@
 //! ([`stored_state`]), on the blocking thread these rules run on. What that
 //! can cost is bounded by three things: the caller's permits, one per check
 //! under way; the store, which rebuilds a state once however many checks wait
-//! for it; and the order of the rules, which reads the voted block's state
-//! last, so only a vote whose signature verified can ask for one, and an
-//! attester has one such vote an epoch. The head's state is read first, and
-//! there is one head.
+//! for it; and [`verify_ahead_of_state_work`], which verifies the signature
+//! first when the voted block's state would have to be rebuilt or advanced, so
+//! only an attester can ask for that, and one has one vote an epoch.
 
 use std::sync::Arc;
+
+use ethlambda_storage::CacheKey;
 
 use super::attestation::SeenAttestations;
 use super::execution_payload_bid::advanced_checkpoint_state;
@@ -47,12 +48,12 @@ use crate::beacon::config::Config;
 use crate::beacon::constants::DOMAIN_BEACON_ATTESTER;
 use crate::beacon::containers::{BeaconState, pq};
 use crate::beacon::fork::ForkName;
-use crate::beacon::fork_choice::Store;
+use crate::beacon::fork_choice::{self, Store};
 use crate::beacon::helpers::accessors::{CommitteeCacheExt, get_current_epoch};
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use crate::beacon::helpers::pq as pq_helpers;
 use crate::beacon::preset;
-use crate::beacon::primitives::{CommitteeIndex, HashTreeRoot as _, Root, Slot, XmssPubkey};
+use crate::beacon::primitives::{CommitteeIndex, Epoch, HashTreeRoot as _, Root, Slot, XmssPubkey};
 
 /// PQ's `compute_subnet_for_attestation` (EIP-8558), over
 /// `ATTESTATION_SUBNET_COUNT_IZAR` subnets: subnet 0 for every attestation
@@ -167,30 +168,29 @@ fn judge(
     }
     // [REJECT] It passes validation: see the module documentation. Only
     // whether its state is stored, since a block being imported is what this
-    // answer waits for; the state itself is read once the signature verified.
+    // answer waits for.
     match store.has_state(&block_root) {
         Ok(true) => {}
         Ok(false) => return Err(Outcome::Ignore(IgnoreReason::StateUnavailable)),
         Err(_) => return Err(Outcome::Ignore(IgnoreReason::Internal)),
     }
 
-    // The committees of the target epoch, from the head state processed to
-    // it.
-    let Ok(head_root) = store.head() else {
-        return Err(Outcome::Ignore(IgnoreReason::Internal));
-    };
-    let head_state = stored_state(store, head_root)?;
-    // [IGNORE] The head state holds the attesting set of the target epoch.
-    if target_epoch + 1 < get_current_epoch(&head_state) {
+    // The committees of the target epoch, from the voted block's state
+    // processed to it.
+    let verified = verify_ahead_of_state_work(store, attestation, &config)?;
+    let voted_state = stored_state(store, block_root)?;
+    // [New in Izar:EIP8558] [IGNORE] The voted block's state holds the
+    // attesting set of the target epoch.
+    if target_epoch + 1 < get_current_epoch(&voted_state) {
         return Err(Outcome::Ignore(IgnoreReason::OutsideEpochWindow));
     }
-    let state = if get_current_epoch(&head_state) < target_epoch {
-        match advanced_checkpoint_state(store, target_epoch, head_root, head_state) {
+    let state = if get_current_epoch(&voted_state) < target_epoch {
+        match advanced_checkpoint_state(store, target_epoch, block_root, voted_state.clone()) {
             Some(state) => state,
             None => return Err(Outcome::Ignore(IgnoreReason::StateUnavailable)),
         }
     } else {
-        head_state
+        voted_state.clone()
     };
 
     let committees = store.committee_cache();
@@ -223,20 +223,11 @@ fn judge(
     let Ok(pubkey) = pq_helpers::validator_xmss_pubkey(&state, attestation.attester_index) else {
         return Err(Outcome::Reject(RejectReason::UnknownValidator));
     };
-    let signature_is_valid = pq_helpers::verify_xmss_signed_root(
-        &state,
-        &pubkey,
-        data.hash_tree_root(),
-        DOMAIN_BEACON_ATTESTER,
-        Some(target_epoch),
-        &attestation.signature,
-    );
-    if !signature_is_valid {
+    if verified != Some(pubkey) && !signed_by(&state, &pubkey, attestation) {
         return Err(Outcome::Reject(RejectReason::BadSignature));
     }
 
     // [REJECT] The target is the voted block's ancestor at the target epoch.
-    let voted_state = stored_state(store, block_root)?;
     let target_start_slot = compute_start_slot_at_epoch(target_epoch);
     let Some(checkpoint_block) = ancestor_at(&voted_state, block_root, target_start_slot) else {
         return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
@@ -251,6 +242,73 @@ fn judge(
     // the block's execution payload.
     verify_attestation_payload_status(store, data)?;
     Ok((pubkey, expected_subnet))
+}
+
+/// Whether `attestation` carries `pubkey`'s signature over its data, under the
+/// domain `state` gives its target epoch.
+fn signed_by(
+    state: &BeaconState,
+    pubkey: &XmssPubkey,
+    attestation: &pq::SingleAttestation,
+) -> bool {
+    pq_helpers::verify_xmss_signed_root(
+        state,
+        pubkey,
+        attestation.data.hash_tree_root(),
+        DOMAIN_BEACON_ATTESTER,
+        Some(attestation.data.target.epoch),
+        &attestation.signature,
+    )
+}
+
+/// Verifies the signature before the voted block's state is rebuilt from
+/// storage or advanced to the target epoch, so a forged vote cannot ask for
+/// either. `Ok(Some)` is the key it verified under, which the caller need not
+/// verify again; `Ok(None)` leaves the signature to the caller, since the state
+/// it needs costs nothing to read.
+///
+/// Our own ordering, not the specification's. A key never changes hands within
+/// one chain, so where the voted block's state is at hand its own key answers,
+/// and a bad signature is `REJECT`. Where it is not, the head's key stands in
+/// for it. The two can differ only if they are on different branches, which is
+/// not the sender's fault, so a signature that key does not verify is `IGNORE`.
+fn verify_ahead_of_state_work(
+    store: &Store,
+    attestation: &pq::SingleAttestation,
+    config: &Config,
+) -> Result<Option<XmssPubkey>, Outcome> {
+    let target_epoch = attestation.data.target.epoch;
+    let root = attestation.data.beacon_block_root;
+    let (state, otherwise) = match store.cached_state(CacheKey::BlockState(root)) {
+        Some(state) if is_ready(store, &state, target_epoch, root) => return Ok(None),
+        Some(state) if matches!(*state, BeaconState::Pq(_)) => {
+            (state, Outcome::Reject(RejectReason::BadSignature))
+        }
+        // From before the upgrade, which is what gives the attester its key.
+        // Only the last blocks before the fork are such, and each is advanced
+        // across it once.
+        Some(_) => return Ok(None),
+        None => match fork_choice::get_head_state(store, config) {
+            Ok(state) => (state, Outcome::Ignore(IgnoreReason::StateUnavailable)),
+            Err(_) => return Err(Outcome::Ignore(IgnoreReason::StateUnavailable)),
+        },
+    };
+    match pq_helpers::validator_xmss_pubkey(&state, attestation.attester_index) {
+        Ok(pubkey) if signed_by(&state, &pubkey, attestation) => Ok(Some(pubkey)),
+        _ => Err(otherwise),
+    }
+}
+
+/// Whether `state`, the post-state of the block at `root`, answers for
+/// `target_epoch` without being advanced, or has been already.
+fn is_ready(store: &Store, state: &BeaconState, target_epoch: Epoch, root: Root) -> bool {
+    get_current_epoch(state) >= target_epoch
+        || store
+            .cached_state(CacheKey::CheckpointState {
+                epoch: target_epoch,
+                root,
+            })
+            .is_some()
 }
 
 /// The post-state of the block at `root`, from the cache or read back from

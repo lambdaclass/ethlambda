@@ -9,6 +9,7 @@ use ethlambda_storage::CacheKey;
 use ethlambda_types::beacon::operation::BeaconOperation;
 
 use super::operations::{self, SeenOperations};
+use super::test_support::builder_scene::record_verified_payload;
 use super::test_support::{seen_attestations, seen_blocks, seen_envelopes, slot_start_ms};
 use super::{
     IgnoreReason, Outcome, QueueReason, RejectReason, SeenPayloadAttestations, block, envelope,
@@ -561,10 +562,10 @@ fn a_votes_index_subnet_and_epoch_rules() {
 }
 
 /// The first votes of the upgrade epoch come while the head is still a heze
-/// block: their committees are the advanced head state's. A vote whose target
+/// block: their committees are that block's state's, advanced. A vote whose target
 /// is from before the upgrade is ignored, since no block may include it.
 #[test]
-fn votes_across_the_upgrade_read_the_advanced_head_state() {
+fn votes_across_the_upgrade_read_the_voted_blocks_advanced_state() {
     let (anchor, config, signers, store) = crossing();
     let slot = fork_choice::get_current_slot(&store, &config);
     let epoch = compute_epoch_at_slot(slot);
@@ -598,7 +599,7 @@ fn votes_across_the_upgrade_read_the_advanced_head_state() {
     );
 }
 
-/// The head's state is advanced into a new epoch for that epoch's
+/// The voted block's state is advanced into a new epoch for that epoch's
 /// committees, rather than read past its own.
 #[test]
 fn a_vote_in_the_epoch_after_the_heads_reads_that_epochs_committees() {
@@ -616,14 +617,26 @@ fn a_vote_in_the_epoch_after_the_heads_reads_that_epochs_committees() {
         source: advanced.current_justified_checkpoint(),
         target: crate::beacon::containers::Checkpoint { epoch: 1, root },
     };
-    for vote in chain::single_attestations(&advanced, data, &scene.signers, |_| true) {
+    let votes = chain::single_attestations(&advanced, data, &scene.signers, |_| true);
+    // A forged vote does not get the state advanced.
+    let mut forged = votes[0].clone();
+    forged.signature.0[77] ^= 1;
+    assert_eq!(
+        scene.judge_vote(&forged),
+        Outcome::Reject(RejectReason::BadSignature)
+    );
+    let advanced_state = CacheKey::CheckpointState { epoch: 1, root };
+    assert!(scene.store.cached_state(advanced_state).is_none());
+    for vote in votes {
         assert_eq!(scene.judge_vote(&vote), Outcome::Accept);
     }
+    assert!(scene.store.cached_state(advanced_state).is_some());
 }
 
-/// A vote whose block's state, or the head's, has left the store's cache is
-/// judged on the state read back from storage. The voted block's is read only
-/// once the signature verified, so a forged vote cannot ask for one.
+/// A vote whose block's state has left the store's cache is judged on the
+/// state read back from storage, but only once its signature verified under
+/// the head's key, so a forged vote cannot ask for one. A forged one is ignored
+/// rather than rejected: the head's key only stands in for the voted block's.
 #[test]
 fn votes_are_judged_on_states_read_back_from_storage() {
     let scene = scene();
@@ -664,9 +677,9 @@ fn votes_are_judged_on_states_read_back_from_storage() {
     forged.signature.0[77] ^= 1;
     assert_eq!(
         scene.judge_vote(&forged),
-        Outcome::Reject(RejectReason::BadSignature)
+        Outcome::Ignore(IgnoreReason::StateUnavailable)
     );
-    assert!(cached(head_root), "the committees are the head's");
+    assert!(cached(head_root), "the key is the head's");
     assert!(!cached(voted.root), "nothing was read for a forged vote");
 
     assert_eq!(scene.judge_vote(&votes[0]), Outcome::Accept);
@@ -983,8 +996,11 @@ fn bid_scene() -> (Scene, BuilderMarket, gloas::ExecutionPayloadBid) {
     assert!(market.record_preferences(preferences, slot - 1));
     let family = state.gloas_family().expect("a PQ state");
     let parent_block_hash = *family.latest_block_hash;
-    market.record_execution_payload(
-        &crate::beacon::builder_market::test_support::envelope_with_gas_limit(
+    record_verified_payload(
+        &mut scene.store,
+        &market,
+        0,
+        crate::beacon::builder_market::test_support::envelope_with_gas_limit(
             parent_block_hash,
             GAS_LIMIT,
             Root::repeat_byte(0x77),

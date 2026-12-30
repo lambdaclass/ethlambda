@@ -2215,6 +2215,8 @@ fn first_config_difference(
         // withdrawable, which a block is judged by.
         unregistered_validator_withdrawability_delay: _,
         core_size: _,
+        core_size_max: _,
+        core_size_cycle_epochs: _,
         orbit_size: _,
 
         // Fork choice: weighting/timing knobs a node applies to its own view
@@ -2404,6 +2406,8 @@ fn first_config_difference(
         compare!(
             unregistered_validator_withdrawability_delay,
             core_size,
+            core_size_max,
+            core_size_cycle_epochs,
             orbit_size,
         );
     }
@@ -4077,14 +4081,21 @@ validators:
     #[test]
     fn pq_parameters_may_change_only_ahead_of_pq() {
         use ethlambda_types::beacon::config::{
-            CoreSize, OrbitSize, UnregisteredValidatorWithdrawabilityDelay,
+            CoreSize, CoreSizeCycleEpochs, CoreSizeMax, OrbitSize,
+            UnregisteredValidatorWithdrawabilityDelay,
         };
         // A directory from before the network named PQ holds the defaults.
         let persisted = Config::mainnet();
         let scheduled = Config::mainnet().with_fork_epoch(ForkName::Pq, 500_000);
         type Change = fn(&mut Config);
-        let changes: [(&str, Change); 3] = [
+        let changes: [(&str, Change); 5] = [
             ("core_size:", |config| config.core_size = CoreSize(448)),
+            ("core_size_max:", |config| {
+                config.core_size_max = CoreSizeMax(19_456)
+            }),
+            ("core_size_cycle_epochs:", |config| {
+                config.core_size_cycle_epochs = CoreSizeCycleEpochs(16)
+            }),
             ("orbit_size:", |config| config.orbit_size = OrbitSize(64)),
             ("unregistered_validator_withdrawability_delay:", |config| {
                 config.unregistered_validator_withdrawability_delay =

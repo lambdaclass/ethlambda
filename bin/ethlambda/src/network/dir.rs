@@ -55,6 +55,12 @@ pub(crate) enum NetworkDirError {
         #[source]
         source: super::ConstantsMismatch,
     },
+    #[error("{}: {source}", path.display())]
+    AttestingSetSizes {
+        path: PathBuf,
+        #[source]
+        source: super::AttestingSetSizesError,
+    },
     // `{fork:?}` rather than `{fork}`: `ForkName` exposes `as_str` and does not
     // implement `Display`.
     #[error("{} did not decode as a {fork:?} BeaconState: {reason}", path.display())]
@@ -96,6 +102,12 @@ impl NetworkDir {
         super::check_constants(&parsed.config).map_err(|source| NetworkDirError::Constants {
             path: config_path.clone(),
             source,
+        })?;
+        super::check_attesting_set_sizes(&parsed.config).map_err(|source| {
+            NetworkDirError::AttestingSetSizes {
+                path: config_path.clone(),
+                source,
+            }
         })?;
 
         let genesis_path = base.join(GENESIS_STATE_FILE);

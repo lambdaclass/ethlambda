@@ -168,12 +168,24 @@ fn check_pq(handler: &str, case: &Case) -> Option<Result<(), String>> {
     })
 }
 
+/// The mainnet `ssz_limit` cases, by handler and name, that want one index past
+/// v1.7.4's `ATTESTING_SET_LIMIT` of 16,384 refused. The core size sweep
+/// (consensus-specs `orbit-measurements-v1.7.3`) doubles the limit, so here
+/// they decode. `at_limit` still runs, and `preset.rs` pins the raised limit.
+const SWEPT_LIMITS: &[(&str, &str)] = &[
+    ("AttestingSet", "core_over_limit"),
+    ("AttestingSet", "orbit_over_limit"),
+    ("AttestingSetIndices", "over_limit"),
+];
+
 pub fn trials() -> Vec<Trial> {
     let cases = collect_all_handlers(preset(), "ssz_static");
     let mut trials = vec![super::discovery_trial("ssz_static", cases.len())];
 
     for (handler, case) in cases {
-        trials.push(super::case_trial("ssz_static", case, move |case| {
+        let swept =
+            preset() == "mainnet" && SWEPT_LIMITS.contains(&(handler.as_str(), case.name.as_str()));
+        let trial = super::case_trial("ssz_static", case, move |case| {
             let fork = case.fork;
             if fork == ForkName::Pq
                 && let Some(outcome) = check_pq(&handler, case)
@@ -670,7 +682,12 @@ pub fn trials() -> Vec<Trial> {
                 // skipped.
                 _ => Err(format!("no container is mapped for {fork}/{handler}")),
             }
-        }));
+        });
+        trials.push(if swept {
+            trial.with_ignored_flag(true)
+        } else {
+            trial
+        });
     }
 
     trials

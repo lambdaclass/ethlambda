@@ -431,6 +431,29 @@ pub(crate) mod builder_scene {
         }
     }
 
+    /// Makes `envelope`'s payload a known and verified one: seen on gossip, and
+    /// stored under its block. A stored envelope is its block's fork's
+    /// container, so the block at its root becomes an empty gloas block at
+    /// `slot`.
+    pub(crate) fn record_verified_payload(
+        store: &mut Store,
+        market: &BuilderMarket,
+        slot: Slot,
+        envelope: gloas::ExecutionPayloadEnvelope,
+    ) {
+        market.record_execution_payload(&envelope);
+        let mut block = gloas::SignedBeaconBlock::default();
+        block.message.slot = slot;
+        store
+            .insert_pending_block(envelope.beacon_block_root, SignedBeaconBlock::Gloas(block))
+            .expect("insert the payload's block");
+        let signed = gloas::SignedExecutionPayloadEnvelope {
+            message: envelope,
+            signature: Default::default(),
+        };
+        store.insert_verified_payload(slot, &signed.into());
+    }
+
     /// The scene with `edit` applied to the parent's state before it is stored,
     /// and the prerequisites of a passing bid recorded in the market.
     pub(crate) fn scene_with(edit: impl FnOnce(&mut gloas::BeaconState)) -> Scene {
@@ -475,12 +498,13 @@ pub(crate) mod builder_scene {
             },
         );
         assert!(market.record_preferences(preferences, bid_slot - 1));
-        market.record_execution_payload(&test_support::envelope_with_gas_limit(
+        let envelope = test_support::envelope_with_gas_limit(
             parent_block_hash(),
             PARENT_GAS_LIMIT,
             PARENT,
             vec![],
-        ));
+        );
+        record_verified_payload(&mut store, &market, state.slot(), envelope);
         let bid = test_support::sign_bid(
             &state,
             gloas::ExecutionPayloadBid {

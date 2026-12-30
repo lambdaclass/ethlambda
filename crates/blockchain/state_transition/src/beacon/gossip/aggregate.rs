@@ -7,11 +7,6 @@
 //!
 //! # Deviations from the specification
 //!
-//! **Which state.** The specification resolves every committee, signature and
-//! ancestry question against `store.block_states[get_head(store).root]`; see
-//! [`stateful_checks`] for why this reads the aggregate's own vote block's
-//! post-state instead.
-//!
 //! **"Block passes validation" becomes "post-state is cached".** The
 //! specification's `block_root not in store.block_states` REJECT assumes a
 //! bad-block cache: a block that failed its own validation is known but has
@@ -58,6 +53,7 @@ use std::sync::Arc;
 
 use lru::LruCache;
 
+use super::execution_payload_bid::committee_state;
 use super::signatures::{Collect, Signatures, Unverified, VerifyNow};
 use super::{
     IgnoreReason, Outcome, RejectReason, ancestor_at, is_current_or_previous_epoch, is_future_slot,
@@ -338,16 +334,13 @@ pub fn cheap_checks(
 ///
 /// This resolves every committee, signature and ancestry question against
 /// the vote block's own cached post-state
-/// (`store.cached_state(CacheKey::BlockState(data.beacon_block_root))`),
-/// rather than the specification's head state. Three reasons converge here:
+/// (`store.cached_state(CacheKey::BlockState(data.beacon_block_root))`), as
+/// the specification does since consensus-specs #6108; [`committee_state`]
+/// advances it over empty epochs for the committees.
 ///
 /// - It is the attested chain's own state, so its shuffling is the one the
 ///   attesters were actually assigned. The head may sit on a branch this
-///   aggregate does not vote for at all, in which case the specification's
-///   own choice would check against the wrong committee.
-/// - It is an `O(1)` cache read, unlike the head state, which the
-///   specification re-reads (and this node would have to look up) fresh per
-///   message.
+///   aggregate does not vote for at all.
 /// - Its own `block_roots` answers the ancestry questions
 ///   ([`super::ancestor_at`]) without a `Store::block_index` / `LiveChain`
 ///   scan, as far as they reach: `SLOTS_PER_HISTORICAL_ROOT` slots back. The
@@ -683,8 +676,10 @@ fn committee_checks_with(
     let selection_proof = aggregate.selection_proof();
 
     // Committees for the target epoch, through the shared cache.
+    let committees_from =
+        committee_state(store, beacon_block_root, &state, target_epoch)?.unwrap_or(state.clone());
     let committees = store.committee_cache();
-    let epoch_committees = committees.committees(&state, target_epoch);
+    let epoch_committees = committees.committees(&committees_from, target_epoch);
     // `cheap_checks` already rejected `None`.
     let committee_index = aggregate
         .committee_index()
@@ -722,7 +717,7 @@ fn committee_checks_with(
         SignedAggregateAndProof::Phase0(signed) => {
             let phase0_attestation = &signed.message.aggregate;
             let indexed = crate::beacon::helpers::attestation::get_indexed_attestation(
-                &state,
+                &committees_from,
                 phase0_attestation,
                 &committees,
             )
@@ -736,7 +731,7 @@ fn committee_checks_with(
         SignedAggregateAndProof::Electra(signed) => {
             let electra_attestation = &signed.message.aggregate;
             let indexed = crate::beacon::helpers::electra::get_indexed_attestation(
-                &state,
+                &committees_from,
                 electra_attestation,
                 &committees,
             )
@@ -750,7 +745,7 @@ fn committee_checks_with(
         SignedAggregateAndProof::Gloas(signed) => {
             let gloas_attestation = &signed.message.aggregate;
             let indexed = crate::beacon::helpers::gloas::get_indexed_attestation(
-                &state,
+                &committees_from,
                 gloas_attestation,
                 &committees,
             )

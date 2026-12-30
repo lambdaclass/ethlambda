@@ -812,7 +812,7 @@ debug assertion bounds it).
 ## Heze
 
 **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-`containers/heze.rs` has its containers at consensus-specs `v1.7.3`
+`containers/heze.rs` has its containers at consensus-specs `v1.7.4`
 (hegota-devnet-1), with #5987's
 post-quantum material sizes (80 bytes for a validator, 40 for a builder,
 the first 40 unique; 160-bit keys, since leanVM 0.24), its `sweep_threshold` and
@@ -885,13 +885,14 @@ request types `0x05`/`0x06` in the list.
   (`stf::epoch::gloas::process_epoch`) skips `process_eth1_data_reset` at
   heze.
 - EIP-8365: `apply_pending_deposit` creates no validator with `0x00`
-  credentials at heze, ahead of the signature check.
+  credentials for a deposit made at heze or later, ahead of the signature
+  check. One made before heze still creates it (#6107).
 - EIP-8483: the parent payload's two registration lists are bounded and
   processed in `stf::heze::apply_parent_execution_payload`. A full parent
   from before the fork is verified against gloas's `ExecutionRequests`
   (`process_parent_execution_payload`). Nothing removes a registration: an
   exit or a consolidation keeps it, and its key stays taken (#6050).
-- The rules are consensus-specs `v1.7.3`'s: a
+- The rules are consensus-specs `v1.7.4`'s: a
   validator with `0x01` credentials may register (#5975), and may replace
   the rest of its material under its own key (#5956). A request whose
   `pq_data` starts with 32 zero bytes is a consolidation into the validator
@@ -903,7 +904,7 @@ request types `0x05`/`0x06` in the list.
 ## PQ (Izar)
 
 **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at
-`v1.7.3`; #6044 merged PQ Orbit
+`v1.7.4`; #6044 merged PQ Orbit
 into it, #6056 dropped EIP-8205;
 orb-devnet-1) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
 Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
@@ -997,9 +998,9 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   `beacon_aggregate_and_proof`, sync committee, exit or BLS change topics
   under a PQ digest (`topics::exists_at`). Accepted votes join
   `Store::single_attestation_pool` and are applied to fork choice once their
-  slot has passed (`pq_votes::HeldVotes`). A vote needs the head's and the
-  voted block's states, and both are read back from storage when they left
-  the cache, the voted block's only after the signature verified. The pool
+  slot has passed (`pq_votes::HeldVotes`). A vote needs the voted block's
+  state, read back from storage when it left the cache, and then only after
+  the signature verified. The pool
   also keeps how far a submitted vote's publication got, so a resubmitted one
   is neither verified twice nor published once a peer has it. The three
   gloas-family messages that change only their signature at PQ are
@@ -1043,6 +1044,17 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   another prefix panics rather than dropping bytes.
 - A slot's committees must seat a PTC, so `CORE_SIZE + ORBIT_SIZE` (and the
   registry) needs at least `SLOTS_PER_EPOCH` validators.
+- **The core size sweep** (orb-devnet-2, consensus-specs branch
+  `orbit-measurements-v1.7.3`): `Config::compute_core_size(epoch)` grows the
+  core from `CORE_SIZE` to `CORE_SIZE_MAX` in steps of 1,024 validators (32 a
+  slot), over `CORE_SIZE_CYCLE_EPOCHS` epochs, then starts again. That is 160
+  to 640 attesters a slot with the devnet's 4,096, 19,456 and 16. A cycle of 1,
+  the built-in default, keeps `CORE_SIZE`: only a network's `config.yaml` turns
+  the sweep on. Its limits are compiled in for mainnet: `ATTESTING_SET_LIMIT`
+  32,768 and `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` 1,600, over v1.7.4's 16,384
+  and 1,024. A network whose peak core and orbit exceed the limit is refused at
+  startup (`check_attesting_set_sizes`). A state stores the core sorted by
+  validator index (#6116), where that branch, on `v1.7.3`, stores rank order.
 - `beacon::pq_test_chain` (`test-utils`) builds a chain with real keys,
   from a PQ genesis or across the upgrade from a heze anchor
   (`heze_anchor`; `a_chain_crossing_the_upgrade_finalizes_on_the_registered_keys`).
@@ -1080,8 +1092,8 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   validator with a zero execution address is never withdrawable, partially
   or fully (#6019): its balance stays locked in the state.
 - Legacy keys (`compute_legacy_xmss_pubkey`, `compute_legacy_vrf_root`,
-  `compute_deposit_pubkey` of a BLS key) are a Keccak-256 digest followed by
-  eight zero bytes (#6021), no longer SHAKE256. A builder exit request
+  `compute_deposit_pubkey` of a BLS key) are the BLS key's first 40 bytes
+  (#6111), and its legacy VRF root is zero (#6109). A builder exit request
   naming a BLS key is ignored, and gossip and block production compare a
   request's whole 48-byte key with the builder's prefixed one
   (`names_builder`, #6020).
@@ -1109,7 +1121,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.3 vector is
+variable and `safe_execution_block_hash`. Every v1.7.4 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1409,12 +1421,12 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored | PQ passed | PQ ignored |
 |---------|--------|--------|---------|-------------|--------------|-----------|------------|
-| `make test-beacon-mainnet` | 12,718 | 0 | 789 | 1,723 | 13 | 1,367 | 20 |
-| `make test-beacon-minimal` | 72,568 | 0 | 2,476 | 10,583 | 209 | 7,711 | 222 |
+| `make test-beacon-mainnet` | 12,784 | 0 | 816 | 1,734 | 13 | 1,395 | 33 |
+| `make test-beacon-minimal` | 72,653 | 0 | 2,500 | 10,595 | 209 | 7,758 | 238 |
 
-These are the full target counts at `v1.7.3`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 11,036 spec
-cases, 1,067 state-transition `--lib` tests and 615 blockchain `--lib` tests.
+These are the full target counts at `v1.7.4`, pinned by
+`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 11,097 spec
+cases, 1,072 state-transition `--lib` tests and 615 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
 ship for minimal alone. Its heze count is lower than at `v1.7.0-beta.6`, which
@@ -1452,11 +1464,14 @@ not ignored runs. The ignored cases are deliberate exclusions:
   electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.3, and PQ's
+  are not curve points: every `fast_confirmation` case at v1.7.4, and PQ's
   unsigned `sanity`, `operations/attestation` and `transition` cases.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
+- Three mainnet `ssz_limit` cases of `AttestingSet` and `AttestingSetIndices`
+  (`ssz_static.rs`'s `SWEPT_LIMITS`): they want one index past v1.7.4's
+  `ATTESTING_SET_LIMIT` refused, and the core size sweep doubles the limit.
 
 The Beacon API's attestation rewards refuse PQ, so PQ's `rewards` cases check
 the state transition's deltas only, and that the API still refuses.
@@ -1520,7 +1535,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.3` fixtures match the implemented fork.
+the pinned `v1.7.4` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.

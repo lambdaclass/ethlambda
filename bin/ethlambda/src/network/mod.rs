@@ -203,6 +203,50 @@ pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> 
     }
 }
 
+/// A `config.yaml` whose attesting set sizes the state transition cannot run
+/// with.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AttestingSetSizesError {
+    #[error(
+        "CORE_SIZE {core_size}, CORE_SIZE_MAX {core_size_max} and CORE_SIZE_CYCLE_EPOCHS \
+         {cycle_epochs} describe no core size cycle: the cycle needs at least one epoch, and a \
+         cycle of several needs both sizes to be multiples of SLOTS_PER_EPOCH, the maximum no \
+         smaller than CORE_SIZE"
+    )]
+    Cycle {
+        core_size: u64,
+        core_size_max: u64,
+        cycle_epochs: u64,
+    },
+    #[error(
+        "a core of {core} validators and an orbit of {orbit} do not fit in this build's \
+         ATTESTING_SET_LIMIT, {limit}"
+    )]
+    TooLarge { core: u64, orbit: u64, limit: usize },
+}
+
+/// Refuse the attesting set sizes the specification asserts against
+/// (`compute_core_size`, and the note on `ATTESTING_SET_LIMIT`).
+///
+/// The state transition would refuse them too, but only at the fork, by
+/// failing every block from there on.
+pub(crate) fn check_attesting_set_sizes(config: &Config) -> Result<(), AttestingSetSizesError> {
+    // Whether the sizes describe a cycle does not depend on the epoch.
+    if config.compute_core_size(0).is_none() {
+        return Err(AttestingSetSizesError::Cycle {
+            core_size: config.core_size.0,
+            core_size_max: config.core_size_max.0,
+            cycle_epochs: config.core_size_cycle_epochs.0,
+        });
+    }
+    let (core, orbit) = (config.peak_core_size(), config.orbit_size.0);
+    let limit = ethlambda_types::beacon::preset::attesting_set_limit();
+    if core.saturating_add(orbit) > limit as u64 {
+        return Err(AttestingSetSizesError::TooLarge { core, orbit, limit });
+    }
+    Ok(())
+}
+
 /// Fill in the [`Config`] field a `config.yaml` cannot be trusted for.
 ///
 /// Shared by a loaded directory and the built-in networks, whose configs both
@@ -453,6 +497,35 @@ mod tests {
     fn the_shipped_configs_match_the_compiled_constants() {
         check_constants(&Config::mainnet()).unwrap();
         check_constants(&Config::minimal()).unwrap();
+    }
+
+    #[test]
+    fn attesting_set_sizes_the_state_transition_cannot_use_are_refused() {
+        use ethlambda_types::beacon::config::{CoreSize, CoreSizeCycleEpochs, CoreSizeMax};
+        let with = |core, peak, cycle| {
+            let mut config = Config::mainnet();
+            config.core_size = CoreSize(core);
+            config.core_size_max = CoreSizeMax(peak);
+            config.core_size_cycle_epochs = CoreSizeCycleEpochs(cycle);
+            check_attesting_set_sizes(&config)
+        };
+        check_attesting_set_sizes(&Config::mainnet()).unwrap();
+        check_attesting_set_sizes(&Config::minimal()).unwrap();
+        // The measurements config, on the preset whose limit it was sized for.
+        if ethlambda_types::beacon::preset::attesting_set_limit() == 32_768 {
+            with(4_096, 19_456, 16).unwrap();
+        }
+        for (core, peak, cycle) in [(4_096, 8_192, 0), (4_096, 2_048, 16), (4_096, 8_191, 16)] {
+            let err = with(core, peak, cycle).unwrap_err();
+            assert!(matches!(err, AttestingSetSizesError::Cycle { .. }), "{err}");
+        }
+        for (core, peak, cycle) in [(4_096, 1 << 20, 16), (1 << 20, 1 << 20, 1)] {
+            let err = with(core, peak, cycle).unwrap_err();
+            assert!(
+                matches!(err, AttestingSetSizesError::TooLarge { .. }),
+                "{err}"
+            );
+        }
     }
 
     #[test]

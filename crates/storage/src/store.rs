@@ -30,9 +30,9 @@ use ethlambda_types::{
     beacon::{
         config::{
             AttestationSubnetCountIzar, AttesterSlashingsDisabledEpoch, Config, CoreSize,
-            GasLimitSchedule, HezeForkEpoch, HezeForkVersion, IzarForkEpoch, IzarForkVersion,
-            MinTransactionGas, OrbitSize, PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
-            UnregisteredValidatorWithdrawabilityDelay,
+            CoreSizeCycleEpochs, CoreSizeMax, GasLimitSchedule, HezeForkEpoch, HezeForkVersion,
+            IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize, PqForkEpoch,
+            PqForkVersion, SubnetsPerNodeIzar, UnregisteredValidatorWithdrawabilityDelay,
         },
         constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
@@ -297,6 +297,26 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.core_size = from.core_size,
+    },
+    ConfigRow {
+        name: "CORE_SIZE_MAX",
+        key: b"config_core_size_max",
+        encode: |config| config.core_size_max.to_row_ssz(),
+        decode: |bytes, config| {
+            config.core_size_max = CoreSizeMax::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.core_size_max = from.core_size_max,
+    },
+    ConfigRow {
+        name: "CORE_SIZE_CYCLE_EPOCHS",
+        key: b"config_core_size_cycle_epochs",
+        encode: |config| config.core_size_cycle_epochs.to_row_ssz(),
+        decode: |bytes, config| {
+            config.core_size_cycle_epochs = CoreSizeCycleEpochs::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.core_size_cycle_epochs = from.core_size_cycle_epochs,
     },
     ConfigRow {
         name: "ORBIT_SIZE",
@@ -14015,6 +14035,8 @@ mod tests {
         config.unregistered_validator_withdrawability_delay =
             UnregisteredValidatorWithdrawabilityDelay(3);
         config.core_size = CoreSize(448);
+        config.core_size_max = CoreSizeMax(896);
+        config.core_size_cycle_epochs = CoreSizeCycleEpochs(4);
         config.orbit_size = OrbitSize(64);
         config.attestation_subnet_count_izar = AttestationSubnetCountIzar(2);
         config.subnets_per_node_izar = SubnetsPerNodeIzar(2);
@@ -14089,6 +14111,8 @@ mod tests {
                 "IZAR_FORK_EPOCH",
                 "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
                 "CORE_SIZE",
+                "CORE_SIZE_MAX",
+                "CORE_SIZE_CYCLE_EPOCHS",
                 "ORBIT_SIZE",
                 "ATTESTATION_SUBNET_COUNT_IZAR",
                 "SUBNETS_PER_NODE_IZAR",

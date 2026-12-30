@@ -525,10 +525,6 @@ pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
 /// the top bit of its first byte set, so no BLS key starts with it.
 pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
 
-/// Appended to a BLS key to derive a legacy validator's XMSS public key.
-pub const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
-/// Appended to a BLS key to derive a legacy validator's VRF root.
-pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
 /// Appended to a BLS key and withdrawal credentials to derive the XMSS key a
 /// legacy validator deposit is for.
 pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;

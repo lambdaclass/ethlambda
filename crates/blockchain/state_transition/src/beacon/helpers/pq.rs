@@ -125,7 +125,7 @@ pub fn is_legacy_pubkey(pubkey: &BlsPubkey) -> bool {
     XmssPubkey::is_legacy_request_key(pubkey)
 }
 
-/// The 40 bytes every legacy derivation makes of `parts`, concatenated:
+/// The 40 bytes a legacy deposit's key is made of: `parts` concatenated,
 /// their Keccak-256 digest followed by eight zero bytes
 /// (`keccak256(data) + Bytes8()`, consensus-specs #6021).
 fn legacy_digest(parts: &[&[u8]]) -> [u8; 40] {
@@ -140,21 +140,13 @@ fn legacy_digest(parts: &[&[u8]]) -> [u8; 40] {
     out
 }
 
-/// `compute_legacy_xmss_pubkey`: the XMSS key derived from a BLS key. Nobody
-/// holds its secret, so nothing it would sign verifies.
+/// `compute_legacy_xmss_pubkey`: the XMSS key derived from a BLS key, its
+/// first 40 bytes (consensus-specs #6111). Nobody holds a secret for it, so
+/// nothing it would sign verifies.
 pub fn compute_legacy_xmss_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
-    XmssPubkey(legacy_digest(&[
-        &pubkey.0,
-        &[constants::LEGACY_XMSS_PUBKEY_DOMAIN],
-    ]))
-}
-
-/// `compute_legacy_vrf_root`: the VRF root derived from a BLS key.
-pub fn compute_legacy_vrf_root(pubkey: &BlsPubkey) -> VrfRoot {
-    VrfRoot(legacy_digest(&[
-        &pubkey.0,
-        &[constants::LEGACY_VRF_ROOT_DOMAIN],
-    ]))
+    let mut key = [0u8; 40];
+    key.copy_from_slice(&pubkey.0[..40]);
+    XmssPubkey(key)
 }
 
 /// `compute_deposit_pubkey` (modified in Izar): the XMSS key a validator or
@@ -174,10 +166,11 @@ pub fn compute_deposit_pubkey(pubkey: &BlsPubkey, withdrawal_credentials: &Bytes
 
 /// `compute_deposit_vrf_root`: the VRF root of the validator `deposit`
 /// creates. An XMSS deposit carries it in the first 40 bytes of its
-/// signature field.
+/// signature field. A legacy one's is zero (consensus-specs #6109): the
+/// validator is exited at once and never proposes, so it is never checked.
 pub fn compute_deposit_vrf_root(deposit: &electra::PendingDeposit) -> VrfRoot {
     if is_legacy_pubkey(&deposit.pubkey) {
-        return compute_legacy_vrf_root(&deposit.pubkey);
+        return VrfRoot::default();
     }
     vrf_root_of_signature_field(&deposit.signature.0)
 }
@@ -562,7 +555,8 @@ pub fn compute_orbit_indices(
 }
 
 /// `compute_core_indices_and_update_churn`: updates the core entry budget and
-/// returns the core of `epoch`, in rank order.
+/// returns the core of `epoch`, sorted by validator index. Used while the core
+/// has a fixed size; see [`compute_ranked_core`] for the measurements cycle.
 ///
 /// Core validators stay while active (a slashed one until its exit epoch). No
 /// validator enters a non-empty core during an inactivity leak. Otherwise the
@@ -588,10 +582,9 @@ pub fn compute_core_indices_and_update_churn(
         }
     }
     if is_in_inactivity_leak(state)? && !core.is_empty() {
-        return Ok(previous_core
-            .into_iter()
-            .filter(|index| core.contains(index))
-            .collect());
+        let mut core: Vec<ValidatorIndex> = core.into_iter().collect();
+        core.sort_unstable();
+        return Ok(core);
     }
     let core_entry_balance =
         pq_state(state, "compute_core_indices_and_update_churn")?.core_entry_balance;
@@ -648,7 +641,35 @@ pub fn compute_core_indices_and_update_churn(
             0
         };
     staying.extend(admitted);
-    sort_by_core_rank(state, epoch, staying)
+    staying.sort_unstable();
+    Ok(staying)
+}
+
+/// `compute_ranked_core` (consensus-specs `orbit-measurements-v1.7.3`): the
+/// best [`Config::compute_core_size`] non-exiting candidates of `epoch`, with
+/// no entry budget, sorted by validator index.
+///
+/// That branch is based on v1.7.3 and returns the core in rank order. v1.7.4
+/// stores every core sorted by index (#6116), so this one is too.
+pub fn compute_ranked_core(
+    state: &BeaconState,
+    epoch: Epoch,
+    config: &Config,
+) -> Result<Vec<ValidatorIndex>> {
+    let core_size = config.compute_core_size(epoch).ok_or(Error::SpecAssert(
+        "compute_core_size: CORE_SIZE_CYCLE_EPOCHS >= 1, CORE_SIZE <= CORE_SIZE_MAX, \
+         both multiples of SLOTS_PER_EPOCH",
+    ))?;
+    let mut eligible = Vec::new();
+    for index in get_attesting_candidates(state, epoch) {
+        if state.validator(index)?.exit_epoch == constants::FAR_FUTURE_EPOCH {
+            eligible.push(index);
+        }
+    }
+    let mut core = sort_by_core_rank(state, epoch, eligible)?;
+    core.truncate(core_size as usize);
+    core.sort_unstable();
+    Ok(core)
 }
 
 /// An attesting set for `epoch` with `core`, and its orbit drawn from the
@@ -683,7 +704,8 @@ pub fn set_attesting_set(state: &mut BeaconState, set: pq::AttestingSet) -> Resu
 /// `initialize_attesting_sets` (`fork.md`): an empty attesting set for the
 /// epoch before the current one (if any), and the attesting sets of the
 /// current and the next epoch, whose core is the current epoch's largest
-/// non-exiting candidates with no entry budget.
+/// non-exiting candidates with no entry budget. While the core size cycles,
+/// the next epoch ranks a core of its own instead.
 pub fn initialize_attesting_sets(state: &mut BeaconState, config: &Config) -> Result<()> {
     let epoch = get_current_epoch(state);
     if epoch > constants::GENESIS_EPOCH {
@@ -695,16 +717,14 @@ pub fn initialize_attesting_sets(state: &mut BeaconState, config: &Config) -> Re
             },
         )?;
     }
-    let mut eligible = Vec::new();
-    for index in get_attesting_candidates(state, epoch) {
-        if state.validator(index)?.exit_epoch == constants::FAR_FUTURE_EPOCH {
-            eligible.push(index);
-        }
-    }
-    let mut upgrade_core = sort_by_core_rank(state, epoch, eligible)?;
-    upgrade_core.truncate(config.core_size.0 as usize);
-    for next_epoch in [epoch, epoch + 1] {
-        let set = compute_attesting_set(state, next_epoch, upgrade_core.clone(), config)?;
+    let upgrade_core = compute_ranked_core(state, epoch, config)?;
+    let next_core = if config.core_size_cycles() {
+        compute_ranked_core(state, epoch + 1, config)?
+    } else {
+        upgrade_core.clone()
+    };
+    for (next_epoch, core) in [(epoch, upgrade_core), (epoch + 1, next_core)] {
+        let set = compute_attesting_set(state, next_epoch, core, config)?;
         set_attesting_set(state, set)?;
     }
     Ok(())
@@ -912,27 +932,20 @@ mod tests {
     }
 
     /// A Keccak-256 digest computed outside this crate (`openssl dgst
-    /// -keccak-256`), followed by the eight zero bytes the derivations append.
+    /// -keccak-256`), followed by the eight zero bytes the derivation appends.
     fn expected(digest_hex: &str) -> [u8; 40] {
         let mut out = [0u8; 40];
         out[..32].copy_from_slice(&hex::decode(digest_hex).unwrap());
         out
     }
 
-    /// Each legacy derivation is `keccak256(data) + Bytes8()` (consensus-specs
-    /// #6021), with 0x00 after the key for the XMSS key, 0x01 for the VRF
-    /// root, and the credentials then 0x02 for a deposit's key.
+    /// A legacy validator's key is its BLS key's first 40 bytes
+    /// (consensus-specs #6111). A legacy deposit's is `keccak256(pubkey +
+    /// credentials + 0x02) + Bytes8()` (#6021).
     #[test]
-    fn legacy_derivations_are_keccak_digests_padded_with_zeros() {
+    fn legacy_keys_are_derived_from_the_bls_key() {
         let pubkey = bls_key();
-        assert_eq!(
-            compute_legacy_xmss_pubkey(&pubkey).0,
-            expected("e9a2974edaaaaa7065d09865b2ae8247a83cb2cd14c4d7107846f116da361446"),
-        );
-        assert_eq!(
-            compute_legacy_vrf_root(&pubkey).0,
-            expected("f3b53e4be67dc4d2ecdeccbcfbb7ca723a0613b53da09843cc717ded0af95d05"),
-        );
+        assert_eq!(compute_legacy_xmss_pubkey(&pubkey).0, pubkey.0[..40]);
         let mut credentials = Bytes32::ZERO;
         credentials.0[0] = 0x01;
         credentials.0[12..].fill(0x42);

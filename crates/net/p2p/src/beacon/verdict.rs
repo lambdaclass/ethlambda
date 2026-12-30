@@ -30,6 +30,7 @@ use ethlambda_network_api::{
     GossipEventKind,
 };
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
+use ethlambda_state_transition::beacon::gossip::execution_payload_bid::committee_state;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
 use ethlambda_state_transition::beacon::helpers::accessors::CommitteeCacheExt as _;
 use ethlambda_state_transition::beacon::sync_committee_pool::{
@@ -738,10 +739,18 @@ fn pool_aggregator_attestation(server: &P2PServer, attestation: &SingleAttestati
     else {
         return;
     };
+    let Ok(advanced) = committee_state(
+        &server.store,
+        data.beacon_block_root,
+        &state,
+        data.target.epoch,
+    ) else {
+        return;
+    };
     let committees = server
         .store
         .committee_cache()
-        .committees(&state, data.target.epoch);
+        .committees(advanced.as_ref().unwrap_or(&state), data.target.epoch);
     let Ok(committee) = committees.committee(data.slot, attestation.committee_index) else {
         return;
     };

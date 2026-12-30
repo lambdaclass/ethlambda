@@ -438,16 +438,18 @@ from the Beacon API, and no other way.
   often. The head record and the equivalence above give the same verdict
   without a replay.
 
-## Known execution payloads are gossip-accepted or self-published envelopes only
+## A bid's parent payload is looked up on the bid's own chain
 
-- **The specification:** `seen.execution_payloads` holds a payload for every
-  envelope accepted from gossip.
-- **ethlambda:** the known payloads are the market's, a 256-entry LRU filled by
-  envelopes that passed gossip validation and by envelopes this node publishes
-  (gossip never echoes a node's own messages). They are not persisted, and an
-  envelope that was queued and verified later, or fetched by request and
-  response, does not count. After a restart bids on a pre-restart payload are
-  IGNORE until new envelopes arrive.
+- **The specification:** a bid's `parent_block_hash` must be the hash of any
+  verified payload in `store.payloads` (#6103).
+- **ethlambda:** the payload is the one the builder market holds under that
+  hash (a 256-entry LRU of envelopes gossip accepted or this node published)
+  once it is verified, else the parent block's own verified payload, else, when
+  the parent is empty, the last payload its chain took, found by walking back
+  over at most 64 empty blocks (`verified_payload_gas_limit`).
+- **Consequence:** none for a bid a proposer can use. A bid on a verified
+  payload off its parent's chain is IGNORE here a rule earlier than in the
+  specification, whose head check ignores it.
 - **Exception:** a pre-gloas parent's own payload counts as known, with its
   execution payload header's gas limit, see the fork boundary entry below.
 
@@ -633,7 +635,7 @@ processing here even where the specification never reaches the failing check.
 ## EIP-8560: attester slashings disabled
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
-fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.3`, #6043
+fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.4`, #6043
 and #6072), and Izar takes it back out. ethlambda follows both and enforces them
 by default; the flag, and the points below that say so, are its own.
 
@@ -696,7 +698,7 @@ by default; the flag, and the points below that say so, are its own.
   `Config`, and a block imported while enforcement was off stays imported after
   a restart with it on.
 - **Spec tests:** the harnesses run with enforcement on, as the node does; the
-  `v1.7.3` vectors cover fulu's, gloas's, heze's and Izar's sides of it.
+  `v1.7.4` vectors cover fulu's, gloas's, heze's and Izar's sides of it.
 - **Unknown parent:** the `beacon_block` rule runs right after the seen check,
   as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
   unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid

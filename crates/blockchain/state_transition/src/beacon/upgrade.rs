@@ -1442,7 +1442,9 @@ fn upgrade_validators_to_izar(pre: &heze::BeaconState) -> Result<Vec<pq::Validat
             pq::ValidatorRecord {
                 version: constants::VALIDATOR_RECORD_VERSION,
                 pubkey: pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey),
-                vrf_root: pq_helpers::compute_legacy_vrf_root(&validator.pubkey),
+                // Never checked: an unregistered validator is exited or
+                // slashed, so it does not propose (consensus-specs #6109).
+                vrf_root: VrfRoot::default(),
                 execution_address,
                 max_effective_balance: get_max_effective_balance(validator),
                 effective_balance: validator.effective_balance,
@@ -1476,8 +1478,8 @@ fn upgrade_validators_to_izar(pre: &heze::BeaconState) -> Result<Vec<pq::Validat
 /// `is_legacy_validator` (Izar `fork.md`): whether the upgrade gave the
 /// validator the XMSS key derived from its BLS key, for want of an eligible
 /// registration for itself. A registered key is never a derived one: the
-/// registration contract checks a proof of possession, and a derived key is a
-/// hash nobody holds a secret for.
+/// registration contract checks a proof of possession, and nobody holds a
+/// secret for the first 40 bytes of a BLS key.
 fn is_legacy_validator(
     pre: &heze::BeaconState,
     post: &BeaconState,
@@ -2597,10 +2599,7 @@ mod tests {
                     pq_helpers::compute_legacy_xmss_pubkey(&before.pubkey),
                     "{index}"
                 );
-                assert_eq!(
-                    validator.vrf_root(),
-                    pq_helpers::compute_legacy_vrf_root(&before.pubkey)
-                );
+                assert_eq!(validator.vrf_root(), VrfRoot::default(), "{index}");
                 // The slashed one keeps both epochs.
                 let (exit, withdrawable) = if index == 5 {
                     (500, 1_000)

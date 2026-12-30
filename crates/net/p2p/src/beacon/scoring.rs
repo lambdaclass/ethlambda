@@ -248,7 +248,8 @@ pub struct ScoreSettings {
     max_positive_score: f64,
     /// PQ's attestation subnets.
     pq_attestation_subnets: u64,
-    /// The most validators that attest in a PQ epoch: the core and the orbit.
+    /// The most validators that attest in a PQ epoch: the core, at the peak of
+    /// a cycling core size, and the orbit.
     pq_attesters: u64,
 }
 
@@ -273,7 +274,7 @@ impl ScoreSettings {
             attestation_subnet_weight,
             max_positive_score,
             pq_attestation_subnets: config.attestation_subnet_count_izar.0,
-            pq_attesters: config.core_size.0.saturating_add(config.orbit_size.0),
+            pq_attesters: config.peak_core_size().saturating_add(config.orbit_size.0),
         }
     }
 

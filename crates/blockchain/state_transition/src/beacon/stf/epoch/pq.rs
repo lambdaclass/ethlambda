@@ -31,12 +31,13 @@ use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
 use crate::beacon::helpers::pq::{
     self as pq_helpers, compute_attesting_set, compute_core_indices_and_update_churn,
-    compute_deposit_pubkey, compute_deposit_vrf_root, get_attesting_set, get_core_target_balance,
-    get_eligible_validator_indices, get_total_core_balance, get_unslashed_participating_indices,
-    is_legacy_pubkey, set_attesting_set, total_balance_of,
+    compute_deposit_pubkey, compute_deposit_vrf_root, compute_ranked_core, get_attesting_set,
+    get_core_target_balance, get_eligible_validator_indices, get_total_core_balance,
+    get_unslashed_participating_indices, is_legacy_pubkey, set_attesting_set, total_balance_of,
 };
 use crate::beacon::preset;
 use crate::beacon::primitives::{BlsPubkey, Gwei, ValidatorIndex, VrfRoot, XmssPubkey};
+use crate::beacon::stf::epoch::electra::skips_bls_credential_deposit;
 
 /// `process_epoch` (modified in PQ), in the specification's order.
 pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
@@ -354,7 +355,8 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
 
 /// `apply_pending_deposit` (modified in Izar): credits the validator holding
 /// the XMSS key the deposit is for, or creates one, with no signature check
-/// (an XMSS deposit carries none). No validator is created with BLS withdrawal credentials, and
+/// (an XMSS deposit carries none). No validator is created with BLS withdrawal
+/// credentials, unless the deposit was processed before Heze, and
 /// one created by a legacy deposit is exited at once, without consuming exit
 /// churn, so its balance is refunded through the sweep.
 ///
@@ -370,8 +372,9 @@ pub fn apply_pending_deposit(
     if let Some(&index) = registry.get(&pubkey.to_request_key()) {
         return increase_balance(state, index, deposit.amount);
     }
-    // Do not create validators with BLS withdrawal credentials.
-    if deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX {
+    // Do not create validators with BLS withdrawal credentials, except from
+    // deposits processed before Heze.
+    if skips_bls_credential_deposit(deposit, config) {
         return Ok(());
     }
     let index = state.validator_count() as ValidatorIndex;
@@ -450,15 +453,19 @@ pub fn add_validator_to_registry(
 
 /// `process_attesting_set_update` (new in PQ, EIP-8558): fixes the attesting
 /// set of the epoch after next, its core through
-/// [`compute_core_indices_and_update_churn`] and its orbit drawn from the
-/// other candidates.
+/// [`compute_core_indices_and_update_churn`], or [`compute_ranked_core`] while
+/// the core size cycles, and its orbit drawn from the other candidates.
 pub fn process_attesting_set_update(state: &mut BeaconState, config: &Config) -> Result<()> {
     let epoch = get_current_epoch(state)
         .checked_add(preset::MIN_SEED_LOOKAHEAD + 1)
         .ok_or(Error::ArithmeticOverflow(
             "process_attesting_set_update: current_epoch + MIN_SEED_LOOKAHEAD + 1",
         ))?;
-    let core = compute_core_indices_and_update_churn(state, epoch, config)?;
+    let core = if config.core_size_cycles() {
+        compute_ranked_core(state, epoch, config)?
+    } else {
+        compute_core_indices_and_update_churn(state, epoch, config)?
+    };
     let set = compute_attesting_set(state, epoch, core, config)?;
     set_attesting_set(state, set)
 }

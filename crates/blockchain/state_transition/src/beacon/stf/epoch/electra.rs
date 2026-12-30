@@ -629,11 +629,11 @@ pub(crate) fn apply_pending_deposit(
     match existing_index {
         Some(index) => increase_balance(state, index as ValidatorIndex, deposit.amount),
         // [New in Heze:EIP8365] No new validator with BLS withdrawal
-        // credentials: the deposit is skipped without a refund, whenever it
-        // was submitted. Ahead of the signature check, as in the
-        // specification, so it costs no verification.
+        // credentials: the deposit is skipped without a refund. Ahead of the
+        // signature check, as in the specification, so it costs no
+        // verification.
         None if creates_no_bls_credential_validator(state.fork_name())
-            && deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX =>
+            && skips_bls_credential_deposit(deposit, config) =>
         {
             Ok(())
         }
@@ -658,6 +658,20 @@ pub(crate) fn apply_pending_deposit(
         // block-processing deposit path.
         None => Ok(()),
     }
+}
+
+/// Whether heze's and PQ's `apply_pending_deposit` drop `deposit`, which is
+/// for an unknown key: it names BLS (`0x00`) withdrawal credentials and was
+/// processed at Heze or later. One processed before Heze still creates its
+/// validator (consensus-specs #6107), so its outcome does not depend on
+/// whether it is applied before or after the fork.
+pub(crate) fn skips_bls_credential_deposit(
+    deposit: &electra::PendingDeposit,
+    config: &Config,
+) -> bool {
+    deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX
+        && crate::beacon::helpers::misc::compute_epoch_at_slot(deposit.slot)
+            >= config.fork_epoch(ForkName::Heze)
 }
 
 /// Whether a pending deposit for an unknown key is dropped when it names BLS
