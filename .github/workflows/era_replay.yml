@@ -12,7 +12,7 @@ on:
   # cancel the previous one's before it finished. Off the hour, when GitHub
   # delays or drops the most scheduled runs.
   schedule:
-    - cron: "17 */4 * * *"
+    - cron: "17 */12 * * *"
   workflow_dispatch:
     inputs:
       image:

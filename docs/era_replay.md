@@ -90,7 +90,7 @@ whole; only the one state being decoded is.
 
 ## CI
 
-`.github/workflows/era_replay.yml` runs every four hours on the latest `main`
+`.github/workflows/era_replay.yml` runs twice a day, at 00:17 and 12:17 UTC, on the latest `main`
 commit, and on manual dispatch. It does not run per push, since a full replay
 takes hours; a scheduled run still in progress finishes before the next starts.
 It builds nothing: it waits for `release.yaml`'s
