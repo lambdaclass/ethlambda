@@ -982,6 +982,35 @@ pub fn set_gossipsub_peers_by_score(bands: &HashMap<&'static str, i64>) {
     }
 }
 
+/// Set the smallest mesh among the topics of each kind. A kind no longer
+/// subscribed to falls to zero.
+pub fn set_gossip_topic_mesh_peers(meshes: &HashMap<&str, i64>) {
+    static GOSSIP_TOPIC_MESH_PEERS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
+            "gossip_topic_mesh_peers",
+            "Mesh peers on the subscribed gossip topic of each kind, the smallest mesh among its subnets",
+            &["topic"]
+        )
+        .unwrap()
+    });
+    for family in GOSSIP_TOPIC_MESH_PEERS.collect() {
+        for metric in family.get_metric() {
+            for label in metric.get_label() {
+                if !meshes.contains_key(label.value()) {
+                    GOSSIP_TOPIC_MESH_PEERS
+                        .with_label_values(&[label.value()])
+                        .set(0);
+                }
+            }
+        }
+    }
+    for (topic, peers) in meshes {
+        GOSSIP_TOPIC_MESH_PEERS
+            .with_label_values(&[topic])
+            .set(*peers);
+    }
+}
+
 /// Count a peer disconnected for a gossipsub score below the graylist.
 pub fn inc_gossipsub_score_disconnects() {
     static LEAN_GOSSIPSUB_SCORE_DISCONNECTS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {

@@ -649,6 +649,12 @@ async fn swarm_loop(
                     swarm.behaviour().gossipsub.all_mesh_peers(),
                     &node_names,
                 );
+                let gossipsub = &swarm.behaviour().gossipsub;
+                metrics::set_gossip_topic_mesh_peers(&smallest_meshes(
+                    gossipsub
+                        .topics()
+                        .map(|topic| (topic.as_str(), gossipsub.mesh_peers(topic).count())),
+                ));
                 // Published from here because this task owns the swarm, and on
                 // a timer rather than per connection event so the figure cannot
                 // drift when an event is missed: these are the counters the
@@ -891,6 +897,31 @@ fn disconnect_slow_peers(swarm: &mut libp2p::Swarm<Behaviour>, slow_peers: &mut 
             );
         }
     }
+}
+
+/// The smallest mesh among the subscribed topics of each kind, given every
+/// topic with its mesh size. A numbered subnet counts under its family
+/// (`data_column_sidecar_7` as `data_column_sidecar`), so 128 columns make one
+/// entry. A topic held under two fork digests around an upgrade counts by the
+/// larger of its meshes, one of the two being empty before or after it.
+fn smallest_meshes<'a>(topics: impl Iterator<Item = (&'a str, usize)>) -> HashMap<&'a str, i64> {
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    for (topic, peers) in topics {
+        if let Some(name) = crate::gossipsub::topic_kind(topic) {
+            let largest = by_name.entry(name).or_default();
+            *largest = peers.max(*largest);
+        }
+    }
+    let mut by_kind = HashMap::new();
+    for (name, peers) in by_name {
+        let kind = match name.rsplit_once('_') {
+            Some((family, id)) if id.parse::<u64>().is_ok() => family,
+            _ => name,
+        };
+        let smallest = by_kind.entry(kind).or_insert(i64::MAX);
+        *smallest = (peers as i64).min(*smallest);
+    }
+    by_kind
 }
 
 /// Disconnect every peer gossipsub scores below the graylist, and publish how
@@ -1506,6 +1537,22 @@ mod tests {
         };
         execute_command(swarm, command);
         outcome.await.expect("every dial is answered")
+    }
+
+    #[test]
+    fn a_topic_kind_counts_its_smallest_mesh() {
+        let meshes = smallest_meshes(
+            [
+                // Held under two digests: the old fork's mesh is the live one.
+                ("/eth2/aaaaaaaa/beacon_block/ssz_snappy", 8),
+                ("/eth2/bbbbbbbb/beacon_block/ssz_snappy", 0),
+                ("/eth2/aaaaaaaa/data_column_sidecar_1/ssz_snappy", 7),
+                ("/eth2/aaaaaaaa/data_column_sidecar_12/ssz_snappy", 2),
+            ]
+            .into_iter(),
+        );
+        let expected = HashMap::from([("beacon_block", 8), ("data_column_sidecar", 2)]);
+        assert_eq!(meshes, expected);
     }
 
     /// A dial reaches the swarm charged to its class, and one refused says so,
