@@ -1396,8 +1396,8 @@ fn builder_request<'a>(
 /// How long, from when the payload and the bid are asked for, the local
 /// payload may keep a validated builder bid waiting.
 ///
-/// Without a bound the wait is the execution client's own: `getPayload` is one
-/// attempt at 1 s, but `forkchoiceUpdated` is up to three attempts at
+/// Without a bound the wait is the execution client's own: `getPayload` takes at
+/// most 1 s, but `forkchoiceUpdated` is up to three attempts at
 /// `ENGINE_TIMEOUT` (8 s) with backoff, so a stalled execution client would
 /// hold a valid bid past the 12 s slot and the proposal would be missed.
 ///
