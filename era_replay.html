@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-bd0db460.js";
+            window.path_to_searchindex_js = "searchindex-369aaba5.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-9a57c7a9.js"></script>
@@ -265,14 +265,18 @@ requests, so the state transition never needs the payload envelopes.</p>
 <p>Every era needs two files, its own and its predecessor’s: about 1.5 GB for a
 recent mainnet era. The command logs one line per era start and end and a
 progress line every 512 blocks, and exits non-zero on any failure, after
-writing the report. A mismatch names the era, slot, expected and actual roots.</p>
+writing the report. Exit code 3 means the host failed to send the era files, so
+nothing was replayed and there is no report; a failed replay, a local error such
+as a full disk, or an era the host does not list exits with 1. A mismatch names the era,
+slot, expected and actual roots.</p>
 <p>The e2store reader (<code>bin/ethlambda/src/era/e2store.rs</code>) reads the trailing slot
 indices first and then seeks to single records, so a file is never held in memory
 whole; only the one state being decoded is.</p>
 <h2 id="ci"><a class="header" href="#ci">CI</a></h2>
-<p><code>.github/workflows/era_replay.yml</code> runs every four hours on the latest <code>main</code>
-commit, and on manual dispatch. It does not run per push, since a full replay
-takes hours; a scheduled run still in progress finishes before the next starts.
+<p><code>.github/workflows/era_replay.yml</code> runs twice a day, at 00:17 and 12:17 UTC, on
+the latest <code>main</code> commit, and on manual dispatch. It does not run per push, since
+a full replay takes hours; a scheduled run still in progress finishes before the
+next starts.
 It builds nothing: it waits for <code>release.yaml</code>’s
 <code>ghcr.io/lambdaclass/ethlambda:sha-&lt;7&gt;</code> tag and runs <code>replay-era</code> in it, one job
 per entry. A commit whose release run was replaced while queued never gets an
@@ -295,8 +299,13 @@ the first fulu era, and <code>561+562</code> is the same for gloas (epoch 143616
 1379 and 1380 are not chained, see Known limits.</p>
 <p>Each job uploads its <code>report.json</code>. A scheduled run’s result goes to Slack through
 <code>ci_slack_notifications.yml</code>: a failure lists the commit that was replayed, each failing entry
-with the step it failed at, and the run URL. Manual dispatch takes an <code>image</code> and
-an <code>eras</code> override of space-separated <code>network:era[+era...][@K]</code> entries, where
+with the step it failed at, and the run URL. An entry whose files the host
+failed to send fails at <code>Download era files from &lt;network&gt;.era.nimbus.team</code>, not at
+<code>Replay</code>. On Sepolia, whose host has been down for days at a time, it is skipped
+instead: the job passes with a warning, and the Slack card says how many entries
+were not replayed and leaves them out of its job count. An era that a working
+host does not list always fails at <code>Replay</code>, on Sepolia too. Manual dispatch
+takes an <code>image</code> and an <code>eras</code> override of space-separated <code>network:era[+era...][@K]</code> entries, where
 <code>@K</code> adds <code>--max-blocks K</code> (single era only), e.g.
 <code>mainnet:290 hoodi:199 hoodi:9@512</code>.</p>
 <h2 id="known-limits"><a class="header" href="#known-limits">Known limits</a></h2>
