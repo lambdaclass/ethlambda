@@ -329,11 +329,12 @@ fn parse_root(pairs: &[(String, String)], name: &str) -> Result<Option<H256>, Ap
             "{name} may be given once"
         )));
     }
-    let mut bytes = [0u8; 32];
-    raw.strip_prefix("0x")
-        .and_then(|digits| hex::decode_to_slice(digits, &mut bytes).ok())
-        .map(|()| Some(H256(bytes)))
-        .ok_or_else(|| ApiError::BadRequestDetail(format!("invalid {name}: {raw}")))
+    if raw.starts_with("0x")
+        && let Ok(root) = H256::from_hex_str(raw)
+    {
+        return Ok(Some(root));
+    }
+    Err(ApiError::BadRequestDetail(format!("invalid {name}: {raw}")))
 }
 
 /// Answered from the block's summary row (`beacon_api_index`), so the usual

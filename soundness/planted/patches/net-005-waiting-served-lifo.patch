@@ -1,0 +1,16 @@
+# Planted bug: a free place goes to the newest waiting request, so the oldest waits until it times out
+# Invariant: NET-005
+# Expect: req_resp::request_gate::tests::waiting_requests_go_out_in_the_order_they_came
+diff --git a/crates/net/p2p/src/req_resp/request_gate.rs b/crates/net/p2p/src/req_resp/request_gate.rs
+index ab97c623..98b61353 100644
+--- a/crates/net/p2p/src/req_resp/request_gate.rs
++++ b/crates/net/p2p/src/req_resp/request_gate.rs
+@@ -195,7 +195,7 @@ impl<T> RequestGate<T> {
+         if !lane.open.remove(&id) {
+             return None;
+         }
+-        let next = lane.waiting.pop_front();
++        let next = lane.waiting.pop_back();
+         if let Some(next) = &next {
+             lane.open.insert(next.id);
+         }

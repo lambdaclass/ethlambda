@@ -1,0 +1,15 @@
+# Planted bug: each block of a combined answer is checked on the whole answer, so one block's column answers for another's
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::one_blocks_column_never_answers_for_another_blocks
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..b03f8886 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -5004,6 +5004,7 @@ fn take_combined_column_answer(
+     if server.blockchain.is_none() {
+         debug!(%peer, blocks, "No blockchain handler available");
+     }
++    let shares = vec![shares.concat(); blocks];
+     let mut settled = Vec::new();
+     for (request, sidecars) in asked.into_requests().zip(shares) {
+         let block_root = request.block_root;

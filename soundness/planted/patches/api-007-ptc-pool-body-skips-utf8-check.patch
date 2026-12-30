@@ -1,0 +1,18 @@
+# Planted bug: POST /eth/v1/beacon/pool/payload_attestations reads a JSON body through decode_list again, which skips a member a vote does not define without checking it is UTF-8, so a valid vote beside such a member is pooled and published
+# Invariant: API-007
+# Expect: beacon::ptc::tests::a_vote_body_that_is_not_utf8_is_refused_and_pools_nothing
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index c8577adc..789f4419 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -591,9 +591,7 @@ async fn post_pool_payload_attestations(
+     body: Bytes,
+ ) -> Response {
+     let messages =
+-        match decode_strict_list::<PayloadAttestationMessage, PayloadAttestationMessageJson>(
+-            &headers, &body,
+-        ) {
++        match crate::beacon::decode_list::<PayloadAttestationMessage>(&headers, &body) {
+             Ok(messages) => messages,
+             Err(err) => return err.into_response(),
+         };

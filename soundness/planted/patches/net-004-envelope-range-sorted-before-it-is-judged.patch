@@ -1,0 +1,16 @@
+# Planted bug: an envelope range answer out of order is sorted and taken
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_refused_range_answer_forwards_nothing_and_releases_range_sync
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..abb237c4 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -669,6 +669,8 @@ pub(super) async fn handle_envelopes_by_range_response(
+         return;
+     }
+ 
++    let mut envelopes = envelopes;
++    envelopes.sort_by_key(|envelope| envelope.message.payload.slot_number);
+     // Refused whole, and settled as an empty answer would be: range sync is
+     // released, and the envelopes still missing are asked for by root.
+     if let Err(reason) = check_envelope_range_answer(&envelopes, start_slot, end_slot) {

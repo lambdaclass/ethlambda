@@ -1,8 +1,7 @@
-//! The PQ fork's helpers (consensus-specs `specs/pq/beacon-chain.md` and
+//! The PQ fork's helpers (consensus-specs `specs/izar/beacon-chain.md` and
 //! `fork.md`): leanXMSS signing roots and verification, the leanVRF RANDAO
-//! proof, the legacy key derivations, the attesting set (a core and an orbit,
-//! EIP-8558) and the accessors built on it, and the preregistrations
-//! (EIP-8205).
+//! proof, the legacy key derivations, and the attesting set (a core and an
+//! orbit, EIP-8558) with the accessors built on it.
 //!
 //! # The attesting set replaces the active set
 //!
@@ -50,8 +49,8 @@ use crate::beacon::primitives::{
 // ---------------------------------------------------------------------------
 
 /// The PQ state, or an error naming the function that needs one: its
-/// attesting sets, preregistrations and core entry budget are its own fields,
-/// outside the gloas-family view.
+/// attesting sets and core entry budget are its own fields, outside the
+/// gloas-family view.
 pub fn pq_state<'a>(state: &'a BeaconState, function: &'static str) -> Result<&'a pq::BeaconState> {
     match state {
         BeaconState::Pq(inner) => Ok(inner),
@@ -126,43 +125,49 @@ pub fn is_legacy_pubkey(pubkey: &BlsPubkey) -> bool {
     XmssPubkey::is_legacy_request_key(pubkey)
 }
 
+/// The 40 bytes every legacy derivation makes of `parts`, concatenated:
+/// their Keccak-256 digest followed by eight zero bytes
+/// (`keccak256(data) + Bytes8()`, consensus-specs #6021).
+fn legacy_digest(parts: &[&[u8]]) -> [u8; 40] {
+    use sha3::{Digest, Keccak256};
+
+    let mut hasher = Keccak256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut out = [0u8; 40];
+    out[..32].copy_from_slice(&hasher.finalize());
+    out
+}
+
 /// `compute_legacy_xmss_pubkey`: the XMSS key derived from a BLS key. Nobody
 /// holds its secret, so nothing it would sign verifies.
 pub fn compute_legacy_xmss_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
-    let digest = lean_vrf::shake256(&[&pubkey.0, &[constants::LEGACY_XMSS_PUBKEY_DOMAIN]]);
-    XmssPubkey(digest.0)
+    XmssPubkey(legacy_digest(&[
+        &pubkey.0,
+        &[constants::LEGACY_XMSS_PUBKEY_DOMAIN],
+    ]))
 }
 
 /// `compute_legacy_vrf_root`: the VRF root derived from a BLS key.
 pub fn compute_legacy_vrf_root(pubkey: &BlsPubkey) -> VrfRoot {
-    let digest = lean_vrf::shake256(&[&pubkey.0, &[constants::LEGACY_VRF_ROOT_DOMAIN]]);
-    VrfRoot(digest.0)
+    VrfRoot(legacy_digest(&[
+        &pubkey.0,
+        &[constants::LEGACY_VRF_ROOT_DOMAIN],
+    ]))
 }
 
-/// `compute_deposit_pubkey`: the XMSS key a builder deposit naming `pubkey`
-/// is for.
-pub fn compute_deposit_pubkey(pubkey: &BlsPubkey) -> XmssPubkey {
+/// `compute_deposit_pubkey` (modified in Izar): the XMSS key a validator or
+/// builder deposit naming `pubkey` with `withdrawal_credentials` is for. A
+/// legacy deposit's key is bound to its credentials, so an earlier deposit
+/// with other credentials cannot take it.
+pub fn compute_deposit_pubkey(pubkey: &BlsPubkey, withdrawal_credentials: &Bytes32) -> XmssPubkey {
     if is_legacy_pubkey(pubkey) {
-        return compute_legacy_xmss_pubkey(pubkey);
-    }
-    XmssPubkey::from_request_tail(pubkey)
-}
-
-/// `compute_validator_deposit_pubkey`: the XMSS key a validator deposit
-/// naming `pubkey` with `withdrawal_credentials` is for. A legacy deposit's
-/// key is bound to its credentials, so an earlier deposit with other
-/// credentials cannot take it.
-pub fn compute_validator_deposit_pubkey(
-    pubkey: &BlsPubkey,
-    withdrawal_credentials: &Bytes32,
-) -> XmssPubkey {
-    if is_legacy_pubkey(pubkey) {
-        let digest = lean_vrf::shake256(&[
+        return XmssPubkey(legacy_digest(&[
             &pubkey.0,
             &withdrawal_credentials.0,
             &[constants::LEGACY_DEPOSIT_PUBKEY_DOMAIN],
-        ]);
-        return XmssPubkey(digest.0);
+        ]));
     }
     XmssPubkey::from_request_tail(pubkey)
 }
@@ -183,19 +188,6 @@ pub fn vrf_root_of_signature_field(signature: &[u8; 96]) -> VrfRoot {
     let mut root = [0u8; constants::VRF_ROOT_SIZE];
     root.copy_from_slice(&signature[..constants::VRF_ROOT_SIZE]);
     VrfRoot(root)
-}
-
-/// `compute_pre_fork_execution_requests_root`: the root of `requests` as
-/// heze's `ExecutionRequests`, which a full parent from before the upgrade
-/// committed to. Refused when `requests` carries a list heze has no field for.
-pub fn compute_pre_fork_execution_requests_root(requests: &pq::ExecutionRequests) -> Result<Root> {
-    requests
-        .to_heze()
-        .map(|heze| heze.hash_tree_root())
-        .ok_or(Error::SpecAssert(
-            "compute_pre_fork_execution_requests_root: a pre-fork parent's requests carry no \
-             preregistration or voluntary exit request",
-        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -253,18 +245,6 @@ pub fn builder_xmss_pubkey(state: &BeaconState, index: u64) -> Result<XmssPubkey
             index: index as usize,
             len: inner.builders.len(),
         })
-}
-
-/// `is_pending_validator` (modified in PQ): whether a pending deposit is for
-/// the XMSS key `pubkey`.
-pub fn is_pending_validator<'a>(
-    pending_deposits: impl IntoIterator<Item = &'a electra::PendingDeposit>,
-    pubkey: &XmssPubkey,
-) -> bool {
-    pending_deposits.into_iter().any(|deposit| {
-        compute_validator_deposit_pubkey(&deposit.pubkey, &deposit.withdrawal_credentials)
-            == *pubkey
-    })
 }
 
 /// The checks of `is_valid_indexed_attestation` that need no signature: the
@@ -537,7 +517,8 @@ pub fn core_rank(
     input.extend_from_slice(&seed.0);
     input.extend_from_slice(&index.to_le_bytes());
     (
-        preset::MAX_EFFECTIVE_BALANCE_ELECTRA.saturating_sub(effective_balance),
+        // [Modified in Izar:EIP8561]
+        preset::MAX_EFFECTIVE_BALANCE_IZAR.saturating_sub(effective_balance),
         bytes_to_uint64(&hash(&input).0[0..8]),
         index,
     )
@@ -765,6 +746,22 @@ pub fn has_valid_signature_counts(body: &pq::BeaconBlockBody) -> bool {
             <= preset::max_attester_slashing_signatures_per_block()
 }
 
+/// Whether each attestation of `body` has one signature for each set
+/// aggregation bit, and each attester slashing's halves one for each attesting
+/// index. [`has_valid_signature_counts`] counts attesters, not signatures, so
+/// the `beacon_block` topic asks both (consensus-specs #6076).
+pub fn has_one_signature_per_attester(body: &pq::BeaconBlockBody) -> bool {
+    let one_each =
+        |half: &pq::IndexedAttestation| half.signature.len() == half.attesting_indices.len();
+    body.attestations
+        .iter()
+        .all(|attestation| attestation.signature.len() == attestation.aggregation_bits.count_ones())
+        && body
+            .attester_slashings
+            .iter()
+            .all(|slashing| one_each(&slashing.attestation_1) && one_each(&slashing.attestation_2))
+}
+
 /// The validators `attestation` names, from its bits and committees.
 pub fn get_attesting_indices(
     state: &BeaconState,
@@ -888,58 +885,6 @@ pub fn get_attester_base_reward(
     scale_for_orbit(base_reward, set)
 }
 
-// ---------------------------------------------------------------------------
-// Preregistrations (EIP-8205)
-// ---------------------------------------------------------------------------
-
-/// `get_validator_preregistration`: the validator preregistration of
-/// `pubkey`, if any.
-pub fn get_validator_preregistration<'a>(
-    state: &'a pq::BeaconState,
-    pubkey: &XmssPubkey,
-) -> Option<&'a pq::ValidatorPreregistration> {
-    state
-        .validator_preregistrations
-        .iter()
-        .find(|preregistration| preregistration.pubkey == *pubkey)
-}
-
-/// `get_builder_preregistration`: the builder preregistration of `pubkey`,
-/// if any.
-pub fn get_builder_preregistration<'a>(
-    state: &'a pq::BeaconState,
-    pubkey: &XmssPubkey,
-) -> Option<&'a pq::BuilderPreregistration> {
-    state
-        .builder_preregistrations
-        .iter()
-        .find(|preregistration| preregistration.pubkey == *pubkey)
-}
-
-/// `remove_validator_preregistration`: drops the validator preregistration
-/// of `pubkey`, keeping the others in order.
-pub fn remove_validator_preregistration(state: &mut pq::BeaconState, pubkey: &XmssPubkey) {
-    let kept: Vec<_> = state
-        .validator_preregistrations
-        .iter()
-        .filter(|preregistration| preregistration.pubkey != *pubkey)
-        .cloned()
-        .collect();
-    state.validator_preregistrations = kept.into();
-}
-
-/// `remove_builder_preregistration`: drops the builder preregistration of
-/// `pubkey`, keeping the others in order.
-pub fn remove_builder_preregistration(state: &mut pq::BeaconState, pubkey: &XmssPubkey) {
-    let kept: Vec<_> = state
-        .builder_preregistrations
-        .iter()
-        .filter(|preregistration| preregistration.pubkey != *pubkey)
-        .cloned()
-        .collect();
-    state.builder_preregistrations = kept.into();
-}
-
 /// The participation flags of `index` in `epoch`'s participation list, for
 /// the current or the previous epoch.
 pub fn participation_flags(state: &BeaconState, index: ValidatorIndex, epoch: Epoch) -> Result<u8> {
@@ -955,4 +900,45 @@ pub fn participation_flags(state: &BeaconState, index: ValidatorIndex, epoch: Ep
             index: index as usize,
             len: list.len(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 48 bytes `0x80..=0xaf`: a legacy (BLS) key, its prefix non-zero.
+    fn bls_key() -> BlsPubkey {
+        BlsPubkey(core::array::from_fn(|i| 0x80 + i as u8))
+    }
+
+    /// A Keccak-256 digest computed outside this crate (`openssl dgst
+    /// -keccak-256`), followed by the eight zero bytes the derivations append.
+    fn expected(digest_hex: &str) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[..32].copy_from_slice(&hex::decode(digest_hex).unwrap());
+        out
+    }
+
+    /// Each legacy derivation is `keccak256(data) + Bytes8()` (consensus-specs
+    /// #6021), with 0x00 after the key for the XMSS key, 0x01 for the VRF
+    /// root, and the credentials then 0x02 for a deposit's key.
+    #[test]
+    fn legacy_derivations_are_keccak_digests_padded_with_zeros() {
+        let pubkey = bls_key();
+        assert_eq!(
+            compute_legacy_xmss_pubkey(&pubkey).0,
+            expected("e9a2974edaaaaa7065d09865b2ae8247a83cb2cd14c4d7107846f116da361446"),
+        );
+        assert_eq!(
+            compute_legacy_vrf_root(&pubkey).0,
+            expected("f3b53e4be67dc4d2ecdeccbcfbb7ca723a0613b53da09843cc717ded0af95d05"),
+        );
+        let mut credentials = Bytes32::ZERO;
+        credentials.0[0] = 0x01;
+        credentials.0[12..].fill(0x42);
+        assert_eq!(
+            compute_deposit_pubkey(&pubkey, &credentials).0,
+            expected("53da384e2ee64599e2c93a7a96daab980faa319b94616806b168a21c34304098"),
+        );
+    }
 }

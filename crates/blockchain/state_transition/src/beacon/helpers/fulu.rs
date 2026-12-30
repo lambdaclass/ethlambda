@@ -52,16 +52,18 @@
 //! `crate::beacon::stf::epoch::fulu::process_proposer_lookahead`, which writes
 //! the window through [`proposer_lookahead_mut`] rather than [`fulu_state`].
 
+use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::{BeaconState, fulu};
 use crate::beacon::error::{Error, Result};
+use crate::beacon::fork::ForkName;
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
-use crate::beacon::primitives::{Bytes32, Epoch, Slot, ValidatorIndex};
+use crate::beacon::primitives::{Bytes32, Epoch, HASH_SIZE, Slot, ValidatorIndex};
 
 use super::accessors::{get_active_validator_indices, get_current_epoch, get_seed};
 use super::electra::compute_proposer_index;
-use super::misc::compute_start_slot_at_epoch;
+use super::misc::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 
 // ---------------------------------------------------------------------------
 // Misc
@@ -94,7 +96,7 @@ pub fn compute_proposer_indices(
 
     let mut proposer_indices = Vec::with_capacity(preset::slots_per_epoch() as usize);
     for offset in 0..preset::slots_per_epoch() {
-        let mut input = Vec::with_capacity(32 + 8);
+        let mut input = Vec::with_capacity(HASH_SIZE + 8);
         input.extend_from_slice(&seed.0);
         input.extend_from_slice(&(start_slot + offset).to_le_bytes());
         let slot_seed = hash(&input);
@@ -203,7 +205,20 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
 /// Exact, not an estimate: an epoch transition only shifts the window and
 /// appends a new last epoch, so the entry a state holds for a later slot is the
 /// one that slot's own state will hold.
-pub fn lookahead_proposer(state: &BeaconState, slot: Slot) -> Option<ValidatorIndex> {
+///
+/// Except across the PQ upgrade, which draws the proposers of its epoch and
+/// the next again from the upgraded state (`upgrade_to_pq`): the entries a pre-PQ state holds for those slots are the
+/// previous fork's draw, which can name a validator the upgrade exits. So a
+/// pre-PQ state names no proposer at or after `IZAR_FORK_EPOCH`.
+pub fn lookahead_proposer(
+    state: &BeaconState,
+    slot: Slot,
+    config: &Config,
+) -> Option<ValidatorIndex> {
+    let is_pq_state = matches!(state, BeaconState::Pq(_));
+    if !is_pq_state && compute_epoch_at_slot(slot) >= config.fork_epoch(ForkName::Pq) {
+        return None;
+    }
     let lookahead = proposer_lookahead(state, "lookahead_proposer").ok()?;
     let window_start = compute_start_slot_at_epoch(get_current_epoch(state));
     let index = usize::try_from(slot.checked_sub(window_start)?).ok()?;
@@ -346,26 +361,78 @@ mod tests {
     #[test]
     fn lookahead_proposer_reads_any_slot_of_the_window() {
         let state = fulu_state_with_validators(32);
+        let config = Config::mainnet();
         assert_eq!(
-            lookahead_proposer(&state, state.slot()),
+            lookahead_proposer(&state, state.slot(), &config),
             Some(get_beacon_proposer_index(&state).unwrap())
         );
         let next_epoch = get_current_epoch(&state) + 1;
         let next_epoch_proposers = get_beacon_proposer_indices(&state, next_epoch).unwrap();
         for (offset, expected) in next_epoch_proposers.into_iter().enumerate() {
             let slot = compute_start_slot_at_epoch(next_epoch) + offset as u64;
-            assert_eq!(lookahead_proposer(&state, slot), Some(expected));
+            assert_eq!(lookahead_proposer(&state, slot, &config), Some(expected));
         }
     }
 
     #[test]
     fn lookahead_proposer_is_none_outside_the_window() {
         let state = fulu_state_with_validators(32);
+        let config = Config::mainnet();
         let window_start = compute_start_slot_at_epoch(get_current_epoch(&state));
-        assert_eq!(lookahead_proposer(&state, window_start - 1), None);
+        assert_eq!(lookahead_proposer(&state, window_start - 1, &config), None);
         let past_window = window_start + preset::proposer_lookahead_length() as u64;
-        assert_eq!(lookahead_proposer(&state, past_window), None);
+        assert_eq!(lookahead_proposer(&state, past_window, &config), None);
         let phase0_state = crate::beacon::helpers::test_state::with_validators(4);
-        assert_eq!(lookahead_proposer(&phase0_state, phase0_state.slot()), None);
+        assert_eq!(
+            lookahead_proposer(&phase0_state, phase0_state.slot(), &config),
+            None
+        );
+    }
+
+    /// The last heze state before the PQ upgrade holds the previous fork's
+    /// draw for the upgrade epoch, which the upgrade replaces: it names no
+    /// proposer there (a caller advances the state across the upgrade
+    /// instead), while its own epoch's slots still read out of the window. A
+    /// PQ state names every slot of its window.
+    #[test]
+    fn a_state_before_the_pq_upgrade_names_no_proposer_past_it() {
+        let mut state = crate::beacon::helpers::test_state::with_validators_at(ForkName::Heze, 32);
+        let lookahead = initialize_proposer_lookahead(&state).unwrap();
+        let BeaconState::Heze(inner) = &mut state else {
+            unreachable!("built as heze")
+        };
+        inner.proposer_lookahead = lookahead.clone().try_into().unwrap();
+        let current_epoch = get_current_epoch(&state);
+        let pq_epoch = current_epoch + 1;
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, pq_epoch);
+        let window_start = compute_start_slot_at_epoch(current_epoch);
+        let fork_slot = compute_start_slot_at_epoch(pq_epoch);
+
+        assert_eq!(
+            lookahead_proposer(&state, fork_slot - 1, &config),
+            Some(lookahead[(fork_slot - 1 - window_start) as usize])
+        );
+        for slot in fork_slot..fork_slot + preset::slots_per_epoch() {
+            assert_eq!(lookahead_proposer(&state, slot, &config), None, "{slot}");
+        }
+        // With no PQ upgrade scheduled, the same slots read out of the window.
+        let unscheduled = Config::mainnet();
+        assert_eq!(
+            lookahead_proposer(&state, fork_slot, &unscheduled),
+            Some(lookahead[(fork_slot - window_start) as usize])
+        );
+
+        let mut pq = crate::beacon::helpers::test_state::with_validators_at(ForkName::Pq, 32);
+        let BeaconState::Pq(inner) = &mut pq else {
+            unreachable!("built as PQ")
+        };
+        inner.proposer_lookahead = lookahead.clone().try_into().unwrap();
+        let next_epoch_start = compute_start_slot_at_epoch(get_current_epoch(&pq) + 1);
+        let pq_window_start = compute_start_slot_at_epoch(get_current_epoch(&pq));
+        let config = Config::mainnet().with_fork_epoch(ForkName::Pq, 0);
+        assert_eq!(
+            lookahead_proposer(&pq, next_epoch_start, &config),
+            Some(lookahead[(next_epoch_start - pq_window_start) as usize])
+        );
     }
 }

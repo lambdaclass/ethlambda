@@ -21,6 +21,7 @@ use ethlambda_types::beacon::constants::XMSS_PUBLIC_KEY_SIZE;
 use ethlambda_types::beacon::primitives::XmssPubkey;
 
 use super::erc8517::{AccountPath, AccountSeed};
+use super::key_files::LEANVM_RELEASE;
 use crate::error::{Error, Result};
 
 /// The keystore version ERC-8519 defines.
@@ -124,11 +125,11 @@ impl Erc8519Keystore {
         match pubkey.len() {
             XMSS_PUBLIC_KEY_SIZE => {}
             LEANVM_0_23_PUBKEY_BYTES => {
-                return Err(refuse(
+                return Err(refuse(format!(
                     "its pubkey is 32 bytes, a key of leanVM 0.23; this client signs with the \
-                     40-byte keys of leanVM 0.24: make the keys again with a current pq-keys"
-                        .to_string(),
-                ));
+                     40-byte keys of leanVM {LEANVM_RELEASE}: make the keys again with a pq-keys \
+                     of that release"
+                )));
             }
             other => {
                 return Err(refuse(format!(
@@ -382,7 +383,7 @@ mod tests {
     const IV: &str = "264daa3f303d7259501c93d997d84fe6";
     const SECRET: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
     const PUBKEY: &str =
-        "a7bf79c61f70c4fa58f1ada34499a949a72a7b582800e8e0ff40c6fe75454b44d343a50f126e1d06";
+        "2800e8e0ff40c6fe75454b44d343a50f126e1d06a7bf79c61f70c4fa58f1ada34499a949a72a7b58";
     const PATH: &str = "m/5326/3600/1/0/0";
 
     fn bytes(text: &str) -> Vec<u8> {
@@ -509,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_a_leanvm_0_24_leanxmss_keystore_is_refused_at_parse() {
+    fn what_is_not_a_leanxmss_keystore_of_this_client_is_refused_at_parse() {
         let mut value: serde_json::Value = serde_json::from_str(&fast().to_json()).unwrap();
         value["version"] = 4.into();
         assert!(refused(&value.to_string()).contains("version 4"));

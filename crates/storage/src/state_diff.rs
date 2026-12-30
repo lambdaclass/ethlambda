@@ -17,7 +17,9 @@ use ethlambda_types::{
     block::BlockHeader,
     checkpoint::Checkpoint,
     primitives::{H256, HashTreeRoot},
-    state::{JustificationRoots, JustificationValidators, JustifiedSlots, State},
+    state::{
+        HISTORICAL_ROOTS_LIMIT, JustificationRoots, JustificationValidators, JustifiedSlots, State,
+    },
 };
 use libssz_derive::{SszDecode, SszEncode};
 
@@ -183,54 +185,93 @@ fn validate_history_append(
     Ok(())
 }
 
+/// What a rebuild needs of a diff before the target's: the history it appended.
+/// Its justification fields, the bulk of a diff, are replaced by the target's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HistoryHop {
+    /// The diff's own slot.
+    pub slot: u64,
+    /// Root of the block the diff is based on, which is the entry it appended.
+    pub base_root: H256,
+}
+
 /// Rebuild a state from a base snapshot and the diffs leading to the target.
 ///
-/// `diffs` are ordered from the snapshot's child up to the target (inclusive,
-/// non-empty). `latest_block_header` is the target's header (kept in the
-/// `BlockHeaders` table rather than the diff). `config`/`validators` come from
-/// `snapshot` (they never change), `historical_block_hashes` is replayed by
-/// appending each diff's `base_root` and one zero per skipped slot, and the
-/// remaining fields come from the last diff.
+/// `target` is the target's own diff. `hops` are the diffs before it, from the
+/// snapshot's child up, and empty when the target is that child.
+/// `latest_block_header` is the target's header (kept in the `BlockHeaders`
+/// table rather than the diff). `config`/`validators` come from `snapshot`
+/// (they never change), `historical_block_hashes` is replayed by appending each
+/// diff's `base_root` and one zero per skipped slot, and the remaining fields
+/// come from `target`.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `diffs` is empty.
+/// The diffs are rows read back from disk, so what a damaged one can say is
+/// refused with the reason rather than trusted: a slot at or before the
+/// previous state's, and a history longer than [`HISTORICAL_ROOTS_LIMIT`]. Both
+/// are checked before the history grows, since the slots come from the rows
+/// and could ask for any allocation.
 pub(crate) fn reconstruct(
     snapshot: State,
-    diffs: &[StateDiff],
+    target: StateDiff,
+    hops: &[HistoryHop],
     latest_block_header: BlockHeader,
-) -> State {
-    let target = diffs
-        .last()
-        .expect("reconstruct requires at least one diff");
+) -> Result<State, String> {
+    let target_hop = HistoryHop {
+        slot: target.slot,
+        base_root: target.base_root,
+    };
+    let chain = || hops.iter().chain([&target_hop]);
+
+    let mut prev_slot = snapshot.slot;
+    for hop in chain() {
+        let slot = hop.slot;
+        if slot <= prev_slot {
+            return Err(format!(
+                "a state diff at slot {slot} is based on slot {prev_slot}"
+            ));
+        }
+        prev_slot = slot;
+    }
 
     // Replay the appended history: each diff added its base (parent) block root,
     // then one zero per slot skipped before it. Both are recovered from base_root
-    // and the gap to the previous state's slot, so no hbh is stored in the diff.
-    let mut hbh: Vec<H256> = snapshot.historical_block_hashes.to_vec();
-    let mut prev_slot = snapshot.slot;
-    for diff in diffs {
-        hbh.push(diff.base_root);
-        let empty_slots = (diff.slot - prev_slot - 1) as usize;
-        hbh.extend(std::iter::repeat_n(H256::ZERO, empty_slots));
-        prev_slot = diff.slot;
+    // and the slots, so no hbh is stored in the diff. That is one entry per slot
+    // past the snapshot's, so the target's slot gives the length it ends at.
+    let mut hbh: Vec<H256> = snapshot.historical_block_hashes.into_inner();
+    let snapshot_len = hbh.len();
+    usize::try_from(target.slot - snapshot.slot)
+        .ok()
+        .and_then(|gap| snapshot_len.checked_add(gap))
+        .filter(|len| *len <= HISTORICAL_ROOTS_LIMIT)
+        .ok_or_else(|| {
+            format!(
+                "state diffs from slot {} to {} take the history past its limit",
+                snapshot.slot, target.slot
+            )
+        })?;
+    for hop in chain() {
+        hbh.push(hop.base_root);
+        let gap = (hop.slot - snapshot.slot) as usize;
+        hbh.resize(snapshot_len + gap, H256::ZERO);
     }
     let historical_block_hashes = hbh
         .try_into()
-        .expect("reconstructed historical_block_hashes within limit");
+        .map_err(|err| format!("the rebuilt history is not a valid list: {err:?}"))?;
 
-    State {
+    Ok(State {
         config: snapshot.config,
         slot: target.slot,
         latest_block_header,
         latest_justified: target.latest_justified,
         latest_finalized: target.latest_finalized,
         historical_block_hashes,
-        justified_slots: target.justified_slots.clone(),
+        justified_slots: target.justified_slots,
         validators: snapshot.validators,
-        justifications_roots: target.justifications_roots.clone(),
-        justifications_validators: target.justifications_validators.clone(),
-    }
+        justifications_roots: target.justifications_roots,
+        justifications_validators: target.justifications_validators,
+    })
 }
 
 #[cfg(test)]
@@ -277,6 +318,24 @@ mod tests {
         assert_eq!(diff.base_root, base.latest_block_header.hash_tree_root());
         assert_eq!(diff.slot, 5);
         assert_eq!(diff.latest_justified, expected_justified);
+    }
+
+    /// [`reconstruct`] over whole `diffs`, snapshot's child first, reduced to
+    /// what the storage walk keeps of them.
+    fn reconstruct_from(
+        snapshot: State,
+        mut diffs: Vec<StateDiff>,
+        latest_block_header: BlockHeader,
+    ) -> Result<State, String> {
+        let target = diffs.pop().expect("the target's diff");
+        let hops: Vec<_> = diffs
+            .iter()
+            .map(|diff| HistoryHop {
+                slot: diff.slot,
+                base_root: diff.base_root,
+            })
+            .collect();
+        reconstruct(snapshot, target, &hops, latest_block_header)
     }
 
     /// A block header distinct from any snapshot/diff field, so the test can
@@ -347,7 +406,9 @@ mod tests {
         let diff1 = StateDiff::from_states(&snapshot, s1.clone()).expect("valid append");
         let diff2 = StateDiff::from_states(&s1, s2.clone()).expect("valid append");
 
-        let reconstructed = reconstruct(snapshot, &[diff1, diff2], s2.latest_block_header.clone());
+        let reconstructed =
+            reconstruct_from(snapshot, vec![diff1, diff2], s2.latest_block_header.clone())
+                .expect("a well-formed chain");
 
         // Full round-trip: structural fields (config/validators) from the snapshot,
         // absolute fields from the last diff, and the appended-with-gaps history.
@@ -368,8 +429,57 @@ mod tests {
         };
 
         let diff = StateDiff::from_states(&snapshot, child.clone()).expect("valid append");
-        let reconstructed = reconstruct(snapshot, &[diff], child.latest_block_header.clone());
+        let reconstructed = reconstruct(snapshot, diff, &[], child.latest_block_header.clone())
+            .expect("a well-formed chain");
 
         assert_eq!(reconstructed.to_ssz(), child.to_ssz());
+    }
+
+    /// A diff at `slot` over an all-default base, for the shapes only a damaged
+    /// row can hold. [`StateDiff::from_states`] builds none of them.
+    fn diff_at(slot: u64) -> StateDiff {
+        StateDiff {
+            base_root: h256(1),
+            slot,
+            latest_justified: Checkpoint::default(),
+            latest_finalized: Checkpoint::default(),
+            justified_slots: JustifiedSlots::new(),
+            justifications_roots: Default::default(),
+            justifications_validators: JustificationValidators::new(),
+        }
+    }
+
+    #[test]
+    fn reconstruct_refuses_a_slot_that_does_not_advance() {
+        let mut snapshot = base_state();
+        snapshot.slot = 7;
+
+        for slots in [&[7][..], &[6], &[0], &[8, 8], &[9, 8], &[7, 8], &[6, 8]] {
+            let diffs = slots.iter().map(|slot| diff_at(*slot)).collect();
+            assert!(
+                reconstruct_from(snapshot.clone(), diffs, header_at(8)).is_err(),
+                "diffs at {slots:?} over a snapshot at slot 7"
+            );
+        }
+    }
+
+    /// The limit is on the whole history, so two gaps that each fit can still
+    /// pass it together, and a slot near `u64::MAX` is refused on its length
+    /// rather than allocated for.
+    #[test]
+    fn reconstruct_bounds_the_history_before_allocating_it() {
+        let limit = HISTORICAL_ROOTS_LIMIT as u64;
+        let rebuilt = |slots: &[u64]| {
+            let diffs = slots.iter().map(|slot| diff_at(*slot)).collect();
+            reconstruct_from(base_state(), diffs, header_at(1))
+        };
+
+        for full in [&[limit][..], &[limit - 1, limit]] {
+            let state = rebuilt(full).expect("a full history is within the limit");
+            assert_eq!(state.historical_block_hashes.len(), HISTORICAL_ROOTS_LIMIT);
+        }
+        for past in [&[limit + 1][..], &[limit, limit + 1], &[u64::MAX]] {
+            assert!(rebuilt(past).is_err(), "diffs at {past:?}");
+        }
     }
 }

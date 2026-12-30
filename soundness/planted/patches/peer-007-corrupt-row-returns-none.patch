@@ -1,0 +1,16 @@
+# Planted bug: a MetaData sequence number row that does not decode reads as nothing recorded
+# Invariant: PEER-007
+# Expect: store::tests::a_corrupt_metadata_seq_number_row_is_refused_and_kept
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index a1238b3..aabef81 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -8592,7 +8592,7 @@ impl Store {
+         match view.read_with(Table::Metadata, KEY_P2P_METADATA_SEQ_NUMBER, decode)? {
+             None => Ok(None),
+             Some(Some(seq_number)) => Ok(Some(seq_number)),
+-            Some(None) => Err(Error::CorruptMetadata("p2p_metadata_seq_number")),
++            Some(None) => Ok(None),
+         }
+     }
+ 

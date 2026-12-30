@@ -1,0 +1,25 @@
+# Planted bug: the two status versions are capped apart, so a peer that counts them together sees four at once
+# Invariant: NET-005
+# Expect: req_resp::request_gate::tests::lean_protocols_are_not_capped_and_versions_count_together
+diff --git a/crates/net/p2p/src/req_resp/request_gate.rs b/crates/net/p2p/src/req_resp/request_gate.rs
+index 858618233..dc7c48fb7 100644
+--- a/crates/net/p2p/src/req_resp/request_gate.rs
++++ b/crates/net/p2p/src/req_resp/request_gate.rs
+@@ -55,6 +55,7 @@ pub(crate) const MAX_WAITING_PER_LANE: usize = 256;
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub(crate) enum CappedProtocol {
+     Status,
++    StatusV2,
+     MetaData,
+     Ping,
+     Goodbye,
+@@ -79,7 +80,8 @@ impl CappedProtocol {
+             ReqRespProtocol::LeanStatus
+             | ReqRespProtocol::LeanBlocksByRoot
+             | ReqRespProtocol::LeanBlocksByRange => None,
+-            ReqRespProtocol::BeaconStatusV1 | ReqRespProtocol::BeaconStatusV2 => Some(Self::Status),
++            ReqRespProtocol::BeaconStatusV1 => Some(Self::Status),
++            ReqRespProtocol::BeaconStatusV2 => Some(Self::StatusV2),
+             ReqRespProtocol::BeaconMetadataV1
+             | ReqRespProtocol::BeaconMetadataV2
+             | ReqRespProtocol::BeaconMetadataV3

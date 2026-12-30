@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/beacon/pool/payload_attestations expects the pool's lock unpoisoned, so after a panic elsewhere every vote submission panics
+# Invariant: API-007
+# Expect: beacon::ptc::tests::a_poisoned_pool_lock_is_taken_over
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..b532b55a 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -592,7 +592,7 @@ async fn post_pool_payload_attestations(
+     // (at worst a data entry with no vote yet), so what it holds is still
+     // sound, and no request is to panic for another's.
+     let pooled: Vec<bool> = {
+-        let pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
++        let pool = pool.lock().expect("payload attestation pool lock poisoned");
+         messages
+             .iter()
+             .map(|message| pool.contains(message))

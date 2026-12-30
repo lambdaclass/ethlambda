@@ -35,6 +35,14 @@ inputs:
     required: false
     default: "."
 
+outputs:
+  toolchain:
+    description: >-
+      The toolchain rust-toolchain.toml pins (e.g. 1.97.1), for a step that
+      names it explicitly (`cargo "+$toolchain" ...`) rather than relying on
+      the working directory to select it.
+    value: ${{ steps.env.outputs.toolchain }}
+
 runs:
   using: "composite"
   steps:

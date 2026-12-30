@@ -1,0 +1,17 @@
+# Planted bug: the rule for a standalone attester slashing reads the bare clock, so it starts at the fork and not a gossip clock disparity before it
+# Invariant: FC-001
+# Expect: beacon::gossip::operations::tests::eip_8560_starts_a_clock_disparity_before_the_fork
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+index 0cd634ce0..fae2cfc43 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -241,7 +241,8 @@ impl SeenOperations {
+ /// `attester_slashing` topic) and the Beacon API's pool submission all ask
+ /// it, so the three cannot disagree about when the rule starts.
+ pub fn attester_slashings_disabled(store: &Store, now_ms: u64) -> bool {
+-    slot_with_disparity(&store.config(), now_ms)
++    let disparity = crate::beacon::constants::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
++    slot_with_disparity(&store.config(), now_ms.saturating_sub(disparity))
+         .is_some_and(|slot| store.eip_8560_applies(compute_epoch_at_slot(slot)))
+ }
+ 

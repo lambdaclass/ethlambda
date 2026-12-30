@@ -836,9 +836,11 @@ fn max_effective_balance(fork: ForkName) -> Gwei {
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb => preset::MAX_EFFECTIVE_BALANCE,
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             preset::MAX_EFFECTIVE_BALANCE_ELECTRA
         }
+        // [Modified in Izar:EIP8561]
+        ForkName::Pq => preset::MAX_EFFECTIVE_BALANCE_IZAR,
         ForkName::Lean => lean_fork_unreachable("max_effective_balance"),
     }
 }

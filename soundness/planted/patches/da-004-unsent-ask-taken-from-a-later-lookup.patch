@@ -1,0 +1,15 @@
+# Planted bug: an unsent ask is taken back from whichever lookup its block has now
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::an_unsent_ask_is_not_taken_back_from_a_later_lookup
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..c3b6e200 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2289,7 +2289,6 @@ fn take_back_unsent_asks(
+         let Some(pending) = server
+             .pending_column_requests
+             .get_mut(&ask.block_root)
+-            .filter(|pending| pending.lookup == ask.lookup)
+         else {
+             continue;
+         };

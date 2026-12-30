@@ -95,8 +95,12 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::hash::hash;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, Bytes32, Epoch, ExecutionAddress, Gwei, HashTreeRoot as _, Slot, ValidatorIndex,
+    BlsPubkey, Bytes32, Epoch, ExecutionAddress, Gwei, HASH_SIZE, HashTreeRoot as _, Slot,
+    ValidatorIndex,
 };
+
+/// Number of two-byte random draws yielded by one hash digest.
+const DRAWS_PER_HASH: usize = HASH_SIZE / 2;
 
 use super::accessors::{
     CommitteeCache, CommitteeCacheExt, EpochCommittees, get_active_validator_indices,
@@ -132,7 +136,7 @@ pub fn is_valid_indexed_attestation(
 /// The signature check [`is_valid_indexed_attestation`] makes, resolved but
 /// not yet run, so a block can verify every attestation's signature in one
 /// batch. See [`super::attestation::attesters_signature_set`], which holds the
-/// checks every fork shares, the length bound included.
+/// checks every fork shares.
 pub fn indexed_attestation_signature_set(
     state: &BeaconState,
     indexed_attestation: &gloas::IndexedAttestation,
@@ -147,18 +151,13 @@ pub fn indexed_attestation_signature_set(
 }
 
 /// [`super::electra::electra_attestation_signature_set`] for a gloas
-/// attestation: the same checks, plus the length bound the container no longer
-/// enforces (`MAX_VALIDATORS_PER_SLOT`), checked first as
-/// [`super::attestation::attesters_signature_set`] does.
+/// attestation: the same checks over gloas's containers.
 pub fn gloas_attestation_signature_set(
     state: &BeaconState,
     attestation: &gloas::Attestation,
     indexed_attestation: &gloas::IndexedAttestation,
     committees: &CommitteeCache,
 ) -> Option<SignatureSet> {
-    if indexed_attestation.attesting_indices.len() > preset::max_validators_per_slot() {
-        return None;
-    }
     super::electra::attestation_signature_set(
         state,
         &indexed_attestation.data,
@@ -180,7 +179,7 @@ pub fn gloas_attestation_signature_set(
 /// Not modified by gloas's own `beacon-chain.md` (which names no
 /// `get_attesting_indices` of its own): [`gloas::Attestation`]'s
 /// [`gloas::AggregationBits`] is a different Rust type from
-/// [`super::electra::get_attesting_indices`]'s bounded bitlist (EIP-7688), but
+/// [`super::electra::get_attesting_indices`]'s bitlist (EIP-7688), but
 /// that is the one thing
 /// [`super::electra::attesting_indices_from_committee_bits`] already
 /// abstracts over (see its own doc), so this is a thin wrapper over that
@@ -237,8 +236,10 @@ pub fn is_builder_index(validator_index: ValidatorIndex) -> bool {
 /// Whether the key an execution request carries is `builder`'s on `state`.
 ///
 /// Before PQ, the 48 bytes of a BLS key. At PQ a request names a builder by
-/// its XMSS key, the last 40 bytes, and the specification compares those
-/// alone, whatever the 8 in front of them are (EIP-8530).
+/// its XMSS key behind the zero prefix, all 48 bytes compared
+/// (`XMSS_DEPOSIT_PREFIX + builder.pubkey`, EIP-8530): a request naming a
+/// BLS key names no builder, as `process_builder_exit_request` ignores it
+/// (consensus-specs #6020).
 pub fn names_builder(
     state: &BeaconState,
     request_key: &crate::beacon::primitives::BlsPubkey,
@@ -248,8 +249,7 @@ pub fn names_builder(
 
     match state {
         BeaconState::Pq(_) => {
-            XmssPubkey::from_request_tail(request_key)
-                == XmssPubkey::from_request_tail(&builder.pubkey)
+            *request_key == XmssPubkey::from_request_tail(&builder.pubkey).to_request_key()
         }
         _ => *request_key == builder.pubkey,
     }
@@ -473,9 +473,21 @@ pub fn compute_balance_weighted_selection(
     shuffle_indices: bool,
 ) -> Result<Vec<ValidatorIndex>> {
     check_indices(state.validator_count(), indices)?;
-    draw_by_effective_balance(indices, seed, size, shuffle_indices, |index| {
+    let ceiling = selection_ceiling(state.fork_name());
+    draw_by_effective_balance(indices, seed, size, shuffle_indices, ceiling, |index| {
         Ok(state.validator(index)?.effective_balance)
     })
+}
+
+/// The effective balance a balance-weighted draw accepts with certainty:
+/// `MAX_EFFECTIVE_BALANCE_ELECTRA`, or `MAX_EFFECTIVE_BALANCE_IZAR` from Izar
+/// on (EIP-8561), which this build runs only as part of PQ.
+pub(crate) fn selection_ceiling(fork: crate::beacon::fork::ForkName) -> Gwei {
+    if fork == crate::beacon::fork::ForkName::Pq {
+        preset::MAX_EFFECTIVE_BALANCE_IZAR
+    } else {
+        preset::MAX_EFFECTIVE_BALANCE_ELECTRA
+    }
 }
 
 /// Fails as the specification's up-front `state.validators[index]` read does
@@ -496,6 +508,7 @@ fn draw_by_effective_balance(
     seed: Bytes32,
     size: u64,
     shuffle_indices: bool,
+    ceiling: Gwei,
     mut effective_balance: impl FnMut(ValidatorIndex) -> Result<Gwei>,
 ) -> Result<Vec<ValidatorIndex>> {
     // `2**16 - 1`, the largest value a two-byte little-endian draw can take.
@@ -508,11 +521,11 @@ fn draw_by_effective_balance(
     let mut random_bytes = Bytes32::ZERO;
     let mut i: u64 = 0;
     while (selected.len() as u64) < size {
-        let offset = (i % 16) * 2;
+        let offset = (i % DRAWS_PER_HASH as u64) * 2;
         if offset == 0 {
-            let mut input = Vec::with_capacity(32 + 8);
+            let mut input = Vec::with_capacity(HASH_SIZE + 8);
             input.extend_from_slice(&seed.0);
-            input.extend_from_slice(&(i / 16).to_le_bytes());
+            input.extend_from_slice(&(i / DRAWS_PER_HASH as u64).to_le_bytes());
             random_bytes = hash(&input);
         }
 
@@ -528,7 +541,8 @@ fn draw_by_effective_balance(
                 "compute_balance_weighted_selection: effective_balance * MAX_RANDOM_VALUE",
             ))?;
         let random_value = bytes_to_uint64(&random_bytes.0[offset as usize..offset as usize + 2]);
-        let threshold = preset::MAX_EFFECTIVE_BALANCE_ELECTRA * random_value;
+        // [Modified in Izar:EIP8561] `ceiling` is Izar's maximum from Izar on.
+        let threshold = ceiling * random_value;
         if weight >= threshold {
             selected.push(candidate);
         }
@@ -565,12 +579,13 @@ pub fn compute_proposer_indices(
             .ok_or(Error::ArithmeticOverflow(
                 "compute_proposer_indices: start_slot + offset",
             ))?;
-        let mut input = Vec::with_capacity(32 + 8);
+        let mut input = Vec::with_capacity(HASH_SIZE + 8);
         input.extend_from_slice(&seed.0);
         input.extend_from_slice(&slot.to_le_bytes());
         let slot_seed = hash(&input);
 
-        let selected = draw_by_effective_balance(indices, slot_seed, 1, true, |index| {
+        let ceiling = selection_ceiling(state.fork_name());
+        let selected = draw_by_effective_balance(indices, slot_seed, 1, true, ceiling, |index| {
             Ok(state.validator(index)?.effective_balance)
         })?;
         proposer_indices.push(
@@ -583,10 +598,10 @@ pub fn compute_proposer_indices(
 }
 
 /// How many members a payload timeliness committee of `fork` has: `PTC_SIZE`,
-/// or `PTC_SIZE_PQ` from PQ on (EIP-8530).
+/// or `PTC_SIZE_IZAR` from PQ on (EIP-8530).
 pub fn ptc_size_at(fork: crate::beacon::fork::ForkName) -> usize {
     match fork {
-        crate::beacon::fork::ForkName::Pq => preset::ptc_size_pq(),
+        crate::beacon::fork::ForkName::Pq => preset::ptc_size_izar(),
         _ => preset::ptc_size(),
     }
 }
@@ -595,7 +610,7 @@ pub fn ptc_size_at(fork: crate::beacon::fork::ForkName) -> usize {
 ///
 /// Concatenates every one of `slot`'s own committees (`0..committees_per_slot`)
 /// and samples [`preset::PTC_SIZE`] members from that pool by effective
-/// balance (`PTC_SIZE_PQ` on a PQ state, PQ's modified `compute_ptc`).
+/// balance (`PTC_SIZE_IZAR` on a PQ state, PQ's modified `compute_ptc`).
 /// `shuffle_indices=false`: each committee is already a shuffled slice of
 /// the active set (the same split [`CommitteeCache`] draws attester
 /// committees from), so walking the concatenated pool in order still draws
@@ -655,7 +670,8 @@ pub(crate) fn compute_ptc_from_balances(
     let (seed, indices) = ptc_candidates(state, slot, epoch_committees)?;
     check_indices(effective_balances.len(), &indices)?;
     let size = ptc_size_at(state.fork_name()) as u64;
-    draw_by_effective_balance(&indices, seed, size, false, |index| {
+    let ceiling = selection_ceiling(state.fork_name());
+    draw_by_effective_balance(&indices, seed, size, false, ceiling, |index| {
         Ok(effective_balances[index as usize])
     })
 }
@@ -669,7 +685,7 @@ fn ptc_candidates(
     epoch_committees: &EpochCommittees,
 ) -> Result<(Bytes32, Vec<ValidatorIndex>)> {
     let epoch = compute_epoch_at_slot(slot);
-    let mut input = Vec::with_capacity(32 + 8);
+    let mut input = Vec::with_capacity(HASH_SIZE + 8);
     input.extend_from_slice(&get_seed(state, epoch, constants::DOMAIN_PTC_ATTESTER).0);
     input.extend_from_slice(&slot.to_le_bytes());
     let seed = hash(&input);
@@ -1032,10 +1048,6 @@ pub(crate) fn consolidation_churn_limit_for(total_active_balance: Gwei, config: 
 /// epoch [`Config::min_builder_withdrawability_delay`] epochs out, the
 /// builder-registry counterpart of
 /// [`crate::beacon::helpers::mutators::initiate_validator_exit`].
-///
-/// Gloas's own. Heze's also removes the builder's post-quantum registration
-/// (EIP-8483), which is not a gloas-family field: the caller does that, with
-/// [`crate::beacon::helpers::mutators::remove_builder_pq_registration`].
 pub fn initiate_builder_exit(
     state: &mut GloasFamilyMut<'_>,
     builder_index: gloas::BuilderIndex,

@@ -32,7 +32,7 @@ use ethlambda_state_transition::beacon::{
     stf::ExecutionEngine,
     sync_committee_pool::SharedSyncCommitteePool,
 };
-use ethlambda_storage::Store;
+use ethlambda_storage::{CacheKey, Store};
 use ethlambda_types::beacon::{
     config::Config,
     containers::{
@@ -193,7 +193,9 @@ async fn serve(store: Store) -> (std::net::SocketAddr, Arc<RecordingNetwork>) {
 
 /// What the chain actor does with what the node publishes, for this test,
 /// until `stop`: every block and envelope imported into the node's store as
-/// soon as it goes out, in that order, and the head computed again.
+/// soon as it goes out, in that order, the head computed again, and a head at
+/// an epoch's last slot advanced to the next epoch's start
+/// ([`precompute_next_epoch`]).
 fn importer(
     mut store: Store,
     network: &RecordingNetwork,
@@ -253,7 +255,40 @@ fn import_published(
     }
     // The head the chain actor would record next.
     fork_choice::get_head(store, config).expect("a head");
+    precompute_next_epoch(store, config);
     true
+}
+
+/// The chain actor's epoch precompute (`ethlambda_blockchain`'s
+/// `epoch_precompute`), run when an import leaves a head at an epoch's last
+/// slot: the head's state advanced to the next epoch's first slot, cached as
+/// fork choice's checkpoint state for that epoch and head.
+///
+/// On a node the next epoch's first block, its production, its publication
+/// checks and the next epoch's duties all resume from that entry, so its
+/// epoch transition runs between the last slot's block and the boundary, off
+/// the proposal's path. Without it the transition would land in that slot's
+/// proposal, which a node never runs it in.
+fn precompute_next_epoch(store: &Store, config: &Config) {
+    let (head_slot, head_root) = store.beacon_head().expect("a head");
+    if !(head_slot + 1).is_multiple_of(preset::slots_per_epoch()) {
+        return;
+    }
+    let epoch = compute_epoch_at_slot(head_slot) + 1;
+    let key = CacheKey::CheckpointState {
+        epoch,
+        root: head_root,
+    };
+    if store.cached_state(key).is_some() {
+        return;
+    }
+    let head_state = store
+        .get_state(&head_root)
+        .unwrap()
+        .expect("the head's state");
+    let advanced = fork_choice::advance_to_epoch_start(&head_state, epoch, config)
+        .expect("the head advances to the next epoch");
+    store.cache_state(key, Arc::new(advanced));
 }
 
 async fn sleep_until(time: SystemTime) {
@@ -586,17 +621,12 @@ async fn the_validator_client_runs_a_pq_chain_to_finality_through_this_node() {
         leaves.dedup();
         assert_eq!(leaves.len(), total, "validator {validator} reused a leaf");
         let key = keys.get(&genesis_keys[validator as usize].0).unwrap();
-        let next = key.counter().unwrap().next_leaf_index();
+        let next = protection.lock().unwrap().next_leaf(&key.pubkey());
+        let next = next.expect("the key's leaves are recorded");
         assert!(
             leaves.iter().all(|&leaf| leaf >= 1 && leaf < next),
             "validator {validator}"
         );
-        // The slashing-protection record on disk counts them too.
-        let watermark = protection
-            .lock()
-            .unwrap()
-            .pq_leaf_watermark(&key.request_key());
-        assert_eq!(watermark, Some(next), "validator {validator}");
     }
 }
 

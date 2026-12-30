@@ -36,7 +36,7 @@ and [Beacon Chain state transition](./beacon_stf.md) cover that side.
   │    ┌─────────────────────────────┐  SwarmCommand   ┌────────────────────┐
   └────│          P2PServer          │────────────────▶│   swarm adapter    │
        │  actor, gossip + req/resp   │◀────────────────│   (libp2p task)    │◀══▶ peers
-       └─────────────────────────────┘   SwarmEvent    └────────────────────┘
+       └─────────────────────────────┘  AdapterEvent   └────────────────────┘
 
        ┌────────────────────────────────────────────────────────────────────┐
        │ Store: pluggable key-value backend + in-memory fork-choice buffers │
@@ -120,6 +120,10 @@ Aggregators go one step further and republish those aggregates on gossip. Each s
 fresh SNARK, so `reaggregate.rs` caps how many it does per block, and the actor skips the
 whole path while the node is catching up.
 
+A job works in two phases: it aggregates the fresh XMSS signatures gossip delivered for its
+attestation data, then covers the validators it holds no signature for from proofs it already
+has (other aggregators', or a block's, through the re-aggregation above).
+
 ### Subnet-windowed aggregation
 
 Two aggregators handed the same pool of existing proofs would otherwise pick the same two
@@ -163,6 +167,20 @@ the flag. On a sparser placement a width can have no owner in a given slot even 
 configured node healthy: with duty subnets {0, 2} at committee count 4, nothing owns width 4
 in an odd slot, and with the fallback off that merge level is dropped for the slot. Leave the
 flag unset on a placement that does not cover every subnet.
+
+### The aggregator role
+
+At least one node on a network **must** run with `--is-aggregator`, or nothing finalizes.
+Every node verifies gossiped attestations, but only an aggregator keeps the verified signature
+for interval 2 (the `is_aggregator` gate in `on_gossip_attestation`, `store.rs`); everyone
+else drops it after logging "Attestation processed". Without an aggregator no aggregate is
+ever produced, every block is built with `attestation_count=0`, and `justified_slot` and
+`finalized_slot` stay at 0 indefinitely while block production and attestation gossip look
+healthy.
+
+The role can be toggled at runtime through `/lean/v0/admin/aggregator`, but the gossip
+subnets a node subscribes to are fixed at startup, so a standby aggregator has to boot with
+`--is-aggregator=true`; see [HTTP API](./rpc.md) for the hot-standby model.
 
 ### Sync gate
 
@@ -209,11 +227,73 @@ aggregates, plus justification and finalization updates. The bus is best-effort:
 emission never blocks the actor, and a slow subscriber loses events instead of
 back-pressuring consensus. The API server subscribes one receiver per SSE client.
 
+## Lean cryptography
+
+Lean validators sign with XMSS, a post-quantum, hash-based scheme whose keys are one-time per
+slot. Signing, verification and aggregation all come from leanVM (one pinned revision of its
+facade crate), wrapped by `ethlambda-crypto`; leanVM carries XMSS in its own `xmss` crate, so
+there is no separate signature-scheme dependency. The wire sizes, `PUBLIC_KEY_SIZE`
+(`crates/common/types/src/state.rs`) and `SIGNATURE_SIZE`
+(`crates/common/types/src/attestation.rs`), are static-asserted against leanVM's scheme
+constants in `crates/common/crypto/src/signature.rs`.
+
+A leanVM bump can invalidate every key and every stored proof even when those sizes do not
+change: the move from Poseidon over KoalaBear to BLAKE2s over binary fields kept them all.
+That is why `ethlambda keygen` generates keys through the same types the node loads them
+with and records `leanvm_rev` in its manifest; see
+[Validator Key Generation](./keygen.md#why-the-client-generates-its-own-keys).
+
+### Initialization and the prover thread
+
+`ethlambda_crypto::init_leanvm(use_arena)` must run once at startup, before any proving or
+proof decoding: proving panics without the aggregation bytecode it compiles, and decoding a
+stored proof without it misreports as a corrupt proof (`DeserializationFailed`). Binaries
+call it right after argument parsing; tests that touch a proof call it themselves.
+`use_arena` is `--prover-arena`, which opts into leanVM's bump arena: it recycles the
+prover's large buffers across proofs instead of re-faulting them, so its pages stay resident
+for the node's lifetime, where the system allocator trades throughput for memory that comes
+back.
+
+Every proof runs on one dedicated `leanvm-prover` thread (`prove` in `ethlambda-crypto`).
+leanVM allows one proof at a time per process, and a second concurrent one panics; the single
+thread serializes them. It also bounds the arena: the arena pins a slab to each thread that
+ever drives a proof and never takes it back, so proving from whichever thread asked (tokio's
+blocking pool, the actors) grew RSS by one proof's peak per new thread until aggregators
+running `--prover-arena` were OOM-killed. `crates/common/crypto/tests/arena_slabs.rs` guards
+this. Wrap only the prove call in `prove`: decoding and argument conversion run on the
+caller, and a job must never call back into `prove`, since the prover thread would wait on
+itself.
+
+### Aggregation shape
+
+leanVM has a single `AggregateSignature`, whose claims are grouped by `(epoch, message)`.
+`ethlambda-crypto` builds the same grouping: one `XmssGroup` per distinct pair, carrying that
+pair's strictly sorted, deduplicated keys. Type-1 (one message) and Type-2 (several merged)
+aggregates are therefore the same object, with one group or several. Two consequences run
+through every caller:
+
+- **A slot can carry several messages.** Validators attesting moments apart can see
+  justification advance in between, so two distinct `AttestationData` at one slot are
+  ordinary rather than an equivocation, and a block routinely carries both. The groups are
+  sorted on the whole pair: with two of them at one slot, sorting on the epoch alone would
+  rebuild a different signer set and fail a valid proof.
+- **The binding is off the wire.** The `to_bytes_without_pubkeys()` form carries neither the
+  keys nor the `(slot, message)` pairs, so every decode rebuilds the whole signer set from
+  the caller's own view of it, one `SignerSet` per claim. A wrong set, message or slot
+  decodes fine and fails inside the SNARK verifier, so there is no cheap binding check ahead
+  of verification.
+
+Narrowing replaces splitting: `split_type_2_by_message` re-aggregates the parent proof with a
+declaration naming the group to keep, which produces a fresh proof over that group alone
+(and costs a SNARK). It needs every claim the parent carries, since none of them is on the
+wire.
+
 ## The `P2PServer`
 
 Only the swarm adapter task touches the `libp2p::Swarm`. The actor sends it `SwarmCommand`s
-(publish, dial, send request, send response) and receives `SwarmEvent`s back as actor
-messages. That split keeps non-`Clone` swarm types (response channels, for one) out of the
+(publish, dial, send request, send response) and receives `AdapterEvent`s back as actor
+messages: a `SwarmEvent` as the swarm reported it, or the end of an outbound request, answered
+or failed. That split keeps non-`Clone` swarm types (response channels, for one) out of the
 typed protocol, and keeps the adapter polling network I/O while the actor is busy with a
 message.
 
@@ -226,9 +306,20 @@ What the actor does with those events:
   reports a head ahead of ours, the actor opens a long-range sync range or extends the one it
   has, then requests `BlocksByRange` batches one at a time, dropping peers that fall behind
   the range.
-- **`BlocksByRoot`.** Backs the `fetch_block` requests above. Retries use exponential backoff
-  and prefer a peer that has not already failed for that root, falling back to the full
-  connected set once every peer has failed.
+- **`BlocksByRoot`.** Backs the `fetch_block` requests above. Each attempt goes to a random
+  connected peer that has not already failed for that root, falling back to the full
+  connected set once every peer has failed. Retries back off exponentially, doubling from
+  `INITIAL_BACKOFF_MS` (5 ms, then 10, 20, ... up to 2,560 ms), for at most
+  `MAX_FETCH_RETRIES` (10) attempts. That ladder, each attempt capped by the request-response
+  timeout, is what bounds how long a lookup persists; a block still held after it is evicted
+  by finality on its own schedule.
+- **Message ids.** Gossipsub identifies a message by the first 20 bytes of a SHA-256 over a
+  4-byte domain, the topic's length (little-endian `u64`), the topic and the data
+  (`compute_message_id`). The domain is `MESSAGE_DOMAIN_VALID_SNAPPY` with the decompressed
+  payload when the message decompresses, and `MESSAGE_DOMAIN_INVALID_SNAPPY` with the raw
+  bytes when it does not. A beacon `config.yaml` carries both domains, and startup refuses a
+  network that sets either to anything else, since the node would compute ids its peers do
+  not.
 
 The `P2PServer` holds its own `Store` clone, which it only ever reads, so it answers `Status`
 and `BlocksBy*` requests without a round trip through the consensus actor.
@@ -274,9 +365,11 @@ spawn is fail-fast, so a misconfigured node stops at boot instead of hours later
    resumed anyway, with a warning, since that is the setup the node was given.
 4. Build the shared handles: aggregator controller, sync-status controller, event bus, and
    the subnet set that both the swarm and the actor need to agree on.
-5. Spawn `BlockChainServer` (which schedules its first tick for genesis time), build the
-   swarm, spawn `P2PServer`, and wire the two together with `InitP2P` and `InitBlockChain`.
-6. Spawn the API and metrics servers.
+5. Build the swarm and spawn `P2PServer`, then the API and metrics servers, then
+   `BlockChainServer` (which schedules its first tick for genesis time), and wire the two
+   actors together with `InitP2P` and `InitBlockChain`. Gossip that arrives before the
+   wiring finds the `P2PServer`'s `blockchain` ref still `None` and is dropped; every access
+   checks for `None`, and the window is a handful of statements.
 
 Shutdown runs in reverse: the first ctrl+c or SIGTERM stops both actors and cancels the servers'
 shutdown token, and three more, of either kind, force the process to exit if a graceful stop hangs.

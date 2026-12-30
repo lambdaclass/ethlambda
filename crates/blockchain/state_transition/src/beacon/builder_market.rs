@@ -482,6 +482,23 @@ impl BuilderMarket {
         cache.contains_key(&key)
     }
 
+    /// Takes `signed` back out, if it is what the market holds under its
+    /// slot and dependent root: for preferences the Beacon API recorded whose
+    /// publish never reached the network actor, so a retry is published
+    /// rather than found held. Other preferences held under that key (gossip's,
+    /// say, recorded first) are left alone. `true` if `signed` was removed.
+    pub fn remove_preferences(&self, signed: &SignedProposerPreferences) -> bool {
+        let key = preferences_key(signed);
+        let mut cache = lock(&self.preferences);
+        let held = cache
+            .get(&key)
+            .is_some_and(|pooled| pooled.signed == *signed);
+        if held {
+            cache.remove(&key);
+        }
+        held
+    }
+
     /// Records whether `signed` is still owed a gossip publish by this node:
     /// `owed` when no peer was handed it, not once a publish went out. Applies only to the very message pooled under its
     /// key; one pruned, or other preferences pooled first, are left alone.
@@ -1022,6 +1039,33 @@ mod tests {
         // Another dependent root is another key.
         assert!(market.record_preferences(prefs(40, 2, 3), 38));
         assert_eq!(market.preferences(41, Root::repeat_byte(1)), None);
+    }
+
+    /// Only the very message held under its key is taken back out: other
+    /// preferences for the same slot and dependent root, or for another key,
+    /// stay, and the key is free again once it is gone.
+    #[test]
+    fn preferences_are_removed_only_when_the_same_message_is_held() {
+        let market = BuilderMarket::default();
+        let held = prefs(40, 1, 3);
+        let other_key = prefs(40, 2, 3);
+        assert!(market.record_preferences(held.clone(), 38));
+        assert!(market.record_preferences(other_key.clone(), 38));
+
+        assert!(!market.remove_preferences(&prefs(40, 1, 4)));
+        assert_eq!(
+            market.preferences(40, Root::repeat_byte(1)),
+            Some(held.clone())
+        );
+
+        assert!(market.remove_preferences(&held));
+        assert_eq!(market.preferences(40, Root::repeat_byte(1)), None);
+        assert_eq!(
+            market.preferences(40, Root::repeat_byte(2)),
+            Some(other_key)
+        );
+        assert!(!market.remove_preferences(&held));
+        assert!(market.record_preferences(prefs(40, 1, 4), 38));
     }
 
     #[test]

@@ -1,0 +1,16 @@
+# Planted bug: require_json_content_type reads the first Content-Type line alone, so a JSON body under application/json and a second text/plain line is read and answered rather than refused with a 415
+# Invariant: API-007
+# Expect: beacon::validator::tests::a_content_type_named_twice_is_a_415
+diff --git a/crates/net/rpc/src/beacon/mod.rs b/crates/net/rpc/src/beacon/mod.rs
+index 5587d5e4..a562401c 100644
+--- a/crates/net/rpc/src/beacon/mod.rs
++++ b/crates/net/rpc/src/beacon/mod.rs
+@@ -389,7 +389,7 @@ pub(crate) async fn json_body_only(
+ /// any letter case. Anything else is a `415`, a header named more than once
+ /// included ([`single_content_type`]).
+ pub(crate) fn require_json_content_type(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+-    let Some(raw) = single_content_type(headers)? else {
++    let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+         return Ok(());
+     };
+     let is_json = raw.to_str().is_ok_and(|content_type| {

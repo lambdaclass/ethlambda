@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/remotekeys checks no pubkey before the lock is taken, so the well-formed keys beside a malformed one are imported and the request answered per key
+# Invariant: API-006
+# Expect: http_api::remotekeys::tests::an_import_naming_a_malformed_pubkey_is_refused_whole
+diff --git a/crates/validator/src/http_api/remotekeys.rs b/crates/validator/src/http_api/remotekeys.rs
+index 96166ee2..9f9576ee 100644
+--- a/crates/validator/src/http_api/remotekeys.rs
++++ b/crates/validator/src/http_api/remotekeys.rs
+@@ -248,7 +248,7 @@ pub async fn import(
+     if let Some(position) = request
+         .remote_keys
+         .iter()
+-        .position(|key| !is_pubkey_text(&key.pubkey))
++        .position(|_| false)
+     {
+         return Err(ApiError::BadRequest(format!(
+             "remote_keys[{position}].pubkey is not a pubkey (`0x` and 96 hex digits); \

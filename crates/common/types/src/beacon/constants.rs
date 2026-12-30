@@ -492,20 +492,20 @@ const _: () = assert!(XMSS_LEAF_INDEX_SIZE * 8 == 32 && XMSS_KEY_LEAVES == 1 << 
 const _: () = assert!(VRF_PROOF_SIZE == 1320);
 
 // ---------------------------------------------------------------------------
-// PQ (EIP-8205, EIP-8390, EIP-8530, EIP-8531, EIP-8558)
+// PQ (EIP-8148, EIP-8390, EIP-8530, EIP-8558)
 // ---------------------------------------------------------------------------
 
 /// Reward share for a timely source vote at PQ, out of [`WEIGHT_DENOMINATOR`]:
 /// the sync committee's share moves to the source and head flags.
-pub const TIMELY_SOURCE_WEIGHT_PQ: u64 = 15;
+pub const TIMELY_SOURCE_WEIGHT_IZAR: u64 = 15;
 /// Reward share for a timely head vote at PQ, out of [`WEIGHT_DENOMINATOR`].
-pub const TIMELY_HEAD_WEIGHT_PQ: u64 = 15;
+pub const TIMELY_HEAD_WEIGHT_IZAR: u64 = 15;
 /// The weight of each participation flag at PQ, indexed by flag
-/// (`PARTICIPATION_FLAG_WEIGHTS_PQ`).
-pub const PARTICIPATION_FLAG_WEIGHTS_PQ: [u64; 3] = [
-    TIMELY_SOURCE_WEIGHT_PQ,
+/// (`PARTICIPATION_FLAG_WEIGHTS_IZAR`).
+pub const PARTICIPATION_FLAG_WEIGHTS_IZAR: [u64; 3] = [
+    TIMELY_SOURCE_WEIGHT_IZAR,
     TIMELY_TARGET_WEIGHT,
-    TIMELY_HEAD_WEIGHT_PQ,
+    TIMELY_HEAD_WEIGHT_IZAR,
 ];
 
 /// Domain of the seed that ranks the core and draws the orbit (PQ).
@@ -533,15 +533,9 @@ pub const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
 /// legacy validator deposit is for.
 pub const LEGACY_DEPOSIT_PUBKEY_DOMAIN: u8 = 0x02;
 
-/// The first byte identifying an execution layer request as a validator
-/// preregistration request (PQ, EIP-8205).
-pub const VALIDATOR_PREREGISTRATION_REQUEST_TYPE: u8 = 0x07;
-/// The first byte identifying an execution layer request as a builder
-/// preregistration request (PQ, EIP-8205).
-pub const BUILDER_PREREGISTRATION_REQUEST_TYPE: u8 = 0x08;
-/// The first byte identifying an execution layer request as a voluntary exit
-/// request (PQ, EIP-8531).
-pub const VOLUNTARY_EXIT_REQUEST_TYPE: u8 = 0x09;
+/// The [`Validator`](super::containers::pq::Validator) record's `version`
+/// (Izar): every record the specification builds has version 0.
+pub const VALIDATOR_RECORD_VERSION: u8 = 0;
 
 #[cfg(test)]
 mod tests {
@@ -563,23 +557,11 @@ mod tests {
         // PQ removes the sync committee and moves its share to the source and
         // head flags: with the proposer's share the weights still partition
         // the whole reward.
-        let total: u64 = PARTICIPATION_FLAG_WEIGHTS_PQ.iter().sum::<u64>() + PROPOSER_WEIGHT;
+        let total: u64 = PARTICIPATION_FLAG_WEIGHTS_IZAR.iter().sum::<u64>() + PROPOSER_WEIGHT;
         assert_eq!(total, WEIGHT_DENOMINATOR);
         assert_eq!(
-            TIMELY_SOURCE_WEIGHT_PQ + TIMELY_HEAD_WEIGHT_PQ,
+            TIMELY_SOURCE_WEIGHT_IZAR + TIMELY_HEAD_WEIGHT_IZAR,
             TIMELY_SOURCE_WEIGHT + TIMELY_HEAD_WEIGHT + SYNC_REWARD_WEIGHT
-        );
-    }
-
-    #[test]
-    fn pq_request_types_follow_heze_s() {
-        assert_eq!(
-            [
-                VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
-                BUILDER_PREREGISTRATION_REQUEST_TYPE,
-                VOLUNTARY_EXIT_REQUEST_TYPE,
-            ],
-            [BUILDER_PQ_REGISTRATION_REQUEST_TYPE + 1, 0x08, 0x09]
         );
     }
 

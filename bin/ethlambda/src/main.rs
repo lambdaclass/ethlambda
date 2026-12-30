@@ -43,7 +43,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-use cli::{Execution, Network, Options};
+use cli::{Network, Options};
 use command::Command;
 use shutdown::ShutdownSignals;
 
@@ -52,14 +52,15 @@ use ethlambda_blockchain::key_manager::{KeyRole, ValidatorKeyPair};
 use ethlambda_crypto::signature::ValidatorSecretKey;
 use ethlambda_engine::{EngineClient, JwtSecret};
 use ethlambda_network_api::{
-    BlockArrival, InitBlockChain, InitP2P, ToBlockChainToP2PRef, ToP2PToBlockChainRef,
-    ToRpcToP2PRef,
+    BlockArrival, EnvelopeColumns, InitBlockChain, InitP2P, ToBlockChainToP2PRef,
+    ToP2PToBlockChainRef, ToRpcToP2PRef,
 };
 use ethlambda_p2p::{
     Bootnode, LeanWireConfig, P2P, PeerId, SwarmConfig, WireConfig,
     attestation_subscription_subnets, build_swarm, discovery::DiscoverySpawnConfig, parse_bootnode,
     parse_enrs,
 };
+use ethlambda_state_transition::beacon::error::Error as BeaconError;
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_types::primitives::{H256, HashTreeRoot as _};
 use ethlambda_types::{
@@ -78,7 +79,12 @@ use ethlambda_types::{
 use eyre::WrapErr;
 use serde::Deserialize;
 use tracing::{error, info, warn};
-use tracing_subscriber::{EnvFilter, Layer, Registry, layer::SubscriberExt};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry,
+    filter::{FilterExt, filter_fn},
+    layer::{Filter, SubscriberExt},
+    registry::LookupSpan,
+};
 
 use ethlambda_blockchain::{BlockChain, BlockChainConfig, EventBus, SyncStatusController};
 use ethlambda_rpc::RpcConfig;
@@ -93,11 +99,11 @@ fn main() -> eyre::Result<()> {
         // command line.
         Command::Node(options) => {
             init_node_logging()?;
-            run(options.into())
+            run_node(options.into())
         }
         Command::Beacon(options) => {
             init_node_logging()?;
-            run(options.into())
+            run_node(options.into())
         }
         // The benchmark is synchronous, CPU-bound work, so it runs on this
         // thread and the tokio runtime is never started — rather than parking
@@ -139,15 +145,22 @@ fn main() -> eyre::Result<()> {
 /// The level the node logs at when `RUST_LOG` says nothing.
 const NODE_LOG_LEVEL: &str = "info";
 
-/// gossipsub's warnings are dropped; only its errors show.
+/// gossipsub logs its warnings, bar the full send queues [`is_full_queue`]
+/// drops. The rest name what a peer is penalized for (a graft inside its
+/// backoff, an invalid message), which its score alone does not say.
+const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=warn";
+
+/// Whether an event is gossipsub's warning that a peer's send queue is full.
 ///
-/// gossipsub warns once per heartbeat for every peer whose send queue is full,
-/// and each line lists every IHAVE id it dropped: a screenful per slow peer on
-/// a beacon node. The drop is already counted in the peer's failed-message
-/// tally and charged to its score, and the crate's other warnings are
-/// per-peer protocol violations (bad signatures, substream limits) that the
-/// scoring handles too, so none of them is an operator's concern.
-const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=error";
+/// It comes once per heartbeat for every such peer, and each line lists every
+/// IHAVE id it dropped: a screenful per slow peer on a beacon node. The drop is
+/// already counted in the peer's failed-message tally and charged to its
+/// score. It is the one gossipsub warning that carries the RPC.
+fn is_full_queue(event: &tracing::Metadata<'_>) -> bool {
+    event.target().starts_with("libp2p_gossipsub")
+        && *event.level() == tracing::Level::WARN
+        && event.fields().field("rpc").is_some()
+}
 
 /// Node logging: [`NODE_LOG_LEVEL`] and [`GOSSIPSUB_LOG_CAP`], amended by
 /// `RUST_LOG`, on stdout.
@@ -160,10 +173,11 @@ fn init_node_logging() -> eyre::Result<()> {
 }
 
 /// The node's log filter: [`GOSSIPSUB_LOG_CAP`], then the `RUST_LOG`
-/// directives when there are any, else [`NODE_LOG_LEVEL`].
+/// directives when there are any, else [`NODE_LOG_LEVEL`]. Never an event
+/// [`is_full_queue`] names.
 ///
 /// A `RUST_LOG` directive on a target the defaults name replaces the default
-/// (`libp2p_gossipsub=warn` brings the warnings back), one on any other target
+/// (`libp2p_gossipsub=error` hides the warnings), one on any other target
 /// adds to them, and `RUST_LOG` keeps replacing the `info` floor the way
 /// `from_env_lossy` always let it: `RUST_LOG=ethlambda_p2p=debug` alone still
 /// shows nothing else. `EnvFilter` only falls back to a default level when it
@@ -171,12 +185,17 @@ fn init_node_logging() -> eyre::Result<()> {
 /// rather than passed as the default directive. A bare `RUST_LOG=debug` leaves
 /// the cap in place, since the more specific directive wins; name the crate to
 /// see its chatter.
-fn node_log_filter(rust_log: Option<&str>) -> EnvFilter {
+fn node_log_filter<S>(rust_log: Option<&str>) -> impl Filter<S> + use<S>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
     let directives = match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
         Some(rust_log) => format!("{GOSSIPSUB_LOG_CAP},{rust_log}"),
         None => format!("{NODE_LOG_LEVEL},{GOSSIPSUB_LOG_CAP}"),
     };
-    EnvFilter::builder().parse_lossy(directives)
+    EnvFilter::builder()
+        .parse_lossy(directives)
+        .and(filter_fn(|event| !is_full_queue(event)))
 }
 
 /// Benchmark logging: WARN and above, on stderr, so that the report owns stdout
@@ -226,9 +245,6 @@ struct RunningNode {
     http: tokio::task::JoinHandle<()>,
     /// Cancelled by [`wait_for_shutdown`] to stop `http`.
     shutdown: CancellationToken,
-    /// The in-process execution client, when the beacon node started one.
-    #[cfg(feature = "include-ethrex")]
-    embedded_ethrex: Option<ethlambda_ethrex::EmbeddedEthrex>,
 }
 
 /// What one chain claims to serve, in the entries its ENR publishes and its
@@ -312,37 +328,6 @@ struct ChainSetup {
     chain: ChainActor,
 }
 
-/// Runs [`run_node`], and stops the embedded ethrex if a startup step fails
-/// after it started, so its database is flushed and its peers recorded all the
-/// same.
-//
-// Shadow single-steps execution in a discrete-event simulation, so the default
-// multi-threaded runtime's worker threads add only scheduling noise, never
-// parallelism. Use a single-threaded runtime under Shadow. This is an
-// optimization, not a correctness requirement.
-#[cfg_attr(not(feature = "shadow-integration"), tokio::main)]
-#[cfg_attr(feature = "shadow-integration", tokio::main(flavor = "current_thread"))]
-async fn run(options: Options) -> eyre::Result<()> {
-    // Filled by the beacon arm when it starts ethrex in-process, and taken
-    // into `RunningNode` once no startup step is left to fail.
-    #[cfg(feature = "include-ethrex")]
-    let mut embedded_ethrex = None;
-    let ran = run_node(
-        options,
-        #[cfg(feature = "include-ethrex")]
-        &mut embedded_ethrex,
-    )
-    .await;
-    #[cfg(feature = "include-ethrex")]
-    if let Some(embedded) = embedded_ethrex {
-        let _ = embedded
-            .shutdown()
-            .await
-            .inspect_err(|err| error!(%err, "Failed to flush the embedded ethrex database"));
-    }
-    ran
-}
-
 /// Boot the node, on whichever chain [`Options::network`] names.
 ///
 /// One startup path, in the order it has to happen: validate the port, register
@@ -364,15 +349,14 @@ async fn run(options: Options) -> eyre::Result<()> {
 /// site serves both, but its endpoints still read metadata keys and state
 /// variants a beacon store does not carry, so they do not yet answer for a
 /// beacon directory; fixing that is its own change.
-///
-/// The beacon arm puts an embedded ethrex it starts in `embedded_ethrex`,
-/// which [`run`] holds, so a step that fails after it can still be stopped.
-async fn run_node(
-    options: Options,
-    #[cfg(feature = "include-ethrex")] embedded_ethrex: &mut Option<
-        ethlambda_ethrex::EmbeddedEthrex,
-    >,
-) -> eyre::Result<()> {
+//
+// Shadow single-steps execution in a discrete-event simulation, so the default
+// multi-threaded runtime's worker threads add only scheduling noise, never
+// parallelism. Use a single-threaded runtime under Shadow. This is an
+// optimization, not a correctness requirement.
+#[cfg_attr(not(feature = "shadow-integration"), tokio::main)]
+#[cfg_attr(feature = "shadow-integration", tokio::main(flavor = "current_thread"))]
+async fn run_node(options: Options) -> eyre::Result<()> {
     // Before any side effect, so a port collision aborts ahead of the metrics
     // registry, the fd limit and the data directory.
     options.validate_ports()?;
@@ -404,10 +388,8 @@ async fn run_node(
         Network::Lean(lean) => Some(lean.node_id.clone()),
         Network::Mainnet { .. } => None,
     };
-    // Cloned rather than moved out: the embedded ethrex's port check borrows
-    // `common` whole further down.
-    let telemetry_url = common.telemetry_clickhouse_url.clone();
-    let telemetry_client_name = common.telemetry_client_name.clone();
+    let telemetry_url = common.telemetry_clickhouse_url;
+    let telemetry_client_name = common.telemetry_client_name;
 
     #[cfg(feature = "shadow-integration")]
     if let Network::Lean(lean) = &network {
@@ -774,21 +756,6 @@ async fn run_node(
             // node's identity.
             let node_id = beacon::beacon_node_id(&node_p2p_key)?;
 
-            // Resolved and checked ahead of the anchor fetch, so a bad
-            // `--ethrex.*` value or a port clash fails startup before a
-            // checkpoint download rather than after it.
-            #[cfg(feature = "include-ethrex")]
-            let mut embedded_config = match &execution {
-                Execution::Embedded(args) => {
-                    let config = args
-                        .resolve(&data_dir, &mainnet.network)
-                        .map_err(|err| eyre::eyre!("configuring the embedded ethrex: {err}"))?;
-                    common.validate_embedded_ports(true, p2p_socket.ip(), &config)?;
-                    Some(config)
-                }
-                Execution::External(_) => None,
-            };
-
             // The anchored beacon store. `P2PServer` holds it for the lean
             // handlers, and the two beacon block handlers read it too: it is
             // what `beacon_blocks_by_{range,root}/2` are answered from.
@@ -796,10 +763,24 @@ async fn run_node(
             // Opened before the wire parameters are derived because the
             // custody count comes partly from it: the highest count the
             // attached validators have required, recorded by an earlier run.
-            let store =
+            let mut store =
                 fetch_initial_beacon_state(&clean_checkpoint_urls, backend.clone(), &source)
                     .await
                     .inspect_err(|err| error!(%err, "Failed to initialize state"))?;
+            // EIP-8560 enforcement, a per-run policy the store does not
+            // persist. Set here, on the store fresh from initialization or
+            // resume, before any clone of it goes to the p2p, chain or RPC
+            // actors, each of which keeps its own copy of the setting.
+            store.set_enforce_eip_8560(!mainnet.disable_eip_8560);
+            if mainnet.disable_eip_8560 {
+                warn!(
+                    "EIP-8560 enforcement is disabled (--disable-eip-8560): from \
+                     ATTESTER_SLASHINGS_DISABLED_EPOCH until IZAR_FORK_EPOCH this node imports and \
+                     relays blocks carrying attester slashings, relays attester \
+                     slashings on their own and packs them into the blocks it \
+                     produces"
+                );
+            }
             let custody = beacon::startup_custody(&store, mainnet.effective_custody_group_count());
 
             let params =
@@ -828,34 +809,19 @@ async fn run_node(
             let syncnets = params.wire.fork != ethlambda_types::beacon::fork::ForkName::Pq;
 
             let engine = match &execution {
-                #[cfg(not(feature = "include-ethrex"))]
-                Execution::None => {
-                    info!(
-                        "No execution client configured; beacon blocks import without \
-                         payload validation"
+                None => {
+                    warn!(
+                        "No execution client configured (--execution-endpoint): beacon blocks \
+                         import without payload validation, and validator duties are refused"
                     );
                     None
                 }
-                Execution::External(options) => {
+                Some(options) => {
                     let secret = JwtSecret::from_file(&options.jwt_secret)
                         .map_err(|err| eyre::eyre!("reading --execution-jwt-secret: {err}"))?;
                     let client = EngineClient::new(options.endpoint.clone(), secret)
                         .map_err(|err| eyre::eyre!("building the engine client: {err}"))?;
                     info!(endpoint = %options.endpoint, "Execution client configured");
-                    Some(client)
-                }
-                #[cfg(feature = "include-ethrex")]
-                Execution::Embedded(_) => {
-                    let config = embedded_config
-                        .take()
-                        .expect("resolved above for an embedded execution client");
-                    let started = ethlambda_ethrex::start(config)
-                        .await
-                        .map_err(|err| eyre::eyre!("starting the embedded ethrex: {err}"))?;
-                    let client =
-                        EngineClient::in_process(started.rpc_context(), started.shutdown_token());
-                    info!("Embedded ethrex configured as the execution client");
-                    *embedded_ethrex = Some(started);
                     Some(client)
                 }
             };
@@ -903,8 +869,8 @@ async fn run_node(
                     fork_id: params.fork_id,
                     next_fork_digest: params.next_fork_digest,
                     // The count the custody set was computed for, which
-                    // `MetaData` v3 also starts at. The record keeps it until
-                    // a restart: a runtime raise reaches `MetaData` only.
+                    // `MetaData` v3 also starts at. A runtime raise moves both:
+                    // the record follows `MetaData` as soon as it rises.
                     custody_group_count: Some(custody.group_count),
                     syncnets,
                 },
@@ -1031,7 +997,7 @@ async fn run_node(
         Some(Arc::new(events.clone())),
     )
     .await
-    .wrap_err("failed to start discv5 discovery")?;
+    .wrap_err("failed to start the P2P layer")?;
 
     let shutdown = CancellationToken::new();
     let rpc_shutdown = shutdown.clone();
@@ -1190,7 +1156,11 @@ async fn run_node(
             let envelope = checkpoint_sync::fetch_anchor_envelope(&urls, anchor_root, fork).await;
             if let Some(envelope) = envelope {
                 let _ = chain
-                    .new_execution_payload_envelope(Box::new(envelope), BlockArrival::now())
+                    .new_execution_payload_envelope(
+                        Box::new(envelope),
+                        BlockArrival::now(),
+                        EnvelopeColumns::NotHeld,
+                    )
                     .inspect_err(|err| warn!(%err, "Failed to hand over the anchor's envelope"));
             }
         });
@@ -1201,10 +1171,9 @@ async fn run_node(
         blockchain,
         http,
         shutdown,
-        #[cfg(feature = "include-ethrex")]
-        embedded_ethrex: embedded_ethrex.take(),
     })
-    .await
+    .await;
+    Ok(())
 }
 
 /// `(meta_client_name, meta_network_name)` for the telemetry rows.
@@ -1318,30 +1287,16 @@ const TELEMETRY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Shared by both chains. Mainnet used to park on `pending()` here, so a
 /// follower killed mid-write left recovery to do; it now tears down the same
 /// way the lean node does.
-///
-/// An embedded execution client that stops on its own starts the same
-/// teardown, and the node then exits with an error: it cannot validate a
-/// payload without one. Signals sent during that teardown escalate the same
-/// way, since listening has already taken their default action away.
-async fn wait_for_shutdown(node: RunningNode) -> eyre::Result<()> {
+async fn wait_for_shutdown(node: RunningNode) {
     let mut signals = ShutdownSignals::listen();
     info!("Node initialized");
 
     // 1st ctrl+c or SIGTERM: start graceful shutdown
-    let execution_client_stopped = tokio::select! {
-        signal = signals.recv() => {
-            info!(
-                signal,
-                "Shutdown signal received, stopping actors and servers..."
-            );
-            false
-        }
-        () = execution_client_stopped(&node) => true,
-    };
-
-    if execution_client_stopped {
-        error!("The embedded execution client stopped; shutting down");
-    }
+    let signal = signals.recv().await;
+    info!(
+        signal,
+        "Shutdown signal received, stopping actors and servers..."
+    );
 
     signals.force_exit_on_repeats();
 
@@ -1356,49 +1311,13 @@ async fn wait_for_shutdown(node: RunningNode) -> eyre::Result<()> {
     p2p_ref.join().await;
     let _ = node.http.await;
 
-    // After the actors, which are the only telemetry emitters, and after the
-    // HTTP server's drain, so a proposal still in it gets its payload: an
-    // Engine API call that begins later is refused. The two at once, so a
-    // slow ClickHouse cannot push the execution database's flush past a
-    // container's stop timeout.
-    let telemetry = async {
-        tokio::join!(
-            ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT),
-            ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT),
-        );
-    };
-    #[cfg(feature = "include-ethrex")]
-    let ((), flushed) = tokio::join!(telemetry, async {
-        match node.embedded_ethrex {
-            Some(embedded) => embedded.shutdown().await,
-            None => Ok(()),
-        }
-    });
-    #[cfg(not(feature = "include-ethrex"))]
-    telemetry.await;
+    // After the actors, which are the only telemetry emitters.
+    tokio::join!(
+        ethlambda_telemetry::shutdown(TELEMETRY_FLUSH_TIMEOUT),
+        ethlambda_telemetry::pq_events::shutdown(TELEMETRY_FLUSH_TIMEOUT),
+    );
 
     info!("Shutdown complete");
-    // A failed flush first: when the client had also stopped itself, that
-    // was logged as it happened, and the flush error is the one left unsaid.
-    #[cfg(feature = "include-ethrex")]
-    flushed.wrap_err("flushing the embedded ethrex database")?;
-    eyre::ensure!(
-        !execution_client_stopped,
-        "the embedded execution client stopped"
-    );
-    Ok(())
-}
-
-/// Resolves when the embedded execution client cancels itself, which its
-/// execution JSON-RPC server does on failing, as ethrex's own does. Never
-/// resolves for a node without one.
-async fn execution_client_stopped(node: &RunningNode) {
-    #[cfg(feature = "include-ethrex")]
-    if let Some(embedded) = &node.embedded_ethrex {
-        return embedded.cancelled().await;
-    }
-    let _ = node;
-    std::future::pending().await
 }
 
 /// `node`'s bootnodes: the ENRs in its `--bootnodes` file, if one was given.
@@ -1651,10 +1570,25 @@ struct ValidatorConfigBlock {
     attestation_committee_count: Option<u64>,
 }
 
+fn deserialize_secp256k1_privkey<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let s = String::deserialize(deserializer)?;
+    let hex_str = s.strip_prefix("0x").unwrap_or(&s);
+    let bytes =
+        hex::decode(hex_str).map_err(|_| D::Error::custom("privkey: invalid hex string"))?;
+    bytes.try_into().map_err(|b: Vec<u8>| {
+        D::Error::custom(format!("privkey: expected 32 bytes, got {}", b.len()))
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct ValidatorConfigEntry {
     name: String,
-    privkey: H256,
+    #[serde(deserialize_with = "deserialize_secp256k1_privkey")]
+    privkey: [u8; 32],
 }
 
 fn read_validator_config_file(path: impl AsRef<Path>) -> eyre::Result<ValidatorConfigFile> {
@@ -2225,8 +2159,15 @@ fn first_config_difference(
         gloas_fork_epoch: _,
         heze_fork_version: _,
         heze_fork_epoch: _,
+        // The PQ fork's version and epoch are Izar's keys, compared through
+        // `fork_version`/`fork_epoch` like every other fork's. `PQ_FORK_*`
+        // are the names older files use, read only when Izar's are absent
+        // (`Config::settle_pq_fork_keys`), so they change nothing once
+        // settled.
         pq_fork_version: _,
         pq_fork_epoch: _,
+        izar_fork_version: _,
+        izar_fork_epoch: _,
 
         // Time parameters: `seconds_per_slot`/`slot_duration_ms` (compared
         // below) move every slot boundary. The rest are operator-visible
@@ -2322,9 +2263,12 @@ fn first_config_difference(
         min_epochs_for_blob_sidecars_requests: _,
         min_epochs_for_data_column_sidecars_requests: _,
         min_transaction_gas: _,
+        // EIP-8560: a soft fork no stored state depends on, so an operator who
+        // moves it (or gains it with an upgrade) keeps the directory.
+        attester_slashings_disabled_epoch: _,
         subnets_per_node: _,
-        attestation_subnet_count_pq: _,
-        subnets_per_node_pq: _,
+        attestation_subnet_count_izar: _,
+        subnets_per_node_izar: _,
 
         // Deposit contract: compared below. Never read by the state
         // transition itself (a deposit is processed from the block, not the
@@ -2382,14 +2326,19 @@ fn first_config_difference(
         if stored_epoch.min(supplied_epoch) > processed_through {
             continue;
         }
+        // The PQ fork's keys are Izar's (`IzarForkVersion`).
+        let key_name = match fork {
+            ForkName::Pq => "izar".to_string(),
+            _ => fork.to_string(),
+        };
         let (field, stored, supplied) = if stored_epoch != supplied_epoch {
-            let field = format!("{fork}_fork_epoch");
+            let field = format!("{key_name}_fork_epoch");
             (field, stored_epoch.to_string(), supplied_epoch.to_string())
         } else {
             // Phase0's version is the only one not named after its fork.
             let field = match fork {
                 ForkName::Phase0 => "genesis_fork_version".to_string(),
-                _ => format!("{fork}_fork_version"),
+                _ => format!("{key_name}_fork_version"),
             };
             (
                 field,
@@ -2700,7 +2649,7 @@ async fn fetch_initial_beacon_state(
         );
         return fork_choice::get_forkchoice_store(backend, state, block, &config)
             .inspect_err(|err| error!(%err, "Failed to initialize store from the genesis state"))
-            .map_err(|_| checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch);
+            .map_err(anchor_store_error);
     }
 
     info!(?checkpoint_urls, "Starting beacon checkpoint sync");
@@ -2726,7 +2675,19 @@ async fn fetch_initial_beacon_state(
         .inspect_err(|err| error!(%err, "Cannot anchor at the checkpoint provider's state"))?;
     fork_choice::get_forkchoice_store(backend, state, block, &config)
         .inspect_err(|err| error!(%err, "Failed to initialize store from anchor state and block"))
-        .map_err(|_| checkpoint_sync::CheckpointSyncError::AnchorPairingMismatch)
+        .map_err(anchor_store_error)
+}
+
+/// What a beacon anchor the store could not be built at is reported as: a data
+/// directory that refused the write, and a time that does not fit the store's
+/// clock, apart from a pair that does not match.
+fn anchor_store_error(err: BeaconError) -> checkpoint_sync::CheckpointSyncError {
+    use checkpoint_sync::CheckpointSyncError;
+    match err {
+        BeaconError::Storage(source) => CheckpointSyncError::AnchorWrite(source),
+        BeaconError::ArithmeticOverflow(expr) => CheckpointSyncError::AnchorClockOverflow(expr),
+        _ => CheckpointSyncError::AnchorPairingMismatch,
+    }
 }
 
 /// The block the specification pairs with a genesis anchor state.
@@ -2965,6 +2926,32 @@ mod tests {
     use ethlambda_types::genesis::GenesisValidatorEntry;
     use ethlambda_types::state::PUBLIC_KEY_SIZE;
 
+    /// Each fault sends the operator somewhere else, so each keeps its own
+    /// error and what it said: the disk, the network's times, the peer.
+    #[test]
+    fn anchor_store_error_tells_a_write_a_clock_and_a_pairing_apart() {
+        use checkpoint_sync::CheckpointSyncError;
+
+        let write = anchor_store_error(BeaconError::Storage("the disk is full".into()));
+        assert!(matches!(&write, CheckpointSyncError::AnchorWrite(_)));
+        assert!(write.to_string().ends_with("the disk is full"), "{write}");
+
+        let clock = anchor_store_error(BeaconError::ArithmeticOverflow("store.time"));
+        assert!(matches!(
+            &clock,
+            CheckpointSyncError::AnchorClockOverflow("store.time")
+        ));
+        assert_eq!(
+            clock.to_string(),
+            "anchor clock overflows milliseconds: store.time"
+        );
+
+        assert!(matches!(
+            anchor_store_error(BeaconError::SpecAssert("the header names the block")),
+            CheckpointSyncError::AnchorPairingMismatch
+        ));
+    }
+
     #[test]
     fn an_explicit_telemetry_name_wins() {
         let (client, network) = telemetry_names(
@@ -3042,7 +3029,8 @@ mod tests {
                 .with_filter(node_log_filter(rust_log)),
         );
         tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(target: "libp2p_gossipsub::behaviour", "gossipsub-warn");
+            tracing::warn!(target: "libp2p_gossipsub::behaviour", peer = 1, "gossipsub-warn");
+            tracing::warn!(target: "libp2p_gossipsub::behaviour", rpc = 1, "gossipsub-queue");
             tracing::error!(target: "libp2p_gossipsub::behaviour", "gossipsub-error");
             tracing::info!(target: "ethlambda_p2p", "p2p-info");
             tracing::debug!(target: "ethlambda_p2p", "p2p-debug");
@@ -3051,42 +3039,35 @@ mod tests {
         String::from_utf8(bytes).expect("log output is UTF-8")
     }
 
-    /// With no `RUST_LOG`, the node logs at INFO except for gossipsub's
-    /// warnings, which are the send-queue-full flood; its errors still show.
+    /// With no `RUST_LOG`, the node logs at INFO, gossipsub's warnings
+    /// included, except for its send-queue-full flood.
     #[test]
-    fn node_logging_drops_gossipsub_warnings_by_default() {
+    fn node_logging_drops_only_the_full_queue_warnings_by_default() {
         let out = logged_with(None);
-        assert!(out.contains("p2p-info"), "INFO floor missing: {out}");
-        assert!(
-            out.contains("gossipsub-error"),
-            "gossipsub errors must survive: {out}"
-        );
-        assert!(
-            !out.contains("gossipsub-warn"),
-            "gossipsub warnings leaked: {out}"
-        );
-        assert!(
-            !out.contains("p2p-debug"),
-            "DEBUG leaked at the INFO floor: {out}"
-        );
+        for shown in ["p2p-info", "gossipsub-error", "gossipsub-warn"] {
+            assert!(out.contains(shown), "{shown} missing: {out}");
+        }
+        for hidden in ["gossipsub-queue", "p2p-debug"] {
+            assert!(!out.contains(hidden), "{hidden} leaked: {out}");
+        }
     }
 
-    /// A `RUST_LOG` directive on the capped target replaces the cap, while
-    /// its other directives are honored as before.
+    /// A `RUST_LOG` directive on gossipsub replaces the default one, while its
+    /// other directives are honored as before.
     #[test]
-    fn rust_log_lifts_the_gossipsub_cap_and_keeps_its_other_directives() {
-        let out = logged_with(Some("info,libp2p_gossipsub=warn,ethlambda_p2p=debug"));
-        assert!(out.contains("gossipsub-warn"), "cap not lifted: {out}");
+    fn rust_log_hides_the_gossipsub_warnings_and_keeps_its_other_directives() {
+        let out = logged_with(Some("info,libp2p_gossipsub=error,ethlambda_p2p=debug"));
+        assert!(!out.contains("gossipsub-warn"), "not hidden: {out}");
         assert!(out.contains("p2p-debug"), "other directive dropped: {out}");
     }
 
     /// `RUST_LOG` without an `info` of its own replaces the floor, as
-    /// `from_env_lossy` always did, and the cap stays in place.
+    /// `from_env_lossy` always did, and gossipsub's default stays in place.
     #[test]
     fn rust_log_without_a_floor_still_replaces_it() {
         let out = logged_with(Some("ethlambda_p2p=debug"));
         assert!(out.contains("p2p-debug"), "{out}");
-        assert!(!out.contains("gossipsub-warn"), "cap lost: {out}");
+        assert!(out.contains("gossipsub-warn"), "default lost: {out}");
     }
 
     /// The duty subnet is the first explicitly assigned subnet, so an operator
@@ -3419,7 +3400,8 @@ validators:
                 slot,
                 proposer_index,
                 parent_root,
-                state_root: H256::ZERO,
+                // Any root but zero, which no block with a state commits to.
+                state_root: H256([1; 32]),
                 body: BlockBody::default(),
             },
             proof: MultiMessageAggregate::default(),
@@ -3754,7 +3736,8 @@ validators:
         assert_eq!(head_slot, 0, "a genesis anchor is at slot 0");
     }
 
-    /// A loaded network can schedule PQ at epoch 0 (`PQ_FORK_EPOCH: 0`), which
+    /// A loaded network can schedule PQ at epoch 0 (`IZAR_FORK_EPOCH: 0`, as
+    /// orb-devnet-1's file names it, `PQ_FORK_*` beside), which
     /// makes its own genesis state a PQ one, carrying the attesting sets and
     /// the leanXMSS and leanVRF keys. PQ is followed, so the store is built at
     /// the genesis slot, its anchor block PQ's, and its attesting set sizes
@@ -3786,9 +3769,15 @@ validators:
             })
             .collect::<Vec<_>>()
             .join("\n");
+        // Both names of the PQ fork, with two versions, as orb-devnet-1's
+        // file has them: the fork is Izar's version, the one the genesis
+        // state is stamped with.
+        let pq_name_version = config.pq_fork_version.0;
+        assert_ne!(pq_name_version, config.fork_version(ForkName::Pq));
         config_text.push_str(&format!(
-            "\nPQ_FORK_VERSION: 0x{}\nPQ_FORK_EPOCH: 0\nCORE_SIZE: {core_size}\nORBIT_SIZE: {orbit_size}\n",
+            "\nIZAR_FORK_VERSION: 0x{}\nIZAR_FORK_EPOCH: 0\nPQ_FORK_VERSION: 0x{}\nPQ_FORK_EPOCH: 0\nCORE_SIZE: {core_size}\nORBIT_SIZE: {orbit_size}\n",
             hex::encode(config.fork_version(ForkName::Pq)),
+            hex::encode(pq_name_version),
         ));
 
         let dir = tempfile::tempdir().unwrap();
@@ -3811,6 +3800,10 @@ validators:
         );
         let stored = store.config();
         assert_eq!(stored.fork_epoch(ForkName::Pq), 0);
+        assert_eq!(
+            stored.fork_version(ForkName::Pq),
+            anchor.post.fork().current_version
+        );
         assert_eq!(stored.core_size.0, core_size);
         assert_eq!(stored.orbit_size.0, orbit_size);
     }
@@ -4589,7 +4582,7 @@ validators:
     /// A secp256k1 peer id from a fixed secret, so a test can write a
     /// multiaddr bootnode and recognize it in the result.
     fn seeded_peer_id(seed: u8) -> PeerId {
-        let keys = HashMap::from([(String::new(), H256([seed; 32]))]);
+        let keys = HashMap::from([(String::new(), [seed; 32])]);
         ethlambda_p2p::derive_peer_ids(keys)
             .into_keys()
             .next()

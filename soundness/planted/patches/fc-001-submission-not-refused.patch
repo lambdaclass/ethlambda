@@ -1,0 +1,16 @@
+# Planted bug: the Beacon API's pool route goes on with a submitted attester slashing EIP-8560 disables
+# Invariant: FC-001
+# Expect: beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check
+diff --git a/crates/net/rpc/src/beacon/operations.rs b/crates/net/rpc/src/beacon/operations.rs
+index 7052b1475..a8e52ee72 100644
+--- a/crates/net/rpc/src/beacon/operations.rs
++++ b/crates/net/rpc/src/beacon/operations.rs
+@@ -430,7 +430,7 @@ async fn accept(
+         BeaconOperation::AttesterSlashing(_) | BeaconOperation::PqAttesterSlashing(_)
+     ) && attester_slashings_disabled(store, unix_now_ms())
+     {
+-        return Err(refused_by_eip_8560(kind));
++        let _ = refused_by_eip_8560(kind);
+     }
+     // The identical operation is already pooled (published through this API,
+     // or accepted from gossip): nothing more to do, and nothing to republish.

@@ -55,9 +55,9 @@ use super::messages::{
     MetaDataV4, StatusV1, StatusV2,
 };
 use super::protocols::{self, MAX_REQUEST_BLOCKS_DENEB};
-use super::size_bounds;
+use crate::req_resp::bounds;
 use crate::req_resp::codec::{write_error_chunk, write_success_chunk};
-use crate::req_resp::encoding::{ChunkLimits, invalid, read_chunked_response};
+use crate::req_resp::encoding::{ChunkLimits, invalid, read_bounded_chunked_response};
 /// What [`decode_blocks_response`] reads to: the blocks, and the error chunk
 /// the answer stopped on, if any.
 pub use crate::req_resp::encoding::{ChunkedResponse, ErrorChunk};
@@ -297,8 +297,25 @@ pub(crate) async fn read_next_stored_block(
     }
 }
 
+/// The fork a chunk's context bytes name, or `None` when they are no digest
+/// the chain ever uses.
+///
+/// Every digest has an entry in the schedule, from genesis's through each
+/// fork's and each blob-schedule entry's, since nothing but those epochs moves
+/// [`compute_fork_digest`]. So a digest missing here belongs to another chain,
+/// or to a schedule that differs from ours.
+fn chunk_fork(schedule: &ForkSchedule, context: &[u8]) -> Option<ForkName> {
+    let digest = context.try_into().ok()?;
+    schedule.fork_for_digest(digest)
+}
+
 /// Read a block response: one `SignedBeaconBlock` per chunk, until the peer
 /// closes.
+///
+/// The context bytes are read first, and say whether the payload is worth
+/// reading: a digest no scheduled fork uses ends the stream there, and one that
+/// is scheduled bounds the payload's length by its fork's blocks
+/// ([`bounds::block`]), both before any of the payload is decompressed.
 ///
 /// The fork a chunk decodes under comes from the **slot inside the payload**,
 /// through the same [`decode::decode_block`] the gossip path uses, rather than
@@ -311,9 +328,9 @@ pub(crate) async fn read_next_stored_block(
 /// A mismatch ends the stream rather than skipping the chunk. A peer past the
 /// handshake already agreed with us about the *current* digest, so disagreeing
 /// about a historical one means its schedule or its chain is not ours, and none
-/// of what it sent is worth keeping. It is logged at `warn` with both digests,
-/// because the one way to reach it in good faith is a blob schedule of ours that
-/// has fallen behind the network's.
+/// of what it sent is worth keeping. Both that and an unscheduled digest are
+/// logged at `warn`, because the one way to reach either in good faith is a blob
+/// schedule of ours that has fallen behind the network's.
 pub async fn decode_blocks_response<T>(
     io: &mut T,
     protocol_label: &str,
@@ -330,11 +347,21 @@ where
         max_chunks: MAX_REQUEST_BLOCKS_DENEB as usize,
         max_bytes: None,
     };
-    read_chunked_response(io, protocol_label, limits, |context, payload| {
+    let schedule = ForkSchedule::new(config, genesis_validators_root);
+    let bounds_for = |context: &[u8]| {
+        let bounds = chunk_fork(&schedule, context).and_then(bounds::block);
+        bounds.ok_or_else(|| {
+            let peer_context = hex::encode(context);
+            warn!(%peer_context, "Beacon block chunk names no scheduled fork digest");
+            invalid(format!(
+                "block chunk context {peer_context} is no scheduled fork digest"
+            ))
+        })
+    };
+    let decode_chunk = |context: &[u8], payload: &[u8]| {
         let block = decode::decode_block(config, payload)
             .map_err(|err| invalid(format!("beacon block chunk: {err}")))?;
-        let epoch = block.slot() / preset::slots_per_epoch();
-        let expected = compute_fork_digest(config, genesis_validators_root, epoch);
+        let expected = schedule.digest_at(block.slot() / preset::slots_per_epoch());
         if context != expected {
             warn!(
                 slot = block.slot(),
@@ -351,8 +378,8 @@ where
             )));
         }
         Ok(block)
-    })
-    .await
+    };
+    read_bounded_chunked_response(io, protocol_label, limits, bounds_for, decode_chunk).await
 }
 
 /// Write a data column sidecar response: one result code, one `ForkDigest` and
@@ -535,7 +562,9 @@ async fn read_stored_column_batch(answer: &mut StoredDataColumns) -> StoredColum
 /// header to read a slot from ahead of decoding, so the fork comes from the
 /// chunk's context bytes instead ([`ForkSchedule::fork_for_digest`]), and
 /// [`super::decode::decode_data_column_sidecar`] decodes by it. A digest no
-/// scheduled fork uses ends the stream like any other mismatch. The context
+/// scheduled fork uses, or one of a fork before fulu, which has no columns, ends
+/// the stream like any other mismatch, with the payload unread; so does a
+/// length outside what the fork's sidecars may weigh. The context
 /// bytes are then checked against the digest the sidecar's own slot implies,
 /// for the same reason a block chunk's are: it catches a peer whose
 /// `genesis_validators_root` or fork schedule differs from ours, which a
@@ -563,40 +592,39 @@ where
         max_bytes: None,
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
-    let gloas_bound = size_bounds::max_data_column_sidecar_size(config);
-    let fulu_bound = size_bounds::max_fulu_data_column_sidecar_size(config);
-    read_chunked_response(io, protocol_label, limits, |context, payload| {
-        let Some(fork) = <[u8; 4]>::try_from(context)
-            .ok()
-            .and_then(|digest| schedule.fork_for_digest(digest))
-        else {
-            return Err(invalid(format!(
+    // Neither bound is the decoder's to enforce. A gloas sidecar's lists are
+    // progressive, with no limit in their type (EIP-7688). A fulu sidecar's are
+    // limited, but at thousands of blobs: one carrying more than the blob
+    // schedule allows cannot be valid, and refusing it keeps an answer of many
+    // chunks to what a valid one can weigh.
+    let fulu_bounds = bounds::fulu_data_column_sidecar(config);
+    let gloas_bounds = bounds::gloas_data_column_sidecar(config);
+    let fork_of = |context: &[u8]| {
+        chunk_fork(&schedule, context).ok_or_else(|| {
+            invalid(format!(
                 "data column sidecar chunk context {} is no scheduled fork digest",
                 hex::encode(context),
-            )));
-        };
-        // A gloas sidecar's lists are progressive, so its decoder enforces no
-        // bound: EIP-7688's is checked here instead. After the chunk is read
-        // rather than from its length prefix, which `MAX_PAYLOAD_SIZE` already
-        // bounds, so what this saves is the decode.
-        if fork >= ForkName::Gloas && fork != ForkName::Lean && payload.len() > gloas_bound {
-            return Err(invalid(format!(
-                "data column sidecar chunk of {} bytes exceeds gloas's bound of {gloas_bound}",
-                payload.len(),
-            )));
-        }
-        // A fulu sidecar's lists are bounded by type, but at thousands of
-        // blobs: one carrying more than the blob schedule allows cannot be
-        // valid, and refusing it here keeps an answer of many chunks to what
-        // a valid one can weigh. See `max_fulu_data_column_sidecar_size`.
-        if fork == ForkName::Fulu && payload.len() > fulu_bound {
-            return Err(invalid(format!(
-                "data column sidecar chunk of {} bytes exceeds the {fulu_bound} bytes of the \
-                 largest blob count the schedule allows",
-                payload.len(),
-            )));
-        }
-        let sidecar = decode::decode_data_column_sidecar(fork, payload)
+            ))
+        })
+    };
+    let bounds_for = |context: &[u8]| match fork_of(context)? {
+        ForkName::Fulu => Ok(fulu_bounds.clone()),
+        // Neither heze nor PQ changes a sidecar, which carries no signature:
+        // their columns are gloas's.
+        ForkName::Gloas | ForkName::Heze | ForkName::Pq => Ok(gloas_bounds.clone()),
+        fork @ (ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Lean) => Err(invalid(format!(
+            "data column sidecar chunk context {} is a digest of {fork}, which has no columns",
+            hex::encode(context),
+        ))),
+    };
+    let decode_chunk = |context: &[u8], payload: &[u8]| {
+        let sidecar = decode::decode_data_column_sidecar(fork_of(context)?, payload)
             .map_err(|err| invalid(format!("data column sidecar chunk: {err}")))?;
         let slot = sidecar.slot();
         let expected = schedule.digest_at(slot / preset::slots_per_epoch());
@@ -616,8 +644,8 @@ where
             )));
         }
         Ok(sidecar)
-    })
-    .await
+    };
+    read_bounded_chunked_response(io, protocol_label, limits, bounds_for, decode_chunk).await
 }
 
 pub(crate) use crate::req_resp::encoding::fits_one_chunk;
@@ -739,7 +767,8 @@ fn carries_envelopes(fork: ForkName) -> bool {
 /// The counterpart of [`decode_data_column_sidecars_response`]: the fork comes
 /// from the context bytes, and a digest no scheduled fork uses ends the stream.
 /// Envelopes exist only from gloas on, so the digest of an earlier fork is
-/// refused too ([`carries_envelopes`]).
+/// refused too ([`carries_envelopes`]), both with the payload unread, as is a
+/// length no envelope has ([`bounds::execution_payload_envelope`]).
 /// The context is then checked against the digest the payload's own
 /// `slot_number` implies.
 ///
@@ -785,21 +814,25 @@ where
         max_bytes: Some(budget),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
-    read_chunked_response(io, protocol_label, limits, |context, payload| {
-        let fork = <[u8; 4]>::try_from(context)
-            .ok()
-            .and_then(|digest| schedule.fork_for_digest(digest));
-        let Some(fork) = fork.filter(|fork| carries_envelopes(*fork)) else {
-            return Err(invalid(format!(
-                "execution payload envelope chunk context {} is not a gloas-or-later fork digest",
-                hex::encode(context),
-            )));
-        };
-        // The context names the container: gloas's envelope or heze's. The
-        // check below then holds it to the payload's own slot, so an envelope
-        // cannot arrive as the other fork's.
-        let envelope = SignedExecutionPayloadEnvelope::from_ssz(fork, payload)
-            .map_err(|err| invalid(format!("execution payload envelope chunk: {err:?}")))?;
+    // The context names the container: gloas's envelope or heze's. The check
+    // below then holds it to the payload's own slot, so an envelope cannot
+    // arrive as the other fork's.
+    let envelope_fork = |context: &[u8]| {
+        chunk_fork(&schedule, context)
+            .filter(|fork| carries_envelopes(*fork))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "execution payload envelope chunk context {} is not a gloas-or-later fork digest",
+                    hex::encode(context),
+                ))
+            })
+    };
+    let bounds_for =
+        |context: &[u8]| envelope_fork(context).map(bounds::execution_payload_envelope);
+    let decode_chunk = |context: &[u8], payload: &[u8]| {
+        let envelope =
+            SignedExecutionPayloadEnvelope::from_ssz(envelope_fork(context)?, payload)
+                .map_err(|err| invalid(format!("execution payload envelope chunk: {err:?}")))?;
         let slot = envelope.payload().slot_number;
         let expected = schedule.digest_at(slot / preset::slots_per_epoch());
         if context != expected {
@@ -817,8 +850,8 @@ where
             )));
         }
         Ok(envelope)
-    })
-    .await
+    };
+    read_bounded_chunked_response(io, protocol_label, limits, bounds_for, decode_chunk).await
 }
 
 #[cfg(test)]
@@ -845,7 +878,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod test_support {
     use ethlambda_types::beacon::containers::gloas::{ExecutionPayload, ExecutionPayloadEnvelope};
-    use ethlambda_types::beacon::containers::{SignedExecutionPayloadEnvelope, gloas, heze};
+    use ethlambda_types::beacon::containers::{SignedExecutionPayloadEnvelope, gloas, heze, pq};
     use ethlambda_types::beacon::preset;
     use ethlambda_types::beacon::primitives::{ExecutionBlockHash, Root};
 
@@ -877,6 +910,26 @@ pub(crate) mod test_support {
             signature: gloas.signature,
         }
         .into()
+    }
+
+    /// The same envelope as PQ's container: its own (empty) execution requests,
+    /// under a leanXMSS signature.
+    pub(crate) fn pq_envelope(
+        beacon_block_root: Root,
+        slot: u64,
+        block_hash: ExecutionBlockHash,
+    ) -> SignedExecutionPayloadEnvelope {
+        let gloas = gloas_envelope(beacon_block_root, slot, block_hash).message;
+        SignedExecutionPayloadEnvelope::Pq(Box::new(pq::SignedExecutionPayloadEnvelope {
+            message: pq::ExecutionPayloadEnvelope {
+                payload: gloas.payload,
+                execution_requests: Default::default(),
+                builder_index: gloas.builder_index,
+                beacon_block_root: gloas.beacon_block_root,
+                parent_beacon_block_root: gloas.parent_beacon_block_root,
+            },
+            signature: Default::default(),
+        }))
     }
 
     /// An otherwise-empty gloas envelope for the block `beacon_block_root` at

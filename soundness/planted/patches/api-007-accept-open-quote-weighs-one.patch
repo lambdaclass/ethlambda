@@ -1,0 +1,16 @@
+# Planted bug: An Accept media range whose quoted string is left open weighs 1, so a malformed range such as application/json;profile="a;q=1 is read as full acceptance rather than a refusal
+# Invariant: API-007
+# Expect: shared::content::tests::delimiters_inside_a_quoted_string_split_nothing
+diff --git a/crates/net/rpc/src/shared/content.rs b/crates/net/rpc/src/shared/content.rs
+index 6a86f62c..163dea12 100644
+--- a/crates/net/rpc/src/shared/content.rs
++++ b/crates/net/rpc/src/shared/content.rs
+@@ -120,7 +120,7 @@ fn acceptances(accept: &str) -> (Acceptance, Acceptance) {
+             continue;
+         }
+         let weight = if left_open && position == last {
+-            0.0
++            1.0
+         } else {
+             parts
+                 .map(str::trim)

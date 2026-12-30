@@ -572,7 +572,7 @@ mod tests {
             stage: "import_start",
             at: Instant::now(),
             slot,
-            block_root: [1; 32],
+            block_root: [1; ethlambda_types::primitives::HASH_SIZE],
             source: "gossip",
             verdict: None,
             column_index: None,

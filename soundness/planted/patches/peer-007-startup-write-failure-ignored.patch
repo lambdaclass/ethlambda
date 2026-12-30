@@ -1,0 +1,16 @@
+# Planted bug: a start whose MetaData sequence number cannot be recorded serves it anyway
+# Invariant: PEER-007
+# Expect: beacon::handler::tests::a_metadata_seq_number_that_cannot_be_recorded_refuses_the_start
+diff --git a/crates/net/p2p/src/beacon/mod.rs b/crates/net/p2p/src/beacon/mod.rs
+index 6cff6d7c4..096a82006 100644
+--- a/crates/net/p2p/src/beacon/mod.rs
++++ b/crates/net/p2p/src/beacon/mod.rs
+@@ -146,7 +146,7 @@ impl BeaconWire {
+     ) -> Result<(), ethlambda_storage::Error> {
+         let recorded = store.p2p_metadata_seq_number()?;
+         let seq_number = starting_metadata_seq_number(recorded);
+-        store.raise_p2p_metadata_seq_number(seq_number)?;
++        let _ = store.raise_p2p_metadata_seq_number(seq_number);
+         if recorded == Some(u64::MAX) {
+             warn_seq_number_saturated(seq_number);
+         }

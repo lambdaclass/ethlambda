@@ -144,6 +144,7 @@ impl P2PToBlockChain for ChainStandIn {
         &self,
         _envelope: Box<SignedExecutionPayloadEnvelope>,
         _arrival: BlockArrival,
+        _columns: ethlambda_network_api::EnvelopeColumns,
     ) -> Result<(), ActorError> {
         Ok(())
     }
@@ -159,7 +160,7 @@ impl P2PToBlockChain for ChainStandIn {
     }
     fn new_attester_slashing(
         &self,
-        _slashing: Box<ethlambda_types::beacon::containers::electra::AttesterSlashing>,
+        _slashing: ethlambda_types::beacon::operation::WireAttesterSlashing,
     ) -> Result<(), ActorError> {
         Ok(())
     }

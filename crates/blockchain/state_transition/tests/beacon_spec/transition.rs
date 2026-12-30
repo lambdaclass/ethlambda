@@ -6,14 +6,14 @@
 //! next one, so the state itself has to change shape mid-run. It is the only
 //! suite that drives [`upgrade::upgrade_state`] the way a real chain does,
 //! from the middle of applying a chain of blocks rather than as a
-//! self-contained fixture of its own, which is also why [`Config`] carries
+//! self-contained fixture of its own, which is also why `Config` carries
 //! fork activation epochs as runtime fields at all: see its own module doc.
 //!
 //! See `tests/formats/transition/README.md` in the pinned specification
 //! checkout for the format in full. In outline: `meta.yaml` names
 //! [`Meta::post_fork`], the fork the case ends on, and [`Meta::fork_epoch`],
-//! the epoch that fork activates at (overriding [`Config`]'s own schedule for
-//! that one boundary, per [`Config::with_fork_epoch`]'s own doc). The fork the
+//! the epoch that fork activates at; every fork before it is active from
+//! genesis ([`super::active_from_genesis`]), as the generator has it. The fork the
 //! case *starts* on is never written down explicitly: the README states that
 //! forks activate strictly in sequence, so it is always [`ForkName::previous`]
 //! of `post_fork`. `pre.ssz_snappy` and `post.ssz_snappy` are a
@@ -64,10 +64,7 @@
 //! boundary slot for that case, which is the same thing a real chain does when
 //! it produces no block for the epoch a fork activates in.
 
-use std::sync::Arc;
-
 use ethlambda_state_transition::beacon::ForkName;
-use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{BeaconState, SignedBeaconBlock};
 use ethlambda_state_transition::beacon::helpers::misc::compute_start_slot_at_epoch;
 use ethlambda_state_transition::beacon::primitives::Epoch;
@@ -88,8 +85,7 @@ struct Meta {
     /// recognize still has to produce a readable failure message rather than
     /// a serde error pointing at the wrong layer.
     post_fork: String,
-    /// The epoch [`Self::post_fork`] activates at, overriding [`Config`]'s own
-    /// schedule for this one boundary via [`Config::with_fork_epoch`].
+    /// The epoch [`Self::post_fork`] activates at.
     fork_epoch: Epoch,
     /// The index of the last `blocks_<index>.ssz_snappy` file still shaped
     /// like the fork before [`Self::post_fork`]. Every later index, up to
@@ -117,9 +113,11 @@ fn apply_blocks(
     pre_fork: ForkName,
     post_fork: ForkName,
     state: &mut BeaconState,
-    config: &Config,
 ) -> Result<(), String> {
-    let config = config.clone().with_fork_epoch(post_fork, meta.fork_epoch);
+    // The forks before the boundary are at genesis, as the specification's own
+    // transition tests schedule them: a heze block voting on the payload of the
+    // last gloas slot needs `GLOAS_FORK_EPOCH` behind that slot (`get_ptc`).
+    let config = super::active_from_genesis(pre_fork).with_fork_epoch(post_fork, meta.fork_epoch);
     // A missing `fork_block` means every block already belongs to `post_fork`
     // (index 0 included); otherwise `fork_block` is the *last* pre-fork
     // index, so the first post-fork one is the index right after it.
@@ -175,12 +173,10 @@ fn apply_blocks(
 }
 
 pub fn trials() -> Vec<Trial> {
-    let config = Arc::new(Config::active());
     let cases = collect(preset(), "transition", "core");
     let mut trials = vec![super::discovery_trial("transition", cases.len())];
 
     for case in cases {
-        let config = Arc::clone(&config);
         trials.push(super::case_trial("transition", case, move |case| {
             let meta: Meta = case.yaml("meta");
             let post_fork = ForkName::parse(&meta.post_fork).unwrap_or_else(|| {
@@ -207,7 +203,7 @@ pub fn trials() -> Vec<Trial> {
             let mut state = BeaconState::from_ssz(pre_fork, &case.ssz_bytes("pre"))
                 .map_err(|err| format!("the fixture's pre-state does not decode: {err:?}"))?;
 
-            let outcome = apply_blocks(case, &meta, pre_fork, post_fork, &mut state, &config);
+            let outcome = apply_blocks(case, &meta, pre_fork, post_fork, &mut state);
             super::check_transition(case, outcome, &state)
         }));
     }

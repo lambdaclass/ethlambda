@@ -44,17 +44,13 @@
 //!   `proposer_lookahead` of its own, likewise with no earlier-fork
 //!   counterpart.
 
-use std::sync::Arc;
-
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::BeaconState;
 use ethlambda_state_transition::beacon::stf::epoch;
 use libtest_mimic::{Failed, Trial};
 
-use super::{
-    Case, collect_all_handlers, lean_is_not_a_fixture_fork, pq_is_not_a_fixture_fork, preset,
-};
+use super::{Case, collect_all_handlers, lean_is_not_a_fixture_fork, preset};
 
 /// Runs the single epoch-processing step the handler names.
 fn apply(
@@ -97,7 +93,7 @@ fn apply(
             | ForkName::Fulu
             | ForkName::Gloas
             | ForkName::Heze => epoch::altair::process_rewards_and_penalties(state, config),
-            ForkName::Pq => pq_is_not_a_fixture_fork("rewards_and_penalties"),
+            ForkName::Pq => epoch::pq::process_rewards_and_penalties(state, config),
             ForkName::Lean => lean_is_not_a_fixture_fork("rewards_and_penalties"),
         },
         // Deneb's own change (EIP-7514's activation-churn cap) is selected
@@ -116,15 +112,16 @@ fn apply(
             // `BeaconState` already reaches through element accessors generic
             // over the bounded/progressive split, so a gloas state runs the
             // identical function unchanged. Heze does not redefine it either.
-            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
-                epoch::electra::process_registry_updates(state, config)
-            }
+            ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Heze
+            | ForkName::Pq => epoch::electra::process_registry_updates(state, config),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
             | ForkName::Deneb => epoch::registry::process_registry_updates(state, config),
-            ForkName::Pq => pq_is_not_a_fixture_fork("registry_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("registry_updates"),
         },
         // Altair's and bellatrix's own changes here are scoped to the
@@ -141,15 +138,16 @@ fn apply(
             // only touches `validators`/`balances` and `state.slashings()`
             // (a fork-invariant field), so it runs unchanged on a gloas state,
             // and on a heze one.
-            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
-                epoch::electra::process_slashings(state, config)
-            }
+            ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Heze
+            | ForkName::Pq => epoch::electra::process_slashings(state, config),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
             | ForkName::Deneb => epoch::registry::process_slashings(state, config),
-            ForkName::Pq => pq_is_not_a_fixture_fork("slashings"),
             ForkName::Lean => lean_is_not_a_fixture_fork("slashings"),
         },
         "eth1_data_reset" => epoch::process_eth1_data_reset(state),
@@ -161,15 +159,16 @@ fn apply(
         "effective_balance_updates" => match fork {
             // Same reasoning as `registry_updates`/`slashings` above: unmodified
             // in gloas and heze, and reaches only `validators`/`balances`.
-            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
-                epoch::electra::process_effective_balance_updates(state)
-            }
+            ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Heze
+            | ForkName::Pq => epoch::electra::process_effective_balance_updates(state),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
             | ForkName::Deneb => epoch::process_effective_balance_updates(state),
-            ForkName::Pq => pq_is_not_a_fixture_fork("effective_balance_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("effective_balance_updates"),
         },
         "slashings_reset" => epoch::process_slashings_reset(state),
@@ -220,12 +219,12 @@ fn apply(
                     fork: ForkName::Phase0,
                 },
             ),
-            ForkName::Pq => pq_is_not_a_fixture_fork("inactivity_updates"),
+            ForkName::Pq => epoch::pq::process_inactivity_updates(state, config),
             ForkName::Lean => lean_is_not_a_fixture_fork("inactivity_updates"),
         },
         "participation_flag_updates" => match fork {
             // Heze's lists are gloas's, reached through the gloas-family view.
-            ForkName::Gloas | ForkName::Heze => {
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
                 epoch::gloas::process_participation_flag_updates(state)
             }
             ForkName::Altair
@@ -240,7 +239,6 @@ fn apply(
                     fork: ForkName::Phase0,
                 },
             ),
-            ForkName::Pq => pq_is_not_a_fixture_fork("participation_flag_updates"),
             ForkName::Lean => lean_is_not_a_fixture_fork("participation_flag_updates"),
         },
         // Unmodified in gloas (both sync committees are fork-invariant
@@ -270,7 +268,7 @@ fn apply(
             | ForkName::Capella
             | ForkName::Deneb
             | ForkName::Electra => epoch::electra::process_pending_deposits(state, config),
-            ForkName::Pq => pq_is_not_a_fixture_fork("pending_deposits"),
+            ForkName::Pq => epoch::pq::process_pending_deposits(state, config),
             ForkName::Lean => lean_is_not_a_fixture_fork("pending_deposits"),
         },
         // Gloas-only: a second handler over the very same `process_pending_deposits`
@@ -279,6 +277,9 @@ fn apply(
         // (`max_per_epoch_activation_churn_limit_gloas`) in isolation. No
         // `process_pending_deposits_churn` exists in `beacon-chain.md`; this
         // is not a new sub-transition.
+        "pending_deposits_churn" if fork == ForkName::Pq => {
+            epoch::pq::process_pending_deposits(state, config)
+        }
         "pending_deposits_churn" => epoch::gloas::process_pending_deposits(state, config),
         // Unmodified in gloas too (`beacon-chain.md` does not touch this
         // function), and `PendingQueueFields::take_pending_consolidations`/
@@ -286,9 +287,11 @@ fn apply(
         // `Vec` level, so this one copy serves it as well; see
         // `epoch::electra::process_pending_consolidations`'s own doc.
         "pending_consolidations" => match fork {
-            ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
-                epoch::electra::process_pending_consolidations(state, config)
-            }
+            ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Heze
+            | ForkName::Pq => epoch::electra::process_pending_consolidations(state, config),
             ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
@@ -299,7 +302,6 @@ fn apply(
                     fork,
                 },
             ),
-            ForkName::Pq => pq_is_not_a_fixture_fork("pending_consolidations"),
             ForkName::Lean => lean_is_not_a_fixture_fork("pending_consolidations"),
         },
         // New in fulu (EIP-7917). Gloas keeps `proposer_lookahead` itself
@@ -308,7 +310,7 @@ fn apply(
         // excludes slashed validators for gloas), so this one copy serves
         // both; see that function's own doc.
         "proposer_lookahead" => match fork {
-            ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
+            ForkName::Fulu | ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
                 epoch::fulu::process_proposer_lookahead(state)
             }
             ForkName::Phase0
@@ -322,12 +324,13 @@ fn apply(
                     fork,
                 },
             ),
-            ForkName::Pq => pq_is_not_a_fixture_fork("proposer_lookahead"),
             ForkName::Lean => lean_is_not_a_fixture_fork("proposer_lookahead"),
         },
         // New in gloas (EIP-7732); no earlier fork has either handler at all.
         "builder_pending_payments" => epoch::gloas::process_builder_pending_payments(state),
         "ptc_window" => epoch::gloas::process_ptc_window(state),
+        // New in PQ (EIP-8558): the core and orbit of a coming epoch.
+        "attesting_set_update" => epoch::pq::process_attesting_set_update(state, config),
         other => return Err(format!("unhandled epoch step `{other}`")),
     };
 
@@ -335,16 +338,16 @@ fn apply(
 }
 
 pub fn trials() -> Vec<Trial> {
-    let config = Arc::new(Config::active());
     let cases = collect_all_handlers(preset(), "epoch_processing");
     let mut trials = vec![super::discovery_trial("epoch_processing", cases.len())];
 
     for (handler, case) in cases {
-        let config = Arc::clone(&config);
         trials.push(super::case_trial("epoch_processing", case, move |case| {
             let mut state = BeaconState::from_ssz(case.fork, &case.ssz_bytes("pre"))
                 .map_err(|err| format!("the fixture's pre-state does not decode: {err:?}"))?;
 
+            // The case's own: PQ's cases size the attesting sets and the churn.
+            let config = super::case_config(case);
             let outcome = apply(&handler, case.fork, &mut state, &config);
             super::check_transition(case, outcome, &state)
         }));
@@ -393,6 +396,7 @@ fn every_shipped_handler_is_dispatched() -> Trial {
                 "proposer_lookahead",
                 "builder_pending_payments",
                 "ptc_window",
+                "attesting_set_update",
             ];
 
             let mut unknown: Vec<String> = collect_all_handlers(preset(), "epoch_processing")

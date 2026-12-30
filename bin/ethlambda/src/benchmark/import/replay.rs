@@ -33,7 +33,7 @@ use ethlambda_types::ShortRoot;
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock};
 use ethlambda_types::beacon::preset;
-use ethlambda_types::primitives::H256;
+use ethlambda_types::beacon::primitives::Root;
 
 use super::ReplayOptions;
 use super::corpus::{ANCHOR_BLOCK_FILE, ANCHOR_STATE_FILE, Manifest, block_path, hex_root};
@@ -325,7 +325,7 @@ fn load_block(
     config: &Config,
     clock: &mut Store,
     slot: u64,
-) -> eyre::Result<(SignedBeaconBlock, H256)> {
+) -> eyre::Result<(SignedBeaconBlock, Root)> {
     let bytes = std::fs::read(block_path(dir, slot))?;
     let block = decode::decode_block(config, &bytes)
         .map_err(|err| eyre::eyre!("corpus block at slot {slot} does not decode: {err:?}"))?;
@@ -399,7 +399,7 @@ async fn import(
     server: &mut BlockChainServer,
     block: SignedBeaconBlock,
     slot: u64,
-    block_root: H256,
+    block_root: Root,
 ) -> eyre::Result<f64> {
     let started = Instant::now();
     let outcome = server.import_block(block).await;

@@ -1,0 +1,15 @@
+# Planted bug: a runtime MetaData sequence number bump is served without being recorded
+# Invariant: PEER-007
+# Expect: beacon::handler::tests::a_bump_is_recorded_and_a_restart_starts_above_it
+diff --git a/crates/net/p2p/src/beacon/mod.rs b/crates/net/p2p/src/beacon/mod.rs
+index 6cff6d7..83dea88 100644
+--- a/crates/net/p2p/src/beacon/mod.rs
++++ b/crates/net/p2p/src/beacon/mod.rs
+@@ -172,7 +172,6 @@ impl BeaconWire {
+             Some(next) => self.metadata_seq_number = next,
+             None => warn_seq_number_saturated(self.metadata_seq_number),
+         }
+-        record_metadata_seq_number(store, self.metadata_seq_number);
+         self.publish_metadata();
+     }
+ 

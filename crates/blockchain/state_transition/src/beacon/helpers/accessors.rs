@@ -14,7 +14,7 @@ use rayon::prelude::*;
 // is unaffected by its move to `ethlambda-storage`; see [`CommitteeCacheExt`]
 // below for what this crate still contributes.
 pub use ethlambda_storage::{
-    ActiveBalanceCache, ActiveBalanceKey, AttesterDutyIndex, CommitteeCache, Lookup,
+    ActiveBalanceCache, ActiveBalanceKey, AttesterDutyIndex, CommitteeCache, KeyForm, Lookup,
     PubkeyIndexCache, ShufflingKey,
 };
 
@@ -28,7 +28,8 @@ use crate::beacon::hash::hash;
 use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
-    BlsPubkey, Bytes32, CommitteeIndex, Domain, DomainType, Epoch, Gwei, Root, Slot, ValidatorIndex,
+    BlsPubkey, Bytes32, CommitteeIndex, Domain, DomainType, Epoch, Gwei, HASH_SIZE, Root, Slot,
+    ValidatorIndex,
 };
 
 use super::misc::{
@@ -131,7 +132,7 @@ pub fn get_seed(state: &BeaconState, epoch: Epoch, domain_type: DomainType) -> B
         epoch + preset::epochs_per_historical_vector() as u64 - preset::MIN_SEED_LOOKAHEAD - 1;
     let mix = get_randao_mix(state, lookback);
 
-    let mut input = Vec::with_capacity(4 + 8 + 32);
+    let mut input = Vec::with_capacity(4 + 8 + HASH_SIZE);
     input.extend_from_slice(&domain_type);
     input.extend_from_slice(&epoch.to_le_bytes());
     input.extend_from_slice(&mix.0);
@@ -374,7 +375,8 @@ pub trait CommitteeCacheExt {
     /// (`None` in its slot), so lookups of it fall back to the direct path
     /// rather than to a sum that omits the member. Does nothing for an epoch
     /// `state` cannot key, since there is nowhere to file the result, nor
-    /// before electra, whose attestations never read the sums. Idempotent, so
+    /// before electra, whose attestations never read the sums, nor from PQ,
+    /// whose keys are not BLS keys and are never summed. Idempotent, so
     /// a caller unsure whether an epoch is warm can just ask again.
     ///
     /// Deriving the committees, when they are not resident yet, is part of a
@@ -425,7 +427,7 @@ impl CommitteeCacheExt for CommitteeCache {
     }
 
     fn warm_key_sums(&self, state: &BeaconState, epoch: Epoch) {
-        if state.fork_name() < ForkName::Electra {
+        if !(ForkName::Electra..ForkName::Pq).contains(&state.fork_name()) {
             return;
         }
         let Some(key) = shuffling_key(state, epoch) else {
@@ -671,15 +673,21 @@ pub const PUBKEY_LOOKUP_CHUNK: usize = 1024;
 /// Brings `cache` up to `state`'s registry length: the positions it has not
 /// ingested yet are scanned outside its lock, and `extend` skips whatever a
 /// racing caller ingested first. The first call on a fresh table ingests the
-/// whole registry once.
+/// whole registry once, and so does the first with a PQ state, whose upgrade
+/// replaced every key at an unchanged length.
 fn cover_registry(cache: &PubkeyIndexCache, state: &BeaconState) {
-    let covered = cache.covered_len();
+    let form = if state.fork_name() >= ForkName::Pq {
+        KeyForm::Xmss
+    } else {
+        KeyForm::Bls
+    };
+    let covered = cache.covered_len(form);
     if state.validator_count() > covered {
         let tail: Vec<u64> = state
             .iter_validators_from(covered)
             .map(|validator| PubkeyIndexCache::key_of(&validator.pubkey))
             .collect();
-        cache.extend(covered, &tail);
+        cache.extend(form, covered, &tail);
     }
 }
 
@@ -812,7 +820,7 @@ pub fn get_beacon_proposer_index(state: &BeaconState) -> Result<ValidatorIndex> 
     let epoch = get_current_epoch(state);
 
     let seed_base = get_seed(state, epoch, constants::DOMAIN_BEACON_PROPOSER);
-    let mut input = Vec::with_capacity(40);
+    let mut input = Vec::with_capacity(HASH_SIZE + 8);
     input.extend_from_slice(&seed_base.0);
     input.extend_from_slice(&state.slot().to_le_bytes());
     let seed = hash(&input);
@@ -922,7 +930,7 @@ pub fn get_domain_from_schedule(
 mod tests {
     use super::*;
     use crate::beacon::containers::shared::Fork;
-    use crate::beacon::helpers::test_state::with_validators;
+    use crate::beacon::helpers::test_state::{with_signing_validators_at, with_validators};
 
     /// An electra state one epoch before a fulu fork: the two readings agree
     /// on electra's own epochs and part at fulu's first.
@@ -1376,14 +1384,41 @@ mod tests {
         state.push_validator(validator, 0).unwrap();
     }
 
+    /// The PQ upgrade replaces every key and keeps the registry's length: the
+    /// new keys are found in the cache, with no registry search for each, and
+    /// a heze state's (a reorg across the upgrade, a past state) still are.
+    #[test]
+    fn the_keys_of_a_pq_registry_are_ingested_over_a_covered_bls_one() {
+        let heze = with_signing_validators_at(ForkName::Heze, 8);
+        let pq = with_signing_validators_at(ForkName::Pq, 8);
+        let cache = PubkeyIndexCache::default();
+        assert_eq!(cache.verified_index(&heze, &pubkey_at(&heze, 5)), Some(5));
+        assert_eq!(cache.verified_index(&pq, &pubkey_at(&pq, 5)), Some(5));
+        assert_eq!(cache.covered_len(KeyForm::Xmss), 8);
+        assert_eq!(cache.verified_index(&heze, &pubkey_at(&heze, 3)), Some(3));
+        assert_eq!(cache.verified_index(&pq, &pubkey_at(&heze, 3)), None);
+    }
+
+    /// A PQ epoch gets no key sums: its keys are not BLS keys. Heze's does.
+    #[test]
+    fn key_sums_are_not_built_at_pq() {
+        for (fork, warmed) in [(ForkName::Heze, true), (ForkName::Pq, false)] {
+            let state = with_signing_validators_at(fork, 8);
+            let epoch = get_current_epoch(&state);
+            let cache = CommitteeCache::default();
+            cache.warm_key_sums(&state, epoch);
+            assert_eq!(cache.key_sums(&state, epoch).is_some(), warmed, "{fork:?}");
+        }
+    }
+
     #[test]
     fn a_pubkey_resolves_from_the_cache_after_one_ingest() {
         let state = with_validators(20);
         let cache = PubkeyIndexCache::default();
-        assert_eq!(cache.covered_len(), 0);
+        assert_eq!(cache.covered_len(KeyForm::Bls), 0);
 
         assert_eq!(cache.verified_index(&state, &pubkey_at(&state, 7)), Some(7));
-        assert_eq!(cache.covered_len(), 20);
+        assert_eq!(cache.covered_len(KeyForm::Bls), 20);
         assert_eq!(
             cache.verified_index(&state, &pubkey_at(&state, 19)),
             Some(19)
@@ -1399,7 +1434,7 @@ mod tests {
         let fresh = BlsPubkey([0xAB; 48]);
         append_validator(&mut state, fresh);
         assert_eq!(cache.verified_index(&state, &fresh), Some(10));
-        assert_eq!(cache.covered_len(), 11);
+        assert_eq!(cache.covered_len(KeyForm::Bls), 11);
     }
 
     #[test]
@@ -1437,10 +1472,10 @@ mod tests {
 
         // One scan, and from then on the cache answers by itself, without
         // having covered another position.
-        let covered = cache.covered_len();
+        let covered = cache.covered_len(KeyForm::Bls);
         assert_eq!(cache.validator_index(&ours, &own), Some(4));
         assert_eq!(cache.verified_index(&ours, &own), Some(4));
-        assert_eq!(cache.covered_len(), covered);
+        assert_eq!(cache.covered_len(KeyForm::Bls), covered);
     }
 
     #[test]
@@ -1448,11 +1483,11 @@ mod tests {
         let state = with_validators(10);
         let cache = PubkeyIndexCache::default();
         cache.verified_index(&state, &pubkey_at(&state, 0));
-        let covered = cache.covered_len();
+        let covered = cache.covered_len(KeyForm::Bls);
 
         let missing = BlsPubkey([0xEE; 48]);
         assert_eq!(cache.validator_index(&state, &missing), None);
-        assert_eq!(cache.covered_len(), covered);
+        assert_eq!(cache.covered_len(KeyForm::Bls), covered);
         assert!(cache.candidates(&missing).is_empty());
     }
 
@@ -1523,7 +1558,7 @@ mod tests {
         let keys: Vec<BlsPubkey> = (0..12).map(|i| pubkey_at(&state, i)).collect();
         let refs: Vec<&BlsPubkey> = keys.iter().collect();
         let found = cache.verified_indices(&state, &refs);
-        assert_eq!(cache.covered_len(), 12);
+        assert_eq!(cache.covered_len(KeyForm::Bls), 12);
         assert_eq!(found, (0..12).map(Some).collect::<Vec<_>>());
     }
 

@@ -67,8 +67,8 @@ use libssz::{SszDecode as _, SszEncode as _};
 use crate::beacon::error::{Error, Result};
 use crate::beacon::fork::ForkName;
 use crate::beacon::primitives::{
-    BlsSignature, Bytes32, CommitteeIndex, Epoch, ExecutionBlockHash, Gwei, HashTreeRoot as _,
-    ParticipationFlags, Root, Slot, ValidatorIndex, WithdrawalIndex,
+    BlsSignature, Bytes32, CommitteeIndex, Epoch, ExecutionBlockHash, Gwei, HASH_SIZE,
+    HashTreeRoot as _, ParticipationFlags, Root, Slot, ValidatorIndex, WithdrawalIndex,
 };
 use crate::beacon::{beacon_value_unreachable, lean_block_unreachable, lean_state_unreachable};
 
@@ -225,8 +225,8 @@ pub enum BeaconState {
     /// plus the post-quantum registrations (EIP-8483). See [`heze`].
     Heze(heze::BeaconState),
     /// PQ: heze's state without the sync committees and the PQ
-    /// registrations, with leanXMSS keys and VRF roots in the registry, the
-    /// preregistrations and the attesting sets. See [`pq`].
+    /// registrations, with leanXMSS keys and VRF roots in the registry and
+    /// the attesting sets. See [`pq`].
     Pq(pq::BeaconState),
     Lean(crate::state::State),
 }
@@ -327,7 +327,7 @@ impl BeaconState {
     /// fixed-size and lead the container at every fork, so `slot` follows
     /// them at a constant offset with no variable-length offset to resolve
     /// first.
-    const SLOT_OFFSET: usize = 8 + 32;
+    const SLOT_OFFSET: usize = 8 + HASH_SIZE;
 
     /// The `slot` of an encoded beacon state, without decoding the rest.
     ///
@@ -670,8 +670,8 @@ tree_fields!(
     heze::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings, inactivity_scores,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
-// PQ's registry is a progressive tree of its own records; its
-// preregistration and attesting-set lists are flat and buffer nothing.
+// PQ's registry is a progressive tree of its own records; its attesting sets
+// are flat and buffer nothing.
 tree_fields!(
     pq::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings,
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
@@ -995,7 +995,7 @@ pub enum ParticipationSortedReader<'a> {
         ethlambda_ssz_tree::SortedReader<
             'a,
             ParticipationFlags,
-            ethlambda_ssz_tree::VecMap<ParticipationFlags>,
+            ethlambda_ssz_tree::SparseMap<ParticipationFlags>,
         >,
     ),
     /// Gloas.
@@ -1003,7 +1003,7 @@ pub enum ParticipationSortedReader<'a> {
         ethlambda_ssz_tree::ProgressiveSortedReader<
             'a,
             ParticipationFlags,
-            ethlambda_ssz_tree::VecMap<ParticipationFlags>,
+            ethlambda_ssz_tree::SparseMap<ParticipationFlags>,
         >,
     ),
 }
@@ -1449,6 +1449,49 @@ impl BeaconState {
             }
             other => Err(Error::UnsupportedForFork {
                 function: "BeaconState::push_pq_validator",
+                fork: other.fork_name(),
+            }),
+        }
+    }
+
+    /// The PQ registry entry at `index`, with the fields Izar adds (VRF root,
+    /// execution address, sweep threshold). Refused before PQ.
+    pub fn pq_validator(&self, index: ValidatorIndex) -> Result<&pq::Validator> {
+        match self {
+            BeaconState::Pq(state) => state
+                .validators
+                .get(index as usize)
+                .ok_or(Error::UnknownValidator(index)),
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::pq_validator",
+                fork: other.fork_name(),
+            }),
+        }
+    }
+
+    /// The PQ registry entry at `index`, mutably: for the rules that write
+    /// what only a PQ record has, its sweep threshold. Call only when
+    /// actually writing; see [`Self::validator_mut`] for why. Refused before
+    /// PQ.
+    pub fn pq_validator_mut(&mut self, index: ValidatorIndex) -> Result<&mut pq::Validator> {
+        match self {
+            BeaconState::Pq(state) => state
+                .validators
+                .get_mut(index as usize)
+                .ok_or(Error::UnknownValidator(index)),
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::pq_validator_mut",
+                fork: other.fork_name(),
+            }),
+        }
+    }
+
+    /// The PQ registry in index order. Refused before PQ.
+    pub fn iter_pq_validators(&self) -> Result<impl ExactSizeIterator<Item = &pq::Validator>> {
+        match self {
+            BeaconState::Pq(state) => Ok(state.validators.iter()),
+            other => Err(Error::UnsupportedForFork {
+                function: "BeaconState::iter_pq_validators",
                 fork: other.fork_name(),
             }),
         }
@@ -2425,6 +2468,28 @@ impl SignedBeaconBlock {
         }
     }
 
+    /// Whether this block's body carries any attester slashing: what EIP-8560
+    /// forbids in a block from `GLOAS_FORK_EPOCH` to `IZAR_FORK_EPOCH`.
+    ///
+    /// Every fork's body has the list, so each arm reads it; a lean block has
+    /// no beacon body to ask.
+    pub fn has_attester_slashings(&self) -> bool {
+        match self {
+            Self::Phase0(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Altair(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Bellatrix(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Capella(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Deneb(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Electra(block) | Self::Fulu(block) => {
+                !block.message.body.attester_slashings.is_empty()
+            }
+            Self::Gloas(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Heze(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Pq(block) => !block.message.body.attester_slashings.is_empty(),
+            Self::Lean(_) => lean_block_unreachable("SignedBeaconBlock::has_attester_slashings"),
+        }
+    }
+
     /// This block's sync aggregate, or `None` before altair introduced it.
     ///
     /// `None` for [`Self::Pq`] and [`Self::Lean`] too, which have no sync
@@ -3233,7 +3298,7 @@ mod tests {
 
     /// A PQ state is in the gloas family: the rules gloas introduced read and
     /// write its own fields through the view, its builder registry's included.
-    /// Its payload timeliness committees are `PTC_SIZE_PQ` long, so the window
+    /// Its payload timeliness committees are `PTC_SIZE_IZAR` long, so the window
     /// takes rows of that size only, whole windows only, and is left as it was
     /// when refused. A validator joins with its VRF root.
     #[test]
@@ -3269,7 +3334,7 @@ mod tests {
             }
         );
 
-        let (len, size) = (preset::ptc_window_length(), preset::ptc_size_pq());
+        let (len, size) = (preset::ptc_window_length(), preset::ptc_size_izar());
         assert_eq!(state.ptc_window_len(), Some(len));
         state.set_ptc_window(vec![vec![3; size]; len]).unwrap();
         assert_eq!(state.ptc_window_row(len - 1), Some(&vec![3; size][..]));

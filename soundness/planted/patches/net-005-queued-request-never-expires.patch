@@ -1,0 +1,16 @@
+# Planted bug: the periodic check fails no waiting request, however long it has waited
+# Invariant: NET-005
+# Expect: swarm_adapter::tests::a_request_waiting_past_its_timeout_is_failed_back
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index b051ce4e..08974ac9 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -1370,7 +1370,7 @@ impl OutboundRequests {
+     /// `now`. Run once every [`QUEUE_EXPIRY_CHECK_INTERVAL`]; a request whose
+     /// turn comes first is failed then instead ([`Self::release`]).
+     fn expire(&mut self, live: &LiveConnections, now: Instant) -> Vec<AdapterEvent> {
+-        let expired = self.gate.expire(|held| held.expires_at <= now);
++        let expired = self.gate.expire(|held| held.expires_at <= now && false);
+         expired
+             .into_iter()
+             .map(|(peer, Waiting { id, item })| {

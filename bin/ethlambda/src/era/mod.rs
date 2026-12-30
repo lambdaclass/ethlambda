@@ -18,7 +18,7 @@ use eyre::{WrapErr as _, bail, ensure, eyre};
 use tracing::info;
 
 use crate::network::{DEFAULT_NETWORK, NetworkSource, NetworkSpec};
-use replay::{Replay, slots_per_era};
+use replay::Replay;
 use report::EraReport;
 
 /// One `--era` value.
@@ -87,7 +87,6 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
         !name.is_empty(),
         "the network config has no CONFIG_NAME to name era files by"
     );
-    let gloas_epoch = gloas_fork_epoch(&spec)?;
 
     std::fs::create_dir_all(&options.era_dir)
         .wrap_err_with(|| format!("creating {}", options.era_dir.display()))?;
@@ -97,8 +96,7 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
         .build()?;
     let client = crate::checkpoint_sync::build_client()?;
 
-    // Resolve `latest`, then refuse anything this build cannot process before
-    // downloading gigabytes for it.
+    // Resolve `latest` and check the numbers before downloading gigabytes.
     let remote = if options.download {
         Some(runtime.block_on(download::list_remote(&client, &name))?)
     } else {
@@ -118,7 +116,6 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
     }
     for &era in &eras {
         ensure!(era >= 1, "era 0 holds no blocks; replay starts at era 1");
-        check_replayable(era, gloas_epoch, &name)?;
     }
 
     // Files needed: each era's own and its predecessor's.
@@ -173,76 +170,10 @@ fn write_report(path: &Path, reports: &[EraReport]) -> eyre::Result<()> {
     std::fs::write(path, json).wrap_err_with(|| format!("writing {}", path.display()))
 }
 
-/// Refuse an era whose closing state belongs to a fork this build cannot
-/// process. `Config` has no gloas fork, so decoding such a state as fulu would
-/// fail with an SSZ error that names neither the fork nor the fix.
-fn check_replayable(era: u64, gloas_epoch: Option<u64>, name: &str) -> eyre::Result<()> {
-    let end_epoch = era * slots_per_era() / ethlambda_types::beacon::preset::slots_per_epoch();
-    if let Some(gloas) = gloas_epoch
-        && end_epoch >= gloas
-    {
-        bail!(
-            "{name} era {era} ends at epoch {end_epoch}, at or past the gloas fork (epoch {gloas}), \
-             which this build cannot process; the last replayable era is {}",
-            (gloas * ethlambda_types::beacon::preset::slots_per_epoch()).div_ceil(slots_per_era())
-                - 1
-        );
-    }
-    Ok(())
-}
-
-/// The `GLOAS_FORK_EPOCH` a network's `config.yaml` schedules, which
-/// [`ethlambda_types::beacon::config::Config`] drops as an unknown key.
-fn gloas_fork_epoch(spec: &NetworkSpec) -> eyre::Result<Option<u64>> {
-    let text = match spec {
-        NetworkSpec::BuiltIn(network) => network.config_yaml().to_string(),
-        NetworkSpec::Directory(dir) => {
-            let path = dir.join("config.yaml");
-            std::fs::read_to_string(&path)
-                .wrap_err_with(|| format!("reading {}", path.display()))?
-        }
-    };
-    Ok(parse_gloas_epoch(&text))
-}
-
-fn parse_gloas_epoch(config_yaml: &str) -> Option<u64> {
-    config_yaml
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("GLOAS_FORK_EPOCH:"))
-        .and_then(|value| value.split('#').next()?.trim().parse().ok())
-        // An unscheduled fork carries the far-future sentinel.
-        .filter(|&epoch| epoch != u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::network::BuiltInNetwork;
-
-    #[test]
-    fn the_gloas_epoch_is_read_from_the_config_text() {
-        assert_eq!(
-            parse_gloas_epoch("FULU_FORK_EPOCH: 5\nGLOAS_FORK_EPOCH: 353024 # Wed\n"),
-            Some(353_024)
-        );
-        assert_eq!(
-            parse_gloas_epoch("GLOAS_FORK_EPOCH: 18446744073709551615"),
-            None
-        );
-        assert_eq!(parse_gloas_epoch("FULU_FORK_EPOCH: 5"), None);
-    }
-
-    #[test]
-    fn eras_past_gloas_are_refused() {
-        // Sepolia: gloas at epoch 353024 = era 1379.
-        assert!(check_replayable(1378, Some(353_024), "sepolia").is_ok());
-        let err = check_replayable(1379, Some(353_024), "sepolia").unwrap_err();
-        assert!(
-            err.to_string().contains("last replayable era is 1378"),
-            "{err}"
-        );
-        assert!(check_replayable(9999, None, "mainnet").is_ok());
-    }
 
     #[test]
     fn era_arguments_parse() {

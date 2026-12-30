@@ -26,7 +26,7 @@ use ethlambda_types::beacon::light_client::{
     LightClientOptimisticUpdate, LightClientUpdate, floorlog2, push_update_chunk,
 };
 use ethlambda_types::beacon::preset;
-use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, H160, Root};
+use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature, Bytes32, H160, Root};
 use futures::executor::block_on;
 use futures::io::Cursor;
 use libssz::SszEncode;
@@ -95,7 +95,7 @@ fn phase0_block(slot: u64) -> phase0::SignedBeaconBlock {
             body: phase0::BeaconBlockBody {
                 randao_reveal: BlsSignature::default(),
                 eth1_data: shared::Eth1Data::default(),
-                graffiti: Root::repeat_byte(9),
+                graffiti: Bytes32::repeat_byte(9),
                 proposer_slashings: Default::default(),
                 attester_slashings: Default::default(),
                 attestations: Default::default(),
@@ -404,7 +404,9 @@ fn light_client_header(fork: ForkName, seed: u8) -> LightClientHeader {
                 .try_into()
                 .expect("as deep as its index"),
         }),
-        ForkName::Phase0 | ForkName::Lean => unreachable!("{fork} has no light client data"),
+        ForkName::Phase0 | ForkName::Pq | ForkName::Lean => {
+            unreachable!("{fork} has no light client data")
+        }
     }
 }
 

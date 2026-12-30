@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
 use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::constants::BLS_WITHDRAWAL_PREFIX;
 use ethlambda_types::beacon::containers::shared::{AttestationData, SignedVoluntaryExit};
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::primitives::{
@@ -385,6 +386,18 @@ pub struct ValidatorEntry {
     /// Whether the chain reports the validator slashed, which `status` stops
     /// saying once it reaches `withdrawal_possible`. See [`crate::slashed`].
     pub slashed: bool,
+    /// The first byte of the validator's withdrawal credentials, or `None`
+    /// when the node did not say (see [`dto::withdrawal_prefix`]). See
+    /// [`crate::bls_credentials`].
+    pub withdrawal_prefix: Option<u8>,
+}
+
+impl ValidatorEntry {
+    /// Whether the chain reports the validator's withdrawal credentials as
+    /// BLS (`0x00`) ones. An unknown prefix is not.
+    pub fn has_bls_withdrawal_credentials(&self) -> bool {
+        self.withdrawal_prefix == Some(BLS_WITHDRAWAL_PREFIX)
+    }
 }
 
 /// A PQ validator's registry entry, as resolved from its 40-byte leanXMSS
@@ -1178,7 +1191,7 @@ pub trait BeaconNodeApi: Send + Sync {
 
     /// Submit leanXMSS-signed payload timeliness votes:
     /// `POST /eth/v1/beacon/pool/payload_attestations` with
-    /// `Eth-Consensus-Version: pq`.
+    /// `Eth-Consensus-Version: izar`.
     async fn submit_pq_payload_attestations(
         &self,
         messages: &[pq::PayloadAttestationMessage],
@@ -1186,7 +1199,7 @@ pub trait BeaconNodeApi: Send + Sync {
 
     /// Submit leanXMSS-signed proposer preferences:
     /// `POST /eth/v1/validator/proposer_preferences` with
-    /// `Eth-Consensus-Version: pq`.
+    /// `Eth-Consensus-Version: izar`.
     async fn submit_pq_proposer_preferences(
         &self,
         preferences: &[pq::SignedProposerPreferences],

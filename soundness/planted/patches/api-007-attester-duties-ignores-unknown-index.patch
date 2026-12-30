@@ -1,0 +1,21 @@
+# Planted bug: POST /eth/v1/validator/duties/attester/{epoch} answers an index the head state's registry does not hold with no duty rather than a 400
+# Invariant: API-007
+# Expect: beacon::validator::tests::an_unknown_validator_index_is_a_400
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 84e96649f..ca00df3f2 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -1291,13 +1291,6 @@ fn attester_duties(store: &Store, epoch: &str, indices: &[String]) -> Result<Vec
+             "epoch is outside the range the node serves duties for",
+         ));
+     }
+-    // Every index must name a validator of the head's registry, which a state
+-    // advanced from it (below) holds as well: an unknown one is a `400`, as
+-    // for sync duties and liveness, not an index quietly left without a duty.
+-    let known = head_state.validator_count();
+-    if wanted.iter().any(|&index| !is_registered(index, known)) {
+-        return Err(ApiError::BadRequest("unknown validator index"));
+-    }
+ 
+     let config = store.config();
+     let pq_fork_epoch = config.fork_epoch(ForkName::Pq);

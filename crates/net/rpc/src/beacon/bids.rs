@@ -79,19 +79,6 @@ pub(crate) fn require_consensus_version(
     }
 }
 
-/// `Eth-Consensus-Version` is optional, and must name `allowed` when given.
-pub(crate) fn require_version(headers: &HeaderMap, allowed: &[ForkName]) -> Result<(), ApiError> {
-    let Some(value) = headers.get("eth-consensus-version") else {
-        return Ok(());
-    };
-    match value.to_str().ok().and_then(ForkName::parse) {
-        Some(fork) if allowed.contains(&fork) => Ok(()),
-        _ => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version names a fork this endpoint does not take",
-        )),
-    }
-}
-
 /// `POST /eth/v1/beacon/execution_payload_bids`.
 ///
 /// 1. `Eth-Consensus-Version` is required, and must name gloas, heze or PQ.

@@ -6,7 +6,8 @@
 !Cargo.lock
 !bin/
 !crates/
-!LICENSE
+!LICENSE-MIT
+!LICENSE-APACHE
 !.git/
 !.cargo/
 !shadow/

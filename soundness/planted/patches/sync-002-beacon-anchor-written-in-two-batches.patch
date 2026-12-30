@@ -1,0 +1,16 @@
+# Planted bug: a beacon anchor's metadata is committed ahead of its block and state, so a write that fails in between leaves a directory whose head has neither
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_writes_the_whole_anchor_or_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 694db884..72e4cc0e 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3302,6 +3302,8 @@ impl Store {
+
+         let mut batch = backend.begin_write()?;
+         batch.put_batch(Table::Metadata, metadata_entries)?;
++        batch.commit()?;
++        let mut batch = backend.begin_write()?;
+         batch.put_batch(Table::BlockHeaders, block_entries)?;
+         batch.put_batch(Table::LiveChain, live_chain_entries)?;
+         batch.put_batch(Table::BlockRoots, block_root_entries)?;

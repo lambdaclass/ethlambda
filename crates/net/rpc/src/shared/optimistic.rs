@@ -6,6 +6,7 @@
 //! below pin it against the API's own fixtures.
 
 use ethlambda_storage::Store;
+use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 use ethlambda_types::beacon::{fork::ForkName, fork_choice::PayloadStatus};
 use ethlambda_types::primitives::H256;
 
@@ -48,6 +49,40 @@ pub(crate) fn head_node_is_optimistic(
     } else {
         block_is_optimistic(store, root)
     }
+}
+
+/// Whether the fork-choice head rests on a payload the execution client has
+/// not validated: the Beacon API's "optimistically tracking head", which
+/// `/eth/v1/node/syncing` reports and every validator duty is refused or
+/// flagged on.
+///
+/// The head, not any root in the optimistic set. An unvalidated block on a
+/// branch fork choice did not pick says nothing about what this node would
+/// have a validator sign, and reporting it would have a validator client stand
+/// down while every answer it could get is sound. `false` for a store with no
+/// head block yet. See [`head_at_is_optimistic`].
+///
+/// A head that cannot be read vouches for nothing, so it counts as one.
+pub(crate) fn head_is_optimistic(store: &Store) -> bool {
+    let Ok(head) = store.try_beacon_head() else {
+        return true;
+    };
+    head.is_some_and(|(slot, root)| head_at_is_optimistic(store, slot, root))
+}
+
+/// [`head_is_optimistic`] for a head the caller already read, the block at
+/// `root` and `slot`, so a duty computed from that head is flagged, or
+/// refused, for that head and not one fork choice moved to since.
+///
+/// From gloas on the head is the node fork choice picked, the block with the
+/// payload status it recorded for `root` ([`Store::payload_status_of_head`]),
+/// and a FULL head reads the block's own payload alone
+/// ([`head_node_is_optimistic`]). A status recorded for a later head is not
+/// this one's, so it reads as none, not FULL.
+pub(crate) fn head_at_is_optimistic(store: &Store, slot: u64, root: H256) -> bool {
+    let fork = store.config().fork_at_epoch(compute_epoch_at_slot(slot));
+    let payload_status = store.payload_status_of_head(root);
+    head_node_is_optimistic(store, root, fork, payload_status)
 }
 
 #[cfg(test)]

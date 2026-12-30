@@ -1,0 +1,16 @@
+# Planted bug: an envelope by-root answer may carry more envelopes than roots asked for
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index d87193514..e4b963198 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -413,7 +413,7 @@ fn check_envelope_root_answer(
+     requested: &[H256],
+ ) -> Result<(), String> {
+     let most = u64::try_from(requested.len()).unwrap_or(u64::MAX);
+-    check_answer_length(envelopes.len(), most)?;
++    let _ = check_answer_length(envelopes.len(), most);
+     let mut seen = HashSet::with_capacity(envelopes.len());
+     for envelope in envelopes {
+         let root = envelope.beacon_block_root();

@@ -196,14 +196,15 @@ fn a_block_with_too_many_signatures_is_rejected() {
         &scene.config,
     );
     let with_signatures = |count: u64| {
-        let per_attestation = count.div_ceil(preset::MAX_ATTESTATIONS_PQ as u64);
+        let per_attestation = count.div_ceil(preset::MAX_ATTESTATIONS_IZAR as u64);
         let mut left = count;
         let mut block = pq_block(&next);
         let mut attestations = Vec::new();
         while left > 0 {
             let here = left.min(per_attestation);
             left -= here;
-            let mut aggregation_bits = gloas::AggregationBits::with_length(here as usize);
+            let mut aggregation_bits =
+                gloas::AggregationBits::with_length(here as usize).expect("within the limit");
             for position in 0..here as usize {
                 aggregation_bits.set(position, true).expect("in range");
             }
@@ -226,9 +227,77 @@ fn a_block_with_too_many_signatures_is_rejected() {
         )
     };
     let limit = preset::max_attestation_signatures_per_block();
-    let too_many = Outcome::Reject(RejectReason::OperationLimit);
+    let too_many = Outcome::Reject(RejectReason::TooManySignatures);
     assert_eq!(with_signatures(limit + 1), too_many);
     assert_ne!(with_signatures(limit), too_many);
+}
+
+/// Each attestation carries one signature for each set aggregation bit, and
+/// each half of an attester slashing one for each index (consensus-specs
+/// #6076): one short or one extra is rejected, whatever the parent.
+#[test]
+fn a_block_whose_signatures_do_not_match_its_attesters_is_rejected() {
+    let scene = scene();
+    let slot = scene.state().slot() + 1;
+    let next = chain::build_block(
+        scene.state(),
+        slot,
+        &scene.signers,
+        &Contents::default(),
+        &scene.config,
+    );
+    let judge = |attestation: usize, halves: [usize; 2]| {
+        let signatures = |count: usize| -> pq::XmssSignatures {
+            vec![XmssSignature::default(); count].try_into().unwrap()
+        };
+        let mut aggregation_bits = gloas::AggregationBits::with_length(3).unwrap();
+        for bit in [0, 2] {
+            aggregation_bits.set(bit, true).unwrap();
+        }
+        let half = |count| pq::IndexedAttestation {
+            attesting_indices: vec![1, 2].try_into().unwrap(),
+            data: scene.data(),
+            signature: signatures(count),
+        };
+        let mut block = pq_block(&next);
+        block.message.parent_root = Root::repeat_byte(0xee);
+        block.message.body.attestations = vec![pq::Attestation {
+            aggregation_bits,
+            data: scene.data(),
+            signature: signatures(attestation),
+            committee_bits: Default::default(),
+        }]
+        .try_into()
+        .unwrap();
+        block.message.body.attester_slashings = vec![pq::AttesterSlashing {
+            attestation_1: half(halves[0]),
+            attestation_2: half(halves[1]),
+        }]
+        .try_into()
+        .unwrap();
+        block::validate(
+            &seen_blocks(),
+            &scene.store,
+            &SignedBeaconBlock::Pq(Box::new(block)),
+            scene.at(slot),
+        )
+    };
+    let wrong = Outcome::Reject(RejectReason::WrongSignatureCount);
+    assert_ne!(judge(2, [2, 2]), wrong);
+    for (attestation, halves) in [
+        (1, [2, 2]),
+        (3, [2, 2]),
+        (2, [1, 2]),
+        (2, [3, 2]),
+        (2, [2, 1]),
+        (2, [2, 3]),
+    ] {
+        assert_eq!(
+            judge(attestation, halves),
+            wrong,
+            "{attestation} {halves:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,35 +706,13 @@ fn a_vote_for_a_block_still_importing_has_no_state_to_read() {
 // Slashings
 // ---------------------------------------------------------------------------
 
-fn indexed(
-    scene: &Scene,
-    indices: &[ValidatorIndex],
-    data: AttestationData,
-) -> pq::IndexedAttestation {
-    let signature: Vec<XmssSignature> = indices
-        .iter()
-        .map(|&index| chain::sign_single(scene.state(), data, 0, index, &scene.signers).signature)
-        .collect();
-    pq::IndexedAttestation {
-        attesting_indices: indices.to_vec().try_into().expect("a few indices"),
-        data,
-        signature: signature.try_into().expect("a few signatures"),
-    }
-}
-
 /// A double vote by `first` and `second`'s shared indices.
 fn attester_slashing(
     scene: &Scene,
     first: &[ValidatorIndex],
     second: &[ValidatorIndex],
 ) -> pq::AttesterSlashing {
-    let data = scene.data();
-    let mut conflicting = data;
-    conflicting.beacon_block_root = Root::repeat_byte(0xcc);
-    pq::AttesterSlashing {
-        attestation_1: indexed(scene, first, data),
-        attestation_2: indexed(scene, second, conflicting),
-    }
+    chain::double_vote(scene.state(), scene.data(), &scene.signers, first, second)
 }
 
 #[test]
@@ -830,7 +877,7 @@ fn only_ptc_members_with_valid_signatures_vote_on_a_payload() {
         payload_attestation::validate(&seen, &scene.store, &message, scene.at(slot))
     };
     let ptc = get_ptc(scene.state(), slot, &scene.config).expect("the slot's committee");
-    assert_eq!(ptc.len(), preset::ptc_size_pq());
+    assert_eq!(ptc.len(), preset::ptc_size_izar());
     let member = ptc[0];
     let outsider = (0..validators() as ValidatorIndex)
         .find(|index| !ptc.contains(index))
@@ -1092,9 +1139,7 @@ fn an_envelope_is_judged_on_its_proposers_xmss_signature() {
     let signers = Signers::new(validators(), 16, preset::slots_per_epoch());
     let anchor = chain::genesis(&signers, &config, &[]);
     let mut requests = pq::ExecutionRequests::default();
-    requests
-        .voluntary_exits
-        .push(pq::VoluntaryExitRequest::default());
+    requests.builder_exits.push(Default::default()).unwrap();
     let (link, envelope) = chain::build_revealed(
         &anchor.post,
         1,

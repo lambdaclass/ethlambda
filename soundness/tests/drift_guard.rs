@@ -19,9 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ethlambda_soundness::{
-    MILESTONES, PATCHES_DIR, PatchHeader, Registry, SCHEMA, Status, UnsafeBaseline, crate_dirs,
-    crate_sources, declares_inline_mod, ethlib_ref_problem, git, glob_match, module_path_of,
-    patch_files, repo_root, test_attributes, tracked_files, unsafe_counts,
+    MILESTONES, PATCHES_DIR, PatchHeader, Registry, SCHEMA, Status, TestGroup, UnsafeBaseline,
+    crate_dirs, crate_sources, ethlib_ref_problem, git, glob_match, module_path_of, patch_files,
+    repo_root, resolve_bin_target, resolve_lib_target, test_attributes_in_module, tracked_files,
+    unsafe_counts,
 };
 
 fn root() -> PathBuf {
@@ -44,7 +45,29 @@ fn the_registry_is_well_formed() {
     if registry.schema != SCHEMA {
         problems.push(format!("schema {} is not {SCHEMA}", registry.schema));
     }
-    // The check below is only worth its name if it refuses something.
+    // The checks below are only worth their name if they refuse something.
+    for malformed in [
+        "bin",
+        "bin:",
+        "bin:a b",
+        "bin:src/main",
+        "bin:--lib",
+        "test",
+        "test:",
+        "test:a b",
+        "test:../x",
+        "test:--lib",
+        "test:foo*",
+    ] {
+        let group = TestGroup {
+            krate: "ethlambda".to_owned(),
+            target: malformed.to_owned(),
+            names: Vec::new(),
+        };
+        if group.cargo_target_args().is_ok() {
+            problems.push(format!("`{malformed}` passes for a test target"));
+        }
+    }
     for malformed in [
         "",
         " EthLib/A.lean#b",
@@ -146,10 +169,11 @@ fn every_covered_path_names_a_tracked_file() {
 
 /// Each name resolves to a `#[test]` or `#[tokio::test]` function in a file
 /// of its crate whose module path is a prefix of the name, the rest of the
-/// name being inline modules that file declares. Nothing on the function may
-/// keep it from running in a plain `cargo test`: no `#[ignore]`, `#[cfg]` or
-/// `#[cfg_attr]`. A disabled enclosing module would get past this, which is
-/// why `verify.sh` also requires every name to run.
+/// name being the inline modules around the function in that file. Neither is
+/// looked for among a macro's tokens. Nothing on the function may keep it from
+/// running in a plain `cargo test`: no `#[ignore]`, `#[cfg]` or `#[cfg_attr]`. A
+/// disabled enclosing module would get past this, which is why `verify.sh` also
+/// requires every name to run.
 #[test]
 fn every_registered_test_exists_and_is_not_disabled() {
     let root = root();
@@ -158,6 +182,36 @@ fn every_registered_test_exists_and_is_not_disabled() {
     let dirs = crate_dirs(&root, &tracked).expect("the manifests parse");
     let all_dirs: BTreeSet<&str> = dirs.values().map(String::as_str).collect();
     let mut problems = Vec::new();
+    // The check below is only worth its name if it refuses a target that is not
+    // there, the library of a package without one included, and finds the one
+    // that is.
+    let node_dir = &dirs["ethlambda"];
+    let node_sources = crate_sources(node_dir, &all_dirs, &tracked);
+    for (target, exists) in [
+        ("bin:ethlambda", true),
+        ("bin:nonexistent", false),
+        ("lib", false),
+    ] {
+        let sources = target_sources(&root, node_dir, &node_sources, target);
+        if sources.is_ok() != exists {
+            problems.push(format!("`{target}` of ethlambda: {sources:?}"));
+        }
+    }
+    // And if a binary beside a library is not given the library's modules,
+    // whose tests `--bin` never runs.
+    let monitor_dir = &dirs["event-monitor"];
+    let monitor_sources = crate_sources(monitor_dir, &all_dirs, &tracked);
+    let library_module = format!("{monitor_dir}/src/collector.rs");
+    let monitor_root = (format!("{monitor_dir}/src/main.rs"), String::new());
+    if !monitor_sources.contains(&library_module.as_str()) {
+        problems.push(format!("{library_module} is gone: check another module"));
+    }
+    match target_sources(&root, monitor_dir, &monitor_sources, "bin:event-monitor") {
+        Ok(sources)
+            if sources.contains(&monitor_root)
+                && !sources.iter().any(|(file, _)| *file == library_module) => {}
+        sources => problems.push(format!("`bin:event-monitor`: {sources:?}")),
+    }
     for invariant in &registry.invariants {
         for group in &invariant.tests {
             let Some(crate_dir) = dirs.get(&group.krate) else {
@@ -167,13 +221,19 @@ fn every_registered_test_exists_and_is_not_disabled() {
                 ));
                 continue;
             };
-            let (target_root, target_file) = match group.target.as_str() {
-                "lib" => ("src", None),
-                other => ("tests", other.strip_prefix("test:")),
-            };
             let sources = crate_sources(crate_dir, &all_dirs, &tracked);
+            let sources = match target_sources(&root, crate_dir, &sources, &group.target) {
+                Ok(sources) => sources,
+                Err(err) => {
+                    problems.push(format!(
+                        "{}: {} {}: {err}",
+                        invariant.id, group.krate, group.target
+                    ));
+                    continue;
+                }
+            };
             for name in &group.names {
-                match locate_test(&root, crate_dir, &sources, target_root, target_file, name) {
+                match locate_test(&root, &sources, name) {
                     Ok(()) => {}
                     Err(err) => problems.push(format!(
                         "{}: {} {} `{name}`: {err}",
@@ -186,41 +246,61 @@ fn every_registered_test_exists_and_is_not_disabled() {
     fail_on(problems);
 }
 
-fn locate_test(
+/// The files the tests of `target` can be in, relative to the root, each with
+/// the module path it defines there. `sources` are the crate's own.
+fn target_sources(
     root: &Path,
     crate_dir: &str,
     sources: &[&str],
-    target_root: &str,
-    target_file: Option<&str>,
-    name: &str,
-) -> Result<(), String> {
-    let (module_path, function) = match name.rsplit_once("::") {
-        Some((module_path, function)) => (module_path, function),
-        None => ("", name),
-    };
+    target: &str,
+) -> Result<Vec<(String, String)>, String> {
     let prefix = if crate_dir.is_empty() {
         String::new()
     } else {
         format!("{crate_dir}/")
     };
+    let files: Vec<&str> = sources
+        .iter()
+        .map(|source| source.strip_prefix(&prefix).unwrap_or(source))
+        .collect();
+    let read = |file: &str| {
+        let path = format!("{prefix}{file}");
+        std::fs::read_to_string(root.join(&path))
+            .map_err(|err| format!("cannot read {path}: {err}"))
+    };
+    let own: Vec<(String, String)> = if target == "lib" {
+        resolve_lib_target(&read("Cargo.toml")?, &files, read)?.sources
+    } else if let Some(name) = target.strip_prefix("bin:") {
+        resolve_bin_target(&read("Cargo.toml")?, &files, name, read)?.sources
+    } else if let Some(test) = target.strip_prefix("test:") {
+        let file = format!("tests/{test}.rs");
+        let dir = format!("tests/{test}/");
+        files
+            .iter()
+            .filter(|path| **path == file || path.starts_with(&dir))
+            .filter_map(|file| Some((file.to_string(), module_path_of(file, "tests")?)))
+            .collect()
+    } else {
+        return Err(format!("`{target}` is no test target"));
+    };
+    Ok(own
+        .into_iter()
+        .map(|(file, module)| (format!("{prefix}{file}"), module))
+        .collect())
+}
+
+fn locate_test(root: &Path, sources: &[(String, String)], name: &str) -> Result<(), String> {
+    let (module_path, function) = match name.rsplit_once("::") {
+        Some((module_path, function)) => (module_path, function),
+        None => ("", name),
+    };
     let mut found = Vec::new();
-    for source in sources {
-        let relative = source.strip_prefix(&prefix).unwrap_or(source);
-        if let Some(file) = target_file {
-            let own = format!("tests/{file}.rs");
-            let nested = format!("tests/{file}/");
-            if relative != own && !relative.starts_with(&nested) {
-                continue;
-            }
-        }
-        let Some(file_module) = module_path_of(relative, target_root) else {
-            continue;
-        };
-        // The part of the name below the file's own module: inline modules,
-        // which the file must declare.
+    for (source, file_module) in sources {
+        // The part of the name below the file's own module: the inline
+        // modules around the function.
         let inline = if file_module.is_empty() {
             module_path
-        } else if module_path == file_module {
+        } else if module_path == file_module.as_str() {
             ""
         } else if let Some(rest) = module_path.strip_prefix(&format!("{file_module}::")) {
             rest
@@ -229,14 +309,7 @@ fn locate_test(
         };
         let text = std::fs::read_to_string(root.join(source))
             .map_err(|err| format!("cannot read {source}: {err}"))?;
-        if !inline.is_empty()
-            && !inline
-                .split("::")
-                .all(|segment| declares_inline_mod(&text, segment))
-        {
-            continue;
-        }
-        if let Some(attributes) = test_attributes(&text, function) {
+        if let Some(attributes) = test_attributes_in_module(&text, inline, function) {
             found.push((source.to_string(), attributes));
         }
     }

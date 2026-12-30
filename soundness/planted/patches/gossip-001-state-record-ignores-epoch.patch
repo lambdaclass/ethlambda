@@ -1,0 +1,17 @@
+# Planted bug: a vote state's justification record names the finalized checkpoint by its root alone, whatever its epoch
+# Invariant: GOSSIP-001
+# Expect: beacon::gossip::tests::past_the_window_the_vote_states_own_record_answers_without_a_walk
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+index 217f44518..a6e159989 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -874,7 +874,8 @@ fn state_records_checkpoint(state: &BeaconState, checkpoint: Checkpoint) -> bool
+         state.current_justified_checkpoint(),
+         state.previous_justified_checkpoint(),
+     ]
+-    .contains(&checkpoint)
++    .iter()
++    .any(|recorded| recorded.root == checkpoint.root)
+ }
+ 
+ /// Where a block's chain stands relative to the finalized checkpoint.

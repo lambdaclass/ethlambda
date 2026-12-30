@@ -14,10 +14,11 @@
 //!
 //! This node's ENR lives in one lock-free slot that discovery serves from.
 //! discv5's IP voting re-signs it when the address moves, [`LocalEnrWriter`]
-//! re-signs it when a fork boundary moves the `eth2` and `nfd` entries or the
-//! joined sync committee subnets move `syncnets`, and [`LocalEnr`] reads it
-//! for the Beacon API. The P2P actor saves it to the data directory at
-//! startup, when either edit moves it and when the actor stops
+//! re-signs it when a fork boundary moves the `eth2` and `nfd` entries, the
+//! joined sync committee subnets move `syncnets` or validator custody raises
+//! `cgc`, and [`LocalEnr`] reads it for the Beacon API. The P2P actor saves it
+//! to the data directory at startup, when one of those edits moves it and when
+//! the actor stops
 //! ([`dial::save_served_enr`]), and whenever a dial tick finds it moved
 //! ([`dial::save_served_enr_on_tick`], which waits a while after a failed
 //! save), so the next start's record follows it ([`spawn_discovery`]'s
@@ -50,7 +51,8 @@ use tracing::{debug, info, warn};
 use crate::Bootnode;
 use admission::LeanFilter;
 use enr::{
-    ETH2_ENR_KEY, EnrForkId, LocalEnrParams, NFD_ENR_KEY, SYNCNETS_ENR_KEY, build_local_enr_after,
+    CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, LocalEnrParams, NFD_ENR_KEY, SYNCNETS_ENR_KEY,
+    build_local_enr_after,
 };
 
 /// Dials per second the loop opens when this node has no peers at all.
@@ -135,7 +137,8 @@ pub struct DiscoverySpawnConfig {
     pub bind_ip: IpAddr,
     pub discovery_port: u16,
     /// Port the libp2p transports are bound to, advertised in the ENR as both
-    /// `quic` (UDP) and `tcp`. One number for both: see
+    /// `quic` (UDP) and `tcp`, `quic` becoming `quic6` at an IPv6 address. One
+    /// number for both: see
     /// [`LocalEnrParams::p2p_port`](enr::LocalEnrParams::p2p_port).
     pub p2p_port: u16,
     pub subscription_subnets: HashSet<u64>,
@@ -159,7 +162,7 @@ pub struct DiscoverySpawnConfig {
     /// The `nfd` entry to publish, or `None` to omit it: on a beacon chain
     /// that schedules fulu, the next digest at the epoch `fork_id` is for.
     pub next_fork_digest: Option<ForkDigest>,
-    /// The `cgc` entry to publish, or `None` to omit it.
+    /// The `cgc` entry to start with, or `None` to omit it.
     pub custody_group_count: Option<u64>,
     /// Whether to publish a `syncnets` entry: a beacon chain whose startup
     /// fork has sync committees (every fork from altair but PQ).
@@ -202,10 +205,10 @@ pub struct SpawnedDiscovery {
 /// (ask the OS for a free port) still produces an ENR advertising the real
 /// bound port rather than the literal 0, which would be undialable.
 ///
-/// Only bootnodes whose ENR advertises a `udp` port can seed discv5. That is a
-/// separate question from whether `build_swarm` dials one statically, which
-/// turns on its `quic`/`tcp` entries: a bootnode can do both, either, or
-/// neither.
+/// Only bootnodes whose ENR advertises a `udp` port, or a `udp6` one for an
+/// IPv6 address, can seed discv5. That is a separate question from whether
+/// `build_swarm` dials one statically, which turns on its `quic`/`tcp` entries:
+/// a bootnode can do both, either, or neither.
 ///
 /// `lookup_target` is the connection count discovery paces its lookups
 /// against, [`dial::lookup_target`]'s answer for this node's wire. A separate
@@ -565,6 +568,43 @@ impl LocalEnrWriter {
             });
     }
 
+    /// Serve `count` as its ENR's `cgc` entry: the custody group count
+    /// `MetaData` advertises, so a peer that only has the record reads the
+    /// same custody set as one that asked this node.
+    ///
+    /// Does nothing when the served record already carries it, for the reason
+    /// [`Self::publish_fork_id`] gives. Otherwise the record is re-signed once
+    /// with `seq` one higher, with that one entry replaced. Returns whether it
+    /// was, which is when there is a new record to save.
+    pub(crate) fn publish_custody_group_count(&self, count: u64) -> bool {
+        let served = self.local_node.load();
+        if served.record.pairs().extra_int::<u64>(CGC_ENR_KEY) == Some(count) {
+            return false;
+        }
+
+        // Replays on a newer record the same way `publish_fork_id`'s edit does.
+        self.local_node
+            .edit_record(&self.signer, |entries| {
+                let stored = entries.set_extra_int(CGC_ENR_KEY, count);
+                debug_assert!(stored, "cgc is outside the ENR dictionary");
+            })
+            .inspect(|local_node| {
+                info!(
+                    custody_group_count = count,
+                    enr_seq = local_node.record.seq,
+                    "Serving a new cgc entry in the local ENR"
+                )
+            })
+            .inspect_err(|err| {
+                warn!(
+                    %err,
+                    custody_group_count = count,
+                    "Could not republish the local ENR's cgc entry; peers keep reading the old one"
+                )
+            })
+            .is_ok()
+    }
+
     /// The served record, if it is not the one last saved.
     ///
     /// The record moves without this crate's doing whenever discv5's IP voting
@@ -852,6 +892,17 @@ mod tests {
         assert_eq!(moved.seq, both.seq + 1);
     }
 
+    /// Every entry of `record` but the one under `key`, as the wire carries
+    /// them: sorted, so an edit that moved the one it replaced last compares
+    /// equal.
+    fn entries_but(record: &NodeRecord, key: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let entries = record.pairs().encode_pairs().into_iter();
+        entries
+            .map(|(entry, value)| (entry.to_vec(), value.to_vec()))
+            .filter(|(entry, _)| entry != key)
+            .collect()
+    }
+
     /// `syncnets` is served as given, added to a record built without it, in
     /// one edit that leaves every other entry as it was, and a call that
     /// changes no bit edits nothing.
@@ -866,25 +917,7 @@ mod tests {
                 .extra(SYNCNETS_ENR_KEY)
                 .map(|raw| raw.to_vec())
         };
-        // Everything but `syncnets`, the extra entries sorted: an edit keeps
-        // the entry it replaced last, so their order may differ alone.
-        let others = |record: &NodeRecord| {
-            let pairs = record.pairs();
-            let mut extra: Vec<_> = pairs
-                .extra_fields
-                .iter()
-                .filter(|(key, _)| key.as_ref() != SYNCNETS_ENR_KEY)
-                .cloned()
-                .collect();
-            extra.sort();
-            (
-                pairs.ip,
-                pairs.udp_port,
-                pairs.tcp_port,
-                pairs.secp256k1,
-                extra,
-            )
-        };
+        let others = |record: &NodeRecord| entries_but(record, SYNCNETS_ENR_KEY);
         let before = writer.served_record();
         assert_eq!(syncnets_of(&before), None, "built lean-shaped, without it");
 
@@ -907,6 +940,39 @@ mod tests {
         assert_eq!(syncnets_of(&cleared), Some(vec![0]));
         assert_eq!(cleared.seq, joined.seq + 1);
         assert_eq!(others(&cleared), others(&before));
+    }
+
+    /// `cgc` moves in one edit that leaves every other entry as it was, and the
+    /// count already served edits nothing. Only the edit has a record to save.
+    #[tokio::test]
+    async fn a_custody_group_count_is_served_as_given_and_nothing_else_moves() {
+        let handle = spawn(DiscoverySpawnConfig {
+            custody_group_count: Some(4),
+            next_fork_digest: Some([1, 2, 3, 4]),
+            ..config(0, None)
+        })
+        .await
+        .expect("discovery spawns");
+        let writer = &handle.local_enr_writer;
+        let cgc_of = |record: &NodeRecord| record.pairs().extra_int::<u64>(CGC_ENR_KEY);
+        let start = writer.served_record();
+        assert_eq!(cgc_of(&start), Some(4));
+
+        assert!(!writer.publish_custody_group_count(4));
+        assert_eq!(writer.served_record(), start);
+
+        assert!(writer.publish_custody_group_count(8));
+        let raised = writer.served_record();
+        assert_eq!(cgc_of(&raised), Some(8));
+        assert_eq!(raised.seq, start.seq + 1);
+        assert!(raised.verify_signature(), "re-signed with the node key");
+        assert_eq!(
+            entries_but(&raised, CGC_ENR_KEY),
+            entries_but(&start, CGC_ENR_KEY)
+        );
+
+        assert!(!writer.publish_custody_group_count(8));
+        assert_eq!(writer.served_record(), raised);
     }
 
     /// A start given a next fork digest serves it from the record's first

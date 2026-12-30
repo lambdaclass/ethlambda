@@ -171,7 +171,7 @@ mod tests {
 
     #[test]
     fn no_first_gloas_block_without_a_scheduled_fork() {
-        let config = Config::mainnet().with_fork_epoch(ForkName::Fulu, 0);
+        let config = gloas_at(ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH);
         let mut banner = GlamsterdamBanner::default();
         assert!(!banner.take_first_gloas_block(&config, u64::MAX, no_parent_read));
         assert!(banner.pending);

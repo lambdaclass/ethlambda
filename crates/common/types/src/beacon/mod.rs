@@ -7,7 +7,6 @@
 //! under this module so both sets can coexist.
 
 pub mod blinded;
-pub mod bounded_progressive;
 pub mod builder;
 pub mod committees;
 pub mod config;

@@ -12,6 +12,7 @@ license.workspace = true
 # lockfile through other workspace crates.
 bytes = "1.12.1"
 ethlambda-metrics.workspace = true
+ethlambda-types.workspace = true
 flate2 = "1.1.9"
 hex.workspace = true
 http = "1.4.0"

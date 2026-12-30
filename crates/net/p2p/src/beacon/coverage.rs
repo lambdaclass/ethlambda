@@ -180,13 +180,28 @@ impl Coverage {
         self.status.remove(peer);
     }
 
+    /// What `peer` has joined under `digest`, out of `digests`, its entry in
+    /// `joined`, or `None` unless its last accepted `Status` was on `digest`
+    /// too. Every question about which subnets a peer covers goes through here,
+    /// so the two conditions are checked in one place. The entry is passed in
+    /// so that a walk over `joined` does not look each peer up again.
+    fn joined_on<'a>(
+        &self,
+        peer: &PeerId,
+        digests: &'a HashMap<ForkDigest, Joined>,
+        digest: ForkDigest,
+    ) -> Option<&'a Joined> {
+        if !self.has_status_on(peer, digest) {
+            return None;
+        }
+        digests.get(&digest)
+    }
+
     fn is_on(&self, peer: &PeerId, digest: ForkDigest, subnet: Subnet) -> bool {
-        self.status.get(peer) == Some(&digest)
-            && self
-                .joined
-                .get(peer)
-                .and_then(|digests| digests.get(&digest))
-                .is_some_and(|joined| joined.has(subnet))
+        self.joined
+            .get(peer)
+            .and_then(|digests| self.joined_on(peer, digests, digest))
+            .is_some_and(|joined| joined.has(subnet))
     }
 
     /// Whether `peer`'s last accepted `Status` was on `digest`.
@@ -204,15 +219,23 @@ impl Coverage {
     /// How many peers are on each attestation subnet under `digest`. A subnet
     /// nobody is on is left out.
     pub(crate) fn peers_per_attestation_subnet(&self, digest: ForkDigest) -> HashMap<u64, usize> {
-        let mut peers = HashMap::new();
-        for peer in self.joined.keys() {
-            for id in 0..ATTESTATION_SUBNET_COUNT {
-                if self.is_on(peer, digest, Subnet::Attestation(id)) {
-                    *peers.entry(id).or_insert(0) += 1;
+        // Each peer is looked up once and its bits walked, not asked about
+        // subnet by subnet: the dial loop calls this on the P2P actor up to
+        // twice a tick, for every connected peer.
+        let mut peers = [0usize; ATTESTATION_SUBNET_COUNT as usize];
+        for (peer, digests) in &self.joined {
+            let Some(joined) = self.joined_on(peer, digests, digest) else {
+                continue;
+            };
+            let mut subnets = joined.attestation;
+            while subnets != 0 {
+                if let Some(count) = peers.get_mut(subnets.trailing_zeros() as usize) {
+                    *count = count.saturating_add(1);
                 }
+                subnets &= subnets - 1;
             }
         }
-        peers
+        (0..).zip(peers).filter(|(_, count)| *count > 0).collect()
     }
 }
 
@@ -270,16 +293,27 @@ impl CustodyLedger {
         (last, self.tie_break.hash_one((root.0, peer)))
     }
 
-    /// Note that a request was just given to `peer`.
-    pub(crate) fn assigned(&mut self, peer: PeerId) {
+    /// Note that a request was just given to `peer`. Returns where it stood
+    /// before, for [`Self::give_back_turn`] should the request not go out.
+    pub(crate) fn assigned(&mut self, peer: PeerId) -> Option<u64> {
         self.assignments += 1;
-        self.last_assigned.insert(peer, self.assignments);
+        let before = self.last_assigned.insert(peer, self.assignments);
         // Each entry is one assignment, the last of its peer, so what is kept
         // is at most half the bound: the cut is not made again soon.
         if self.last_assigned.len() > MAX_REMEMBERED_TURNS {
             let recent = self.assignments - MAX_REMEMBERED_TURNS as u64 / 2;
             self.last_assigned.retain(|_, last| *last > recent);
         }
+        before
+    }
+
+    /// Put `peer` back where it stood `before` a request it was given and
+    /// never sent ([`Self::assigned`]).
+    pub(crate) fn give_back_turn(&mut self, peer: PeerId, before: Option<u64>) {
+        match before {
+            Some(last) => self.last_assigned.insert(peer, last),
+            None => self.last_assigned.remove(&peer),
+        };
     }
 
     /// Note that `peer`, a custodian of `column`, answered with nothing at all
@@ -473,6 +507,108 @@ mod tests {
         assert!(coverage.peers_per_attestation_subnet(fulu).is_empty());
         coverage.status_accepted(peer, fulu);
         assert_eq!(coverage.peers_per_attestation_subnet(fulu)[&7], 1);
+    }
+
+    /// The count by its definition: every peer asked about every subnet. How
+    /// `peers_per_attestation_subnet` counted before it walked each peer's
+    /// bits, and what the benchmark below measures it against.
+    fn asking_about_each_subnet(coverage: &Coverage, digest: ForkDigest) -> HashMap<u64, usize> {
+        let mut peers = HashMap::new();
+        for peer in coverage.joined.keys() {
+            for id in 0..ATTESTATION_SUBNET_COUNT {
+                if coverage.is_on(peer, digest, Subnet::Attestation(id)) {
+                    *peers.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+        peers
+    }
+
+    /// The count agrees with [`Coverage::is_on`] on every subnet, the first
+    /// and last included, for peers on several, on all and on none.
+    #[test]
+    fn the_count_is_what_asking_each_peer_about_each_subnet_gives() {
+        let (schedule, fulu, gloas) = schedule();
+        let mut coverage = Coverage::default();
+        let last = ATTESTATION_SUBNET_COUNT - 1;
+        let all: Vec<u64> = (0..=last).collect();
+        let joined: [&[u64]; 5] = [&[0, last], &[7, 8, last], &all, &[], &[0]];
+        let peers: Vec<PeerId> = joined.iter().map(|_| PeerId::random()).collect();
+        for (peer, subnets) in peers.iter().zip(joined) {
+            coverage.status_accepted(*peer, fulu);
+            for id in subnets {
+                let name = topics::attestation_topic_name(fulu, *id);
+                coverage.subscribed(&schedule, *peer, &name);
+            }
+        }
+        // Joined, but last heard from on another digest.
+        coverage.status_accepted(peers[4], gloas);
+
+        let expected = asking_about_each_subnet(&coverage, fulu);
+        assert_eq!(expected[&0], 2);
+        assert_eq!(expected[&last], 3);
+        assert_eq!(coverage.peers_per_attestation_subnet(fulu), expected);
+    }
+
+    /// Prints the time of one count, against asking every peer about every
+    /// subnet, for peers on two subnets each (what the spec has a node keep)
+    /// and on all of them. The peers are the same in every run. Run with:
+    ///
+    /// ```text
+    /// cargo test --release -p ethlambda-p2p --lib bench_subnet_count -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn bench_subnet_count() {
+        use std::hint::black_box;
+
+        /// The median and the fastest of 1,001 calls, in microseconds.
+        fn time(count: impl Fn() -> HashMap<u64, usize>) -> (f64, f64) {
+            let mut micros: Vec<f64> = (0..1_001)
+                .map(|_| {
+                    let start = Instant::now();
+                    black_box(count());
+                    start.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            micros.sort_by(f64::total_cmp);
+            (micros[micros.len() / 2], micros[0])
+        }
+
+        let (schedule, fulu, _) = schedule();
+        println!("| Peers | Subnets each | Before, median (min) | After, median (min) | Ratio |");
+        println!("|---:|---:|---:|---:|---:|");
+        for peers in [100u64, 200, 600] {
+            for subnets in [2, ATTESTATION_SUBNET_COUNT] {
+                let mut coverage = Coverage::default();
+                for n in 0..peers {
+                    let mut secret = [0; 32];
+                    secret[..8].copy_from_slice(&n.to_le_bytes());
+                    let key = libp2p::identity::Keypair::ed25519_from_bytes(secret)
+                        .expect("32 bytes are a key");
+                    let peer = key.public().to_peer_id();
+                    coverage.status_accepted(peer, fulu);
+                    for i in 0..subnets {
+                        let id = (n + i) % ATTESTATION_SUBNET_COUNT;
+                        let name = topics::attestation_topic_name(fulu, id);
+                        coverage.subscribed(&schedule, peer, &name);
+                    }
+                }
+                let expected = asking_about_each_subnet(&coverage, fulu);
+                assert_eq!(expected.values().sum::<usize>() as u64, peers * subnets);
+                assert_eq!(coverage.peers_per_attestation_subnet(fulu), expected);
+
+                let (before, before_min) =
+                    time(|| asking_about_each_subnet(black_box(&coverage), fulu));
+                let (after, after_min) =
+                    time(|| black_box(&coverage).peers_per_attestation_subnet(fulu));
+                println!(
+                    "| {peers} | {subnets} | {before:.1} µs ({before_min:.1}) \
+                     | {after:.1} µs ({after_min:.1}) | {:.0}x |",
+                    before / after
+                );
+            }
+        }
     }
 
     /// Subnet 3 of each family is a different subnet.
@@ -684,6 +820,28 @@ mod tests {
         cool(&mut ledger, last, late);
         assert!(ledger.is_cooling(&last, 5, late));
         assert_eq!(ledger.cooling.len(), 1, "everything else ran out");
+    }
+
+    /// A request that was never sent costs its peer no turn: it stands where
+    /// it did, whether it had been asked before or not.
+    #[test]
+    fn a_turn_given_back_leaves_the_peer_where_it_stood() {
+        let mut ledger = CustodyLedger::default();
+        let root = H256::repeat_byte(1);
+        let [asked, never] = [PeerId::random(), PeerId::random()];
+        ledger.assigned(asked);
+        let stood = [asked, never].map(|peer| ledger.turn(&peer, &root));
+        for peer in [asked, never] {
+            let before = ledger.assigned(peer);
+            assert!(ledger.turn(&peer, &root) > stood[0]);
+            ledger.give_back_turn(peer, before);
+        }
+        assert_eq!([asked, never].map(|peer| ledger.turn(&peer, &root)), stood);
+        assert_eq!(
+            ledger.last_assigned.len(),
+            1,
+            "nothing is kept of a turn never had"
+        );
     }
 
     /// Leaving and coming back is not a way to be asked first, and the turns

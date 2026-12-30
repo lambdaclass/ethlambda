@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 authors = ["LambdaClass"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 description = "Fuzz and differential-fuzz targets for ethlambda's untrusted inputs and consensus rules"
 
 # Standalone workspace, like `tooling/event-monitor`: the harness keeps its own
@@ -39,8 +39,8 @@ ethlambda-validator = { path = "../crates/validator" }
 
 # The same revision the root workspace pins: these are the SSZ traits the
 # containers implement, so a second copy would not be the same trait.
-libssz = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
-libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "5cb14378ffdadcb51b387c003567e2630d0c7073" }
+libssz = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
+libssz-types = { git = "https://github.com/lambdaclass/libssz", rev = "11ad9b1c8acd422d7e871b01945e0cc4eb6afb92" }
 
 # Drives the req/resp response decoders, which are async over an `AsyncRead`,
 # on an in-memory cursor.

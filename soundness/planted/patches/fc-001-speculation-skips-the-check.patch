@@ -1,0 +1,16 @@
+# Planted bug: the speculative transition runs for a block on_block refuses under EIP-8560
+# Invariant: FC-001
+# Expect: beacon::fork_choice::tests::eip_8560::a_gloas_block_carrying_an_attester_slashing_fails_until_enforcement_is_off
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 6d17cf61e..d23fcd593 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -5760,7 +5760,7 @@ pub fn speculate_transition(
+     ) {
+         return None;
+     }
+-    check_eip_8560(store, signed_block).ok()?;
++    let _ = check_eip_8560(store, signed_block);
+     let parent_state = store.get_state(&parent_root).ok().flatten()?;
+     let rules = ForkRules::of(signed_block.fork_name());
+     check_parent_payload(store, signed_block, parent_root, rules).ok()?;

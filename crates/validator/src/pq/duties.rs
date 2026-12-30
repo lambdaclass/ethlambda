@@ -1,5 +1,5 @@
 //! What each loaded leanXMSS key does at PQ, slot by slot
-//! (consensus-specs `specs/pq/validator.md`).
+//! (consensus-specs `specs/izar/validator.md`).
 //!
 //! - **Propose** in the slots `/eth/v1/validator/duties/proposer/{epoch}`
 //!   gives a loaded key, whether or not the validator attests that epoch: the
@@ -20,15 +20,14 @@
 //! # Every signature takes a new leaf
 //!
 //! [`reserve_leaves`] records the leaf as used on disk, in the
-//! slashing-protection record and then in the key's leaf record, before the
-//! signature exists, so a signature abandoned at a deadline, a crash or a
-//! restart wastes its leaf and never reuses it. A block or an attestation is
-//! checked and recorded in that same slashing-protection write, under the
-//! key's 48-byte request form, as a BLS key's would be. Doppelganger protection withholds
-//! every signature of a key it has not cleared, payload votes and
-//! preferences included: a second client running the key keeps leaf
-//! records of its own, and the two would sign different messages at the
-//! same leaves.
+//! slashing-protection record, before the signature exists, so a signature
+//! abandoned at a deadline, a crash or a restart wastes its leaf and never
+//! reuses it. A block or an attestation is checked and recorded in that same
+//! transaction, under the key's 48-byte request form, as a BLS key's would
+//! be. Doppelganger protection withholds every signature of a key it has not
+//! cleared, payload votes and preferences included: a second client running
+//! the key keeps a record of its leaves of its own, and the two would sign
+//! different messages at the same leaves.
 //!
 //! # The schedule follows the chain
 //!
@@ -66,6 +65,14 @@
 //! key whose tree has another root would only get its blocks refused, so a
 //! validator whose registered root is not its key's proposes nothing, and
 //! says why.
+//!
+//! # The same series as the BLS duties
+//!
+//! Each duty is counted in the series the BLS services count theirs in
+//! ([`crate::metrics`], [`crate::performance`]), and each refresh is reported
+//! to `/health` ([`crate::client_health`]): the BLS duty loop, which reports
+//! its own, serves no PQ slot. A duty the slot's end drops mid-await is counted
+//! by a guard ([`CountOnDrop`], `performance::Batch`).
 //!
 //! The service is driven by explicit slots: [`PqDutyService::run`] calls the
 //! same methods a test calls, at each slot's deadlines on the slot clock.
@@ -107,8 +114,11 @@ use crate::beacon_node::{
     BeaconNodeApi, Delivery, EnvelopeBody, PqBlockRequest, PqValidatorEntry, Published,
     ValidatorEntry, validate_produced_pq_block,
 };
+use crate::client_health::ClientHealth;
 use crate::error::{Error, Result};
 use crate::head_monitor::{Duty, DutyTriggers, Fired};
+use crate::metrics::CountOnDrop;
+use crate::performance::{self, Batch, CHECK_DELAY_SLOTS, Performance, check_proposal_at};
 use crate::proposal::DEFAULT_BUILDER_BOOST_FACTOR;
 use crate::proposer_settings::ProposerSettings;
 use crate::signing::SigningContext;
@@ -156,6 +166,9 @@ enum Preference {
     Signed {
         signed: Box<pq::SignedProposerPreferences>,
         sent: Sent,
+        /// Some node took it, and it was counted as published: a re-send is
+        /// not counted again.
+        taken: bool,
     },
 }
 
@@ -340,6 +353,11 @@ struct Schedule {
 }
 
 impl Schedule {
+    /// How many attester duties are held.
+    fn attester_duties(&self) -> u64 {
+        self.attesters.values().map(|held| held.len() as u64).sum()
+    }
+
     /// Whether `slot`'s proposals are still the ones drawn under
     /// `dependent_root`.
     fn proposals_depend_on(&self, slot: Slot, dependent_root: Root) -> bool {
@@ -405,6 +423,7 @@ const DUTY_FETCH_ATTEMPTS: usize = 3;
 
 /// One validator's duty of some kind, with its key.
 struct Assigned<D> {
+    validator: ValidatorIndex,
     duty: D,
     key: Arc<PqKey>,
 }
@@ -423,6 +442,14 @@ pub struct PqDutyService<B: BeaconNodeApi> {
     /// The nodes' `head` reports, which start a slot's attestations when its
     /// block arrives. Off (the deadline alone) unless given.
     triggers: DutyTriggers,
+    /// Where each duty's outcome is counted per validator. `None` counts
+    /// nothing.
+    performance: Option<Arc<Performance>>,
+    /// What each refresh is reported to, for `/health`.
+    health: Option<Arc<ClientHealth>>,
+    /// What the publication delays are measured on and the proposal check is
+    /// timed by. `None` does neither.
+    clock: Option<SlotClock>,
 }
 
 impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
@@ -443,7 +470,29 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             schedule: Mutex::default(),
             recorder: orbit::installed(),
             triggers: DutyTriggers::off(),
+            performance: None,
+            health: None,
+            clock: None,
         }
+    }
+
+    /// Count each duty's outcome per validator in `performance`.
+    pub fn with_performance(mut self, performance: Arc<Performance>) -> Self {
+        self.performance = Some(performance);
+        self
+    }
+
+    /// Report each refresh to `health`.
+    pub fn with_health(mut self, health: Arc<ClientHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Measure publication delays on `clock`, and check each published block
+    /// against the canonical chain a few slots later.
+    pub fn with_clock(mut self, clock: SlotClock) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Attest when a node reports the slot's block as its head, as the BLS
@@ -468,6 +517,33 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
 
     fn schedule(&self) -> std::sync::MutexGuard<'_, Schedule> {
         self.schedule.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where the outcomes of `validators`' `duty` at `slot` are counted.
+    fn batch(
+        &self,
+        duty: performance::Duty,
+        slot: Slot,
+        validators: impl IntoIterator<Item = ValidatorIndex>,
+    ) -> Batch {
+        Batch::new(self.performance.as_ref(), duty, slot, validators)
+    }
+
+    /// How long ago `slot` started, by the clock when there is one.
+    fn since_start_of(&self, slot: Slot) -> Option<Duration> {
+        let start = self.clock.as_ref()?.start_of(slot);
+        Some(SystemTime::now().duration_since(start).unwrap_or_default())
+    }
+
+    /// Tell `/health` that `epoch`'s refresh got through, resolving `resolved`
+    /// validators, and how far the attester schedule it left reaches. With no
+    /// validator resolved there is no schedule to run out.
+    fn report_refreshed(&self, epoch: Epoch, resolved: usize, holds_next: bool) {
+        crate::metrics::set_validators_resolved(resolved as u64);
+        if let Some(health) = &self.health {
+            let covers_next = resolved == 0 || holds_next;
+            health.epoch_refreshed(resolved, epoch + u64::from(covers_next));
+        }
     }
 
     fn is_pq(&self, epoch: Epoch) -> bool {
@@ -509,6 +585,8 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 pubkey: entry.pubkey.to_request_key(),
                 status: entry.status.clone(),
                 slashed: entry.slashed,
+                // Only the BLS withdrawal credentials warning reads it.
+                withdrawal_prefix: None,
             })
             .collect();
         self.context.slashed().observe_pq(&reported)?;
@@ -539,6 +617,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 "No leanXMSS key has a validator in the node's head state yet; asking again \
                  next slot"
             );
+            self.report_refreshed(epoch, 0, false);
             return Ok(());
         }
         if validators.len() < pubkeys.len() {
@@ -608,6 +687,11 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 );
             }
         }
+        self.report_refreshed(
+            epoch,
+            validators.len(),
+            attesters.contains_key(&(epoch + 1)),
+        );
         let first_slot = compute_start_slot_at_epoch(epoch);
         let mut schedule = self.schedule();
         schedule.refreshed = Some(epoch);
@@ -621,6 +705,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         schedule
             .payload_votes
             .retain(|(_, slot)| *slot >= first_slot);
+        crate::metrics::set_duties_held(schedule.attester_duties());
         Ok(())
     }
 
@@ -689,7 +774,11 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 !entry.slashed && pubkey.eq_ignore_ascii_case(&encode_hex(&entry.pubkey.0))
             })
         };
-        let proposer_duties = self.beacon_node.proposer_duties_v2(epoch).await?;
+        let proposer_duties = self
+            .beacon_node
+            .proposer_duties_v2(epoch)
+            .await
+            .inspect_err(|_| crate::metrics::inc_proposer_preferences_duty_fetch_failures())?;
         self.drop_if_moved(current, epoch, "proposer", proposer_duties.dependent_root);
         let mut roots = vec![proposer_duties.dependent_root];
         // The genesis slot is dropped, as the BLS forks' duties drop it: the
@@ -941,6 +1030,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         if target == epoch {
             schedule.refreshed = None;
         }
+        crate::metrics::set_duties_held(schedule.attester_duties());
         drop(schedule);
         if dropped_proposers && let Some(recorder) = &self.recorder {
             let first = compute_start_slot_at_epoch(target);
@@ -1010,6 +1100,10 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             };
             (duty, entry, key)
         };
+        // Counted as failed however this ends before the block is accepted,
+        // the slot's end included.
+        let mut outcome = self.batch(performance::Duty::Proposal, slot, [duty.validator_index]);
+        let unpublished = CountOnDrop::new(crate::metrics::inc_block_proposal_failures);
         if entry.vrf_root != key.vrf_root() {
             return Err(Error::ProposalRefused {
                 slot,
@@ -1065,8 +1159,8 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         let block_root = produced.block.hash_tree_root();
         measured.reached(ProposeStep::Signing);
         let signing_root = self.context.block_signing_root(block_root, slot);
-        // The slot is recorded in the write that moves the key's watermark
-        // past the leaf the block is signed at. A block that could not be
+        // The slot is recorded in the transaction that moves the key's next
+        // leaf past the leaf the block is signed at. A block that could not be
         // recorded with its leaf is refused as one slashing protection
         // judged unsafe is; one whose signature fails after is not.
         let reserved = self
@@ -1084,9 +1178,14 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 return Err(block_unrecorded(slot, duty.validator_index, what, err));
             }
         };
-        let signature = tokio::task::spawn_blocking(move || leaf.sign(signing_root))
-            .await
-            .map_err(|err| task_stopped(&request_key, err))??;
+        let signature = {
+            let _timing = crate::metrics::time_signing();
+            tokio::task::spawn_blocking(move || leaf.sign(signing_root))
+                .await
+                .map_err(|err| task_stopped(&request_key, err))
+                .flatten()
+                .inspect_err(|_| crate::metrics::inc_signing_failures())?
+        };
         measured.signed(block_root);
         let body = produced.signed_block_ssz(signature);
         measured.submitting();
@@ -1105,15 +1204,33 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         // Before the payload is revealed, which the slot may end in the middle
         // of: the block's duty is over either way.
         measured.submitted(block_root, &answer);
-        answer?;
+        let (published, _) = answer?;
+        unpublished.disarm();
+        outcome.submitted(&[duty.validator_index], 1);
+        crate::metrics::inc_blocks_proposed();
+        if let Some(delay) = self.since_start_of(slot) {
+            crate::metrics::observe_block_publication_delay(delay.as_secs_f64());
+        }
+        self.check_later(slot, duty.validator_index, block_root);
         info!(
             %slot,
             validator = duty.validator_index,
             block_root = %encode_hex(&block_root.0),
             "Published a PQ block"
         );
+        if published == Published::BroadcastNotImported {
+            warn!(
+                %slot,
+                validator = duty.validator_index,
+                "The PQ block was broadcast but the beacon node could not import it; check that \
+                 node's execution layer"
+            );
+            crate::metrics::inc_blocks_broadcast_not_imported();
+        }
 
-        let _ = self
+        let self_built = produced.is_self_built();
+        let unrevealed = CountOnDrop::new(crate::metrics::inc_envelope_failures);
+        let revealed = self
             .reveal(slot, block_root, produced, &key)
             .await
             .inspect_err(|err| {
@@ -1124,7 +1241,29 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                     "Failed to reveal the payload of this client's PQ block"
                 )
             });
+        if revealed.is_ok() {
+            unrevealed.disarm();
+            if self_built {
+                crate::metrics::inc_envelopes_published();
+            }
+        }
         Ok(Some(block_root))
+    }
+
+    /// Check the block published at `slot` against the canonical chain
+    /// [`CHECK_DELAY_SLOTS`] later, from a task of its own.
+    fn check_later(&self, slot: Slot, validator: ValidatorIndex, block_root: Root) {
+        let (Some(performance), Some(clock)) = (&self.performance, &self.clock) else {
+            return;
+        };
+        tokio::spawn(check_proposal_at(
+            self.beacon_node.clone(),
+            performance.clone(),
+            slot,
+            validator,
+            block_root,
+            clock.start_of(slot + CHECK_DELAY_SLOTS),
+        ));
     }
 
     /// A block for `request` that the bid policy allows, or why there is
@@ -1293,6 +1432,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             .filter_map(|duty| {
                 let key = self.signer(duty.validator_index, &schedule.validators)?;
                 Some(Assigned {
+                    validator: duty.validator_index,
                     duty: duty.clone(),
                     key,
                 })
@@ -1355,19 +1495,36 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
     /// attester duties put there: one `SingleAttestation` each, over the
     /// node's attestation data. How many the node took.
     pub async fn attest(&self, slot: Slot) -> Result<usize> {
-        if self.attesters_at(slot).is_empty() {
+        let assigned = self.attesters_at(slot);
+        if assigned.is_empty() {
             return Ok(0);
         }
+        // From before the data is fetched, so a fetch that fails, or one the
+        // slot's end drops, counts every validator's vote as failed.
+        let outcomes = self.batch(performance::Duty::Attestation, slot, indices(&assigned));
         let data = self
             .beacon_node
             .attestation_data(slot, ForkName::Pq)
             .await?;
-        self.attest_with(slot, data).await
+        self.attest_counted(slot, data, outcomes).await
     }
 
     /// [`Self::attest`] over `data`, already fetched.
     async fn attest_with(&self, slot: Slot, data: AttestationData) -> Result<usize> {
+        let outcomes = self.batch(performance::Duty::Attestation, slot, []);
+        self.attest_counted(slot, data, outcomes).await
+    }
+
+    /// [`Self::attest_with`], counting into `outcomes`.
+    async fn attest_counted(
+        &self,
+        slot: Slot,
+        data: AttestationData,
+        mut outcomes: Batch,
+    ) -> Result<usize> {
+        // Read again: a reorg can have replaced the schedule meanwhile.
         let assigned = self.attesters_at(slot);
+        outcomes.replace(indices(&assigned));
         if assigned.is_empty() {
             return Ok(0);
         }
@@ -1407,6 +1564,14 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             .beacon_node
             .submit_pq_attestations(&attestations)
             .await?;
+        let sent: Vec<_> = attestations.iter().map(|one| one.attester_index).collect();
+        outcomes.submitted(&sent, taken);
+        crate::metrics::inc_attestations_published(taken as u64);
+        if taken > 0
+            && let Some(delay) = self.since_start_of(slot)
+        {
+            crate::metrics::observe_publication_delay(delay.as_secs_f64());
+        }
         debug!(%slot, signed = attestations.len(), taken, "Submitted PQ attestations");
         Ok(taken)
     }
@@ -1430,6 +1595,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             .filter_map(|duty| {
                 let key = self.signer(duty.validator_index, &schedule.validators)?;
                 Some(Assigned {
+                    validator: duty.validator_index,
                     duty: duty.clone(),
                     key,
                 })
@@ -1501,16 +1667,31 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
 
     /// Vote on `slot`'s payload for every one of this client's validators on
     /// the slot's payload timeliness committee. How many the node took;
-    /// nothing when the node knows no block for the slot.
+    /// nothing when the node knows no block for the slot, or when every node
+    /// is syncing or on an optimistic head, neither of which is a failure.
     pub async fn payload_attest(&self, slot: Slot) -> Result<usize> {
-        if self.payload_voters_at(slot).is_empty() {
+        let assigned = self.payload_voters_at(slot);
+        if assigned.is_empty() {
             return Ok(0);
         }
-        let Some(data) = self.beacon_node.payload_attestation_data(slot).await? else {
-            debug!(%slot, "No block known for the slot; no payload vote");
-            return Ok(0);
+        // From before the data is fetched, as for the attestations.
+        let duty = performance::Duty::PayloadAttestation;
+        let mut outcomes = self.batch(duty, slot, indices(&assigned));
+        let data = match self.beacon_node.payload_attestation_data(slot).await {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                outcomes.skip_all();
+                debug!(%slot, "No block known for the slot; no payload vote");
+                return Ok(0);
+            }
+            Err(Error::BeaconNodeSyncing) => {
+                outcomes.skip_all();
+                warn!(%slot, "Every beacon node is syncing or on an optimistic head; no PQ payload vote");
+                return Ok(0);
+            }
+            Err(err) => return Err(err),
         };
-        self.payload_attest_with(slot, data).await
+        self.payload_attest_counted(slot, data, outcomes).await
     }
 
     /// [`Self::payload_attest`] over `data`, already fetched.
@@ -1519,10 +1700,18 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         slot: Slot,
         data: gloas::PayloadAttestationData,
     ) -> Result<usize> {
+        let outcomes = self.batch(performance::Duty::PayloadAttestation, slot, []);
+        self.payload_attest_counted(slot, data, outcomes).await
+    }
+
+    /// [`Self::payload_attest_with`], counting into `outcomes`.
+    async fn payload_attest_counted(
+        &self,
+        slot: Slot,
+        data: gloas::PayloadAttestationData,
+        mut outcomes: Batch,
+    ) -> Result<usize> {
         let assigned = self.payload_voters_at(slot);
-        if assigned.is_empty() {
-            return Ok(0);
-        }
         // Marked before signing: a second call for the slot finds them taken,
         // whatever becomes of these signatures.
         let fresh: Vec<Assigned<PtcDutyDto>> = {
@@ -1536,7 +1725,11 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 })
                 .collect()
         };
-        self.sign_payload_votes(slot, data, fresh).await
+        outcomes.replace(indices(&fresh));
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        self.sign_payload_votes(slot, data, fresh, outcomes).await
     }
 
     async fn sign_payload_votes(
@@ -1544,6 +1737,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         slot: Slot,
         data: gloas::PayloadAttestationData,
         assigned: Vec<Assigned<PtcDutyDto>>,
+        mut outcomes: Batch,
     ) -> Result<usize> {
         let signing_root = self.context.payload_attestation_signing_root(&data);
         let signed = self
@@ -1572,6 +1766,9 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
             .beacon_node
             .submit_pq_payload_attestations(&messages)
             .await?;
+        let sent: Vec<_> = messages.iter().map(|one| one.validator_index).collect();
+        outcomes.submitted(&sent, taken);
+        crate::metrics::inc_payload_attestations_published(taken as u64);
         debug!(%slot, signed = messages.len(), taken, "Submitted PQ payload votes");
         Ok(taken)
     }
@@ -1606,6 +1803,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                     let held = Preference::Signed {
                         signed,
                         sent: Sent::Owed,
+                        taken: false,
                     };
                     self.schedule().preferences.insert(key, held);
                 }
@@ -1623,18 +1821,29 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         if owed.is_empty() {
             return Ok(0);
         }
-        let delivery = self
-            .beacon_node
-            .submit_pq_proposer_preferences(&owed)
-            .await?;
-        if delivery == Delivery::Everywhere {
+        let delivery = self.beacon_node.submit_pq_proposer_preferences(&owed).await;
+        // Some node refused or did not answer: one count per preference sent.
+        if !matches!(delivery, Ok(Delivery::Everywhere)) {
+            for _ in &owed {
+                crate::metrics::inc_proposer_preferences_failures();
+            }
+        }
+        let delivery = delivery?;
+        let mut first_taken = 0;
+        {
             let mut schedule = self.schedule();
             for key in &sending.keys {
-                if let Some(Preference::Signed { sent, .. }) = schedule.preferences.get_mut(key) {
-                    *sent = Sent::Delivered;
+                if let Some(Preference::Signed { sent, taken, .. }) =
+                    schedule.preferences.get_mut(key)
+                {
+                    first_taken += usize::from(!std::mem::replace(taken, true));
+                    if delivery == Delivery::Everywhere {
+                        *sent = Sent::Delivered;
+                    }
                 }
             }
         }
+        crate::metrics::inc_proposer_preferences_published(first_taken);
         // What was not delivered everywhere is owed again.
         drop(sending);
         Ok(owed.len())
@@ -1661,6 +1870,7 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 Preference::Signed {
                     signed,
                     sent: Sent::Owed,
+                    ..
                 } => Some((*key, (**signed).clone())),
                 Preference::Signed { .. } | Preference::Signing => None,
             })
@@ -1818,21 +2028,35 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
     ///
     /// Off the async executor: the leaves' hashing blocks. Each signature
     /// runs to its end even if the caller is dropped.
+    ///
+    /// Counts what fails: an attestation no leaf was reserved for as refused,
+    /// since its record judged it unsafe or could not take it, and any other
+    /// as a failed signature.
     async fn sign_all(
         &self,
         requests: Vec<(Arc<PqKey>, Root)>,
         signing: PqSigning,
     ) -> Vec<Result<XmssSignature>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
         let keys: Vec<Arc<PqKey>> = requests.iter().map(|(key, _)| key.clone()).collect();
+        let count_unreserved = match &signing {
+            PqSigning::Attestation(_) => crate::metrics::inc_attestations_refused,
+            PqSigning::Block(_) | PqSigning::Unslashable => crate::metrics::inc_signing_failures,
+        };
         let leaves = self.reserve_all(keys, signing).await;
+        let _timing = crate::metrics::time_signing();
         let signatures = requests
             .into_iter()
             .zip(leaves)
             .map(|((key, root), leaf)| async move {
-                let leaf = leaf?;
+                let leaf = leaf.inspect_err(|_| count_unreserved())?;
                 tokio::task::spawn_blocking(move || leaf.sign(root))
                     .await
-                    .map_err(|err| task_stopped(&key.request_key(), err))?
+                    .map_err(|err| task_stopped(&key.request_key(), err))
+                    .flatten()
+                    .inspect_err(|_| crate::metrics::inc_signing_failures())
             });
         futures_util::future::join_all(signatures).await
     }
@@ -1887,7 +2111,10 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 .duration_since(SystemTime::now())
                 .unwrap_or_default();
             match tokio::time::timeout(until_end, self.serve_slot(&clock, slot)).await {
-                Ok(served) => served?,
+                Ok(served) => {
+                    served?;
+                    self.compact_record(&shutdown).await;
+                }
                 Err(_) => {
                     warn!(%slot, "The slot ended before its PQ duties were done");
                     // The slot's end is the cutoff its proposal is dropped at.
@@ -1897,6 +2124,31 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 }
             }
         }
+    }
+
+    /// Fold the slashing-protection record's logs into its rows, once enough
+    /// writes have built up ([`SlashingProtection::compact_if_due`]): every
+    /// few slots, since a PQ slot's payload votes, envelope and preferences
+    /// are writes too.
+    ///
+    /// Called with the slot's duties done, `follow_dependent_roots` the last
+    /// of them, so the fold delays no signature. Not after a slot that ran
+    /// past its end, whose fold would hold the record while the next slot's
+    /// proposal waits for it; a later slot folds instead, or past its bound
+    /// the write that reaches it. A fold that fails costs nothing but a
+    /// longer write-ahead log: every write is already durable, and a start
+    /// reads the logs.
+    ///
+    /// [`SlashingProtection::compact_if_due`]: slashing_protection::SlashingProtection::compact_if_due
+    async fn compact_record(&self, shutdown: &CancellationToken) {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let compacted =
+            slashing_protection::blocking(&self.protection, |record| record.compact_if_due()).await;
+        let _ = compacted.inspect_err(
+            |err| warn!(%err, "Could not fold the slashing-protection record's write-ahead log"),
+        );
     }
 
     /// One slot's duties, each by its deadline: the refresh when the epoch
@@ -1939,8 +2191,15 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 .attestation_time(slot)
                 .duration_since(SystemTime::now())
                 .unwrap_or_default();
-            let _ = self.attest_when_due(slot, wait).await.inspect_err(|err| {
+            let cut = CountOnDrop::new(|| {
+                crate::metrics::inc_attestation_deadline_missed();
+                crate::metrics::inc_attestation_failures();
+            });
+            let attested = self.attest_when_due(slot, wait).await;
+            cut.disarm();
+            let _ = attested.inspect_err(|err| {
                 error!(%slot, %err, "Failed to attest at a PQ slot");
+                crate::metrics::inc_attestation_failures();
             });
             Ok(())
         };
@@ -1949,9 +2208,12 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
                 .payload_attestation_time(slot)
                 .duration_since(SystemTime::now())
                 .unwrap_or_default();
+            let cut = CountOnDrop::new(crate::metrics::inc_payload_attestation_failures);
             let voted = self.payload_attest_when_due(slot, wait).await;
+            cut.disarm();
             let _ = voted.inspect_err(|err| {
                 warn!(%slot, %err, "Failed to vote on a PQ slot's payload");
+                crate::metrics::inc_payload_attestation_failures();
             });
             Ok(())
         };
@@ -1967,6 +2229,11 @@ impl<B: BeaconNodeApi + 'static> PqDutyService<B> {
         };
         tokio::try_join!(propose, attest, vote, follow).map(|_| ())
     }
+}
+
+/// The validators `assigned` names.
+fn indices<D>(assigned: &[Assigned<D>]) -> impl Iterator<Item = ValidatorIndex> {
+    assigned.iter().map(|one| one.validator)
 }
 
 /// The error of `outcome` when it is one that stops the client; any other is
@@ -2102,8 +2369,8 @@ mod tests {
         config: Config,
     }
 
-    /// Two validators, 0 and 1, whose keys are loaded and whose leaf records
-    /// are started, with `node` answering for them.
+    /// Two validators, 0 and 1, whose keys are loaded and whose leaves are
+    /// started, with `node` answering for them.
     fn world(config: Config, node: MockBeaconNode) -> World {
         let dir = tempfile::tempdir().unwrap();
         let directory = write_key_directory(dir.path(), &KeySpec::new(2, 0..=63, 0..=255));
@@ -2171,15 +2438,13 @@ mod tests {
             )
         }
 
-        /// Validator `index`'s next unused leaf, which its leaf record and
-        /// the slashing-protection record must agree on.
+        /// Validator `index`'s next unused leaf, as the slashing-protection
+        /// record holds it.
         fn next_leaf(&self, index: usize) -> u64 {
             let key = self.key(index);
-            let next = key.counter().unwrap().next_leaf_index();
             let protection = self.protection.lock().unwrap();
-            let watermark = protection.pq_leaf_watermark(&key.request_key());
-            assert_eq!(watermark, Some(next), "validator {index}");
-            next
+            let next = protection.next_leaf(&key.pubkey());
+            next.unwrap_or_else(|| panic!("validator {index} has no leaves"))
         }
 
         /// The subscriptions the last refresh sends, from a task of its own,
@@ -2698,6 +2963,107 @@ mod tests {
         assert_eq!(world.next_leaf(0), 5);
     }
 
+    /// The outcomes `performance` holds for `validator` in [`EPOCH`], as
+    /// `published/attempted`: attestations, proposals and payload votes.
+    fn outcomes(performance: &Performance, validator: ValidatorIndex) -> [String; 3] {
+        let tally = performance.tally(EPOCH, Some(validator));
+        let tally = tally.unwrap_or_default();
+        [
+            tally.attestations,
+            tally.proposals,
+            tally.payload_attestations,
+        ]
+        .map(|counts| counts.to_string())
+    }
+
+    /// Each duty counts once per validator, and the refresh is what turns
+    /// `/health`, and the gauges set from it, from `starting` to `healthy`.
+    #[tokio::test]
+    async fn pq_duties_feed_the_outcomes_and_the_health_report() {
+        use crate::beacon_node::health::{NodeHealth, Probe, SyncStatus};
+        use crate::client_health::Status;
+
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let world = world(config(0), node_for(slot));
+        schedule(&world, slot);
+
+        let store = crate::keys::ValidatorStore::new();
+        let store = Arc::new(tokio::sync::RwLock::new(store));
+        let health = Arc::new(ClientHealth::new(1, store).with_pq_keys(world.keys.len()));
+        let probes = Arc::new(NodeHealth::new(1));
+        // Genesis a day ahead, so every schedule is current.
+        let genesis = (unix_ns(SystemTime::now()) / 1_000_000_000) as u64 + 86_400;
+        let clock = SlotClock::new(genesis, 12_000, 3_333, 6_667);
+        health.attach(probes.clone(), clock, world.protection.clone());
+        probes.record(
+            0,
+            Probe {
+                slot,
+                at: SystemTime::now(),
+                outcome: Ok(SyncStatus {
+                    head_slot: Some(slot),
+                    sync_distance: Some(0),
+                    is_syncing: false,
+                    is_optimistic: false,
+                    el_offline: false,
+                }),
+                reply: None,
+            },
+        );
+        assert_eq!(health.report().status, Status::Starting);
+
+        let performance = Arc::new(Performance::new(performance::LABELLED_VALIDATORS));
+        let service = world
+            .service(world.context())
+            .with_performance(performance.clone())
+            .with_health(health.clone());
+        service.refresh(EPOCH).await.unwrap();
+        let report = health.report();
+        assert_eq!(report.status, Status::Healthy);
+        assert_eq!(report.checks.validators.loaded, 2);
+        assert_eq!(report.checks.validators.resolved, 2);
+
+        service.propose(slot).await.unwrap().expect("a block");
+        assert_eq!(service.attest(slot).await.unwrap(), 2);
+        assert_eq!(service.payload_attest(slot).await.unwrap(), 2);
+        // Served already: no vote is owed, so nothing more is counted.
+        assert_eq!(service.payload_attest(slot).await.unwrap(), 0);
+        assert_eq!(outcomes(&performance, 0), ["1/1", "1/1", "1/1"]);
+        assert_eq!(outcomes(&performance, 1), ["1/1", "0/0", "1/1"]);
+    }
+
+    /// A duty whose request fails, or is cut while it is out, counts as
+    /// failed for each of its validators; a slot with no block to vote on
+    /// counts as nothing.
+    #[tokio::test]
+    async fn pq_duties_that_fail_or_are_cut_count_as_failed() {
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let mut node = node_for(slot);
+        node.payload_attestation_data = None;
+        let node = node.with_first_call_delay("attestation_data", Duration::from_secs(60));
+        node.failures
+            .lock()
+            .unwrap()
+            .insert("submit_pq_attestations", "refused".to_string());
+        let world = world(config(0), node);
+        schedule(&world, slot);
+        world.node.pq_blocks.lock().unwrap().clear();
+        let performance = Arc::new(Performance::new(performance::LABELLED_VALIDATORS));
+        let service = world
+            .service(world.context())
+            .with_performance(performance.clone());
+        service.refresh(EPOCH).await.unwrap();
+
+        let cut = tokio::time::timeout(Duration::from_millis(50), service.attest(slot)).await;
+        assert!(cut.is_err(), "the first fetch is still out");
+        assert_eq!(outcomes(&performance, 0), ["0/1", "0/0", "0/0"]);
+        assert!(service.attest(slot).await.is_err(), "the node refuses");
+        assert!(service.propose(slot).await.is_err(), "no block to sign");
+        assert_eq!(service.payload_attest(slot).await.unwrap(), 0);
+        assert_eq!(outcomes(&performance, 0), ["0/2", "0/1", "0/0"]);
+        assert_eq!(outcomes(&performance, 1), ["0/2", "0/0", "0/0"]);
+    }
+
     #[tokio::test]
     async fn a_registered_vrf_root_other_than_the_keys_proposes_nothing() {
         let slot = EPOCH * slots_per_epoch();
@@ -3035,6 +3401,64 @@ mod tests {
         assert!(world.node.subscriptions.lock().unwrap().is_empty());
     }
 
+    /// The loop folds the record's logs at the end of a slot once enough
+    /// writes have built up, truncating its write-ahead log, and not once
+    /// the client is stopping.
+    #[tokio::test]
+    async fn the_loop_folds_the_slashing_protection_record_after_a_slot() {
+        let mut config = config(0);
+        config.slot_duration_ms = 1000;
+        let slot = EPOCH * slots_per_epoch() + 3;
+        let mut world = world(config, node_for(slot));
+        let mut record = slashing_protection::SlashingProtection::open(
+            &world.directory.validators_dir,
+            GENESIS_VALIDATORS_ROOT,
+            &[],
+            true,
+        )
+        .unwrap();
+        world
+            .keys
+            .bind_leaf_counters(&mut record, true, None)
+            .unwrap();
+        let key = world.directory.keys[0].pubkey;
+        for leaf in 1..=slashing_protection::database::COMPACT_LOG_ENTRIES as u64 {
+            let recorded = record.record_pq_signatures(&[(key, leaf)], &PqSigning::Unslashable);
+            assert_eq!(recorded.unwrap(), [Ok(())]);
+        }
+        let wal = record.path().unwrap().with_extension("sqlite-wal");
+        let uncompacted = || wal.metadata().unwrap().len();
+        world.protection = SharedProtection::new(record);
+        let service = Arc::new(world.service(world.context()));
+
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        service.compact_record(&stopping).await;
+        assert!(uncompacted() > 0, "nothing is folded once stopping");
+
+        let shared = crate::shared_config::SharedConfig::new(world.config.clone());
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let clock = SlotClock::from_shared(now - slot, shared);
+        let shutdown = CancellationToken::new();
+        let running = tokio::spawn(service.clone().run(clock, shutdown.clone(), |_| true));
+        let folded = async {
+            while uncompacted() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), folded)
+            .await
+            .expect("a slot's end folds the logs");
+        shutdown.cancel();
+        running.await.unwrap().unwrap();
+        let next = world.protection.lock().unwrap().next_leaf(&key);
+        let written = slashing_protection::database::COMPACT_LOG_ENTRIES as u64 + 1;
+        assert!(next >= Some(written), "{next:?}: no leaf was lowered");
+    }
+
     /// A reorg past the block that fixes the next epoch's duties: they are
     /// fetched again within a slot, and the proposals they hold are announced
     /// over the new root, once, while the old root's are sent no more.
@@ -3117,7 +3541,7 @@ mod tests {
         let service = world.service(world.context());
         service.refresh(EPOCH).await.unwrap();
         let key = world.key(0);
-        while key.counter().unwrap().remaining() > 0 {
+        while key.remaining(&world.protection.lock().unwrap()) > 0 {
             let mut protection = world.protection.lock().unwrap();
             reserve_leaves(
                 &mut protection,
@@ -3150,7 +3574,7 @@ mod tests {
         let service = world.service(world.context());
         service.refresh(EPOCH).await.unwrap();
         let key = world.key(1);
-        while key.counter().unwrap().remaining() > 0 {
+        while key.remaining(&world.protection.lock().unwrap()) > 0 {
             let mut protection = world.protection.lock().unwrap();
             reserve_leaves(
                 &mut protection,
@@ -3481,6 +3905,7 @@ mod tests {
                     signature: XmssSignature::default(),
                 }),
                 sent: Sent::Delivered,
+                taken: true,
             };
             service.schedule().preferences.insert((slot, root), held);
         };

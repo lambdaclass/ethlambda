@@ -26,9 +26,8 @@
 //! A validator client takes its default gas limit from it.
 //!
 //! The preset keys are every key of the specification's `presets/*/*.yaml`
-//! for phase0 through heze (consensus-specs v1.7.0-beta.6), gloas's
-//! `MAX_*_SIZE` message bounds and heze's EIP-8483 request limits included,
-//! at the active preset's values; `every_preset_key_of_the_pinned_specification_is_reported`
+//! for phase0 through heze (consensus-specs v1.7.3), heze's EIP-8483 request
+//! limits included, at the active preset's values; `every_preset_key_of_the_pinned_specification_is_reported`
 //! pins the set. The constant keys are the domains, prefixes, request types
 //! (heze's EIP-8483 ones included) and the other `beacon-chain.md` and
 //! `validator.md` constants a validator client reads, plus
@@ -38,11 +37,15 @@
 //! `config.yaml` schedules) are not reported: the Beacon API asks for the
 //! forks known to the node.
 //!
-//! PQ's keys are reported beside them: `presets/*/pq.yaml`, `DOMAIN_ORBIT`,
-//! the leanXMSS and leanVRF sizes, the participation weights and the three
-//! new request types (`CORE_SIZE`, `ORBIT_SIZE`,
-//! `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` and the PQ subnet counts are
-//! `Config` keys).
+//! Izar's keys are reported beside them: `presets/*/izar.yaml`,
+//! `DOMAIN_ORBIT`, the leanXMSS and leanVRF sizes, the participation weights
+//! and the four request types it adds (`IZAR_*`, `CORE_SIZE`, `ORBIT_SIZE`,
+//! `UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY` and the `*_IZAR` subnet
+//! counts are `Config` keys).
+//!
+//! `PQ_FORK_VERSION` and `PQ_FORK_EPOCH`, which a `config.yaml` older than
+//! consensus-specs #6044 may still name Izar's schedule by, are left out: no
+//! message signs under that version (see `Config::settle_pq_fork_keys`).
 
 use axum::{Router, extract::State, response::Response, routing::get};
 use ethlambda_storage::Store;
@@ -87,6 +90,7 @@ fn fork_schedule(config: &Config) -> Vec<Value> {
             config.fork_version(ForkName::Heze),
             config.fork_epoch(ForkName::Heze),
         ),
+        // `{heze, IZAR_FORK_VERSION}`, as a PQ state's `Fork` says.
         (
             config.fork_version(ForkName::Pq),
             config.fork_epoch(ForkName::Pq),
@@ -133,6 +137,12 @@ async fn get_spec(State(store): State<Store>) -> Response {
     crate::json_response(serde_json::json!({ "data": data }))
 }
 
+/// `Config` keys the endpoint leaves out: the names consensus-specs #6044
+/// removed with the separate PQ fork, read only as fallbacks for
+/// `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH`, which are reported instead.
+/// `PQ_FORK_VERSION` is not the version the fork signs under.
+const UNREPORTED_CONFIG_KEYS: [&str; 2] = ["PQ_FORK_VERSION", "PQ_FORK_EPOCH"];
+
 /// Pairs each named item of `$module` with `$render` of its value, keyed by
 /// the item's own name, which is the specification's.
 macro_rules! entries {
@@ -141,14 +151,17 @@ macro_rules! entries {
     };
 }
 
-/// The `data` object: `config`'s own keys, then everything else in
-/// [`extra_entries`].
+/// The `data` object: `config`'s own keys but [`UNREPORTED_CONFIG_KEYS`],
+/// then everything else in [`extra_entries`].
 fn spec(config: &Config) -> Map<String, Value> {
     let Value::Object(mut data) =
         serde_json::to_value(config).expect("Config serializes to a JSON value")
     else {
         unreachable!("Config serializes as a struct, so as a JSON object");
     };
+    for key in UNREPORTED_CONFIG_KEYS {
+        data.remove(key);
+    }
     data.extend(extra_entries().map(|(key, value)| (key.to_owned(), Value::String(value))));
     data
 }
@@ -242,26 +255,19 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDERS_PER_WITHDRAWALS_SWEEP,
-                MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE,
-                MAX_ATTESTER_SLASHING_SIZE,
-                MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE,
                 // Heze (EIP-8483), from `presets/*/heze.yaml`.
                 MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
                 MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD,
-                // PQ, in the order of `presets/*/pq.yaml`.
-                PTC_SIZE_PQ,
+                // Izar, in the order of `presets/*/izar.yaml`.
+                PTC_SIZE_IZAR,
                 ATTESTING_SET_EPOCHS,
                 ATTESTING_SET_LIMIT,
-                MAX_ATTESTATIONS_PQ,
+                MAX_EFFECTIVE_BALANCE_IZAR,
+                MAX_ATTESTATIONS_IZAR,
                 MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
                 MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK,
                 MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
-                MAX_ATTESTER_SLASHINGS_PQ,
-                MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-                MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-                PREREGISTRATIONS_LIMIT,
-                PREREGISTRATION_EXPIRY_EPOCHS,
-                MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD,
+                MAX_ATTESTER_SLASHINGS_IZAR,
             )
         };
     }
@@ -304,9 +310,6 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         BUILDER_EXIT_REQUEST_TYPE,
         VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE,
         BUILDER_PQ_REGISTRATION_REQUEST_TYPE,
-        VALIDATOR_PREREGISTRATION_REQUEST_TYPE,
-        BUILDER_PREREGISTRATION_REQUEST_TYPE,
-        VOLUNTARY_EXIT_REQUEST_TYPE,
     );
 
     // `VERSIONED_HASH_VERSION_KZG` is a `Bytes1` like the withdrawal prefixes,
@@ -326,8 +329,8 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
         PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR,
         DATA_AVAILABILITY_THRESHOLD_DENOMINATOR,
         XMSS_SIGNATURE_SIZE,
-        TIMELY_SOURCE_WEIGHT_PQ,
-        TIMELY_HEAD_WEIGHT_PQ,
+        TIMELY_SOURCE_WEIGHT_IZAR,
+        TIMELY_HEAD_WEIGHT_IZAR,
         VRF_TREE_DEPTH,
     );
 
@@ -399,7 +402,7 @@ mod tests {
     }
 
     /// Every key of the specification's `presets/mainnet/{phase0,..,gloas}.yaml`
-    /// at consensus-specs v1.7.0-beta.5, the release the node's fixtures are
+    /// at consensus-specs v1.7.3, the release the node's fixtures are
     /// pinned to, plus the Fast Confirmation Rule's `config.yaml` key.
     #[tokio::test]
     async fn every_preset_key_of_the_pinned_specification_is_reported() {
@@ -430,7 +433,6 @@ mod tests {
             "MAX_ATTESTATIONS_ELECTRA",
             "MAX_ATTESTER_SLASHINGS",
             "MAX_ATTESTER_SLASHINGS_ELECTRA",
-            "MAX_ATTESTER_SLASHING_SIZE",
             "MAX_BLOB_COMMITMENTS_PER_BLOCK",
             "MAX_BLS_TO_EXECUTION_CHANGES",
             "MAX_BUILDERS_PER_WITHDRAWALS_SWEEP",
@@ -450,8 +452,6 @@ mod tests {
             "MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP",
             "MAX_PROPOSER_SLASHINGS",
             "MAX_SEED_LOOKAHEAD",
-            "MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE",
-            "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE",
             "MAX_TRANSACTIONS_PER_PAYLOAD",
             "MAX_VALIDATORS_PER_COMMITTEE",
             "MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD",
@@ -494,7 +494,6 @@ mod tests {
             .filter(|key| !data.contains_key(**key))
             .collect();
         assert!(missing.is_empty(), "missing spec keys: {missing:?}");
-        assert_eq!(data["MAX_ATTESTER_SLASHING_SIZE"], "2097616");
         assert_eq!(data["CONFIRMATION_BYZANTINE_THRESHOLD"], "25");
     }
 
@@ -668,7 +667,7 @@ mod tests {
     }
 
     /// Heze's preset keys (`presets/*/heze.yaml`) and the constants
-    /// consensus-specs `v1.7.0-beta.6` defines for it and for the PTC vote
+    /// consensus-specs `v1.7.3` defines for it and for the PTC vote
     /// thresholds, as the specification spells them. Both presets give each
     /// the same value, so a minimal build (`preset-minimal`) reports the same
     /// strings.
@@ -735,12 +734,23 @@ mod tests {
         assert_eq!(decoded, config);
     }
 
-    /// The fixture's `Config::mainnet()` schedules no gas limit, which is
-    /// reported as an empty list rather than left out.
+    /// The fixture's `Config::mainnet()` schedules 200M at gloas.
     #[tokio::test]
-    async fn the_spec_reports_an_empty_gas_limit_schedule() {
+    async fn the_spec_reports_the_stored_gas_limit_schedule() {
         let json = get_spec_json().await;
-        assert_eq!(json["data"]["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
+        assert_eq!(
+            json["data"]["GAS_LIMIT_SCHEDULE"],
+            serde_json::json!([{"EPOCH": "505600", "GAS_LIMIT": "200000000"}])
+        );
+    }
+
+    /// A network that schedules no gas limit reports an empty list rather
+    /// than leaving the key out.
+    #[test]
+    fn the_spec_reports_an_empty_gas_limit_schedule() {
+        let mut config = Config::mainnet();
+        config.gas_limit_schedule = Default::default();
+        assert_eq!(spec(&config)["GAS_LIMIT_SCHEDULE"], serde_json::json!([]));
     }
 
     /// The shape validator clients read: quoted values, ascending by epoch,
@@ -832,6 +842,44 @@ mod tests {
         );
     }
 
+    /// Izar is one entry, `{heze, IZAR_FORK_VERSION}`, as a PQ state's `Fork`
+    /// says, with no entry under `PQ_FORK_VERSION`; the spec reports the fork
+    /// under Izar's keys alone.
+    #[test]
+    fn a_scheduled_pq_is_one_entry_under_izars_version() {
+        let heze = [0x90, 0x00, 0x00, 0x38];
+        let izar = [0xa0, 0x00, 0x00, 0x38];
+        let pq = [0xef, 0x00, 0x00, 0x38];
+        let mut config = Config::mainnet();
+        config.gloas_fork_epoch = 0;
+        let mut config = config
+            .with_fork_epoch(ForkName::Heze, 1)
+            .with_fork_version(ForkName::Heze, heze)
+            .with_fork_epoch(ForkName::Pq, 5)
+            .with_fork_version(ForkName::Pq, izar);
+        config.pq_fork_version = ethlambda_types::beacon::config::PqForkVersion(pq);
+
+        let schedule = fork_schedule(&config);
+        let [.., before, upgrade] = &schedule[..] else {
+            panic!("at least two entries")
+        };
+        assert_eq!(before["epoch"], "1");
+        assert_eq!(before["current_version"], "0x90000038");
+        assert_eq!(upgrade["epoch"], "5");
+        assert_eq!(upgrade["previous_version"], "0x90000038");
+        assert_eq!(upgrade["current_version"], "0xa0000038");
+        for entry in &schedule {
+            assert_ne!(entry["current_version"], "0xef000038");
+            assert_ne!(entry["previous_version"], "0xef000038");
+        }
+
+        let data = spec(&config);
+        assert_eq!(data["IZAR_FORK_VERSION"], "0xa0000038");
+        assert_eq!(data["IZAR_FORK_EPOCH"], "5");
+        assert!(!data.contains_key("PQ_FORK_VERSION"));
+        assert!(!data.contains_key("PQ_FORK_EPOCH"));
+    }
+
     #[test]
     fn a_scheduled_heze_closes_the_schedule() {
         let mut config = Config::mainnet();
@@ -879,6 +927,10 @@ mod tests {
             extra.len(),
             "an extra entry is listed twice"
         );
-        assert_eq!(spec(&config).len(), config_keys.len() + extra.len());
+        let reported = config_keys.len() - UNREPORTED_CONFIG_KEYS.len();
+        assert_eq!(spec(&config).len(), reported + extra.len());
+        for key in UNREPORTED_CONFIG_KEYS {
+            assert!(config_keys.contains_key(key), "{key} is no Config key");
+        }
     }
 }

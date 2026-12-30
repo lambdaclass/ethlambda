@@ -19,10 +19,42 @@
 //! None of it reaches the chain actor: sync committee votes have no
 //! fork-choice effect.
 //!
+//! The first-valid rules (`altair/p2p-interface.md`) are judged against the
+//! seen caches the pool holds, which gossip admits through as well: a message
+//! or contribution admitted once, by either path, is ignored when it comes
+//! again, by either. A submitted contribution refused only because one
+//! admitted already holds all of its bits is answered as a success that
+//! publishes nothing, though (see [`post_contribution_and_proofs`]). A request
+//! goes through three steps:
+//!
+//! 1. Every rule but the seen caches' runs, off the pool's lock, with the
+//!    request's signatures verified together.
+//! 2. Under one hold of the lock and in request order, each item's seen verdict
+//!    is read, then its own verdict applies, and an item that passed is
+//!    admitted: its keys are seen, and it is pooled
+//!    ([`SyncCommitteePool::admit_submitted_message`]). So an item refused for
+//!    its signature never blocks a later valid one, and one that passed makes a
+//!    later copy seen, in the same request or in another one running beside it.
+//!    This node's own votes are in its pool from here on, whatever becomes of
+//!    their publish: a node no peer is connected to still packs them in its
+//!    blocks and serves them to its aggregators.
+//! 3. With the lock released, every admitted item is published. The network
+//!    actor settles each publish in the pool by gossipsub's answer, before it
+//!    answers here, so this only reports the answer. An item no peer was handed
+//!    is reported as failed and is owed a publish: the same item submitted
+//!    again is published again, and not pooled again. So is one gossipsub
+//!    refused as a duplicate of a peer's copy, unless that copy is known to
+//!    have been relayed from here: it may be still, and it may never be. A
+//!    message's subnets are each settled apart.
+//!
+//! The steps run on a task of their own, so a client that hangs up leaves them
+//! to run to their end.
+//!
 //! PQ has no sync committees (EIP-8390): from a PQ head the message and
 //! contribution endpoints answer `400`, with nothing pooled or published.
 
 use std::collections::BTreeMap;
+use std::sync::MutexGuard;
 
 use axum::{
     Extension, Router,
@@ -33,17 +65,22 @@ use axum::{
     routing::{get, post},
 };
 use ethlambda_blockchain::{EventBus, SyncStatusController, metrics::SyncStatus};
-use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
+use ethlambda_network_api::{
+    ActorError, GossipEvent, GossipEventKind, PublishOutcome, RpcToP2PRef,
+};
 use ethlambda_state_transition::beacon::{
     gossip::{
         IgnoreReason, Outcome, signatures,
         sync_committee::{
-            SeenSyncContributions, check_contribution, check_contribution_unverified,
-            check_submitted_message, check_submitted_message_unverified, contribution_cheap_checks,
+            check_contribution, check_contribution_unverified, check_submitted_message,
+            check_submitted_message_unverified, contribution_stateless_checks,
         },
     },
-    helpers::altair::compute_sync_committee_period,
-    sync_committee_pool::SharedSyncCommitteePool,
+    helpers::{
+        altair::compute_sync_committee_period,
+        sync_committee::{sync_committee_for_slot, sync_committee_seats},
+    },
+    sync_committee_pool::{SharedSyncCommitteePool, SyncCommitteePool},
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
@@ -58,15 +95,16 @@ use ethlambda_types::beacon::{
     },
     fork::ForkName,
     preset,
-    primitives::{Epoch, Root, Slot},
+    primitives::{Epoch, HASH_SIZE, Root, Slot},
     signing::compute_epoch_at_slot,
 };
+use futures_util::future::join_all;
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::{debug, warn};
 
 use crate::beacon::{
-    ApiError, admission::RpcAdmission, body_response, copy_if_listened, emit_accepted,
-    node::wall_slot, to_json_bytes, validator::head,
+    ApiError, admission::RpcAdmission, body_response, emit_accepted, node::wall_slot,
+    to_json_bytes, validator::head,
 };
 use crate::shared::optimistic::block_is_optimistic;
 
@@ -101,7 +139,7 @@ struct Failure {
 
 /// `200` when nothing failed, else the Beacon API's `IndexedErrorMessage`
 /// naming each failed item by position; the rest were still published.
-fn batch_response(failures: Vec<Failure>, message: &'static str) -> Response {
+fn failures_response(failures: Vec<Failure>, message: &'static str) -> Response {
     if failures.is_empty() {
         return StatusCode::OK.into_response();
     }
@@ -135,19 +173,50 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The failure entry of an item that passed its checks and that no peer was
+/// handed, for `reason`.
+fn not_published(reason: impl std::fmt::Display) -> String {
+    format!("not published: {reason}")
+}
+
+/// The failure entry of an item whose publish had no answer in time, for
+/// `reason`: the network actor may still run it, and peers may yet get it.
+fn unconfirmed(reason: impl std::fmt::Display) -> String {
+    format!("publish not confirmed: {reason}")
+}
+
+/// Run a submission to its end on a task of its own, and answer with it. The
+/// request's own future is dropped when its client hangs up, which must not
+/// keep an item that was admitted from being published.
+async fn run_to_the_end(
+    submission: impl Future<Output = Result<Vec<Failure>, ApiError>> + Send + 'static,
+) -> Result<Vec<Failure>, ApiError> {
+    tokio::spawn(submission).await.unwrap_or_else(|err| {
+        warn!(%err, "A sync committee submission stopped before its end");
+        Err(ApiError::Internal("the submission was not completed"))
+    })
+}
+
+/// The pool, locked.
+fn locked(pool: &SharedSyncCommitteePool) -> MutexGuard<'_, SyncCommitteePool> {
+    pool.lock().expect("sync committee pool lock poisoned")
+}
+
 /// `POST /eth/v1/beacon/pool/sync_committees`.
 ///
 /// Every message is checked against the head state (the clock, the validator's
-/// seats in the committee its slot names, its signature), pooled, then
-/// published on each subnet its validator sits on. Not gated on syncing, like
-/// the attestation submission: a node that is behind simply refuses what it
-/// cannot check.
+/// seats in the committee its slot names, its signature) and the pool's seen
+/// cache, then pooled, and published on each subnet its validator sits on. Not
+/// gated on syncing, like the attestation submission: a node that is behind
+/// simply refuses what it cannot check.
 ///
 /// The checks run on the blocking pool under the API's submission gate
 /// (`RpcAdmission::submission_jobs`, a `503` when it and its queue are full),
-/// with every signature of the batch verified together
-/// (`gossip::signatures::settle`), and the accepted messages pooled under one
-/// lock of the pool. Each failure is the one a message checked alone gets.
+/// with the request's signatures verified together
+/// (`gossip::signatures::settle`); then each message is admitted on its subnets
+/// in order under one hold of the pool's lock ([`admit_messages`]), and the
+/// messages published ([`publish_messages`]). A message fails with the reason
+/// of the lowest of its subnets that failed, whatever became of the others.
 async fn post_pool_sync_committees(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
@@ -162,67 +231,63 @@ async fn post_pool_sync_committees(
     let Ok(messages) = serde_json::from_slice::<Vec<SyncCommitteeMessage>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    let batch = RpcAdmission::of(admission)
-        .submission_jobs
-        .run_blocking(move || -> Result<Vec<Failure>, ApiError> {
-            let (_head_root, state) = head(&store)?;
-            refuse_at_pq(&state)?;
-            let config = store.config();
-            let verdicts = check_messages(&state, &config, &messages, now_ms());
-            let mut failures = Vec::new();
-            let mut accepted = Vec::new();
-            for (index, (message, verdict)) in messages.into_iter().zip(verdicts).enumerate() {
-                let (slot, validator) = (message.slot, message.validator_index);
-                match verdict {
-                    Ok(seats) => accepted.push((index, message, seats)),
-                    Err(outcome) => {
-                        let reason = describe(&outcome);
-                        warn!(%slot, validator, %reason, "Refused a submitted sync committee message");
-                        failures.push(Failure {
-                            index,
-                            message: reason,
-                        });
-                    }
-                }
-            }
-            {
-                let mut pool = pool.lock().expect("sync committee pool lock poisoned");
-                for (_, message, seats) in &accepted {
-                    pool.insert_message(message, seats);
-                }
-            }
-            for (index, message, seats) in accepted {
-                let (slot, validator) = (message.slot, message.validator_index);
-                // Every distinct subnet the validator sits on, ascending.
-                let mut subnets: Vec<u64> = seats.iter().map(|&(subnet, _)| subnet).collect();
-                subnets.sort_unstable();
-                subnets.dedup();
-                match p2p.publish_sync_committee_message(subnets, message) {
-                    Ok(()) => {
-                        debug!(%slot, validator, "Accepted sync committee message for gossip")
-                    }
-                    Err(_) => failures.push(Failure {
-                        index,
-                        message: "the network actor is not running".to_owned(),
-                    }),
-                }
-            }
-            // In request order, as one message at a time would list them.
-            failures.sort_by_key(|failure| failure.index);
-            Ok(failures)
-        })
-        .await;
-    match batch {
-        Ok(Ok(failures)) => batch_response(
+    let admission = RpcAdmission::of(admission);
+    let submission = async move {
+        let admitting = pool.clone();
+        let admitted = admission
+            .submission_jobs
+            .run_blocking(move || -> Result<Vec<AdmittedMessage>, ApiError> {
+                let (_head_root, state) = head(&store)?;
+                refuse_at_pq(&state)?;
+                let checked = check_messages(&state, &store.config(), &messages, now_ms());
+                Ok(admit_messages(&mut locked(&admitting), messages, checked))
+            })
+            .await??;
+        Ok(publish_messages(&pool, &p2p, admitted).await)
+    };
+    match run_to_the_end(submission).await {
+        Ok(failures) => failures_response(
             failures,
-            "some sync committee messages failed validation and were not published",
+            "some sync committee messages were not published on every subnet of their validator",
         ),
-        Ok(Err(err)) | Err(err) => err.into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
 /// A message's `(subcommittee, position)` seats in its slot's committee.
 type Seats = Vec<(u64, usize)>;
+
+/// A message's checks, every rule but the seen cache's.
+struct CheckedMessage {
+    /// The subnets its validator sits on at its slot, ascending: what the seen
+    /// cache is keyed by. `None` when no seat could be found for it (an
+    /// unknown validator, a non-member, a period the head state cannot
+    /// answer for), which its verdict then names.
+    subnets: Option<Vec<u64>>,
+    verdict: Result<Seats, Outcome>,
+}
+
+/// Every distinct subnet of `seats`, ascending.
+fn subnets_of_seats(seats: &[(u64, usize)]) -> Vec<u64> {
+    let mut subnets: Vec<u64> = seats.iter().map(|&(subnet, _)| subnet).collect();
+    subnets.sort_unstable();
+    subnets.dedup();
+    subnets
+}
+
+/// The subnets `message`'s validator sits on at its slot, read apart from its
+/// verdict: a message whose signature fails still names them, and the seen
+/// cache is read before the signature counts.
+///
+/// `None` too for the last slot a `u64` holds: the committee that signs at a
+/// slot is the one of the slot after it, and there is none.
+fn claimed_subnets(state: &BeaconState, message: &SyncCommitteeMessage) -> Option<Vec<u64>> {
+    message.slot.checked_add(1)?;
+    let validator = state.validator(message.validator_index).ok()?;
+    let committee = sync_committee_for_slot(state, message.slot).ok()?;
+    let seats = sync_committee_seats(committee, &validator.pubkey);
+    (!seats.is_empty()).then(|| subnets_of_seats(&seats))
+}
 
 /// Every message's checks against `state` ([`check_submitted_message`]), in
 /// order, with every signature of the batch verified together
@@ -234,7 +299,7 @@ fn check_messages(
     config: &Config,
     messages: &[SyncCommitteeMessage],
     now_ms: u64,
-) -> Vec<Result<Seats, Outcome>> {
+) -> Vec<CheckedMessage> {
     let mut verdicts: Vec<Option<Result<Seats, Outcome>>> = messages.iter().map(|_| None).collect();
     let mut unverified = Vec::new();
     let mut positions = Vec::new();
@@ -252,10 +317,178 @@ fn check_messages(
     for (position, verdict) in positions.into_iter().zip(signatures::settle(unverified)) {
         verdicts[position] = Some(verdict);
     }
-    verdicts
-        .into_iter()
-        .map(|verdict| verdict.unwrap_or(Err(Outcome::Ignore(IgnoreReason::Internal))))
+    messages
+        .iter()
+        .zip(verdicts)
+        .map(|(message, verdict)| {
+            let verdict = verdict.unwrap_or(Err(Outcome::Ignore(IgnoreReason::Internal)));
+            let subnets = match &verdict {
+                Ok(seats) => Some(subnets_of_seats(seats)),
+                Err(_) => claimed_subnets(state, message),
+            };
+            CheckedMessage { subnets, verdict }
+        })
         .collect()
+}
+
+/// A message judged on each of its subnets, and admitted on those it passed.
+struct AdmittedMessage {
+    message: SyncCommitteeMessage,
+    /// Each subnet its validator sits on, ascending: the publish that is to
+    /// put it out there where it was admitted, else why it was not.
+    subnets: Vec<(u64, Result<u64, Outcome>)>,
+    /// Its verdict, when no seat could be found for it and so no subnet.
+    unseated: Option<Outcome>,
+}
+
+/// Judge `messages` on each of their subnets in request order, and admit each
+/// where it passes, the pool's lock held throughout
+/// ([`SyncCommitteePool::admit_submitted_message`]).
+///
+/// For each subnet, in the order the gossip rule reads its seen cache (before
+/// the clock and the signature): `Ignore(AlreadySeen)` when a message from the
+/// same validator for the slot was admitted there, whatever root it signs,
+/// unless it is this very message and no peer has it yet; then the message's
+/// own verdict. Each subnet is judged as the gossip message it is, so one
+/// already seen does not keep the message off the others.
+fn admit_messages(
+    pool: &mut SyncCommitteePool,
+    messages: Vec<SyncCommitteeMessage>,
+    checked: Vec<CheckedMessage>,
+) -> Vec<AdmittedMessage> {
+    let admit = |(message, checked): (SyncCommitteeMessage, CheckedMessage)| {
+        let (seats, verdict) = match checked.verdict {
+            Ok(seats) => (seats, Ok(())),
+            Err(outcome) => (Seats::new(), Err(outcome)),
+        };
+        let unseated = checked.subnets.is_none().then(|| verdict.err()).flatten();
+        let subnets = checked.subnets.into_iter().flatten();
+        let subnets = subnets
+            .map(|subnet| {
+                let admitted = pool.admit_submitted_message(&message, subnet, &seats, verdict);
+                (subnet, admitted)
+            })
+            .collect();
+        AdmittedMessage {
+            message,
+            subnets,
+            unseated,
+        }
+    };
+    messages.into_iter().zip(checked).map(admit).collect()
+}
+
+/// Publish every message on the subnets it was admitted on, and report what
+/// became of it on each.
+///
+/// Every publish is handed to the network actor, in request order, before any
+/// answer is waited for, and the answers are waited for together, so an actor
+/// that stopped answering costs the request one timeout and not one per
+/// message. The actor has settled each publish in the pool when its answer
+/// arrives, so none is settled here but one it did not run; see
+/// [`may_still_run`].
+async fn publish_messages(
+    pool: &SharedSyncCommitteePool,
+    p2p: &RpcToP2PRef,
+    admitted: Vec<AdmittedMessage>,
+) -> Vec<Failure> {
+    let reported = join_all(admitted.into_iter().map(|item| {
+        let fresh: Vec<u64> = item
+            .subnets
+            .iter()
+            .filter(|(_, admitted)| admitted.is_ok())
+            .map(|&(subnet, _)| subnet)
+            .collect();
+        let publish = (!fresh.is_empty())
+            .then(|| p2p.publish_sync_committee_message_reporting(fresh, item.message.clone()));
+        async move {
+            let answer = match publish {
+                Some(publish) => publish.await,
+                None => Ok(Vec::new()),
+            };
+            report_message(pool, item, answer)
+        }
+    }))
+    .await;
+    failures_of_items(reported)
+}
+
+/// The failures among what each item of a request came to, by position.
+fn failures_of_items(items: Vec<Option<String>>) -> Vec<Failure> {
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, failed)| failed.map(|message| Failure { index, message }))
+        .collect()
+}
+
+/// Whether the network actor may still run the publish `answer` is for, this
+/// request having stopped waiting for it: the actor then settles it in the
+/// pool when it does, and nothing else may. Any other answer may be settled
+/// here, which does nothing for a publish the actor settled, as it settles
+/// every one it runs before it answers. What is left is one it did not run,
+/// being stopped, and one an implementation with no gossipsub answered for, as
+/// a test's recorder does.
+fn may_still_run<T>(answer: &Result<T, ActorError>) -> bool {
+    matches!(answer, Err(ActorError::RequestTimeout))
+}
+
+/// Why a message failed, if it did, given the network actor's `answer` to its
+/// publish: the reason of its lowest subnet that failed, for its seen key, its
+/// own verdict or its publish alike.
+fn report_message(
+    pool: &SharedSyncCommitteePool,
+    item: AdmittedMessage,
+    answer: Result<Vec<(u64, PublishOutcome)>, ActorError>,
+) -> Option<String> {
+    let AdmittedMessage {
+        message,
+        subnets,
+        unseated,
+    } = item;
+    let (slot, validator) = (message.slot, message.validator_index);
+    let mut failure = unseated.map(|outcome| describe(&outcome));
+    let mut published = Vec::new();
+    for (subnet, admitted) in subnets {
+        let failed = match admitted {
+            Err(outcome) => Some(describe(&outcome)),
+            Ok(attempt) => {
+                let outcome = match &answer {
+                    Ok(outcomes) => outcomes
+                        .iter()
+                        .find(|(answered, _)| *answered == subnet)
+                        .map_or_else(
+                            || PublishOutcome::Failed("the network actor left it out".to_owned()),
+                            |(_, outcome)| outcome.clone(),
+                        ),
+                    Err(err) => PublishOutcome::Failed(err.to_string()),
+                };
+                let running = may_still_run(&answer);
+                if !running {
+                    let broadcast = !outcome.failed();
+                    locked(pool).finish_message_attempt(&message, subnet, attempt, broadcast);
+                }
+                match outcome {
+                    PublishOutcome::Published | PublishOutcome::Duplicate => {
+                        published.push(subnet);
+                        None
+                    }
+                    PublishOutcome::Failed(reason) if running => Some(unconfirmed(reason)),
+                    PublishOutcome::Failed(reason) => Some(not_published(reason)),
+                }
+            }
+        };
+        failure = failure.or(failed);
+    }
+    if let Some(reason) = &failure {
+        warn!(
+            %slot, validator, %reason, ?published,
+            "A submitted sync committee message was not published on every subnet"
+        );
+    } else {
+        debug!(%slot, validator, ?published, "Published a submitted sync committee message");
+    }
+    failure
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,10 +526,10 @@ async fn get_sync_committee_contribution(
     query: Result<Query<ContributionQuery>, QueryRejection>,
 ) -> Response {
     let Ok(Query(query)) = query else {
-        return ApiError::BadRequest(
+        return ApiError::BadRequestDetail(format!(
             "slot, subcommittee_index and beacon_block_root are required: unsigned integers \
-             and a 32-byte hex root",
-        )
+             and a {HASH_SIZE}-byte hex root"
+        ))
         .into_response();
     };
     if query.subcommittee_index >= SYNC_COMMITTEE_SUBNET_COUNT as u64 {
@@ -341,20 +574,50 @@ async fn get_sync_committee_contribution(
 
 /// `POST /eth/v1/validator/contribution_and_proofs`: signed contributions,
 /// validated with the `sync_committee_contribution_and_proof` gossip rules
-/// (`gossip::sync_committee`), pooled for block production, then gossiped.
-/// Each one the network actor took is reported on the
-/// `contribution_and_proof` event, as a gossip accept is; it is copied for
-/// the event only while something listens to that topic.
+/// (`gossip::sync_committee`), then gossiped and pooled for block production.
+/// Each one the answer reports as published is reported on the
+/// `contribution_and_proof` event too ([`publish_contributions`]).
 ///
-/// Each is checked against a fresh seen cache rather than P2P's, which holds
-/// what peers sent: a node never receives its own messages, so it would say
-/// nothing about these, and the validator client already signs one
-/// contribution per aggregator and subnet.
+/// The seen rules are judged against the pool's seen caches, which gossip
+/// admits through too, so one admitted here is not admitted again on gossip.
+/// One admitted here is pooled whatever becomes of its publish, and while no
+/// peer has it, it may be submitted again to be published again.
+///
+/// # A covered contribution is a success
+///
+/// A contribution that passes every check of its own, but whose bits one
+/// already admitted holds (by gossip or by this API, in this request or an
+/// earlier one), is answered as a success that publishes nothing, as
+/// Lighthouse answers it. Gossip would ignore it, and every bit it carries is
+/// already held, which is what its validator client asked for. That is the
+/// ordinary case, not an edge one: every aggregator of a subcommittee is
+/// handed much the same contribution, a peer's copy often reaches this node
+/// before its own client's does, and a client that signs one contribution
+/// for each of its aggregators on a subnet sends equal ones in one request
+/// (Lighthouse's does). Refused, each would be a `400` the client reads as a
+/// missed duty.
+///
+/// The cover has to be one the network has (gossip admitted it, or a peer
+/// took a submission of it), or one admitted earlier in the same request,
+/// whose own failure, if any, is in the same answer and makes it a `400`
+/// all the same. A contribution covered only by other requests' submissions
+/// that no peer has yet, still being published or owed a publish, is still
+/// refused as `covered_bits`: those may never reach a peer, and a success
+/// would keep its client from trying another node. That includes a copy of
+/// one being published (an immediate retry after a timeout); once that
+/// publish is settled as unsent, a retry publishes it again.
+///
+/// It stays a refusal when the contribution fails any other check, so a
+/// forgery is never a success. One whose aggregator was admitted for the slot
+/// and subcommittee, with bits no admitted one covers, is still refused as
+/// `already_seen`.
 ///
 /// The checks run on the blocking pool under the API's submission gate, with
-/// every signature of the batch (three per contribution) verified together
-/// and the accepted contributions pooled under one lock of the pool. Each
-/// failure is the one a contribution checked alone gets.
+/// every signature of the request (three per contribution) verified together;
+/// then its items are admitted in order under one hold of the pool's lock
+/// ([`admit_contributions`]) and published ([`publish_contributions`]). Each
+/// failure is the one the contribution gets when submitted alone, right after
+/// the items before it.
 async fn post_contribution_and_proofs(
     State(store): State<Store>,
     Extension(p2p): Extension<RpcToP2PRef>,
@@ -370,90 +633,185 @@ async fn post_contribution_and_proofs(
     let Ok(contributions) = serde_json::from_slice::<Vec<SignedContributionAndProof>>(&body) else {
         return ApiError::BadRequest("invalid request body").into_response();
     };
-    let batch = RpcAdmission::of(admission)
-        .submission_jobs
-        .run_blocking(move || -> Result<Vec<Failure>, ApiError> {
-            let (_head_root, state) = head(&store)?;
-            refuse_at_pq(&state)?;
-            let config = store.config();
-            let verdicts = check_contributions(&store, &state, &config, &contributions, now_ms());
-            let mut failures = Vec::new();
-            let mut accepted = Vec::new();
-            for (index, (signed, outcome)) in contributions.into_iter().zip(verdicts).enumerate() {
-                if outcome != Outcome::Accept {
-                    let slot = signed.message.contribution.slot;
-                    let aggregator = signed.message.aggregator_index;
-                    let reason = describe(&outcome);
-                    warn!(%slot, aggregator, %reason, "Refused a submitted sync contribution");
-                    failures.push(Failure {
-                        index,
-                        message: reason,
-                    });
-                    continue;
-                }
-                accepted.push((index, signed));
-            }
-            {
-                let mut pool = pool.lock().expect("sync committee pool lock poisoned");
-                for (_, signed) in &accepted {
-                    pool.insert_contribution(signed.message.contribution.clone());
-                }
-            }
-            let events = events.as_deref();
-            for (index, signed) in accepted {
-                let slot = signed.message.contribution.slot;
-                let aggregator = signed.message.aggregator_index;
-                let for_event =
-                    copy_if_listened(events, GossipEventKind::ContributionAndProof, &signed);
-                match p2p.publish_sync_committee_contribution(signed) {
-                    Ok(()) => {
-                        if let Some(signed) = for_event {
-                            emit_accepted(events, GossipEventKind::ContributionAndProof, || {
-                                GossipEvent::ContributionAndProof(Box::new(signed))
-                            });
-                        }
-                        debug!(%slot, aggregator, "Accepted sync contribution for gossip");
-                    }
-                    Err(_) => failures.push(Failure {
-                        index,
-                        message: "the network actor is not running".to_owned(),
-                    }),
-                }
-            }
-            // In request order, as one contribution at a time would list them.
-            failures.sort_by_key(|failure| failure.index);
-            Ok(failures)
-        })
-        .await;
-    match batch {
-        Ok(Ok(failures)) => batch_response(
+    let admission = RpcAdmission::of(admission);
+    let events = events.map(|Extension(events)| events);
+    let submission = async move {
+        let admitting = pool.clone();
+        let admitted = admission
+            .submission_jobs
+            .run_blocking(move || admit_contributions(&store, &admitting, contributions, now_ms()))
+            .await??;
+        Ok(publish_contributions(&pool, &p2p, events.as_ref(), admitted).await)
+    };
+    match run_to_the_end(submission).await {
+        Ok(failures) => failures_response(
             failures,
-            "some sync contributions failed validation and were not published",
+            "some sync contributions failed validation or could not be published",
         ),
-        Ok(Err(err)) | Err(err) => err.into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
-/// Every contribution's checks ([`contribution_cheap_checks`], then
-/// [`check_contribution`] against `state`), in order, with every signature
-/// of the batch verified together (`signatures::settle`). One whose checks
-/// fail with its signatures unverified is checked again with each signature
-/// verified where its rule stands, so each verdict is the one a contribution
-/// checked alone gets.
-fn check_contributions(
+/// What became of a contribution that was not refused.
+enum Admitted {
+    /// Admitted: the number of the publish that is to put it out.
+    Publish(u64),
+    /// Valid, and covered: a contribution admitted for the same slot, root and
+    /// subcommittee holds every one of its bits, and is known to the network
+    /// or admitted earlier in the same request
+    /// ([`SyncCommitteePool::covered_by_broadcast`]). A success that publishes
+    /// nothing (see [`post_contribution_and_proofs`]).
+    Covered,
+}
+
+/// A contribution judged: what it came to when it was not refused.
+type AdmittedContribution = (SignedContributionAndProof, Result<Admitted, Outcome>);
+
+/// Judge `contributions` with the clock at `now_ms` ([`check_contributions`]),
+/// then admit those that pass, in request order, the pool's lock held from
+/// the first to the last ([`SyncCommitteePool::admit_submitted_contribution`]).
+///
+/// For each, in the order the gossip rule reads its seen caches (before the
+/// clock and the signatures): `Ignore(CoveredBits)` when one contribution for
+/// the same slot, root and subcommittee, whoever admitted it and whether or
+/// not a peer has it, holds every one of its bits, then `Ignore(AlreadySeen)`
+/// when its aggregator's was for the slot and subcommittee. The very
+/// contribution an earlier request admitted and no peer has yet is neither:
+/// it is published again. Then its own verdict applies.
+///
+/// One refused for covered bits alone, its own verdict an accept, is
+/// [`Admitted::Covered`] when a contribution the network has covers it, or
+/// one admitted earlier in this request, whose own failure, if any, is in
+/// the same answer. Covered only by other requests' submissions no peer has
+/// yet, being published or owed a publish, the refusal stands: they may never
+/// reach a peer, and a success would keep the client from another node.
+fn admit_contributions(
     store: &Store,
+    pool: &SharedSyncCommitteePool,
+    contributions: Vec<SignedContributionAndProof>,
+    now_ms: u64,
+) -> Result<Vec<AdmittedContribution>, ApiError> {
+    let (_head_root, state) = head(store)?;
+    refuse_at_pq(&state)?;
+    let verdicts = check_contributions(&state, &store.config(), &contributions, now_ms);
+    let mut pool = locked(pool);
+    let mut admitted_here = Vec::new();
+    let admitted = contributions
+        .into_iter()
+        .zip(verdicts)
+        .map(|(signed, outcome)| {
+            let verdict = match outcome {
+                Outcome::Accept => Ok(()),
+                refused => Err(refused),
+            };
+            let valid = verdict.is_ok();
+            let admitted = match pool.admit_submitted_contribution(&signed, verdict) {
+                Ok(attempt) => {
+                    admitted_here.push(signed.clone());
+                    Ok(Admitted::Publish(attempt))
+                }
+                Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+                    if valid && pool.covered_by_broadcast(&signed, &admitted_here) =>
+                {
+                    Ok(Admitted::Covered)
+                }
+                Err(refused) => Err(refused),
+            };
+            (signed, admitted)
+        })
+        .collect();
+    Ok(admitted)
+}
+
+/// Publish every admitted contribution and report what became of it, as
+/// [`publish_messages`] does with messages.
+///
+/// Each one the answer does not list as failed is reported on the
+/// `contribution_and_proof` event of `events`, as a gossip accept is, when
+/// something listens to that topic, except one [`Admitted::Covered`], whose
+/// covering contribution was reported when it was admitted, if it was. No
+/// other is: not one refused, nor one whose publish failed or had no answer
+/// in time, though it stays pooled. A duplicate is published only when
+/// gossipsub relayed a peer's copy in its place, and gossip reports neither a
+/// copy it relays for a submission nor one whose key a submission took, so a
+/// contribution is reported at most once, whichever path admitted it. One
+/// listed as failed that the network gets all the same, from a publish
+/// answered too late or a copy relayed after the answer, is never reported.
+async fn publish_contributions(
+    pool: &SharedSyncCommitteePool,
+    p2p: &RpcToP2PRef,
+    events: Option<&EventBus>,
+    admitted: Vec<AdmittedContribution>,
+) -> Vec<Failure> {
+    let reported = join_all(admitted.into_iter().map(|(signed, admitted)| {
+        let publish = admitted.map(|admitted| match admitted {
+            Admitted::Publish(attempt) => {
+                let publish = p2p.publish_sync_committee_contribution_reporting(signed.clone());
+                Some((attempt, publish))
+            }
+            Admitted::Covered => None,
+        });
+        async move {
+            let slot = signed.message.contribution.slot;
+            let aggregator = signed.message.aggregator_index;
+            let reason = match publish {
+                Err(outcome) => describe(&outcome),
+                Ok(None) => {
+                    debug!(
+                        %slot, aggregator,
+                        "A submitted sync contribution's bits are all held already; not publishing it"
+                    );
+                    return None;
+                }
+                Ok(Some((attempt, publish))) => {
+                    let answer = publish.await;
+                    let outcome = match &answer {
+                        Ok(outcome) => outcome.clone(),
+                        Err(err) => PublishOutcome::Failed(err.to_string()),
+                    };
+                    let running = may_still_run(&answer);
+                    if !running {
+                        let broadcast = !outcome.failed();
+                        locked(pool).finish_contribution_attempt(&signed, attempt, broadcast);
+                    }
+                    match outcome {
+                        PublishOutcome::Published | PublishOutcome::Duplicate => {
+                            debug!(%slot, aggregator, "Published a submitted sync contribution");
+                            emit_accepted(events, GossipEventKind::ContributionAndProof, || {
+                                GossipEvent::ContributionAndProof(Box::new(signed))
+                            });
+                            return None;
+                        }
+                        PublishOutcome::Failed(reason) if running => unconfirmed(reason),
+                        PublishOutcome::Failed(reason) => not_published(reason),
+                    }
+                }
+            };
+            warn!(%slot, aggregator, %reason, "Refused a submitted sync contribution");
+            Some(reason)
+        }
+    }))
+    .await;
+    failures_of_items(reported)
+}
+
+/// Every contribution's checks but the seen caches'
+/// ([`contribution_stateless_checks`], then [`check_contribution`] against
+/// `state`), in order, with every signature of the request verified together
+/// (`signatures::settle`). One whose checks fail with its signatures
+/// unverified is checked again with each signature verified where its rule
+/// stands, so each verdict is the one a contribution checked alone gets.
+fn check_contributions(
     state: &BeaconState,
     config: &Config,
     contributions: &[SignedContributionAndProof],
     now_ms: u64,
 ) -> Vec<Outcome> {
-    let capacity = std::num::NonZeroUsize::MIN;
     let mut verdicts: Vec<Option<Outcome>> = contributions.iter().map(|_| None).collect();
     let mut unverified = Vec::new();
     let mut positions = Vec::new();
     for (position, signed) in contributions.iter().enumerate() {
-        let seen = SeenSyncContributions::new(capacity, capacity);
-        if let Err(outcome) = contribution_cheap_checks(&seen, store, signed, now_ms) {
+        if let Err(outcome) = contribution_stateless_checks(config, signed, now_ms) {
             verdicts[position] = Some(outcome);
             continue;
         }
@@ -568,6 +926,7 @@ mod tests {
     use super::*;
     use crate::test_utils::RecordingNetwork;
     use axum::{body::Body, http::Request};
+    use ethlambda_network_api::RpcToP2P as _;
     use ethlambda_state_transition::beacon::{
         bls,
         helpers::{
@@ -578,6 +937,7 @@ mod tests {
             },
             test_state::{secret_key_for, sign_for, with_signing_validators_at},
         },
+        sync_committee_pool::Handoff,
     };
     use ethlambda_types::beacon::{
         config::Config,
@@ -611,6 +971,12 @@ mod tests {
     /// next one validator `(p + 1) % MEMBERS`. Each member therefore holds
     /// several seats, spread over every subnet.
     fn fixture() -> Fixture {
+        fixture_at(None)
+    }
+
+    /// [`fixture`] with its head at the start of `epoch`, for a test that sets
+    /// the clock itself; in the wall clock's epoch without one.
+    fn fixture_at(epoch: Option<Epoch>) -> Fixture {
         let mut state = with_signing_validators_at(ForkName::Fulu, VALIDATORS);
         let committee = |shift: usize| SyncCommittee {
             pubkeys: (0..preset::sync_committee_size())
@@ -629,12 +995,15 @@ mod tests {
         state.apply_pending_mutations();
 
         let config = Config::mainnet();
-        let (probe, _) = crate::test_utils::beacon_store_with_config(state.clone(), config.clone());
-        let wall_epoch = compute_epoch_at_slot(wall_slot(&probe));
+        let epoch = epoch.unwrap_or_else(|| {
+            let (probe, _) =
+                crate::test_utils::beacon_store_with_config(state.clone(), config.clone());
+            compute_epoch_at_slot(wall_slot(&probe))
+        });
         let BeaconState::Fulu(fulu) = &mut state else {
             unreachable!("built as fulu")
         };
-        fulu.slot = compute_start_slot_at_epoch(wall_epoch);
+        fulu.slot = compute_start_slot_at_epoch(epoch);
         let (store, head_root) = crate::test_utils::beacon_store_with_config(state.clone(), config);
         Fixture {
             store,
@@ -659,12 +1028,217 @@ mod tests {
     }
 
     fn app(fixture: &Fixture) -> Router {
-        let network: RpcToP2PRef = fixture.network.clone();
+        app_over(fixture, fixture.network.clone())
+    }
+
+    /// [`app`] publishing through `network` instead of the fixture's.
+    fn app_over(fixture: &Fixture, network: RpcToP2PRef) -> Router {
         routes()
             .with_state(fixture.store.clone())
             .layer(Extension(network))
             .layer(Extension(fixture.pool.clone()))
             .layer(Extension(fixture.sync_status.clone()))
+    }
+
+    /// A [`RecordingNetwork`] whose sync committee publishes end otherwise
+    /// than published. It records what went out, or was a duplicate.
+    #[derive(Default)]
+    struct FlakyNetwork {
+        inner: RecordingNetwork,
+        /// While set, the network actor has stopped.
+        failing: std::sync::atomic::AtomicBool,
+        /// What gossipsub does with a message on these subnets.
+        on_subnets: std::sync::Mutex<BTreeMap<u64, PublishOutcome>>,
+        /// What gossipsub does with a contribution, when not taken.
+        on_contributions: std::sync::Mutex<Option<PublishOutcome>>,
+        /// When set, the next message's answer comes from here instead.
+        held_answer: std::sync::Mutex<Option<HeldAnswer>>,
+        /// How long an answer from there is waited for, as the request to the
+        /// network actor is, when set.
+        wait: std::sync::Mutex<Option<std::time::Duration>>,
+    }
+
+    type HeldAnswer = tokio::sync::oneshot::Receiver<Vec<(u64, PublishOutcome)>>;
+
+    fn no_peers() -> PublishOutcome {
+        PublishOutcome::Failed("NoPeersSubscribedToTopic".to_string())
+    }
+
+    impl FlakyNetwork {
+        fn refuse_if_failing(&self) -> Result<(), spawned_concurrency::error::ActorError> {
+            if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(spawned_concurrency::error::ActorError::ActorStopped);
+            }
+            Ok(())
+        }
+
+        /// What became of a message on each of `subnet_ids`, recording it for
+        /// those it did not fail on.
+        fn answer(
+            &self,
+            subnet_ids: Vec<u64>,
+            message: SyncCommitteeMessage,
+        ) -> Result<Vec<(u64, PublishOutcome)>, spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
+            let on_subnets = self.on_subnets.lock().unwrap().clone();
+            let outcome_on = |subnet: u64| {
+                let outcome = on_subnets.get(&subnet).cloned();
+                (subnet, outcome.unwrap_or(PublishOutcome::Published))
+            };
+            let outcomes: Vec<_> = subnet_ids.into_iter().map(outcome_on).collect();
+            let taken: Vec<u64> = outcomes
+                .iter()
+                .filter(|(_, outcome)| !outcome.failed())
+                .map(|&(subnet, _)| subnet)
+                .collect();
+            if !taken.is_empty() {
+                self.inner.publish_sync_committee_message(taken, message)?;
+            }
+            Ok(outcomes)
+        }
+    }
+
+    impl ethlambda_network_api::RpcToP2P for FlakyNetwork {
+        fn publish_beacon_attestation(
+            &self,
+            subnet_id: u64,
+            attestation: ethlambda_types::beacon::containers::electra::SingleAttestation,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner
+                .publish_beacon_attestation(subnet_id, attestation, publication)
+        }
+
+        fn publish_pq_attestation(
+            &self,
+            subnet_id: u64,
+            attestation: Box<ethlambda_types::beacon::containers::pq::SingleAttestation>,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner
+                .publish_pq_attestation(subnet_id, attestation, publication)
+        }
+
+        fn publish_beacon_aggregate(
+            &self,
+            aggregate: ethlambda_types::beacon::containers::SignedAggregateAndProof,
+            attesting_indices: Vec<ValidatorIndex>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner
+                .publish_beacon_aggregate(aggregate, attesting_indices)
+        }
+
+        fn publish_beacon_operation(
+            &self,
+            operation: ethlambda_types::beacon::operation::BeaconOperation,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner.publish_beacon_operation(operation)
+        }
+
+        fn subscribe_attestation_subnets(
+            &self,
+            subnets: Vec<(u64, u64)>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner.subscribe_attestation_subnets(subnets)
+        }
+
+        fn publish_sync_committee_message(
+            &self,
+            subnet_ids: Vec<u64>,
+            message: SyncCommitteeMessage,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
+            self.inner
+                .publish_sync_committee_message(subnet_ids, message)
+        }
+
+        fn publish_sync_committee_message_reporting(
+            &self,
+            subnet_ids: Vec<u64>,
+            message: SyncCommitteeMessage,
+        ) -> spawned_concurrency::Response<Vec<(u64, PublishOutcome)>> {
+            let answered = self.answer(subnet_ids, message);
+            let wait = *self.wait.lock().unwrap();
+            match (self.held_answer.lock().unwrap().take(), wait) {
+                (Some(held), Some(wait)) => {
+                    spawned_concurrency::Response::from_with_timeout(Ok(held), wait)
+                }
+                (Some(held), None) => spawned_concurrency::Response::from(Ok(held)),
+                (None, _) => spawned_concurrency::Response::ready(answered),
+            }
+        }
+
+        fn publish_sync_committee_contribution(
+            &self,
+            contribution: SignedContributionAndProof,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.refuse_if_failing()?;
+            self.inner.publish_sync_committee_contribution(contribution)
+        }
+
+        fn publish_sync_committee_contribution_reporting(
+            &self,
+            contribution: SignedContributionAndProof,
+        ) -> spawned_concurrency::Response<PublishOutcome> {
+            let outcome = self.on_contributions.lock().unwrap().clone();
+            let outcome = outcome.unwrap_or(PublishOutcome::Published);
+            let recorded = if outcome.failed() {
+                self.refuse_if_failing()
+            } else {
+                self.publish_sync_committee_contribution(contribution)
+            };
+            spawned_concurrency::Response::ready(recorded.map(|()| outcome))
+        }
+
+        fn subscribe_sync_committee_subnets(
+            &self,
+            subnets: Vec<(u64, u64)>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner.subscribe_sync_committee_subnets(subnets)
+        }
+
+        fn publish_beacon_block(
+            &self,
+            block: ethlambda_types::beacon::containers::SignedBeaconBlock,
+            sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner
+                .publish_beacon_block(block, sidecars, publication)
+        }
+
+        fn publish_execution_payload_envelope(
+            &self,
+            envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
+            sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner
+                .publish_execution_payload_envelope(envelope, sidecars, publication)
+        }
+
+        fn publish_execution_payload_bid(
+            &self,
+            bid: ethlambda_types::beacon::containers::SignedExecutionPayloadBid,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner.publish_execution_payload_bid(bid)
+        }
+
+        fn publish_proposer_preferences(
+            &self,
+            preferences: ethlambda_types::beacon::containers::SignedProposerPreferences,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner.publish_proposer_preferences(preferences)
+        }
+
+        fn publish_payload_attestation_message(
+            &self,
+            message: ethlambda_types::beacon::containers::PayloadAttestationMessage,
+            publication: Option<ethlambda_telemetry::pq_events::publication::Handoff>,
+        ) -> Result<(), spawned_concurrency::error::ActorError> {
+            self.inner
+                .publish_payload_attestation_message(message, publication)
+        }
     }
 
     async fn send(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
@@ -691,6 +1265,19 @@ mod tests {
         send(app(fixture), request).await
     }
 
+    /// [`submit`], publishing through `network`.
+    async fn submit_over(
+        fixture: &Fixture,
+        network: &Arc<FlakyNetwork>,
+        messages: &[SyncCommitteeMessage],
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::post("/eth/v1/beacon/pool/sync_committees")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(messages).unwrap()))
+            .unwrap();
+        send(app_over(fixture, network.clone()), request).await
+    }
+
     async fn submit(
         fixture: &Fixture,
         messages: &[SyncCommitteeMessage],
@@ -701,15 +1288,25 @@ mod tests {
 
     /// `validator`'s correctly signed message for `slot` over the head.
     fn message(fixture: &Fixture, validator: ValidatorIndex, slot: Slot) -> SyncCommitteeMessage {
+        message_over(fixture, validator, slot, fixture.head_root)
+    }
+
+    /// `validator`'s correctly signed message for `slot` over `root`.
+    fn message_over(
+        fixture: &Fixture,
+        validator: ValidatorIndex,
+        slot: Slot,
+        root: Root,
+    ) -> SyncCommitteeMessage {
         let signing_root = sync_committee_message_signing_root(
             &fixture.store.config(),
             fixture.state.genesis_validators_root(),
             slot,
-            fixture.head_root,
+            root,
         );
         SyncCommitteeMessage {
             slot,
-            beacon_block_root: fixture.head_root,
+            beacon_block_root: root,
             validator_index: validator,
             signature: sign_for(validator as usize, signing_root),
         }
@@ -785,6 +1382,32 @@ mod tests {
                 .contribution(slot, fixture.head_root, 0)
                 .is_none()
         );
+    }
+
+    /// The last slot a `u64` holds has no slot after it, whose committee would
+    /// sign at it. A message for it names no subnet and keeps the clock's
+    /// verdict. Checked against a head in the first committee period, where a
+    /// slot after it that wrapped to zero would find its committee.
+    #[tokio::test]
+    async fn a_message_for_the_last_slot_keeps_the_clocks_verdict() {
+        let fixture = fixture();
+        let mut state = fixture.state.clone();
+        let BeaconState::Fulu(fulu) = &mut state else {
+            unreachable!("built as fulu")
+        };
+        fulu.slot = 0;
+        let last = message(&fixture, 3, u64::MAX);
+        assert_eq!(claimed_subnets(&state, &last), None);
+        let config = fixture.store.config();
+        let checked = check_messages(&state, &config, std::slice::from_ref(&last), now_ms());
+        let not_current = Outcome::Ignore(IgnoreReason::NotCurrentSlot);
+        assert_eq!(checked[0].verdict, Err(not_current));
+        assert_eq!(checked[0].subnets, None);
+
+        let (status, json) = submit(&fixture, &[last]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failures_of(&json), vec![(0, describe(&not_current))]);
+        assert!(published_nothing(&fixture));
     }
 
     #[tokio::test]
@@ -921,12 +1544,36 @@ mod tests {
         subnet: u64,
         slot: Slot,
     ) -> SignedContributionAndProof {
-        let config = fixture.store.config();
-        let gvr = fixture.state.genesis_validators_root();
-        let seats: Vec<_> = seats_of(fixture, aggregator, slot)
+        let positions: Vec<usize> = seats_of(fixture, aggregator, slot)
             .into_iter()
             .filter(|&(seat_subnet, _)| seat_subnet == subnet)
+            .map(|(_, position)| position)
             .collect();
+        contribution_over(fixture, aggregator, subnet, slot, &positions)
+    }
+
+    /// The member sitting at `position` of `subnet`'s subcommittee in the
+    /// committee that signs at `slot`.
+    fn holder(fixture: &Fixture, subnet: u64, position: usize, slot: Slot) -> ValidatorIndex {
+        let committee = sync_committee_for_slot(&fixture.state, slot).unwrap();
+        let pubkey = committee.pubkeys[subnet as usize * sync_subcommittee_size() + position];
+        (0..MEMBERS as u64)
+            .find(|&validator| fixture.state.validator(validator).unwrap().pubkey == pubkey)
+            .expect("every seat belongs to a member")
+    }
+
+    /// A contribution from `aggregator` on `subnet` with exactly `positions`
+    /// set, each signed by the member sitting there, and every signature a
+    /// real one.
+    fn contribution_over(
+        fixture: &Fixture,
+        aggregator: ValidatorIndex,
+        subnet: u64,
+        slot: Slot,
+        positions: &[usize],
+    ) -> SignedContributionAndProof {
+        let config = fixture.store.config();
+        let gvr = fixture.state.genesis_validators_root();
         let mut contribution = SyncCommitteeContribution {
             slot,
             beacon_block_root: fixture.head_root,
@@ -936,11 +1583,14 @@ mod tests {
         };
         let message_root =
             sync_committee_message_signing_root(&config, gvr, slot, fixture.head_root);
-        let signatures: Vec<_> = seats
+        let signatures: Vec<_> = positions
             .iter()
-            .map(|&(_, position)| {
+            .map(|&position| {
                 contribution.aggregation_bits.set(position, true).unwrap();
-                sign_for(aggregator as usize, message_root)
+                sign_for(
+                    holder(fixture, subnet, position, slot) as usize,
+                    message_root,
+                )
             })
             .collect();
         contribution.signature = bls::aggregate(&signatures).unwrap();
@@ -1016,8 +1666,10 @@ mod tests {
     }
 
     /// A contribution is reported on the `contribution_and_proof` event only
-    /// once it was accepted and published: of a batch holding a forgery, the
-    /// valid one alone, and nothing for one the network actor did not take.
+    /// once its publish went out: never one refused for its signature, nor
+    /// one whose publish failed, though it is pooled and owed a publish, nor a
+    /// copy its own bits cover, answered as a success. The one whose publish
+    /// failed is reported when it is submitted again and goes out, once.
     #[tokio::test]
     async fn only_a_published_contribution_is_reported_on_the_event_stream() {
         let fixture = fixture();
@@ -1030,36 +1682,103 @@ mod tests {
         let mut received = events.subscribe();
         let post = |contributions: Vec<SignedContributionAndProof>| {
             let app = app(&fixture).layer(Extension(events.clone()));
-            let body = serde_json::to_vec(&contributions).unwrap();
-            async move {
-                let request = Request::post("/eth/v1/validator/contribution_and_proofs")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap();
-                app.oneshot(request).await.unwrap().status()
-            }
+            let request = Request::post("/eth/v1/validator/contribution_and_proofs")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&contributions).unwrap()))
+                .unwrap();
+            send(app, request)
+        };
+        let stop_actor = |stopped: bool| {
+            fixture
+                .network
+                .fail_publishes
+                .store(stopped, std::sync::atomic::Ordering::Relaxed)
         };
 
-        let status = post(vec![forged, valid.clone()]).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "the forgery is refused");
+        stop_actor(true);
+        let (status, json) = post(vec![forged, valid.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let failures = failures_of(&json);
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures[0].0, 0, "{failures:?}");
+        assert_eq!(failures[1], (1, not_published("Actor stopped")));
+        assert!(
+            fixture
+                .pool
+                .lock()
+                .unwrap()
+                .holds_unbroadcast_contribution(&valid)
+        );
+        assert!(received.try_recv().is_err(), "nothing went out");
+
+        stop_actor(false);
+        let (status, json) = post(vec![valid.clone()]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
         let Ok(ethlambda_blockchain::ChainEvent::BeaconContributionAndProof(reported)) =
             received.try_recv()
         else {
             panic!("expected the contribution_and_proof event");
         };
         assert_eq!(*reported, valid);
-        assert!(received.try_recv().is_err(), "the forgery is not reported");
+        assert!(received.try_recv().is_err(), "it is reported once");
 
-        fixture
-            .network
-            .fail_publishes
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        let status = post(vec![valid]).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "the publish failed");
+        let (status, json) = post(vec![valid.clone()]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
         assert!(
             received.try_recv().is_err(),
-            "a contribution that never went out is not reported"
+            "a covered copy is not reported"
         );
+        assert_eq!(
+            *fixture.network.sync_contributions.lock().unwrap(),
+            vec![valid],
+            "nor published again"
+        );
+    }
+
+    /// One request holding a valid contribution and a forgery of it, with the
+    /// network actor publishing, fails for the forgery alone: the valid one
+    /// is still published and reported on the `contribution_and_proof` event
+    /// once, and the forgery is not reported. Sent first, the forgery is
+    /// refused for its signature; sent after the valid one, as seen, the
+    /// valid one's bits covering its own.
+    #[tokio::test]
+    async fn a_valid_contribution_beside_a_forgery_is_published_and_reported() {
+        let covered_bits = describe(&Outcome::Ignore(IgnoreReason::CoveredBits));
+        let forged_signature = describe(&Outcome::Reject(
+            ethlambda_state_transition::beacon::gossip::RejectReason::AggregatorSignature,
+        ));
+        for (forged_at, reason) in [(1, covered_bits), (0, forged_signature)] {
+            let fixture = fixture();
+            let slot = current_slot(&fixture.store).await;
+            let (aggregator, subnet) = pair_where_selected(&fixture, slot, true);
+            let valid = contribution_from(&fixture, aggregator, subnet, slot);
+            let mut forged = valid.clone();
+            forged.message.contribution.signature = sign_for(0, Root::repeat_byte(1));
+            let mut contributions = vec![valid.clone()];
+            contributions.insert(forged_at as usize, forged);
+            let events = EventBus::new(8);
+            let mut received = events.subscribe();
+            let app = app(&fixture).layer(Extension(events.clone()));
+            let request = Request::post("/eth/v1/validator/contribution_and_proofs")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&contributions).unwrap()))
+                .unwrap();
+
+            let (status, json) = send(app, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            assert_eq!(failures_of(&json), [(forged_at, reason)]);
+            assert_eq!(
+                *fixture.network.sync_contributions.lock().unwrap(),
+                vec![valid.clone()]
+            );
+            let Ok(ethlambda_blockchain::ChainEvent::BeaconContributionAndProof(reported)) =
+                received.try_recv()
+            else {
+                panic!("expected the contribution_and_proof event");
+            };
+            assert_eq!(*reported, valid);
+            assert!(received.try_recv().is_err(), "the forgery is not reported");
+        }
     }
 
     #[tokio::test]
@@ -1512,6 +2231,1118 @@ mod tests {
         assert_eq!(
             *fixture.network.sync_subscriptions.lock().unwrap(),
             vec![(0, 120)]
+        );
+    }
+
+    // -- the seen caches and the order of admission --------------------------
+
+    /// Each failure's `(index, message)`, in the order the response lists them.
+    fn failures_of(json: &serde_json::Value) -> Vec<(u64, String)> {
+        json["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|failure| {
+                (
+                    failure["index"].as_u64().unwrap(),
+                    failure["message"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// The validators whose messages the fixture's network published.
+    fn published_validators(fixture: &Fixture) -> Vec<ValidatorIndex> {
+        let published = fixture.network.sync_messages.lock().unwrap();
+        published
+            .iter()
+            .map(|(_, message)| message.validator_index)
+            .collect()
+    }
+
+    /// Whether the pool holds a message from `validator` at any of its seats
+    /// on `subnet`, for `slot` and `root`.
+    fn pooled_on(
+        fixture: &Fixture,
+        validator: ValidatorIndex,
+        slot: Slot,
+        root: Root,
+        subnet: u64,
+    ) -> bool {
+        let Some(held) = fixture
+            .pool
+            .lock()
+            .unwrap()
+            .contribution(slot, root, subnet)
+        else {
+            return false;
+        };
+        seats_of(fixture, validator, slot)
+            .iter()
+            .filter(|&&(seat_subnet, _)| seat_subnet == subnet)
+            .any(|&(_, position)| held.aggregation_bits.get(position).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_message_with_a_bad_signature_never_blocks_a_valid_copy_after_it() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let good = message(&fixture, 3, slot);
+        let mut forged = good.clone();
+        forged.signature = message(&fixture, 4, slot).signature;
+
+        let (status, json) = submit(&fixture, &[forged, good.clone()]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let failures = failures_of(&json);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, 0);
+        assert!(failures[0].1.contains("bad_signature"), "{failures:?}");
+        assert_eq!(published_validators(&fixture), vec![3]);
+        assert_eq!(fixture.network.sync_messages.lock().unwrap()[0].1, good);
+    }
+
+    #[tokio::test]
+    async fn a_copy_after_an_admitted_message_is_seen_even_with_a_bad_signature() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let good = message(&fixture, 3, slot);
+        let mut forged = good.clone();
+        forged.signature = message(&fixture, 4, slot).signature;
+
+        let (status, json) = submit(&fixture, &[good, forged]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let failures = failures_of(&json);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, 1);
+        assert!(failures[0].1.contains("already_seen"), "{failures:?}");
+        assert_eq!(published_validators(&fixture), vec![3]);
+    }
+
+    /// The seen key is `(slot, validator, subnet)`: a second message from the
+    /// same validator for the same slot over another root is ignored, and
+    /// neither published nor pooled.
+    #[tokio::test]
+    async fn another_root_from_the_same_validator_and_slot_is_seen() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let other_root = Root::repeat_byte(0x42);
+        let first = message(&fixture, 3, slot);
+        let second = message_over(&fixture, 3, slot, other_root);
+
+        let (status, json) = submit(&fixture, &[first, second]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let failures = failures_of(&json);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, 1);
+        assert!(failures[0].1.contains("already_seen"), "{failures:?}");
+        assert_eq!(published_validators(&fixture), vec![3]);
+        for subnet in 0..SYNC_COMMITTEE_SUBNET_COUNT as u64 {
+            assert!(!pooled_on(&fixture, 3, slot, other_root, subnet));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_is_admitted_once_across_requests_and_concurrent_copies() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let first = message(&fixture, 3, slot);
+        let (status, _) = submit(&fixture, std::slice::from_ref(&first)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json) = submit(&fixture, std::slice::from_ref(&first)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(failures_of(&json)[0].1.contains("already_seen"), "{json}");
+        assert_eq!(published_validators(&fixture), vec![3]);
+
+        // Two requests carrying the same message at once.
+        let second = message(&fixture, 5, slot);
+        let ((status_a, _), (status_b, _)) = tokio::join!(
+            submit(&fixture, std::slice::from_ref(&second)),
+            submit(&fixture, std::slice::from_ref(&second))
+        );
+        let mut statuses = [status_a, status_b];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
+        assert_eq!(published_validators(&fixture), vec![3, 5]);
+    }
+
+    /// A validator's subnets are judged one by one: one already admitted
+    /// (here by gossip, which claims through the same pool) is skipped, the
+    /// others are published and pooled, and the message is still listed as
+    /// failed.
+    #[tokio::test]
+    async fn a_message_seen_on_one_subnet_is_admitted_on_its_others() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let subnets = subnets_of(&seats_of(&fixture, 3, slot));
+        assert!(subnets.len() > 1, "the fixture spreads seats over subnets");
+        let gossiped = subnets[0];
+        assert!(
+            fixture
+                .pool
+                .lock()
+                .unwrap()
+                .claim_message(slot, 3, gossiped)
+        );
+
+        let (status, json) = submit(&fixture, &[message(&fixture, 3, slot)]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let failures = failures_of(&json);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, 0);
+        assert!(failures[0].1.contains("already_seen"), "{failures:?}");
+
+        let published = fixture.network.sync_messages.lock().unwrap().clone();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].0, subnets[1..].to_vec());
+        assert!(!pooled_on(&fixture, 3, slot, fixture.head_root, gossiped));
+        for &subnet in &subnets[1..] {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+    }
+
+    /// Every subnet of a message is judged as the gossip message it is, in
+    /// ascending order, and the message fails with the first reason found: the
+    /// lowest subnet's that failed, whether for its seen key, the signature or
+    /// its publish. The subnets that passed are published whatever the others
+    /// did, and only they are admitted.
+    #[tokio::test]
+    async fn a_message_fails_with_the_reason_of_its_lowest_failed_subnet() {
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        let bad_signature = describe(&Outcome::Reject(
+            ethlambda_state_transition::beacon::gossip::RejectReason::BadSignature,
+        ));
+        let unheard = not_published("NoPeersSubscribedToTopic");
+        // Per case: the subnets seen before, the ones no peer is on, whether
+        // the signature is forged, the failure and the subnets published.
+        for (seen, peerless, forged, expected, published) in [
+            (vec![0], vec![], true, Some(&already_seen), vec![]),
+            (vec![3], vec![], true, Some(&bad_signature), vec![]),
+            (vec![0, 1, 2, 3], vec![], true, Some(&already_seen), vec![]),
+            (vec![3], vec![], false, Some(&already_seen), vec![0, 1, 2]),
+            (vec![0], vec![], false, Some(&already_seen), vec![1, 2, 3]),
+            (vec![3], vec![0], false, Some(&unheard), vec![1, 2]),
+            (vec![0], vec![3], false, Some(&already_seen), vec![1, 2]),
+            (vec![], vec![1, 2], false, Some(&unheard), vec![0, 3]),
+            (vec![], vec![], false, None, vec![0, 1, 2, 3]),
+        ] {
+            let case = format!("seen {seen:?}, no peer on {peerless:?}, forged {forged}");
+            let fixture = fixture();
+            let slot = current_slot(&fixture.store).await;
+            let subnets = subnets_of(&seats_of(&fixture, 3, slot));
+            assert_eq!(subnets, [0, 1, 2, 3], "the fixture spreads every member");
+            let network = Arc::new(FlakyNetwork::default());
+            for &subnet in &seen {
+                assert!(fixture.pool.lock().unwrap().claim_message(slot, 3, subnet));
+            }
+            let peerless_outcomes = peerless.iter().map(|&subnet| (subnet, no_peers()));
+            network.on_subnets.lock().unwrap().extend(peerless_outcomes);
+            let mut submitted = message(&fixture, 3, slot);
+            if forged {
+                submitted.signature = message(&fixture, 4, slot).signature;
+            }
+
+            let requested = std::slice::from_ref(&submitted);
+            let (status, json) = submit_over(&fixture, &network, requested).await;
+
+            if let Some(expected) = expected {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                assert_eq!(failures_of(&json), [(0, expected.clone())], "{case}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{case}: {json}");
+            }
+            let recorded = network.inner.sync_messages.lock().unwrap().clone();
+            let sent: Vec<u64> = recorded.into_iter().flat_map(|(on, _)| on).collect();
+            assert_eq!(sent, published, "{case}");
+            for subnet in subnets {
+                // Admitted and pooled where it passed, whatever became of its
+                // publish there, which no peer took on the peerless ones.
+                let admitted = !forged && !seen.contains(&subnet);
+                let pool = fixture.pool.lock().unwrap();
+                let taken = admitted || seen.contains(&subnet);
+                assert_eq!(pool.message_seen(slot, 3, subnet), taken, "{case}");
+                let unbroadcast = pool.holds_unbroadcast_message(&submitted, subnet);
+                let owed = admitted && peerless.contains(&subnet);
+                assert_eq!(unbroadcast, owed, "{case}");
+                drop(pool);
+                let pooled = pooled_on(&fixture, 3, slot, fixture.head_root, subnet);
+                assert_eq!(pooled, admitted, "{case}");
+            }
+        }
+    }
+
+    /// Gossipsub's refusal arrives after the request's checks are done and its
+    /// message pooled. It is owed a publish on the subnet it failed on, and a
+    /// retry publishes it there and nowhere else; the retry is answered as what
+    /// it is, a message already seen on the others. Then nothing is left to
+    /// publish.
+    #[tokio::test]
+    async fn a_message_that_failed_on_one_subnet_is_retried_there() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        let message = [message(&fixture, 3, slot)];
+        network.on_subnets.lock().unwrap().insert(2, no_peers());
+
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let unheard = not_published("NoPeersSubscribedToTopic");
+        assert_eq!(failures_of(&json), [(0, unheard)]);
+        for subnet in 0..4 {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+
+        network.on_subnets.lock().unwrap().clear();
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        for _ in 0..2 {
+            let (status, json) = submit_over(&fixture, &network, &message).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(failures_of(&json), [(0, already_seen.clone())]);
+        }
+        let recorded = network.inner.sync_messages.lock().unwrap().clone();
+        let sent: Vec<_> = recorded.into_iter().map(|(subnets, _)| subnets).collect();
+        assert_eq!(sent, [vec![0, 1, 3], vec![2]]);
+        for subnet in 0..4 {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+    }
+
+    /// The network actor answers with a duplicate only for a message it knows
+    /// it sent, or relayed a peer's copy of while the message was on its way to
+    /// be published. That is no failure.
+    #[tokio::test]
+    async fn a_message_gossipsub_already_has_is_admitted() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        let duplicate = (0..4).map(|subnet| (subnet, PublishOutcome::Duplicate));
+        network.on_subnets.lock().unwrap().extend(duplicate);
+        let (status, json) = submit_over(&fixture, &network, &[message(&fixture, 3, slot)]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        for subnet in 0..4 {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+    }
+
+    /// Gossipsub refuses a message as a duplicate of a peer's copy that was
+    /// ignored before the request came, so no relay of it is ever confirmed.
+    /// The network actor settles that as no broadcast and answers with a
+    /// failure, and so does the request: a `400`, each time the message is
+    /// submitted, with the message pooled and still owed its publish. Once a
+    /// copy's relay is confirmed on every subnet, it is a message already seen
+    /// and is not published again.
+    #[tokio::test]
+    async fn a_message_refused_as_a_duplicate_is_a_failure_until_a_copy_is_relayed() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        let message = [message(&fixture, 3, slot)];
+        let reason = "refused as a duplicate";
+        let owed = || {
+            let pool = fixture.pool.lock().unwrap();
+            (0..4)
+                .map(|subnet| pool.holds_unbroadcast_message(&message[0], subnet))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            let (answer, held) = tokio::sync::oneshot::channel();
+            *network.held_answer.lock().unwrap() = Some(held);
+            let network_actor = async {
+                while network.held_answer.lock().unwrap().is_some() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                let mut pool = fixture.pool.lock().unwrap();
+                let outcomes = (0..4_u64).map(|subnet| {
+                    let message_id = subnet.to_le_bytes();
+                    let duplicate = Handoff::Duplicate {
+                        message_id: &message_id,
+                    };
+                    assert!(!pool.settle_message_publish(&message[0], subnet, duplicate));
+                    (subnet, PublishOutcome::Failed(reason.to_string()))
+                });
+                answer.send(outcomes.collect()).expect("waited for");
+            };
+            let submitted = submit_over(&fixture, &network, &message);
+            let ((status, json), ()) = tokio::join!(submitted, network_actor);
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(failures_of(&json), [(0, not_published(reason))]);
+            assert_eq!(owed(), [true; 4]);
+            for subnet in 0..4 {
+                assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+            }
+        }
+        assert_eq!(network.inner.sync_messages.lock().unwrap().len(), 2);
+
+        {
+            let mut pool = fixture.pool.lock().unwrap();
+            for subnet in 0..4_u64 {
+                let copy = subnet.to_le_bytes();
+                let submitted = pool.take_duplicate_relay(&copy).expect("awaited");
+                pool.confirm_relay(&copy, &submitted);
+            }
+        }
+        assert_eq!(owed(), [false; 4]);
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        assert_eq!(failures_of(&json), [(0, already_seen)]);
+        assert_eq!(network.inner.sync_messages.lock().unwrap().len(), 2);
+    }
+
+    /// While a message is being published it is pooled and held against other
+    /// requests, with the pool's lock free; and a client that hangs up
+    /// meanwhile leaves its publish to run to its end all the same.
+    #[tokio::test]
+    async fn a_message_in_flight_is_held_and_settled_after_its_client_hangs_up() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        let (answer, held) = tokio::sync::oneshot::channel();
+        *network.held_answer.lock().unwrap() = Some(held);
+        let message = [message(&fixture, 3, slot)];
+
+        let in_flight = || network.held_answer.lock().unwrap().is_none();
+        {
+            let first = submit_over(&fixture, &network, &message);
+            let published = async {
+                while !in_flight() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! {
+                _ = first => panic!("answered before its publish was"),
+                () = published => {}
+            }
+            // The request is dropped here, as its client hanging up does.
+        }
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        assert_eq!(failures_of(&json), [(0, already_seen)]);
+        assert_eq!(network.inner.sync_messages.lock().unwrap().len(), 1);
+        for subnet in 0..4 {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+
+        let outcomes = (0..4).map(|subnet| (subnet, PublishOutcome::Published));
+        answer.send(outcomes.collect()).expect("still waited for");
+        let unbroadcast = || {
+            let pool = fixture.pool.lock().unwrap();
+            pool.holds_unbroadcast_message(&message[0], 3)
+        };
+        let settled = async {
+            while unbroadcast() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), settled)
+            .await
+            .expect("the submission runs to its end");
+        for subnet in 0..4 {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+    }
+
+    /// Gossip and the Beacon API admit through the same seen cache: a message
+    /// gossip claimed on every subnet is refused here, and one admitted here
+    /// is one gossip can no longer claim.
+    #[tokio::test]
+    async fn gossip_and_the_api_admit_a_message_exactly_once() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        for subnet in subnets_of(&seats_of(&fixture, 3, slot)) {
+            assert!(fixture.pool.lock().unwrap().claim_message(slot, 3, subnet));
+        }
+        let (status, json) = submit(&fixture, &[message(&fixture, 3, slot)]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(failures_of(&json)[0].1.contains("already_seen"), "{json}");
+        assert!(published_nothing(&fixture));
+
+        let submitted = message(&fixture, 5, slot);
+        let (status, _) = submit(&fixture, std::slice::from_ref(&submitted)).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut pool = fixture.pool.lock().unwrap();
+        for subnet in subnets_of(&seats_of(&fixture, 5, slot)) {
+            assert!(!pool.claim_message(slot, 5, subnet));
+        }
+    }
+
+    /// A publish no network actor runs leaves the message pooled and owed one,
+    /// so the same message submitted again is published, and not pooled again.
+    #[tokio::test]
+    async fn a_message_the_network_actor_refused_is_published_on_retry() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        network
+            .failing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let message = [message(&fixture, 3, slot)];
+
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failures_of(&json), [(0, not_published("Actor stopped"))]);
+        assert!(network.inner.sync_messages.lock().unwrap().is_empty());
+        let subnets = subnets_of(&seats_of(&fixture, 3, slot));
+        for &subnet in &subnets {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+            let pool = fixture.pool.lock().unwrap();
+            assert!(pool.message_seen(slot, 3, subnet));
+            assert!(pool.holds_unbroadcast_message(&message[0], subnet));
+        }
+
+        network
+            .failing
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(network.inner.sync_messages.lock().unwrap().len(), 1);
+        for &subnet in &subnets {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+        }
+    }
+
+    /// The positions set on `subnet` in what the pool offers for `slot` and
+    /// `root`.
+    fn positions_on(fixture: &Fixture, slot: Slot, root: Root, subnet: u64) -> Vec<usize> {
+        let held = fixture
+            .pool
+            .lock()
+            .unwrap()
+            .contribution(slot, root, subnet);
+        held.map_or_else(Vec::new, |held| {
+            (0..sync_subcommittee_size())
+                .filter(|&position| held.aggregation_bits.get(position).unwrap())
+                .collect()
+        })
+    }
+
+    /// The positions `validator` sits at on `subnet` at `slot`.
+    fn seats_on(
+        fixture: &Fixture,
+        validator: ValidatorIndex,
+        slot: Slot,
+        subnet: u64,
+    ) -> Vec<usize> {
+        seats_of(fixture, validator, slot)
+            .into_iter()
+            .filter(|&(seat_subnet, _)| seat_subnet == subnet)
+            .map(|(_, position)| position)
+            .collect()
+    }
+
+    /// A node with no peer on any sync committee topic, as a single-node devnet
+    /// is, still uses the votes its own validators submit: the request says
+    /// they were not published, and the contribution endpoint serves them and
+    /// block production packs them all the same.
+    #[tokio::test]
+    async fn an_isolated_node_serves_and_packs_the_messages_it_could_not_publish() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        let peerless = (0..4).map(|subnet| (subnet, no_peers()));
+        network.on_subnets.lock().unwrap().extend(peerless);
+        let validators = [3u64, 9];
+        let messages: Vec<_> = validators
+            .iter()
+            .map(|&validator| message(&fixture, validator, slot))
+            .collect();
+
+        let (status, json) = submit_over(&fixture, &network, &messages).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let unheard = not_published("NoPeersSubscribedToTopic");
+        assert_eq!(failures_of(&json), [(0, unheard.clone()), (1, unheard)]);
+        assert!(network.inner.sync_messages.lock().unwrap().is_empty());
+
+        for subnet in 0..4 {
+            let mut expected: Vec<usize> = validators
+                .iter()
+                .flat_map(|&validator| seats_on(&fixture, validator, slot, subnet))
+                .collect();
+            expected.sort_unstable();
+            let (status, json) = get_contribution(&fixture, slot, subnet, fixture.head_root).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            let served = positions_on(&fixture, slot, fixture.head_root, subnet);
+            assert_eq!(served, expected);
+            let bits = json["data"]["aggregation_bits"].as_str().unwrap();
+            assert!(
+                bits.trim_start_matches("0x")
+                    .chars()
+                    .any(|digit| digit != '0')
+            );
+        }
+
+        // What a block at the next slot over this head reads.
+        let packed = fixture
+            .pool
+            .lock()
+            .unwrap()
+            .sync_aggregate(slot, fixture.head_root)
+            .expect("the node's own votes");
+        let committee = sync_committee_for_slot(&fixture.state, slot).unwrap();
+        let pubkeys: Vec<BlsPubkey> = (0..preset::sync_committee_size())
+            .filter(|&position| packed.sync_committee_bits.get(position).unwrap())
+            .map(|position| committee.pubkeys[position])
+            .collect();
+        let held: usize = validators
+            .iter()
+            .map(|&validator| seats_of(&fixture, validator, slot).len())
+            .sum();
+        assert_eq!(pubkeys.len(), held);
+        let signing_root = sync_committee_message_signing_root(
+            &fixture.store.config(),
+            fixture.state.genesis_validators_root(),
+            slot,
+            fixture.head_root,
+        );
+        assert!(bls::eth_fast_aggregate_verify(
+            &pubkeys,
+            signing_root,
+            &packed.sync_committee_signature
+        ));
+    }
+
+    /// Submitted again once a peer is on its topics, a message no peer was
+    /// there to take is published on them and pooled once; with a peer holding
+    /// it, it is seen, and published no more.
+    #[tokio::test]
+    async fn a_message_no_peer_took_is_published_once_a_peer_joins_and_pooled_once() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        let peerless = (0..4).map(|subnet| (subnet, no_peers()));
+        network.on_subnets.lock().unwrap().extend(peerless);
+        let message = [message(&fixture, 3, slot)];
+        let pooled = || -> Vec<Vec<usize>> {
+            (0..4)
+                .map(|subnet| positions_on(&fixture, slot, fixture.head_root, subnet))
+                .collect()
+        };
+        let seats: Vec<Vec<usize>> = (0..4)
+            .map(|subnet| seats_on(&fixture, 3, slot, subnet))
+            .collect();
+
+        let (status, _) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(pooled(), seats);
+
+        network.on_subnets.lock().unwrap().clear();
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(pooled(), seats);
+        let published = network.inner.sync_messages.lock().unwrap().clone();
+        assert_eq!(published, [(vec![0, 1, 2, 3], message[0].clone())]);
+
+        let (status, json) = submit_over(&fixture, &network, &message).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        assert_eq!(failures_of(&json), [(0, already_seen)]);
+        assert_eq!(network.inner.sync_messages.lock().unwrap().len(), 1);
+        assert_eq!(pooled(), seats);
+    }
+
+    /// A message no peer took keeps its key: one over another root is refused,
+    /// not published and not pooled, and leaves it as it was, owed its
+    /// publish.
+    #[tokio::test]
+    async fn a_message_over_another_root_never_replaces_one_no_peer_took() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let other_root = Root::repeat_byte(0x42);
+        let network = Arc::new(FlakyNetwork::default());
+        let peerless = (0..4).map(|subnet| (subnet, no_peers()));
+        network.on_subnets.lock().unwrap().extend(peerless);
+
+        let first = message(&fixture, 3, slot);
+        let second = message_over(&fixture, 3, slot, other_root);
+        let (status, _) = submit_over(&fixture, &network, std::slice::from_ref(&first)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        network.on_subnets.lock().unwrap().clear();
+        let (status, json) = submit_over(&fixture, &network, &[second]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        assert_eq!(failures_of(&json), [(0, already_seen)]);
+        assert!(network.inner.sync_messages.lock().unwrap().is_empty());
+        for subnet in 0..4 {
+            assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+            assert!(!pooled_on(&fixture, 3, slot, other_root, subnet));
+            let pool = fixture.pool.lock().unwrap();
+            assert!(pool.holds_unbroadcast_message(&first, subnet));
+        }
+    }
+
+    /// A contribution no peer took keeps its aggregator and its mask: a larger
+    /// one from the same aggregator is refused, not published and not pooled,
+    /// and leaves it as it was, owed its publish.
+    #[tokio::test]
+    async fn a_larger_contribution_never_replaces_one_no_peer_took() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let network = Arc::new(FlakyNetwork::default());
+        *network.on_contributions.lock().unwrap() = Some(no_peers());
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+
+        let (aggregator, subnet) = pair_where_selected(&fixture, slot, true);
+        let held = contribution_over(&fixture, aggregator, subnet, slot, &[0]);
+        let larger = contribution_over(&fixture, aggregator, subnet, slot, &[0, 1]);
+        let post = |signed: &SignedContributionAndProof| {
+            let body = serde_json::to_vec(std::slice::from_ref(signed)).unwrap();
+            let request = Request::post("/eth/v1/validator/contribution_and_proofs")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            send(app_over(&fixture, network.clone()), request)
+        };
+        let (status, _) = post(&held).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        *network.on_contributions.lock().unwrap() = None;
+        let (status, json) = post(&larger).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(failures_of(&json), [(0, already_seen)]);
+        assert!(network.inner.sync_contributions.lock().unwrap().is_empty());
+        let pool = fixture.pool.lock().unwrap();
+        assert_eq!(
+            pool.contribution(slot, fixture.head_root, subnet).as_ref(),
+            Some(&held.message.contribution)
+        );
+        assert!(pool.holds_unbroadcast_contribution(&held));
+    }
+
+    /// A request that stops waiting for its publish answers that it was not
+    /// confirmed, and touches nothing the network actor still has in hand: the
+    /// message stays pooled and held off from a second publish until the actor
+    /// settles the first, with what the swarm did with it.
+    #[tokio::test]
+    async fn a_request_that_stops_waiting_leaves_its_publish_to_the_network_actor() {
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        for sent in [true, false] {
+            let fixture = fixture();
+            let slot = current_slot(&fixture.store).await;
+            let network = Arc::new(FlakyNetwork::default());
+            let (_answer, held) = tokio::sync::oneshot::channel();
+            *network.held_answer.lock().unwrap() = Some(held);
+            *network.wait.lock().unwrap() = Some(std::time::Duration::from_millis(50));
+            let message = [message(&fixture, 3, slot)];
+
+            let (status, json) = submit_over(&fixture, &network, &message).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let timed_out = unconfirmed("Request to Actor timed out");
+            assert_eq!(failures_of(&json), [(0, timed_out)]);
+            let (status, json) = submit_over(&fixture, &network, &message).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(failures_of(&json), [(0, already_seen.clone())]);
+            for subnet in 0..4 {
+                assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+            }
+
+            // The swarm answers the actor, which settles each subnet.
+            for subnet in 0..4 {
+                let handoff = if sent {
+                    Handoff::Sent { message_id: b"id" }
+                } else {
+                    Handoff::Unsent
+                };
+                let mut pool = fixture.pool.lock().unwrap();
+                assert_eq!(
+                    pool.settle_message_publish(&message[0], subnet, handoff),
+                    sent
+                );
+            }
+            *network.held_answer.lock().unwrap() = None;
+            let recorded = network.inner.sync_messages.lock().unwrap().len();
+            let (status, json) = submit_over(&fixture, &network, &message).await;
+            let published = network.inner.sync_messages.lock().unwrap().len() - recorded;
+            if sent {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(failures_of(&json), [(0, already_seen.clone())]);
+                assert_eq!(published, 0);
+            } else {
+                assert_eq!(status, StatusCode::OK, "{json}");
+                assert_eq!(published, 1);
+            }
+            for subnet in 0..4 {
+                assert!(pooled_on(&fixture, 3, slot, fixture.head_root, subnet));
+            }
+        }
+    }
+
+    /// A fixture whose head is at the start of fulu's first epoch, and a slot
+    /// of that epoch with a subnet two of whose members are selected to
+    /// aggregate. The head, the keys and the slots looked through are all
+    /// fixed, so every run finds the same ones; the wall clock has no part in
+    /// it, and [`submit_contributions`] judges at that slot.
+    struct TwoAggregators {
+        fixture: Fixture,
+        slot: Slot,
+        subnet: u64,
+        first: ValidatorIndex,
+        second: ValidatorIndex,
+    }
+
+    fn two_aggregators() -> TwoAggregators {
+        let epoch = Config::mainnet().fulu_fork_epoch;
+        let fixture = fixture_at(Some(epoch));
+        let config = fixture.store.config();
+        let gvr = fixture.state.genesis_validators_root();
+        let selected_on = |slot, subnet| -> Vec<ValidatorIndex> {
+            let sits_there = |validator| {
+                seats_of(&fixture, validator, slot)
+                    .iter()
+                    .any(|&(seat_subnet, _)| seat_subnet == subnet)
+            };
+            let selection_root = sync_selection_proof_signing_root(&config, gvr, slot, subnet);
+            (0..MEMBERS as u64)
+                .filter(|&validator| sits_there(validator))
+                .filter(|&validator| {
+                    is_sync_committee_aggregator(&sign_for(validator as usize, selection_root))
+                })
+                .take(2)
+                .collect()
+        };
+        let first_slot = compute_start_slot_at_epoch(epoch);
+        let (slot, subnet, selected) = (first_slot..first_slot + preset::slots_per_epoch())
+            .flat_map(|slot| {
+                (0..SYNC_COMMITTEE_SUBNET_COUNT as u64).map(move |subnet| (slot, subnet))
+            })
+            .map(|(slot, subnet)| (slot, subnet, selected_on(slot, subnet)))
+            .find(|(_, _, selected)| selected.len() == 2)
+            .expect("the fixed keys select two members of one subnet within the epoch");
+        TwoAggregators {
+            slot,
+            subnet,
+            first: selected[0],
+            second: selected[1],
+            fixture,
+        }
+    }
+
+    /// Settle `contributions` as the endpoint does, with the clock half a
+    /// second into `slot`: each failure's index and message.
+    fn submit_contributions(
+        fixture: &Fixture,
+        slot: Slot,
+        contributions: &[SignedContributionAndProof],
+    ) -> Vec<(usize, String)> {
+        let config = fixture.store.config();
+        let now_ms = config.genesis_time_ms() + slot * config.slot_duration_ms + 500;
+        let network: RpcToP2PRef = fixture.network.clone();
+        let admitted = admit_contributions(
+            &fixture.store,
+            &fixture.pool,
+            contributions.to_vec(),
+            now_ms,
+        )
+        .unwrap_or_else(|_| panic!("the head is readable"));
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the runtime builds")
+            .block_on(publish_contributions(
+                &fixture.pool,
+                &network,
+                None,
+                admitted,
+            ))
+            .into_iter()
+            .map(|failure| (failure.index, failure.message))
+            .collect()
+    }
+
+    /// The validators whose contributions the fixture's network published,
+    /// with the positions each set.
+    fn published_contributions(fixture: &Fixture) -> Vec<(ValidatorIndex, Vec<usize>)> {
+        fixture
+            .network
+            .sync_contributions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|signed| {
+                let bits = &signed.message.contribution.aggregation_bits;
+                let positions = (0..sync_subcommittee_size())
+                    .filter(|&position| bits.get(position).unwrap())
+                    .collect();
+                (signed.message.aggregator_index, positions)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let (aggregator, subnet) = pair_where_selected(&fixture, slot, true);
+        let valid = contribution_from(&fixture, aggregator, subnet, slot);
+        let mut forged = valid.clone();
+        forged.signature = sign_for(0, Root::repeat_byte(1));
+
+        let (status, json) = post_contributions(&fixture, &[valid.clone(), forged]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        let failures = failures_of(&json);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].0, 1);
+        assert!(failures[0].1.contains("covered_bits"), "{failures:?}");
+        assert_eq!(
+            *fixture.network.sync_contributions.lock().unwrap(),
+            vec![valid]
+        );
+    }
+
+    /// The two seen rules, in order, judged on one request from two
+    /// aggregators of one subnet: equal bits and a strict subset of an admitted
+    /// mask are covered, answered as successes and not published; a mask
+    /// neither covered nor covering is admitted, masks never being merged; a
+    /// larger mask from an aggregator already admitted is `already_seen`.
+    #[test]
+    fn covered_masks_succeed_seen_aggregators_fail_and_incomparable_masks_are_admitted() {
+        let two = two_aggregators();
+        let over = |aggregator, positions: &[usize]| {
+            contribution_over(&two.fixture, aggregator, two.subnet, two.slot, positions)
+        };
+        let submissions = [
+            over(two.first, &[0, 1]),
+            over(two.second, &[0, 1]),
+            over(two.second, &[1]),
+            over(two.second, &[2]),
+            over(two.first, &[0, 1, 2]),
+        ];
+        let already_seen = describe(&Outcome::Ignore(IgnoreReason::AlreadySeen));
+        assert_eq!(
+            submit_contributions(&two.fixture, two.slot, &submissions),
+            [(4, already_seen)]
+        );
+        assert_eq!(
+            published_contributions(&two.fixture),
+            vec![(two.first, vec![0, 1]), (two.second, vec![2])]
+        );
+    }
+
+    /// A contribution submitted again once a peer has it is a success that
+    /// publishes nothing. Of two requests carrying the same contribution at
+    /// once, one publishes it, and the other succeeds after that publish, or
+    /// fails as covered while it is still running.
+    #[test]
+    fn a_contribution_is_admitted_once_across_requests_and_concurrent_copies() {
+        let two = two_aggregators();
+        let over = |aggregator, positions: &[usize]| {
+            contribution_over(&two.fixture, aggregator, two.subnet, two.slot, positions)
+        };
+        let submit = |signed: &SignedContributionAndProof| {
+            submit_contributions(&two.fixture, two.slot, std::slice::from_ref(signed))
+        };
+        let covered_bits = describe(&Outcome::Ignore(IgnoreReason::CoveredBits));
+        let one = over(two.first, &[0]);
+        assert_eq!(submit(&one), []);
+        assert_eq!(submit(&one), []);
+
+        // Two requests carrying the same contribution at once.
+        let other = over(two.second, &[3]);
+        let mut answers = std::thread::scope(|scope| {
+            let requests = [(); 2].map(|()| scope.spawn(|| submit(&other)));
+            requests.map(|request| request.join().unwrap())
+        });
+        answers.sort();
+        assert_eq!(answers[0], [], "{answers:?}");
+        let second_ok = answers[1].is_empty() || answers[1] == [(0, covered_bits)];
+        assert!(second_ok, "{answers:?}");
+        assert_eq!(
+            published_contributions(&two.fixture),
+            vec![(two.first, vec![0]), (two.second, vec![3])]
+        );
+    }
+
+    /// A copy of a contribution another request is still publishing is not
+    /// answered as a success: that publish may yet fail. Once it is settled as
+    /// unsent, the copy publishes it again; once a peer has it, the copy is a
+    /// success that publishes nothing.
+    #[test]
+    fn a_copy_of_a_contribution_still_being_published_fails_as_covered() {
+        let two = two_aggregators();
+        let signed = contribution_over(&two.fixture, two.first, two.subnet, two.slot, &[0, 1]);
+        let submit = || submit_contributions(&two.fixture, two.slot, std::slice::from_ref(&signed));
+        let attempt = two
+            .fixture
+            .pool
+            .lock()
+            .unwrap()
+            .admit_submitted_contribution(&signed, Ok(()))
+            .expect("the first copy is admitted");
+
+        let covered_bits = describe(&Outcome::Ignore(IgnoreReason::CoveredBits));
+        assert_eq!(submit(), [(0, covered_bits)]);
+        assert!(published_nothing(&two.fixture));
+
+        let mut pool = two.fixture.pool.lock().unwrap();
+        pool.finish_contribution_attempt(&signed, attempt, false);
+        drop(pool);
+        assert_eq!(submit(), []);
+        assert_eq!(
+            published_contributions(&two.fixture),
+            vec![(two.first, vec![0, 1])]
+        );
+        assert!(
+            !two.fixture
+                .pool
+                .lock()
+                .unwrap()
+                .holds_unbroadcast_contribution(&signed)
+        );
+
+        assert_eq!(submit(), []);
+        assert_eq!(published_contributions(&two.fixture).len(), 1);
+    }
+
+    /// A contribution covered by one admitted earlier in its own request is a
+    /// success, even when that one's publish fails: the failure is in the same
+    /// answer. Covered only by another request's that no peer has yet, it is
+    /// refused as covered, so its client can try another node, and nothing is
+    /// published. Once a peer has the covering one, it is a success.
+    #[test]
+    fn a_contribution_covered_only_by_an_unbroadcast_one_fails_until_a_peer_has_it() {
+        let two = two_aggregators();
+        let over = |aggregator, positions: &[usize]| {
+            contribution_over(&two.fixture, aggregator, two.subnet, two.slot, positions)
+        };
+        let submit = |signed: &[SignedContributionAndProof]| {
+            submit_contributions(&two.fixture, two.slot, signed)
+        };
+        let stop_actor = |stopped: bool| {
+            two.fixture
+                .network
+                .fail_publishes
+                .store(stopped, std::sync::atomic::Ordering::Relaxed)
+        };
+        let held = over(two.first, &[0, 1]);
+        let covered = over(two.second, &[0]);
+
+        stop_actor(true);
+        let both = [held.clone(), covered.clone()];
+        assert_eq!(submit(&both), [(0, not_published("Actor stopped"))]);
+        stop_actor(false);
+        assert!(
+            two.fixture
+                .pool
+                .lock()
+                .unwrap()
+                .holds_unbroadcast_contribution(&held)
+        );
+
+        let covered_bits = describe(&Outcome::Ignore(IgnoreReason::CoveredBits));
+        let alone = std::slice::from_ref(&covered);
+        assert_eq!(submit(alone), [(0, covered_bits)]);
+        assert!(published_nothing(&two.fixture));
+
+        assert_eq!(submit(std::slice::from_ref(&held)), []);
+        assert_eq!(submit(alone), []);
+        assert_eq!(
+            published_contributions(&two.fixture),
+            vec![(two.first, vec![0, 1])]
+        );
+    }
+
+    /// Gossip and the Beacon API admit through the same seen caches: a
+    /// contribution gossip claimed is not admitted again here, but answered as
+    /// a success that publishes nothing (the node already holds its bits), and
+    /// one admitted here is one gossip can no longer claim.
+    #[test]
+    fn gossip_and_the_api_admit_a_contribution_exactly_once() {
+        let two = two_aggregators();
+        let over = |aggregator, positions: &[usize]| {
+            contribution_over(&two.fixture, aggregator, two.subnet, two.slot, positions)
+        };
+        let covered = Outcome::Ignore(IgnoreReason::CoveredBits);
+        let gossiped = over(two.first, &[0, 1]);
+        let claimed = two
+            .fixture
+            .pool
+            .lock()
+            .unwrap()
+            .claim_contribution(&gossiped);
+        assert_eq!(claimed, Ok(()));
+        assert_eq!(
+            submit_contributions(&two.fixture, two.slot, std::slice::from_ref(&gossiped)),
+            []
+        );
+        assert!(published_nothing(&two.fixture));
+        // A forgery of it is still refused, as seen, the seen rules coming
+        // before its signature, and is no success.
+        let mut forged = gossiped.clone();
+        forged.signature = sign_for(0, Root::repeat_byte(1));
+        assert_eq!(
+            submit_contributions(&two.fixture, two.slot, std::slice::from_ref(&forged)),
+            [(0, describe(&covered))]
+        );
+        assert!(published_nothing(&two.fixture));
+
+        let submitted = over(two.second, &[2]);
+        assert_eq!(
+            submit_contributions(&two.fixture, two.slot, std::slice::from_ref(&submitted)),
+            []
+        );
+        let mut pool = two.fixture.pool.lock().unwrap();
+        assert_eq!(pool.claim_contribution(&submitted), Err(covered));
+    }
+
+    /// A contribution whose publish failed, for a stopped actor or for a topic
+    /// with no peer on it, is pooled all the same and owed a publish, and the
+    /// same one submitted again is published. It is reported on the
+    /// `contribution_and_proof` event then and only then, also when gossipsub
+    /// answers with a duplicate of a peer's copy it relayed in its place, a
+    /// copy gossip does not report.
+    #[tokio::test]
+    async fn a_contribution_no_peer_got_is_published_on_retry() {
+        let fixture = fixture();
+        let slot = current_slot(&fixture.store).await;
+        let (aggregator, subnet) = pair_where_selected(&fixture, slot, true);
+        let signed = contribution_from(&fixture, aggregator, subnet, slot);
+        let network = Arc::new(FlakyNetwork::default());
+        let events = EventBus::new(8);
+        let mut received = events.subscribe();
+        let app = || app_over(&fixture, network.clone()).layer(Extension(events.clone()));
+        let body = || {
+            Request::post("/eth/v1/validator/contribution_and_proofs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(std::slice::from_ref(&signed)).unwrap(),
+                ))
+                .unwrap()
+        };
+
+        for (stopped, reason) in [(true, "Actor stopped"), (false, "NoPeersSubscribedToTopic")] {
+            network
+                .failing
+                .store(stopped, std::sync::atomic::Ordering::Relaxed);
+            *network.on_contributions.lock().unwrap() = (!stopped).then(no_peers);
+            let (status, json) = send(app(), body()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(failures_of(&json), [(0, not_published(reason))]);
+            assert!(received.try_recv().is_err(), "{reason}: nothing went out");
+            let pool = fixture.pool.lock().unwrap();
+            assert!(pool.holds_unbroadcast_contribution(&signed));
+            assert_eq!(
+                pool.contribution(slot, fixture.head_root, subnet).as_ref(),
+                Some(&signed.message.contribution)
+            );
+        }
+
+        *network.on_contributions.lock().unwrap() = Some(PublishOutcome::Duplicate);
+        let (status, json) = send(app(), body()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let Ok(ethlambda_blockchain::ChainEvent::BeaconContributionAndProof(reported)) =
+            received.try_recv()
+        else {
+            panic!("expected the contribution_and_proof event");
+        };
+        assert_eq!(*reported, signed);
+        assert!(received.try_recv().is_err(), "it is reported once");
+        assert_eq!(
+            *network.inner.sync_contributions.lock().unwrap(),
+            vec![signed.clone()]
+        );
+        let pool = fixture.pool.lock().unwrap();
+        assert!(!pool.holds_unbroadcast_contribution(&signed));
+        assert_eq!(
+            pool.contribution(slot, fixture.head_root, subnet).as_ref(),
+            Some(&signed.message.contribution)
         );
     }
 }

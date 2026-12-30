@@ -1,0 +1,19 @@
+# Planted bug: lean's by-root lookups are held to the beacon specification's cap
+# Invariant: NET-005
+# Expect: req_resp::request_gate::tests::lean_protocols_are_not_capped_and_versions_count_together
+diff --git a/crates/net/p2p/src/req_resp/request_gate.rs b/crates/net/p2p/src/req_resp/request_gate.rs
+index ab97c623..c37908db 100644
+--- a/crates/net/p2p/src/req_resp/request_gate.rs
++++ b/crates/net/p2p/src/req_resp/request_gate.rs
+@@ -76,9 +76,8 @@ impl CappedProtocol {
+     /// no peer asking for it.
+     pub(crate) fn of(protocol: ReqRespProtocol) -> Option<Self> {
+         match protocol {
+-            ReqRespProtocol::LeanStatus
+-            | ReqRespProtocol::LeanBlocksByRoot
+-            | ReqRespProtocol::LeanBlocksByRange => None,
++            ReqRespProtocol::LeanStatus | ReqRespProtocol::LeanBlocksByRange => None,
++            ReqRespProtocol::LeanBlocksByRoot => Some(Self::BlocksByRoot),
+             ReqRespProtocol::BeaconStatusV1 | ReqRespProtocol::BeaconStatusV2 => Some(Self::Status),
+             ReqRespProtocol::BeaconMetadataV1
+             | ReqRespProtocol::BeaconMetadataV2

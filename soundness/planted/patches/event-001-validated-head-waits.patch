@@ -1,0 +1,17 @@
+# Planted bug: a head already VALID waits for the forkchoiceUpdated answer before it is announced
+# Invariant: EVENT-001
+# Expect: tests::a_validated_head_is_announced_before_forkchoice_updated_answers
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 74ed5dfde..6fa2bdce6 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -3207,9 +3207,6 @@ impl BlockChainServer {
+         // for a pre-gloas head, which keeps its own cached payload hash;
+         // `None` there means a follower still on its checkpoint anchor.
+         let plan = beacon_payloads::forkchoice_plan(&self.store, head_root)?;
+-        if beacon_payloads::head_is_validated(&self.store, head_root, &plan) {
+-            self.publish_beacon_changes();
+-        }
+         let state = plan.state;
+         let gloas = plan.gloas;
+ 

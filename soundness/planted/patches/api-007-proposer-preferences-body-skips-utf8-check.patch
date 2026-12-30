@@ -1,0 +1,18 @@
+# Planted bug: POST /eth/v1/validator/proposer_preferences reads a JSON body through decode_list again, which skips a member an entry does not define without checking it is UTF-8, so valid preferences beside such a member are cached and published
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::a_body_that_is_not_utf8_is_refused_before_any_entry_is_judged
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index d6353b44..96d6fad3 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -374,9 +374,7 @@ async fn post_proposer_preferences(
+     body: Bytes,
+ ) -> Response {
+     let preferences =
+-        match decode_strict_list::<SignedProposerPreferences, SignedProposerPreferencesJson>(
+-            &headers, &body,
+-        ) {
++        match crate::beacon::decode_list::<SignedProposerPreferences>(&headers, &body) {
+             Ok(preferences) => preferences,
+             Err(err) => return err.into_response(),
+         };

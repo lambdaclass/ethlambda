@@ -147,6 +147,23 @@ spanning them must match both.
 Only the stages a block actually crossed are written. `admit_*` is the chain
 actor's admission section; it is written here and listed in no other doc.
 
+## Where the rows come from
+
+The sink is process-wide: `run_node` calls `ethlambda_telemetry::install`
+before `P2P::spawn`, so the P2P actor's first column rows are not lost, and a
+second install is ignored. Every emit site goes through
+`ethlambda_telemetry::emit(|| ...)`, whose closure builds the rows only when a
+sink is installed, so a node without `--telemetry.clickhouse-url` builds none.
+Emitting never blocks the actor: rows reach the writer task through a channel
+of 16,384, and one that finds it full is counted as dropped.
+
+| Emitted by | Rows |
+|---|---|
+| `BlockImportReport::telemetry_events` (chain actor) | A block's own rows, from its final pass only: the one that imported it through its own state transition (`imported_here`), or failed it. Beacon's `fc_head_*` are not among them |
+| `CascadeTelemetry::events` (chain actor) | Once per arrival, after the head recomputation: `cascade_*`, `prune_*`, `get_head_*` and `fcu_*` under the arriving block, and beacon's `fc_head_*` under every block the cascade imported that the new head includes |
+| `column_checks::column_rows` (p2p) | A column the p2p chain checks judged: when kept, `column_start` and `column_end`, or `column_end` alone on a re-check; when it waits for its block, `column_start` alone (nothing on a re-check); none when dropped. This node's own gloas columns are checked too, so theirs (source `local`) come from here |
+| `column_checks::passed_rows` (p2p) | Called directly for columns that need no check of their own: a gossip-accepted column, after the verdict's trip back through the p2p actor, and, through its known-root variant `passed_rows_under`, this node's own fulu custody columns (source `local`) |
+
 ## Known gaps
 
 - On a node with a validator client, its own beacon proposals appear under

@@ -1,0 +1,17 @@
+# Planted bug: requests of one step naming one block are planned one by one
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::one_block_asked_about_thrice_in_one_step_is_one_lookup
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 570014ce..89c52576 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3066,7 +3066,8 @@ async fn fetch_missing(server: &mut P2PServer, requests: Vec<FetchRequest>) {
+         if columns.is_empty() {
+             continue;
+         }
+-        let index = *asked_about.entry(block_root).or_insert(missing.len());
++        let index = missing.len();
++        asked_about.insert(block_root, index);
+         match missing.get_mut(index) {
+             Some((_, merged)) => merged.extend(columns),
+             None => missing.push((block_root, columns)),

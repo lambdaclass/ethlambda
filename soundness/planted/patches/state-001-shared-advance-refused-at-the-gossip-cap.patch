@@ -1,0 +1,16 @@
+# Planted bug: an admitted duty request or the epoch precompute is refused its checkpoint advance whenever gossip checks fill the cap
+# Invariant: STATE-001
+# Expect: store::tests::a_shared_checkpoint_advance_is_not_refused_when_gossip_fills_the_cap
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 4a9bf695..fc4c126d 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5497,7 +5497,7 @@ impl Store {
+         if let Some(state) = self.cached_state(key) {
+             return Some(state);
+         }
+-        let joined = self.checkpoint_advances.join_shared(key);
++        let joined = self.checkpoint_advances.join(key)?;
+         self.settle_checkpoint_advance(key, joined, advance)
+     }
+ 

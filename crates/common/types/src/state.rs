@@ -143,12 +143,16 @@ pub struct StateConfig {
 /// constructor, checkpoint-sync client, hive test driver) to enforce the same
 /// invariants without duplicating the check:
 ///
-/// 1. `anchor_block.header()` and `state.latest_block_header` must agree on
+/// 1. `state.slot` must be the block's slot. Past it the header holds the
+///    block's own post-state root, which is not the root of the state it is in,
+///    so the two checks on roots below would refuse a real one and take a state
+///    whose header never got it beside a block committing to that state.
+/// 2. `anchor_block.header()` and `state.latest_block_header` must agree on
 ///    every field once `state_root` is zeroed.
-/// 2. `state.latest_block_header.state_root` must be either zero (raw /
+/// 3. `state.latest_block_header.state_root` must be either zero (raw /
 ///    pre-fill form) or match the tree-hash root of the state computed with
 ///    that field zeroed.
-/// 3. `anchor_block.state_root` must equal that same canonical tree-hash root.
+/// 4. `anchor_block.state_root` must equal that same canonical tree-hash root.
 ///    A block whose `state_root` disagrees with the supplied anchor state is
 ///    structurally inconsistent and must be refused at init.
 ///
@@ -157,6 +161,10 @@ pub struct StateConfig {
 /// historical roots can be hundreds of KB). The original `state_root` is
 /// restored before the function returns.
 pub fn anchor_pair_is_consistent(state: &mut State, block: &Block) -> bool {
+    if state.slot != block.slot {
+        return false;
+    }
+
     let mut state_header = state.latest_block_header.clone();
     let mut block_header = block.header();
     state_header.state_root = H256::ZERO;
@@ -179,8 +187,11 @@ pub fn anchor_pair_is_consistent(state: &mut State, block: &Block) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::State;
-    use crate::primitives::HashTreeRoot as _;
+    use super::{State, anchor_pair_is_consistent};
+    use crate::{
+        block::{Block, BlockBody},
+        primitives::{H256, HashTreeRoot as _},
+    };
 
     /// Captured from the build that introduced this test.
     const EXPECTED_GENESIS_ROOT: &str =
@@ -199,5 +210,31 @@ mod tests {
             EXPECTED_GENESIS_ROOT,
             "the genesis state root changed; every other lean client disagrees now"
         );
+    }
+
+    /// A state pairs with a block at its own slot alone. Moved to another, it is
+    /// refused though the block commits to the root it has there and its header,
+    /// with no root filled in, is still that block's.
+    #[test]
+    fn an_anchor_pair_is_refused_when_the_state_is_not_at_its_blocks_slot() {
+        let pairs = |slot: u64| {
+            let mut state = State::from_genesis(1234, vec![]);
+            state.latest_block_header.slot = 5;
+            state.slot = slot;
+            assert_eq!(state.latest_block_header.state_root, H256::ZERO);
+            let block = Block {
+                slot: 5,
+                proposer_index: 0,
+                parent_root: H256::ZERO,
+                state_root: state.hash_tree_root(),
+                body: BlockBody::default(),
+            };
+            anchor_pair_is_consistent(&mut state, &block)
+        };
+
+        assert!(pairs(5), "the block's own post-state");
+        for slot in [4, 6, 9] {
+            assert!(!pairs(slot), "a state at slot {slot} and a block at slot 5");
+        }
     }
 }

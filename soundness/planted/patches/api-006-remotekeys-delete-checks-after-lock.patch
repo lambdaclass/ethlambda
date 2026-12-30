@@ -1,0 +1,23 @@
+# Planted bug: DELETE /eth/v1/remotekeys checks its pubkeys only once it holds the definitions lock, so a request it refuses first waits for every other key writer
+# Invariant: API-006
+# Expect: http_api::remotekeys::tests::a_delete_naming_a_malformed_pubkey_is_refused_whole
+diff --git a/crates/validator/src/http_api/remotekeys.rs b/crates/validator/src/http_api/remotekeys.rs
+index 96166ee2..80895b3c 100644
+--- a/crates/validator/src/http_api/remotekeys.rs
++++ b/crates/validator/src/http_api/remotekeys.rs
+@@ -533,6 +533,7 @@ pub async fn delete(
+     body: Result<Utf8Json<DeletePubkeysRequest>, Utf8JsonRejection>,
+ ) -> Result<Json<StatusResponse>, ApiError> {
+     let Utf8Json(request) = body?;
++    let _definitions_guard = context.definitions_lock.lock().await;
+     // Checked before the lock is taken or any key is touched, as
+     // `DELETE /eth/v1/keystores` checks its own: a malformed key refuses the
+     // whole request rather than leaving the well-formed ones deleted.
+@@ -545,7 +546,6 @@ pub async fn delete(
+             "pubkeys[{position}] is not a pubkey (`0x` and 96 hex digits); no key was deleted"
+         )));
+     }
+-    let _definitions_guard = context.definitions_lock.lock().await;
+ 
+     // Uncapped, and a migration off a signer deletes hundreds of keys in one
+     // request. `delete_keys` reads the file once, holds the store's write

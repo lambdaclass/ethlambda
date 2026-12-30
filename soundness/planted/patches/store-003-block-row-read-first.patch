@@ -1,0 +1,18 @@
+# Planted bug: the block row is looked up before the state rows, so every new block costs the disk read again
+# Invariant: STORE-003
+# Expect: store::tests::has_state_at_never_looks_up_the_block_row_of_an_absent_state
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 32877d419..9e436fd36 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5911,7 +5911,9 @@ impl Store {
+         if self.holds_state_in_memory(root) {
+             return Ok(true);
+         }
+-        if !self.has_state_row(slot, root)? {
++        if try_block_slot(self.backend.as_ref(), self.chain, root)?.is_none()
++            || !self.has_state_row(slot, root)?
++        {
+             return Ok(false);
+         }
+         // No block row, no state, as in `has_state`.

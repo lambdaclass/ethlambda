@@ -34,15 +34,16 @@ pub use error::Error;
 pub use execution_optimistic::MAX_DURABLE_PROMOTION_HOPS;
 pub use liveness::ObservedLiveness;
 pub use proto_array::{ProtoArrayError, WeightRules};
-pub use pubkey_index_cache::{PubkeyIndexCache, PubkeyIndexReader};
+pub use pubkey_index_cache::{KeyForm, PubkeyIndexCache, PubkeyIndexReader};
 pub use target_balance_cache::{TargetBalanceCache, TargetBalances};
 // `CacheKey` lives in `state_writer` (beside the `StateCache` it keys), not
 // `store`; re-exported here so the public path (`ethlambda_storage::CacheKey`)
 // is unaffected by which module owns it.
 pub use state_writer::CacheKey;
 pub use store::{
-    CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks, ForkCheckpoints,
-    GetForkchoiceStoreError, HeadVoteWindow, MAX_CHECKPOINT_ADVANCES, MAX_COLD_STATE_READS,
-    MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP, PendingProposersIncomplete, RationedState, Store,
-    StoredBlock, StoredBlocks, StoredDataColumn, StoredDataColumns, StoredEnvelope,
+    BeaconAnchor, CanonicalEnvelopes, Chain, CustodyRecord, DB_VERSION, EnvelopesOfBlocks,
+    ForkCheckpoints, GetForkchoiceStoreError, HeadVoteWindow, LiveChainAncestor,
+    MAX_CHECKPOINT_ADVANCES, MAX_COLD_STATE_READS, MAX_RESUMABLE_DB_STATE_AGE, NEW_PAYLOAD_CAP,
+    PendingProposersIncomplete, RationedState, Store, StoredBlock, StoredBlocks, StoredDataColumn,
+    StoredDataColumns, StoredEnvelope,
 };

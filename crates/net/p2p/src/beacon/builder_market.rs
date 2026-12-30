@@ -24,19 +24,15 @@ use crate::gossipsub::compress_message;
 use crate::swarm_adapter::PublishOutcome;
 use crate::{P2PServer, metrics};
 
-/// Decode an execution payload bid and run its cheap gossip checks. `fork` is
-/// the topic's digest's, which says how the bid is signed.
+/// Decode an execution payload bid, or answer the verdict it gets for not
+/// being one. `fork` is the topic's digest's, which says how the bid is signed.
 ///
 /// The size cap is the specification's decompressed bound, applied before any
-/// decode so an oversized payload costs nothing. Same shape as the envelope's
-/// triage, except the seen state lives in the shared
-/// [`BuilderMarket`](ethlambda_state_transition::beacon::builder_market::BuilderMarket),
-/// and the object carries the market on to its stateful checks.
-pub(crate) fn triage_execution_payload_bid(
-    server: &P2PServer,
+/// decode so an oversized payload costs nothing.
+pub(crate) fn decode_bid(
     fork: ForkName,
     payload: &[u8],
-) -> Dispatch {
+) -> Result<SignedExecutionPayloadBid, Outcome> {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD_BID;
     let max_size = if fork == ForkName::Pq {
         max_pq_execution_payload_bid_size()
@@ -50,14 +46,14 @@ pub(crate) fn triage_execution_payload_bid(
             bytes = payload.len(),
             "Beacon gossip payload over the size cap"
         );
-        return Dispatch::Report(Outcome::Reject(RejectReason::Malformed));
+        return Err(Outcome::Reject(RejectReason::Malformed));
     }
     let bid = match beacon_decode::decode_execution_payload_bid(fork, payload) {
         Ok(bid) => bid,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
             debug!(kind = KIND, %err, bytes = payload.len(), "Beacon gossip decode failed");
-            return Dispatch::Report(Outcome::Reject(RejectReason::Decode));
+            return Err(Outcome::Reject(RejectReason::Decode));
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
@@ -68,6 +64,14 @@ pub(crate) fn triage_execution_payload_bid(
         bytes = payload.len(),
         "Beacon execution payload bid decoded"
     );
+    Ok(bid)
+}
+
+/// Run a decoded bid's cheap gossip checks. Same shape as the envelope's
+/// triage, except the seen state lives in the shared
+/// [`BuilderMarket`](ethlambda_state_transition::beacon::builder_market::BuilderMarket),
+/// and the object carries the market on to its stateful checks.
+pub(crate) fn triage_bid(server: &P2PServer, bid: SignedExecutionPayloadBid) -> Dispatch {
     if let Err(outcome) = gossip::execution_payload_bid::cheap_checks(
         &server.builder_market,
         &server.store,
@@ -83,20 +87,19 @@ pub(crate) fn triage_execution_payload_bid(
     })
 }
 
-/// As [`triage_execution_payload_bid`], for `proposer_preferences`. The
-/// container is fixed-size, so decode is its own size check.
-pub(crate) fn triage_proposer_preferences(
-    server: &P2PServer,
+/// As [`decode_bid`], for `proposer_preferences`. The container is fixed-size,
+/// so decode is its own size check.
+pub(crate) fn decode_preferences(
     fork: ForkName,
     payload: &[u8],
-) -> Dispatch {
+) -> Result<SignedProposerPreferences, Outcome> {
     const KIND: &str = beacon_topics::PROPOSER_PREFERENCES;
     let preferences = match beacon_decode::decode_proposer_preferences(fork, payload) {
         Ok(preferences) => preferences,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
             debug!(kind = KIND, %err, bytes = payload.len(), "Beacon gossip decode failed");
-            return Dispatch::Report(Outcome::Reject(RejectReason::Decode));
+            return Err(Outcome::Reject(RejectReason::Decode));
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
@@ -106,6 +109,14 @@ pub(crate) fn triage_proposer_preferences(
         bytes = payload.len(),
         "Beacon proposer preferences decoded"
     );
+    Ok(preferences)
+}
+
+/// As [`triage_bid`], for decoded `proposer_preferences`.
+pub(crate) fn triage_preferences(
+    server: &P2PServer,
+    preferences: SignedProposerPreferences,
+) -> Dispatch {
     if let Err(outcome) = gossip::proposer_preferences::cheap_checks(
         &server.builder_market,
         &server.store,
@@ -390,6 +401,22 @@ mod tests {
     }
 
     // -- Triage, independent of the gossip rules --
+
+    /// What a bid's bytes get once off the wire: decoded, then triaged.
+    fn triage_execution_payload_bid(
+        server: &P2PServer,
+        fork: ForkName,
+        payload: &[u8],
+    ) -> Dispatch {
+        decode_bid(fork, payload).map_or_else(Dispatch::Report, |bid| triage_bid(server, bid))
+    }
+
+    /// [`triage_execution_payload_bid`], for `proposer_preferences`.
+    fn triage_proposer_preferences(server: &P2PServer, fork: ForkName, payload: &[u8]) -> Dispatch {
+        decode_preferences(fork, payload).map_or_else(Dispatch::Report, |preferences| {
+            triage_preferences(server, preferences)
+        })
+    }
 
     #[tokio::test]
     async fn an_oversized_bid_is_malformed_before_it_is_decoded() {

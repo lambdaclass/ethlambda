@@ -1,0 +1,17 @@
+# Planted bug: an ask beyond custody that never went out is spent all the same
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..6c043bf6 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2298,9 +2298,6 @@ fn take_back_unsent_asks(
+                 pending.asked.remove(column);
+             }
+         }
+-        if beyond_custody.contains(&(peer, ask.lookup)) {
+-            pending.asked_beyond_custody = false;
+-        }
+         if pending.asked.is_empty() {
+             retire_column_lookup(server, ask.block_root, Retirement::NotSent);
+         }

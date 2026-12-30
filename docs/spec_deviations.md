@@ -163,15 +163,35 @@ anything that does not advance past them.
 - **ethlambda:** the minimal rule. An attestation is signed only if its target
   is above the recorded target and its source is not below the recorded source;
   a block only if its slot is above the recorded slot. The record is
-  `<validators-dir>/slashing_protection.json`, an EIP-3076 version 5 minimal
-  interchange naming the chain's `genesis_validators_root`. It is written to a
-  temporary file, flushed, renamed into place and the directory flushed, all
-  before the signature exists, and a write that fails leaves the message
-  unsigned. A file that is empty, malformed, of another version or for another
-  chain stops the client at startup rather than being read as "nothing
-  signed". An exclusive `flock` on the validators directory itself, the one
-  inode nothing replaces or deletes, keeps a second process away from it. See
-  `crate::slashing_protection`.
+  `<validators-dir>/slashing_protection.sqlite`, a SQLite database holding each
+  validator's three watermarks (`validators`, `watermarks`, joined by the
+  `validator_watermarks` view), each leanXMSS key's next unused leaf
+  (`leanxmss_keys`, `leanxmss_leaves`, joined by `leanxmss_leaf_counters`) and
+  the chain's `genesis_validators_root`; import and export speak EIP-3076
+  version 5. While the client runs the database is in WAL mode (exclusive
+  locking, `synchronous = FULL`, and `fullfsync` on macOS): each write is one
+  commit to the write-ahead log, flushed before the signature exists, an
+  attestation batch as one `attestation_log` row naming the validators it
+  raised, a block as one `block_log` row, and a leanXMSS batch's next leaves as
+  one `leaf_log` row, in the same commit as the attestations or block they sign;
+  a write that fails leaves the message unsigned. A start reads every watermark
+  and leaf with the logs replayed on top; once 32 commits have built up the logs
+  are folded into the rows at the end of a slot, off the signing path, never
+  lowering one. A clean stop folds them and leaves `slashing_protection.sqlite`
+  alone, in rollback mode; after a crash `slashing_protection.sqlite-wal` is
+  beside it, holds the latest commits, and must be kept and backed up with it. A
+  database that is empty, that this client did not create, of another schema
+  version, that fails SQLite's `quick_check`, whose rows or log rows name
+  validators or leanXMSS keys that do not exist or a source at or past its
+  target, that holds a key without its watermarks or leaves row, that is for
+  another chain, or that is in WAL mode without its `-wal` and was not shut down
+  cleanly (a copy taken without the write-ahead log) stops the client at startup
+  rather than being read as "nothing signed", or as older than it is. An
+  exclusive `flock` on the validators directory itself, the one inode nothing
+  replaces or deletes, keeps a second process away from it. Up to v3.0.0-rc.4
+  the record was `slashing_protection.json`, an EIP-3076 minimal interchange;
+  the first start of a later release moves it into the database and leaves in
+  its place a marker those releases refuse. See `crate::slashing_protection`.
 - **What the strictness costs:** a byte-identical re-sign is refused. A client
   that recorded an attestation, crashed before publishing it, and restarted
   into the same slot loses that attestation rather than publishing it; the same
@@ -188,22 +208,21 @@ anything that does not advance past them.
   beacon node, the same trust every attestation already places in it; the
   symptom is the `SourceRegressed` refusal in the log and a non-zero
   `attestations_refused_total`. There is no tool that lowers a watermark, by
-  design: stop the client, edit `slashing_protection.json` by hand, and start
-  it again. Lowering a watermark is only safe for a key that has not signed
+  design: stop the client cleanly, so the logs are folded and the database is
+  a single file, lower it with the `sqlite3` shell (`UPDATE watermarks SET
+  source_epoch = ..., target_epoch = ... WHERE validator_id = (SELECT id FROM
+  validators WHERE pubkey = x'...');`), and start it again. Lowering a watermark is only safe for a key that has not signed
   past the value written. The same holds for a clock that jumps forward: the
   target is pinned to the slot the local clock asked for, so a beacon node
   that answers for a slot far ahead lets the record run ahead of the chain.
   A bound against the clock would be circular; the guard would be the beacon
   node's own view of the head, which nothing here checks the clock against
   yet.
-- **No checksum, and rewritten minimal at every start:** the record is an
-  EIP-3076 minimal interchange and nothing more, by design: readable by other
-  tools and editable by the operator, which the hand edit above relies on. A
-  checksum or a generation counter would make it this client's private format
-  and refuse that edit, to guard against a flipped digit that still parses,
-  which the disk's and the filesystem's own integrity checks are there for.
-  Every start rewrites the file in the minimal shape, so signing roots and
-  extra entries dropped in by hand collapse to their maxima.
+- **No checksum of the watermarks:** SQLite's `quick_check` at every start
+  finds a damaged database's structure, not a flipped digit inside a row that
+  still reads; the disk's and the filesystem's own integrity checks are there
+  for that. A checksum of our own would refuse the hand edit above. The
+  database is plain SQLite, readable by any SQLite tool.
 - **Keys with no record:** refused at startup. `--init-slashing-protection`
   registers them as never having signed, and a key imported through the
   keymanager API with no history is registered the same way before it is
@@ -245,6 +264,17 @@ anything that does not advance past them.
   /eth/v1/keystores`) is the record itself, in the minimal format. Both pass
   the shared `eth-clients/slashing-protection-interchange-tests` v5.3.0 vectors
   under their `should_succeed` (minimal) expectations.
+- **leanXMSS keys ([EIP-8559](https://eips.ethereum.org/EIPS/eip-8559)):**
+  their history moves as version 6, through `ethlambda slashing-protection`
+  only (`export --leanxmss`); the keymanager API refuses it. The record keeps
+  each key's next unused leaf, not the leaves it used, so an export names one
+  range, from leaf 0 to the one before it, whatever gaps the key's real use
+  left (leaves a crash wasted, or a first leaf past 0), and an import keeps
+  the leaf past the highest range named, counting every gap below it as used.
+  Both lose leaves, never reuse one. A key whose leaves the record does not
+  hold is refused by the export rather than written with no range, which
+  would read as a key that never signed. Version 6 is read as strictly as
+  this client's version 5: a member the EIP does not define is refused.
 
 ## Builder bids: gossip and API only (no builder API)
 
@@ -507,15 +537,32 @@ from the Beacon API, and no other way.
 
 ## `payload_present` is judged by the envelope's arrival time
 
-- **The specification:** a PTC member sets `payload_present` when it has
-  received the block's envelope by `get_payload_due_ms()` into the slot.
+- **The specification:** a PTC member sets `payload_present` when an envelope
+  for the block was seen before `get_payload_due_ms()` into the slot. It need
+  not check the payload's full validity, but the envelope must pass the
+  networking specification's checks.
 - **ethlambda:** `GET payload_attestation_data` compares the time the envelope
-  reached the node (`Store::beacon_envelope_seen_ms`, recorded by the chain
-  actor from the arrival time of the envelope, not the time it finished
-  verifying; the earliest arrival wins) with the slot's start plus
-  `get_payload_due_ms()`. An envelope held for its block or columns is
-  therefore judged by when it came, as the rule intends. The record lives in
-  memory only, pruned with the execution block hash cache.
+  reached the node (`Store::beacon_envelope_seen_ms`) with the slot's start
+  plus `get_payload_due_ms()` (`fork_choice::payload_due_ms_since_genesis`).
+  The chain actor records that time once the envelope's block is imported and
+  the envelope passes the gossip rules: it matches the bid, the builder signed
+  it, it fits the block's post-state, it carries no more transactions than the
+  parent payload's gas limit allows, and its payload hashes to its block hash
+  (recomputed by the node, since gossip validation queues an envelope whose
+  block it cannot judge yet before reaching these). That is where it parks for
+  its sampled columns, or else just before the execution client is asked about
+  it. Neither the columns (`blob_data_available` reports those) nor the
+  client's verdict holds the record back. An envelope that came before its
+  block is recorded when the block imports, still from its own arrival; held
+  copies are tried earliest first, and the earliest recorded arrival wins.
+  - An `INVALID` verdict after the record leaves it standing: the payload's
+    execution validity is not the committee's question. So does
+    `INVALID_BLOCK_HASH`: the node recomputed the block hash before recording,
+    so that answer is the client disagreeing with the gossip rule.
+  - Only an arrival before the deadline is recorded, since a later one answers
+    `false` as no record does. Range sync's envelopes skip the checks.
+  - The record lives in memory only, pruned with the execution block hash
+    cache.
 - **Consequence:** a restart forgets it. Only the slot in flight can be wrong
   (a member asked after a restart answers `payload_present = false` for an
   envelope that arrived before it), and the next slot's record starts fresh.
@@ -542,9 +589,9 @@ when the head lags a period boundary, from a copy advanced across it.
 `Store::update_checkpoints` is its only writer. That writer computes its delta
 by walking from the old head to the new one (`block_root_index_changes`,
 `crates/storage/src/store.rs`) and returns early when the two are the same
-root, which is exactly the situation at bootstrap: `Store::init_beacon` seeds
-`KEY_HEAD` with the anchor. `Store::index_beacon_anchor` writes the anchor's
-row at bootstrap now, but a directory bootstrapped before it existed has none.
+root, which is exactly the situation at bootstrap: `Store::init_beacon_anchor`
+seeds `KEY_HEAD` with the anchor. It writes the anchor's row as well now, but a
+directory bootstrapped by a build from before that has none.
 
 That slot is the one `checkpoint_sync.rs` asks a peer for immediately after
 reading that peer's finalized state, so a `404` there would make this node
@@ -582,6 +629,85 @@ processing here even where the specification never reaches the failing check.
   same `safe_sub`. The randomized equivalence tests keep the finalized epoch
   behind the previous one for this reason: past it, the fast path and the
   specification-shaped reference fail at different points.
+
+## EIP-8560: attester slashings disabled
+
+EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
+fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.3`, #6043
+and #6072), and Izar takes it back out. ethlambda follows both and enforces them
+by default; the flag, and the points below that say so, are its own.
+
+- **When it applies:** from `ATTESTER_SLASHINGS_DISABLED_EPOCH`, a `Config`
+  key, up to, but not including, `IZAR_FORK_EPOCH`. A `config.yaml` without the
+  key never disables attester slashings, the one key whose absence does not mean
+  mainnet's value. No fork before fulu has the rule, whatever the key says. A network that schedules no
+  Izar has no end to it. The bounds live in one place,
+  `Store::eip_8560_applies(epoch)`.
+  - A block is subject when its own slot's epoch is in the window, whenever it
+    is processed: a fulu block carrying a slashing still imports after the
+    epoch, and a heze one is still refused once the clock is past Izar.
+  - A standalone attester slashing is subject while the wall clock is in the
+    window. Gossip and the Beacon API pool read it with
+    `MAXIMUM_GOSSIP_CLOCK_DISPARITY` added, as the specification's
+    `is_future_epoch` does at both ends, so the window opens and closes 500 ms
+    before each epoch's first slot (`operations::attester_slashings_disabled`).
+    It is read when a slashing arrives and again when its checks finish.
+- **What it changes:**
+  - `on_block` fails for a subject block whose body carries an attester
+    slashing, before the parent lookup and before the state transition, so
+    `on_attester_slashing` never runs for its slashings. The speculative
+    transition that warms the next block's state skips such a block too.
+  - `beacon_block` gossip REJECTs it (`attester_slashings_disabled`) unless a
+    block was already seen for its slot and proposer (#6057).
+  - Block production packs no attester slashing into a subject block, and
+    `POST /eth/v2/beacon/blocks` refuses one.
+  - `attester_slashing` gossip is IGNOREd before every other rule, decode and
+    the seen records included, is not relayed, and never reaches the pool or
+    fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the
+    slashing with a `400` before any other check.
+  - Other operations are unchanged.
+- **At Izar** every one of those takes attester slashings again: PQ blocks
+  carrying leanXMSS slashings import, pass gossip and are produced, and a
+  leanXMSS slashing on its own is validated, pooled, relayed and given to fork
+  choice.
+- **The wall clock decides, not the topic's digest.** The specification has one
+  rule per fork's topic. The two readings differ for one message only: a
+  slashing on heze's topic, still held for the epochs after the boundary. Heze's
+  rule goes on ignoring it; here the topic's other rules judge it. With a PQ
+  head they ignore it too, since PQ's registry cannot verify a BLS slashing;
+  while the head is still a heze block a valid one is pooled and relayed.
+- **The chain actor's guard:** `on_wire_attester_slashing` also drops a BLS
+  slashing while the window holds the store's own clock, for one validated just
+  before `GLOAS_FORK_EPOCH` and delivered just after. The specification has no
+  such check in `on_attester_slashing`. A leanXMSS slashing is never held to it:
+  gossip accepts one up to 500 ms before `IZAR_FORK_EPOCH`, when that clock can
+  still read heze.
+- **The state transition is unchanged.** `state_transition` and gloas's
+  `process_attester_slashing` still process a slashing, as the specification's
+  do; EIP-8560 is enforced around them, in fork choice, gossip, block production
+  and the Beacon API. A block refused by fork choice never reaches the
+  transition.
+- **`--disable-eip-8560`** turns all of it off: the node then behaves as one
+  that does not implement EIP-8560, including for a block it refused earlier,
+  since no invalid-block record is kept and the block can arrive again. A node
+  running with it forks off a network that enforces EIP-8560 the first time a
+  block carrying an attester slashing is proposed, and is logged at `warn` at
+  startup. The setting is per process: it is not stored in the database or in
+  `Config`, and a block imported while enforcement was off stays imported after
+  a restart with it on.
+- **Spec tests:** the harnesses run with enforcement on, as the node does; the
+  `v1.7.3` vectors cover fulu's, gloas's, heze's and Izar's sides of it.
+- **Unknown parent:** the `beacon_block` rule runs right after the seen check,
+  as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
+  unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid
+  whatever its parent turns out to be, as with those rules.
+- **Pool:** attester slashings pooled before the epoch are not purged; block
+  production just stops packing them, and `GET pool/attester_slashings` still
+  lists them. The pool drops a slashing only once no validator it names is
+  slashable any more, and with no block able to include it that means once
+  each has been slashed some other way or become withdrawable, so in practice
+  they stay until a restart empties the in-memory pool. A PQ block never packs
+  one: it takes leanXMSS slashings only.
 
 ## The fulu-to-gloas fork-choice boundary
 
@@ -858,6 +984,27 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
   custodian missed it is recovered only by the supernodes that hold half the
   block, not also by the larger custody sets.
 
+## Range answers with something left out are taken
+
+- **The specification:** fulu `p2p-interface.md`,
+  "DataColumnSidecarsByRange": a server MUST include every requested sidecar
+  of each block it includes any of. Gloas `p2p-interface.md`,
+  "ExecutionPayloadEnvelopesByRange": a server answers with the payloads of the
+  chain defined by its head, each of which builds on the one before it.
+- **ethlambda, as a client:** a range answer over its request's count, out of
+  order, carrying a repeated or unrequested item, or naming one block at two
+  slots is refused whole, as the specification allows it none of these. One
+  that leaves out some of a block's requested columns is taken, and so is one
+  whose neighbouring envelopes do not build on one another, which is only
+  logged (`req_resp/envelope_client.rs`, `unlinked_neighbours`).
+- **Why:** an item left out cannot harm this node. Every sidecar and envelope
+  is checked on its own against its block, and what is missing is asked for by
+  root, of other peers. An honest server can leave one out: a column its
+  custody set does not hold yet, or an envelope whose row was deleted after the
+  answer was planned, which this node's own server passes over.
+- **Consequence:** a peer that withholds part of a range costs by-root
+  lookups, not the rest of its answer.
+
 ## `forkchoiceUpdated` for a gloas head
 
 - The head hash follows the head node: `bid.block_hash` for a FULL head,
@@ -913,7 +1060,7 @@ message's slot and the signing domain from the config's fork schedule.
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
   since neither is the sender's fault.
 
-## Sync committee subnets are joined on request, immediately, and advertised in MetaData only
+## Sync committee subnets are joined on request, immediately
 
 - **Specification:** `validator.md` ("Sync committee subnet stability") has a
   validator join its subnets a random 1 to `SYNC_COMMITTEE_SUBNET_COUNT` epochs
@@ -924,11 +1071,13 @@ message's slot and the signing domain from the config's fork schedule.
   `until_epoch` (exclusive) clamped to the end of the next period. The node
   never subscribes without a request, because validating every subnet would
   cost each follower up to `SYNC_COMMITTEE_SIZE` BLS verifications a slot.
-  `syncnets` appears in MetaData, never in the ENR: the served record can be
-  edited at runtime (`discovery::LocalEnrWriter` moves `eth2` at a fork
-  boundary), but nothing writes the subscription set to it yet. Peers
-  therefore find this node's sync subnets by chance, while
-  publishing still reaches the mesh, because a joined subnet is subscribed.
+  What is joined is advertised as the specification asks: MetaData's
+  `syncnets` and the ENR's `syncnets` entry carry the same bits, and
+  `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record
+  whenever a subnet is joined or left, so peers looking for a sync subnet
+  through discovery find this node while it is on it. Only the timing
+  departs: a subnet nobody requested is never joined or advertised ahead of
+  its period.
 - The `sync_committee_contribution_and_proof` topic is the exception: it is
   subscribed under every digest and always validated, and accepted
   contributions are relayed and pooled for block production.
@@ -969,6 +1118,20 @@ contributions only.
   optimistic block (`require_validated` in `crates/net/rpc/src/beacon/ptc.rs`),
   so this matters against other implementations. A node that turns optimistic
   between its probe and the vote is not caught by the client.
+
+## The keymanager API keeps a deleted keystore's files
+
+- **The specification:** `DELETE /eth/v1/keystores` in the
+  [keymanager API](https://github.com/ethereum/keymanager-APIs) deletes the
+  keys it names from the client's storage.
+- **ethlambda:** the key is dropped from the running client and from
+  `validator_definitions.yml`, so a restart does not load it, and the answer
+  is `deleted` with the key's slashing-protection record. The keystore file and
+  its password file stay where they are.
+- **Why:** `deleted` means the client has stopped using the key, not that it
+  destroys an operator's key material on an HTTP call.
+- **What it means for tooling:** an operator moving a key to another machine
+  removes the two files by hand after the delete.
 
 ## The validator client's builder proposals
 
@@ -1087,6 +1250,27 @@ signature, whichever way the node answered. Three departures:
 - **Until:** execution-apis names Bogotá's methods. If they differ, the three
   calls take the new versions for a heze slot.
 
+## Izar's config keys are also read under their older `PQ` names
+
+- **Specification:** Izar is one fork (consensus-specs #6044),
+  scheduled by `IZAR_FORK_VERSION` and `IZAR_FORK_EPOCH`, with its subnet
+  counts in `ATTESTATION_SUBNET_COUNT_IZAR` and `SUBNETS_PER_NODE_IZAR`. Until
+  that change PQ Orbit was a second fork stacked on it at the same epoch, with
+  `PQ_FORK_VERSION`, `PQ_FORK_EPOCH`, `ATTESTATION_SUBNET_COUNT_PQ` and
+  `SUBNETS_PER_NODE_PQ`.
+- **ethlambda:** follows #6044: one fork, `izar` on the Beacon API and
+  `ForkName::Pq` in the code. A `config.yaml` naming the older keys is still
+  read: each `IZAR` key wins, and each one absent is taken from its `PQ` twin.
+  A file naming both epochs, apart, runs at Izar's, with a warning. The
+  validator client reads a node's `PQ_FORK_*` the same way. None of the older
+  names is reported by `/eth/v1/config/spec`.
+- **Why:** devnet files written before the change name both sets (orb-devnet-1)
+  or the older one alone (ethpandaops' genesis generator before Izar).
+- **Consequences:** a data directory that crossed the upgrade while it was two
+  forks holds states stamped `{IZAR_FORK_VERSION, PQ_FORK_VERSION}` and must be
+  wiped. There is no migration.
+- **Until:** no network ethlambda runs on names the older keys.
+
 ## `/eth/v1/beacon/blobs` with too few columns is a `404`
 
 - **Beacon API:** after fulu "only supernodes (which custody all data columns)
@@ -1168,3 +1352,53 @@ signature, whichever way the node answered. Three departures:
   include, so a block has no reward to report and a later fork's formula would
   invent one. The other two follow this node's own `validators` routes and
   Lighthouse's range.
+
+## Fast confirmation at the PQ upgrade: a checkpoint that cannot cross it confirms nothing
+
+Once a node runs PQ's fork choice, `get_checkpoint_state` reads a checkpoint
+from before the upgrade at `IZAR_FORK_EPOCH`, its block state advanced across the
+upgrade (`specs/izar/fork-choice.md`). Izar's upgrade applies only the
+validator registrations written at or below the finalized slot of the state it
+upgrades (`upgrade_validators_to_izar`), and exits every validator without one
+at the upgrade epoch. A checkpoint's state can be older than the chain's
+finality, so it can keep none. Its upgraded state then has no attesting
+candidate, and the upgrade's own proposer draw asserts `total > 0` in
+`compute_balance_weighted_selection`.
+
+- **The specification:** at the upgrade epoch's first slot, the rule rotates
+  the previous epoch's observed justified checkpoint in. That checkpoint is two
+  epochs old, so its state is the likeliest to predate the registrations'
+  finality. `is_confirmed_chain_safe` then reads it as the previous balance
+  source, for every block of the confirmed chain past the current observed
+  checkpoint, and raises. The registration deadline Izar's `fork.md` gives
+  (written by the first slot of `IZAR_FORK_EPOCH - 2`) does not prevent this.
+  orb1-interop hit it: registrations at slot 9, the upgrade at epoch 5, and an
+  observed `(3, root@24)` whose state had finalized nothing past slot 0. The
+  pq-orbit branch at `9fbec5e4` and at `9954c20` reads the same, and so does
+  #6044 at `448a5e30`.
+- **ethlambda:** such a balance source confirms nothing. `is_one_confirmed`
+  against it is `False`, so the confirmed chain is not re-confirmed: the rule
+  falls back to the finalized block, may restart from the current observed
+  checkpoint, and carries on, instead of failing the run and resetting its
+  variables. The source counts as uncrossable only when it is a checkpoint
+  `pq_checkpoint` rewrites, its block state exists, and advancing that state
+  fails. Any other failure, a missing state included, still fails the run.
+- **Also changed, to match the specification:** a balance source is read where
+  the specification reads it, once a block of the chain is checked against it,
+  so an empty chain reads none. The rule used to read both sources up front,
+  and so failed at the upgrade even when the specification would not have
+  read the stale source.
+- **Not changed:** the head's justified balances go through the same
+  `get_checkpoint_state` (`justified_balances`). A justified checkpoint whose
+  state predates every registration the upgrade keeps would fail the head
+  computation, as it would fail the specification's `get_head`. That needs
+  every registration written after the justified state's finalized slot, which
+  Izar's deadline does not rule out. Short of a failure, a stale checkpoint's
+  upgraded registry also differs from the chain's: it leaves out registrations
+  the chain keeps. That is the specification's own reading, and it is not
+  changed either.
+- **Cost:** an uncrossable source is tried once per run, and nothing records
+  the failure across runs. So the advance to the upgrade epoch is repeated in
+  every slot that reads the source, until the rule observes a checkpoint from
+  after the upgrade: normally the upgrade epoch and the next one's first slot,
+  longer if justification stalls.

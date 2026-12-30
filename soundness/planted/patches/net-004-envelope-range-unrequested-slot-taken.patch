@@ -1,0 +1,18 @@
+# Planted bug: an envelope range answer may carry an envelope outside the requested slots
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_range_answer_is_held_to_the_slots_asked_for
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index d87193514..0b9363272 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -613,9 +613,7 @@ fn check_envelope_range_answer(
+     check_answer_length(envelopes.len(), slots.min(MAX_REQUEST_PAYLOADS))?;
+     let slot_of = |envelope: &SignedExecutionPayloadEnvelope| envelope.payload().slot_number;
+     for slot in envelopes.iter().map(slot_of) {
+-        if !(start_slot..=end_slot).contains(&slot) {
+-            return Err(format!("slot {slot} was not asked for"));
+-        }
++        let _ = slot;
+     }
+     for (earlier, later) in neighbours(envelopes) {
+         let (earlier, later) = (slot_of(earlier), slot_of(later));

@@ -1,0 +1,16 @@
+# Planted bug: a column range answer may carry more sidecars than its request allows
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_is_bounded_ordered_and_one_block_per_slot
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..f86313ae 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4442,7 +4442,7 @@ fn check_column_range_answer(
+     let most = slots
+         .saturating_mul(requested)
+         .min(max_request_data_column_sidecars());
+-    check_answer_length(sidecars.len(), most)?;
++    let _ = check_answer_length(sidecars.len(), most);
+     for sidecar in sidecars {
+         let (slot, index) = (sidecar.slot(), sidecar.index());
+         if !(start_slot..=end_slot).contains(&slot) {

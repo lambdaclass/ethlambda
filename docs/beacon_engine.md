@@ -43,9 +43,12 @@ Two method families a full client would have are deliberately absent:
   (`produceBlockV3` for fulu, `produceBlockV4` for gloas) does:
   `forkchoiceUpdatedV3` with `PayloadAttributesV3` then `engine_getPayloadV5`
   before gloas, and `forkchoiceUpdatedV4` with `PayloadAttributesV4` (V3's fields
-  plus `slotNumber` and `targetGasLimit`, the parent bid's gas limit) then
-  `engine_getPayloadV6` (`ExecutionPayloadV4`, with `blockAccessList` and
-  `slotNumber`) from gloas on. The handshake warns when a gloas network's
+  plus `slotNumber` and `targetGasLimit`: the gas target of the proposer's
+  signed preferences when the builder market holds them, else the parent bid's
+  gas limit) then `engine_getPayloadV6` (`ExecutionPayloadV4`, with
+  `blockAccessList` and `slotNumber`) from gloas on, through the client's
+  `forkchoice_updated_v4_with_attributes` and `get_payload_v6`
+  (`BuiltGloasPayload`, in `crates/net/engine`). The handshake warns when a gloas network's
   execution client does not advertise `engine_getPayloadV6`. The chain actor
   sends that `forkchoiceUpdated` with attributes a third of a slot ahead, for
   a proposer a validator client registered (every proposer with
@@ -320,7 +323,7 @@ refuse anyway.
 | `SYNCING`, `ACCEPTED` | Applied and recorded `SYNCING` (not yet validated); a later `forkchoiceUpdated` `VALID` promotes it |
 | `INVALID` with a `latestValidHash` | The payload is invalid: not applied, so the block's FULL node never exists; the block and its EMPTY branch stay |
 | `INVALID` with a null `latestValidHash`, or `INVALID_BLOCK_HASH` | The envelope's contents do not hash to the block hash it claims: only that envelope is refused, since the builder's real one may still arrive |
-| no answer after the retry ladder | Kept (it is consensus-valid) and asked again once a slot |
+| An engine error: no answer after the retry ladder, or an RPC error (never retried) | Kept (it is consensus-valid) and asked again once a slot |
 
 The null-`latestValidHash` row exists because ethrex has no `INVALID_BLOCK_HASH`
 status: it answers a mismatch with a null hash and an executed-and-failed payload
@@ -469,6 +472,13 @@ still the method at Amsterdam: its execution-apis spec restricts only
 verdict was held for its block (`deferred_columns`) keeps the `Accept` the
 recheck would otherwise lose to `AlreadyStored`, for the reason above.
 
+An envelope this node published itself, with its blobs, is held without asking
+anyone for its columns (`EnvelopeColumns::HandedOver`): the Beacon API built all
+of them, they were published beside the envelope, and they reach the chain actor
+through the same chain checks. Asking the execution client too would build,
+prove and publish the same 128 columns a second time. If they never land, the
+next slot's redrive asks peers for them.
+
 **Not done.**
 
 - No ask when a sidecar arrives, only on a block's first hold or an envelope's.
@@ -554,17 +564,11 @@ authentication, so an endpoint without a secret is refused at startup, before
 anything binds or connects. Clap cannot express "both or neither" across two
 optional flags, so the pairing is checked once, in `From<BeaconOptions>`.
 
-Blob fetching has no flag of its own: it is on whenever the node has an
-execution client.
+Blob fetching has no flag of its own: it is on whenever `--execution-endpoint` is set.
 
-With **neither** flag, a build with the `include-ethrex` feature starts the
-ethrex it embeds and uses it as its execution client, configured by the
-`--ethrex.*` flags; every call above then goes to ethrex's own handlers in
-process instead of over HTTP, with the same timeouts and the same retries
-after a timeout (see [Embedded ethrex](./ethrex.md)). In any other build the
-follower contacts no execution client and every block gets
-`PayloadValidity::NotRequired`, which is exactly what it did before any of this
-existed.
+With **neither** flag, the follower contacts no execution client and every block
+gets `PayloadValidity::NotRequired`, which is exactly what it did before any of
+this existed. The node logs a warning at startup.
 
 Authentication is HMAC-SHA256 over a JOSE header and a claim set whose only
 member is `iat`. Execution clients accept about a minute of skew either way; a

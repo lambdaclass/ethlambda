@@ -18,13 +18,13 @@
 //!   PQ state does not have (EIP-8015). A gloas rule that reads one goes
 //!   through the state's own fallible accessor, which says so for heze.
 //! - The sync committees, which a PQ state does not have (EIP-8390), and the
-//!   payload timeliness committee window, whose rows are `PTC_SIZE_PQ` long at
+//!   payload timeliness committee window, whose rows are `PTC_SIZE_IZAR` long at
 //!   PQ (EIP-8530): [`BeaconState::ptc_window_row`] and
 //!   [`BeaconState::set_ptc_window`] read and write the window at every one of
 //!   the three forks.
-//! - Each fork's own tail (heze's post-quantum registrations, PQ's
-//!   preregistrations and attesting sets), which only that fork's code reads,
-//!   off its own state.
+//! - Each fork's own tail (heze's post-quantum registrations, PQ's attesting
+//!   sets and core entry budget), which only that fork's code reads, off its
+//!   own state.
 //!
 //! PQ's builders are its own registry type ([`pq::Builders`]), whose records
 //! keep each XMSS key in its 48-byte form; the view borrows the gloas list
@@ -242,7 +242,7 @@ impl BeaconState {
     }
 
     /// The payload timeliness committee at `index` of the window: `PTC_SIZE`
-    /// members at gloas and heze, `PTC_SIZE_PQ` at PQ. `None` past the
+    /// members at gloas and heze, `PTC_SIZE_IZAR` at PQ. `None` past the
     /// window, and before gloas (and for lean).
     pub fn ptc_window_row(&self, index: usize) -> Option<&[ValidatorIndex]> {
         match self {

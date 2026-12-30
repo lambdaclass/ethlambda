@@ -1166,6 +1166,7 @@ mod tests {
             pubkey: pubkeys[0],
             status: "active_slashed".to_string(),
             slashed: true,
+            withdrawal_prefix: None,
         };
         context
             .slashed()

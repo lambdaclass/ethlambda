@@ -1,0 +1,16 @@
+# Planted bug: a shared retry gives up at the first lookup that ended, and the ones after it are never asked again
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::a_shared_retry_passes_over_lookups_that_ended_or_were_replaced
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..f02a9d3c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3377,7 +3377,7 @@ pub(crate) async fn retry_column_lookups(server: &mut P2PServer, lookups: Vec<(H
+             .filter(|pending| pending.lookup == lookup)
+         else {
+             trace!(%block_root, "Data column lookup ended during backoff, skipping retry");
+-            continue;
++            return;
+         };
+         pending.retry_due = false;
+         queue_unasked_columns(server, block_root, &mut batch);

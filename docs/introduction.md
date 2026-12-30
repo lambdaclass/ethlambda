@@ -26,7 +26,9 @@ It is split into five parts:
   [Prometheus metrics](./metrics.md), [checkpoint sync](./checkpoint_sync.md),
   and the [fork choice visualization](./fork_choice_visualization.md) served
   by the API.
-- **Development** collects notes for contributors, starting with the
+- **Development** collects notes for contributors: the
+  [development guide](./development.md) (code layout, `make` workflow, coding
+  conventions, test layout and dependency rules), and the
   [spec deviations](./spec_deviations.md) where ethlambda departs from leanSpec (Lean
   Chain) or consensus-specs (Beacon Chain).
 
@@ -61,3 +63,7 @@ For comparison and cross-client testing:
 - [grandine](https://github.com/grandinetech/lean/tree/main/lean_client) (Rust)
 - [gean](https://github.com/geanlabs/gean) (Go)
 - [Lantern](https://github.com/Pier-Two/lantern) (C)
+
+They share the [leanSpec](https://github.com/leanEthereum/leanSpec) Python reference
+specification, whose fixtures the spec tests run, and multi-client devnets are run with
+[lean-quickstart](https://github.com/blockblaz/lean-quickstart).

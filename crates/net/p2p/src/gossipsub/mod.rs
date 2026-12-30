@@ -8,7 +8,7 @@ pub use encoding::{
 pub(crate) use handler::beacon_wall_slot;
 pub(crate) use handler::operation_kind;
 #[cfg(test)]
-pub(crate) use handler::triage_attestation;
+pub(crate) use handler::triage_attestation_at;
 pub use handler::{
     handle_gossip_message, join_aggregator_subnets, leave_expired_aggregator_subnets,
     prune_attestation_pool, prune_operation_pool, publish_aggregated_attestation,

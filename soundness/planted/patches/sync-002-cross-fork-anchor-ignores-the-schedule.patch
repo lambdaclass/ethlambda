@@ -1,0 +1,18 @@
+# Planted bug: an anchor state past its block may be on any later fork, whatever the schedule says of the two slots
+# Invariant: SYNC-002
+# Expect: checkpoint_sync::tests::a_cross_fork_pair_the_schedule_does_not_explain_is_rejected
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..24c89ee7 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1259,9 +1259,7 @@ pub fn verify_anchor_forks(
+     }
+     verify(
+         block.slot() < state.slot()
+-            && block_fork < state_fork
+-            && fork_at_slot(block.slot(), config) == block_fork
+-            && fork_at_slot(state.slot(), config) == state_fork,
++            && block_fork < state_fork,
+         "anchor_block's fork matches anchor_state's, or anchor_state was upgraded past it",
+     )
+ }

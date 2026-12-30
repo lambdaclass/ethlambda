@@ -163,8 +163,8 @@ use crate::beacon::{
     emit_accepted,
     graffiti::{self, OwnVersion},
     proposal::{
-        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, prepared_build, randao_verification,
-        refuse_future_slot, require_gloas_slot,
+        Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, operation_candidates, prepared_build,
+        randao_verification, refuse_future_slot, require_gloas_slot,
     },
     ptc::require_gloas_or_absent,
     validator::head,
@@ -649,7 +649,7 @@ struct ProduceQuery {
     /// Read as the slot's fork's reveal ([`RandaoReveal::parse`]).
     randao_reveal: String,
     #[serde(default)]
-    graffiti: Option<H256>,
+    graffiti: Option<Bytes32>,
     include_payload: bool,
     /// A flag with no value, validated by [`randao_verification`] rather than
     /// parsed here, so a bad value gets its own message and not the generic
@@ -1778,6 +1778,12 @@ fn pre_gloas_payload(block: &containers::SignedBeaconBlock) -> Option<(Execution
 /// the proposer are noted in `construction` as each is known: the proposer as
 /// soon as the advanced state names it, before the payload inputs, so a
 /// failure there or a bad reveal is a failure of a construction that had both.
+///
+/// A `503` on an optimistic head, before anything is built or any bid is
+/// chosen: an optimistic node must not propose (`optimistic-sync.md`), and a
+/// block on an external bid is still a block on that head. From gloas on the
+/// head is the node fork choice picked
+/// ([`crate::shared::optimistic::head_at_is_optimistic`]).
 fn prepare(
     store: &Store,
     market: &SharedBuilderMarket,
@@ -1787,6 +1793,11 @@ fn prepare(
     construction: Option<&orbit::Construction>,
 ) -> Result<Prepared, ApiError> {
     let (head_root, head_state) = head(store)?;
+    if crate::shared::optimistic::head_at_is_optimistic(store, head_state.slot(), head_root) {
+        return Err(ApiError::ServiceUnavailable(
+            "the head's execution payload has not been validated yet",
+        ));
+    }
     if let Some(construction) = construction {
         construction.parent_chosen(head_root.0);
     }
@@ -2130,6 +2141,10 @@ fn body_candidates(
     let slot = prepared.state.slot();
     match (prepared.state.fork_name(), randao_reveal) {
         (ForkName::Pq, RandaoReveal::Vrf(randao_reveal)) => {
+            // Attester slashings are among them: Izar ends EIP-8560, so a PQ
+            // block may carry them (`operation_candidates` is where a gloas or
+            // heze block goes without).
+            //
             // The slashings first and the votes last, so the instant the vote
             // pool is copied, under its lock, is the one that fixes the whole
             // input: nothing either pool takes after it reaches this block.
@@ -2165,15 +2180,8 @@ fn body_candidates(
             // and API reads never wait on it.
             let snapshot = store.attestation_pool().snapshot_block_candidates();
             let attestations = snapshot.aggregate();
-            let operations = {
-                let pool = store.operation_pool();
-                Operations {
-                    proposer_slashings: pool.proposer_slashings(),
-                    attester_slashings: pool.attester_slashings(),
-                    voluntary_exits: pool.voluntary_exits(),
-                    bls_to_execution_changes: pool.bls_to_execution_changes(),
-                }
-            };
+            // Without attester slashings while EIP-8560 applies to the block.
+            let operations = operation_candidates(store, slot);
             let payload_attestations = ptc_pool
                 .lock()
                 .expect("payload attestation pool lock poisoned")
@@ -2722,11 +2730,10 @@ impl BlobSource {
 }
 
 pub(crate) fn parse_root(text: &str) -> Option<H256> {
-    let bytes: [u8; 32] = hex::decode(text.strip_prefix("0x")?)
-        .ok()?
-        .try_into()
-        .ok()?;
-    Some(H256(bytes))
+    if !text.starts_with("0x") {
+        return None;
+    }
+    H256::from_hex_str(text).ok()
 }
 
 /// The block and its post-state for `root`, waiting up to `timeout` for the
@@ -2950,12 +2957,19 @@ struct EnvelopeQuery {
 /// briefly for the block, see [`BLOCK_WAIT`]), naming the bid's builder, gas
 /// limit and block hash, with a payload that hashes to that block hash
 /// (`compute_execution_block_hash`), carry the proposer's signature
-/// under `DOMAIN_BEACON_BUILDER`, and come with the blobs the bid commits to,
+/// under `DOMAIN_BEACON_BUILDER`, pass the rest of gossip's rules
+/// (`gossip::envelope::publication_checks`: the block's slot, parent root,
+/// randao and requests root, the transaction count, and the post-state's
+/// parent hash, timestamp and withdrawals), at every level, since peers
+/// penalize a node that sends them an envelope that fails one, and come with
+/// the blobs the bid commits to,
 /// from the body (`Eth-Blob-Data-Included: true`) or from what
 /// `produceBlockV4` cached (`false`). The data columns are built from the
 /// blobs, checked against the bid's commitments, and gossiped with the
-/// envelope. Their cell proofs are verified only when the blobs came in the
-/// body: cached ones are this node's own execution client's (see the check).
+/// envelope. Their cell proofs are verified when the blobs came in the body
+/// and differ from the ones `produceBlockV4` cached for the block: cached
+/// ones, and blobs and proofs sent back byte for byte as cached, are this
+/// node's own execution client's (see the check).
 /// `broadcast_validation` adds the consensus checks, and the equivocation
 /// check after them (see [`EnvelopeValidation`]).
 // An axum handler takes each extractor as an argument.
@@ -3027,7 +3041,7 @@ async fn post_envelope_emitting(
     // The header says which fork's container the body is: the bytes do not.
     let Some(fork @ (ForkName::Gloas | ForkName::Heze | ForkName::Pq)) = consensus_version(headers)
     else {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas, heze or pq")
+        return ApiError::BadRequest("Eth-Consensus-Version must be gloas, heze or izar")
             .into_response();
     };
     let encoding = match BodyEncoding::from_headers(headers) {
@@ -3125,10 +3139,25 @@ async fn post_envelope_emitting(
     let commitments: Vec<_> = bid.blob_kzg_commitments.iter().copied().collect();
     let envelope_for_check = signed.clone();
     let config = store.config();
+    let gossip_store = store.clone();
     let checked = admission
         .publish_jobs
         .run_blocking(move || {
-            // The signature first: an envelope nobody authorized is refused
+            // Gossip's other rules, at every level: against the block (its
+            // slot, parent root, randao, requests root, transaction count),
+            // its post-state (parent hash, timestamp, withdrawals), the
+            // finalized slot and the envelope's own limits. Peers reject an
+            // envelope that fails one, and penalize the node that sent it.
+            ethlambda_state_transition::beacon::gossip::envelope::publication_checks(
+                &gossip_store,
+                &block,
+                &post_state,
+                &envelope_for_check,
+            )
+            .map_err(|outcome| {
+                crate::beacon::proposal::publication_refusal("envelope", &outcome)
+            })?;
+            // The signature next: an envelope nobody authorized is refused
             // before the block hash builds its tries over every transaction
             // and withdrawal of the payload.
             if !verify_execution_payload_envelope_signature(&post_state, &envelope_for_check)
@@ -3289,6 +3318,7 @@ mod tests {
     }
     use ethlambda_state_transition::beacon::helpers::accessors::get_beacon_proposer_index;
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+    use ethlambda_state_transition::beacon::stf::gloas::get_execution_requests_list;
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
@@ -3396,7 +3426,7 @@ mod tests {
     async fn producing_a_pre_gloas_slot_is_a_400_even_with_no_execution_client() {
         let state = with_signing_validators_at(ForkName::Fulu, 64);
         let head_slot = state.slot();
-        // The default schedule never reaches gloas.
+        // Mainnet's gloas epoch is far past this slot.
         let (store, _root) = beacon_store_with_config(state, Config::mainnet());
         let app = produce_app(store, None);
         let (status, json) = respond(
@@ -5228,105 +5258,160 @@ mod tests {
         assert!(EnvelopeValidation::parse(Some("full")).is_err());
     }
 
-    /// An envelope whose `prev_randao` is not its bid's passes the gossip
-    /// level, which checks the signature, the bid's builder, gas limit and
-    /// block hash, and that the payload hashes to that block hash, and is
-    /// refused, unpublished, at `consensus` and above. A valid one passes every
-    /// level.
-    ///
-    /// `prev_randao` is part of the hashed header, so such an envelope passes
-    /// the gossip level only for a block whose bid commits to the hash of the
-    /// payload carrying it, which is what the second block here does: its bid
-    /// names the right `prev_randao` and that payload's hash.
-    #[tokio::test]
-    async fn the_consensus_levels_refuse_what_gossip_lets_through() {
-        use ethlambda_state_transition::beacon::stf::gloas::get_execution_requests_list;
-        let state = state_to_build_on();
-        let produced = produced_without_blobs(&state);
-        let signature = sign_block(&state, &produced.block);
-        let (store, _root, post) = store_with_block(&state, &produced, signature);
-        let valid = signed_envelope(&post, &produced);
+    /// `signed` posted at `level` to a node holding `store`: the status, the
+    /// refusal's message (empty for none), and how many envelopes went to the
+    /// network.
+    async fn post_envelope_at(
+        store: &Store,
+        signed: &SignedExecutionPayloadEnvelope,
+        level: EnvelopeValidation,
+    ) -> (StatusCode, String, usize) {
+        let network = Arc::new(RecordingNetwork::default());
+        let p2p: RpcToP2PRef = network.clone();
+        let (headers, body) = envelope_request(Some("false"), signed.to_ssz());
+        let response = post_envelope_emitting(
+            store,
+            &p2p,
+            &PayloadCache::default(),
+            None,
+            &RpcAdmission::default(),
+            &headers,
+            Bytes::from(body),
+            Duration::from_millis(100),
+            level,
+        )
+        .await;
+        let (status, message) = refusal(response).await;
+        let published = network.envelopes.lock().unwrap().len();
+        (status, message, published)
+    }
 
-        let off_randao = Bytes32::repeat_byte(9);
-        let mut off_randao_payload = produced.envelope.payload.clone();
-        off_randao_payload.prev_randao = off_randao;
-        let off_randao_hash = compute_execution_block_hash(
-            &off_randao_payload,
-            produced.envelope.parent_beacon_block_root,
-            &get_execution_requests_list(&produced.envelope.execution_requests),
-        );
-        let committing =
-            produced_without_blobs_on(&state, |payload| payload.block_hash = off_randao_hash);
-        let signature = sign_block(&state, &committing.block);
-        let (committing_store, _root, committing_post) =
-            store_with_block(&state, &committing, signature);
-        let mut tampered_message = committing.envelope.clone();
-        tampered_message.payload.prev_randao = off_randao;
-        assert_eq!(
+    /// An envelope for a block built on `state` with `edit` applied to its
+    /// message, and nothing else wrong with it: the block's bid commits to the
+    /// hash of the edited payload (so it hashes to its block hash), and the
+    /// bid's builder signed it. Returns the store holding the block and the
+    /// envelope.
+    fn committed_envelope(
+        state: &BeaconState,
+        edit: impl Fn(&mut containers::gloas::ExecutionPayloadEnvelope),
+    ) -> (Store, SignedExecutionPayloadEnvelope) {
+        let hash_of = |message: &containers::gloas::ExecutionPayloadEnvelope| {
             compute_execution_block_hash(
-                &tampered_message.payload,
-                tampered_message.parent_beacon_block_root,
-                &get_execution_requests_list(&tampered_message.execution_requests),
-            ),
-            tampered_message.payload.block_hash,
+                &message.payload,
+                message.parent_beacon_block_root,
+                &get_execution_requests_list(&message.execution_requests),
+            )
+        };
+        let mut edited = produced_without_blobs(state).envelope;
+        edit(&mut edited);
+        let committed_hash = hash_of(&edited);
+        let committing =
+            produced_without_blobs_on(state, |payload| payload.block_hash = committed_hash);
+        let signature = sign_block(state, &committing.block);
+        let (store, root, post) = store_with_block(state, &committing, signature);
+        let mut message = committing.envelope.clone();
+        edit(&mut message);
+        assert_eq!(message.beacon_block_root, root);
+        assert_eq!(
+            hash_of(&message),
+            message.payload.block_hash,
             "the payload hashes to the block hash the bid commits to"
         );
-        let tampered = SignedExecutionPayloadEnvelope {
-            signature: sign_envelope(
-                &committing_post,
-                committing.block.proposer_index,
-                &tampered_message,
-            ),
-            message: tampered_message,
+        let signed = SignedExecutionPayloadEnvelope {
+            signature: sign_envelope(&post, committing.block.proposer_index, &message),
+            message,
         };
+        (store, signed)
+    }
 
-        let post_at = |store: &Store, signed: &SignedExecutionPayloadEnvelope, level| {
-            let (store, signed) = (store.clone(), signed.clone());
-            async move {
-                let network = Arc::new(RecordingNetwork::default());
-                let p2p: RpcToP2PRef = network.clone();
-                let (headers, body) = envelope_request(Some("false"), signed.to_ssz());
-                let response = post_envelope_emitting(
-                    &store,
-                    &p2p,
-                    &PayloadCache::default(),
-                    None,
-                    &RpcAdmission::default(),
-                    &headers,
-                    Bytes::from(body),
-                    Duration::from_millis(100),
-                    level,
-                )
-                .await;
-                let published = network.envelopes.lock().unwrap().len();
-                (response.status(), published)
-            }
-        };
+    const EVERY_LEVEL: [EnvelopeValidation; 3] = [
+        EnvelopeValidation::Gossip,
+        EnvelopeValidation::Consensus,
+        EnvelopeValidation::ConsensusAndEquivocation,
+    ];
 
-        for level in [
-            EnvelopeValidation::Gossip,
-            EnvelopeValidation::Consensus,
-            EnvelopeValidation::ConsensusAndEquivocation,
-        ] {
+    /// A valid envelope passes every level, its block's bid committing to its
+    /// payload's hash as [`committed_envelope`]'s do.
+    #[tokio::test]
+    async fn a_valid_envelope_passes_every_level() {
+        let state = state_to_build_on();
+        let (store, signed) = committed_envelope(&state, |_| {});
+        for level in EVERY_LEVEL {
+            let (status, message, published) = post_envelope_at(&store, &signed, level).await;
             assert_eq!(
-                post_at(&store, &valid, level).await,
+                (status, published),
                 (StatusCode::ACCEPTED, 1),
-                "{level:?}"
+                "{level:?}: {message}"
             );
         }
-        assert_eq!(
-            post_at(&committing_store, &tampered, EnvelopeValidation::Gossip).await,
-            (StatusCode::ACCEPTED, 1)
-        );
-        for level in [
-            EnvelopeValidation::Consensus,
-            EnvelopeValidation::ConsensusAndEquivocation,
-        ] {
-            assert_eq!(
-                post_at(&committing_store, &tampered, level).await,
-                (StatusCode::BAD_REQUEST, 0),
-                "{level:?}"
-            );
+    }
+
+    /// Gossip's `[REJECT]` rules on an envelope against its block, its
+    /// block's post-state and its own lists (consensus-specs #5821, the
+    /// envelope topic of gloas `p2p-interface.md`) hold at every level,
+    /// `gossip` included: peers reject an envelope that breaks one and
+    /// penalize the node that sent it. Each envelope here breaks one and
+    /// nothing else ([`committed_envelope`]), and is refused, unpublished,
+    /// naming the rule.
+    #[tokio::test]
+    async fn an_envelope_breaking_a_gossip_rule_is_refused_unpublished_at_every_level() {
+        type Edit = fn(&mut containers::gloas::ExecutionPayloadEnvelope);
+        let cases: [(&str, Edit); 8] = [
+            ("slot_mismatch", |message| message.payload.slot_number += 1),
+            ("parent_beacon_block_root_mismatch", |message| {
+                message.parent_beacon_block_root = H256::repeat_byte(3)
+            }),
+            ("prev_randao", |message| {
+                message.payload.prev_randao = Bytes32::repeat_byte(9)
+            }),
+            ("execution_requests_root_mismatch", |message| {
+                message.execution_requests.deposits = vec![containers::electra::DepositRequest {
+                    pubkey: Default::default(),
+                    withdrawal_credentials: Bytes32::ZERO,
+                    amount: 32_000_000_000,
+                    signature: Default::default(),
+                    index: 0,
+                }]
+                .into()
+            }),
+            ("parent_hash_mismatch", |message| {
+                message.payload.parent_hash = H256::repeat_byte(7)
+            }),
+            ("payload_timestamp", |message| {
+                message.payload.timestamp += 1
+            }),
+            ("withdrawals_mismatch", |message| {
+                message.payload.withdrawals = vec![containers::capella::Withdrawal {
+                    index: 0,
+                    validator_index: 0,
+                    address: Default::default(),
+                    amount: 1,
+                }]
+                .try_into()
+                .expect("within limit")
+            }),
+            ("empty_transaction", |message| {
+                message.payload.transactions = vec![Vec::<u8>::new().into()]
+                    .try_into()
+                    .expect("within limit")
+            }),
+        ];
+        let state = state_to_build_on();
+        for (rule, edit) in cases {
+            let (store, signed) = committed_envelope(&state, edit);
+            for level in EVERY_LEVEL {
+                let (status, message, published) = post_envelope_at(&store, &signed, level).await;
+                assert_eq!(
+                    (status, published),
+                    (StatusCode::BAD_REQUEST, 0),
+                    "{rule} at {level:?}: {message}"
+                );
+                assert_eq!(
+                    message,
+                    format!("the envelope fails gossip validation: reject: {rule}"),
+                    "{level:?}"
+                );
+            }
         }
     }
 
@@ -5928,64 +6013,215 @@ mod tests {
         );
     }
 
+    /// A held gloas block with one blob, its signed envelope, and the blob
+    /// with its cell proofs: what the tests of blobs a body sends back
+    /// against the cached ones start from.
+    struct SentBack {
+        store: Store,
+        root: H256,
+        slot: Slot,
+        signed: SignedExecutionPayloadEnvelope,
+        envelope: gloas::ExecutionPayloadEnvelope,
+        blob: Vec<u8>,
+        proofs: Vec<KzgProof>,
+    }
+
+    impl SentBack {
+        fn new() -> Self {
+            let WithBlob {
+                state,
+                produced,
+                blob,
+                proofs,
+            } = with_blob();
+            let signature = sign_block(&state, &produced.block);
+            let (store, root, post) = store_with_block(&state, &produced, signature);
+            let signed = signed_envelope(&post, &produced);
+            Self {
+                store,
+                root,
+                slot: produced.block.slot,
+                signed,
+                envelope: produced.envelope,
+                blob,
+                proofs,
+            }
+        }
+
+        /// The blob with one byte changed, which its proofs do not fit.
+        fn tampered(&self) -> Vec<u8> {
+            let mut tampered = self.blob.clone();
+            tampered[63] ^= 1;
+            tampered
+        }
+
+        /// A cache holding `blobs` and `proofs` under each of `keys`, as this
+        /// node's own production of a block would have cached them.
+        fn cache(
+            &self,
+            keys: &[(Slot, H256)],
+            blobs: &[Vec<u8>],
+            proofs: &[KzgProof],
+        ) -> PayloadCache {
+            let cache = PayloadCache::default();
+            for &(slot, root) in keys {
+                let payload = CachedPayload {
+                    envelope: self.envelope.clone().into(),
+                    blobs: blobs.to_vec(),
+                    cell_proofs: proofs.to_vec(),
+                };
+                let held = cache.insert(slot, root, Arc::new(payload), true);
+                assert!(held, "room in the cache");
+            }
+            cache
+        }
+
+        /// Posts the envelope with `blobs` and `proofs` in its body
+        /// (`Eth-Blob-Data-Included: true`) against `cache`, on a network of
+        /// its own: the answer's status, and how many columns went out with
+        /// each envelope published.
+        async fn post(
+            &self,
+            cache: &PayloadCache,
+            blobs: &[Vec<u8>],
+            proofs: &[KzgProof],
+        ) -> (StatusCode, Vec<usize>) {
+            let contents = GloasSignedEnvelopeContents {
+                signed_execution_payload_envelope: self.signed.clone(),
+                kzg_proofs: CellKzgProofs::try_from(proofs.to_vec()).unwrap(),
+                blobs: blobs_list(blobs.to_vec()).unwrap(),
+            };
+            let network = Arc::new(RecordingNetwork::default());
+            let p2p: RpcToP2PRef = network.clone();
+            let (headers, body) = envelope_request(Some("true"), contents.to_ssz());
+            let wait = Duration::from_millis(100);
+            let response =
+                post_envelope_waiting(&self.store, &p2p, cache, &headers, &body, wait).await;
+            let published = network
+                .envelopes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, columns)| columns.len())
+                .collect();
+            (response.status(), published)
+        }
+    }
+
     /// Blobs sent back as this node's own production cached them are taken
     /// from the cache, their proofs not verified again; blobs that differ
     /// from the cached ones are the caller's, and are verified.
     #[tokio::test]
     async fn blobs_sent_back_as_cached_are_not_verified_again_and_others_are() {
-        let WithBlob {
-            state,
-            produced,
-            blob,
-            proofs,
-        } = with_blob();
-        let signature = sign_block(&state, &produced.block);
-        let (store, root, post) = store_with_block(&state, &produced, signature);
-        let signed = signed_envelope(&post, &produced);
-        let wait = Duration::from_millis(100);
-        let contents = |blob: &[u8]| GloasSignedEnvelopeContents {
-            signed_execution_payload_envelope: signed.clone(),
-            kzg_proofs: CellKzgProofs::try_from(proofs.clone()).unwrap(),
-            blobs: blobs_list(vec![blob.to_vec()]).unwrap(),
-        };
-        let cached = |blob: &[u8]| {
-            let cache = PayloadCache::default();
-            let payload = CachedPayload {
-                envelope: produced.envelope.clone().into(),
-                blobs: vec![blob.to_vec()],
-                cell_proofs: proofs.clone(),
-            };
-            let held = cache.insert(produced.block.slot, root, Arc::new(payload), true);
-            assert!(held, "room in the cache");
-            cache
-        };
-        let mut tampered = blob.clone();
-        tampered[63] ^= 1;
+        let sent = SentBack::new();
+        let own = [(sent.slot, sent.root)];
+        let tampered = vec![sent.tampered()];
 
         // The cache holds a blob its proofs do not fit, and the body sends
-        // that same blob back: accepted, so its proofs were not verified.
-        let network = Arc::new(RecordingNetwork::default());
-        let p2p: RpcToP2PRef = network.clone();
-        let (headers, body) = envelope_request(Some("true"), contents(&tampered).to_ssz());
-        let cache = cached(&tampered);
-        let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        // that same blob and those same proofs back: accepted, every column
+        // published, so its proofs were not verified.
+        let cache = sent.cache(&own, &tampered, &sent.proofs);
+        let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
-            network.envelopes.lock().unwrap()[0].1.len(),
-            ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS
+            published,
+            [ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS]
         );
 
-        // The cache holds the real blob and the body an altered one: the
-        // body's blob is the caller's, verified, and refused.
-        let rejected = Arc::new(RecordingNetwork::default());
-        let p2p: RpcToP2PRef = rejected.clone();
-        let cache = cached(&blob);
-        let response = post_envelope_waiting(&store, &p2p, &cache, &headers, &body, wait).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(rejected.envelopes.lock().unwrap().is_empty());
+        // The cache holds the real blob and the body an altered one under the
+        // same proofs: the body's blob is the caller's, verified, and
+        // refused, with nothing published.
+        let cache = sent.cache(&own, std::slice::from_ref(&sent.blob), &sent.proofs);
+        let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(published.is_empty());
+    }
+
+    /// The cached blob sent back under other proofs is not what the cache
+    /// holds: the proofs are compared with the cached ones as well as the
+    /// blobs, so these are the caller's, verified, and refused.
+    #[tokio::test]
+    async fn cell_proofs_unlike_the_cached_ones_are_verified_even_with_the_cached_blob() {
+        let sent = SentBack::new();
+        // As many proofs as the cached ones, each a valid point, two of them
+        // in each other's place: only the KZG check tells them apart.
+        let mut swapped = sent.proofs.clone();
+        swapped.swap(0, 1);
+        assert_ne!(swapped, sent.proofs);
+        let blobs = [sent.blob.clone()];
+        let cache = sent.cache(&[(sent.slot, sent.root)], &blobs, &sent.proofs);
+        let (status, published) = sent.post(&cache, &blobs, &swapped).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(published.is_empty());
+    }
+
+    /// The cache is read for the envelope's own slot and block root only: the
+    /// same blob and proofs held under another slot or another block are no
+    /// production of this block, so the body's are verified, and refused.
+    #[tokio::test]
+    async fn cached_blobs_are_taken_only_for_their_own_slot_and_block_root() {
+        let sent = SentBack::new();
+        let tampered = vec![sent.tampered()];
+        let other_root = H256::repeat_byte(0xab);
+        assert_ne!(other_root, sent.root);
+
+        // Under the block's own key they are taken, proofs unverified.
+        let cache = sent.cache(&[(sent.slot, sent.root)], &tampered, &sent.proofs);
+        let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            published,
+            [ethlambda_types::beacon::preset::NUMBER_OF_COLUMNS]
+        );
+
+        for key in [(sent.slot + 1, sent.root), (sent.slot, other_root)] {
+            let cache = sent.cache(&[key], &tampered, &sent.proofs);
+            let (status, published) = sent.post(&cache, &tampered, &sent.proofs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "cached under {key:?}");
+            assert!(published.is_empty(), "cached under {key:?}");
+        }
+    }
+
+    /// Lists one blob or one proof longer or shorter than the cached ones are
+    /// not the cached ones, whatever they share with them: the cache is taken
+    /// only for blobs and proofs equal in full, and a body one off is refused
+    /// with nothing published.
+    #[tokio::test]
+    async fn blobs_or_proofs_more_or_fewer_than_the_cached_ones_are_refused() {
+        let sent = SentBack::new();
+        let blob = sent.blob.clone();
+        let proofs = sent.proofs.clone();
+        let cache = sent.cache(
+            &[(sent.slot, sent.root)],
+            std::slice::from_ref(&blob),
+            &proofs,
+        );
+        let cases = [
+            ("no blob", Vec::new(), Vec::new()),
+            (
+                "a blob more",
+                vec![blob.clone(), blob.clone()],
+                [proofs.clone(), proofs.clone()].concat(),
+            ),
+            (
+                "a proof fewer",
+                vec![blob.clone()],
+                proofs[..proofs.len() - 1].to_vec(),
+            ),
+            (
+                "a proof more",
+                vec![blob.clone()],
+                [proofs.clone(), vec![proofs[0]]].concat(),
+            ),
+        ];
+        for (case, blobs, body_proofs) in cases {
+            let (status, published) = sent.post(&cache, &blobs, &body_proofs).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+            assert!(published.is_empty(), "{case}");
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "builder_market_tests.rs"]
-mod builder_market_tests;
+pub(crate) mod builder_market_tests;

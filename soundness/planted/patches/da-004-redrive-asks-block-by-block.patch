@@ -1,0 +1,18 @@
+# Planted bug: the once-a-slot re-ask sends one message per held block
+# Invariant: DA-004
+# Expect: tests::the_tick_asks_for_every_held_block_in_one_message
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index e538cc20..6241f735 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -4718,7 +4718,9 @@ impl BlockChainServer {
+     async fn redrive_held_columns(&mut self) {
+         let mut asks = self.redrive_held_blocks().await;
+         asks.extend(self.redrive_envelopes_awaiting_columns());
+-        self.request_missing_columns_together(asks);
++        for ask in asks {
++            self.request_missing_columns_together(vec![ask]);
++        }
+     }
+ 
+     /// Re-import a held block once its last missing column lands.

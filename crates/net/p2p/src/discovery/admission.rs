@@ -36,8 +36,8 @@ use ethlambda_types::beacon::constants;
 use ethlambda_types::beacon::primitives::{Epoch, ForkDigest};
 
 use super::enr::{
-    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrForkId, FAR_FUTURE_EPOCH, NFD_ENR_KEY, read_ip,
-    read_public_key, read_quic_port, read_tcp_port, subnets_from_attnets,
+    ATTNETS_ENR_KEY, CGC_ENR_KEY, ETH2_ENR_KEY, EnrEndpoint, EnrEndpoints, EnrForkId,
+    FAR_FUTURE_EPOCH, NFD_ENR_KEY, read_public_key, subnets_from_attnets,
 };
 use super::node_id::node_id_from_public_key;
 use crate::dial_addrs;
@@ -215,8 +215,9 @@ pub(crate) enum RejectReason {
     /// On a different network.
     ForkDigestMismatch,
     /// Discoverable over discv5, but advertises no dialable transport: neither a
-    /// libp2p QUIC port nor a libp2p TCP port (see [`read_quic_port`] for what
-    /// "dialable" folds together; a `0` port is treated as absent either way).
+    /// libp2p QUIC port nor a libp2p TCP port at any address it names (see
+    /// [`EnrEndpoints`] for which port entries count for which address; a `0`
+    /// port is treated as absent either way).
     NoDialableTransport,
     /// No `secp256k1` entry, or one that is not a valid key.
     BadPublicKey,
@@ -476,10 +477,10 @@ fn admit(
     // Mainnet peers widely advertise a `quic` entry that does not answer, so
     // accepting TCP as well is what keeps a dial from timing out with nowhere to
     // fall back to. A `0` port is absent for either transport: it RLP-decodes
-    // the same way an absent entry does, and is undialable regardless.
-    let quic_port = read_quic_port(record);
-    let tcp_port = read_tcp_port(pairs);
-    if quic_port.is_none() && tcp_port.is_none() {
+    // the same way an absent entry does, and is undialable regardless. A record
+    // that names no address at all is `MissingAddress`'s, whatever its ports.
+    let endpoints: Vec<EnrEndpoint> = EnrEndpoints::of(record).iter().collect();
+    if !endpoints.is_empty() && !endpoints.iter().any(EnrEndpoint::is_dialable) {
         return Err(RejectReason::NoDialableTransport);
     }
 
@@ -487,7 +488,15 @@ fn admit(
     let node_id = node_id_from_public_key(&public_key);
     let peer_id = PeerId::from_public_key(&libp2p::identity::PublicKey::from(public_key));
 
-    let ip = read_ip(pairs).ok_or(RejectReason::MissingAddress)?;
+    if endpoints.is_empty() {
+        return Err(RejectReason::MissingAddress);
+    }
+    // IPv4 first, and QUIC before TCP at each address: one dial takes them all
+    // and tries them in this order.
+    let addrs = endpoints
+        .iter()
+        .flat_map(|at| dial_addrs(at.ip, at.quic_port, at.tcp_port, peer_id))
+        .collect();
 
     let subnets = pairs
         .extra(ATTNETS_ENR_KEY)
@@ -507,7 +516,7 @@ fn admit(
     Ok(DiscoveredPeer {
         node_id,
         peer_id,
-        addrs: dial_addrs(ip, quic_port, tcp_port, peer_id),
+        addrs,
         subnets,
         custody_group_count,
         fork_recheck: None,
@@ -606,9 +615,12 @@ mod tests {
     use ethrex_p2p::utils::public_key_from_signing_key;
     use libssz::SszEncode;
     use std::collections::HashSet;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::super::enr::{QUIC_ENR_KEY, encode_attnets};
+    use super::super::enr::{
+        LocalEnrParams, QUIC_ENR_KEY, QUIC6_ENR_KEY, TCP6_ENR_KEY, UDP6_ENR_KEY, build_local_enr,
+        encode_attnets,
+    };
 
     /// The committee count these tests admit against. `set_attnets` encodes to
     /// the same width, so the subnets below are all meant to be in range.
@@ -823,6 +835,173 @@ mod tests {
         });
         assert_eq!(
             admit_record(&record),
+            Err(RejectReason::NoDialableTransport)
+        );
+    }
+
+    const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7);
+
+    /// Move a record [`record_with`] built to [`V6`] alone, with no port yet.
+    fn set_ipv6_only(pairs: &mut NodeRecordPairs) {
+        set_eth2(pairs, EnrForkId::local());
+        pairs.ip = None;
+        pairs.udp_port = None;
+        pairs.ip6 = Some(V6);
+    }
+
+    /// `peer`'s dial addresses, without the peer id each of them ends in.
+    fn dialed_at(peer: &DiscoveredPeer) -> Vec<String> {
+        let suffix = format!("/p2p/{}", peer.peer_id);
+        let stripped = peer.addrs.iter().map(|addr| {
+            let addr = addr.to_string();
+            let stripped = addr.strip_suffix(&suffix);
+            stripped.expect("ends in the peer id").to_string()
+        });
+        stripped.collect()
+    }
+
+    #[test]
+    fn accepts_an_ipv6_peer_at_its_quic6_and_tcp6_ports() {
+        let record = record_with(|pairs| {
+            set_ipv6_only(pairs);
+            pairs.set_extra_int(UDP6_ENR_KEY, 9000);
+            pairs.set_extra_int(TCP6_ENR_KEY, 9001);
+            pairs.set_extra_int(QUIC6_ENR_KEY, 9002);
+        });
+        let peer = admit_record(&record).expect("accepted");
+        assert_eq!(
+            dialed_at(&peer),
+            [
+                "/ip6/2001:db8::7/udp/9002/quic-v1",
+                "/ip6/2001:db8::7/tcp/9001",
+            ]
+        );
+    }
+
+    /// The record this node publishes at an IPv6 address is one it would dial.
+    #[test]
+    fn accepts_the_record_a_node_publishes_on_ipv6() {
+        let record = build_local_enr(&LocalEnrParams {
+            signer: secp256k1::SecretKey::new(&mut rand::rngs::OsRng),
+            ip: V6.into(),
+            discovery_port: 9000,
+            p2p_port: 9001,
+            subscription_subnets: HashSet::new(),
+            attestation_committee_count: TEST_COMMITTEE_COUNT,
+            fork_id: EnrForkId::local(),
+            next_fork_digest: None,
+            custody_group_count: None,
+            syncnets: false,
+        })
+        .expect("ENR builds");
+        let peer = admit_record(&record).expect("accepted");
+        assert_eq!(
+            dialed_at(&peer),
+            [
+                "/ip6/2001:db8::7/udp/9001/quic-v1",
+                "/ip6/2001:db8::7/tcp/9001",
+            ]
+        );
+    }
+
+    /// EIP-778 has `tcp` stand for both addresses when there is no `tcp6`.
+    #[test]
+    fn an_ipv6_peer_without_tcp6_is_dialed_at_its_tcp_port() {
+        let record = record_with(|pairs| {
+            set_ipv6_only(pairs);
+            pairs.tcp_port = Some(9001);
+        });
+        let peer = admit_record(&record).expect("accepted");
+        assert_eq!(dialed_at(&peer), ["/ip6/2001:db8::7/tcp/9001"]);
+    }
+
+    /// Only a missing `tcp6` falls back to `tcp`. One the record carries is its
+    /// answer for IPv6 even when no port can be read from it (70000, a leading
+    /// zero byte, a list), so a peer at an IPv6 address alone, whose only other
+    /// port is that `tcp`, has nothing to dial.
+    #[test]
+    fn rejects_an_ipv6_peer_whose_only_tcp6_is_unreadable() {
+        let unreadable: [&[u8]; 3] = [
+            &[0x83, 0x01, 0x11, 0x70],
+            &[0x82, 0x00, 0x05],
+            &[0xc2, 0x01, 0x02],
+        ];
+        for raw in unreadable {
+            let record = record_with(|pairs| {
+                set_ipv6_only(pairs);
+                pairs.tcp_port = Some(9001);
+                let entry = (TCP6_ENR_KEY.to_vec().into(), raw.to_vec().into());
+                pairs.extra_fields.push(entry);
+            });
+            assert_eq!(
+                admit_record(&record),
+                Err(RejectReason::NoDialableTransport),
+                "tcp6 = {raw:02x?}"
+            );
+        }
+    }
+
+    /// `quic` is IPv4's port alone, so it makes nothing dialable at an IPv6
+    /// address, and neither does a discv5 port.
+    #[test]
+    fn rejects_an_ipv6_peer_whose_only_libp2p_port_is_quic() {
+        let record = record_with(|pairs| {
+            set_ipv6_only(pairs);
+            set_quic(pairs, 9001);
+            pairs.set_extra_int(UDP6_ENR_KEY, 9000);
+        });
+        assert_eq!(
+            admit_record(&record),
+            Err(RejectReason::NoDialableTransport)
+        );
+    }
+
+    #[test]
+    fn a_dual_stack_peer_is_dialed_at_each_address_on_its_own_ports() {
+        let record = record_with(|pairs| {
+            set_eth2(pairs, EnrForkId::local());
+            pairs.ip6 = Some(V6);
+            pairs.tcp_port = Some(9001);
+            set_quic(pairs, 9002);
+            pairs.set_extra_int(TCP6_ENR_KEY, 9003);
+            pairs.set_extra_int(QUIC6_ENR_KEY, 9004);
+        });
+        let peer = admit_record(&record).expect("accepted");
+        assert_eq!(
+            dialed_at(&peer),
+            [
+                "/ip4/127.0.0.1/udp/9002/quic-v1",
+                "/ip4/127.0.0.1/tcp/9001",
+                "/ip6/2001:db8::7/udp/9004/quic-v1",
+                "/ip6/2001:db8::7/tcp/9003",
+            ]
+        );
+    }
+
+    /// One address with a port to dial is enough, whichever it is.
+    #[test]
+    fn a_dual_stack_peer_with_ports_at_one_address_is_dialed_there() {
+        let v6_only = record_with(|pairs| {
+            set_eth2(pairs, EnrForkId::local());
+            pairs.ip6 = Some(V6);
+            pairs.set_extra_int(TCP6_ENR_KEY, 9003);
+        });
+        let peer = admit_record(&v6_only).expect("accepted");
+        assert_eq!(dialed_at(&peer), ["/ip6/2001:db8::7/tcp/9003"]);
+
+        let v4_only = record_with(|pairs| {
+            set_admissible_entries(pairs);
+            pairs.ip6 = Some(V6);
+        });
+        let peer = admit_record(&v4_only).expect("accepted");
+        assert_eq!(dialed_at(&peer), ["/ip4/127.0.0.1/udp/9001/quic-v1"]);
+
+        let neither = record_with(|pairs| {
+            set_eth2(pairs, EnrForkId::local());
+            pairs.ip6 = Some(V6);
+        });
+        assert_eq!(
+            admit_record(&neither),
             Err(RejectReason::NoDialableTransport)
         );
     }

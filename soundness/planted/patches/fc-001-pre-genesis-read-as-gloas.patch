@@ -1,0 +1,16 @@
+# Planted bug: before genesis, where every epoch is in the future, a standalone attester slashing is already ignored
+# Invariant: FC-001
+# Expect: beacon::gossip::operations::tests::eip_8560_does_not_apply_before_genesis
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+index 0cd634ce0..b4c760225 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/operations.rs
+@@ -242,7 +242,7 @@ impl SeenOperations {
+ /// it, so the three cannot disagree about when the rule starts.
+ pub fn attester_slashings_disabled(store: &Store, now_ms: u64) -> bool {
+     slot_with_disparity(&store.config(), now_ms)
+-        .is_some_and(|slot| store.eip_8560_applies(compute_epoch_at_slot(slot)))
++        .is_none_or(|slot| store.eip_8560_applies(compute_epoch_at_slot(slot)))
+ }
+ 
+ /// Everything the specification checks before it reads the head state: the

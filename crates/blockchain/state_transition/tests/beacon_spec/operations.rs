@@ -38,7 +38,7 @@
 //!   behaviorally different) and `process_deposit` (behaviorally different:
 //!   a deposit is queued rather than credited) as its own functions from
 //!   there on. `attester_slashing`'s container changes shape again at gloas
-//!   (EIP-7688's unbounded `AttestingIndices`), so gloas gets its own
+//!   (EIP-7688's progressive `AttestingIndices`), so gloas gets its own
 //!   transcription too, not behaviorally different either.
 //! - `attestation` needs both. The container
 //!   ([`phase0::Attestation`]) is the one phase0, altair, bellatrix, capella,
@@ -104,7 +104,7 @@
 //!   `process_attestation`, and `process_voluntary_exit` as unmodified, so
 //!   electra's functions serve fulu's cases for those five too, and it lists
 //!   `process_deposit` as removed outright rather than modified (no release
-//!   through beta.6 ships fulu `operations/deposit` fixtures, so that arm is
+//!   through v1.7.3 ships fulu `operations/deposit` fixtures, so that arm is
 //!   untested either way). `deposit_request` is the one exception with a genuine fulu-only
 //!   function: it drops the statement that sets
 //!   `deposit_requests_start_index`, since fulu retires the eth1-bridge
@@ -129,7 +129,7 @@
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{
-    BeaconState, altair, bellatrix, capella, deneb, electra, gloas, heze, phase0, shared,
+    BeaconState, altair, bellatrix, capella, deneb, electra, gloas, heze, phase0, pq, shared,
 };
 use ethlambda_state_transition::beacon::helpers::accessors::{
     ActiveBalanceCache, CommitteeCache, PubkeyIndexCache, get_beacon_proposer_index,
@@ -137,12 +137,14 @@ use ethlambda_state_transition::beacon::helpers::accessors::{
 use ethlambda_state_transition::beacon::primitives::{HashTreeRoot as _, Slot};
 use ethlambda_state_transition::beacon::stf::altair as altair_stf;
 use ethlambda_state_transition::beacon::stf::bellatrix as bellatrix_stf;
+use ethlambda_state_transition::beacon::stf::block::RandaoVerification;
 use ethlambda_state_transition::beacon::stf::capella as capella_stf;
 use ethlambda_state_transition::beacon::stf::deneb as deneb_stf;
 use ethlambda_state_transition::beacon::stf::electra as electra_stf;
 use ethlambda_state_transition::beacon::stf::fulu as fulu_stf;
 use ethlambda_state_transition::beacon::stf::gloas as gloas_stf;
 use ethlambda_state_transition::beacon::stf::heze as heze_stf;
+use ethlambda_state_transition::beacon::stf::pq as pq_stf;
 use ethlambda_state_transition::beacon::stf::signatures::SignatureBatch;
 use ethlambda_state_transition::beacon::stf::{ExecutionEngine, block, operations};
 use libtest_mimic::{Failed, Trial};
@@ -316,11 +318,21 @@ fn run(
                     block.body.hash_tree_root(),
                 )
             }
+            // PQ's body drops more fields and carries leanXMSS signatures.
+            ForkName::Pq => {
+                let block: pq::BeaconBlock = case.ssz("block");
+                block::process_block_header(
+                    state,
+                    block.slot,
+                    block.proposer_index,
+                    block.parent_root,
+                    block.body.hash_tree_root(),
+                )
+            }
             // No `other` arm: the patterns above already cover every `ForkName`
             // there is, so a catch-all here would be dead code rather than a
             // safety net. `Lean` is covered by name for the same reason, rather
             // than swept into one; see `lean_is_not_a_fixture_fork`.
-            ForkName::Pq => pq_is_not_a_fixture_fork("block_header"),
             ForkName::Lean => lean_is_not_a_fixture_fork("block_header"),
         },
         // Through fulu, `process_attestation` is handed the proposer its
@@ -399,7 +411,7 @@ fn run(
                     })
                     .map(|_reward| ())
             }
-            // Gloas reshapes the container a third time (EIP-7688's unbounded
+            // Gloas reshapes the container a third time (EIP-7688's progressive
             // `AttestingIndices`) and modifies the function again (the new
             // `parent_slot` argument and the builder-payment weight
             // accounting, EIP-7732), so this reads the case's own `meta.yaml`
@@ -420,7 +432,13 @@ fn run(
                 )
                 .map(|_reward| ())
             }
-            ForkName::Pq => pq_is_not_a_fixture_fork("attestation"),
+            // PQ's attestation carries one leanXMSS signature per attester
+            // (EIP-8558), checked in place rather than deferred.
+            ForkName::Pq => {
+                let attestation: pq::Attestation = case.ssz("attestation");
+                let meta: AttestationMeta = case.yaml("meta");
+                pq_stf::process_attestation(state, &attestation, meta.parent_slot, committees, None)
+            }
             ForkName::Lean => lean_is_not_a_fixture_fork("attestation"),
         },
         "attester_slashing" => match case.fork {
@@ -455,7 +473,7 @@ fn run(
                 )
                 .map(|_reward| ())
             }
-            // Gloas's container widens again (EIP-7688's unbounded
+            // Gloas's container changes again (EIP-7688's progressive
             // `AttestingIndices`); the function is still not behaviorally
             // modified, only transcribed against gloas's own type.
             // Heze keeps gloas's container and function.
@@ -470,7 +488,10 @@ fn run(
                 )
                 .map(|_reward| ())
             }
-            ForkName::Pq => pq_is_not_a_fixture_fork("attester_slashing"),
+            ForkName::Pq => {
+                let slashing: pq::AttesterSlashing = case.ssz("attester_slashing");
+                pq_stf::process_attester_slashing(state, &slashing, config, &active_balances)
+            }
             ForkName::Lean => lean_is_not_a_fixture_fork("attester_slashing"),
         },
         // `ProposerSlashing` never changes shape, container included, gloas's
@@ -478,6 +499,11 @@ fn run(
         // function: gloas's clearing of the slashed proposer's
         // `BuilderPendingPayment`s lives in `slash_validator`, which every
         // fork's copy reaches.
+        // PQ's carries leanXMSS signatures.
+        "proposer_slashing" if case.fork == ForkName::Pq => {
+            let slashing: pq::ProposerSlashing = case.ssz("proposer_slashing");
+            pq_stf::process_proposer_slashing(state, &slashing, config, &active_balances)
+        }
         "proposer_slashing" => {
             let slashing: shared::ProposerSlashing = case.ssz("proposer_slashing");
             operations::process_proposer_slashing(
@@ -506,7 +532,7 @@ fn run(
             // specification removes `process_deposit` outright rather than
             // modifying it (`beacon-chain.md`'s "Modified `process_operations`":
             // `assert len(body.deposits) == 0`, no call at all), so this
-            // fulu arm is dead in practice: no release through beta.6 ships
+            // fulu arm is dead in practice: no release through v1.7.3 ships
             // fulu `operations/deposit` fixtures. Kept rather than dropped so a
             // future fixture release that does ship one fails loudly through
             // whatever electra's function rejects it for, not silently
@@ -693,12 +719,18 @@ fn run(
             // deterministic from the state alone. This is the one fork whose
             // arm reads no operation file at all.
             // Heze keeps gloas's function.
-            ForkName::Gloas | ForkName::Heze => gloas_stf::process_withdrawals(state),
-            ForkName::Pq => pq_is_not_a_fixture_fork("withdrawals"),
+            // PQ's change (the sweep's threshold) is inside it.
+            ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
+                gloas_stf::process_withdrawals(state)
+            }
             ForkName::Lean => lean_is_not_a_fixture_fork("withdrawals"),
         },
         // New in gloas (EIP-7732): the block's binding commitment to a
         // builder's payload.
+        "execution_payload_bid" if case.fork == ForkName::Pq => {
+            let signed_bid: pq::SignedExecutionPayloadBid = case.ssz("execution_payload_bid");
+            pq_stf::process_execution_payload_bid(state, &signed_bid, config)
+        }
         "execution_payload_bid" => {
             let signed_bid: gloas::SignedExecutionPayloadBid = case.ssz("execution_payload_bid");
             gloas_stf::process_execution_payload_bid(state, &signed_bid, config, signatures)
@@ -730,6 +762,16 @@ fn run(
                     &pubkey_indices,
                 )
             }
+            ForkName::Pq => {
+                let block: pq::BeaconBlock = case.ssz("block");
+                pq_stf::process_parent_execution_payload(
+                    state,
+                    &block,
+                    config,
+                    &active_balances,
+                    &pubkey_indices,
+                )
+            }
             fork => {
                 return Err(format!(
                     "parent_execution_payload has no handler for fork `{fork}`"
@@ -745,6 +787,17 @@ fn run(
         // cases too. `ConsolidationRequest` and `WithdrawalRequest` are
         // likewise electra's own containers, reused unchanged, so no fork
         // match is needed for either the type or the call.
+        // PQ ignores a request naming a BLS key (EIP-8530).
+        "consolidation_request" if case.fork == ForkName::Pq => {
+            let request: electra::ConsolidationRequest = case.ssz("consolidation_request");
+            pq_stf::process_consolidation_request(
+                state,
+                &request,
+                config,
+                &active_balances,
+                &pubkey_indices,
+            )
+        }
         "consolidation_request" => {
             let request: electra::ConsolidationRequest = case.ssz("consolidation_request");
             electra_stf::process_consolidation_request(
@@ -782,9 +835,23 @@ fn run(
                 let request: electra::DepositRequest = case.ssz("deposit_request");
                 electra_stf::process_deposit_request(state, &request)
             }
-            ForkName::Pq => pq_is_not_a_fixture_fork("deposit_request"),
+            ForkName::Pq => {
+                let request: electra::DepositRequest = case.ssz("deposit_request");
+                pq_stf::process_deposit_request(state, &request)
+            }
             ForkName::Lean => lean_is_not_a_fixture_fork("deposit_request"),
         },
+        // PQ ignores a request naming a BLS key (EIP-8530).
+        "withdrawal_request" if case.fork == ForkName::Pq => {
+            let request: electra::WithdrawalRequest = case.ssz("withdrawal_request");
+            pq_stf::process_withdrawal_request(
+                state,
+                &request,
+                config,
+                &active_balances,
+                &pubkey_indices,
+            )
+        }
         "withdrawal_request" => {
             let request: electra::WithdrawalRequest = case.ssz("withdrawal_request");
             electra_stf::process_withdrawal_request(
@@ -799,9 +866,17 @@ fn run(
         // exit requests, applied by `apply_parent_execution_payload` the same
         // way the validator registry's own deposit/withdrawal/consolidation
         // requests are.
+        "builder_deposit_request" if case.fork == ForkName::Pq => {
+            let request: gloas::BuilderDepositRequest = case.ssz("builder_deposit_request");
+            pq_stf::process_builder_deposit_request(state, &request, config)
+        }
         "builder_deposit_request" => {
             let request: gloas::BuilderDepositRequest = case.ssz("builder_deposit_request");
             gloas_stf::process_builder_deposit_request(state, &request, config)
+        }
+        "builder_exit_request" if case.fork == ForkName::Pq => {
+            let request: gloas::BuilderExitRequest = case.ssz("builder_exit_request");
+            pq_stf::process_builder_exit_request(state, &request, config)
         }
         "builder_exit_request" => {
             let request: gloas::BuilderExitRequest = case.ssz("builder_exit_request");
@@ -824,6 +899,12 @@ fn run(
                 case.ssz("builder_pq_registration_request");
             heze_stf::process_builder_pq_registration_request(state, &request)
         }
+        // New in PQ: the RANDAO reveal as a VRF proof (EIP-8530), read off a
+        // whole block body.
+        "randao" => {
+            let body: pq::BeaconBlockBody = case.ssz("body");
+            pq_stf::process_randao(state, &body.randao_reveal, RandaoVerification::Verify)
+        }
         other => return Err(format!("unhandled operation `{other}`")),
     };
 
@@ -844,7 +925,10 @@ pub fn trials() -> Vec<Trial> {
             // shuffling's committee key sums when they are warm, and a fresh
             // cache is never warm, so the case runs a second time on a copy
             // of the pre-state with the sums built. Both runs must agree.
-            let warm_run = (handler == "attestation" && case.fork >= ForkName::Electra)
+            // PQ aggregates no keys, so it has no sums to warm.
+            let warm_run = (handler == "attestation"
+                && case.fork >= ForkName::Electra
+                && case.fork != ForkName::Pq)
                 .then(|| state.clone());
 
             let outcome = apply(&handler, case, &mut state, &config, &CommitteeCache::default());
@@ -899,6 +983,7 @@ fn every_shipped_handler_is_dispatched() -> Result<(), Failed> {
         "parent_execution_payload",
         "payload_attestation",
         "proposer_slashing",
+        "randao",
         "sync_aggregate",
         "validator_pq_registration_request",
         "voluntary_exit",

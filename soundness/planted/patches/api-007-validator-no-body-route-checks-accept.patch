@@ -1,0 +1,18 @@
+# Planted bug: POST /eth/v1/validator/beacon_committee_subscriptions takes the json_only layer, so a request whose Accept refuses JSON is a 406 though the route answers no body
+# Invariant: API-007
+# Expect: beacon::validator::tests::a_route_answering_no_body_ignores_accept
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..a0cdb470 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -106,7 +106,9 @@ pub(crate) fn routes() -> Router<Store> {
+         // A `200` with no body: there is no answer an `Accept` could refuse.
+         .route(
+             "/eth/v1/validator/beacon_committee_subscriptions",
+-            post(post_committee_subscriptions).route_layer(json_body()),
++            post(post_committee_subscriptions)
++                .route_layer(json_body())
++                .route_layer(json_answer()),
+         )
+         .route(
+             "/eth/v1/validator/prepare_beacon_proposer",

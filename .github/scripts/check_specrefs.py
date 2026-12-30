@@ -44,9 +44,9 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-SPEC_VERSION = "v1.7.0-beta.6"
+SPEC_VERSION = "v1.7.3"
 SPEC_URL = f"https://github.com/ethereum/consensus-specs/archive/refs/tags/{SPEC_VERSION}.tar.gz"
-SPEC_SHA256 = "1214dbc70d90685cdf17b4eb2e2128eb28dc3add9a7f5e47c2929140f0345d69"
+SPEC_SHA256 = "a138e4c7f95c77f9b4662e294ae940ae5223512da36db5a54a9b7f93b7f4a005"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SRC_DIR = Path("crates/blockchain/state_transition/src/beacon")

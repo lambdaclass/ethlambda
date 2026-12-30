@@ -1,0 +1,19 @@
+# Planted bug: held blocks and held envelopes are re-asked for in two messages
+# Invariant: DA-004
+# Expect: beacon_envelope::tests::the_tick_asks_for_held_blocks_and_held_envelopes_in_one_message
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index e538cc20..2b6ab36c 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -4716,8 +4716,9 @@ impl BlockChainServer {
+     /// once, and a request per held root per custodian, every slot, is what
+     /// went past it.
+     async fn redrive_held_columns(&mut self) {
+-        let mut asks = self.redrive_held_blocks().await;
+-        asks.extend(self.redrive_envelopes_awaiting_columns());
++        let asks = self.redrive_held_blocks().await;
++        self.request_missing_columns_together(asks);
++        let asks = self.redrive_envelopes_awaiting_columns();
+         self.request_missing_columns_together(asks);
+     }
+ 

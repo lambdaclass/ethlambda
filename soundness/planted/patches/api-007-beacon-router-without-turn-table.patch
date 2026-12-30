@@ -1,0 +1,17 @@
+# Planted bug: build_beacon_api_router no longer carries the proposer preferences turn table, so the route the node serves answers every submission with a 500
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::the_beacon_api_router_carries_the_turn_table
+diff --git a/crates/net/rpc/src/lib.rs b/crates/net/rpc/src/lib.rs
+index 61fd9c32..f3953d2d 100644
+--- a/crates/net/rpc/src/lib.rs
++++ b/crates/net/rpc/src/lib.rs
+@@ -283,9 +283,6 @@ pub fn build_beacon_api_router(store: Store, version: &'static str, peer_id: Str
+         .with_state(store)
+         .layer(Extension(beacon::admission::RpcAdmission::default()))
+         .layer(Extension(beacon::submissions::SubmissionLedger::default()))
+-        .layer(Extension(
+-            beacon::proposer_preferences::PreferencesInFlight::default(),
+-        ))
+ }
+ 
+ /// Index the blocks a directory held before the Beacon API's indexes existed
