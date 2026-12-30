@@ -54,7 +54,7 @@ first post-fork blocks are in file `F+1`, which is why CI chains `F+F+1`:
 
 | Network | altair | bellatrix | capella | deneb | electra | fulu | gloas |
 |---|---|---|---|---|---|---|---|
-| mainnet | 290 (not in CI, see Known limits) | 566 | 758 | 1053 | 1422 | 1607 | 1975 |
+| mainnet | 290 | 566 | 758 | 1053 | 1422 | 1607 | 1975 |
 | sepolia | in era 0 | in era 0 | 222 | 518 | 869 | 1065 | 1379 |
 | hoodi | genesis | genesis | genesis | genesis | 8 | 198 | 561 |
 
@@ -98,7 +98,7 @@ image, so a scheduled run falls back to the first later commit on `main` that ha
 
 | Network | Entries |
 |---|---|
-| mainnet | 566, 758, 1053, 1422, 1607+1608, latest (full eras) |
+| mainnet | 290, 566, 758, 1053, 1422, 1607+1608, latest (full eras) |
 | sepolia | 222, 518, 869, 1065+1066, 1379, 1380 (full eras) |
 | hoodi | 8, 198+199, 561+562, latest (full eras, need the #648 cache, see Known limits) |
 
@@ -116,8 +116,6 @@ an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 
 ## Known limits
 
-- **Phase0 is quadratic.** Mainnet era 290 is excluded from the matrix, see
-  "Phase0 eras are not practical yet" below. The override can still request it.
 - **Full Hoodi eras depend on #648.** Without the per-epoch
   total-active-balance cache from #648, a deneb-era block costs about 4.6 s
   against 0.65 s on mainnet, because `get_base_reward_per_increment` scans the
@@ -145,6 +143,8 @@ processing; downloads and the end-of-era checks are excluded):
 | Sepolia era 1, full (7627 blocks, crosses altair and bellatrix) | 116 s, 15.2 ms/block, all three end-of-era checks as below |
 | Sepolia eras 2+3+4, chained | about 120 s each, 15 ms/block, `state_roots` and `block_roots` passed; `Continuing from the previous era's in-memory state` logged |
 | Sepolia era 31, full (slot 253952 empty) | 108 s, 15.9 ms/block, `state_roots`, `block_roots` and `full_state_root` all passed |
+| Mainnet era 2, full (7903 blocks, phase0, about 20k validators) | 68 s, `state_roots` and `block_roots` passed |
+| Mainnet era 290, full (8142 blocks, the last phase0 era, about 280k validators) | 381 s, 46.7 ms/block, same checks passed |
 | Mainnet era 1888 (latest, fulu blocks), `--max-blocks 64` | 653 ms/block, every proposer signature and `state_root` passed; 1.5 GB download in about 2 min |
 | Hoodi era 8, `--max-blocks 256` | 4.6 s/block (1178 s; a second replay was running on the machine) |
 
@@ -153,17 +153,7 @@ and Hoodi at 4.6 s/block is about 10 hours: a full Hoodi era does not fit the
 330 minute job limit of a hosted runner at that speed, which is why the matrix
 relies on #648.
 
-### Phase0 eras are not practical yet
-
-The beacon STF's phase0 epoch processing is quadratic in the validator count:
-`get_base_reward` calls `get_total_active_balance`, which walks the whole
-registry, once per validator per reward component
-(`stf/epoch/rewards.rs`). Mainnet era 2 (about 20k validators) spends roughly
-30 s per epoch boundary, 512 blocks in 484 s, and mainnet era 290 (about 280k
-validators) did not finish its first epoch boundary in 30 minutes. Phase0 eras
-past the first few hundred need that total hoisted out of the per-validator
-loop first; the spec fixtures are far too small to show it. Eras from altair
-on do not have the problem.
+### End-of-era checks
 
 The end-of-era checks, as observed on real files: slot `N*8192` held a block in
 every boundary checked except era 31 on Sepolia, so `full_state_root` is usually
