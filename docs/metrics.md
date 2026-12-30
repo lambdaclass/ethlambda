@@ -112,6 +112,7 @@ other platforms do not export them.
 |`lean_aggregation_skipped_redundant_total`| Counter | Candidates this aggregator sat out because the redundancy-skipping rotation gave their level to another duty subnet | On each skipped aggregation candidate | | ✅ |
 |`lean_aggregation_window_fallback_total`| Counter | Merges the subnet window would have dropped, recovered by retrying selection at the full committee set | On each aggregation candidate the full-width retry recovers | | ✅ |
 |`lean_connected_peers`| Gauge | Number of connected peers | On scrape | client=ethlambda,grandine,lantern,lighthouse,qlean,ream,zeam | ✅(*) |
+|`gossip_topic_mesh_peers`| Gauge | Mesh peers on the subscribed gossip topic of each kind; for a kind with subnets, the smallest mesh among them | Every mesh metric refresh | topic=beacon_block,data_column_sidecar,... | |
 |`lean_gossip_mesh_peers`| Gauge | Number of peers in the gossipsub mesh | On scrape | client=`<name>_<N>`,unknown (ex. zeam_0) | ✅(*) |
 |`lean_peer_connection_events_total`| Counter | Total number of peer connection events | On peer connection | direction=inbound,outbound<br>result=success,timeout,error | ✅ |
 |`lean_peer_disconnection_events_total`| Counter | Total number of peer disconnection events | On peer disconnection | direction=inbound,outbound<br>reason=timeout,remote_close,local_close,error | ✅ |

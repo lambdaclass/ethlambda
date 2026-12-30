@@ -2022,6 +2022,7 @@ Known gaps:
 | `lean_beacon_aggregate_end_to_end_seconds` | Wire to fork choice, for aggregates applied on arrival |
 | `lean_beacon_aggregate_total{outcome}` | Aggregates by `applied`, `invalid`, `known_subset` or `queue_full` |
 | `lean_beacon_aggregates_deferred` | Aggregates held until their own slot has passed |
+| `gossip_topic_mesh_peers{topic}` | Mesh peers on each topic kind, the smallest mesh among its subnets |
 | `lean_gossipsub_peers_by_score{band}` | Gossipsub peers by score band; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_score_disconnects_total` | Peers disconnected for a score below the graylist |
 | `lean_gossipsub_slow_peer_disconnects_total` | Peers disconnected for persistently failing to take gossipsub messages; see [Peer scoring](#peer-scoring) |
@@ -2065,9 +2066,10 @@ cargo run --profile release-fast -p ethlambda --bin ethlambda -- beacon \
   --gossipsub-port 9001
 ```
 
-gossipsub's own warnings, chiefly the send-queue-full line a slow peer earns
-once per heartbeat, are capped at ERROR by default; add
-`libp2p_gossipsub=warn` to `RUST_LOG` to see them.
+gossipsub's own warnings are logged, a graft inside its backoff and an invalid
+message among them, since they say what a low-scored peer was penalized for.
+Never logged is the send-queue-full line a slow peer earns once per heartbeat.
+Add `libp2p_gossipsub=error` to `RUST_LOG` to hide the rest.
 
 Within 5 seconds:
 
