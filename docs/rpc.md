@@ -17,11 +17,12 @@ carry. Roots are serialized as `0x`-prefixed hex strings on both.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--http-address` | `127.0.0.1` | Bind address shared by both servers |
+| `--http-address` | `127.0.0.1` | Bind address of the API server, and of the metrics server without `--metrics-address` |
 | `--api-port` | `5052` | API server port |
+| `--metrics-address` | `--http-address` | Bind address of the metrics & debug server |
 | `--metrics-port` | `5054` | Metrics & debug server port |
 
-If `--api-port` and `--metrics-port` are equal, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind.
+If both servers have the same address and port, all three routers (API, metrics, debug) are merged onto a single listener; that is supported, not a misconfiguration. Otherwise two independent servers bind. One port on two different addresses is two servers as well, but is refused at startup when one address is a wildcard covering the other (`0.0.0.0` and `127.0.0.1`), since the port can be bound only once.
 
 Both servers speak HTTP/1.1, and HTTP/2 over cleartext (`h2c`) to a client
 that opens with HTTP/2's preface (prior knowledge, e.g. `curl
@@ -65,7 +66,8 @@ Neither server authenticates its callers. Anyone who can open a connection to
 validator client, which is why `--http-address` defaults to `127.0.0.1`. Bind
 it anywhere else only behind something that decides who may call, such as a
 firewall rule or an authenticating reverse proxy, and never expose it to the
-internet.
+internet. For a Prometheus on another host, move only the metrics server with
+`--metrics-address`: the API stays on loopback.
 
 **What the node checks for itself.** Nothing it gossips on a caller's behalf
 is taken on the caller's word. A published block's proposer signature and KZG
@@ -296,7 +298,7 @@ The fork-choice tree from the finalized root, with LMD-GHOST weights computed ov
 { "is_syncing": false, "head_slot": 1024, "sync_distance": 1, "finalized_slot": 986 }
 ```
 
-`is_syncing` is the node's own stateful sync decision, updated each tick and after each block arrival: true while the head trails the wall clock and the head the node's peers report in `Status` is ahead of it, with hysteresis. With no peer ahead (a stalled network, or no peers, including right after startup before any peer has reported) it is false. It is also false once peers have claimed a lead for a whole stall window in all (`SyncThresholds::LEAN.stall_window`, 16 slots) while the head stayed flat, until the head next advances, and a peer that has just failed to serve a range request does not count towards the lead while it cools down. It is the same signal that gates validator duties and drives the `lean_node_sync_status` metric, so the endpoint, the gate, and the metric always agree.
+`is_syncing` is the node's own stateful sync decision, updated each tick and after each block arrival: true while the head trails the wall clock and the head the node's peers report in `Status` is ahead of it, with hysteresis. With no peer ahead (a stalled network, or no peers, including right after startup before any peer has reported) it is false. It is also false once peers have claimed a lead for more than a stall window in all (`SyncThresholds::LEAN.stall_window`, 16 slots) while the head stayed flat, until the head next advances, and a peer that has just failed to serve a range request does not count towards the lead while it cools down. It is the same signal that gates validator duties and drives the `lean_node_sync_status` metric, so the endpoint, the gate, and the metric always agree.
 
 `sync_distance` is the raw number of slots between the node's current head and the current wall-clock slot, computed per request. Because `is_syncing` carries hysteresis and stall handling and is not recomputed from `sync_distance`, the two can point different ways near the threshold or during a network-wide stall.
 
@@ -742,8 +744,9 @@ the chain actor writes, so no request waits on the actor.
   (`hello LA3c4d`). A request without `graffiti` is read as an empty one, so
   its block carries the suffix alone (`RH1a2bLA3c4d`). The
   suffix shrinks rather than cutting the validator's text short, in
-  Lighthouse's tiers, and is appended to every block with no opt-out; the
-  `graffiti_policy` parameter Lighthouse's validator client sends is not read.
+  Lighthouse's tiers, and is appended to every block unless the node runs with
+  `--disable-graffiti-client-versions`, which leaves the graffiti as sent and
+  does not ask the execution client for its version; the `graffiti_policy` parameter Lighthouse's validator client sends is not read.
   `LA` is ethlambda's own code: `identification.md` reserves none for it and
   lets an unlisted client pick any two letters no listed client uses.
 - **`POST beacon/blocks`** takes JSON or SSZ, by `Content-Type` as above, and
@@ -1086,7 +1089,8 @@ lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a `415`), with
 The envelope's block is waited for, polling every 50 ms for up to 4 seconds,
 since a validator client publishes the envelope right after the block returns,
 which is before the chain actor has imported it; a block still unknown after
-that is a `400` (`unknown block`). The 4 seconds bound the wait for the block
+that is a `400` (`unknown block`), as is one an `INVALID` verdict took out of fork
+choice. The 4 seconds bound the wait for the block
 to appear. Loading a block found stored (its decode and its post-state) is
 bounded by its own deadline, the wait's or 2 seconds after the look that found
 it, whichever is later: it queues for a publish permit no later than that, and
@@ -1161,7 +1165,10 @@ message accepted from either side is seen by both.
   wall clock's fork. Each entry runs the gossip rules in order; an entry already
   cached, identical, succeeds without a republish, including one gossip cached
   while this copy was being validated. Accepted entries are cached
-  (the first per `(proposal slot, dependent root)` wins) and gossiped; an
+  (the first per `(proposal slot, dependent root)` wins) and gossiped, and the
+  node prepares a payload for their proposer ahead of the slot, as
+  `prepare_beacon_proposer` has it do (see `payload_attributes` under
+  [`GET /eth/v1/events`](#get-ethv1events)); an
   entry whose publish the network actor does not take is taken back out of
   the cache (only if the cache still holds that very message) and fails, so
   a retry is published rather than answered as cached. Requests submitting
@@ -1206,7 +1213,7 @@ received. A builder's `202` is success.
 |---|---|
 | Request headers | `Eth-Consensus-Version: gloas` (required: missing or anything else is a `400`). `Content-Type` `application/json` (or none) or `application/octet-stream`; anything else is a `415` |
 | `200` | Every entry was accepted by its builder |
-| `400` | An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit's worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: `{code, message, failures: [{index, message}]}`, the others still submitted. An entry fails on its own for a URL that is not `http`/`https` with a host, carries credentials, a query or a fragment, an empty `auth.message.data`, an address that is not publicly routable (below), a builder that answers anything but `202` (its message, at most 256 characters of the first 8 KiB, control characters blanked), a transport error, or the batch deadline |
+| `400` | An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit's worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: `{code, message, failures: [{index, message}]}`, the others still submitted. An entry fails on its own for a URL that is not `http`/`https` with a host, carries credentials, a query or a fragment, an empty `auth.message.data`, an address that is not publicly routable (below), a builder that answers anything but `202` (its message, at most 256 bytes of the first 8 KiB, on one line: line breaks, control characters and bidirectional marks are written as escapes), a transport error, or the batch deadline |
 | `503` | The node is syncing, or four submissions are already being forwarded. Both are answered before the body is read |
 
 The URLs come from the request, so this endpoint opens connections to hosts a
@@ -1315,8 +1322,9 @@ sync committee votes have no fork-choice effect.
 - **`POST /eth/v1/validator/sync_committee_subscriptions`** takes
   `[{validator_index, sync_committee_indices, until_epoch}]`. The subnet of a
   position is `index / SYNC_SUBCOMMITTEE_SIZE`; entries are grouped by subnet
-  keeping the latest `until_epoch` (exclusive), clamped to the end of the next
-  sync committee period, and handed to P2P, which joins the subnets
+  keeping the latest `until_epoch` (exclusive), clamped to the end of the sync
+  committee period after the wall clock's or the head's, whichever is later, and
+  handed to P2P, which joins the subnets
   immediately. A position at or above `SYNC_COMMITTEE_SIZE` is a `400` and
   nothing is joined. A node forgets these on restart, so a client repeats them
   every epoch. `sync_committee_selections` (distributed validators) is not
@@ -1324,7 +1332,10 @@ sync committee votes have no fork-choice effect.
 
 **Block production.** The block at slot `N` packs only what is pooled for
 `(N - 1, parent_root)`: per subcommittee the best contribution, extended by
-pooled direct messages at uncovered positions. The result is verified exactly
+pooled direct messages at uncovered positions. The signatures are copied out
+under the pool's lock and combined after it is released
+(`SyncCommitteePool::snapshot_sync_aggregate`), so gossip never waits on a
+proposal's BLS aggregation. The result is verified exactly
 as `process_sync_aggregate` will check it, against the state the block is built
 on; if it fails, or nothing is pooled, the block carries the empty aggregate.
 Fulu (`blocks/{slot}`) and gloas (`produceBlockV4`) do the same, and the
@@ -1689,9 +1700,9 @@ imported. A handler given a block root by its caller therefore reads the block
 through `Store::get_admitted_block` (or `blocks::load`/`blocks::locate` in
 `beacon/blocks.rs`), never `Store::get_signed_block`: a parked block has the
 same `BlockHeaders` row an imported one has, and `get_signed_block` would hand
-it out. (The envelope publish's wait for its block reads `get_signed_block`
-together with the block's post-state, which only an import writes, so it cannot
-find a parked block either.)
+it out. So does a block an `INVALID` verdict took out of fork choice, whose
+post-state stays stored too: the envelope publish waits for an admitted block, not
+for one with a post-state.
 
 `GET /eth/v2/beacon/blocks/{block_id}` with `Accept:
 application/octet-stream` serves the block's SSZ as it is stored, never
@@ -2012,6 +2023,8 @@ both full at once can use every core:
 | Blocking jobs: registry scans, large encodings, block and blob reads | half the cores, rounded up, 1 to 6 |
 | Validator duties (proposer v1 and v2, attester, sync committee, `liveness`, `aggregate_attestation`, `sync_committee_contribution`) | half the cores, rounded up, 1 to 6 |
 | Block production (`produceBlockV3`/`V4`) and the execution payload envelope `GET` (`proposal_jobs`) | 2 |
+| Block and blinded block bodies, taken before the body is read and held until it is decoded | 4 |
+| Execution payload envelope bodies, likewise | 4 |
 | Block, blinded block and execution payload envelope publishes | 2 |
 | Execution payload envelope publishes in progress, the wait for the block included | 8 |
 | Builder registrations (`register_validator`), taken before the body is read | 2 |
@@ -2029,8 +2042,12 @@ nor answer it `503`; the publish gate has the same queue and deadline, so a
 flood of publishes is still refused. An envelope waiting for its block gives its
 publish permit back meanwhile, for up to 4 s, still holding the envelope, its
 blobs and an event subscription, so its whole publish also takes one of 8 places
-of its own. A builder registration takes its permit before its body is read, and
-the body then has 10 s to arrive. Validator duty and pool submissions
+of its own. A published body may be 64 MiB, so it is not read until it holds a
+permit: a request that gets none is a `503` with its body unread, after the checks
+of its query and headers. The permit is not a publish one, which a slow sender
+would hold while its body arrives, and blocks and envelopes have separate gates, so
+slow or waiting envelopes keep no block out. A builder registration takes its
+permit before its body is read too, and each such body then has 10 s to arrive. Validator duty and pool submissions
 (attestation batches, aggregates, payload attestations, operations and
 execution payload bids) run their checks, signatures included, under a
 submission gate of their own, so heavy reads saturating the job gate cannot
@@ -2401,7 +2418,11 @@ How `payload_attributes` behaves:
   computed only while a client is subscribed to `payload_attributes` itself
   (or to every event); one following other topics alone does not start it.
 - **For whom**: proposers some validator client named through
-  `prepare_beacon_proposer` or a builder registration, or every proposer with
+  `prepare_beacon_proposer` or a builder registration; on gloas also the
+  proposer of a slot whose signed preferences were submitted to this node
+  through `POST /eth/v1/validator/proposer_preferences`, which the Beacon API
+  has replace `prepare_beacon_proposer` (preferences only heard on gossip do not
+  count, since every proposer sends them); or every proposer with
   `beacon --always-prepare-payload`, which an external builder reading this
   stream (ethereum-package's buildoor) needs.
 - **The build starts here too.** With an execution client, the same

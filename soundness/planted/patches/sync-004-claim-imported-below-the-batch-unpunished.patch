@@ -1,0 +1,15 @@
+# Planted bug: a claim on a block from below the batch is a free way out of it once the block imports
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_claim_imported_from_below_the_batch_leaves_it_behind
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index 01803b9f9..fdeb1fb4b 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -981,7 +981,6 @@ fn drop_held_claim(
+ ) {
+     server.peer_heads.drop_claim(&peer);
+     if takes_empty_answers_back(server, &peer, head_slot, root)
+-        || leaves_batch_behind(server, &peer, root)
+     {
+         taken_back.push(peer);
+     } else {

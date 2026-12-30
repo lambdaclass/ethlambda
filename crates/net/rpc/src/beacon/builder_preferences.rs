@@ -41,8 +41,8 @@
 //!   process-wide, each counted until its thread is done, so lookups that
 //!   outlive their timeout cannot pile up threads.
 //! - **What comes back**: a builder's error body is read up to
-//!   [`MAX_ERROR_BODY_BYTES`] and reported in at most
-//!   [`MAX_DIAGNOSTIC_CHARS`] characters. Neither the auth data nor the URL
+//!   [`MAX_ERROR_BODY_BYTES`] and reported on one line of at most
+//!   [`MAX_DIAGNOSTIC_BYTES`] bytes. Neither the auth data nor the URL
 //!   is logged or echoed.
 //!
 //! A builder that accepted an entry is also noted for the entry's slot, so the
@@ -80,6 +80,7 @@ use ethlambda_types::beacon::{
     preset,
 };
 use ethlambda_types::ip::is_globally_routable;
+use ethlambda_types::text::one_line;
 use futures_util::{
     future::BoxFuture,
     stream::{self, StreamExt as _},
@@ -145,8 +146,8 @@ const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of a builder's error body that is read.
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
-/// The most characters of a builder's error reported back.
-const MAX_DIAGNOSTIC_CHARS: usize = 256;
+/// The most bytes of a builder's error reported back.
+const MAX_DIAGNOSTIC_BYTES: usize = 256;
 
 /// The most entries one submission carries: the SSZ list limit,
 /// `MAX_BUILDER_ENTRIES * (MIN_SEED_LOOKAHEAD + 1) * SLOTS_PER_EPOCH`, which
@@ -499,7 +500,17 @@ fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
         .and_then(ForkName::parse);
     match fork {
         Some(ForkName::Gloas) => Ok(()),
-        _ => Err(ApiError::BadRequest(
+        Some(
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Lean,
+        )
+        | None => Err(ApiError::BadRequest(
             "Eth-Consensus-Version is required and must name gloas",
         )),
     }
@@ -908,8 +919,9 @@ pub(super) fn transport_failure(err: &reqwest::Error) -> Cow<'static, str> {
 
 /// What a builder's error answer says: the `message` of a Beacon-API-style
 /// error body, else the body as text, read up to [`MAX_ERROR_BODY_BYTES`] and
-/// cut to [`MAX_DIAGNOSTIC_CHARS`] characters with control characters
-/// blanked.
+/// written as [`one_line`] writes it, in at most [`MAX_DIAGNOSTIC_BYTES`]
+/// bytes, so a builder can neither forge nor restyle a line of a response or a
+/// log.
 async fn diagnostic(mut response: reqwest::Response) -> String {
     let mut body = Vec::new();
     while body.len() < MAX_ERROR_BODY_BYTES {
@@ -925,19 +937,7 @@ async fn diagnostic(mut response: reqwest::Response) -> String {
         .ok()
         .and_then(|json| json.get("message")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-    sanitize(&message)
-}
-
-/// `text` cut to [`MAX_DIAGNOSTIC_CHARS`] characters, control characters
-/// (line breaks included) replaced by spaces, so a builder cannot forge lines
-/// in a response or a log.
-fn sanitize(text: &str) -> String {
-    text.chars()
-        .take(MAX_DIAGNOSTIC_CHARS)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    one_line(message.trim(), MAX_DIAGNOSTIC_BYTES)
 }
 
 #[cfg(test)]
@@ -1294,7 +1294,7 @@ mod tests {
         assert!(by_index[&1].contains("http or https"));
         assert_eq!(
             by_index[&2],
-            "the builder answered 400: Invalid SignedBuilderRequestAuth: slot has passed forged"
+            r"the builder answered 400: Invalid SignedBuilderRequestAuth: slot has passed\nforged"
         );
         assert_eq!(by_index[&3], "the builder answered 401: bad signature");
         assert_eq!(by_index[&4], "the builder answered 500");
@@ -1670,11 +1670,27 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
     }
 
-    #[test]
-    fn a_builder_message_is_cut_and_blanked() {
-        let long = "x".repeat(10_000);
-        assert_eq!(sanitize(&long).chars().count(), MAX_DIAGNOSTIC_CHARS);
-        assert_eq!(sanitize("a\r\nb\u{1b}[31mc"), "a  b [31mc");
+    /// A builder's words are reported on one line and cut short, with nothing
+    /// in them that breaks, restyles or reorders it.
+    #[tokio::test]
+    async fn a_builders_message_is_reported_on_one_line() {
+        let long: &'static str = Box::leak("x".repeat(10_000).into_boxed_str());
+        for (body, reported) in [
+            (
+                r#"{"message":" a\r\nb\u001b[31mc\u202ed\u2028e "}"#,
+                r"a\r\nb\u{1b}[31mc\u{202e}d\u{2028}e".to_owned(),
+            ),
+            (long, format!("{}...", "x".repeat(MAX_DIAGNOSTIC_BYTES - 3))),
+        ] {
+            let builder =
+                FakeBuilder::start(StatusCode::BAD_REQUEST, body, Vec::new(), Duration::ZERO).await;
+            let entries = [entry(&builder.url(), b"x")];
+            let failures = forward(&entries, &egress(true, Vec::new())).await;
+            assert_eq!(
+                failures[0].message,
+                format!("the builder answered 400: {reported}")
+            );
+        }
     }
 
     // ----- the endpoint ----------------------------------------------------

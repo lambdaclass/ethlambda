@@ -1,0 +1,16 @@
+# Planted bug: a resume restores the blocks before a failed read and leaves the rest out
+# Invariant: STORE-006
+# Expect: store::tests::a_resume_whose_live_chain_does_not_read_fails
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 199071730..beceb57b9 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -7304,7 +7304,7 @@ impl Store {
+         let mut optimistic = Vec::new();
+         let mut finalized_visited = false;
+         for row in view.prefix_iterator(Table::LiveChain, &[])? {
+-            let (key, _) = row?;
++            let Ok((key, _)) = row else { break };
+             let (slot, root) = decode_slot_root_key(&key)?;
+             if slot < floor {
+                 continue;

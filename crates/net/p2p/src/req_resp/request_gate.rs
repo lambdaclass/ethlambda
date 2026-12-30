@@ -50,7 +50,7 @@ pub(crate) const MAX_WAITING_PER_LANE: usize = 256;
 /// Lighthouse counts per protocol with the version left out
 /// (`versioned_protocol().protocol()`). The coarser count meets both. This
 /// node does not ask one peer in two versions of one protocol at once in
-/// practice: a `status/2` follows a `status/1` the peer refused, and
+/// practice: a `status/1` follows a `status/2` the peer refused, and
 /// `MetaData` is asked in v3 alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CappedProtocol {

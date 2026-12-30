@@ -1,0 +1,16 @@
+# Planted bug: every look at a held batch starts one more timer
+# Invariant: SYNC-006
+# Expect: req_resp::handlers::tests::a_batch_held_for_import_has_one_poll_scheduled_at_a_time
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 89ec75b1e..c059f4b89 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1042,7 +1042,7 @@ impl RangeSyncState {
+     /// schedule the next look: not while one is still due, so the other calls
+     /// that find the batch held do not each start a timer.
+     pub(crate) fn wait_for_import(&mut self, now: Instant) -> bool {
+-        if self.import_poll_at.is_some_and(|at| now < at) {
++        if self.import_poll_at.is_some_and(|at| at < now) && false {
+             return false;
+         }
+         self.import_poll_at = Some(now + RANGE_BATCH_IMPORT_POLL);

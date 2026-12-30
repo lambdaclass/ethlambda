@@ -166,7 +166,7 @@ pub(crate) fn store_finalized_past_a_fork_on(backend: Arc<InMemoryBackend>) -> P
         root: finalized,
     };
     fork_choice::update_checkpoints(&mut store, checkpoint, checkpoint);
-    let index = store.block_index();
+    let index = store.block_index().unwrap();
     assert!(
         !index.contains_key(&fork_base) && index.contains_key(&finalized),
         "the advance must prune below the finalized block's own slot, and only there"

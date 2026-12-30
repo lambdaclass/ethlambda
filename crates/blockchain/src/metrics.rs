@@ -1928,8 +1928,7 @@ pub fn inc_reconstructed_columns_refused(reason: &str) {
 /// ran, so nothing was rebuilt), `reconstructed`, `refused` (nothing rebuilt
 /// passed the chain checks, or all of it had arrived meanwhile), `failed`
 /// (the stored columns did not recover), `finalized` (finality passed the
-/// block before it ran), `untracked` (the record of tried blocks was full, so
-/// it was not scheduled), `busy` (the queue of jobs was full, so it was not
+/// block before it ran), `busy` (the queue of jobs was full, so it was not
 /// scheduled yet), or, for a try that may be repeated, `read_failed` (the
 /// stored columns could not be read), `task_failed` (the blocking task
 /// failed), `check_failed` (nothing rebuilt passed the chain checks, and a

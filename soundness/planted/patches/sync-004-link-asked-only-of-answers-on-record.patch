@@ -1,0 +1,16 @@
+# Planted bug: a batch from above the cursor links below it only while its sender's empty answers are on record
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_batch_from_above_the_cursor_links_below_it_whoever_sent_it
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index bda3801e8..fba05c8f3 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1786,7 +1786,7 @@ fn links_below_the_gap(
+         return true;
+     };
+     let gap_start = state.current_range.start;
+-    if start_slot <= gap_start {
++    if state.empty_through(peer).is_none() {
+         return true;
+     }
+     let linked = builds_below(server, first.root, gap_start);

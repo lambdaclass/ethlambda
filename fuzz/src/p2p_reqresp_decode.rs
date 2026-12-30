@@ -205,6 +205,7 @@ fn envelopes_response(stream: &[u8]) -> bool {
             label,
             &config,
             GENESIS_VALIDATORS_ROOT,
+            usize::MAX,
         ))
     };
     let Ok(answer) = read(stream) else {

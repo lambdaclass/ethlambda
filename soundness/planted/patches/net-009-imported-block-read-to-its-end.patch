@@ -1,0 +1,17 @@
+# Planted bug: a block fetched for a benchmark corpus is read whatever its length
+# Invariant: NET-009
+# Expect: benchmark::import::source::tests::blocks_and_states_are_each_read_up_to_their_own_cap
+diff --git a/bin/ethlambda/src/benchmark/import/source.rs b/bin/ethlambda/src/benchmark/import/source.rs
+index 1d4c4be84..dfa9a7c38 100644
+--- a/bin/ethlambda/src/benchmark/import/source.rs
++++ b/bin/ethlambda/src/benchmark/import/source.rs
+@@ -162,7 +162,8 @@ impl HttpSource {
+         if response.status() == reqwest::StatusCode::NOT_FOUND {
+             return Ok(None);
+         }
+-        Ok(Some(read_body(response.error_for_status()?, max).await?))
++        let _ = max;
++        Ok(Some(read_body(response.error_for_status()?, usize::MAX).await?))
+     }
+ 
+     /// Fetch and decode the block the Beacon API's block-id grammar names

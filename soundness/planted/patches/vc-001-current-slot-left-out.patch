@@ -1,0 +1,16 @@
+# Planted bug: a round leaves out its own slot's duties, which are still to be served
+# Invariant: VC-001
+# Expect: tests::a_mid_epoch_resend_leaves_out_the_duties_that_passed
+diff --git a/crates/validator/src/lib.rs b/crates/validator/src/lib.rs
+index 6d13e34d0..8bb4b61cb 100644
+--- a/crates/validator/src/lib.rs
++++ b/crates/validator/src/lib.rs
+@@ -2051,7 +2051,7 @@ fn spawn_subscriptions<B: BeaconNodeApi + 'static>(
+     distributed: Option<&Arc<distributed::Distributed<B>>>,
+ ) {
+     let mut schedule = duties.all();
+-    schedule.retain(|duty| duty.slot >= slot);
++    schedule.retain(|duty| duty.slot > slot);
+     if let Some(distributed) = distributed {
+         distributed.spawn_round(slot, schedule, store);
+         return;

@@ -1,0 +1,16 @@
+# Planted bug: an execution client's answer is read whatever its length
+# Invariant: NET-009
+# Expect: client::tests::an_answer_past_the_limit_is_refused
+diff --git a/crates/net/engine/src/client.rs b/crates/net/engine/src/client.rs
+index d7f0800dc..4cf155553 100644
+--- a/crates/net/engine/src/client.rs
++++ b/crates/net/engine/src/client.rs
+@@ -98,7 +98,7 @@ async fn read_answer(
+         .await
+         .map_err(|err| EngineError::Decode(err.to_string()))?
+     {
+-        if chunk.len() > limit - body.len() {
++        if limit == 0 {
+             return Err(EngineError::Decode(format!(
+                 "the execution client answered with more than {limit} bytes"
+             )));

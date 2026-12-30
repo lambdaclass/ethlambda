@@ -1631,6 +1631,51 @@ pub(crate) mod tests {
         assert_eq!(head(&server).0, root(FULL_CHILD));
     }
 
+    /// A checkpoint source serves the state at the finalized epoch's first
+    /// slot. With that slot empty it is past the anchor block, whose envelope
+    /// must still verify: nothing after the anchor imports without it.
+    #[tokio::test]
+    #[cfg_attr(
+        not(feature = "beacon-spec-tests"),
+        ignore = "needs the fork choice fixtures; run `make consensus-spec-tests`"
+    )]
+    async fn an_anchor_state_past_its_block_takes_the_blocks_envelope() {
+        let case = Case::new("on_execution_payload_envelope", FULL_CHILD_CASE);
+        let mut synced = case.server(12);
+        synced
+            .on_block(case.block(FULL_PARENT), ImportTimings::default())
+            .await;
+        let anchor_root = root(FULL_PARENT);
+        let mut state = synced
+            .store
+            .get_state(&anchor_root)
+            .unwrap()
+            .expect("the block imported")
+            .as_ref()
+            .clone();
+        let config = fixture_config();
+        let epoch_start = ethlambda_types::beacon::preset::slots_per_epoch();
+        ethlambda_state_transition::beacon::stf::process_slots(&mut state, epoch_start, &config)
+            .expect("the state advances");
+        let store = fork_choice::get_forkchoice_store(
+            Arc::new(InMemoryBackend::new()),
+            state,
+            case.block(FULL_PARENT),
+            &config,
+        )
+        .expect("the anchor is accepted");
+        let mut server = beacon_server(store);
+        assert!(!server.store.has_verified_payload(&anchor_root));
+
+        server
+            .receive_envelope(valid_envelope_for_full_parent(), 0)
+            .await;
+        server.settle_envelopes().await;
+
+        assert!(server.store.has_verified_payload(&anchor_root));
+        assert_eq!(head(&server), (anchor_root, PayloadStatus::Full));
+    }
+
     #[tokio::test]
     #[cfg_attr(
         not(feature = "beacon-spec-tests"),
@@ -3253,7 +3298,13 @@ pub(crate) mod tests {
         // its EMPTY branch stay.
         assert!(!server.envelopes.is_block_held(&root(FULL_CHILD)));
         assert!(!server.store.has_state(&root(FULL_CHILD)).unwrap());
-        assert!(server.store.block_index().contains_key(&root(FULL_PARENT)));
+        assert!(
+            server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&root(FULL_PARENT))
+        );
         assert_eq!(head(&server), (root(FULL_PARENT), PayloadStatus::Empty));
 
         // A second delivery is not asked about again, and a later block that
@@ -3572,7 +3623,13 @@ pub(crate) mod tests {
             server.store.beacon_block_payload_status(root(FULL_PARENT)),
             PayloadStatusEnum::Invalid
         );
-        assert!(server.store.block_index().contains_key(&root(FULL_PARENT)));
+        assert!(
+            server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&root(FULL_PARENT))
+        );
         assert_eq!(head(&server), (root(FULL_PARENT), PayloadStatus::Empty));
     }
 
@@ -3612,11 +3669,23 @@ pub(crate) mod tests {
         server
             .store
             .insert_live_chain_entry(child_slot, child_root, root(FULL_PARENT));
-        assert!(server.store.block_index().contains_key(&child_root));
+        assert!(
+            server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&child_root)
+        );
 
         server.notify_forkchoice_updated().await;
 
-        assert!(!server.store.block_index().contains_key(&child_root));
+        assert!(
+            !server
+                .store
+                .block_index()
+                .unwrap()
+                .contains_key(&child_root)
+        );
     }
 
     fn count(mock: &Arc<std::sync::Mutex<MockState>>, method: &str) -> usize {
@@ -3984,7 +4053,7 @@ pub(crate) mod tests {
 
         server.condemn_payload_chain(p, None);
 
-        let index = server.store.block_index();
+        let index = server.store.block_index().unwrap();
         assert!(!server.store.has_verified_payload(&p));
         assert!(index.contains_key(&p), "the block stays");
         assert!(!index.contains_key(&full), "the FULL child goes");
@@ -4007,7 +4076,7 @@ pub(crate) mod tests {
         }
         let mut restarted = server;
 
-        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, true);
+        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, true).unwrap();
         assert_eq!(
             restarted.store.beacon_block_payload_status(r),
             PayloadStatusEnum::Syncing
@@ -4019,7 +4088,7 @@ pub(crate) mod tests {
             PayloadStatusEnum::Valid
         );
 
-        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, false);
+        crate::beacon_payloads::seed_resumed_payload_statuses(&mut restarted.store, false).unwrap();
         assert_eq!(
             restarted.store.beacon_block_payload_status(p),
             PayloadStatusEnum::Valid

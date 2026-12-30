@@ -334,7 +334,7 @@ impl ImportTimings {
     /// source the block first arrived on before these timings are built, so a
     /// `Deferred` reaching here would be a defect rather than a case to label.
     ///
-    /// A block this node built itself is not reported either: it crossed no
+    /// A block lean built itself is not reported either: it crossed no
     /// wire, so its `decode` and `queue` sections are zeroes taken at the
     /// moment the import began, and mixing those into a wire source's
     /// percentiles would understate it.
@@ -351,7 +351,7 @@ impl ImportTimings {
             Some(BlockSource::ByRoot) => "by_root",
             Some(BlockSource::Deferred) => "deferred",
             Some(BlockSource::Replay) => "replay",
-            None => "local",
+            Some(BlockSource::Local) | None => "local",
         }
     }
 
@@ -1001,6 +1001,7 @@ fn source_label(source: Option<BlockSource>) -> Option<&'static str> {
         // Both req/resp arrivals, measured as one population.
         Some(BlockSource::Sync | BlockSource::ByRoot) => Some("sync"),
         Some(BlockSource::Replay) => Some("replay"),
+        Some(BlockSource::Local) => Some("local"),
         Some(BlockSource::Deferred) | None => None,
     }
 }
@@ -1363,6 +1364,24 @@ mod tests {
         let local = ImportTimings::default();
         assert_eq!(local.source_label(), None, "nothing to compare it against");
         assert_eq!(local.source_name(), "local", "still worth printing");
+    }
+
+    /// Beacon's own proposal comes in through the actor's mailbox like any
+    /// other block, so it is measured, but as no wire's arrival.
+    #[test]
+    fn a_published_block_writes_its_rows_under_local() {
+        let mut timings = ImportTimings {
+            source: Some(BlockSource::Local),
+            ..ImportTimings::default()
+        };
+        let base = Instant::now();
+        (timings.queue_start, timings.queue_end) = pair(base, 0, 1);
+        (timings.stf_start, timings.stf_end) = pair(base, 1, 90);
+        assert_eq!(timings.source_name(), "local");
+
+        let rows = report(timings).telemetry_events();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row.source == "local"), "{rows:?}");
     }
 
     #[test]

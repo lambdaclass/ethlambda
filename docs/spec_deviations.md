@@ -66,8 +66,10 @@ head trails the wall clock **and** its peers report a head ahead of it.
   start, a restart after an outage), and a network where nobody proposes stays
   stalled.
 - **Stall window:** a lead that does not turn into progress is given up on. A
-  node that has read as syncing on its peers' word for 16 slots in all
-  (`SyncThresholds::stall_window`) with its head flat throughout treats the
+  node that has read as syncing on its peers' word for more than
+  `SyncThresholds::stall_window` slots in all (16 on lean, an epoch on beacon;
+  the slot it fell behind in counts as zero, so duties resume on the 18th or
+  34th slot) with its head flat throughout treats the
   network as stalled and does its duties, until its head next advances. The
   slots are added up rather than counted from when the node last fell behind:
   each slot spent behind counts once, and a lead that lapses for less than the
@@ -88,13 +90,28 @@ head trails the wall clock **and** its peers report a head ahead of it.
   network stall. A peer that has just failed to serve a range request, or
   whose range blocks left the head where it was for a whole window, does
   not count towards the lead for a while either. An empty range answer
-  counts as such a failure even over a span an honest chain skipped every slot
-  of (a long run of missed proposals): it cannot be told from a peer claiming
-  a head it does not serve, and excused, that peer would take a range batch
-  on every `Status` it sends. Range sync does not step past a span a whole
-  batch long with no block either way (its cursor moves only on delivered
-  blocks): the parent lookups of newer blocks fill it, and the peers serving
-  it stop counting for a while, so the node can read as synced meanwhile. The cost: if the node's own
+  is not a failure at once below the head its sender claims, since an honest
+  chain can skip every slot of a batch (a long run of missed proposals). It is
+  that peer's own word: the peer is asked for the slots above, range sync's
+  cursor stays where it is, and the word ends in a failure unless the peer then
+  delivers a block that builds on one from before the slots it answered empty
+  (`RangeSyncState::empty_through`). It fails too when a block another peer
+  delivered from those slots imports, when it is empty at the very head it claims,
+  when it lowers its claim into them (a head whose block this node has counts at
+  that block's slot, not at the claimed one), when the peer leaves the session
+  first, or when nothing settles it within a stall window, not counting the time
+  spent waiting on other peers. A peer that leaves the session with a batch asked
+  of it unanswered fails for that too, unless this node has imported its chain
+  through the batch meanwhile. Peers that have answered for the fewest slots
+  are asked first, so one that answers empty takes one batch before every other
+  peer has been asked for the same slots. Four costs: a gap is asked of each
+  peer in the session in turn; a peer whose blocks above the gap build on a
+  branch this node has none of is failed, leaving that branch to the parent
+  lookups of gossiped blocks; an honest peer that disconnects while its empty
+  answers stand, or a batch asked of it is out, sits out a refresh interval when
+  it returns; and a valid block
+  of a branch the chain left, delivered by another peer from inside the gap,
+  counts against the peers that follow the chain. The cost: if the node's own
   import stalls for a window (an execution client down), the honest peers
   that delivered the lowest batch stop counting too, and the node reads as synced on its stale head
   until the head passes what they handed over, or for 4 stall windows at
@@ -133,6 +150,7 @@ duties on a stale head, and its votes are penalized as wrong or missed, never
 slashed. Without the window, a peer claiming a head it does not serve keeps
 such a node from doing any duty for as long as it keeps claiming, which costs
 those votes and the proposals with them.
+
 consensus-specs has no sync gate, and the Beacon API leaves `is_syncing` to the
 client.
 
@@ -790,7 +808,14 @@ the root of the state's latest block header.
   `compute_state_root` returns the cached value only while the state is still
   at that block's slot and the field is set, and hashes otherwise, so both
   shapes give the same root.
-- **Equivalence:** the same check, on both kinds of state.
+- **A state past its block:** a checkpoint anchor's state is at the finalized
+  epoch's first slot, past its block when that slot is empty. The specification
+  never passes one. The header's `state_root` is then the block's own, filled in
+  by `process_slot`, and is used as it is. The payload's slot and timestamp are
+  checked against the header's slot, not the state's, and the signature under
+  the domain of that slot's epoch.
+- **Equivalence:** the same checks on a block's own post-state, cached root or
+  not, where the header's slot is the state's.
 
 ## The attestation deadline takes the epoch that picks the fork's rule
 
@@ -910,7 +935,7 @@ verified ancestor: a gloas block's EL parent is the ancestor whose payload hash
 is its `bid.parent_block_hash`, skipping blocks it built past on their EMPTY
 node, and a pre-gloas block's is its parent. Both walks stop at finality.
 
-## A deferred gloas column is relayed only within gossipsub's cache window, and its senders are not charged
+## A deferred gloas column is relayed, and its senders charged, only within gossipsub's cache window
 
 - **The specification:** a gloas `data_column_sidecar` queued for its block
   that then fails validation MUST get its forwarding peers downscored, and one
@@ -918,21 +943,18 @@ node, and a pre-gloas block's is its parent. Both walks stop at finality.
 - **ethlambda:** the gossip verdict of a queued gloas sidecar is held until the
   chain checks decide, then reported to gossipsub
   (`p2p/src/beacon/deferred_columns.rs`). A late `Accept` relays the message.
-  A late `Reject` marks it invalid, but gossipsub's invalid-message penalty
-  counts only on topics with score parameters, and `data_column_sidecar_*` has
-  none, so no peer is charged. Gossipsub is sure to keep a message for five
+  A late `Reject` charges every peer that sent it gossipsub's invalid-message
+  penalty (see `beacon_wire.md`, "Peer scoring"). Gossipsub is sure to keep a message for five
   700 ms heartbeats, so a verdict still held at 3.5 s is reported with its
   `Queue` instead: a block that arrives later still gets the column stored, but
-  the column is not relayed.
+  the column is not relayed, or its senders are not charged.
 - **Why:** gossipsub refuses to publish bytes already in its duplicate cache, so
   a sidecar received by gossip cannot be re-broadcast any other way, and it has
-  nothing to forward once the message has left its cache. Column topics are
-  unscored as in every client but Prysm (see `beacon_wire.md`, "Peer scoring"),
-  and this node has no application-level peer score to charge instead.
-- **Consequence:** the re-broadcast holds for the usual case, a column that
+  nothing to forward, and no sender to charge, once the message has left its
+  cache.
+- **Consequence:** both hold for the usual case, a column that
   arrives a moment before its block, and lapses for a block that arrives
-  seconds late. The downscore waits on column topic score parameters, or an
-  application-level peer score.
+  seconds late.
 
 ## Columns built from the execution client's blobs are verified
 

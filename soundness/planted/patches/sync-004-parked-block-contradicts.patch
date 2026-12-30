@@ -1,0 +1,17 @@
+# Planted bug: a block on record but still parked counts as imported against empty answers
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_beacon_block_in_a_gap_contradicts_only_once_it_imports
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index f9040495e..d7a520d10 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -693,7 +693,8 @@ pub(crate) fn fail_contradicted_peers(server: &mut P2PServer) {
+         let imported = *admitted.entry(block).or_insert_with(|| {
+             server
+                 .store
+-                .has_admitted_block(&block)
++                .stored_block_slot(&block)
++                .map(|slot| slot.is_some())
+                 .inspect_err(|err| warn!(%err, "Block lookup failed; taking the block for one not imported yet"))
+                 .unwrap_or(false)
+         });

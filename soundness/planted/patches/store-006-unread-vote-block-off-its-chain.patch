@@ -1,0 +1,16 @@
+# Planted bug: an aggregate's vote block whose live chain row does not read is judged off its target's chain
+# Invariant: STORE-006
+# Expect: beacon::gossip::aggregate::tests::a_vote_block_whose_live_chain_row_does_not_read_is_an_error
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs b/crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs
+index af70c1be9..11a1d6aee 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs
+@@ -662,7 +662,7 @@ fn on_fork_choice_chain(
+     let target_start = compute_start_slot_at_epoch(target_epoch);
+     let mut root = aggregate.data().beacon_block_root;
+     loop {
+-        let Some((slot, parent)) = store.live_chain_entry(&root)? else {
++        let Some((slot, parent)) = store.live_chain_entry(&root).ok().flatten() else {
+             return Ok(false);
+         };
+         if slot <= target_start {

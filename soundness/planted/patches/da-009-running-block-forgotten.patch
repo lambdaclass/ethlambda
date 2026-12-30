@@ -1,0 +1,16 @@
+# Planted bug: a full record forgets a block whose job is still running
+# Invariant: DA-009
+# Expect: beacon_reconstruction::tests::a_full_record_gives_a_new_block_the_oldest_ones_place
+diff --git a/crates/blockchain/src/beacon_reconstruction.rs b/crates/blockchain/src/beacon_reconstruction.rs
+index 62397f7e9..0f69fd798 100644
+--- a/crates/blockchain/src/beacon_reconstruction.rs
++++ b/crates/blockchain/src/beacon_reconstruction.rs
+@@ -386,7 +386,7 @@ impl Registry {
+                 .filter_map(|(root, tracked)| match tracked.attempt {
+                     Attempt::Settled => Some((false, tracked.slot, *root)),
+                     Attempt::Failed => Some((true, tracked.slot, *root)),
+-                    Attempt::Active { .. } => None,
++                    Attempt::Active { .. } => Some((false, tracked.slot, *root)),
+                 })
+                 .min();
+             let Some((_, _, root)) = oldest else {

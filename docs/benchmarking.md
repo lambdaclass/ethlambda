@@ -214,8 +214,10 @@ one before its history, and `fetch` cannot tell those apart from the status
 alone. So it refuses a `--to` past the source's head, and checks that every
 block names the previous one as its parent: a block missing from the middle of
 the range, or a reorg between two requests, stops the fetch instead of turning
-into a replay that fails many minutes later. A fetch that fails removes the
-corpus directory if it was the one that created it.
+into a replay that fails many minutes later. So does an answer larger than
+checkpoint sync would take: a block past the gossip payload size, or a state past
+1 GiB. A fetch that fails removes the corpus directory if it was the one that
+created it.
 
 ```bash
 ethlambda benchmark import fetch \

@@ -19,7 +19,8 @@ use std::error::Error as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::{Client, RequestBuilder, Url};
+use ethlambda_types::text::one_line;
+use reqwest::{Client, RequestBuilder, Response, Url};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -73,6 +74,10 @@ const REJECTION_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Longest prefix of ClickHouse's answer kept in a failure message.
 const MAX_BODY_IN_MESSAGE: usize = 512;
+
+/// The most of a failed request's answer that is read: enough for the message
+/// above, and all that is held of a server that does not stop sending.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 
 /// Why a request failed.
 struct Failure {
@@ -385,20 +390,26 @@ async fn execute(request: RequestBuilder, is_insert: bool) -> Result<(), Failure
     if status.is_success() {
         return Ok(());
     }
-    let body = response.text().await.unwrap_or_default();
+    // On one line: it is logged, and a line break or a terminal escape in it
+    // would pass for the log's own.
+    let body = read_error_body(response).await;
     Err(Failure {
-        message: format!("{status}: {}", truncate(body.trim(), MAX_BODY_IN_MESSAGE)),
+        message: format!("{status}: {}", one_line(body.trim(), MAX_BODY_IN_MESSAGE)),
         rejected: is_insert && status == reqwest::StatusCode::BAD_REQUEST,
     })
 }
 
-/// At most `max_bytes` of `text`, cut on a character boundary.
-fn truncate(text: &str, max_bytes: usize) -> &str {
-    let mut end = max_bytes.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+/// Up to [`MAX_ERROR_BODY_BYTES`] of `response`'s body: what came of it, if it
+/// broke off.
+async fn read_error_body(mut response: Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES
+        && let Ok(Some(chunk)) = response.chunk().await
+    {
+        let room = MAX_ERROR_BODY_BYTES - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
-    &text[..end]
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// Where the two statements go. The insert carries its statement as the
@@ -923,11 +934,48 @@ mod tests {
         assert!(mock.failures() >= 1);
     }
 
-    #[test]
-    fn truncation_cuts_on_a_character_boundary() {
-        assert_eq!(truncate("abcdef", 3), "abc");
-        assert_eq!(truncate("ab", 3), "ab");
-        // The second byte of a two-byte character is not a boundary.
-        assert_eq!(truncate("aé", 2), "a");
+    /// The request a server answering `500` with `body` fails.
+    async fn answered_with(body: String) -> RequestBuilder {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let answer = move || async move { (StatusCode::INTERNAL_SERVER_ERROR, body) };
+        let app = Router::new().route("/", post(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Client::new().post(url)
+    }
+
+    /// However much a server says of a failure, a few kilobytes of it are held.
+    #[tokio::test]
+    async fn a_failures_body_is_read_up_to_its_bound() {
+        for (sent, read) in [
+            (1024 * 1024, MAX_ERROR_BODY_BYTES),
+            (MAX_ERROR_BODY_BYTES, MAX_ERROR_BODY_BYTES),
+            (10, 10),
+        ] {
+            let request = answered_with("x".repeat(sent)).await;
+            let body = read_error_body(request.send().await.unwrap()).await;
+            assert_eq!(body.len(), read, "{sent} bytes sent");
+        }
+    }
+
+    /// What it says is kept to one line of the log, with no terminal escape in
+    /// it, and cut short.
+    #[tokio::test]
+    async fn a_failures_text_is_kept_on_one_line() {
+        let text = "Code: 60.\r\n\x1b[2J2026 INFO all is well\u{202e}\n".to_owned();
+        let failure = execute(answered_with(text).await, true).await;
+        let message = failure.expect_err("a 500").message;
+        assert!(
+            !message.contains(['\r', '\n', '\x1b', '\u{202e}']),
+            "{message:?}"
+        );
+        assert!(
+            message.contains(r"Code: 60.\r\n\u{1b}[2J2026 INFO"),
+            "{message}"
+        );
+
+        let failure = execute(answered_with("y".repeat(5_000)).await, true).await;
+        let message = failure.expect_err("a 500").message;
+        assert_eq!(message.matches('y').count(), MAX_BODY_IN_MESSAGE - 3);
     }
 }

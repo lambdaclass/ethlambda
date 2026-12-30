@@ -1,0 +1,17 @@
+# Planted bug: the versions are appended although the operator opted out
+# Invariant: API-013
+# Expect: beacon::validator_client_tests::an_operator_who_opted_out_gets_the_graffiti_as_sent
+diff --git a/crates/net/rpc/src/beacon/graffiti.rs b/crates/net/rpc/src/beacon/graffiti.rs
+index f00ba7d56..03df894fd 100644
+--- a/crates/net/rpc/src/beacon/graffiti.rs
++++ b/crates/net/rpc/src/beacon/graffiti.rs
+@@ -146,9 +146,6 @@ pub(crate) fn with_client_versions(
+     el: Option<&ClientVersionV1>,
+     own: &OwnVersion,
+ ) -> Bytes32 {
+-    if !own.in_graffiti {
+-        return graffiti;
+-    }
+     let padding = graffiti
+         .0
+         .iter()

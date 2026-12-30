@@ -1,0 +1,16 @@
+# Planted bug: a peer takes its claim back with a batch asked of it, and the batch is held against nobody
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_peer_that_withdraws_with_a_batch_out_is_failed_for_it_once
+diff --git a/crates/net/p2p/src/peer_heads.rs b/crates/net/p2p/src/peer_heads.rs
+index 01803b9f9..704105211 100644
+--- a/crates/net/p2p/src/peer_heads.rs
++++ b/crates/net/p2p/src/peer_heads.rs
+@@ -773,7 +773,7 @@ fn fail_unsettled_empty_answers(server: &mut P2PServer, peer: &PeerId) {
+ /// session: the slots it answered empty with nothing to settle its word yet,
+ /// and the batch in flight, if it was asked for it. Once for both.
+ fn fail_owed_answers(server: &mut P2PServer, peer: &PeerId) {
+-    let owed = unsettled_through(server, peer).max(batch_owed_by(server, peer));
++    let owed = unsettled_through(server, peer);
+     if let Some(through) = owed {
+         fail_empty_answers(server, peer, through);
+     }

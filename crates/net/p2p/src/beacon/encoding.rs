@@ -855,16 +855,19 @@ fn carries_envelopes(fork: ForkName) -> bool {
 /// The context is then checked against the digest the payload's own
 /// `slot_number` implies.
 ///
-/// Reading stops once [`ENVELOPE_RESPONSE_BYTE_BUDGET`] of envelopes has been
-/// read: a peer may send `MAX_REQUEST_PAYLOADS` chunks of `MAX_PAYLOAD_SIZE`,
-/// over a gigabyte held until the stream ends, whatever was asked for. What
-/// was read is returned as the answer, and the rest of the peer's is left
-/// unread.
+/// `asked` is how many envelopes the request asked for, and an answer of more
+/// is refused: a peer asked for one could otherwise send
+/// `MAX_REQUEST_PAYLOADS`. Reading stops too once
+/// [`ENVELOPE_RESPONSE_BYTE_BUDGET`] of envelopes has been read: that many
+/// chunks of `MAX_PAYLOAD_SIZE` are over a gigabyte held until the stream ends.
+/// What was read is then returned as the answer, and the rest of the peer's is
+/// left unread.
 pub async fn decode_execution_payload_envelopes_response<T>(
     io: &mut T,
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
+    asked: usize,
 ) -> io::Result<ChunkedResponse<SignedExecutionPayloadEnvelope>>
 where
     T: AsyncRead + Unpin + Send,
@@ -874,6 +877,7 @@ where
         protocol_label,
         config,
         genesis_validators_root,
+        asked,
         ENVELOPE_RESPONSE_BYTE_BUDGET,
     )
     .await
@@ -886,6 +890,7 @@ pub(crate) async fn decode_execution_payload_envelopes_response_within<T>(
     protocol_label: &str,
     config: &Config,
     genesis_validators_root: Root,
+    asked: usize,
     budget: usize,
 ) -> io::Result<ChunkedResponse<SignedExecutionPayloadEnvelope>>
 where
@@ -893,7 +898,7 @@ where
 {
     let limits = ChunkLimits {
         has_context: true,
-        max_chunks: protocols::MAX_REQUEST_PAYLOADS as usize,
+        max_chunks: asked.min(protocols::MAX_REQUEST_PAYLOADS as usize),
         max_bytes: Some(budget),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);

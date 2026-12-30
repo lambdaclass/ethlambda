@@ -1,0 +1,15 @@
+# Planted bug: an appended value is stored but its chunk is not marked for rehashing
+# Invariant: SSZ-001
+# Expect: flat_list::tests::an_append_changes_the_root_and_not_a_clone
+diff --git a/crates/common/ssz-tree/src/flat.rs b/crates/common/ssz-tree/src/flat.rs
+index e75d1369f..a20a7ae8e 100644
+--- a/crates/common/ssz-tree/src/flat.rs
++++ b/crates/common/ssz-tree/src/flat.rs
+@@ -200,7 +200,6 @@ impl<T: Value> Flat<T> {
+             let last = self.values.last_mut().expect("a partly filled page");
+             *last = last.iter().cloned().chain([value]).collect();
+         }
+-        self.mark(self.len);
+         self.len += 1;
+     }
+ 

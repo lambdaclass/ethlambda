@@ -108,7 +108,8 @@ jobs:
           set -euo pipefail
           archive="trivy_${TRIVY_VERSION}_${TRIVY_ARCH}.tar.gz"
           url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${archive}"
-          curl -sSfL -o "$RUNNER_TEMP/$archive" "$url"
+          curl -sSfL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 5 --retry-all-errors \
+            -o "$RUNNER_TEMP/$archive" "$url"
           echo "${TRIVY_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/trivy-dist" "$RUNNER_TEMP/bin"
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/trivy-dist" trivy

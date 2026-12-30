@@ -1,0 +1,15 @@
+# Planted bug: an ask for one column that reaches nobody replaces the block's other unasked ones
+# Invariant: DA-004
+# Expect: tests::a_failed_ask_for_one_column_keeps_the_others_waiting
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index d55a892c7..c697d3fea 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -3529,6 +3529,7 @@ pub(crate) fn remember_unasked_columns(
+     let (_, kept) = unasked
+         .entry(block_root)
+         .or_insert_with(|| (since, Vec::new()));
++    kept.clear();
+     for column in columns {
+         if !kept.contains(&column) {
+             kept.push(column);

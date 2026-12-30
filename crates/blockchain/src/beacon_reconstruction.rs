@@ -72,7 +72,9 @@
 //!   running at once (each a sleeping task until it holds one of the
 //!   [`MAX_RECONSTRUCTIONS_IN_FLIGHT`] permits); a block turned away for a
 //!   full queue keeps its attempts and is claimed again later. The record
-//!   of blocks is capped at [`MAX_TRACKED_RECONSTRUCTIONS`].
+//!   of blocks is capped at [`MAX_TRACKED_RECONSTRUCTIONS`], and makes room by
+//!   forgetting the oldest block with no job, so finality standing still for
+//!   hours does not stop new blocks from being rebuilt.
 //! - **Finality.** It forgets every block it passed and cancels their queued
 //!   or running jobs, but keeps the finalized block's own record (a
 //!   checkpoint anchor's gloas envelope can still wait on its columns, and
@@ -166,9 +168,9 @@ pub(crate) const MAX_RECONSTRUCTION_ATTEMPTS: u32 = 3;
 
 /// How many blocks [`Reconstructions`] remembers between two finalizations.
 /// Far past what a healthy network produces in that time (two epochs of
-/// blocks), so the cap only binds when finality stops for hours; a block it
-/// turns away then is left to gossip and the peer asks, as on a node that is
-/// not a supernode.
+/// blocks), so the cap only binds when finality stops for hours. A new block
+/// then takes the place of the oldest one with no job queued or running, which
+/// is tried again if its columns are still wanted.
 pub(crate) const MAX_TRACKED_RECONSTRUCTIONS: usize = 4096;
 
 /// How many blocks [`ColumnMasks`] holds an entry for before it evicts the
@@ -210,9 +212,7 @@ pub(crate) fn has_every_column(present: u128, custody: &[u64]) -> bool {
 /// `Table::DataColumns` alone. A read that fails is an error, never the mask
 /// of whatever keys were read before it.
 pub(crate) fn stored_mask(store: &Store, slot: u64, root: &H256) -> Result<u128, StorageError> {
-    store
-        .data_column_indices_for_strict(slot, root)
-        .map(mask_of)
+    store.data_column_indices_for(slot, root).map(mask_of)
 }
 
 /// The stored columns of each block, one bit per column; see the module
@@ -374,6 +374,28 @@ struct Registry {
 }
 
 impl Registry {
+    /// Make room for one more block at the cap, by forgetting the oldest that
+    /// has ended for good, or else the oldest waiting for another try. Never
+    /// one with a job, which would let a second one start beside it: those are
+    /// at most [`MAX_QUEUED_RECONSTRUCTIONS`], far below the cap.
+    fn make_room(&mut self) {
+        while self.blocks.len() >= MAX_TRACKED_RECONSTRUCTIONS {
+            let oldest = self
+                .blocks
+                .iter()
+                .filter_map(|(root, tracked)| match tracked.attempt {
+                    Attempt::Settled => Some((false, tracked.slot, *root)),
+                    Attempt::Failed => Some((true, tracked.slot, *root)),
+                    Attempt::Active { .. } => None,
+                })
+                .min();
+            let Some((_, _, root)) = oldest else {
+                return;
+            };
+            self.blocks.remove(&root);
+        }
+    }
+
     fn active(&self) -> usize {
         self.blocks
             .values()
@@ -418,11 +440,11 @@ impl Reconstructions {
 
     /// Claim an attempt for `(slot, root)`: the new job's id, or `None` when
     /// a job for it is queued or running, it has ended for good, its attempts
-    /// are spent, the queue is full, or the record is.
+    /// are spent, or the queue is full.
     ///
-    /// A full queue or record takes nothing from the block's attempts: a
-    /// later column arrival, or the once-a-slot redrive of a held block or
-    /// envelope, claims again.
+    /// A full queue takes nothing from the block's attempts: a later column
+    /// arrival, or the once-a-slot redrive of a held block or envelope, claims
+    /// again. A full record makes room ([`Registry::make_room`]).
     fn claim(&self, slot: u64, root: H256) -> Option<u64> {
         let mut registry = self.lock();
         let attempts = match registry.blocks.get(&root) {
@@ -432,15 +454,14 @@ impl Reconstructions {
                 ..
             }) if *attempts < MAX_RECONSTRUCTION_ATTEMPTS => *attempts,
             Some(_) => return None,
-            None if registry.blocks.len() >= MAX_TRACKED_RECONSTRUCTIONS => {
-                metrics::inc_data_column_reconstructions("untracked");
-                return None;
-            }
             None => 0,
         };
         if registry.active() >= MAX_QUEUED_RECONSTRUCTIONS {
             metrics::inc_data_column_reconstructions("busy");
             return None;
+        }
+        if attempts == 0 {
+            registry.make_room();
         }
         let job = registry.next_job;
         registry.next_job += 1;
@@ -1421,24 +1442,27 @@ pub(crate) mod tests {
         assert_eq!(masks.get(SLOT, &ROOT), Some(mask_of([0, 1, 2, 5])));
     }
 
-    /// A backend whose key scans of `DataColumns` fail while `failing` is
-    /// set, as a RocksDB iterator whose blob file cannot be read does.
-    struct FlakyColumnScans {
-        inner: InMemoryBackend,
-        failing: Arc<AtomicBool>,
+    /// A backend whose scans of `table` fail while `failing` is set, as a
+    /// RocksDB iterator whose blob file cannot be read does.
+    pub(crate) struct FailingScans {
+        pub(crate) inner: InMemoryBackend,
+        pub(crate) table: Table,
+        pub(crate) failing: Arc<AtomicBool>,
     }
 
-    struct FlakyColumnView<'a> {
+    struct FailingScanView<'a> {
         inner: Box<dyn StorageReadView + 'a>,
+        table: Table,
         failing: Arc<AtomicBool>,
     }
 
     type BackendError = Box<dyn std::error::Error + Send + Sync>;
 
-    impl StorageBackend for FlakyColumnScans {
+    impl StorageBackend for FailingScans {
         fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
-            Ok(Box::new(FlakyColumnView {
+            Ok(Box::new(FailingScanView {
                 inner: self.inner.begin_read()?,
+                table: self.table,
                 failing: Arc::clone(&self.failing),
             }))
         }
@@ -1448,13 +1472,13 @@ pub(crate) mod tests {
         }
     }
 
-    impl FlakyColumnView<'_> {
+    impl FailingScanView<'_> {
         fn fails(&self, table: Table) -> bool {
-            table == Table::DataColumns && self.failing.load(Ordering::SeqCst)
+            table == self.table && self.failing.load(Ordering::SeqCst)
         }
     }
 
-    impl StorageReadView for FlakyColumnView<'_> {
+    impl StorageReadView for FailingScanView<'_> {
         fn read(
             &self,
             table: Table,
@@ -1510,8 +1534,9 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_column_scan_is_never_kept_as_the_blocks_mask() {
         let failing = Arc::new(AtomicBool::new(false));
-        let backend = Arc::new(FlakyColumnScans {
+        let backend = Arc::new(FailingScans {
             inner: InMemoryBackend::default(),
+            table: Table::DataColumns,
             failing: Arc::clone(&failing),
         });
         let config = Config::mainnet().with_fork_epoch(ForkName::Gloas, 0);
@@ -1647,15 +1672,52 @@ pub(crate) mod tests {
         assert!(tried.claim(10, waiting).is_some());
     }
 
+    /// Finality standing still fills the record, and a new block is still
+    /// tried: the oldest block that ended for good gives it its place, then the
+    /// oldest one waiting for another try, and never one with a job. The record
+    /// stays at its cap.
     #[test]
-    fn the_record_of_tries_is_capped() {
+    fn a_full_record_gives_a_new_block_the_oldest_ones_place() {
         let tried = Reconstructions::default();
-        for n in 0..MAX_TRACKED_RECONSTRUCTIONS {
-            let root = root_of(n as u64);
-            let job = tried.claim(5, root).expect("a try");
-            tried.finish(&root, job, Outcome::Settled);
+        let (running, waiting) = (root_of(0), root_of(1));
+        let job = tried.claim(1, running).expect("a try");
+        let failed = tried.claim(2, waiting).expect("a try");
+        tried.finish(&waiting, failed, Outcome::Transient);
+        for n in 2..MAX_TRACKED_RECONSTRUCTIONS as u64 {
+            let job = tried.claim(10 + n, root_of(n)).expect("a try");
+            tried.finish(&root_of(n), job, Outcome::Settled);
         }
-        assert_eq!(tried.claim(6, H256::repeat_byte(0xee)), None);
+        let tracked = || tried.lock().blocks.len();
+        assert_eq!(tracked(), MAX_TRACKED_RECONSTRUCTIONS);
+
+        // Every new block is tried, the oldest settled one forgotten for it.
+        for n in 0..3 {
+            let new = root_of(1_000_000 + n);
+            let claimed = tried.claim(20_000 + n, new).expect("a new block is tried");
+            assert!(tried.still_wanted(20_000 + n, &new, claimed));
+            tried.finish(&new, claimed, Outcome::Settled);
+            assert_eq!(tracked(), MAX_TRACKED_RECONSTRUCTIONS);
+            assert!(!tried.was_tried(&root_of(2 + n)), "the oldest");
+            assert!(tried.was_tried(&root_of(3 + n)), "and no other");
+        }
+        assert!(tried.still_wanted(1, &running, job), "its job goes on");
+        assert!(tried.was_tried(&waiting));
+
+        // With none settled left, one waiting for another try goes.
+        tried
+            .lock()
+            .blocks
+            .retain(|_, tracked| !matches!(tracked.attempt, Attempt::Settled));
+        for n in 0..(MAX_TRACKED_RECONSTRUCTIONS - 2) as u64 {
+            let root = root_of(2_000_000 + n);
+            let job = tried.claim(30_000, root).expect("a try");
+            tried.finish(&root, job, Outcome::Transient);
+        }
+        assert_eq!(tracked(), MAX_TRACKED_RECONSTRUCTIONS);
+        assert!(tried.claim(40_000, H256::repeat_byte(0xee)).is_some());
+        assert_eq!(tracked(), MAX_TRACKED_RECONSTRUCTIONS);
+        assert!(!tried.was_tried(&waiting));
+        assert!(tried.still_wanted(1, &running, job));
     }
 
     /// Finality cancels the queued and running jobs of every block it passed

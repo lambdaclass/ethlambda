@@ -140,8 +140,9 @@ impl<'a> FastConfirmationStore<'a> {
         config: &'a Config,
         variables: FastConfirmationVariables,
         head: Root,
-    ) -> Self {
-        Self::with_index(store, config, variables, head, store.block_index())
+    ) -> Result<Self> {
+        let index = fork_choice::block_index(store)?;
+        Ok(Self::with_index(store, config, variables, head, index))
     }
 
     /// [`Self::new`], over the [`Store::block_index`] the caller's head
@@ -337,7 +338,7 @@ pub fn get_fast_confirmation_store<'a>(
     store: &'a Store,
     config: &'a Config,
     head: Root,
-) -> FastConfirmationStore<'a> {
+) -> Result<FastConfirmationStore<'a>> {
     let variables = FastConfirmationVariables::at_finalized(store.beacon_finalized_checkpoint());
     FastConfirmationStore::new(store, config, variables, head)
 }
@@ -1219,6 +1220,7 @@ fn cached_attestation_scores(
     let bound = fork_choice::walk_bound(store, index);
     let weights = store
         .proto_array_weights(index, &balances, bound, rules)
+        .ok()?
         .ok()?;
     let scores = weights
         .into_iter()
@@ -1508,11 +1510,9 @@ pub fn will_current_target_be_justified(fcr_store: &FastConfirmationStore) -> Re
 /// `store.unrealized_justifications[root]`, falling back to the store's
 /// justified checkpoint for a block with none recorded (see the module
 /// documentation).
-fn unrealized_justification(fcr_store: &FastConfirmationStore, root: Root) -> Checkpoint {
-    fcr_store
-        .store
-        .unrealized_justification(&root)
-        .unwrap_or_else(|| fcr_store.store.beacon_justified_checkpoint())
+fn unrealized_justification(fcr_store: &FastConfirmationStore, root: Root) -> Result<Checkpoint> {
+    let recorded = fork_choice::unrealized_justification(fcr_store.store, &root)?;
+    Ok(recorded.unwrap_or_else(|| fcr_store.store.beacon_justified_checkpoint()))
 }
 
 /// `fork_choice::get_voting_source` for a block of the live chain.
@@ -1568,9 +1568,9 @@ pub fn find_latest_confirmed_descendant(
         && get_voting_source(fcr_store, fcr_store.previous_slot_head)?.epoch + 2 >= current_epoch
         && (is_start_slot_at_epoch(current_slot)
             || (will_no_conflicting_checkpoint_be_justified(fcr_store)?
-                && (unrealized_justification(fcr_store, fcr_store.previous_slot_head).epoch + 1
+                && (unrealized_justification(fcr_store, fcr_store.previous_slot_head)?.epoch + 1
                     >= current_epoch
-                    || unrealized_justification(fcr_store, head).epoch + 1 >= current_epoch)));
+                    || unrealized_justification(fcr_store, head)?.epoch + 1 >= current_epoch)));
     if reconfirm_previous_epoch {
         // Get suffix of the canonical chain
         let canonical_roots = get_ancestor_roots(fcr_store, head, confirmed_root)?;
@@ -1603,7 +1603,7 @@ pub fn find_latest_confirmed_descendant(
     }
 
     if is_start_slot_at_epoch(current_slot)
-        || unrealized_justification(fcr_store, head).epoch + 1 >= current_epoch
+        || unrealized_justification(fcr_store, head)?.epoch + 1 >= current_epoch
     {
         // Get suffix of the canonical chain
         let canonical_roots = get_ancestor_roots(fcr_store, head, confirmed_root)?;
@@ -1681,7 +1681,7 @@ pub fn get_latest_confirmed(fcr_store: &FastConfirmationStore) -> Result<Root> {
     let observed_justified_block_slot = get_block_slot(fcr_store, observed.root)?;
     let is_observed_justified_block_epoch_ok =
         compute_epoch_at_slot(observed_justified_block_slot) + 1 == current_epoch;
-    let is_head_unrealized_justified_ok = observed == unrealized_justification(fcr_store, head);
+    let is_head_unrealized_justified_ok = observed == unrealized_justification(fcr_store, head)?;
     let is_confirmed_block_stale =
         get_block_slot(fcr_store, confirmed_root)? < observed_justified_block_slot;
     if is_epoch_start
@@ -1816,7 +1816,7 @@ pub fn run_fast_confirmation(
     config: &Config,
     head: Root,
 ) -> Result<Option<FastConfirmation>> {
-    run_fast_confirmation_with_index(store, config, head, store.block_index())
+    run_fast_confirmation_with_index(store, config, head, fork_choice::block_index(store)?)
 }
 
 /// [`run_fast_confirmation`] over the [`Store::block_index`] the caller's head
@@ -2109,7 +2109,7 @@ mod tests {
             let variables = self.store.fast_confirmation().unwrap_or_else(|| {
                 FastConfirmationVariables::at_finalized(self.store.beacon_finalized_checkpoint())
             });
-            FastConfirmationStore::new(&self.store, &self.config, variables, self.head())
+            FastConfirmationStore::new(&self.store, &self.config, variables, self.head()).unwrap()
         }
 
         fn committee(&self, slot: Slot) -> Vec<ValidatorIndex> {
@@ -2142,7 +2142,7 @@ mod tests {
         // -- FFG emulation ---------------------------------------------------
 
         fn epoch_start_root(&self, tip: Root, epoch: Epoch) -> Root {
-            let index = self.store.block_index();
+            let index = self.store.block_index().unwrap();
             fork_choice::get_ancestor(&index, tip, compute_start_slot_at_epoch(epoch))
                 .expect("indexed")
         }
@@ -3004,7 +3004,7 @@ mod tests {
 
         let fcr = chain.fcr();
         let source = chain.source();
-        let index = chain.store.block_index();
+        let index = chain.store.block_index().unwrap();
         let state = fork_choice::checkpoint_state(
             &chain.store,
             &fcr.current_epoch_observed_justified_checkpoint,
@@ -3112,7 +3112,7 @@ mod tests {
     fn the_variables_start_at_the_finalized_checkpoint() {
         let chain = Chain::new();
         let finalized = chain.store.beacon_finalized_checkpoint();
-        let fcr = get_fast_confirmation_store(&chain.store, &chain.config, chain.head());
+        let fcr = get_fast_confirmation_store(&chain.store, &chain.config, chain.head()).unwrap();
         assert_eq!(fcr.confirmed_root, finalized.root);
         assert_eq!(fcr.previous_epoch_observed_justified_checkpoint, finalized);
         assert_eq!(fcr.current_epoch_observed_justified_checkpoint, finalized);
@@ -3494,7 +3494,8 @@ mod tests {
             &config,
             FastConfirmationVariables::at_finalized(anchor),
             child_root,
-        );
+        )
+        .unwrap();
         let empty_slot_committee = get_slot_committee(&fcr, parent_slot + 1).unwrap();
         let child_slot_committee = get_slot_committee(&fcr, child_slot).unwrap();
         drop(fcr);
@@ -3522,7 +3523,8 @@ mod tests {
             &config,
             FastConfirmationVariables::at_finalized(anchor),
             child_root,
-        );
+        )
+        .unwrap();
         assert_eq!(fcr.run.rules, ForkRules::Gloas);
         let justified = store.beacon_justified_checkpoint();
         let source = balance_source(&fcr, BalanceKey::of(justified)).unwrap();
@@ -3601,7 +3603,7 @@ mod tests {
         let empty_slot = parent_slot + 1;
         let committee = {
             let variables = FastConfirmationVariables::at_finalized(anchor);
-            let fcr = FastConfirmationStore::new(&store, &config, variables, block_root);
+            let fcr = FastConfirmationStore::new(&store, &config, variables, block_root).unwrap();
             get_slot_committee(&fcr, empty_slot).unwrap().to_vec()
         };
         let third = committee.len() / 3;
@@ -3628,7 +3630,7 @@ mod tests {
 
         let discount_under = |config: &Config| {
             let variables = FastConfirmationVariables::at_finalized(anchor);
-            let fcr = FastConfirmationStore::new(&store, config, variables, block_root);
+            let fcr = FastConfirmationStore::new(&store, config, variables, block_root).unwrap();
             let source = balance_source(&fcr, BalanceKey::of(anchor)).unwrap();
             let nodes = empty_slot_parent_nodes(&fcr, block_root, parent_root, parent_slot)
                 .expect("the parent nodes");
@@ -3645,7 +3647,7 @@ mod tests {
 
         let state_for_weights = {
             let variables = FastConfirmationVariables::at_finalized(anchor);
-            let fcr = FastConfirmationStore::new(&store, &config, variables, block_root);
+            let fcr = FastConfirmationStore::new(&store, &config, variables, block_root).unwrap();
             balance_source(&fcr, BalanceKey::of(anchor)).unwrap()
         };
         let weight = |voters: &[ValidatorIndex]| -> Gwei {
@@ -3678,7 +3680,8 @@ mod tests {
         let gloas_config = Config::active().with_fork_epoch(ForkName::Gloas, 0);
         let variables =
             FastConfirmationVariables::at_finalized(chain.store.beacon_finalized_checkpoint());
-        let fcr = FastConfirmationStore::new(&chain.store, &gloas_config, variables, chain.head());
+        let fcr = FastConfirmationStore::new(&chain.store, &gloas_config, variables, chain.head())
+            .unwrap();
         assert_eq!(
             get_node_for_root(&fcr, chain.anchor_root).payload_status,
             PayloadStatus::Pending
@@ -3727,7 +3730,7 @@ mod tests {
     ) {
         let committee = {
             let variables = FastConfirmationVariables::at_finalized(anchor);
-            let fcr = FastConfirmationStore::new(store, config, variables, root);
+            let fcr = FastConfirmationStore::new(store, config, variables, root).unwrap();
             get_slot_committee(&fcr, slot).expect("committee").to_vec()
         };
         for index in committee {
@@ -3753,7 +3756,7 @@ mod tests {
         root: Root,
     ) -> bool {
         let variables = FastConfirmationVariables::at_finalized(anchor);
-        let fcr = FastConfirmationStore::new(store, config, variables, head);
+        let fcr = FastConfirmationStore::new(store, config, variables, head).unwrap();
         assert_eq!(fcr.run.rules, ForkRules::Gloas);
         let source = get_current_balance_source(&fcr).expect("balance source");
         is_one_confirmed(&fcr, &source, root).expect("is_one_confirmed")

@@ -50,6 +50,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    ops::Deref,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -57,7 +58,7 @@ use std::{
 use axum::{
     Extension, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State, rejection::QueryRejection},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -70,9 +71,7 @@ use ethlambda_blockchain::{
         gloas_fee_recipient, payload_attributes_v4, prepare_gloas_proposal,
     },
 };
-use ethlambda_engine::{
-    CustodyColumns, EngineClient, building::BuiltGloasPayload, types::ClientVersionV1,
-};
+use ethlambda_engine::{CustodyColumns, EngineClient, building::BuiltGloasPayload};
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::{
     block_production::{
@@ -456,7 +455,7 @@ async fn post_produce_block(
     Extension(fee_recipients): Extension<FeeRecipients>,
     Extension(custody): Extension<NodeCustodyColumns>,
     Extension(cache): Extension<PayloadCache>,
-    Extension(OwnVersion(own_version)): Extension<OwnVersion>,
+    Extension(own_version): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
     // Paired because axum takes at most 16 extractors.
     (ahead, builders): (
@@ -815,7 +814,7 @@ async fn produce(
     fee_recipients: &FeeRecipients,
     custody: &NodeCustodyColumns,
     ahead: Option<&PreparedPayloads>,
-    own_version: &ClientVersionV1,
+    own_version: &OwnVersion,
     slot: Slot,
     randao_reveal: BlsSignature,
     randao: RandaoVerification,
@@ -972,10 +971,12 @@ fn gather_candidates(
         .messages_for(slot.saturating_sub(1), head_root);
     // What the committee signed at the previous slot over this block's parent;
     // `assemble` verifies it against the block's own pre-state.
-    let sync_aggregate = sync_pool
+    // Copied out under the lock and aggregated after it, like the attestations.
+    let snapshot = sync_pool
         .lock()
         .expect("sync committee pool lock poisoned")
-        .sync_aggregate(slot.saturating_sub(1), head_root);
+        .snapshot_sync_aggregate(slot.saturating_sub(1), head_root);
+    let sync_aggregate = snapshot.aggregate();
     Candidates {
         attestations,
         operations,
@@ -2050,8 +2051,9 @@ pub(crate) fn parse_root(text: &str) -> Option<H256> {
 /// The block and its post-state for `root`, waiting up to `timeout` for the
 /// chain actor to import them.
 ///
-/// Each look is the cheap one: whether the block's row and its post-state are
-/// stored (point reads, no decode). Only once both are does one task on the
+/// Each look is the cheap one: whether the block is admitted
+/// ([`Store::has_admitted_block`]) and its post-state stored (point reads, no
+/// decode). Only once both are does one task on the
 /// blocking pool, under `admission`'s publish gate, decode the block and load
 /// the state, so a publish waiting for its block takes no permit while it
 /// waits and is never refused by a busy gate for a look that found nothing. A
@@ -2115,15 +2117,16 @@ struct WaitBounds {
     load_grace: Duration,
 }
 
-/// The block and its post-state for `root`, as stored.
+/// The block and its post-state for `root`, as stored. `None` for a block an
+/// `INVALID` verdict took out of fork choice, which keeps both: peers are not
+/// to be sent an envelope for it.
 fn load_block_and_state(
     store: &Store,
     root: H256,
 ) -> Option<(containers::SignedBeaconBlock, Arc<BeaconState>)> {
-    match (store.get_signed_block(&root), store.get_state(&root)) {
-        (Ok(Some(block)), Ok(Some(state))) => Some((block, state)),
-        _ => None,
-    }
+    let block = store.get_admitted_block(&root).ok().flatten()?;
+    let state = store.get_state(&root).ok().flatten()?;
+    Some((block, state))
 }
 
 /// [`wait_for_block_polling`] within `bounds`, a found block loaded by
@@ -2145,7 +2148,9 @@ where
     let deadline = Instant::now() + bounds.timeout;
     let mut imports = events.map(|events| events.subscribe_topics(&[Topic::Block]));
     loop {
-        if store.try_has_block(&root).unwrap_or(false) && store.has_state(&root).unwrap_or(false) {
+        if store.has_admitted_block(&root).unwrap_or(false)
+            && store.has_state(&root).unwrap_or(false)
+        {
             let load_deadline = deadline.max(Instant::now() + bounds.load_grace);
             let (reader, load) = (store.clone(), load.clone());
             let found = admission
@@ -2235,8 +2240,9 @@ struct EnvelopeQuery {
 /// `POST /eth/v1/beacon/execution_payload_envelopes`, JSON or SSZ by
 /// `Content-Type`.
 ///
-/// The envelope must fulfill the bid of a gloas block this node holds (waiting
-/// briefly for the block, see [`BLOCK_WAIT`]), naming the bid's builder, gas
+/// The envelope must fulfill the bid of a gloas block this node has imported
+/// (waiting briefly for the block, see [`BLOCK_WAIT`]) and that no `INVALID`
+/// verdict has taken out of fork choice since, naming the bid's builder, gas
 /// limit and block hash, with a payload that hashes to that block hash
 /// (`compute_execution_block_hash`), carry the proposer's signature
 /// under `DOMAIN_BEACON_BUILDER`, pass the rest of gossip's rules
@@ -2254,6 +2260,10 @@ struct EnvelopeQuery {
 /// node's own execution client's (see the check).
 /// `broadcast_validation` adds the consensus checks, and the equivocation
 /// check after them (see [`EnvelopeValidation`]).
+///
+/// The body is read only once it holds an `envelope_bodies` permit, a `503`
+/// with it unread when none comes free in time, and holds it until it is
+/// decoded.
 // An axum handler takes each extractor as an argument.
 #[allow(clippy::too_many_arguments)]
 async fn post_envelope(
@@ -2264,18 +2274,26 @@ async fn post_envelope(
     admission: Option<Extension<RpcAdmission>>,
     Query(query): Query<EnvelopeQuery>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let validation = match EnvelopeValidation::parse(query.broadcast_validation.as_deref()) {
         Ok(validation) => validation,
         Err(err) => return err.into_response(),
+    };
+    if let Err(err) = envelope_body_form(&headers) {
+        return err.into_response();
+    }
+    let admission = RpcAdmission::of(admission);
+    let body = match admission.envelope_bodies.read_body(request).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
     };
     post_envelope_emitting(
         &store,
         &p2p,
         &cache,
         events.as_deref(),
-        &RpcAdmission::of(admission),
+        &admission,
         &headers,
         body,
         BLOCK_WAIT,
@@ -2308,6 +2326,29 @@ async fn post_envelope_waiting(
     .await
 }
 
+/// How an envelope's body is encoded, and whether its blobs came with it, or
+/// why its headers are refused.
+fn envelope_body_form(headers: &HeaderMap) -> Result<(BodyEncoding, bool), ApiError> {
+    if consensus_version(headers) != Some(ForkName::Gloas) {
+        return Err(ApiError::BadRequest("Eth-Consensus-Version must be gloas"));
+    }
+    let encoding = BodyEncoding::from_headers(headers)?;
+    let blob_data_included = match headers
+        .get("eth-blob-data-included")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "Eth-Blob-Data-Included must be true or false",
+            ));
+        }
+    };
+    Ok((encoding, blob_data_included))
+}
+
+/// [`post_envelope`] once its body is read, dropping it once it is decoded.
 #[allow(clippy::too_many_arguments)]
 async fn post_envelope_emitting(
     store: &Store,
@@ -2316,27 +2357,13 @@ async fn post_envelope_emitting(
     events: Option<&EventBus>,
     admission: &RpcAdmission,
     headers: &HeaderMap,
-    body: Bytes,
+    body: impl Deref<Target = [u8]> + Send + 'static,
     block_wait: Duration,
     validation: EnvelopeValidation,
 ) -> Response {
-    if consensus_version(headers) != Some(ForkName::Gloas) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be gloas").into_response();
-    }
-    let encoding = match BodyEncoding::from_headers(headers) {
-        Ok(encoding) => encoding,
+    let (encoding, blob_data_included) = match envelope_body_form(headers) {
+        Ok(form) => form,
         Err(err) => return err.into_response(),
-    };
-    let blob_data_included = match headers
-        .get("eth-blob-data-included")
-        .and_then(|value| value.to_str().ok())
-    {
-        Some("true") => true,
-        Some("false") => false,
-        _ => {
-            return ApiError::BadRequest("Eth-Blob-Data-Included must be true or false")
-                .into_response();
-        }
     };
     // Held until the answer: the decoded envelope, its blobs and an event
     // subscription wait here for the block with no publish permit, so this is
@@ -2605,12 +2632,15 @@ mod tests {
             .layer(Extension(SharedBuilderMarket::default()))
             .layer(Extension(FeeRecipients::default()))
             .layer(Extension(NodeCustodyColumns::default()))
-            .layer(Extension(OwnVersion(Arc::new(ClientVersionV1 {
-                code: "LA".to_string(),
-                name: "ethlambda".to_string(),
-                version: "ethlambda/test".to_string(),
-                commit: "0x3c4d7e8f".to_string(),
-            }))))
+            .layer(Extension(OwnVersion {
+                version: Arc::new(ethlambda_engine::types::ClientVersionV1 {
+                    code: "LA".to_string(),
+                    name: "ethlambda".to_string(),
+                    version: "ethlambda/test".to_string(),
+                    commit: "0x3c4d7e8f".to_string(),
+                }),
+                in_graffiti: true,
+            }))
     }
 
     fn produce_request(slot: Slot, query: &str, body: &str) -> Request<Body> {
@@ -4843,6 +4873,50 @@ mod tests {
         assert_eq!(admission.envelope_publishes.available(), 1);
     }
 
+    /// With every body permit taken and no room to wait, an envelope is a `503`
+    /// with its body never read, and one refused for its headers takes no permit.
+    /// Blocks taking all of theirs hold back no envelope.
+    #[tokio::test]
+    async fn an_envelope_past_the_body_gate_is_refused_with_its_body_unread() {
+        use crate::beacon::admission::{AdmissionLimits, Gate};
+
+        let (store, _anchor) = beacon_store_with_config(state_to_build_on(), config());
+        let admission = RpcAdmission {
+            block_bodies: Gate::new("block bodies", 1, 0, Duration::ZERO),
+            envelope_bodies: Gate::new("envelope bodies", 1, 0, Duration::ZERO),
+            ..RpcAdmission::new(AdmissionLimits::default())
+        };
+        let network: RpcToP2PRef = Arc::new(RecordingNetwork::default());
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(network))
+            .layer(Extension(admission.clone()));
+        let post = |included: Option<&str>, body: Body| {
+            let (headers, _) = envelope_request(included, Vec::new());
+            let mut request = Request::post("/eth/v1/beacon/execution_payload_envelopes")
+                .body(body)
+                .unwrap();
+            *request.headers_mut() = headers;
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let _blocks = admission.block_bodies.try_enter().unwrap();
+
+        let held = admission.envelope_bodies.try_enter().unwrap();
+        let unread = crate::test_utils::unreadable_body;
+        assert_eq!(
+            post(Some("false"), unread()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(post(None, unread()).await, StatusCode::BAD_REQUEST);
+
+        // The control: read once a permit is free, which it gives back.
+        drop(held);
+        let read = post(Some("false"), Body::from("not an envelope")).await;
+        assert_eq!(read, StatusCode::BAD_REQUEST);
+        assert_eq!(admission.envelope_bodies.available(), 1);
+    }
+
     #[tokio::test]
     async fn an_envelope_for_an_unknown_block_is_a_400_after_the_wait() {
         let state = state_to_build_on();
@@ -4867,6 +4941,41 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert!(network.envelopes.lock().unwrap().is_empty());
+    }
+
+    /// A block an `INVALID` verdict took out of fork choice keeps its row and
+    /// its post-state, and its envelope is refused as an unknown block's is. The
+    /// same envelope went out while the block was in fork choice.
+    #[tokio::test]
+    async fn an_envelope_for_an_evicted_block_is_a_400_and_not_gossiped() {
+        use ethlambda_state_transition::beacon::fork_choice;
+
+        let (mut store, signed) = committed_envelope(&state_to_build_on(), |_| {});
+        let root = signed.message.beacon_block_root;
+        let level = EnvelopeValidation::Gossip;
+        let (status, message, published) = post_envelope_at(&store, &signed, level).await;
+        assert_eq!(
+            (status, published),
+            (StatusCode::ACCEPTED, 1),
+            "in fork choice: {message}"
+        );
+
+        assert_eq!(
+            fork_choice::invalidate_subtree(&mut store, root).unwrap(),
+            1
+        );
+        assert!(!store.block_index().unwrap().contains_key(&root));
+        assert!(store.get_signed_block(&root).unwrap().is_some());
+        assert!(store.has_state(&root).unwrap());
+        for level in EVERY_LEVEL {
+            let (status, message, published) = post_envelope_at(&store, &signed, level).await;
+            assert_eq!(
+                (status, published),
+                (StatusCode::BAD_REQUEST, 0),
+                "{level:?}: {message}"
+            );
+            assert!(message.contains("unknown block"), "{level:?}: {message}");
+        }
     }
 
     #[tokio::test]

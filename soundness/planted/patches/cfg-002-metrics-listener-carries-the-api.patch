@@ -1,0 +1,15 @@
+# Planted bug: the API is served on the metrics address too.
+# Invariant: CFG-002
+# Expect: tests::only_metrics_are_served_on_an_address_given_to_metrics_alone
+diff --git a/crates/net/rpc/src/lib.rs b/crates/net/rpc/src/lib.rs
+--- a/crates/net/rpc/src/lib.rs
++++ b/crates/net/rpc/src/lib.rs
+@@ -148,7 +148,7 @@ fn listeners(
+     match api_router {
+         None => vec![(metrics, metrics_app)],
+         Some(api_router) if api == metrics => vec![(api, api_router.merge(metrics_app))],
+-        Some(api_router) => vec![(api, api_router), (metrics, metrics_app)],
++        Some(api_router) => vec![(api, api_router.clone()), (metrics, api_router.merge(metrics_app))],
+     }
+ }
+ 

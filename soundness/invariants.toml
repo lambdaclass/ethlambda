@@ -23,7 +23,10 @@
 #
 # `ethlib_refs`, optional, names what an invariant rests on in EthLib, a Lean
 # model of the protocol in a repository of its own: `<path>.lean#<symbol>`.
-# Only the shape is checked.
+# `ethlib_manifest.toml` describes each one and pins the EthLib commit they
+# were read at; the drift guard holds the two files to each other, and
+# `soundness-registry check-ethlib` checks every reference against an EthLib
+# checkout.
 #
 # A planned entry is held to the tree too: every path it covers and every test
 # it names must exist. An entry whose code has not landed yet covers nothing
@@ -429,6 +432,10 @@ planted_patches = [
     "da-001-panicked-rebuild-released-by-its-first-caller.patch",
     "da-001-actor-rebuilds-a-cold-parent-state.patch",
 ]
+ethlib_refs = [
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecar",
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarInclusionProof",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
@@ -492,6 +499,13 @@ planted_patches = [
     "da-002-one-copy-per-column-judged.patch",
     "da-002-gloas-copies-read-as-one.patch",
 ]
+ethlib_refs = [
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarInclusionProof",
+    "EthLib/Consensus/DataAvailability/Column.lean#verifyDataColumnSidecarKzgProofs",
+    "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#columnWins_sha256_iff_of_sidecars",
+    "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#prEvent_columnWins_le_of_sidecars",
+    "EthLib/Consensus/Proofs/DataAvailability/DataColumnRandomOracle.lean#prEvent_columnWins_le_mainnet",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
@@ -543,6 +557,14 @@ covers = [
 ]
 min_executed = 1
 planted_patches = ["api-001-updates-cap-129.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/ReqResp/Messages.lean#InCountRange",
+    "EthLib/Consensus/ReqResp/Messages.lean#lightClientUpdatesLimit",
+    "EthLib/Consensus/BeaconApi/LightClient.lean#IsUpdatesAnswer",
+    "EthLib/Consensus/BeaconApi/LightClient.lean#updatesInRange",
+    "EthLib/Consensus/Proofs/BeaconApi/LightClient.lean#updatesInRange_answer",
+    "EthLib/Consensus/Proofs/BeaconApi/LightClient.lean#IsUpdatesAnswer.length_le_limit",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-rpc"
@@ -570,6 +592,12 @@ covers = [
 ]
 min_executed = 1
 planted_patches = ["api-002-filter-empty-widens.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/BeaconApi/Rewards.lean#attestationRewards",
+    "EthLib/Consensus/BeaconApi/Registries.lean#selectIndices",
+    "EthLib/Consensus/BeaconApi/Registries.lean#selectValidators",
+    "EthLib/Consensus/Proofs/BeaconApi/Registries.lean#mem_selectValidators",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-rpc"
@@ -778,8 +806,13 @@ names the wall clock's digest too.
 A peer on the same digest whose record disagrees about the next fork is kept,
 and asked for its `Status` again at the earlier of the two boundaries, and so is
 a bootnode whose configured record disagrees, with discovery on or off.
+In this node's own record the `eth2` entry names the next entry of its fork
+schedule, a regular fork or a blob-parameter one, and `nfd`, written once the
+chain schedules fulu, that entry's digest, zero with none ahead: EthLib's
+answers on the pinned vectors, but for the differences the vectors record.
 """
 covers = [
+    "crates/net/p2p/src/beacon/fork_schedule.rs",
     "crates/net/p2p/src/beacon/handler.rs",
     "crates/net/p2p/src/beacon/messages.rs",
     "crates/net/p2p/src/beacon/transition.rs",
@@ -790,10 +823,11 @@ covers = [
     "crates/net/p2p/src/req_resp/codec.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 14
+min_executed = 16
 planted_patches = [
     "peer-002-bootnode-record-not-read.patch",
     "peer-002-digest-judged-by-this-nodes-own.patch",
+    "peer-002-eth2-entry-skips-blob-parameter-forks.patch",
     "peer-002-foreign-peer-left-connected.patch",
     "peer-002-goodbye-not-answered.patch",
     "peer-002-goodbye-on-every-status.patch",
@@ -805,7 +839,10 @@ planted_patches = [
 ]
 ethlib_refs = [
     "EthLib/Consensus/Enr.lean#mayDisconnect",
+    "EthLib/Consensus/Enr.lean#enrForkId",
     "EthLib/Consensus/Enr.lean#nextForkDigest",
+    "EthLib/Consensus/Enr.lean#writesFuluEntries",
+    "EthLib/Consensus/ForkDigest.lean#digestEpochs",
     "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_lt",
     "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_le",
     "EthLib/Consensus/Proofs/Enr.lean#mayDisconnect_of_ne",
@@ -818,6 +855,7 @@ ethlib_refs = [
 crate = "ethlambda-p2p"
 target = "lib"
 names = [
+    "beacon::fork_schedule::tests::enr_fork_entries_match_the_pinned_ethlib_vectors",
     "beacon::transition::tests::a_status_digest_is_judged_by_the_wall_clock_alone",
     "discovery::admission::tests::a_disagreement_about_the_next_fork_waits_for_the_earlier_boundary",
     "peer_lifecycle::tests::a_fork_recheck_waits_for_its_epoch_and_for_an_answer",
@@ -832,6 +870,7 @@ names = [
     "tests::a_late_digest_switch_is_not_advertised",
     "tests::a_peer_with_another_next_fork_is_asked_again_at_the_boundary",
     "tests::only_beacon_nodes_say_goodbye",
+    "discovery::admission::tests::fork_entries_match_the_pinned_ethlib_vectors",
 ]
 
 [[invariant]]
@@ -923,7 +962,7 @@ names = [
     "req_resp::handlers::tests::a_status_from_before_a_reconnect_changes_nothing",
     "req_resp::handlers::tests::a_status_request_from_a_peer_closed_for_silence_is_not_taken",
     "req_resp::handlers::tests::only_an_answer_over_a_held_connection_counts_as_life",
-    "req_resp::handlers::tests::the_status_2_fallback_shares_the_first_deadline",
+    "req_resp::handlers::tests::the_status_1_fallback_shares_the_first_deadline",
     "req_resp::handlers::tests::what_is_said_about_a_stay_is_bound_to_its_connections",
     "swarm_adapter::tests::a_request_for_a_stay_that_ended_does_not_reach_the_next",
     "tests::a_close_names_the_connections_of_its_own_stay",
@@ -1199,15 +1238,19 @@ redundancy once it has given a `Status` on the current fork, is on the column's
 topic or has delivered the column during this stay, by root or by range and over
 whichever of its transports, and is neither cooling down for it nor being
 disconnected nor starting past the next slot.
+Which columns a node custodies is a function of its node id and custody group
+count alone: its custody groups, the columns of each group and the columns it
+samples are EthLib's on the pinned vectors.
 """
 covers = [
+    "crates/blockchain/state_transition/src/beacon/das.rs",
     "crates/net/p2p/src/beacon/coverage.rs",
     "crates/net/p2p/src/discovery/dial.rs",
     "crates/net/p2p/src/peer_lifecycle.rs",
     "crates/net/p2p/src/req_resp/codec.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 25
+min_executed = 26
 planted_patches = [
     "da-003-by-root-guess-ignores-the-floor.patch",
     "da-003-claimed-custody-fills-the-target.patch",
@@ -1216,6 +1259,7 @@ planted_patches = [
     "da-003-credit-lost-with-one-transport.patch",
     "da-003-custodian-starting-in-the-future-counted.patch",
     "da-003-custodians-ordered-by-peer-id.patch",
+    "da-003-custody-walk-hashes-a-big-endian-id.patch",
     "da-003-empty-answer-at-the-tip-counts.patch",
     "da-003-envelope-error-chunk-read-as-a-short-answer.patch",
     "da-003-error-chunk-read-as-an-empty-answer.patch",
@@ -1270,6 +1314,11 @@ names = [
     "req_resp::handlers::tests::three_empty_answers_cool_a_custodians_column",
 ]
 
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = ["beacon::das::tests::custody_matches_the_pinned_ethlib_vectors"]
+
 [[invariant]]
 id = "DA-004"
 milestone = "S1"
@@ -1298,7 +1347,10 @@ ones that ended or were replaced.
 A request that never went out leaves nothing behind: its columns can be asked
 for again, an ask beyond a peer's custody is not spent, a peer sent nothing
 keeps its turn, and a lookup with nothing on the wire ends. A lookup that
-replaced the one that asked is not touched.
+replaced the one that asked is not touched. An ask that reaches nobody for some
+of a block's columns keeps the others that wait for a custodian, and does not
+start their wait over, nor that of the ones it was for, the block's last included.
+Nor does one a peer took and failed: only the chain actor asking again does.
 """
 covers = [
     "crates/blockchain/src/beacon_columns.rs",
@@ -1308,11 +1360,15 @@ covers = [
     "crates/net/p2p/src/lib.rs",
     "crates/net/p2p/src/req_resp/handlers.rs",
 ]
-min_executed = 29
+min_executed = 32
 planted_patches = [
     "da-004-answer-not-split-by-block.patch",
+    "da-004-ask-a-peer-failed-restarts-the-wait.patch",
     "da-004-block-named-twice-across-lookups.patch",
+    "da-004-failed-ask-forgets-the-other-columns.patch",
+    "da-004-failed-ask-restarts-the-wait.patch",
     "da-004-failure-settles-the-first-block-only.patch",
+    "da-004-last-columns-ask-restarts-the-wait.patch",
     "da-004-left-out-block-not-held-against-its-custodian.patch",
     "da-004-lookup-with-nothing-sent-kept.patch",
     "da-004-one-request-per-block.patch",
@@ -1364,7 +1420,10 @@ names = [
     "req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone",
     "req_resp::handlers::tests::retries_due_together_are_asked_in_one_request_per_peer",
     "req_resp::handlers::tests::two_asks_of_one_peer_about_one_block_are_one_identifier",
+    "tests::a_failed_ask_for_a_blocks_last_column_does_not_start_its_wait_over",
+    "tests::a_failed_ask_for_one_column_keeps_the_others_waiting",
     "tests::a_lone_ask_goes_out_at_once_in_a_request_of_its_own",
+    "tests::an_ask_its_peer_failed_does_not_start_the_wait_over",
     "tests::held_roots_re_asked_together_cost_each_peer_one_request",
     "tests::one_root_twice_in_one_batch_is_one_lookup_asked_once",
 ]
@@ -1412,14 +1471,27 @@ covers = [
     "crates/blockchain/state_transition/src/beacon/light_client.rs",
     "crates/common/types/src/beacon/light_client.rs",
 ]
-min_executed = 1
+min_executed = 2
 planted_patches = ["lc-001-wrong-gloas-execution-index.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/LightClient/Containers.lean#finalizedRootGindex",
+    "EthLib/Consensus/LightClient/Containers.lean#currentSyncCommitteeGindex",
+    "EthLib/Consensus/LightClient/Containers.lean#nextSyncCommitteeGindex",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_PAYLOAD_GINDEX",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX_DENEB",
+    "EthLib/Consensus/LightClient/Containers.lean#EXECUTION_BLOCK_HASH_GINDEX_GLOAS",
+    "EthLib/Serialization/Ssz/Merkle/Branch.lean#isValidNormalizedMerkleBranch",
+    "EthLib/Consensus/Proofs/LightClient/Upgrade.lean#LightClientHeader.isValidLightClientHeader_upgrade",
+    "EthLib/Consensus/Proofs/BeaconApi/LightClientBootstrap.lean#createLightClientBootstrap_currentSyncCommitteeGindex",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::light_client::tests::every_fork_branch_proves_only_its_committed_leaf",
+    "beacon::light_client::tests::gindices_match_the_pinned_ethlib_vectors",
 ]
 
 [[invariant]]
@@ -1436,14 +1508,23 @@ signature slot), is irreflexive, and never prefers both of two updates, so the
 best update kept for a period only ever improves.
 """
 covers = ["crates/blockchain/state_transition/src/beacon/light_client.rs"]
-min_executed = 1
+min_executed = 2
 planted_patches = ["lc-002-reversed-attested-slot.patch"]
+ethlib_refs = [
+    "EthLib/Consensus/LightClient/Sync.lean#isBetterUpdate",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#updateRank",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_self",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_eq_rank_lt",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_asymm",
+    "EthLib/Consensus/Proofs/LightClient/Sync.lean#isBetterUpdate_trans",
+]
 
 [[invariant.tests]]
 crate = "ethlambda-state-transition"
 target = "lib"
 names = [
     "beacon::light_client::tests::better_update_is_strict_and_obeys_every_tiebreaker",
+    "beacon::light_client::tests::update_ranking_matches_the_pinned_ethlib_vectors",
 ]
 
 [[invariant]]
@@ -1473,6 +1554,19 @@ min_executed = 1
 planted_patches = [
     "rew-001-per-block-attestation-division.patch",
     "rew-001-sync-seat-overwrite.patch",
+]
+ethlib_refs = [
+    "EthLib/Consensus/BeaconApi/Rewards.lean#attestationRewards",
+    "EthLib/Consensus/BeaconApi/Rewards.lean#syncCommitteeRewards",
+    "EthLib/Consensus/BeaconApi/Rewards.lean#seatsReward",
+    "EthLib/Consensus/BeaconApi/Rewards.lean#blockRewards",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_parts_of_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_parts_of_lt_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_sum_of_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#attestationRewards_sum_of_lt_altair",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#syncCommitteeRewards_reward",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#blockRewards_total",
+    "EthLib/Consensus/Proofs/BeaconApi/Rewards.lean#blockRewards_syncAggregate",
 ]
 
 [[invariant.tests]]
@@ -2645,21 +2739,22 @@ title = "A resumed era download is one file, whole and in order"
 summary = """
 A download cut short is resumed where it stopped, up to a fixed number of
 attempts, and what ends up on disk is the bytes of a single file. Each resumed
-request names the file its first bytes came from, a whole file sent instead
+request names the file its first bytes came from by a strong `ETag`, a whole file sent instead
 replaces them, and a part is appended only when it runs from exactly where the
 download stopped to the file's end. When there is no rest to send, the file is
-fetched again from its start. A file the host does not have is not asked
-for again.
+fetched again from its start. A file the host does not have, or a
+malformed URL, is not asked for again.
 """
 covers = [
     "bin/ethlambda/src/era/download.rs",
 ]
-min_executed = 5
+min_executed = 7
 planted_patches = [
     "era-001-changed-file-not-noticed.patch",
     "era-001-end-of-file-asked-for-again.patch",
     "era-001-missing-file-retried.patch",
     "era-001-other-part-appended.patch",
+    "era-001-weak-etag-resumed.patch",
     "era-001-whole-file-appended.patch",
 ]
 
@@ -2669,6 +2764,8 @@ target = "bin:ethlambda"
 names = [
     "era::download::tests::a_download_cut_off_after_its_last_byte_starts_over",
     "era::download::tests::a_file_that_changed_meanwhile_starts_over",
+    "era::download::tests::a_file_with_a_weak_etag_starts_over",
+    "era::download::tests::a_malformed_url_is_not_retried",
     "era::download::tests::a_missing_file_is_not_retried",
     "era::download::tests::a_part_other_than_the_rest_is_refused",
     "era::download::tests::an_interrupted_download_resumes_where_it_stopped",
@@ -2763,7 +2860,8 @@ each read as imported somewhere. Block answers to peers, by range and by root on
 both chains, and the lean block routes serve only blocks `has_admitted_block`
 admits, which leaves both out. The chain actor imports neither an evicted block
 again nor a child of one, gossip and the actor drop columns and envelopes naming
-one, and a verdict drops whatever was already waiting on what it evicted. A gloas
+one, the Beacon API publishes no envelope for one, and a verdict drops whatever
+was already waiting on what it evicted. A gloas
 block whose own payload was refused stays in fork choice and is still served, and
 so is a finalized block whose rows were pruned.
 """
@@ -2773,15 +2871,17 @@ covers = [
     "crates/blockchain/src/beacon_payloads.rs",
     "crates/blockchain/src/lib.rs",
     "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
     "crates/net/rpc/src/blocks.rs",
     "crates/storage/src/store.rs",
 ]
-min_executed = 10
+min_executed = 11
 planted_patches = [
     "fc-003-blocks-held-on-an-evicted-parent-kept.patch",
     "fc-003-child-of-an-evicted-block-imported.patch",
     "fc-003-column-of-an-evicted-block-judged.patch",
     "fc-003-evicted-blocks-envelope-judged.patch",
+    "fc-003-evicted-blocks-envelope-published.patch",
     "fc-003-finalized-block-read-as-evicted.patch",
     "fc-003-parked-block-served-by-root.patch",
     "fc-003-parked-lean-block-served-over-http.patch",
@@ -2802,6 +2902,7 @@ names = [
 crate = "ethlambda-rpc"
 target = "lib"
 names = [
+    "beacon::gloas_proposal::tests::an_envelope_for_an_evicted_block_is_a_400_and_not_gossiped",
     "tests::blocks::a_block_never_imported_is_not_served",
     "tests::blocks::get_block_by_slot_returns_json",
 ]
@@ -3199,8 +3300,8 @@ status = "enforced"
 title = "A block answer is held to its request and hashed off the P2P actor"
 summary = """
 An answer to a by-root request, which names one block, holds at most one, and an
-answer to a range request at least one block and at most one a slot asked for,
-each at one of those slots, on beacon and lean alike. It is judged as received,
+answer to a range request at most one block a slot asked for, each at one of
+those slots, on beacon and lean alike (one with no block is `SYNC-004`'s). It is judged as received,
 with nothing filtered out first: one the request does not allow is refused
 whole, charged to its peer, and none of its blocks reaches the chain actor. A
 lean range answer is one chain in slot order too, as beacon's has to be.
@@ -3284,8 +3385,8 @@ A raw snappy preamble declaring more than its data can decompress to is refused
 before the output is allocated, on the message id's path too, which runs on the
 swarm task for every message of an RPC; the bound is the format's own, so no
 valid block is refused. An answer may carry at most as many items as its request
-asked for, on every protocol that answers in chunks, and is read only up to a
-byte budget. A block range answer cut at the budget covers the slots up to its
+asked for, on every protocol that answers in chunks, envelopes included, and is
+read only up to a byte budget. A block range answer cut at the budget covers the slots up to its
 last block alone, on both chains, so range sync asks for the rest rather than
 taking it as empty. A peer has a bounded number of streams open on one fetch
 protocol: twice what the beacon specification lets both sides have, and 32 on
@@ -3310,6 +3411,7 @@ planted_patches = [
     "net-008-block-budget-not-applied.patch",
     "net-008-cut-batch-covers-its-whole-range.patch",
     "net-008-fetch-streams-four-times-over.patch",
+    "net-008-envelope-asked-count-ignored.patch",
     "net-008-envelope-reads-unbounded.patch",
 ]
 
@@ -3378,7 +3480,9 @@ An execution payload envelope publish holds one of a few places from before its
 decode to its answer, the wait for its block included, so the envelopes, blobs
 and event subscriptions waiting are bounded. A builder registration takes its
 permit before its body is read, and is a 503 with the body unread once the queue
-is full. Proposer preferences are decoded and checked under a submission permit.
+is full. So does a published block, blinded block or envelope, whose permit stays
+with the body until it is decoded; blocks and envelopes have a gate each, apart
+from the ones their checks run under, so envelopes sent slowly keep no block out. Proposer preferences are decoded and checked under a submission permit.
 The gloas payment queues, the builder registry, the operation pool's lists and a
 block's envelope are encoded and held under the medium-response gate until sent.
 A peer id longer than any there can be is refused before its quadratic decode,
@@ -3387,19 +3491,26 @@ at a time until its bytes are sent, and a failure names no cause.
 """
 covers = [
     "crates/net/rpc/src/beacon/admission.rs",
+    "crates/net/rpc/src/beacon/blinded_blocks.rs",
     "crates/net/rpc/src/beacon/builders.rs",
     "crates/net/rpc/src/beacon/envelopes.rs",
     "crates/net/rpc/src/beacon/gloas_proposal.rs",
     "crates/net/rpc/src/beacon/gloas_states.rs",
     "crates/net/rpc/src/beacon/node.rs",
     "crates/net/rpc/src/beacon/operations.rs",
+    "crates/net/rpc/src/beacon/proposal.rs",
     "crates/net/rpc/src/beacon/proposer_preferences.rs",
     "crates/net/rpc/src/beacon/registrations.rs",
     "crates/net/rpc/src/heap_profiling.rs",
     "crates/net/rpc/src/lib.rs",
 ]
-min_executed = 10
+min_executed = 13
 planted_patches = [
+    "api-011-blinded-block-body-read-ungated.patch",
+    "api-011-block-body-read-ungated.patch",
+    "api-011-body-permit-freed-once-read.patch",
+    "api-011-envelope-bodies-share-the-block-gate.patch",
+    "api-011-envelope-body-read-ungated.patch",
     "api-011-envelope-waits-unbounded.patch",
     "api-011-registration-body-read-before-its-permit.patch",
     "api-011-preferences-under-the-read-gate.patch",
@@ -3414,7 +3525,10 @@ planted_patches = [
 crate = "ethlambda-rpc"
 target = "lib"
 names = [
+    "beacon::admission::tests::a_read_body_holds_its_permit_until_it_is_dropped",
+    "beacon::gloas_proposal::tests::an_envelope_past_the_body_gate_is_refused_with_its_body_unread",
     "beacon::gloas_proposal::tests::envelopes_waiting_for_their_blocks_are_bounded",
+    "beacon::proposal::tests::a_block_past_the_body_gate_is_refused_with_its_body_unread",
     "beacon::registrations::tests::a_request_past_the_queue_is_refused_with_its_body_unread",
     "beacon::registrations::tests::a_walk_beyond_the_bound_waits_for_a_permit",
     "beacon::proposer_preferences::tests::preferences_are_admitted_through_the_submission_gate",
@@ -3597,4 +3711,815 @@ target = "bin:ethlambda"
 names = [
     "checkpoint_sync::anchor_envelope_tests::a_body_past_its_cap_is_refused_and_not_buffered",
     "checkpoint_sync::anchor_envelope_tests::blocks_and_envelopes_are_capped_at_the_payload_size",
+]
+
+[[invariant]]
+id = "SSZ-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A flat list has the root and encoding of the values it holds"
+summary = """
+Epoch participation is kept in flat pages beside the Merkle nodes over them, and
+a root rehashes only what was written since the last one. Whatever writes,
+appends, clones, rebases and decodings came before, the root and the encoding are
+those of a list built from the same values, bounded or progressive, and a clone
+never sees a later write. More values than the limit, a partial value, and a
+default that does not encode as zeros are refused.
+"""
+covers = [
+    "crates/common/ssz-tree/src/flat.rs",
+    "crates/common/ssz-tree/src/flat_list.rs",
+    "crates/common/types/src/beacon/containers/shared.rs",
+]
+ethlib_refs = [
+    "EthLib/Serialization/Ssz/Merkle/Merkleize.lean#subtreeRoot",
+    "EthLib/Serialization/Ssz/Merkle/Merkleize.lean#progressiveRoot",
+]
+min_executed = 15
+planted_patches = [
+    "ssz-001-append-misses-the-new-chunk.patch",
+    "ssz-001-decode-past-the-limit.patch",
+    "ssz-001-missing-pages-padded-with-zero-chunks.patch",
+    "ssz-001-progressive-subtrees-chained-in-order.patch",
+    "ssz-001-rebase-shares-a-different-page.patch",
+    "ssz-001-write-leaves-its-chunk-clean.patch",
+    "ssz-001-zeros-of-a-nonzero-default.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-ssz-tree"
+target = "lib"
+names = [
+    "flat_list::tests::a_composite_type_is_refused",
+    "flat_list::tests::a_list_past_the_limit_is_refused",
+    "flat_list::tests::a_partial_element_is_refused",
+    "flat_list::tests::a_write_that_changes_nothing_keeps_sharing",
+    "flat_list::tests::an_append_changes_the_root_and_not_a_clone",
+    "flat_list::tests::bounded_boundaries",
+    "flat_list::tests::bounded_large",
+    "flat_list::tests::bounded_rebase",
+    "flat_list::tests::progressive_boundaries",
+    "flat_list::tests::progressive_large",
+    "flat_list::tests::progressive_rebase",
+    "flat_list::tests::zeros_of_a_nonzero_default_is_refused",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-types"
+target = "lib"
+names = [
+    "beacon::containers::shared::tests::participation_writes_rehash_like_a_rebuilt_list",
+    "beacon::containers::shared::tests::repeated_participation_hashes_like_the_flat_list",
+    "beacon::containers::shared::tests::tree_backed_participation_hashes_like_the_flat_list",
+]
+
+[[invariant]]
+id = "SYNC-004"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "An empty range answer is its sender's word until a block bears it out"
+summary = """
+A range answer with no block, below the head its sender claims, moves that
+peer's own next request past the slots and nothing else: neither the session's
+cursor nor the fetched watermark, which only delivered blocks move. Range sync
+so passes a run of missed slots of any length without failing the honest peers
+that serve it.
+
+The word is always settled. The peer's next blocks must build on a block from
+before the slots it answered empty, or none of them is forwarded and it is
+failed. That holds for every batch asked for from above the session's cursor,
+whatever is on record for its sender. An answer or a failure from a session that
+has ended moves no later one, and one whose peer has left the session, empty or
+not, only has the batch asked at once of a peer still in it: what the peer owed was
+judged as it left.
+
+The peer is failed when it answers empty at the very head it claims, when it
+takes its claim back, disconnects or turns up on another fork digest with its word
+unsettled or a batch asked of it unanswered, once for both, and when nothing has
+settled its word for a stall window, not counting the time the session waited on
+other peers or on this node's import. So no peer takes a batch for nothing by
+leaving with it, alone in the session or not. A head whose block this node has is
+at that block's slot, not the one claimed for it: naming a block from the gap or
+below it takes the claim back, and so does importing the one it named, whether or
+not a higher claim stands. A block from below the batch's last slot leaves the
+batch behind too. One from there or above shows it imported some other way, and
+its peer leaves with nothing held against it.
+
+A block another peer delivers in those slots fails it only once the block is
+imported: until then the block is its sender's word too. If it never is, nobody
+is failed for it, and meanwhile the peers it contradicts are asked after the
+others, not left out. The peer that has answered for the fewest slots is asked
+first, so one that answers empty cannot take every batch.
+"""
+covers = [
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/peer_heads.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 31
+planted_patches = [
+    "sync-004-any-peer-walks-first.patch",
+    "sync-004-claim-imported-below-the-batch-unpunished.patch",
+    "sync-004-claim-imported-in-the-gap-unpunished.patch",
+    "sync-004-claim-lowered-below-the-cursor-unpunished.patch",
+    "sync-004-claim-taken-back-unpunished.patch",
+    "sync-004-contradicted-peer-not-asked-again.patch",
+    "sync-004-contradicted-peer-not-failed.patch",
+    "sync-004-departed-beacon-peers-empty-answer-counted.patch",
+    "sync-004-departed-lean-peers-failed-batch-left-idle.patch",
+    "sync-004-departed-peers-empty-answer-counted.patch",
+    "sync-004-departed-peers-failed-batch-left-idle.patch",
+    "sync-004-departed-peers-failed-request-counted.patch",
+    "sync-004-disconnect-sheds-empty-answers.patch",
+    "sync-004-disconnect-sheds-its-batch.patch",
+    "sync-004-dropped-blocks-still-contradict.patch",
+    "sync-004-empty-answer-fails-its-peer.patch",
+    "sync-004-empty-at-the-claimed-head-excused.patch",
+    "sync-004-ended-sessions-empty-answer-taken.patch",
+    "sync-004-ended-sessions-failure-counted.patch",
+    "sync-004-foreign-digest-sheds-empty-answers.patch",
+    "sync-004-held-head-at-the-claimed-slot.patch",
+    "sync-004-import-hold-charged.patch",
+    "sync-004-imported-claims-peer-failed-for-its-batch.patch",
+    "sync-004-late-batch-after-leaving-accepted.patch",
+    "sync-004-link-asked-only-of-answers-on-record.patch",
+    "sync-004-only-the-top-claim-looked-at.patch",
+    "sync-004-own-answer-excused.patch",
+    "sync-004-parent-inside-the-gap-accepted.patch",
+    "sync-004-parked-block-contradicts.patch",
+    "sync-004-unimported-block-contradicts.patch",
+    "sync-004-unlinked-blocks-forwarded.patch",
+    "sync-004-unsettled-answers-never-expire.patch",
+    "sync-004-waiting-in-line-charged.patch",
+    "sync-004-withdrawn-peers-batch-unpenalized.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_batch_from_a_peer_that_left_the_session_is_dropped",
+    "req_resp::handlers::tests::a_batch_from_above_the_cursor_links_below_it_whoever_sent_it",
+    "req_resp::handlers::tests::a_beacon_answer_from_an_ended_session_moves_no_later_one",
+    "req_resp::handlers::tests::a_beacon_batch_is_dropped_with_its_peer_and_links_below_the_cursor",
+    "req_resp::handlers::tests::a_beacon_block_in_a_gap_contradicts_only_once_it_imports",
+    "req_resp::handlers::tests::a_beacon_peer_that_withdraws_with_a_batch_out_is_failed_for_it_once",
+    "req_resp::handlers::tests::a_block_imported_in_a_gap_fails_the_peers_that_answered_it_empty",
+    "req_resp::handlers::tests::a_block_that_never_imports_fails_no_peer_that_answered_it_empty",
+    "req_resp::handlers::tests::a_claim_imported_from_below_the_batch_leaves_it_behind",
+    "req_resp::handlers::tests::a_claim_imported_inside_the_gap_takes_the_empty_answers_back",
+    "req_resp::handlers::tests::a_departed_peers_failed_range_request_is_asked_of_another_peer_at_once",
+    "req_resp::handlers::tests::a_gap_asked_of_several_peers_asks_for_its_columns_once",
+    "req_resp::handlers::tests::a_gap_costs_no_honest_peer_its_standing",
+    "req_resp::handlers::tests::a_held_head_is_judged_by_its_blocks_slot_not_the_claimed_one",
+    "req_resp::handlers::tests::a_parent_inside_the_gap_does_not_prove_it_empty",
+    "req_resp::handlers::tests::a_peer_answering_empty_takes_one_batch_from_an_honest_one",
+    "req_resp::handlers::tests::a_peer_empty_at_its_own_head_is_failed",
+    "req_resp::handlers::tests::a_peer_that_leaves_with_its_empty_answers_unsettled_cools_down",
+    "req_resp::handlers::tests::a_peer_that_withdraws_with_a_batch_out_is_failed_for_it_once",
+    "req_resp::handlers::tests::a_status_does_not_reset_what_a_peer_answered_empty",
+    "req_resp::handlers::tests::an_honest_beacon_peers_late_answer_after_its_block_imported_is_dropped",
+    "req_resp::handlers::tests::an_honest_peers_late_answer_after_its_block_imported_is_dropped",
+    "req_resp::handlers::tests::an_import_hold_is_not_held_against_empty_answers",
+    "req_resp::handlers::tests::beacon_blocks_that_do_not_link_below_the_gap_are_refused",
+    "req_resp::handlers::tests::beacon_range_sync_passes_a_gap_longer_than_a_batch",
+    "req_resp::handlers::tests::blocks_that_do_not_link_below_the_gap_are_refused",
+    "req_resp::handlers::tests::empty_answers_nothing_settles_are_a_failure_after_a_window",
+    "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_batch",
+    "req_resp::handlers::tests::range_sync_passes_a_gap_longer_than_a_sessions_range",
+    "req_resp::handlers::tests::range_sync_passes_a_gap_right_above_the_head",
+    "req_resp::handlers::tests::time_spent_waiting_on_another_peer_is_not_held_against_empty_answers",
+]
+
+[[invariant]]
+id = "SYNC-005"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A network whose genesis is a gloas one is anchored at its own genesis block"
+summary = """
+The genesis block rebuilt from a gloas genesis state is the one its header
+commits to: its body carries the state's own latest execution payload bid, or is
+empty when the header commits to an empty body. The node anchors there whichever
+of the two the genesis generator wrote.
+"""
+covers = [
+    "bin/ethlambda/src/main.rs",
+]
+min_executed = 3
+planted_patches = [
+    "sync-005-empty-genesis-body-given-a-bid.patch",
+    "sync-005-genesis-bid-left-out.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "tests::a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork",
+    "tests::a_gloas_genesis_becomes_an_anchor",
+    "tests::a_gloas_genesis_block_carries_the_states_latest_bid",
+]
+
+[[invariant]]
+id = "SYNC-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Range sync fetches no further ahead of import than the chain actor can hold"
+summary = """
+The next beacon range batch is held back while three batches handed to the chain
+actor are not imported, so the payloads fetched beside them fit in the four
+batches of envelopes it holds. A later batch that imported answers for those
+below it, and batches that never import are forgotten after a stall window.
+"""
+covers = [
+    "crates/net/p2p/src/lib.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 3
+planted_patches = [
+    "sync-006-a-poll-per-look.patch",
+    "sync-006-batches-fetched-without-limit.patch",
+    "sync-006-only-the-oldest-batch-looked-at.patch",
+    "sync-006-stalled-batches-never-forgotten.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_batch_held_for_import_has_one_poll_scheduled_at_a_time",
+    "req_resp::handlers::tests::a_range_batch_waits_while_too_many_before_it_are_not_imported",
+    "req_resp::handlers::tests::batches_that_never_import_are_forgotten_after_a_stall_window",
+]
+
+[[invariant]]
+id = "VC-001"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A subnet subscription round names no duty whose slot has passed"
+summary = """
+Every `beacon_committee_subscriptions` round the validator client sends, at an
+epoch's start or again in the middle of it, names the attester duties held from
+the first slot still to be served on, that slot's included, and none before it,
+with distributed mode on or off. A round left with none is not sent. A beacon
+node that refuses a stale entry then has nothing to refuse, and the entries
+that would have followed it are not lost.
+"""
+covers = [
+    "crates/validator/src/lib.rs",
+]
+min_executed = 2
+planted_patches = [
+    "vc-001-current-slot-left-out.patch",
+    "vc-001-passed-duties-subscribed.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-validator"
+target = "lib"
+names = [
+    "tests::a_mid_epoch_resend_leaves_out_the_duties_that_passed",
+    "tests::in_distributed_mode_the_subscriptions_go_through_the_selection_round",
+]
+
+[[invariant]]
+id = "GOSSIP-006"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "An invalid data column costs every peer that sent it, and columns are scored for nothing else"
+summary = """
+Every `data_column_sidecar_{subnet_id}` topic has gossipsub score parameters
+under every held fork digest, custodied or not, so a `Reject` is charged to the
+peers that sent the message whether it comes at once or seconds late, and an
+`Ignore` to none. The parameters score invalid messages alone: a mesh peer
+earns nothing for columns and owes no deliveries of them. One block whose every
+column is invalid leaves the peer that relayed them all above the graylist, and
+a second one does not.
+"""
+covers = [
+    "crates/net/p2p/src/beacon/scoring.rs",
+]
+min_executed = 6
+planted_patches = [
+    "gossip-006-column-deliveries-rewarded.patch",
+    "gossip-006-column-topics-unscored.patch",
+    "gossip-006-invalid-columns-too-cheap.patch",
+    "gossip-006-one-bad-block-graylists.patch",
+    "gossip-006-only-some-subnets-scored.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "beacon::scoring::tests::a_column_rejected_late_costs_its_sender",
+    "beacon::scoring::tests::a_column_topic_scores_invalid_messages_only",
+    "beacon::scoring::tests::each_digest_role_is_scored_as_its_traffic_allows",
+    "beacon::scoring::tests::every_parameter_set_is_valid",
+    "beacon::scoring::tests::one_bad_block_of_columns_is_short_of_the_graylist_and_two_are_not",
+    "beacon::scoring::tests::only_the_beacon_swarm_scores_peers",
+]
+
+[[invariant]]
+id = "PEER-009"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A peer that answers with an invalid column is not asked for columns for a while"
+summary = """
+A peer whose by-root or by-range answer carried a column the chain checks
+refused is chosen for no column request until a cooldown ends, whether as a
+custodian, as a peer of unknown custody or beyond its custody, and across a
+reconnect. Nor does what it says it keeps set off a lookup from the other
+peers. A column ignored, parked or never judged is held against nobody, and nor is
+one refused only because its branch conflicts with this node's finalized
+checkpoint: it may be a valid one that its sender follows. That reason is given
+only to a header whose proposer signed it, checked against a recent state without
+reading the parent's. One made up on an old parent, unsigned, signed by another or
+naming no validator, is refused for that and held against its sender. A gloas
+column carries no signature and is never refused for finality.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+    "crates/net/p2p/src/beacon/column_checks.rs",
+    "crates/net/p2p/src/req_resp/handlers.rs",
+]
+min_executed = 7
+planted_patches = [
+    "peer-009-by-range-refusal-forgotten.patch",
+    "peer-009-by-root-refusal-forgotten.patch",
+    "peer-009-excluded-peer-sets-off-a-lookup.patch",
+    "peer-009-finality-disagreement-punished.patch",
+    "peer-009-ignored-columns-punished.patch",
+    "peer-009-made-up-header-excused-by-finality.patch",
+    "peer-009-unknown-custody-still-asked.patch",
+    "peer-009-unknown-proposer-excused-by-finality.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::column::tests::a_header_made_up_on_a_parent_below_finality_is_not_excused_by_it",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "req_resp::handlers::tests::a_column_made_up_on_an_old_parent_is_held_against_its_sender",
+    "req_resp::handlers::tests::a_finality_disagreement_is_not_held_against_a_columns_sender",
+    "req_resp::handlers::tests::a_forged_column_by_range_is_held_against_its_sender_across_a_reconnect",
+    "req_resp::handlers::tests::a_forged_column_by_root_keeps_its_sender_from_being_asked_again",
+    "req_resp::handlers::tests::a_peer_not_asked_for_columns_sets_off_no_lookup_by_reconnecting",
+    "req_resp::handlers::tests::only_a_refused_column_is_held_against_its_sender",
+]
+
+[[invariant]]
+id = "API-013"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A block's graffiti names the clients unless the operator opted out"
+summary = """
+Block production appends the execution client's and this client's versions to
+the validator client's graffiti, never shortening it, unless the node runs with
+`--disable-graffiti-client-versions`. Then every block it produces, gloas ones
+included, carries the graffiti byte for byte as the validator client sent it,
+and 32 zero bytes when it sent none.
+"""
+covers = [
+    "bin/ethlambda/src/cli.rs",
+    "crates/net/rpc/src/beacon/gloas_proposal.rs",
+    "crates/net/rpc/src/beacon/graffiti.rs",
+    "crates/net/rpc/src/beacon/proposal.rs",
+    "crates/net/rpc/src/lib.rs",
+]
+min_executed = 5
+planted_patches = [
+    "api-013-opt-out-drops-the-text.patch",
+    "api-013-opt-out-ignored.patch",
+    "api-013-versions-never-appended.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "cli::tests::graffiti_names_the_clients_unless_disabled",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::gloas_proposal::builder_market_tests::a_gloas_block_names_the_clients_unless_the_operator_opted_out",
+    "beacon::graffiti::tests::opted_out_graffiti_is_left_as_it_came",
+    "beacon::validator_client_tests::a_block_request_without_graffiti_gets_the_version_suffix_alone",
+    "beacon::validator_client_tests::an_operator_who_opted_out_gets_the_graffiti_as_sent",
+]
+
+[[invariant]]
+id = "SYNC-007"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "An envelope is checked against its block, not the empty slots after it"
+summary = """
+A checkpoint source serves the state at the finalized epoch's first slot, which
+is past the anchor block when that slot is empty. The block's envelope still
+verifies there: its block root, payload slot, payload timestamp and signature
+domain come from the state's `latest_block_header`, never from the state's own
+slot, root or epoch. Without its envelope verified, no block after the anchor
+imports. An envelope naming the empty slot instead is refused.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/stf/gloas.rs",
+]
+min_executed = 3
+planted_patches = [
+    "sync-007-envelope-root-from-the-advanced-state.patch",
+    "sync-007-envelope-signature-under-the-next-fork.patch",
+    "sync-007-envelope-slot-from-the-advanced-state.patch",
+    "sync-007-envelope-timestamp-from-the-advanced-state.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::stf::gloas::tests::a_state_past_a_fork_checks_the_signature_under_the_blocks_fork",
+    "beacon::stf::gloas::tests::a_state_past_its_block_still_verifies_the_blocks_envelope",
+    "beacon::stf::gloas::tests::an_envelope_of_the_empty_slot_is_rejected",
+]
+
+[[invariant]]
+id = "API-014"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "Submitted proposer preferences have the node prepare for their proposer, gossiped ones do not"
+summary = """
+On gloas, signed preferences submitted through this node's Beacon API register
+their proposer for the slot they name, as `prepare_beacon_proposer` does: the
+payload build starts ahead of the slot and `payload_attributes` is sent, also
+when gossip brought the same message first. Preferences only heard on gossip,
+which every proposer on the network sends, never start a build here.
+"""
+covers = [
+    "crates/blockchain/src/payload_attributes.rs",
+    "crates/blockchain/state_transition/src/beacon/builder_market.rs",
+    "crates/net/rpc/src/beacon/proposer_preferences.rs",
+]
+min_executed = 3
+planted_patches = [
+    "api-014-gossip-first-submission-ignored.patch",
+    "api-014-gossiped-preferences-prepared-for.patch",
+    "api-014-no-worker-for-submitted-preferences.patch",
+    "api-014-submitted-preferences-do-not-open-the-gate.patch",
+    "api-014-worker-refuses-submitted-preferences.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "payload_attributes::tests::submitted_preferences_have_the_node_prepare_for_their_proposer",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::builder_market::tests::only_submitted_preferences_are_marked_as_this_nodes",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::proposer_preferences::tests::submitting_preferences_gossip_already_brought_marks_them",
+]
+
+[[invariant]]
+id = "CFG-002"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "Moving the metrics server off loopback does not move the API"
+summary = """
+`--metrics-address` binds the metrics server alone. The API, which takes no
+authentication and trusts its callers as the node's operator, stays on
+`--http-address`, and the listener on the other address serves none of its
+routes, also when both servers use one port number. They share a listener only
+when address and port both match. One port under a wildcard address and another
+it covers is refused at startup.
+"""
+covers = [
+    "bin/ethlambda/src/cli.rs",
+    "crates/net/rpc/src/lib.rs",
+]
+min_executed = 3
+planted_patches = [
+    "cfg-002-equal-ports-merge-across-addresses.patch",
+    "cfg-002-metrics-address-ignored.patch",
+    "cfg-002-metrics-listener-carries-the-api.patch",
+    "cfg-002-wildcard-clash-reaches-bind.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "tests::only_metrics_are_served_on_an_address_given_to_metrics_alone",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "cli::tests::the_metrics_server_binds_the_http_address_unless_given_its_own",
+    "cli::tests::one_http_port_under_a_wildcard_and_another_address_is_rejected",
+]
+
+[[invariant]]
+id = "GOSSIP-007"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "An unreadable parent state is read once per group of data columns"
+summary = """
+The sidecars of one signed header are checked as a group. A parent state that
+cannot be read, whether its row is corrupt or the read itself failed, drops all
+of them after one read, since each further read can be a full rebuild that fails
+the same way. The next group reads the state again.
+"""
+covers = [
+    "crates/blockchain/state_transition/src/beacon/gossip/column.rs",
+]
+min_executed = 1
+planted_patches = [
+    "gossip-007-unreadable-parent-read-per-column.patch",
+    "gossip-007-only-corrupt-state-remembered.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::gossip::column::tests::a_group_reads_an_unreadable_parent_state_once",
+]
+
+[[invariant]]
+id = "SYNC-008"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A peer's head past the clock counts only while the report is fresh"
+summary = """
+A `Status` head past the wall clock counts towards
+`lean_sync_peers_held_back{reason="future"}` and the slow-clock warning's
+majority for the lifetime of a report, as a head within the clock counts towards
+the network head. A peer that reported one once and then stopped answering
+leaves both counts though it stays connected; one that repeats it stays in them.
+"""
+covers = [
+    "crates/net/p2p/src/peer_heads.rs",
+]
+min_executed = 1
+planted_patches = [
+    "sync-008-future-heads-never-age-out.patch",
+    "sync-008-repeated-future-head-keeps-its-first-slot.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-p2p"
+target = "lib"
+names = [
+    "peer_heads::tests::a_head_past_the_clock_is_forgotten_after_a_reports_lifetime",
+]
+
+[[invariant]]
+id = "MET-001"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "A resumed node's slot gauges start at its store's slots"
+summary = """
+The head, justified, finalized, current and (on lean) safe target slot gauges
+take the store's values before the metrics server starts. The chain actor sets
+them only at the end of its first tick, so a scrape before that would read 0.
+"""
+covers = [
+    "crates/blockchain/src/lib.rs",
+    "bin/ethlambda/src/main.rs",
+]
+min_executed = 1
+planted_patches = [
+    "met-001-chain-slots-not-seeded.patch",
+    "met-001-current-slot-not-seeded.patch",
+    "met-001-safe-target-not-seeded.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "test:chain_metrics"
+names = [
+    "a_resumed_store_seeds_the_slot_gauges",
+]
+
+
+[[invariant]]
+id = "STORE-006"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "An index row that does not read is an error, never a short answer or a missing row"
+summary = """
+A backend iterator can fail partway, and the rows it gave by then look like the
+whole table. Every scan of the live chain answers with the failure instead: the
+fork choice's block index, one slot's, the block roots and the highest slot; and
+so do the scan of a block's columns and the two finality prunes, which then
+delete nothing. What needed the index is left undone rather than done on part of
+it: the head and the safe target stay, votes and invalidations are not applied,
+the equivocation check before a publish is a server error, and a resume fails
+rather than bring an optimistic block back as a validated one or forget which
+payloads were refused.
+
+A live chain key of another length than a slot and a root's, or an unrealized
+justification that does not decode, is such a failure too, not a panic. So is a
+block's own live chain entry that does not read, which is not one it does not
+have: an aggregate whose vote block's entry fails to read is not judged by it. Nor
+is a justification that does not decode one never recorded: the head is not
+computed with the justified checkpoint in its place.
+"""
+covers = [
+    "crates/blockchain/src/beacon_payloads.rs",
+    "crates/blockchain/state_transition/src/beacon/fork_choice.rs",
+    "crates/blockchain/state_transition/src/beacon/gossip/aggregate.rs",
+    "crates/net/rpc/src/beacon/publication.rs",
+    "crates/storage/src/store.rs",
+]
+min_executed = 10
+planted_patches = [
+    "store-006-column-indices-cut-short.patch",
+    "store-006-corrupt-entry-read-as-missing.patch",
+    "store-006-corrupt-justification-falls-back.patch",
+    "store-006-corrupt-justification-panics.patch",
+    "store-006-failed-read-taken-for-a-missing-entry.patch",
+    "store-006-live-chain-scan-cut-short.patch",
+    "store-006-prune-by-a-partial-scan.patch",
+    "store-006-refused-payloads-forgotten-by-a-failed-resume.patch",
+    "store-006-resume-over-a-partial-scan.patch",
+    "store-006-short-key-panics.patch",
+    "store-006-unread-slot-passes-the-equivocation-check.patch",
+    "store-006-unread-vote-block-off-its-chain.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_payloads::tests::a_restart_whose_block_index_does_not_read_fails",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::publication::tests::a_slot_whose_blocks_do_not_read_is_not_cleared_of_equivocation",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-storage"
+target = "lib"
+names = [
+    "store::tests::a_corrupt_unrealized_justification_is_an_error_not_a_panic",
+    "store::tests::a_live_chain_entry_is_read_by_root",
+    "store::tests::a_live_chain_key_of_another_length_is_an_error_not_a_panic",
+    "store::tests::a_resume_whose_live_chain_does_not_read_fails",
+    "store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer",
+    "store::tests::beacon_api_index::api_reads_return_errors_rather_than_panicking",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-state-transition"
+target = "lib"
+names = [
+    "beacon::fork_choice::tests::get_voting_source_fails_on_a_corrupt_unrealized_justification",
+    "beacon::gossip::aggregate::tests::a_vote_block_whose_live_chain_row_does_not_read_is_an_error",
+]
+
+
+[[invariant]]
+id = "DA-009"
+milestone = "S2"
+chain = "beacon"
+status = "enforced"
+title = "A supernode rebuilds new blocks' columns however long finality stands still"
+summary = """
+The record of blocks a reconstruction was tried for is pruned at finality and
+capped between two finalizations. At the cap a new block takes the place of the
+oldest one that has ended for good, or else of the oldest waiting for another
+try, and never of one whose job is queued or running, which a second job would
+otherwise run beside. The record stays at its cap.
+"""
+covers = [
+    "crates/blockchain/src/beacon_reconstruction.rs",
+]
+min_executed = 1
+planted_patches = [
+    "da-009-full-record-refuses-new-blocks.patch",
+    "da-009-record-grows-past-its-cap.patch",
+    "da-009-running-block-forgotten.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-blockchain"
+target = "lib"
+names = [
+    "beacon_reconstruction::tests::a_full_record_gives_a_new_block_the_oldest_ones_place",
+]
+
+
+[[invariant]]
+id = "NET-009"
+milestone = "S2"
+chain = "shared"
+status = "enforced"
+title = "What a remote server answers is read up to a bound and reported on one line"
+summary = """
+A remote signer's answer is read up to 16 KiB, a telemetry server's error answer
+up to 4 KiB and an execution client's answer up to 128 MiB, whatever length it
+declares or none. An era host's index page is read up to 16 MiB, and a block and a
+state fetched for a benchmark corpus up to the caps checkpoint sync holds them to.
+One past the bound is refused, or cut where it only explains a failure. The text
+of an answer that reaches an error or the log, a builder's to its preferences
+included, is cut short, on one line and with no terminal escape or bidirectional
+mark in it.
+"""
+covers = [
+    "bin/ethlambda/src/benchmark/import/source.rs",
+    "bin/ethlambda/src/era/download.rs",
+    "crates/common/telemetry/src/writer.rs",
+    "crates/net/engine/src/client.rs",
+    "crates/net/rpc/src/beacon/builder_preferences.rs",
+    "crates/validator/src/keys/web3signer.rs",
+]
+min_executed = 9
+planted_patches = [
+    "net-009-builder-text-reported-raw.patch",
+    "net-009-engine-answer-unbounded.patch",
+    "net-009-engine-message-logged-raw.patch",
+    "net-009-era-listing-read-to-its-end.patch",
+    "net-009-imported-block-read-to-its-end.patch",
+    "net-009-signer-answer-read-to-its-end.patch",
+    "net-009-signer-text-logged-raw.patch",
+    "net-009-telemetry-body-read-to-its-end.patch",
+    "net-009-telemetry-text-logged-raw.patch",
+]
+
+[[invariant.tests]]
+crate = "ethlambda"
+target = "bin:ethlambda"
+names = [
+    "benchmark::import::source::tests::blocks_and_states_are_each_read_up_to_their_own_cap",
+    "era::download::tests::an_index_page_is_read_up_to_its_cap",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-engine"
+target = "lib"
+names = [
+    "client::tests::an_answer_past_the_limit_is_refused",
+    "client::tests::an_error_message_is_kept_on_one_line",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-rpc"
+target = "lib"
+names = [
+    "beacon::builder_preferences::tests::a_builders_message_is_reported_on_one_line",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-telemetry"
+target = "lib"
+names = [
+    "writer::tests::a_failures_body_is_read_up_to_its_bound",
+    "writer::tests::a_failures_text_is_kept_on_one_line",
+]
+
+[[invariant.tests]]
+crate = "ethlambda-validator"
+target = "lib"
+names = [
+    "keys::web3signer::tests::a_failed_answers_text_is_reported_on_one_line",
+    "keys::web3signer::tests::an_answer_past_the_bound_is_cut_and_refused",
 ]

@@ -1,0 +1,16 @@
+# Planted bug: a full record takes new blocks without making room
+# Invariant: DA-009
+# Expect: beacon_reconstruction::tests::a_full_record_gives_a_new_block_the_oldest_ones_place
+diff --git a/crates/blockchain/src/beacon_reconstruction.rs b/crates/blockchain/src/beacon_reconstruction.rs
+index 62397f7e9..ed4822e42 100644
+--- a/crates/blockchain/src/beacon_reconstruction.rs
++++ b/crates/blockchain/src/beacon_reconstruction.rs
+@@ -460,7 +460,7 @@ impl Reconstructions {
+             metrics::inc_data_column_reconstructions("busy");
+             return None;
+         }
+-        if attempts == 0 {
++        if attempts == 0 && registry.blocks.is_empty() {
+             registry.make_room();
+         }
+         let job = registry.next_job;

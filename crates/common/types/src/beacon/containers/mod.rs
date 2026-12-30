@@ -275,7 +275,14 @@ impl BeaconState {
     pub fn expect_lean(&self) -> &crate::state::State {
         match self {
             BeaconState::Lean(state) => state,
-            other => beacon_value_unreachable("state", other.fork_name()),
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_) => beacon_value_unreachable("state", self.fork_name()),
         }
     }
 
@@ -420,7 +427,14 @@ impl BeaconState {
                 <crate::block::BlockHeader as SszEncode>::fixed_size(),
                 <crate::checkpoint::Checkpoint as SszEncode>::fixed_size(),
             ]),
-            _ => largest(&[
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_) => largest(&[
                 <shared::RandaoMixes as SszEncode>::fixed_size(),
                 <shared::BlockRoots as SszEncode>::fixed_size(),
                 <altair::SyncCommittee as SszEncode>::fixed_size(),
@@ -506,7 +520,8 @@ impl BeaconState {
 /// onto the tree.
 ///
 /// The fields are handed out as `dyn Buffered`, since they differ in element
-/// type and update map.
+/// type and update map, and the participation lists in kind: those buffer
+/// nothing, and the flush hashes them in place.
 macro_rules! tree_fields {
     ($fork:ty => $($field:ident),+ $(,)?) => {
         impl $fork {
@@ -710,11 +725,10 @@ enum RegistryMut<'a> {
 
 /// One of a state's participation lists, whichever list kind its fork uses.
 ///
-/// Every fork from altair on keeps them in a tree-backed list, a bounded one
-/// before gloas and a progressive one from gloas on. Neither has a slice
-/// view, and a read needs only length, element and in-order access, which
-/// this offers over both. Prefer [`Self::iter`] to [`Self::get`] when
-/// visiting many: each `get` on a tree is a descent.
+/// Every fork from altair on keeps them in a flat list, a bounded one before
+/// gloas and a progressive one from gloas on. Neither has a slice view, and a
+/// read needs only length, element and in-order access, which this offers over
+/// both.
 #[derive(Clone, Copy)]
 pub enum ParticipationRef<'a> {
     /// Altair through fulu.
@@ -749,7 +763,8 @@ impl<'a> ParticipationRef<'a> {
         self.len() == 0
     }
 
-    /// The flags at `index`, or `None` past the end. A tree descent.
+    /// The flags at `index`, or `None` past the end. An array access.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&'a ParticipationFlags> {
         match self {
             Self::Bounded(list) => list.get(index),
@@ -758,28 +773,10 @@ impl<'a> ParticipationRef<'a> {
     }
 
     /// Every entry in order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a ParticipationFlags> + use<'a> {
+    pub fn iter(&self) -> ethlambda_ssz_tree::FlatIter<'a, ParticipationFlags> {
         match self {
-            Self::Bounded(list) => RegistryIter::Bounded(list.iter()),
-            Self::Progressive(list) => RegistryIter::Progressive(list.iter()),
-        }
-    }
-
-    /// A reader for ascending indices, which descends the tree only when an
-    /// index leaves the leaf it last read. Prefer it to [`Self::get`] when
-    /// visiting many entries in order, such as one attestation's attesters.
-    pub fn sorted_reader(&self) -> ParticipationSortedReader<'a> {
-        match self {
-            Self::Bounded(list) => ParticipationSortedReader::Bounded(list.sorted_reader()),
-            Self::Progressive(list) => ParticipationSortedReader::Progressive(list.sorted_reader()),
-        }
-    }
-
-    /// Whether a write is buffered and not yet folded into the tree.
-    pub fn has_pending_updates(&self) -> bool {
-        match self {
-            Self::Bounded(list) => list.has_pending_updates(),
-            Self::Progressive(list) => list.has_pending_updates(),
+            Self::Bounded(list) => list.iter(),
+            Self::Progressive(list) => list.iter(),
         }
     }
 
@@ -795,38 +792,6 @@ impl<'a> ParticipationRef<'a> {
     /// The entries, copied out.
     pub fn to_vec(&self) -> Vec<ParticipationFlags> {
         self.iter().copied().collect()
-    }
-}
-
-/// Reads a [`ParticipationRef`] at non-decreasing indices: see
-/// [`ParticipationRef::sorted_reader`].
-pub enum ParticipationSortedReader<'a> {
-    /// Altair through fulu.
-    Bounded(
-        ethlambda_ssz_tree::SortedReader<
-            'a,
-            ParticipationFlags,
-            ethlambda_ssz_tree::SparseMap<ParticipationFlags>,
-        >,
-    ),
-    /// Gloas.
-    Progressive(
-        ethlambda_ssz_tree::ProgressiveSortedReader<
-            'a,
-            ParticipationFlags,
-            ethlambda_ssz_tree::SparseMap<ParticipationFlags>,
-        >,
-    ),
-}
-
-impl<'a> ParticipationSortedReader<'a> {
-    /// The flags at `index`, or `None` past the end. `index` must not be
-    /// below the previous call's (checked in debug builds).
-    pub fn get(&mut self, index: usize) -> Option<&'a ParticipationFlags> {
-        match self {
-            Self::Bounded(reader) => reader.get(index),
-            Self::Progressive(reader) => reader.get(index),
-        }
     }
 }
 
@@ -891,8 +856,8 @@ impl ParticipationMut<'_> {
     }
 
     /// The flags at `index`, mutably, or `None` past the end. The entry is
-    /// copied into the list's write buffer on first touch whether or not the
-    /// caller changes it, so write only when the value differs.
+    /// rehashed whether or not the caller changes it, so write only when the
+    /// value differs, or use [`Self::set`].
     pub fn get_mut(&mut self, index: usize) -> Option<&mut ParticipationFlags> {
         match self {
             Self::Bounded(list) => list.get_mut(index),
@@ -900,9 +865,8 @@ impl ParticipationMut<'_> {
         }
     }
 
-    /// Buffers `flags` as the entry at `index` without reading the old one,
-    /// which [`Self::get_mut`] does (a tree descent) even when the caller
-    /// already holds it. Returns `false`, writing nothing, past the end.
+    /// Overwrites the entry at `index`. Returns `false`, writing nothing, past
+    /// the end.
     #[must_use = "a write past the end is refused"]
     pub fn set(&mut self, index: usize, flags: ParticipationFlags) -> bool {
         match self {
@@ -1413,12 +1377,23 @@ impl BeaconState {
                 }
                 return;
             }
-            _ => return,
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Lean(_) => return,
         };
         match self {
             BeaconState::Electra(state) => state.pending_deposits.rebase_on(base_deposits),
             BeaconState::Fulu(state) => state.pending_deposits.rebase_on(base_deposits),
-            _ => {}
+            BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Gloas(_)
+            | BeaconState::Lean(_) => {}
         }
     }
 
@@ -1983,7 +1958,14 @@ impl SignedBeaconBlock {
         let fork = self.fork_name();
         match self {
             SignedBeaconBlock::Lean(block) => block,
-            _ => beacon_value_unreachable("block", fork),
+            SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_) => beacon_value_unreachable("block", fork),
         }
     }
 

@@ -16,7 +16,7 @@ use ethlambda_types::{
     primitives::{H256, HashTreeRoot as _},
     state::{HISTORICAL_ROOTS_LIMIT, State},
 };
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     GOSSIP_DISPARITY_INTERVALS, INTERVALS_PER_SLOT, MAX_ATTESTATIONS_DATA, SlotInterval,
@@ -55,7 +55,7 @@ fn log_fork_choice_tree(store: &Store, update: &HeadUpdate) {
 }
 
 /// Accept new aggregated payloads, promoting them to known for fork choice.
-fn accept_new_attestations(store: &mut Store) -> HeadUpdate {
+fn accept_new_attestations(store: &mut Store) -> Option<HeadUpdate> {
     store.promote_new_aggregated_payloads();
     metrics::update_latest_new_aggregated_payloads(store.new_aggregated_payloads_count());
     metrics::update_latest_known_aggregated_payloads(store.known_aggregated_payloads_count());
@@ -66,10 +66,12 @@ fn accept_new_attestations(store: &mut Store) -> HeadUpdate {
 ///
 /// Returns the block set, block weights, and new head computed during the
 /// update so callers can render the fork choice tree without recomputing it.
-pub fn update_head(store: &mut Store) -> HeadUpdate {
+/// `None`, the head left where it is, when the live chain does not read.
+pub fn update_head(store: &mut Store) -> Option<HeadUpdate> {
     let blocks = store
         .get_live_chain()
-        .expect("get_live_chain should succeed");
+        .inspect_err(|err| error!(%err, "Reading the live chain failed; keeping the head"))
+        .ok()?;
     let attestations = store.extract_latest_known_attestations();
     let old_head = store.head().expect("head block exists");
     let latest_justified_root = store
@@ -133,11 +135,11 @@ pub fn update_head(store: &mut Store) -> HeadUpdate {
         );
     }
 
-    HeadUpdate {
+    Some(HeadUpdate {
         blocks,
         weights,
         head: new_head,
-    }
+    })
 }
 
 /// Update the safe target for attestation.
@@ -156,9 +158,12 @@ fn update_safe_target(store: &mut Store) {
 
     let min_target_score = (num_validators * 2).div_ceil(3);
 
-    let blocks = store
+    let Ok(blocks) = store
         .get_live_chain()
-        .expect("get_live_chain should succeed");
+        .inspect_err(|err| error!(%err, "Reading the live chain failed; keeping the safe target"))
+    else {
+        return;
+    };
     let attestations = store.extract_latest_new_attestations();
     let (safe_target, _weights) = ethlambda_fork_choice::compute_lmd_ghost_head(
         store
@@ -440,8 +445,9 @@ pub fn on_tick(store: &mut Store, timestamp_ms: u64, has_proposal: bool) {
             }
             SlotInterval::EndOfSlot => {
                 // End of slot - accept accumulated attestations and log tree
-                let update = accept_new_attestations(store);
-                log_fork_choice_tree(store, &update);
+                if let Some(update) = accept_new_attestations(store) {
+                    log_fork_choice_tree(store, &update);
+                }
             }
         }
     }
@@ -1031,7 +1037,7 @@ pub fn produce_block_with_signatures(
     // Get known aggregated payloads: data_root -> (AttestationData, Vec<proof>)
     let aggregated_payloads = store.known_aggregated_payloads();
 
-    let known_block_roots = store.get_block_roots().unwrap();
+    let known_block_roots = store.get_block_roots()?;
 
     // The recent blocks of the branch we are extending and the votes they
     // carry, so selection can value an entry for the head weight it would ADD
@@ -1086,6 +1092,9 @@ pub fn produce_block_with_signatures(
 /// Errors that can occur during Store operations.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error(transparent)]
+    Storage(#[from] ethlambda_storage::Error),
+
     #[error("Parent state not found for slot {slot}. Missing block: {parent_root}")]
     MissingParentState { parent_root: H256, slot: u64 },
 

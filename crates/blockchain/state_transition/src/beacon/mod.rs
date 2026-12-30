@@ -80,6 +80,8 @@ pub use ethlambda_crypto::bls;
 mod bls_fixtures;
 pub mod das;
 pub mod data_columns;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod ethlib_vectors;
 pub mod execution_block_hash;
 pub mod fast_confirmation;
 pub mod fork_choice;

@@ -88,6 +88,7 @@ async fn with_no_api_router_metrics_alone_are_served_on_the_metrics_port() {
     let shutdown = CancellationToken::new();
     let config = RpcConfig {
         http_address: LOCALHOST,
+        metrics_address: LOCALHOST,
         // Deliberately different from `metrics_port`: with no API router this
         // must not be bound at all, which the assertion below pins.
         api_port,
@@ -136,6 +137,7 @@ async fn heap_dumps_are_served_once_asked_for() {
     let shutdown = CancellationToken::new();
     let config = RpcConfig {
         http_address: LOCALHOST,
+        metrics_address: LOCALHOST,
         api_port: port,
         metrics_port: port,
         version: "ethlambda/test",
@@ -158,6 +160,7 @@ async fn a_cancelled_token_stops_the_server() {
     let shutdown = CancellationToken::new();
     let config = RpcConfig {
         http_address: LOCALHOST,
+        metrics_address: LOCALHOST,
         api_port: port,
         metrics_port: port,
         version: "ethlambda/test",
@@ -254,6 +257,7 @@ async fn assert_an_event_stream_ends_on_shutdown(api_port: u16, metrics_port: u1
     let shutdown = CancellationToken::new();
     let config = RpcConfig {
         http_address: LOCALHOST,
+        metrics_address: LOCALHOST,
         api_port,
         metrics_port,
         version: "ethlambda/test",
@@ -306,6 +310,7 @@ async fn a_response_that_never_finishes_does_not_hold_up_shutdown() {
     let shutdown = CancellationToken::new();
     let config = RpcConfig {
         http_address: LOCALHOST,
+        metrics_address: LOCALHOST,
         api_port: port,
         metrics_port: port,
         version: "ethlambda/test",

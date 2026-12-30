@@ -1,0 +1,18 @@
+# Planted bug: a full record of tried blocks turns every new block away until finality moves
+# Invariant: DA-009
+# Expect: beacon_reconstruction::tests::a_full_record_gives_a_new_block_the_oldest_ones_place
+diff --git a/crates/blockchain/src/beacon_reconstruction.rs b/crates/blockchain/src/beacon_reconstruction.rs
+index 62397f7e9..a5ffd0072 100644
+--- a/crates/blockchain/src/beacon_reconstruction.rs
++++ b/crates/blockchain/src/beacon_reconstruction.rs
+@@ -460,8 +460,8 @@ impl Reconstructions {
+             metrics::inc_data_column_reconstructions("busy");
+             return None;
+         }
+-        if attempts == 0 {
+-            registry.make_room();
++        if attempts == 0 && registry.blocks.len() >= MAX_TRACKED_RECONSTRUCTIONS {
++            return None;
+         }
+         let job = registry.next_job;
+         registry.next_job += 1;

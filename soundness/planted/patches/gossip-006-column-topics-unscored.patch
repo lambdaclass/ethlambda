@@ -1,0 +1,15 @@
+# Planted bug: column topics have no score parameters, so an invalid column costs its sender nothing
+# Invariant: GOSSIP-006
+# Expect: beacon::scoring::tests::a_column_rejected_late_costs_its_sender
+diff --git a/crates/net/p2p/src/beacon/scoring.rs b/crates/net/p2p/src/beacon/scoring.rs
+index b27bbdd31..b41466f23 100644
+--- a/crates/net/p2p/src/beacon/scoring.rs
++++ b/crates/net/p2p/src/beacon/scoring.rs
+@@ -339,7 +339,6 @@ impl ScoreSettings {
+         };
+         let mut topics = self.fixed_topic_params(fork_digest);
+         topics.extend(self.dynamic_topic_params(fork_digest, inputs));
+-        topics.extend(self.column_topic_params(fork_digest));
+         if role == DigestRole::Previous {
+             // Zeroed after the build rather than passed in as the weight:
+             // the invalid-message weight divides by it.

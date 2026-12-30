@@ -1,0 +1,20 @@
+# Planted bug: a range request that fails after its peer left the session leaves the session idle
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_departed_peers_failed_range_request_is_asked_of_another_peer_at_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 7dd71db59..0792c5d9c 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3144,11 +3144,7 @@ async fn end_failed_range_request(
+     if !fail_recorded_range_request(server, peer, end_slot, session) {
+         return;
+     }
+-    if server.wire.is_beacon() {
+-        request_next_beacon_range_batch(server, ctx).await;
+-    } else {
+-        request_next_range_batch(server).await;
+-    }
++    let _ = ctx;
+ }
+ 
+ /// Retire one failed attempt at fetching `root`: `request_id`, sent to

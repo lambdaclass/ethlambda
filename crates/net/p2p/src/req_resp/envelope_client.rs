@@ -877,7 +877,7 @@ mod tests {
         );
         let state = server.range_sync_state.as_ref().unwrap();
         assert!(state.envelopes_pending);
-        assert!(state.next_batch().is_none());
+        assert!(state.next_batch(&[]).is_none());
     }
 
     /// Follow-ups hold the next batch back, so they stop when the span's
@@ -1136,7 +1136,7 @@ mod tests {
         // Pre-gloas pacing is unchanged: the next batch is not held back.
         let state = server.range_sync_state.as_ref().unwrap();
         assert!(!state.envelopes_pending);
-        assert!(state.next_batch().is_some());
+        assert!(state.next_batch(&[]).is_some());
 
         // The span is clamped to what the peer will answer for.
         assert!(
@@ -1156,9 +1156,9 @@ mod tests {
         // A gloas span holds the next batch back until its answer is delivered.
         let state = server.range_sync_state.as_mut().unwrap();
         assert!(state.envelopes_pending);
-        assert!(state.next_batch().is_none());
+        assert!(state.next_batch(&[]).is_none());
         state.envelopes_pending = false;
-        assert!(state.next_batch().is_some());
+        assert!(state.next_batch(&[]).is_some());
     }
 
     /// Finding: an envelope request, or the check after its answer, that

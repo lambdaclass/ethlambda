@@ -1,0 +1,16 @@
+# Planted bug: only a beacon session goes on after the request of a peer that left it fails
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_departed_peers_failed_range_request_is_asked_of_another_peer_at_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 7dd71db59..5d6ee56e1 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3146,8 +3146,6 @@ async fn end_failed_range_request(
+     }
+     if server.wire.is_beacon() {
+         request_next_beacon_range_batch(server, ctx).await;
+-    } else {
+-        request_next_range_batch(server).await;
+     }
+ }
+ 

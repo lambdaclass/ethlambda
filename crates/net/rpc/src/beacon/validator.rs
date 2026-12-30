@@ -1081,7 +1081,13 @@ fn proposer_duties(
     let proposer_lookahead = match state.as_ref() {
         BeaconState::Fulu(fulu) => &fulu.proposer_lookahead,
         BeaconState::Gloas(gloas) => &gloas.proposer_lookahead,
-        _ => {
+        BeaconState::Phase0(_)
+        | BeaconState::Altair(_)
+        | BeaconState::Bellatrix(_)
+        | BeaconState::Capella(_)
+        | BeaconState::Deneb(_)
+        | BeaconState::Electra(_)
+        | BeaconState::Lean(_) => {
             return Err(ApiError::BadRequest(
                 "proposer duties are served from the proposer lookahead of fulu and gloas only",
             ));

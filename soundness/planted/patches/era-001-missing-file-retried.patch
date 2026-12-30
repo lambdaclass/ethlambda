@@ -2,12 +2,11 @@
 # Invariant: ERA-001
 # Expect: era::download::tests::a_missing_file_is_not_retried
 diff --git a/bin/ethlambda/src/era/download.rs b/bin/ethlambda/src/era/download.rs
-index 50f544c0f..92d3ffc7f 100644
 --- a/bin/ethlambda/src/era/download.rs
 +++ b/bin/ethlambda/src/era/download.rs
-@@ -68,6 +68,7 @@ pub(super) fn parse_listing(page: &str, network: &str) -> BTreeMap<u64, String>
- fn is_transient(err: &eyre::Report) -> bool {
-     err.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+@@ -72,6 +72,7 @@
+             return false;
+         }
          err.status().is_none_or(|status| {
 +            status.is_client_error() ||
              status.is_server_error()

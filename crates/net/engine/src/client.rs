@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use ethlambda_types::beacon::containers::{deneb, gloas};
 use ethlambda_types::beacon::primitives::{Bytes32, Root};
+use ethlambda_types::text::one_line;
 use serde_json::json;
 use tracing::{debug, warn};
 
@@ -73,6 +74,39 @@ pub const ENGINE_MAX_ATTEMPTS: u32 = 3;
 pub const ENGINE_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 const BACKOFF_MULTIPLIER: u32 = 2;
+
+/// The most of an answer that is read. The timeouts above bound how long a body
+/// may take, not how much of it arrives in that time.
+///
+/// Far above the largest one, a `getPayload` answer: a payload that fits
+/// gossip's 10 MiB is at most about 20 MiB as hex, and each blob about 270 KB
+/// with its cell proofs, so some 400 of them fit beside it, where blob schedules
+/// run at a few dozen.
+const MAX_ANSWER_BYTES: usize = 128 * 1024 * 1024;
+
+/// The most of an execution client's own error message that is kept.
+const MAX_ERROR_MESSAGE: usize = 1024;
+
+/// `response`'s whole body, or an error as soon as it would pass `limit`.
+async fn read_answer(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, EngineError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| EngineError::Decode(err.to_string()))?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(EngineError::Decode(format!(
+                "the execution client answered with more than {limit} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 /// A connection to one execution client's Engine API.
 #[derive(Debug, Clone)]
@@ -504,10 +538,10 @@ impl EngineClient {
             )));
         }
 
-        let envelope: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|err| EngineError::Decode(err.to_string()))?;
+        let body = read_answer(response, MAX_ANSWER_BYTES).await?;
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|err| EngineError::Decode(err.to_string()))?;
+        drop(body);
 
         if let Some(error) = envelope.get("error") {
             return Err(EngineError::Rpc {
@@ -515,11 +549,14 @@ impl EngineClient {
                     .get("code")
                     .and_then(|code| code.as_i64())
                     .unwrap_or(0),
-                message: error
-                    .get("message")
-                    .and_then(|message| message.as_str())
-                    .unwrap_or("(no message)")
-                    .to_string(),
+                // Logged, so on one line and with no terminal escape in it.
+                message: one_line(
+                    error
+                        .get("message")
+                        .and_then(|message| message.as_str())
+                        .unwrap_or("(no message)"),
+                    MAX_ERROR_MESSAGE,
+                ),
             });
         }
 
@@ -604,6 +641,64 @@ mod tests {
         assert!(params[0].get("headBlockHash").is_some());
         assert!(params[1].is_null());
         assert_eq!(params[2], "0x01020000000000000000000000000000");
+    }
+
+    /// The endpoint of an execution client that answers each request with
+    /// `body`, one connection each.
+    async fn answering(body: String) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let length = body.len();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        endpoint
+    }
+
+    /// An answer is read up to its limit and refused past it.
+    #[tokio::test]
+    async fn an_answer_past_the_limit_is_refused() {
+        let endpoint = answering("x".repeat(100_000)).await;
+        let get = || async { reqwest::get(&endpoint).await.unwrap() };
+        let whole = read_answer(get().await, 100_000).await.expect("within it");
+        assert_eq!(whole.len(), 100_000);
+        let refused = read_answer(get().await, 99_999).await;
+        assert!(
+            matches!(refused, Err(EngineError::Decode(_))),
+            "{refused:?}"
+        );
+    }
+
+    /// The execution client's error message is kept to one line of the log, with
+    /// no terminal escape in it, and cut short.
+    #[tokio::test]
+    async fn an_error_message_is_kept_on_one_line() {
+        let long = "z".repeat(5_000);
+        let message = format!("unknown payload\r\n\x1b[2J{long}");
+        let answer = json!({ "error": { "code": -38001, "message": message } });
+        let endpoint = answering(answer.to_string()).await;
+        let client = EngineClient::new(endpoint, JwtSecret::new([7; 32])).unwrap();
+        let refused = client.exchange_capabilities(&[]).await;
+        let Err(EngineError::Rpc { code, message }) = refused else {
+            panic!("an rpc error: {refused:?}");
+        };
+        assert_eq!(code, -38001);
+        assert!(
+            message.starts_with(r"unknown payload\r\n\u{1b}[2Jzzz"),
+            "{message}"
+        );
+        assert_eq!(message.len(), MAX_ERROR_MESSAGE);
     }
 
     /// A client that has made no call is not offline; one whose last call

@@ -1,0 +1,16 @@
+# Planted bug: blocks above a gap are taken whatever they build on
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::blocks_that_do_not_link_below_the_gap_are_refused
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index bda3801e8..b94826e95 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -1789,7 +1789,7 @@ fn links_below_the_gap(
+     if start_slot <= gap_start {
+         return true;
+     }
+-    let linked = builds_below(server, first.root, gap_start);
++    let linked = builds_below(server, first.root, gap_start) || first.slot > gap_start;
+     debug!(
+         %peer,
+         gap_start,

@@ -1,0 +1,18 @@
+# Planted bug: a live chain scan that fails partway answers with the blocks before the failure
+# Invariant: STORE-006
+# Expect: store::tests::a_scan_that_fails_partway_is_an_error_not_a_short_answer
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 199071730..db2228dfd 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -4304,8 +4304,8 @@ impl Store {
+     fn live_chain_rows(&self, prefix: &[u8]) -> Result<HashMap<H256, (u64, H256)>, Error> {
+         let view = self.backend.begin_read()?;
+         view.prefix_iterator(Table::LiveChain, prefix)?
+-            .map(|row| {
+-                let (key, value) = row?;
++            .filter_map(Result::ok)
++            .map(|(key, value)| {
+                 let (slot, root) = decode_slot_root_key(&key)?;
+                 let parent_root = H256::from_ssz_bytes(&value)
+                     .map_err(|_| Error::CorruptIndex(format!("LiveChain {slot}/{root}")))?;

@@ -1,0 +1,21 @@
+# Planted bug: a live chain key that is not a slot and a root panics the scan that meets it
+# Invariant: STORE-006
+# Expect: store::tests::a_live_chain_key_of_another_length_is_an_error_not_a_panic
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 199071730..0785df594 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -1351,11 +1351,8 @@ fn pruned_or_left(table: &'static str, pruned: Result<usize, Error>) -> usize {
+ /// Decode a slot||root key (LiveChain / BlockProof) from bytes. One of another
+ /// length is corrupt at rest, and fails the scan that met it.
+ fn decode_slot_root_key(bytes: &[u8]) -> Result<(u64, H256), Error> {
+-    bytes
+-        .split_first_chunk()
+-        .filter(|(_, root)| root.len() == HASH_SIZE)
+-        .map(|(slot, root)| (u64::from_be_bytes(*slot), H256::from_slice(root)))
+-        .ok_or_else(|| Error::CorruptIndex(format!("slot and root key {}", bytes.escape_ascii())))
++    let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
++    Ok((slot, H256::from_slice(&bytes[8..])))
+ }
+ 
+ /// Encode a `Table::BeaconUnrealizedJustifications` value: the block's own

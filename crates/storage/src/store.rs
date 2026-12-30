@@ -1339,11 +1339,23 @@ pub(crate) fn encode_slot_root_key(slot: u64, root: &H256) -> Vec<u8> {
     result
 }
 
-/// Decode a slot||root key (LiveChain / BlockProof) from bytes.
-fn decode_slot_root_key(bytes: &[u8]) -> (u64, H256) {
-    let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
-    let root = H256::from_slice(&bytes[8..]);
-    (slot, root)
+/// How many of `table`'s rows a finality prune deleted: none when it failed,
+/// which is logged. The checkpoints it follows are committed by then, and the
+/// rows it left are found again by the next one, which scans from the start.
+fn pruned_or_left(table: &'static str, pruned: Result<usize, Error>) -> usize {
+    pruned
+        .inspect_err(|err| tracing::error!(%err, table, "Finality prune failed; leaving its rows to the next one"))
+        .unwrap_or(0)
+}
+
+/// Decode a slot||root key (LiveChain / BlockProof) from bytes. One of another
+/// length is corrupt at rest, and fails the scan that met it.
+fn decode_slot_root_key(bytes: &[u8]) -> Result<(u64, H256), Error> {
+    bytes
+        .split_first_chunk()
+        .filter(|(_, root)| root.len() == HASH_SIZE)
+        .map(|(slot, root)| (u64::from_be_bytes(*slot), H256::from_slice(root)))
+        .ok_or_else(|| Error::CorruptIndex(format!("slot and root key {}", bytes.escape_ascii())))
 }
 
 /// Encode a `Table::BeaconUnrealizedJustifications` value: the block's own
@@ -1360,11 +1372,18 @@ fn encode_unrealized_justification_value(slot: u64, checkpoint: BeaconCheckpoint
     bytes
 }
 
-/// The inverse of [`encode_unrealized_justification_value`].
-fn decode_unrealized_justification_value(bytes: &[u8]) -> (u64, BeaconCheckpoint) {
-    let slot = u64::from_be_bytes(bytes[..8].try_into().expect("valid slot bytes"));
-    let checkpoint = BeaconCheckpoint::from_ssz_bytes(&bytes[8..]).expect("valid checkpoint");
-    (slot, checkpoint)
+/// The inverse of [`encode_unrealized_justification_value`], for `root`'s row.
+fn decode_unrealized_justification_value(
+    root: &H256,
+    bytes: &[u8],
+) -> Result<(u64, BeaconCheckpoint), Error> {
+    bytes
+        .split_first_chunk()
+        .and_then(|(slot, checkpoint)| {
+            let checkpoint = BeaconCheckpoint::from_ssz_bytes(checkpoint).ok()?;
+            Some((u64::from_be_bytes(*slot), checkpoint))
+        })
+        .ok_or_else(|| Error::CorruptIndex(format!("unrealized justification {root}")))
 }
 
 fn encode_block_root_key(slot: u64) -> Vec<u8> {
@@ -2231,7 +2250,16 @@ fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
     let (&selector, ssz) = value.split_first()?;
     match ForkName::from_selector(selector) {
         Some(ForkName::Lean) | None => return None,
-        Some(_) => {}
+        Some(
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas,
+        ) => {}
     }
     let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
     if offset < SIGNED_BEACON_BLOCK_MIN_FIXED_LEN {
@@ -2973,7 +3001,7 @@ impl Store {
         let store = Self::from_parts(backend, Arc::new(config), chain, anchor_slot);
         match chain {
             Chain::Lean => {}
-            Chain::Beacon => store.restore_beacon_scratch(),
+            Chain::Beacon => store.restore_beacon_scratch()?,
         }
         Ok(Some(store))
     }
@@ -3295,7 +3323,7 @@ impl Store {
             for slot in slots {
                 for table in [Table::StateDiffs, Table::States] {
                     for key in view.prefix_keys(table, &slot.to_be_bytes())? {
-                        with_state.push(decode_slot_root_key(&key?).1);
+                        with_state.push(decode_slot_root_key(&key?)?.1);
                     }
                 }
             }
@@ -4089,9 +4117,8 @@ impl Store {
                     // those two are lean-only. `finalized.slot` is safe to prune
                     // to directly here: lean checkpoints name a real block's own
                     // slot, not an epoch boundary that block may not sit on.
-                    let pruned_chain = self
-                        .prune_live_chain(finalized.slot)
-                        .expect("prune live chain");
+                    let pruned_chain =
+                        pruned_or_left("LiveChain", self.prune_live_chain(finalized.slot));
                     let pruned_sigs = self.prune_gossip_signatures(finalized.slot);
                     let pruned_payloads = self.prune_stale_aggregated_payloads(finalized.slot);
 
@@ -4132,15 +4159,16 @@ impl Store {
                     match self.block_entry(&finalized.root) {
                         Some((block_slot, _)) => {
                             let pruned_chain =
-                                self.prune_live_chain(block_slot).expect("prune live chain");
+                                pruned_or_left("LiveChain", self.prune_live_chain(block_slot));
                             // Same horizon as `LiveChain` above, and for the
                             // same reason: the finalized block's own row must
                             // survive, since a resumed node with nothing
                             // imported past the anchor needs the anchor's own
                             // entry to be a leaf `get_head` can still walk to.
-                            let pruned_justifications = self
-                                .prune_unrealized_justifications(block_slot)
-                                .expect("prune unrealized justifications");
+                            let pruned_justifications = pruned_or_left(
+                                "BeaconUnrealizedJustifications",
+                                self.prune_unrealized_justifications(block_slot),
+                            );
                             if pruned_chain > 0 || pruned_justifications > 0 {
                                 info!(
                                     finalized_slot = finalized.slot,
@@ -4263,45 +4291,48 @@ impl Store {
     ///
     /// Iterates only the LiveChain table, avoiding Block deserialization.
     /// Returns only non-finalized blocks, automatically pruned on finalization.
+    ///
+    /// Whole or an error, as every scan of the table is: one that stopped at a
+    /// row that did not read would leave blocks out of fork choice, or out of
+    /// the search for a competing one, and look complete.
     pub fn get_live_chain(&self) -> Result<HashMap<H256, (u64, H256)>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .map(|(k, v)| {
-                let (slot, root) = decode_slot_root_key(&k);
-                let parent_root = H256::from_ssz_bytes(&v).expect("valid parent_root");
-                (root, (slot, parent_root))
+        self.live_chain_rows(&[])
+    }
+
+    /// The `LiveChain` rows whose key starts with `prefix`, as
+    /// `root -> (slot, parent_root)`.
+    fn live_chain_rows(&self, prefix: &[u8]) -> Result<HashMap<H256, (u64, H256)>, Error> {
+        let view = self.backend.begin_read()?;
+        view.prefix_iterator(Table::LiveChain, prefix)?
+            .map(|row| {
+                let (key, value) = row?;
+                let (slot, root) = decode_slot_root_key(&key)?;
+                let parent_root = H256::from_ssz_bytes(&value)
+                    .map_err(|_| Error::CorruptIndex(format!("LiveChain {slot}/{root}")))?;
+                Ok((root, (slot, parent_root)))
             })
-            .collect())
+            .collect()
     }
 
     /// Return the highest slot in the live chain.
     pub fn max_live_chain_slot(&self) -> Result<Option<u64>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(Result::ok)
-            .map(|(key, _)| decode_slot_root_key(&key).0)
-            .max())
+        let view = self.backend.begin_read()?;
+        let mut highest = None;
+        for row in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, _) = row?;
+            highest = highest.max(Some(decode_slot_root_key(&key)?.0));
+        }
+        Ok(highest)
     }
 
     /// Get all known block roots as HashSet.
     ///
     /// Useful for checking block existence without deserializing.
     pub fn get_block_roots(&self) -> Result<HashSet<H256>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        Ok(view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .map(|(k, _)| {
-                let (_, root) = decode_slot_root_key(&k);
-                root
-            })
-            .collect())
+        let view = self.backend.begin_read()?;
+        view.prefix_iterator(Table::LiveChain, &[])?
+            .map(|row| Ok(decode_slot_root_key(&row?.0)?.1))
+            .collect()
     }
 
     /// Prune slot index entries with slot < finalized_slot.
@@ -4309,22 +4340,20 @@ impl Store {
     /// Blocks/states are retained for historical queries, only the
     /// LiveChain index is pruned.
     ///
-    /// Returns the number of entries pruned.
+    /// Returns the number of entries pruned: none when a row does not read.
     pub fn prune_live_chain(&mut self, finalized_slot: u64) -> Result<usize, Error> {
-        let view = self.backend.begin_read().expect("read view");
+        let view = self.backend.begin_read()?;
 
         // Collect keys to delete - stop once we hit finalized_slot
         // Keys are sorted by slot (big-endian encoding) so we can stop early
-        let keys_to_delete: Vec<_> = view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .take_while(|(k, _)| {
-                let (slot, _) = decode_slot_root_key(k);
-                slot < finalized_slot
-            })
-            .map(|(k, _)| k.to_vec())
-            .collect();
+        let mut keys_to_delete = Vec::new();
+        for row in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, _) = row?;
+            if decode_slot_root_key(&key)?.0 >= finalized_slot {
+                break;
+            }
+            keys_to_delete.push(key.into_vec());
+        }
         drop(view);
 
         let count = keys_to_delete.len();
@@ -4332,11 +4361,9 @@ impl Store {
             return Ok(0);
         }
 
-        let mut batch = self.backend.begin_write().expect("write batch");
-        batch
-            .delete_batch(Table::LiveChain, keys_to_delete)
-            .expect("delete non-finalized chain entries");
-        batch.commit().expect("commit");
+        let mut batch = self.backend.begin_write()?;
+        batch.delete_batch(Table::LiveChain, keys_to_delete)?;
+        batch.commit()?;
         self.forget_finalized_ancestry();
         // The cached fork-choice weights drop the same blocks by rebuilding.
         self.beacon
@@ -4724,7 +4751,16 @@ impl Store {
     ) -> Result<(), Error> {
         let proposer_key = match &block {
             SignedBeaconBlock::Lean(_) => None,
-            beacon_block => Some((beacon_block.slot(), beacon_block.proposer_index())),
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
+                Some((beacon_block.slot(), beacon_block.proposer_index()))
+            }
         };
         // Read before the batch opens, never while it is: the finalized slot,
         // and the parked-proposer row this block joins.
@@ -4744,7 +4780,14 @@ impl Store {
             SignedBeaconBlock::Lean(signed_block) => {
                 write_signed_block(batch.as_mut(), &root, signed_block);
             }
-            beacon_block => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 // The whole signed block, in one row, through the same
                 // `write_beacon_block` `insert_signed_block`'s beacon arm
                 // uses: no `BlockBodies` row (a beacon block has no
@@ -4894,7 +4937,14 @@ impl Store {
 
                 Some(block)
             }
-            beacon_block => {
+            beacon_block @ (SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Gloas(_)) => {
                 let slot = beacon_block.slot();
                 let parent_root = beacon_block.parent_root();
 
@@ -5398,12 +5448,9 @@ impl Store {
     /// as naive by a backend round trip.
     ///
     /// The same `LiveChain` scan lean's fork choice reads through
-    /// [`Store::get_live_chain`], under the name the beacon specification uses
-    /// and without the `Result`: the beacon fork choice's error type lives in
-    /// `ethlambda-types` and cannot name a storage error, like the rest of the
-    /// scratch accessors below.
-    pub fn block_index(&self) -> HashMap<H256, (u64, H256)> {
-        self.get_live_chain().expect("live chain scan")
+    /// [`Store::get_live_chain`], under the name the beacon specification uses.
+    pub fn block_index(&self) -> Result<HashMap<H256, (u64, H256)>, Error> {
+        self.get_live_chain()
     }
 
     /// The [`block_index`](Self::block_index) rows at one `slot`: every
@@ -5413,17 +5460,8 @@ impl Store {
     /// `LiveChain`, for a caller that asks about one slot only: a gossip rule
     /// an unauthenticated message can reach must not cost a pass over every
     /// unfinalized block, which a stalled finality makes long.
-    pub fn block_index_at_slot(&self, slot: u64) -> HashMap<H256, (u64, H256)> {
-        let view = self.backend.begin_read().expect("read view");
-        view.prefix_iterator(Table::LiveChain, &slot.to_be_bytes())
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .map(|(k, v)| {
-                let (slot, root) = decode_slot_root_key(&k);
-                let parent_root = H256::from_ssz_bytes(&v).expect("valid parent_root");
-                (root, (slot, parent_root))
-            })
-            .collect()
+    pub fn block_index_at_slot(&self, slot: u64) -> Result<HashMap<H256, (u64, H256)>, Error> {
+        self.live_chain_rows(&slot.to_be_bytes())
     }
 
     /// Whether some live block at a slot past `slot` has `parent_root` as its
@@ -6447,7 +6485,14 @@ impl Store {
         // its header; an advanced anchor is hashed once, here.
         let api_state = match &state {
             BeaconState::Lean(_) => None,
-            beacon => {
+            beacon @ (BeaconState::Phase0(_)
+            | BeaconState::Altair(_)
+            | BeaconState::Bellatrix(_)
+            | BeaconState::Capella(_)
+            | BeaconState::Deneb(_)
+            | BeaconState::Electra(_)
+            | BeaconState::Fulu(_)
+            | BeaconState::Gloas(_)) => {
                 let (state_root, location) = StateLocation::of(root, beacon);
                 self.recent_state_locations
                     .lock()
@@ -7239,7 +7284,10 @@ impl Store {
     /// would fail them with a `SpecAssert`. Empty is what `on_block` gives a
     /// block it just imported, and is true here: this process has seen no
     /// votes for it.
-    fn restore_beacon_scratch(&self) {
+    ///
+    /// A row that does not read fails the resume. Skipped, an optimistic block
+    /// would come back as validated, and a gloas one without its vectors.
+    fn restore_beacon_scratch(&self) -> Result<(), Error> {
         let finalized = self.beacon_finalized_checkpoint();
         // Without the finalized block the epoch start would be wrong, since a
         // finalized block can sit below its checkpoint's epoch start; the
@@ -7247,7 +7295,7 @@ impl Store {
         let floor =
             beacon_block_slot(self.backend.as_ref(), &finalized.root).unwrap_or(self.anchor_slot);
 
-        let view = self.backend.begin_read().expect("read view");
+        let view = self.backend.begin_read()?;
         let mut timeliness = HashMap::new();
         let mut payloads = HashSet::new();
         let mut gloas_roots = Vec::new();
@@ -7255,12 +7303,9 @@ impl Store {
         let mut node_hashes = Vec::new();
         let mut optimistic = Vec::new();
         let mut finalized_visited = false;
-        for (key, _) in view
-            .prefix_iterator(Table::LiveChain, &[])
-            .expect("iterator")
-            .filter_map(Result::ok)
-        {
-            let (slot, root) = decode_slot_root_key(&key);
+        for row in view.prefix_iterator(Table::LiveChain, &[])? {
+            let (key, _) = row?;
+            let (slot, root) = decode_slot_root_key(&key)?;
             if slot < floor {
                 continue;
             }
@@ -7447,6 +7492,7 @@ impl Store {
                 .payload_data_availability_vote
                 .insert(root, vec![None; ptc_size()]);
         }
+        Ok(())
     }
 
     /// `root`'s payload link, if one has been recorded. See
@@ -7659,13 +7705,16 @@ impl Store {
     /// blocks at or above `bound` first.
     ///
     /// Holds the scratch lock throughout, calling nothing that takes it again.
+    ///
+    /// The outer error is a rebuild whose `LiveChain` scan failed: the cache is
+    /// left stale, so the next read rebuilds it.
     pub fn proto_array_weights(
         &self,
         index: &HashMap<H256, (u64, H256)>,
         balances: &Arc<JustifiedBalances>,
         bound: u64,
         rules: WeightRules,
-    ) -> Result<HashMap<ForkChoiceNode, u64>, ProtoArrayError> {
+    ) -> Result<Result<HashMap<ForkChoiceNode, u64>, ProtoArrayError>, Error> {
         let mut guard = self.beacon.lock().unwrap();
         let BeaconScratch {
             proto_array,
@@ -7685,7 +7734,7 @@ impl Store {
             // its mark cleared. The chain actor's own `index` is this scan,
             // since nothing else writes the table. The caller's `index` still
             // filters what is read out below.
-            let live_chain = self.get_live_chain().expect("live chain scan");
+            let live_chain = self.get_live_chain()?;
             proto_array.rebuild(
                 &live_chain,
                 |root| payload_links.get(root).map(|&(_, link)| link),
@@ -7696,7 +7745,7 @@ impl Store {
             );
         }
         proto_array.refresh();
-        proto_array.weights(index, bound)
+        Ok(proto_array.weights(index, bound))
     }
 
     /// Test support: whether the cached fork-choice weights, as votes, blocks
@@ -8278,7 +8327,9 @@ impl Store {
     /// `None` can still come back genuinely, in the narrow crash window that
     /// table's doc comment describes; `get_voting_source` is the caller that
     /// falls back for it rather than treating this as unreachable.
-    pub fn unrealized_justification(&self, root: &H256) -> Option<BeaconCheckpoint> {
+    ///
+    /// A row that does not read or decode is an error, never that `None`.
+    pub fn unrealized_justification(&self, root: &H256) -> Result<Option<BeaconCheckpoint>, Error> {
         if let Some(checkpoint) = self
             .beacon
             .lock()
@@ -8287,13 +8338,13 @@ impl Store {
             .get(root)
             .copied()
         {
-            return Some(checkpoint);
+            return Ok(Some(checkpoint));
         }
 
-        let view = self.backend.begin_read().expect("read view");
-        view.get(Table::BeaconUnrealizedJustifications, &root.to_ssz())
-            .expect("get")
-            .map(|bytes| decode_unrealized_justification_value(&bytes).1)
+        let view = self.backend.begin_read()?;
+        view.get(Table::BeaconUnrealizedJustifications, &root.to_ssz())?
+            .map(|bytes| Ok(decode_unrealized_justification_value(root, &bytes)?.1))
+            .transpose()
     }
 
     /// Records `root`'s unrealized justification, persisting it to
@@ -8364,40 +8415,35 @@ impl Store {
         &mut self,
         finalized_block_slot: u64,
     ) -> Result<usize, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        let keys_to_delete: Vec<Vec<u8>> = view
-            .prefix_iterator(Table::BeaconUnrealizedJustifications, &[])
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .filter(|(_, value)| {
-                decode_unrealized_justification_value(value).0 < finalized_block_slot
-            })
-            .map(|(key, _)| key.to_vec())
-            .collect();
+        let view = self.backend.begin_read()?;
+        let mut pruned = Vec::new();
+        for row in view.prefix_iterator(Table::BeaconUnrealizedJustifications, &[])? {
+            let (key, value) = row?;
+            let root = H256::from_ssz_bytes(&key)
+                .map_err(|_| Error::CorruptIndex("unrealized justification key".to_owned()))?;
+            if decode_unrealized_justification_value(&root, &value)?.0 < finalized_block_slot {
+                pruned.push(root);
+            }
+        }
         drop(view);
 
-        let count = keys_to_delete.len();
-        if count == 0 {
+        if pruned.is_empty() {
             return Ok(0);
         }
 
-        let mut batch = self.backend.begin_write().expect("write batch");
-        batch
-            .delete_batch(
-                Table::BeaconUnrealizedJustifications,
-                keys_to_delete.clone(),
-            )
-            .expect("delete pruned unrealized justifications");
-        batch.commit().expect("commit");
+        let mut batch = self.backend.begin_write()?;
+        batch.delete_batch(
+            Table::BeaconUnrealizedJustifications,
+            pruned.iter().map(|root| root.to_ssz()).collect(),
+        )?;
+        batch.commit()?;
 
         let mut scratch = self.beacon.lock().unwrap();
-        for key in &keys_to_delete {
-            scratch
-                .unrealized_justifications
-                .remove(&H256::from_slice(key));
+        for root in &pruned {
+            scratch.unrealized_justifications.remove(root);
         }
 
-        Ok(count)
+        Ok(pruned.len())
     }
 
     /// Deletes `root`'s unrealized-justification row and its in-memory cache
@@ -8701,14 +8747,12 @@ impl Store {
     /// `InMemoryBackend::prefix_iterator`), which for a fixed slot||root
     /// prefix and a big-endian index is already ascending, but a future
     /// backend need not repeat that guarantee.
-    /// [`Self::data_column_indices_for`], failing on any read error rather
-    /// than skipping the entry it hit: for the Beacon API, which answers a
-    /// storage failure with a 500 instead of a partial column set.
-    pub fn data_column_indices_for_strict(
-        &self,
-        slot: u64,
-        block_root: &H256,
-    ) -> Result<Vec<u64>, Error> {
+    ///
+    /// Read from the keys alone ([`StorageReadView::prefix_keys`]): no sidecar
+    /// is copied out of the backend. Fails on any read error rather than
+    /// skipping the entry it hit, so a partial column set is never taken for
+    /// the whole one.
+    pub fn data_column_indices_for(&self, slot: u64, block_root: &H256) -> Result<Vec<u64>, Error> {
         let view = self.backend.begin_read().map_err(Error::Storage)?;
         let prefix = data_column_block_prefix(slot, block_root);
         let mut indices = Vec::new();
@@ -8784,27 +8828,6 @@ impl Store {
             }
         }
         Ok(rows)
-    }
-
-    /// Which columns of one block this node holds, ascending, from the keys
-    /// alone ([`StorageReadView::prefix_keys`]): no sidecar is copied out of
-    /// the backend to answer it.
-    pub fn data_column_indices_for(&self, slot: u64, block_root: &H256) -> Result<Vec<u64>, Error> {
-        let view = self.backend.begin_read().expect("read view");
-        let prefix = data_column_block_prefix(slot, block_root);
-        let mut indices: Vec<u64> = view
-            .prefix_keys(Table::DataColumns, &prefix)
-            .expect("iterator")
-            .filter_map(|res| res.ok())
-            .map(|key| {
-                let index_bytes: [u8; 8] = key[key.len() - 8..]
-                    .try_into()
-                    .expect("a column key ends in an eight-byte index");
-                u64::from_be_bytes(index_bytes)
-            })
-            .collect();
-        indices.sort_unstable();
-        Ok(indices)
     }
 
     /// The canonical chain's sidecars in `start_slot..=end_slot` whose column
@@ -9089,22 +9112,24 @@ impl Store {
     /// `root`'s `LiveChain` row, its slot and parent root, by two point reads
     /// (the block's slot from its own row, then the row under that slot and
     /// `root`) rather than a scan. `None` when no block is stored under `root`
-    /// or it has no row: finality has pruned it, or it was never indexed.
+    /// or it has no row: finality has pruned it, or it was never indexed. A row
+    /// that does not read or decode is an error, never that `None`.
     ///
     /// For a gossip check that walks a few parents back from a vote block,
     /// where [`Self::block_index`] would scan every unfinalized block.
-    pub fn live_chain_entry(&self, root: &H256) -> Option<(u64, H256)> {
-        let slot = self.stored_block_slot(root).ok().flatten()?;
-        let view = self.backend.begin_read().ok()?;
+    pub fn live_chain_entry(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+        let Some(slot) = self.stored_block_slot(root)? else {
+            return Ok(None);
+        };
+        let view = self.backend.begin_read()?;
         let key = encode_slot_root_key(slot, root);
-        let parent = view
-            .read_with(Table::LiveChain, &key, |bytes| {
-                H256::from_ssz_bytes(bytes).ok()
-            })
-            .ok()
-            .flatten()
-            .flatten()?;
-        Some((slot, parent))
+        match view.read_with(Table::LiveChain, &key, |bytes| {
+            H256::from_ssz_bytes(bytes).ok()
+        })? {
+            Some(Some(parent)) => Ok(Some((slot, parent))),
+            Some(None) => Err(Error::CorruptIndex(format!("LiveChain {slot}/{root}"))),
+            None => Ok(None),
+        }
     }
 
     /// `root`'s ancestor at `slot` along `LiveChain`: the first block at or
@@ -11187,7 +11212,10 @@ mod tests {
         assert_eq!(store.time_ms().expect("time"), time_ms);
         assert_eq!(store.beacon_head(), Some((70, root)));
         assert_eq!(store.anchor_slot(), 96);
-        assert_eq!(store.unrealized_justification(&root), Some(checkpoint));
+        assert_eq!(
+            store.unrealized_justification(&root).unwrap(),
+            Some(checkpoint)
+        );
         assert_eq!(store.block_timeliness(&root), Some([true, true]));
         let cached = store.cached_state(CacheKey::BlockState(root));
         assert_eq!(cached.as_deref(), Some(&state));
@@ -15637,19 +15665,30 @@ mod tests {
     }
 
     /// A stored block's `LiveChain` row is found by point reads; a root with
-    /// no stored block has none.
+    /// no stored block has none, and a row that does not decode is an error.
     #[test]
     fn a_live_chain_entry_is_read_by_root() {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
-        let mut store = beacon_test_store(backend);
+        let mut store = beacon_test_store(Arc::clone(&backend));
         let parent = H256::repeat_byte(1);
         let indexed = H256::repeat_byte(2);
         store
             .insert_signed_block(indexed, beacon_test_block(11, parent))
             .expect("insert block");
 
-        assert_eq!(store.live_chain_entry(&indexed), Some((11, parent)));
-        assert_eq!(store.live_chain_entry(&H256::repeat_byte(4)), None);
+        assert_eq!(
+            store.live_chain_entry(&indexed).unwrap(),
+            Some((11, parent))
+        );
+        let unknown = H256::repeat_byte(4);
+        assert_eq!(store.live_chain_entry(&unknown).unwrap(), None);
+
+        let mut batch = backend.begin_write().unwrap();
+        let corrupt = vec![(encode_slot_root_key(11, &indexed), vec![1; 31])];
+        batch.put_batch(Table::LiveChain, corrupt).unwrap();
+        batch.commit().unwrap();
+        let entry = store.live_chain_entry(&indexed);
+        assert!(matches!(entry, Err(Error::CorruptIndex(_))), "{entry:?}");
     }
 
     /// The walk by point reads finds the first block at or below the slot,
@@ -15927,7 +15966,10 @@ mod tests {
         let parked = beacon_test_block(9, H256::repeat_byte(0xee));
         let parked_root = parked.message_hash_tree_root();
         store.insert_pending_block(parked_root, parked).unwrap();
-        assert!(store.block_index_at_slot(9).is_empty(), "never admitted");
+        assert!(
+            store.block_index_at_slot(9).unwrap().is_empty(),
+            "never admitted"
+        );
 
         let other = H256::repeat_byte(1);
         let competes = |store: &Store, slot, proposer, root| {
@@ -16386,7 +16428,7 @@ mod tests {
             .update_checkpoints(ForkCheckpoints::new(head_root, None, Some(finalized)))
             .expect("advance finalized");
 
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(
             !index.contains_key(&anchor_root),
             "rows below the finalized block must be pruned"
@@ -16430,7 +16472,7 @@ mod tests {
             .expect("advance finalized despite the missing block entry");
 
         assert!(
-            store.block_index().contains_key(&anchor_root),
+            store.block_index().unwrap().contains_key(&anchor_root),
             "nothing should be pruned when the finalized root cannot be resolved"
         );
     }
@@ -16452,13 +16494,21 @@ mod tests {
         };
 
         store.set_unrealized_justification(root, slot, cp);
-        assert_eq!(store.unrealized_justification(&root), Some(cp));
-        assert_eq!(store.unrealized_justification(&H256::from([3u8; 32])), None);
-        assert_eq!(store.clone().unrealized_justification(&root), Some(cp));
+        assert_eq!(store.unrealized_justification(&root).unwrap(), Some(cp));
+        assert_eq!(
+            store
+                .unrealized_justification(&H256::from([3u8; 32]))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store.clone().unrealized_justification(&root).unwrap(),
+            Some(cp)
+        );
 
         let reopened = beacon_test_store(backend);
         assert_eq!(
-            reopened.unrealized_justification(&root),
+            reopened.unrealized_justification(&root).unwrap(),
             Some(cp),
             "a fresh store's empty cache must fall through to the persisted row"
         );
@@ -16514,16 +16564,19 @@ mod tests {
             .expect("advance finalized");
 
         assert_eq!(
-            store.unrealized_justification(&anchor_root),
+            store.unrealized_justification(&anchor_root).unwrap(),
             None,
             "entries below the finalized block must be pruned"
         );
         assert!(
-            store.unrealized_justification(&root_31).is_some(),
+            store.unrealized_justification(&root_31).unwrap().is_some(),
             "the finalized block's own entry must survive"
         );
         assert!(
-            store.unrealized_justification(&head_root).is_some(),
+            store
+                .unrealized_justification(&head_root)
+                .unwrap()
+                .is_some(),
             "entries above the finalized block must remain"
         );
     }
@@ -18020,7 +18073,7 @@ mod tests {
             vec![2, 9, 64]
         );
         assert_eq!(
-            store.data_column_indices_for_strict(slot, &root).unwrap(),
+            store.data_column_indices_for(slot, &root).unwrap(),
             vec![2, 9, 64]
         );
         for sidecar in &sidecars {
@@ -18129,11 +18182,11 @@ mod tests {
 
         store.insert_live_chain_entry(9, kept, H256::ZERO);
         store.insert_live_chain_entry(9, removed, H256::ZERO);
-        assert_eq!(store.block_index().len(), 2);
+        assert_eq!(store.block_index().unwrap().len(), 2);
 
         store.delete_live_chain_entries(&[(9, removed)]);
 
-        let index = store.block_index();
+        let index = store.block_index().unwrap();
         assert!(index.contains_key(&kept));
         assert!(!index.contains_key(&removed));
     }
@@ -18165,6 +18218,219 @@ mod tests {
         assert_eq!(seeks_for(&parent, u64::MAX), (false, 0));
     }
 
+    /// A backend whose scans of one table read a row and then fail, as a
+    /// RocksDB iterator does at a block that does not read.
+    #[derive(Default)]
+    struct FailingScans {
+        inner: InMemoryBackend,
+        table: Mutex<Option<Table>>,
+    }
+
+    impl FailingScans {
+        fn fail(&self, table: impl Into<Option<Table>>) {
+            *self.table.lock().unwrap() = table.into();
+        }
+    }
+
+    struct FailingScanView<'a> {
+        inner: Box<dyn StorageReadView + 'a>,
+        table: Option<Table>,
+    }
+
+    impl StorageBackend for FailingScans {
+        fn begin_read(&self) -> Result<Box<dyn StorageReadView + '_>, BackendError> {
+            Ok(Box::new(FailingScanView {
+                inner: self.inner.begin_read()?,
+                table: *self.table.lock().unwrap(),
+            }))
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, BackendError> {
+            self.inner.begin_write()
+        }
+    }
+
+    impl StorageReadView for FailingScanView<'_> {
+        fn read(
+            &self,
+            table: Table,
+            key: &[u8],
+            read_fn: &mut dyn FnMut(&[u8]) -> Result<(), BackendError>,
+        ) -> Result<bool, BackendError> {
+            self.inner.read(table, key, read_fn)
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: Table,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, BackendError> {
+            let rows = self.inner.prefix_iterator(table, prefix)?;
+            if self.table != Some(table) {
+                return Ok(rows);
+            }
+            let failure = std::iter::once(Err(BackendError::from("the scan failed")));
+            Ok(Box::new(rows.take(1).chain(failure)))
+        }
+
+        fn first_at_or_after(
+            &self,
+            table: Table,
+            key: &[u8],
+        ) -> Result<Option<crate::api::Entry>, BackendError> {
+            self.inner.first_at_or_after(table, key)
+        }
+    }
+
+    /// Every scan that read a row and then failed answers with the failure, not
+    /// with the row: a block index with blocks missing hides a competing block,
+    /// and a prune that went by one would leave rows it says are gone.
+    #[test]
+    fn a_scan_that_fails_partway_is_an_error_not_a_short_answer() {
+        let backend = Arc::new(FailingScans::default());
+        let mut store = beacon_test_store(backend.clone());
+        let [first, second] = [H256::repeat_byte(1), H256::repeat_byte(2)];
+        for root in [first, second] {
+            store.insert_live_chain_entry(9, root, H256::ZERO);
+            store.set_unrealized_justification(root, 9, BeaconCheckpoint::default());
+        }
+        for index in [3, 5] {
+            store
+                .put_data_column_sidecar(9, &first, index, sidecar_bytes(index as u8))
+                .unwrap();
+        }
+        let live = |store: &Store| {
+            [
+                store.get_live_chain().map(|rows| rows.len()),
+                store.block_index().map(|rows| rows.len()),
+                store.block_index_at_slot(9).map(|rows| rows.len()),
+                store.get_block_roots().map(|roots| roots.len()),
+            ]
+        };
+
+        backend.fail(Table::LiveChain);
+        for scanned in live(&store) {
+            assert!(matches!(scanned, Err(Error::Storage(_))), "{scanned:?}");
+        }
+        assert!(store.max_live_chain_slot().is_err());
+        assert!(store.prune_live_chain(10).is_err());
+        backend.fail(Table::DataColumns);
+        assert!(store.data_column_indices_for(9, &first).is_err());
+        backend.fail(Table::BeaconUnrealizedJustifications);
+        assert!(store.prune_unrealized_justifications(10).is_err());
+
+        // Nothing was deleted, and every row is there once the scans read.
+        backend.fail(None);
+        for scanned in live(&store) {
+            assert_eq!(scanned.unwrap(), 2);
+        }
+        assert_eq!(store.max_live_chain_slot().unwrap(), Some(9));
+        assert_eq!(store.data_column_indices_for(9, &first).unwrap(), [3, 5]);
+        assert_eq!(store.prune_unrealized_justifications(10).unwrap(), 2);
+        assert_eq!(store.prune_live_chain(10).unwrap(), 2);
+    }
+
+    /// A `LiveChain` key of any length but a slot and a root's is corrupt at
+    /// rest. Every scan that meets it says so, the resume included, rather than
+    /// panic on it or make a root up, and a prune deletes nothing.
+    #[test]
+    fn a_live_chain_key_of_another_length_is_an_error_not_a_panic() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+        let mut store = beacon_test_store(Arc::clone(&backend));
+        let root = H256::repeat_byte(1);
+        store
+            .insert_signed_block(root, gloas_test_block(9, H256::ZERO))
+            .expect("insert block");
+        let whole = encode_slot_root_key(9, &root);
+        let long = [whole.as_slice(), &[0]].concat();
+        for key in [&whole[..0], &whole[..3], &whole[..8], &whole[..39], &long] {
+            let what = format!("a key of {} bytes", key.len());
+            let corrupt = |scanned: Result<(), Error>| {
+                assert!(matches!(scanned, Err(Error::CorruptIndex(_))), "{what}");
+            };
+            let mut batch = backend.begin_write().unwrap();
+            let row = vec![(key.to_vec(), H256::ZERO.to_ssz())];
+            batch.put_batch(Table::LiveChain, row).unwrap();
+            batch.commit().unwrap();
+
+            corrupt(store.get_live_chain().map(drop));
+            corrupt(store.block_index().map(drop));
+            corrupt(store.get_block_roots().map(drop));
+            corrupt(store.max_live_chain_slot().map(drop));
+            corrupt(store.prune_live_chain(10).map(drop));
+            // Its scan is of the slot's own prefix.
+            if key.len() >= 8 {
+                corrupt(store.block_index_at_slot(9).map(drop));
+            }
+            corrupt(Store::from_db_state(Arc::clone(&backend)).map(drop));
+
+            let mut batch = backend.begin_write().unwrap();
+            batch
+                .delete_batch(Table::LiveChain, vec![key.to_vec()])
+                .unwrap();
+            batch.commit().unwrap();
+            assert_eq!(store.block_index().unwrap().len(), 1, "{what}");
+        }
+    }
+
+    /// An unrealized justification row that does not decode is an error, not a
+    /// panic, nor a block with none recorded, whose vote falls back to the
+    /// justified checkpoint. The prune that meets one deletes nothing.
+    #[test]
+    fn a_corrupt_unrealized_justification_is_an_error_not_a_panic() {
+        let table = Table::BeaconUnrealizedJustifications;
+        let root = H256::repeat_byte(1);
+        let whole = encode_unrealized_justification_value(9, BeaconCheckpoint::default());
+        for (key, value) in [
+            (root.to_ssz(), whole[..3].to_vec()),
+            (root.to_ssz(), whole[..20].to_vec()),
+            (vec![1; 31], whole),
+        ] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::new());
+            let mut store = beacon_test_store(Arc::clone(&backend));
+            let kept = H256::repeat_byte(0);
+            store.set_unrealized_justification(kept, 9, BeaconCheckpoint::default());
+            let mut batch = backend.begin_write().unwrap();
+            batch.put_batch(table, vec![(key.clone(), value)]).unwrap();
+            batch.commit().unwrap();
+
+            if key.len() == HASH_SIZE {
+                let read = store.unrealized_justification(&root);
+                assert!(matches!(read, Err(Error::CorruptIndex(_))), "{read:?}");
+            }
+            let pruned = store.prune_unrealized_justifications(10);
+            assert!(matches!(pruned, Err(Error::CorruptIndex(_))), "{pruned:?}");
+            let view = backend.begin_read().unwrap();
+            assert!(view.get(table, &kept.to_ssz()).unwrap().is_some());
+        }
+    }
+
+    /// A resume that lost a block's row would bring an optimistic block back as
+    /// a validated one, and a gloas one without the vectors the head walk reads.
+    #[test]
+    fn a_resume_whose_live_chain_does_not_read_fails() {
+        let backend = Arc::new(FailingScans::default());
+        let mut store = beacon_test_store(backend.clone());
+        let [first, second] = [H256::repeat_byte(1), H256::repeat_byte(2)];
+        store
+            .insert_signed_block(first, gloas_test_block(1, H256::ZERO))
+            .expect("insert block");
+        store
+            .insert_signed_block(second, gloas_test_block(2, first))
+            .expect("insert block");
+        drop(store);
+
+        backend.fail(Table::LiveChain);
+        let resumed = Store::from_db_state(backend.clone()).map(|store| store.is_some());
+        assert!(matches!(resumed, Err(Error::Storage(_))), "{resumed:?}");
+
+        backend.fail(None);
+        let resumed = Store::from_db_state(backend).unwrap().expect("a store");
+        for root in [first, second] {
+            assert!(resumed.payload_timeliness_vote(&root).is_some());
+        }
+    }
+
     #[test]
     fn block_index_at_slot_holds_exactly_that_slots_rows() {
         let mut store = Store::test_store();
@@ -18179,19 +18445,19 @@ mod tests {
         store.insert_live_chain_entry(8, below, parent);
         store.insert_live_chain_entry(10, above, first);
 
-        let at_nine = store.block_index_at_slot(9);
+        let at_nine = store.block_index_at_slot(9).unwrap();
         let expected: HashMap<H256, (u64, H256)> =
             [(first, (9, parent)), (second, (9, parent))].into();
         assert_eq!(at_nine, expected);
 
-        let full = store.block_index();
+        let full = store.block_index().unwrap();
         let from_full: HashMap<H256, (u64, H256)> = full
             .into_iter()
             .filter(|(_, (slot, _))| *slot == 9)
             .collect();
         assert_eq!(at_nine, from_full);
 
-        assert!(store.block_index_at_slot(11).is_empty());
+        assert!(store.block_index_at_slot(11).unwrap().is_empty());
     }
 
     // ============ Finalized State Pruning Tests ============
@@ -20430,6 +20696,10 @@ mod tests {
                 Err(Error::Storage(_))
             ));
             assert!(matches!(store.try_has_block(&root), Err(Error::Storage(_))));
+            assert!(matches!(
+                store.live_chain_entry(&root),
+                Err(Error::Storage(_))
+            ));
             assert!(matches!(
                 store.get_execution_payload_envelope(&root),
                 Err(Error::Storage(_))

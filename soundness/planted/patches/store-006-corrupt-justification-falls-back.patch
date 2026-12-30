@@ -1,0 +1,16 @@
+# Planted bug: an unrealized justification that does not decode is taken for one never recorded, and the block votes for the justified checkpoint
+# Invariant: STORE-006
+# Expect: beacon::fork_choice::tests::get_voting_source_fails_on_a_corrupt_unrealized_justification
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 039fc4c08..a46b5353b 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -2063,7 +2063,7 @@ pub fn get_voting_source(
+     let block_epoch = compute_epoch_at_slot(block_slot);
+ 
+     if current_epoch > block_epoch {
+-        if let Some(checkpoint) = unrealized_justification(store, &block_root)? {
++        if let Some(checkpoint) = unrealized_justification(store, &block_root).unwrap_or(None) {
+             return Ok(checkpoint);
+         }
+         let justified = store.beacon_justified_checkpoint();

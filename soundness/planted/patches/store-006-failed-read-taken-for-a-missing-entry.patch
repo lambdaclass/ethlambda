@@ -1,0 +1,16 @@
+# Planted bug: a block whose row fails to read has no live chain entry
+# Invariant: STORE-006
+# Expect: store::tests::beacon_api_index::api_reads_return_errors_rather_than_panicking
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 199071730..7ec1cc826 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -9118,7 +9118,7 @@ impl Store {
+     /// For a gossip check that walks a few parents back from a vote block,
+     /// where [`Self::block_index`] would scan every unfinalized block.
+     pub fn live_chain_entry(&self, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+-        let Some(slot) = self.stored_block_slot(root)? else {
++        let Some(slot) = self.stored_block_slot(root).ok().flatten() else {
+             return Ok(None);
+         };
+         let view = self.backend.begin_read()?;

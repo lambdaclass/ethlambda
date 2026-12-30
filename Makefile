@@ -247,14 +247,19 @@ shadow-docker-build: ## 👻🐳 Build a Shadow-compatible Docker image
 		-t ghcr.io/lambdaclass/ethlambda:$(DOCKER_TAG)-shadow .
 	@echo
 
+# Every fixture download goes through this. Without the limits a connection that
+# never opens takes curl five minutes to give up on, and one that stalls hangs
+# for good; without the retries either fails the whole CI job.
+DOWNLOAD = curl -L -f --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 5 --retry-all-errors
+
 LEAN_SPEC_FIXTURES_URL ?= https://github.com/leanEthereum/leanSpec/releases/latest/download/fixtures-prod-scheme.tar.gz
 LEAN_SPEC_FIXTURES_SHA_URL ?= $(LEAN_SPEC_FIXTURES_URL).sha256
 
 leanSpec/fixtures:
 	tmpdir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
-	curl -L -f -o "$$tmpdir/fixtures-prod-scheme.tar.gz" "$(LEAN_SPEC_FIXTURES_URL)"; \
-	curl -L -f -o "$$tmpdir/fixtures-prod-scheme.tar.gz.sha256" "$(LEAN_SPEC_FIXTURES_SHA_URL)"; \
+	$(DOWNLOAD) -o "$$tmpdir/fixtures-prod-scheme.tar.gz" "$(LEAN_SPEC_FIXTURES_URL)"; \
+	$(DOWNLOAD) -o "$$tmpdir/fixtures-prod-scheme.tar.gz.sha256" "$(LEAN_SPEC_FIXTURES_SHA_URL)"; \
 	expected=$$(cut -d' ' -f1 "$$tmpdir/fixtures-prod-scheme.tar.gz.sha256"); \
 	actual=$$(sha256sum "$$tmpdir/fixtures-prod-scheme.tar.gz" | awk '{print $$1}'); \
 	if [ "$$expected" != "$$actual" ]; then \
@@ -312,7 +317,7 @@ $(CONSENSUS_SPEC_TESTS_STAMP):
 		echo "Downloading $$config spec test fixtures ($(CONSENSUS_SPEC_TESTS_VERSION))"; \
 		tmpdir=$$(mktemp -d); \
 		trap 'rm -rf "$$tmpdir"' EXIT; \
-		curl -L -f -o "$$tmpdir/$$config.tar.gz" "$(CONSENSUS_SPEC_TESTS_BASE_URL)/$$config.tar.gz" || exit 1; \
+		$(DOWNLOAD) -o "$$tmpdir/$$config.tar.gz" "$(CONSENSUS_SPEC_TESTS_BASE_URL)/$$config.tar.gz" || exit 1; \
 		tar -xzf "$$tmpdir/$$config.tar.gz" -C consensus-spec-tests || exit 1; \
 		rm -rf "$$tmpdir"; \
 	done
@@ -334,7 +339,7 @@ $(CRYPTOGRAPHY_SPECS_STAMP):
 	@mkdir -p cryptography-specs
 	@tmpdir=$$(mktemp -d); trap 'rm -rf "$$tmpdir"' EXIT; \
 	echo "Downloading BLS/KZG test vectors ($(CRYPTOGRAPHY_SPECS_VERSION))"; \
-	curl -L -f -o "$$tmpdir/tests.zip" "$(CRYPTOGRAPHY_SPECS_URL)" || exit 1; \
+	$(DOWNLOAD) -o "$$tmpdir/tests.zip" "$(CRYPTOGRAPHY_SPECS_URL)" || exit 1; \
 	unzip -q "$$tmpdir/tests.zip" -d cryptography-specs || exit 1
 	@touch $@
 
@@ -356,7 +361,7 @@ $(SLASHING_PROTECTION_TESTS_STAMP):
 	@mkdir -p slashing-protection-interchange-tests
 	@tmpdir=$$(mktemp -d); trap 'rm -rf "$$tmpdir"' EXIT; \
 	echo "Downloading EIP-3076 interchange test vectors ($(SLASHING_PROTECTION_TESTS_VERSION))"; \
-	curl -L -f -o "$$tmpdir/tests.tar.gz" "$(SLASHING_PROTECTION_TESTS_URL)" || exit 1; \
+	$(DOWNLOAD) -o "$$tmpdir/tests.tar.gz" "$(SLASHING_PROTECTION_TESTS_URL)" || exit 1; \
 	actual=$$(sha256sum "$$tmpdir/tests.tar.gz" | awk '{print $$1}'); \
 	if [ "$$actual" != "$(SLASHING_PROTECTION_TESTS_SHA256)" ]; then \
 		echo "SHA256 mismatch: expected $(SLASHING_PROTECTION_TESTS_SHA256), got $$actual" >&2; \

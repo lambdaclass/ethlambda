@@ -57,8 +57,16 @@ impl NodeExecutionHashes {
                     bid_parent: Some(bid.parent_block_hash),
                 }
             }
-            other => Self {
-                payload: other.execution_block_hash().unwrap_or_default(),
+            // A lean block, never in a beacon store, names no payload either.
+            SignedBeaconBlock::Phase0(_)
+            | SignedBeaconBlock::Altair(_)
+            | SignedBeaconBlock::Bellatrix(_)
+            | SignedBeaconBlock::Capella(_)
+            | SignedBeaconBlock::Deneb(_)
+            | SignedBeaconBlock::Electra(_)
+            | SignedBeaconBlock::Fulu(_)
+            | SignedBeaconBlock::Lean(_) => Self {
+                payload: block.execution_block_hash().unwrap_or_default(),
                 bid_parent: None,
             },
         }

@@ -14,7 +14,7 @@ unreachable ClickHouse costs bounded memory (the oldest rows are dropped first).
 A batch ClickHouse rejects as malformed (HTTP 400) is dropped instead, since
 retrying it would block every later row. Refusals are logged at `warn` on the
 first and then at most once a minute, with the batches and rows dropped since
-the last report, so a table whose schema the rows do not fit stays visible. A
+the last report and up to 512 bytes of what ClickHouse said, on one line, so a table whose schema the rows do not fit stays visible. A
 row field the table lacks is ignored rather than refusing the batch
 (`input_format_skip_unknown_fields`), so a table created by an older layout
 still takes the columns it has.
@@ -58,7 +58,7 @@ interface. A rejected URL is never echoed back, since it may hold a password.
 | `slot`, `slot_start_date_time` | The block's slot and when it started |
 | `time_into_slot_ms` | Offset from the slot start; NULL outside the two slots after it (catch-up, backfill) |
 | `block_root` | `0x`-prefixed |
-| `source` | Blocks: `gossip`, `sync` (`replay` comes only from the offline benchmark and replay commands, which never install telemetry). Columns: `gossip`, `by_root`, `by_range`, `local`, `recheck` |
+| `source` | Blocks: `gossip`, `sync`, `local` for a proposal a validator client published through this node's Beacon API (`replay` comes only from the offline benchmark and replay commands, which never install telemetry). Columns: `gossip`, `by_root`, `by_range`, `local`, `recheck` |
 | `verdict` | `el_end` rows: `Valid`, `Optimistic`, `Invalid`. `import_end` rows: `Imported`, `Failed`. NULL on every other row |
 | `column_index` | `column_*` rows only |
 
@@ -77,7 +77,7 @@ wait the transition did not hide. The only block that writes no rows is lean's l
 crossed no wire and carries no source. A block re-delivered after waiting for
 its slot reports under its original source and adds `defer_start` and
 `defer_end`. On `beacon`, a proposal handed over by a validator client enters
-as `gossip`, starting at the hand-off, with no `decode_*` rows.
+as `local`, starting at the hand-off, with no `decode_*` rows.
 
 | Stage | Meaning |
 |---|---|
@@ -165,10 +165,6 @@ of 16,384, and one that finds it full is counted as dropped.
 | `column_checks::passed_rows` (p2p) | Called directly for columns that need no check of their own: a gossip-accepted column, after the verdict's trip back through the p2p actor, and, through its known-root variant `passed_rows_under`, this node's own fulu custody columns (source `local`) |
 
 ## Known gaps
-
-- On a node with a validator client, its own beacon proposals appear under
-  `source = 'gossip'` with near-zero arrival latency. Filter them out by their
-  missing `decode_*` rows when comparing with another client.
 
 - A held block keeps its arrival marks (`import_start`, `decode_*`,
   `queue_*`, `defer_*`, `admit_*`, the starts of its waits) across the

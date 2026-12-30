@@ -1,0 +1,15 @@
+# Planted bug: a peer contradicted by a block nobody has verified is left out of the session
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::a_block_that_never_imports_fails_no_peer_that_answered_it_empty
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..a7f9ba967 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1190,6 +1190,7 @@ impl RangeSyncState {
+             .iter()
+             .map(|(peer, head)| (*peer, self.next_slot_for(peer), *head))
+             .filter(|(_, start, head)| head >= start)
++            .filter(|(peer, ..)| contradictions.iter().all(|c| c.peer != *peer))
+             .min_by_key(|(peer, start, head)| {
+                 let contradicted = contradictions.iter().any(|c| c.peer == *peer);
+                 (*start, contradicted, std::cmp::Reverse(*head))

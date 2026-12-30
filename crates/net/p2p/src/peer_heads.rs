@@ -28,6 +28,7 @@
 //! peer that stays connected but stops answering does not keep its claim.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use ethlambda_network_api::sync::SyncThresholds;
 use ethlambda_storage::{Chain, Store};
@@ -156,7 +157,8 @@ pub(crate) struct PeerHeads {
     /// answer can come for it, so the order [`Self::answered`] relies on
     /// still holds.
     awaiting_answer: HashMap<PeerId, u64>,
-    /// Each peer's failed range requests (an empty or refused answer, a
+    /// Each peer's failed range requests (a refused answer, an empty
+    /// one the peer did not bear out, a
     /// timeout) since the head last reached blocks it handed over. A peer that has just failed is
     /// cooling down (see [`Self::range_cooling_down`]): it is not synced
     /// towards, and its claim does not count towards the network head, for a
@@ -191,15 +193,18 @@ pub(crate) struct PeerHeads {
     /// The wall-clock slot of each connected peer's last `Status` exchange, in
     /// either direction: the last time it told us its head, or we asked.
     last_exchange: HashMap<PeerId, u64>,
-    /// The `Status` version each beacon peer last exchanged in, so a refresh
-    /// asks in the version the peer is known to speak.
-    status_versions: HashMap<PeerId, StatusVersion>,
-    /// Connected peers whose latest `Status` head sat past the wall clock. A
+    /// Beacon peers that refused `status/2` on this connection, asked in
+    /// `status/1` instead. A peer that merely asked in `status/1` is not one:
+    /// it may speak both, and only `status/2` says where its history starts.
+    without_status_v2: HashSet<PeerId>,
+    /// Connected peers whose latest `Status` head sat past the wall clock, with
+    /// the wall-clock slot it arrived at: like a claim, it stops counting once
+    /// older than `SyncThresholds::report_lifetime`. A
     /// few are liars; most of them at once points at this node's own clock
     /// running slow, which drops every honest claim and leaves the node
     /// reading as synced however far behind it is (see
     /// [`Self::slow_clock_warning_due`]).
-    future: HashSet<PeerId>,
+    future: HashMap<PeerId, u64>,
     /// The wall-clock slot of the last warning that most peers report a head
     /// past the clock.
     slow_clock_warned_at: Option<u64>,
@@ -223,7 +228,7 @@ impl PeerHeads {
         self.last_exchange.insert(peer, wall_slot);
         if head_slot > wall_slot.saturating_add(FUTURE_HEAD_TOLERANCE) {
             self.heads.remove(&peer);
-            self.future.insert(peer);
+            self.future.insert(peer, wall_slot);
             return Report::Future;
         }
         self.future.remove(&peer);
@@ -253,12 +258,15 @@ impl PeerHeads {
             .retain(|_, failures| failures.last.saturating_add(longest) > wall_slot);
     }
 
-    /// Drop every report older than `lifetime` slots at `wall_slot`. Returns
-    /// whether any was dropped.
+    /// Drop every report older than `lifetime` slots at `wall_slot`, one past
+    /// the clock included: a peer that sent one and then stopped answering says
+    /// nothing about this node's clock any more. Returns whether any claim that
+    /// counted was dropped.
     pub(crate) fn expire(&mut self, wall_slot: u64, lifetime: u64) -> bool {
+        let fresh = |reported_at: u64| reported_at.saturating_add(lifetime) >= wall_slot;
+        self.future.retain(|_, reported_at| fresh(*reported_at));
         let before = self.heads.len();
-        self.heads
-            .retain(|_, claim| claim.reported_at.saturating_add(lifetime) >= wall_slot);
+        self.heads.retain(|_, claim| fresh(claim.reported_at));
         self.heads.len() != before
     }
 
@@ -272,7 +280,7 @@ impl PeerHeads {
         self.muted.remove(peer);
         self.inbound_at.remove(peer);
         self.last_exchange.remove(peer);
-        self.status_versions.remove(peer);
+        self.without_status_v2.remove(peer);
         self.future.remove(peer);
     }
 
@@ -345,7 +353,7 @@ impl PeerHeads {
             .count();
         let future = self
             .future
-            .iter()
+            .keys()
             .filter(|peer| !self.suspects.contains_key(*peer) && !cooling(peer))
             .count();
         HeldBack {
@@ -450,9 +458,16 @@ impl PeerHeads {
             .map_or(0, |failures| failures.streak)
     }
 
-    /// The head slot `peer` last claimed, while its claim stands.
+    /// The head `peer` last claimed, slot and root, while its claim stands.
+    fn claim(&self, peer: &PeerId) -> Option<(u64, H256)> {
+        self.heads
+            .get(peer)
+            .map(|claim| (claim.head_slot, claim.root))
+    }
+
+    /// The slot of [`Self::claim`].
     pub(crate) fn claimed_head(&self, peer: &PeerId) -> Option<u64> {
-        self.heads.get(peer).map(|claim| claim.head_slot)
+        self.claim(peer).map(|(head_slot, _)| head_slot)
     }
 
     /// Note that the head reached blocks `peer` handed over, ending its run of
@@ -523,18 +538,19 @@ impl PeerHeads {
         !self.answered.insert(peer)
     }
 
-    /// Note the `Status` version `peer` last exchanged in.
-    pub(crate) fn note_status_version(&mut self, peer: PeerId, version: StatusVersion) {
-        self.status_versions.insert(peer, version);
+    /// Note that `peer` refused `status/2`.
+    pub(crate) fn note_without_status_v2(&mut self, peer: PeerId) {
+        self.without_status_v2.insert(peer);
     }
 
-    /// The `Status` version to ask `peer` in: the one it last exchanged in,
-    /// or `status/1`, the handshake's own opening, before it has.
+    /// The `Status` version to ask `peer` in: `status/2` unless it refused it
+    /// on this connection.
     pub(crate) fn status_version(&self, peer: &PeerId) -> StatusVersion {
-        self.status_versions
-            .get(peer)
-            .copied()
-            .unwrap_or(StatusVersion::V1)
+        if self.without_status_v2.contains(peer) {
+            StatusVersion::V1
+        } else {
+            StatusVersion::V2
+        }
     }
 }
 
@@ -545,7 +561,7 @@ impl PeerHeads {
 /// held, which is harmless: a head that old leads this node by nothing. A
 /// pending or held block has no post-state, so it does not count, the same as
 /// a block the node has never seen.
-fn holds_block(store: &Store, root: &H256) -> bool {
+pub(crate) fn holds_block(store: &Store, root: &H256) -> bool {
     store.head().is_ok_and(|head| head == *root)
         || store
             .has_state(root)
@@ -597,6 +613,25 @@ pub(crate) fn observe(
             );
         }
     }
+    // A head at or below slots the peer answered empty takes its word back,
+    // and so does one past the clock. Counted as a failure, or a peer could
+    // answer empty, lower its claim, raise it, and take batch after batch.
+    // So is leaving a batch behind: a peer could be asked for one, say it has
+    // nothing to give before answering, and claim a new head a slot later.
+    let withdrawn = match report {
+        Report::Future => true,
+        Report::Held => {
+            takes_empty_answers_back(server, &peer, head_slot, &head_root)
+                || leaves_batch_behind(server, &peer, &head_root)
+        }
+        Report::Counted | Report::Disconnected => {
+            takes_empty_answers_back(server, &peer, head_slot, &head_root)
+                || drops_below_the_cursor(server, &peer, head_slot)
+        }
+    };
+    if withdrawn {
+        fail_owed_answers(server, &peer);
+    }
     // Not synced from on a head it merged in before: one claiming the future
     // is not to be believed about the present, and one whose head this node
     // holds has nothing left to give it.
@@ -607,15 +642,178 @@ pub(crate) fn observe(
     report
 }
 
+/// Whether a head at `head_slot` with root `head_root` takes back what `peer`
+/// answered empty, by being at or below the last slot of it.
+///
+/// A head whose block this node has on record is at that block's own slot,
+/// whatever slot the `Status` gave it. Judged by the claimed one alone, a peer
+/// could name a block from below the gap at a slot above it, and leave the
+/// session as one whose head is held, with its empty answers never settled.
+fn takes_empty_answers_back(
+    server: &P2PServer,
+    peer: &PeerId,
+    head_slot: u64,
+    head_root: &H256,
+) -> bool {
+    let Some(through) = unsettled_through(server, peer) else {
+        return false;
+    };
+    let stored_slot = server
+        .store
+        .stored_block_slot(head_root)
+        .inspect_err(|err| warn!(%err, "Block slot lookup failed; judging a peer's head by the slot it claims"))
+        .ok()
+        .flatten();
+    head_slot <= through || stored_slot.is_some_and(|slot| slot <= through)
+}
+
+/// Whether `peer`, whose head is the block `root` this node holds, leaves the
+/// batch it was asked for behind it: the block is from below the batch's last
+/// slot.
+///
+/// One from there or above shows the batch imported some other way: the peer
+/// claimed the block, gossip delivered it, and nobody needs the batch any more.
+/// Judged by the slot of the block on record, as empty answers are, and not by
+/// the claim on record: a peer could name a block about to import at a slot it
+/// made up. A read that fails is this node's doing, and held against nobody.
+fn leaves_batch_behind(server: &P2PServer, peer: &PeerId, root: &H256) -> bool {
+    let Some(through) = batch_owed_by(server, peer) else {
+        return false;
+    };
+    server
+        .store
+        .stored_block_slot(root)
+        .inspect_err(
+            |err| warn!(%err, "Block slot lookup failed; not judging the batch a peer leaves"),
+        )
+        .is_ok_and(|slot| slot.is_none_or(|slot| slot < through))
+}
+
+/// Whether a claim at `head_slot` puts `peer` below the slots the session asks
+/// for next, with a batch asked of it on a higher one: merged in, it would take
+/// the peer out of the session ([`RangeSyncState::merge_peer`]).
+fn drops_below_the_cursor(server: &P2PServer, peer: &PeerId, head_slot: u64) -> bool {
+    batch_owed_by(server, peer).is_some()
+        && server
+            .range_sync_state
+            .as_ref()
+            .is_some_and(|state| head_slot < state.current_range.start)
+}
+
+/// The last slot of the batch in flight, if `peer` owes the session it.
+fn batch_owed_by(server: &P2PServer, peer: &PeerId) -> Option<u64> {
+    server.range_sync_state.as_ref()?.batch_owed_by(peer)
+}
+
+/// The last slot `peer` answered empty through, if nothing has settled its
+/// word yet.
+fn unsettled_through(server: &P2PServer, peer: &PeerId) -> Option<u64> {
+    server.range_sync_state.as_ref()?.empty_through(peer)
+}
+
+/// Fail the peers whose empty range answers nothing has settled for a stall
+/// window. Their claims count towards the network head meanwhile, so one that
+/// answered empty as slowly as it can, up to a head it does not serve, would
+/// otherwise keep this node reading as behind for as long as that took. Time
+/// the session spent waiting on other peers is not counted.
+pub(crate) fn fail_overdue_empty_answers(server: &mut P2PServer, wall_slot: u64) {
+    let window = thresholds(&server.store).stall_window;
+    let slot_ms = server.store.config().time_grid().milliseconds_per_slot;
+    let overdue = server
+        .range_sync_state
+        .as_ref()
+        .map(|state| state.overdue_empty_answers(wall_slot, window, Instant::now(), slot_ms))
+        .unwrap_or_default();
+    for peer in overdue {
+        fail_unsettled_empty_answers(server, &peer);
+    }
+}
+
+/// Fail the peers that answered empty for slots where a block another peer
+/// delivered has since imported, once each; see [`crate::Contradiction`]. A
+/// block still waiting, or refused, is held against nobody.
+///
+/// Told by [`Store::has_admitted_block`] rather than by [`holds_block`]: the
+/// block's state may have been pruned since the last look, and a block the
+/// execution client refused keeps its own.
+pub(crate) fn fail_contradicted_peers(server: &mut P2PServer) {
+    let mut admitted: HashMap<H256, bool> = HashMap::new();
+    let mut contradicted: HashMap<PeerId, u64> = HashMap::new();
+    for contradiction in &server.contradictions {
+        let block = contradiction.block;
+        let imported = *admitted.entry(block).or_insert_with(|| {
+            server
+                .store
+                .has_admitted_block(&block)
+                .inspect_err(|err| warn!(%err, "Block lookup failed; taking the block for one not imported yet"))
+                .unwrap_or(false)
+        });
+        if imported {
+            let through = contradicted.entry(contradiction.peer).or_default();
+            *through = contradiction.through.max(*through);
+        }
+    }
+    server
+        .contradictions
+        .retain(|contradiction| !contradicted.contains_key(&contradiction.peer));
+    for (peer, through) in contradicted {
+        fail_empty_answers(server, &peer, through);
+    }
+}
+
+/// Fail `peer` for the slots it answered empty, if nothing has settled its
+/// word for them yet.
+fn fail_unsettled_empty_answers(server: &mut P2PServer, peer: &PeerId) {
+    if let Some(through) = unsettled_through(server, peer) {
+        fail_empty_answers(server, peer, through);
+    }
+}
+
+/// Fail `peer`, which takes its claim back or is gone, for what it owes the
+/// session: the slots it answered empty with nothing to settle its word yet,
+/// and the batch in flight, if it was asked for it. Once for both.
+fn fail_owed_answers(server: &mut P2PServer, peer: &PeerId) {
+    let owed = unsettled_through(server, peer).max(batch_owed_by(server, peer));
+    if let Some(through) = owed {
+        fail_empty_answers(server, peer, through);
+    }
+}
+
+/// Count `peer`'s answers through slot `through`, empty or never given, as a
+/// failure, and take it out of the range session. Outside of any answer, so the
+/// batch in flight, which may be another peer's, stays out.
+///
+/// Counted whether or not the peer is still connected.
+fn fail_empty_answers(server: &mut P2PServer, peer: &PeerId, through: u64) {
+    debug!(%peer, through, "Failing a peer for range answers it did not bear out or give");
+    // Out of the session before the failure publishes the network head, which
+    // looks at every peer with empty answers and would fail this one again.
+    let end_slot = session_head(server, peer).map_or(through, |head| head.max(through));
+    leave_range_session(server, peer);
+    record_range_failure(server, peer, end_slot);
+}
+
+/// The head the range session is being synced towards for `peer`.
+fn session_head(server: &P2PServer, peer: &PeerId) -> Option<u64> {
+    let state = server.range_sync_state.as_ref()?;
+    state.peer_set.get(peer).copied()
+}
+
 /// Take `peer` out of the range session, so no later batch goes to it on a
 /// head it merged in before. While other peers remain, a request of its
-/// already out stays out and answers for the session's batch. With none
-/// left the session ends, and its requests with it (`end_range_session`):
-/// answered after a later session started, one would complete that
-/// session's batch instead.
+/// already out stays out, and its end lets the session ask for the batch
+/// again: blocks that come from a peer no longer in the session are not taken.
+/// With none left the session ends, and its requests with it
+/// (`end_range_session`): answered after a later session started, one would
+/// complete that session's batch instead.
+///
+/// Holds nothing against the peer. One that leaves empty answers unsettled, or
+/// the batch in flight behind, is failed for them by the caller
+/// ([`fail_owed_answers`]), unless its head is one this node holds from above
+/// them. What the peer still answers is dropped, whatever it left for.
 fn leave_range_session(server: &mut P2PServer, peer: &PeerId) {
     let emptied = server.range_sync_state.as_mut().is_some_and(|state| {
-        state.peer_set.remove(peer);
+        state.remove_peer(peer);
         state.peer_set.is_empty()
     });
     if emptied {
@@ -624,10 +822,17 @@ fn leave_range_session(server: &mut P2PServer, peer: &PeerId) {
 }
 
 /// Forget a disconnected peer's head and its place in the range session,
-/// and republish the network head. Its batch in flight, if any, fails on
+/// and republish the network head. Its batch in flight, if any, ends on
 /// its own (libp2p reports the closed connection to each request), so with
 /// other peers left the session needs nothing more; with none left it ends.
+///
+/// Empty answers it leaves unsettled are a failure, and so is a batch it was
+/// asked for and has not answered: a peer that comes back would otherwise be
+/// asked first again, on the same claim, for as many batches as it likes to
+/// reconnect for. An honest peer whose connection dropped pays one cooldown for
+/// it.
 pub(crate) fn forget(server: &mut P2PServer, peer: &PeerId) {
+    fail_owed_answers(server, peer);
     server.peer_heads.forget(peer);
     leave_range_session(server, peer);
     publish(server);
@@ -636,8 +841,10 @@ pub(crate) fn forget(server: &mut P2PServer, peer: &PeerId) {
 /// Drop `peer`'s claim and republish the network head, for a peer whose
 /// latest `Status` came from a fork digest this node does not sync from: its
 /// earlier report is not about the chain being followed any more, and
-/// neither is the head it joined the range session on.
+/// neither is the head it joined the range session on. What it owes the session
+/// is a failure, as on a disconnect ([`forget`]).
 pub(crate) fn drop_claim(server: &mut P2PServer, peer: &PeerId) {
+    fail_owed_answers(server, peer);
     leave_range_session(server, peer);
     if server.peer_heads.drop_claim(peer) {
         publish(server);
@@ -676,13 +883,16 @@ pub(crate) fn clear_suspects(server: &mut P2PServer, head_slot: u64, wall_slot: 
 /// Note a failed range request from `peer`, whose last slot is `end_slot`,
 /// which starts or extends its cooldown, and republish the network head
 /// without its claim. Only while it is connected: libp2p reports a closed
-/// connection before the request it failed, so a failure noted after
-/// `forget` would outlive the peer and hold back its next connection's
-/// handshake.
+/// connection before the request it failed, and what a peer that disconnects
+/// owes the range session is counted then, once ([`forget`]).
 pub(crate) fn note_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot: u64) {
-    if !server.connected_peers.contains_key(peer) {
-        return;
+    if server.connected_peers.contains_key(peer) {
+        record_range_failure(server, peer, end_slot);
     }
+}
+
+/// [`note_range_failure`] for a peer connected or not.
+fn record_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot: u64) {
     let wall_slot = crate::wall_clock_slot(&server.store);
     server.peer_heads.note_range_failure(*peer, wall_slot);
     // Suspected through the highest of the head it claims, the head the range
@@ -693,10 +903,7 @@ pub(crate) fn note_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot
     // would clear at the next tick. Each of the three may be missing (a claim
     // expired or dropped while the request was out, a peer that left the
     // session); the request's last slot never is.
-    let session_head = server
-        .range_sync_state
-        .as_ref()
-        .and_then(|state| state.peer_set.get(peer).copied());
+    let session_head = session_head(server, peer);
     if server.peer_heads.failure_streak(peer) >= SUSPECT_AFTER_FAILURES {
         let claimed_head = server.peer_heads.claimed_head(peer);
         let through = [claimed_head, session_head]
@@ -716,8 +923,11 @@ pub(crate) fn note_range_failure(server: &mut P2PServer, peer: &PeerId, end_slot
 /// A claim whose head this node has imported since it arrived (a block
 /// fetched by root, a lighter branch imported later) is no lead any more, and
 /// is dropped here rather than counting until the peer's next `Status`; its
-/// peer leaves the range session, as on a `Status` showing that head.
-/// Checked from the top, so a publish normally costs one lookup.
+/// peer leaves the range session, as on a `Status` showing that head, and is
+/// failed if the head takes its empty answers back or leaves its batch behind.
+/// Checked from the top, so a publish normally costs one lookup. The claims of
+/// the peers with empty answers to settle are checked wherever they stand, at
+/// one more each: such a peer would otherwise wait below any higher claim.
 pub(crate) fn publish(server: &mut P2PServer) {
     let wall_slot = crate::wall_clock_slot(&server.store);
     let thresholds = thresholds(&server.store);
@@ -726,12 +936,23 @@ pub(crate) fn publish(server: &mut P2PServer) {
         .peer_heads
         .expire(wall_slot, thresholds.report_lifetime());
     server.peer_heads.prune_range_failures(wall_slot, interval);
+    let mut taken_back = Vec::new();
+    let unsettled = server
+        .range_sync_state
+        .as_ref()
+        .map(|state| state.unsettled_peers())
+        .unwrap_or_default();
+    for peer in unsettled {
+        if let Some((head_slot, root)) = server.peer_heads.claim(&peer)
+            && holds_block(&server.store, &root)
+        {
+            drop_held_claim(server, peer, head_slot, &root, &mut taken_back);
+        }
+    }
     let network_head = loop {
         match server.peer_heads.top_claim(wall_slot, interval) {
-            Some((peer, _, root)) if holds_block(&server.store, &root) => {
-                server.peer_heads.drop_claim(&peer);
-                // As on a `Status` showing a held head: nothing left to give.
-                leave_range_session(server, &peer);
+            Some((peer, head_slot, root)) if holds_block(&server.store, &root) => {
+                drop_held_claim(server, peer, head_slot, &root, &mut taken_back);
             }
             top => break top.map(|(_, head_slot, _)| head_slot),
         }
@@ -739,6 +960,33 @@ pub(crate) fn publish(server: &mut P2PServer) {
     server.store.set_network_head(network_head);
     let held_back = server.peer_heads.held_back(wall_slot, interval);
     crate::metrics::set_sync_peers_held_back(held_back);
+    // Last, since each failure publishes again. That finds none of these
+    // peers: their claims are gone.
+    for peer in taken_back {
+        fail_owed_answers(server, &peer);
+    }
+}
+
+/// Drop `peer`'s claim, whose head this node now holds. The peer goes in
+/// `taken_back` if that head takes its empty answers back or is from below the
+/// batch asked of it, and otherwise leaves the range session, as on a `Status`
+/// showing a held head: it has nothing left to give, and its answer to that
+/// batch, on its way, is not held against it.
+fn drop_held_claim(
+    server: &mut P2PServer,
+    peer: PeerId,
+    head_slot: u64,
+    root: &H256,
+    taken_back: &mut Vec<PeerId>,
+) {
+    server.peer_heads.drop_claim(&peer);
+    if takes_empty_answers_back(server, &peer, head_slot, root)
+        || leaves_batch_behind(server, &peer, root)
+    {
+        taken_back.push(peer);
+    } else {
+        leave_range_session(server, &peer);
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +1020,39 @@ mod tests {
         // A head back within the clock counts again.
         heads.record(ahead, 11, H256::ZERO, 10, false);
         assert_eq!(heads.held_back(14, 4), held_back(1, 0, 1));
+    }
+
+    /// A head past the clock ages out with the claims: a peer that reported one
+    /// and then stopped answering, still connected, leaves both the held-back
+    /// count and the slow-clock majority after a report's lifetime. One that
+    /// keeps reporting it stays.
+    #[test]
+    fn a_head_past_the_clock_is_forgotten_after_a_reports_lifetime() {
+        let lifetime = SyncThresholds::LEAN.report_lifetime();
+        let interval = SyncThresholds::LEAN.status_refresh_slots;
+        let mut heads = PeerHeads::default();
+        let (silent, repeating) = (PeerId::random(), PeerId::random());
+        for peer in [silent, repeating] {
+            assert_eq!(
+                heads.record(peer, 1_000, H256::ZERO, 100, false),
+                Report::Future
+            );
+        }
+        heads.record(repeating, 1_000, H256::ZERO, 101, false);
+
+        let last = 100 + lifetime;
+        assert!(!heads.expire(last, lifetime));
+        assert_eq!(heads.held_back(last, interval).future, 2);
+        assert_eq!(heads.slow_clock_warning_due(last, 3, 1), Some(2));
+
+        assert!(
+            !heads.expire(last + 1, lifetime),
+            "it never counted as a claim"
+        );
+        assert_eq!(heads.held_back(last + 1, interval).future, 1);
+        assert_eq!(heads.slow_clock_warning_due(last + 1, 3, 1), None);
+        heads.expire(last + 2, lifetime);
+        assert_eq!(heads.held_back(last + 2, interval).future, 0);
     }
 
     #[test]
@@ -912,24 +1193,25 @@ mod tests {
         let peer = PeerId::random();
         heads.record(peer, 100, H256::ZERO, 100, false);
         assert!(!heads.answer_is_refresh(peer));
-        heads.note_status_version(peer, StatusVersion::V2);
+        heads.note_without_status_v2(peer);
         heads.forget(&peer);
         assert_eq!(heads.network_head(0, 1), None);
         // The next connection's first answer is its handshake's again.
         assert!(!heads.answer_is_refresh(peer));
         heads.forget(&peer);
-        assert_eq!(heads.status_version(&peer), StatusVersion::V1);
+        // And its next handshake opens on `status/2` again.
+        assert_eq!(heads.status_version(&peer), StatusVersion::V2);
         // A reconnect is a fresh handshake, not a refresh that is overdue.
         assert!(heads.due_for_refresh([peer], 1_000, 4).is_empty());
     }
 
     #[test]
-    fn a_refresh_asks_in_the_version_the_peer_speaks() {
+    fn a_peer_is_asked_in_status_2_until_it_refuses_it() {
         let mut heads = PeerHeads::default();
         let peer = PeerId::random();
-        assert_eq!(heads.status_version(&peer), StatusVersion::V1);
-        heads.note_status_version(peer, StatusVersion::V2);
         assert_eq!(heads.status_version(&peer), StatusVersion::V2);
+        heads.note_without_status_v2(peer);
+        assert_eq!(heads.status_version(&peer), StatusVersion::V1);
     }
 
     #[test]

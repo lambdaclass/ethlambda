@@ -1,4 +1,11 @@
-use axum::{Router, http::HeaderValue, http::header, response::IntoResponse, routing::get};
+use axum::{
+    Router,
+    http::HeaderValue,
+    http::StatusCode,
+    http::header,
+    response::{IntoResponse, Response},
+    routing::get,
+};
 use ethlambda_storage::Store;
 use ethlambda_types::{checkpoint::Checkpoint, primitives::H256};
 use serde::Serialize;
@@ -35,8 +42,14 @@ pub struct ForkChoiceNode {
 
 pub(crate) async fn get_fork_choice(
     axum::extract::State(store): axum::extract::State<Store>,
-) -> impl IntoResponse {
-    let blocks = store.get_live_chain().expect("live chain is not empty");
+) -> Response {
+    let blocks = match store.get_live_chain() {
+        Ok(blocks) => blocks,
+        Err(err) => {
+            tracing::error!(%err, "Reading the live chain failed");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
     let attestations = store.extract_latest_known_attestations();
 
     let justified = store
@@ -97,7 +110,7 @@ pub(crate) async fn get_fork_choice_ui() -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, body::Body, http::Request, http::StatusCode};
+    use axum::{Router, body::Body, http::Request};
     use ethlambda_storage::{Store, backend::InMemoryBackend};
     use ethlambda_types::constants::DEFAULT_MILLISECONDS_PER_SLOT;
     use http_body_util::BodyExt;

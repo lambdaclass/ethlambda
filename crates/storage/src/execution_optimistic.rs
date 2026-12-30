@@ -414,7 +414,17 @@ impl Store {
                             PayloadStatus::Empty
                         })
                     }
-                    Some(_) => Some(PayloadStatus::Full),
+                    Some(
+                        SignedBeaconBlock::Phase0(_)
+                        | SignedBeaconBlock::Altair(_)
+                        | SignedBeaconBlock::Bellatrix(_)
+                        | SignedBeaconBlock::Capella(_)
+                        | SignedBeaconBlock::Deneb(_)
+                        | SignedBeaconBlock::Electra(_)
+                        | SignedBeaconBlock::Fulu(_),
+                    ) => Some(PayloadStatus::Full),
+                    // A lean block is never in a beacon store.
+                    Some(SignedBeaconBlock::Lean(_)) => None,
                 };
                 Some(BlockPayloadLink::Gloas { parent_status })
             }
@@ -666,21 +676,28 @@ impl Store {
             let Some(ancestor) = self.get_signed_block(&cursor)? else {
                 return Ok(None);
             };
-            let hash = match &ancestor {
-                SignedBeaconBlock::Gloas(gloas) => Some(
-                    gloas
-                        .message
-                        .body
-                        .signed_execution_payload_bid
-                        .message
-                        .block_hash,
-                ),
-                other => other.execution_block_hash_if_execution_block(),
+            // Past a pre-gloas block there is no bid to go further back by.
+            let (hash, is_gloas) = match &ancestor {
+                SignedBeaconBlock::Gloas(gloas) => {
+                    let bid = &gloas.message.body.signed_execution_payload_bid.message;
+                    (Some(bid.block_hash), true)
+                }
+                SignedBeaconBlock::Phase0(_)
+                | SignedBeaconBlock::Altair(_)
+                | SignedBeaconBlock::Bellatrix(_)
+                | SignedBeaconBlock::Capella(_)
+                | SignedBeaconBlock::Deneb(_)
+                | SignedBeaconBlock::Electra(_)
+                | SignedBeaconBlock::Fulu(_) => {
+                    (ancestor.execution_block_hash_if_execution_block(), false)
+                }
+                // A lean block is never in a beacon store.
+                SignedBeaconBlock::Lean(_) => return Ok(None),
             };
             if hash == Some(wanted) {
                 return Ok(Some(cursor));
             }
-            if !matches!(ancestor, SignedBeaconBlock::Gloas(_)) {
+            if !is_gloas {
                 return Ok(None);
             }
             cursor = ancestor.parent_root();

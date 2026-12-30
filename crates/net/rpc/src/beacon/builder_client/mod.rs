@@ -485,7 +485,16 @@ pub(super) fn error_text(text: String) -> String {
 fn bid_fork(version: &str) -> Result<ForkName, BuilderError> {
     match ForkName::parse(version) {
         Some(fork @ (ForkName::Electra | ForkName::Fulu)) => Ok(fork),
-        _ => Err(BuilderError::UnsupportedFork(version.to_owned())),
+        Some(
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Gloas
+            | ForkName::Lean,
+        )
+        | None => Err(BuilderError::UnsupportedFork(version.to_owned())),
     }
 }
 

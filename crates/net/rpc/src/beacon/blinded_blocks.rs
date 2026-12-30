@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::Extension;
-use axum::body::Bytes;
-use axum::extract::{Query, State, rejection::QueryRejection};
+use axum::extract::{Query, Request, State, rejection::QueryRejection};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use ethlambda_state_transition::beacon::block_production::{advance_to_slot, check_blinded_block};
@@ -32,7 +31,7 @@ use ethlambda_types::beacon::primitives::{HashTreeRoot as _, Root, Slot};
 use ethlambda_types::beacon::signing::{compute_epoch_at_slot, compute_start_slot_at_epoch};
 use tracing::{error, info, warn};
 
-use super::admission::RpcAdmission;
+use super::admission::{AdmittedBody, RpcAdmission};
 use super::builder_client::BuilderError;
 use super::builder_flow::Builder;
 use super::proposal::{
@@ -245,6 +244,7 @@ pub(crate) fn finalized_slot(store: &Store) -> Slot {
 /// the slot. Then the block goes to the builder. The claim is given back if
 /// the block is refused before the hand-off, and kept from the hand-off on.
 ///
+/// The body is read under a `block_bodies` permit, as `post_block`'s is.
 /// Admitted through the API's publish gate (`publish_jobs`, as `post_block`
 /// is) before anything expensive: the decode, the parent's state, its
 /// advance, the blinded root and every check run on the blocking pool under
@@ -279,7 +279,7 @@ pub(crate) async fn post_blinded_block(
     admission: Option<Extension<RpcAdmission>>,
     query: Result<Query<BroadcastQuery>, QueryRejection>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
     let Some(Extension(builder)) = builder else {
         return ApiError::Internal("no builder is configured (--builder)").into_response();
@@ -302,10 +302,15 @@ pub(crate) async fn post_blinded_block(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
+    let admission = RpcAdmission::of(admission);
+    let body = match admission.block_bodies.read_body(request).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal,
+    };
     let checking = store.clone();
-    let checked = RpcAdmission::of(admission)
+    let checked = admission
         .publish_jobs
-        .run_blocking(move || check_blinded(&checking, encoding, &body, validation))
+        .run_blocking(move || check_blinded(&checking, encoding, body, validation))
         .await;
     let (signed, root) = match checked {
         Ok(Ok(checked)) => checked,
@@ -379,14 +384,15 @@ pub(crate) async fn post_blinded_block(
 fn check_blinded(
     store: &Store,
     encoding: BodyEncoding,
-    body: &[u8],
+    body: AdmittedBody,
     validation: BroadcastValidation,
 ) -> Result<(SignedBlindedBeaconBlock, Root), ApiError> {
     let signed = encoding
-        .decode::<SignedBlindedBeaconBlock>(body)
+        .decode::<SignedBlindedBeaconBlock>(&body)
         .ok_or(ApiError::BadRequest(
             "the body is not a fulu SignedBlindedBeaconBlock",
         ))?;
+    drop(body);
     let config = store.config();
     let slot = signed.message.slot;
     require_fulu_slot(
@@ -566,7 +572,10 @@ fn finalized_descent(store: &Store, parent_root: Root) -> Result<FinalizedDescen
         return Ok(FinalizedDescent::Descends);
     }
     let checkpoint_slot = compute_start_slot_at_epoch(finalized.epoch);
-    let index = store.block_index();
+    let index = store.block_index().map_err(|err| {
+        warn!(%err, "Reading the block index failed");
+        ApiError::Internal("store read failed")
+    })?;
     let mut root = parent_root;
     let mut previous_slot: Option<Slot> = None;
     loop {
@@ -1118,7 +1127,7 @@ mod gossip_rule_tests {
     async fn a_parent_whose_payload_was_found_invalid_is_refused_leaving_the_slot_free() {
         let mut chain = Chain::new();
         let parent = chain.import(chain.anchor_root, chain.anchor_slot + 1);
-        assert_eq!(invalidate_subtree(&mut chain.store, parent), 1);
+        assert_eq!(invalidate_subtree(&mut chain.store, parent).unwrap(), 1);
 
         let slot = chain.anchor_slot + 2;
         let refused = chain.blinded_on(parent, slot, |_| {});
@@ -1144,7 +1153,7 @@ mod gossip_rule_tests {
         chain
             .store
             .delete_live_chain_entries(&[(parent_slot, parent)]);
-        assert!(chain.store.live_chain_entry(&parent).is_none());
+        assert!(chain.store.live_chain_entry(&parent).unwrap().is_none());
         assert_ne!(
             chain.store.api_execution_verdict(&parent).unwrap(),
             Some(ExecutionVerdict::Invalid)
@@ -1175,7 +1184,7 @@ mod gossip_rule_tests {
             .store
             .insert_live_chain_entry(first_slot, first, second);
         assert_eq!(
-            chain.store.live_chain_entry(&first),
+            chain.store.live_chain_entry(&first).unwrap(),
             Some((first_slot, second))
         );
 
@@ -1248,7 +1257,7 @@ mod gossip_rule_tests {
         };
         assert!(recheck(&chain.store).is_ok());
 
-        assert_eq!(invalidate_subtree(&mut chain.store, parent), 1);
+        assert_eq!(invalidate_subtree(&mut chain.store, parent).unwrap(), 1);
         match recheck(&chain.store) {
             Err(ApiError::BadRequestDetail(message)) => {
                 assert_eq!(message, gossip("ignore: parent_payload_invalid"))

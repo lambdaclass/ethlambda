@@ -1,0 +1,16 @@
+# Planted bug: the time another peer takes to answer runs out the window of every peer waiting behind it
+# Invariant: SYNC-004
+# Expect: req_resp::handlers::tests::time_spent_waiting_on_another_peer_is_not_held_against_empty_answers
+diff --git a/crates/net/p2p/src/lib.rs b/crates/net/p2p/src/lib.rs
+index 4cc98064a..8d666ef8a 100644
+--- a/crates/net/p2p/src/lib.rs
++++ b/crates/net/p2p/src/lib.rs
+@@ -1302,7 +1302,7 @@ impl RangeSyncState {
+             empty
+                 .since
+                 .saturating_add(window)
+-                .saturating_add(u64::try_from(excused).unwrap_or(u64::MAX))
++                .saturating_add(u64::try_from(excused).unwrap_or(u64::MAX) / u64::MAX)
+                 < wall_slot
+         };
+         self.empty_through
