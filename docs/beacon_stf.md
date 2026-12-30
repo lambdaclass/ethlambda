@@ -1287,6 +1287,15 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   `get_lc_execution_root`, and the collector, whose finalized checkpoint also
   moves on to a later epoch that names the same block.
 
+Merged into the specification after `v1.7.4`, for the release to come, and
+already followed here without vectors:
+
+- Gloas data column gossip ignores a sidecar at or before the finalized slot
+  (#6122).
+- Sync committee messages, contributions and selection proofs are signed under
+  the fork version of the message's slot, not the head state's (#6110). The node
+  and the validator client always did.
+
 `v1.7.4` changes these rules through heze:
 
 - Heze skips a pending deposit that would create a validator with `0x00`

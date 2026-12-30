@@ -485,10 +485,9 @@ impl<'a> ChainPrechecks<'a> {
             )));
         }
         // [IGNORE] From a slot greater than the latest finalized slot, unless
-        // it is a column of the finalized block itself. Not a gloas rule:
-        // gloas has no finalized bound on sidecars, and this one stays only to
-        // bound what a parked row can name. The finalized block is exempt
-        // because its envelope can still be waiting on these columns: a
+        // it is a column of the finalized block itself: gossip's rule
+        // ([`cheap_checks_gloas`]), which here also bounds what a parked row
+        // can name. The finalized block is exempt because its envelope can still be waiting on these columns: a
         // checkpoint-synced anchor is the finalized block, and no child
         // building on its payload imports until its sampled columns arrive.
         // Matched by root rather than by slot, since an anchor state advanced
@@ -1047,6 +1046,11 @@ pub fn cheap_checks_gloas(
     // [IGNORE] The sidecar is not from a future slot.
     if is_future_slot(&config, sidecar.slot, now_ms) {
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
+    }
+    // [IGNORE] The sidecar is from a slot greater than the latest finalized
+    // slot. Merged into the specification after v1.7.4 (consensus-specs #6122).
+    if sidecar.slot <= finalized_start_slot(store) {
+        return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
     // [REJECT] The sidecar passes structural validation, as far as it can be
     // judged without the block's bid. The specification checks it once the
@@ -2896,6 +2900,24 @@ mod tests {
             stateful_checks_gloas(&store, &card),
             Outcome::Queue(QueueReason::BlockNotReady)
         );
+    }
+
+    /// The store finalizes epoch 1: its first slot is refused, the next is not.
+    #[test]
+    fn a_gloas_sidecar_at_or_before_the_finalized_slot_is_ignored() {
+        let finalized = preset::slots_per_epoch();
+        let store = store(finalized);
+        assert_eq!(finalized_start_slot(&store), finalized);
+        let check = |slot| {
+            let card = shaped_gloas_sidecar(slot, 0);
+            let now = slot_start_ms(&store, slot);
+            cheap_checks_gloas(&block_columns(), &store, &card, 0, now)
+        };
+        assert_eq!(
+            check(finalized),
+            Err(Outcome::Ignore(IgnoreReason::Finalized))
+        );
+        assert_eq!(check(finalized + 1), Ok(()));
     }
 
     #[test]
