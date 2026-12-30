@@ -117,8 +117,9 @@ with the step it failed at, and the run URL. An entry whose files the host
 failed to send fails at `Download era files from <network>.era.nimbus.team`, not at
 `Replay`. On Sepolia, whose host has been down for days at a time, it is skipped
 instead: the job passes with a warning, and the Slack card says how many entries
-were not replayed. Manual dispatch takes an `image` and
-an `eras` override of space-separated `network:era[+era...][@K]` entries, where
+were not replayed and leaves them out of its job count. An era that a working
+host does not list always fails at `Replay`, on Sepolia too. Manual dispatch
+takes an `image` and an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.
 `mainnet:290 hoodi:199 hoodi:9@512`.
 

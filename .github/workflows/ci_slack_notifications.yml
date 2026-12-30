@@ -175,14 +175,16 @@ jobs:
           if [ -f "$RUNNER_TEMP/commit.json" ]; then
             commit=(--commit "$RUNNER_TEMP/commit.json")
           fi
-          # era_replay.yml passes a Sepolia entry it could not download, so the
-          # card says how many were never replayed.
+          # era_replay.yml passes a Sepolia entry it could not download. The card
+          # says how many there were, and leaves them out of its job count.
           note=()
           if [ -f "$RUNNER_TEMP/jobs.jsonl" ]; then
-            skipped=$(jq -s '[.[] | select(any(.steps[]?;
-              .name == "Skip Sepolia, era files not downloaded" and .conclusion == "success"))] | length' \
-              "$RUNNER_TEMP/jobs.jsonl") || skipped=0
+            was_skipped='.conclusion == "success" and any(.steps[]?;
+              .name == "Skip Sepolia, era files not downloaded" and .conclusion == "success")'
+            skipped=$(jq -s "[.[] | select($was_skipped)] | length" "$RUNNER_TEMP/jobs.jsonl") || skipped=0
             if (( skipped > 0 )); then
+              jq -c "select($was_skipped | not)" "$RUNNER_TEMP/jobs.jsonl" > "$RUNNER_TEMP/replayed-jobs.jsonl"
+              jobs=(--jobs "$RUNNER_TEMP/replayed-jobs.jsonl")
               flag=--detail
               if [ "$kind" = "workflow-success" ]; then
                 flag=--note
