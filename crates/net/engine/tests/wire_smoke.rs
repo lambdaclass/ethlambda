@@ -8,6 +8,7 @@
 //! `PermissionDenied`; they pass in a normal shell.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ethlambda_engine::building::{PayloadAttributesV3, PayloadAttributesV4};
 use ethlambda_engine::types::{CustodyColumns, ForkchoiceStateV1, PayloadStatusValue};
@@ -302,9 +303,7 @@ async fn get_blobs_v2_with_a_different_length_than_requested_is_a_decode_error()
 
 /// Accepts every connection, reads its request, and never answers. Returns
 /// the endpoint and a count of the connections it took.
-async fn serve_silently() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+async fn serve_silently() -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("an ephemeral loopback port");
@@ -331,7 +330,6 @@ async fn serve_silently() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
 async fn get_payload_gives_up_after_one_attempt_at_its_own_timeout() {
     use ethlambda_engine::building::PayloadId;
     use ethlambda_engine::client::ENGINE_GET_PAYLOAD_TIMEOUT;
-    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     for v6 in [false, true] {
@@ -405,5 +403,105 @@ async fn a_build_id_counts_only_on_a_valid_head() {
             .await
             .expect("the mock answers");
         assert_eq!(id.is_some(), started, "V4 {status}");
+    }
+}
+
+/// Serves each connection the next of `answers`, HTTP responses written byte
+/// for byte, then closes it, or holds it open if `hang`. Counts the
+/// connections.
+async fn serve_raw(answers: Vec<String>, hang: bool) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("an ephemeral loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&connections);
+
+    tokio::spawn(async move {
+        for answer in answers {
+            let (mut socket, _) = listener.accept().await.expect("a connection");
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buffer = vec![0u8; 64 * 1024];
+            let _ = socket.read(&mut buffer).await.expect("the request bytes");
+            socket
+                .write_all(answer.as_bytes())
+                .await
+                .expect("the response bytes");
+            if hang {
+                // Until the client gives up.
+                let _ = socket.read(&mut buffer).await;
+            }
+        }
+    });
+
+    (format!("http://{addr}"), connections)
+}
+
+/// A 200 that promises `length` bytes and carries `body`.
+fn ok_response(length: usize, body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+
+/// `getPayload` is asked a second time, and only a second, when the first
+/// answer was cut off or does not parse: never after an answer or a timeout.
+/// A body cut off is a transport failure, one that arrived whole but is not
+/// JSON a decode one, and one that stalls a timeout.
+#[tokio::test]
+async fn get_payload_asks_again_only_for_a_lost_answer() {
+    use ethlambda_engine::building::PayloadId;
+
+    let cut = ok_response(4096, r#"{"jsonrpc":"2.0","id":1,"result":{"#);
+    let html = "<html>502 Bad Gateway</html>";
+    let not_json = ok_response(html.len(), html);
+    let refusal = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-38001,"message":"Unknown payload"}}"#;
+    let refusal = ok_response(refusal.len(), refusal);
+
+    // The answers served, whether the connection then hangs, the error the
+    // caller sees, and the connections made. A refusal served second shows
+    // that the second answer is the one returned.
+    let cases = [
+        (vec![&cut, &refusal], false, "rpc", 2),
+        (vec![&not_json, &refusal], false, "rpc", 2),
+        (vec![&cut, &cut, &refusal], false, "transport", 2),
+        (vec![&not_json, &not_json, &refusal], false, "decode", 2),
+        (vec![&refusal, &cut], false, "rpc", 1),
+        (vec![&cut, &refusal], true, "timeout", 1),
+    ];
+    for (answers, hang, expected, asked) in cases {
+        for v6 in [false, true] {
+            let answers = answers.iter().map(|answer| answer.to_string()).collect();
+            let (endpoint, connections) = serve_raw(answers, hang).await;
+            let client = client(endpoint);
+            let err = if v6 {
+                client.get_payload_v6(PayloadId([1; 8])).await.map(drop)
+            } else {
+                client.get_payload(PayloadId([1; 8])).await.map(drop)
+            }
+            .expect_err("no payload is served");
+
+            let kind = match &err {
+                EngineError::Rpc { .. } => "rpc",
+                EngineError::Transport(message) => {
+                    let reqwest_alone = "reading the response body: error decoding response body: ";
+                    assert!(message.starts_with(reqwest_alone), "no cause: {message}");
+                    "transport"
+                }
+                EngineError::Decode(message) => {
+                    let length = format!("in a body of {} bytes", html.len());
+                    assert!(message.contains(&length), "{message}");
+                    "decode"
+                }
+                EngineError::Timeout(_) => "timeout",
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(kind, expected, "v6 {v6}: {err:?}");
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                asked,
+                "v6 {v6}: {expected}"
+            );
+        }
     }
 }

@@ -608,9 +608,19 @@ attempt, and an RPC error's message is kept on one line, up to 1 KiB of it.
 `ENGINE_GET_PAYLOAD_TIMEOUT` (1 s). execution-apis #958 removed the method's
 timeout ("MUST respond immediately", and the consensus client "MAY abort such a
 call at its own discretion"); 1 s is the value it replaced and what Nimbus and
-Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A retry could not
-deliver the slot's payload in time, and an execution client may stop the build
-once it has served the call.
+Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A ladder could
+not deliver the slot's payload in time.
+
+One exception (`EngineClient::collect_build`): when the answer was lost, because
+the connection failed (`Transport`) or the body does not parse (`Decode`), the
+same payload id is asked for once more, at once and within the same second. No answer arrived, so the build
+is most likely still there, and asking again costs a round trip where a new
+build costs `PAYLOAD_BUILD_WINDOW` and more. A timeout or an RPC error is not
+asked again.
+
+On every method, a body cut off before its end is a `Transport` error naming the
+cause, and one that stalls is a `Timeout`; `Decode` is kept for an answer that
+arrived and is malformed.
 
 After the last attempt the block is **dropped**. `optimistic-sync.md` requires
 exactly that much ("a consensus engine MUST NOT import the block and MUST NOT
