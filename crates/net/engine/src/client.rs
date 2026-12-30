@@ -11,7 +11,7 @@ use ethlambda_types::beacon::containers::{deneb, gloas};
 use ethlambda_types::beacon::primitives::{Bytes32, Root};
 use ethlambda_types::text::one_line;
 use serde_json::json;
-use tracing::{debug, warn};
+use tracing::{Span, debug, instrument, warn};
 
 use crate::auth::JwtSecret;
 use crate::error::EngineError;
@@ -496,7 +496,28 @@ impl EngineClient {
         self.connectivity.store(state, Ordering::Release);
     }
 
+    /// One attempt of a call, in a span named after its method.
+    #[instrument(
+        name = "engine_call",
+        skip_all,
+        fields(otel.name = method, otel.kind = "client", otel.status_code, otel.status_description)
+    )]
     async fn call_once<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<T, EngineError> {
+        self.request(method, params, timeout)
+            .await
+            .inspect_err(|err| {
+                let span = Span::current();
+                span.record("otel.status_code", "ERROR");
+                span.record("otel.status_description", tracing::field::display(err));
+            })
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: &serde_json::Value,

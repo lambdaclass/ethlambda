@@ -71,7 +71,7 @@ use ethlambda_telemetry::BlockEvent;
 
 use crate::metrics;
 use ethlambda_types::{ShortRoot, primitives::H256};
-use tracing::info;
+use tracing::{Span, info};
 
 /// Timings taken inside lean's `store::on_block`.
 ///
@@ -146,8 +146,13 @@ impl SpeculationOutcome {
 /// `NewBlock`, through a hold in `BlockChainServer::held_timings`, and through
 /// the import cascade's own queue. See the module documentation for why the
 /// fields are timings rather than durations, and why the holds are pairs.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ImportTimings {
+    /// The root span of the block's trace ([`ethlambda_network_api::block_span`]).
+    /// It rides here because a trace has to survive what these marks do: a
+    /// block held and imported later is still one trace.
+    pub span: Option<Span>,
+
     /// How the block reached this node. Not a mark, but it travels with them
     /// for the same reason they do: only the arriving message knows it, and
     /// the report is built long after that message is gone.

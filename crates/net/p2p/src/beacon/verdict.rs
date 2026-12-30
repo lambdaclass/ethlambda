@@ -49,7 +49,7 @@ use libp2p::PeerId;
 use libp2p::gossipsub::{MessageAcceptance, MessageId};
 use spawned_concurrency::message::Message;
 use spawned_concurrency::tasks::{Context, Handler, send_after};
-use tracing::{debug, error, warn};
+use tracing::{Span, debug, error, field::Empty, info_span, warn};
 
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
 use crate::beacon::sync_committee::{scheduled_contribution_id, scheduled_message_id};
@@ -83,6 +83,9 @@ pub(crate) enum Validated {
         /// should cost none of that. [`Validated::record_seen`] reads it only
         /// on `Accept`, which only follows those checks.
         block_root: Option<Root>,
+        /// The root of the block's trace, which goes on with it to the chain
+        /// actor.
+        span: Span,
     },
     // Boxed for the same reason `block` is: `DataColumnSidecar` carries a KZG
     // commitment and proof list plus a full cell, wide enough on its own to
@@ -147,9 +150,25 @@ impl Validated {
     /// them.
     fn stateful_checks(&mut self, store: &Store) -> Outcome {
         match self {
-            Self::Block { block, block_root } => {
-                let root = *block_root.get_or_insert_with(|| block.message_hash_tree_root());
-                gossip::block::stateful_checks(store, block, root)
+            Self::Block {
+                block,
+                block_root,
+                span,
+            } => {
+                let validation = info_span!(
+                    parent: &*span,
+                    "gossip_validation",
+                    outcome = Empty,
+                    reason = Empty
+                );
+                let checked = validation.in_scope(|| {
+                    let root = *block_root.get_or_insert_with(|| block.message_hash_tree_root());
+                    gossip::block::stateful_checks(store, block, root)
+                });
+                let (outcome, reason) = checked.labels();
+                validation.record("outcome", outcome);
+                validation.record("reason", reason);
+                checked
             }
             Self::Column(sidecar) => match &**sidecar {
                 DataColumnSidecar::Fulu(sidecar) => gossip::column::stateful_checks(store, sidecar),
@@ -228,7 +247,9 @@ impl Validated {
     /// another verdict recorded one first.
     fn record_seen(&self, server: &mut P2PServer) -> bool {
         match self {
-            Self::Block { block, block_root } => match block_root {
+            Self::Block {
+                block, block_root, ..
+            } => match block_root {
                 Some(root) => {
                     server
                         .seen_blocks
@@ -427,13 +448,16 @@ impl Validated {
             return;
         };
         match self {
-            Self::Block { block, .. } if matches!(outcome, Outcome::Accept | Outcome::Queue(_)) => {
+            Self::Block { block, span, .. }
+                if matches!(outcome, Outcome::Accept | Outcome::Queue(_)) =>
+            {
                 // `decode_start` is the wire arrival, so the import's decode
                 // section spans the decode and gossip validation.
                 let arrival = BlockArrival {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    span: Some(span),
                 };
                 // Only a block that passed validation is announced: one
                 // forwarded on `Queue` still imports, but `block_gossip`
@@ -487,6 +511,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    span: None,
                 };
                 let _ = blockchain
                     .new_execution_payload_envelope(envelope, arrival)
@@ -497,6 +522,7 @@ impl Validated {
                     decode_start: Some(received_at),
                     handed_off: Instant::now(),
                     deferred_from: None,
+                    span: None,
                 };
                 let _ = blockchain
                     .new_payload_attestation_message(message, arrival)
@@ -1480,6 +1506,7 @@ mod tests {
         let object = Validated::Block {
             block: Box::new(fulu_block(5, 1)),
             block_root: Some(Root::repeat_byte(1)),
+            span: Span::none(),
         };
 
         assert_eq!(
@@ -1498,6 +1525,7 @@ mod tests {
         let object = Validated::Block {
             block: Box::new(fulu_block(5, 1)),
             block_root: Some(Root::repeat_byte(1)),
+            span: Span::none(),
         };
 
         assert_eq!(
@@ -1593,6 +1621,7 @@ mod tests {
         let block = || Validated::Block {
             block: Box::new(fulu_block(5, 1)),
             block_root: Some(Root::repeat_byte(1)),
+            span: Span::none(),
         };
 
         block().forward(&server, Instant::now(), Outcome::Accept);
@@ -1735,6 +1764,7 @@ mod tests {
             let object = Validated::Block {
                 block: Box::new(fulu_block(5, 1)),
                 block_root: Some(Root::repeat_byte(5)),
+                span: Span::none(),
             };
             object.forward(server, Instant::now(), outcome);
             !chain.announcements.lock().unwrap().is_empty()
@@ -2515,6 +2545,7 @@ mod tests {
         let mut object = Validated::Block {
             block: Box::new(block),
             block_root: None,
+            span: Span::none(),
         };
 
         let before = message_roots_computed::on_this_thread();
@@ -2930,6 +2961,7 @@ mod tests {
             object: Validated::Block {
                 block: Box::new(fulu_block(5, 1)),
                 block_root: Some(Root::repeat_byte(1)),
+                span: Span::none(),
             },
             check: Check::First,
         };

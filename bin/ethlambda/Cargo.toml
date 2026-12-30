@@ -42,6 +42,24 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = "0.3"
 
+# Trace export over OTLP/gRPC (`src/otel.rs`). Without default features: only
+# traces are exported, not the SDK's metrics or logs, and gRPC runs on tonic, so
+# the default HTTP transport's second reqwest version stays out of the graph.
+# TLS matches the workspace's `reqwest`: rustls on ring, trusting the system's
+# roots and the compiled-in Mozilla ones. `internal-logs` is what reports a
+# collector that cannot be reached.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = [
+    "trace",
+    "grpc-tonic",
+    "tls-ring",
+    "tls-roots",
+    "tls-webpki-roots",
+    "internal-logs",
+] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
@@ -72,6 +90,9 @@ tokio = { workspace = true, features = ["test-util", "net", "io-util", "macros",
 # Keygen writes a directory of key files and the benchmark corpus writes a
 # key set, so their tests need a throwaway directory.
 tempfile = "3"
+
+# `testing` for the in-memory exporter the trace layer's tests read back from.
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 
 # Pins the SHA-256 of the built-in mainnet genesis state, so swapping that
 # asset has to be deliberate. Tests only: nothing in the binary hashes it.

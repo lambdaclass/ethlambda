@@ -54,7 +54,7 @@ use ethlambda_types::beacon::containers::gloas::{
 };
 use ethlambda_types::beacon::primitives::{Slot, ValidatorIndex};
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{error, info, instrument, warn};
 
 use crate::beacon_node::BeaconNodeApi;
 use crate::beacon_node::dto::{PtcDutyDto, parse_pubkey};
@@ -106,6 +106,7 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
     /// fetches the data again, and a head that moved in between would give a
     /// different vote from the same member. The dedup refuses it, so a retry is
     /// merely useless, but callers should not rely on it.
+    #[instrument(name = "payload_attest", skip_all, fields(slot = slot))]
     pub async fn attest(
         &self,
         slot: Slot,
@@ -163,6 +164,7 @@ impl<B: BeaconNodeApi> PayloadAttestationService<B> {
 
     /// [`Self::attest`], over `data` already fetched for `slot` with
     /// [`Self::data`] instead of fetching it here.
+    #[instrument(name = "payload_attest", skip_all, fields(slot = slot))]
     pub async fn attest_with(
         &self,
         slot: Slot,

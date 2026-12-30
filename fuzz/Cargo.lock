@@ -2118,6 +2118,7 @@ version = "2.0.1"
 dependencies = [
  "ethlambda-types",
  "spawned-concurrency",
+ "tracing",
 ]
 
 [[package]]
