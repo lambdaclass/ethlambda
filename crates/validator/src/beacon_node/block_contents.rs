@@ -268,6 +268,10 @@ pub struct ProducedBlock {
     /// Which configured node produced it, for a blinded block's publish to go
     /// back to. See [`Producer`].
     pub producer: Producer,
+    /// `Eth-Builder-Url`: the builder whose bid the block commits to, when the
+    /// node got that bid by asking it (gloas only). Sent back with the signed
+    /// block, so the node can hand it to that builder.
+    pub builder_url: Option<String>,
 }
 
 /// Which of the configured beacon nodes produced a block.
@@ -395,6 +399,7 @@ impl ProducedBlock {
                         blobs: contents.blobs,
                     },
                     producer: Producer::default(),
+                    builder_url: None,
                 })
             }
             ForkName::Fulu => {
@@ -408,6 +413,7 @@ impl ProducedBlock {
                         blobs: contents.blobs,
                     },
                     producer: Producer::default(),
+                    builder_url: None,
                 })
             }
             // Gloas needs one more fact than the fork: whether the node
@@ -455,6 +461,7 @@ impl ProducedBlock {
                     fork,
                     contents: Contents::Blinded { block },
                     producer: Producer::default(),
+                    builder_url: None,
                 })
             }
             // Named, as `from_ssz` names its arms, so a new fork forces a
@@ -509,6 +516,7 @@ impl ProducedBlock {
             fork: ForkName::Gloas,
             contents: Contents::Gloas { block, payload },
             producer: Producer::default(),
+            builder_url: None,
         })
     }
 

@@ -5,7 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::{BlindedBeaconBlock, SignedValidatorRegistrationV1};
+use ethlambda_types::beacon::builder::{
+    BlindedBeaconBlock, BuilderPreferencesEntry, SignedValidatorRegistrationV1,
+};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::{
@@ -111,6 +113,9 @@ pub struct MockBeaconNode {
     /// Every proposer preferences batch `submit_proposer_preferences`
     /// received, with the fork it was sent under, in call order.
     pub submitted_preferences: Mutex<Vec<(ForkName, Vec<gloas::SignedProposerPreferences>)>>,
+    /// Every batch `submit_builder_preferences` was called with, refused ones
+    /// included, in call order.
+    pub builder_preferences: Mutex<Vec<Vec<BuilderPreferencesEntry>>>,
     /// Proposal slots whose preference the mock refuses, as a node does one it
     /// holds with other content: a call carrying any of them is an `Err` and
     /// records nothing, like the node's 400 for the whole call.
@@ -213,6 +218,10 @@ pub struct MockBeaconNode {
     pub preparations: Mutex<Vec<ProposerPreparationDto>>,
     /// Every published block body, with the fork named alongside it.
     pub published_blocks: Mutex<Vec<(ForkName, Vec<u8>)>>,
+    /// The builder URL sent with each of [`Self::published_blocks`].
+    pub published_builder_urls: Mutex<Vec<Option<String>>>,
+    /// The builder URL a produced gloas block carries.
+    pub produces_builder_url: Option<String>,
     /// Every `produce_block` request, in call order.
     pub block_requests: Mutex<Vec<BlockRequest>>,
     /// Every `aggregate_attestation` request, as (slot, data root, committee).
@@ -1081,6 +1090,18 @@ impl MockBeaconNode {
         self
     }
 
+    /// Have produced gloas blocks name `url` as the builder their bid was
+    /// requested from.
+    pub fn with_builder_url(mut self, url: &str) -> Self {
+        self.produces_builder_url = Some(url.to_string());
+        self
+    }
+
+    /// The builder URL sent with each published block, in publication order.
+    pub fn published_builder_urls(&self) -> Vec<Option<String>> {
+        self.published_builder_urls.lock().expect("lock").clone()
+    }
+
     /// Every block body published so far, with its fork, in publication order.
     pub fn published_blocks(&self) -> Vec<(ForkName, Vec<u8>)> {
         self.published_blocks.lock().expect("lock").clone()
@@ -1353,6 +1374,7 @@ impl BeaconNodeApi for MockBeaconNode {
                 fork: ForkName::Gloas,
                 contents: Contents::Gloas { block, payload },
                 producer: Default::default(),
+                builder_url: self.produces_builder_url.clone(),
             };
             crate::beacon_node::validate_produced_block(request, &block)?;
             return Ok(block);
@@ -1371,6 +1393,7 @@ impl BeaconNodeApi for MockBeaconNode {
                     block: BlindedBeaconBlock::from(empty_block_for(slot, proposer_index)),
                 },
                 producer: Default::default(),
+                builder_url: None,
             };
             crate::beacon_node::validate_produced_block(request, &block)?;
             return Ok(block);
@@ -1386,14 +1409,24 @@ impl BeaconNodeApi for MockBeaconNode {
                 blobs: Default::default(),
             },
             producer: Default::default(),
+            builder_url: None,
         };
         crate::beacon_node::validate_produced_block(request, &block)?;
         Ok(block)
     }
 
-    async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
+    async fn publish_block(
+        &self,
+        fork: ForkName,
+        body: &[u8],
+        builder_url: Option<&str>,
+    ) -> Result<Published> {
         self.stall("publish_block").await?;
         self.guard("publish_block")?;
+        self.published_builder_urls
+            .lock()
+            .expect("lock")
+            .push(builder_url.map(str::to_string));
         self.published_blocks
             .lock()
             .expect("lock")
@@ -1460,6 +1493,14 @@ impl BeaconNodeApi for MockBeaconNode {
             .expect("lock")
             .extend(registrations.iter().cloned());
         Ok(())
+    }
+
+    async fn submit_builder_preferences(&self, entries: &[BuilderPreferencesEntry]) -> Result<()> {
+        self.builder_preferences
+            .lock()
+            .expect("lock")
+            .push(entries.to_vec());
+        self.guard("submit_builder_preferences")
     }
 
     async fn submit_proposer_preferences(

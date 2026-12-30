@@ -35,7 +35,7 @@
 //!   addresses, shared by every entry for that builder and kept for the batch
 //!   alone. The client keeps no idle connection, so at most
 //!   [`MAX_CONCURRENT_REQUESTS`] connections exist per batch and none
-//!   outlives its request; nothing is cached across requests.
+//!   outlives its request.
 //!   A slow name holds up only its own builder's entries. System DNS lookups
 //!   run on blocking threads, at most [`MAX_CONCURRENT_DNS_LOOKUPS`] at once
 //!   process-wide, each counted until its thread is done, so lookups that
@@ -44,19 +44,28 @@
 //!   [`MAX_ERROR_BODY_BYTES`] and reported on one line of at most
 //!   [`MAX_DIAGNOSTIC_BYTES`] bytes. Neither the auth data nor the URL
 //!   is logged or echoed.
+//!
+//! A builder that accepted an entry is also noted for the entry's slot, so the
+//! node can open its connection shortly before asking it for a bid
+//! (`builder_warmup`).
+//!
+//! The "where" half ([`builder_endpoint`], [`BuilderEgress`]) also guards the
+//! other calls a request's builder URL triggers: bid requests, signed blocks
+//! (`gloas_builder`) and warm-ups. Those go through [`KeptClients`], whose
+//! connections do outlive a request.
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Extension, Router,
     body::Body,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
     routing::post,
@@ -65,12 +74,10 @@ use ethlambda_blockchain::{SyncStatusController, metrics::SyncStatus};
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::{
     builder::{
-        BuilderPreferences, BuilderPreferencesRequest, MAX_BUILDER_ENTRIES, MAX_BUILDER_URL_SIZE,
-        SignedBuilderRequestAuth,
+        BuilderPreferences, BuilderPreferencesEntry, BuilderPreferencesRequest, MAX_BUILDER_ENTRIES,
     },
     fork::ForkName,
     preset,
-    primitives::BlsPubkey,
 };
 use ethlambda_types::ip::is_globally_routable;
 use ethlambda_types::text::one_line;
@@ -78,11 +85,9 @@ use futures_util::{
     future::BoxFuture,
     stream::{self, StreamExt as _},
 };
-use libssz_derive::{SszDecode, SszEncode};
-use libssz_types::SszList;
 use reqwest::Url;
 use serde::{
-    Deserialize, Serialize,
+    Deserialize,
     de::{self, DeserializeSeed, IgnoredAny, SeqAccess, Visitor},
 };
 use tokio::sync::{OnceCell, Semaphore};
@@ -90,6 +95,7 @@ use tracing::debug;
 
 use crate::beacon::{
     ApiError, BodyEncoding, MAX_PUBLISH_BODY_BYTES,
+    builder_warmup::{WarmUps, current_slot},
     pool::{Failure, batch_response},
 };
 
@@ -107,6 +113,19 @@ const BATCH_DEADLINE: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one request to a builder may take, its answer's body included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long [`KeptClients`] uses a builder's client before it resolves and
+/// checks the builder's name again. Long enough to reach from a warm-up
+/// through the slot's bid request to handing the signed block back.
+const KEPT_CLIENT_LIFETIME: Duration = Duration::from_secs(60);
+/// The same for a name that did not resolve or was refused: long enough that
+/// one production's entries for the builder share the answer, short enough
+/// that a passing DNS failure at the warm-up does not cost the slot its bid.
+const FAILED_CLIENT_LIFETIME: Duration = Duration::from_secs(1);
+/// How long a kept client holds an unused connection open.
+const KEPT_CONNECTION_IDLE: Duration = Duration::from_secs(30);
+/// The most builders [`KeptClients`] keeps a client for: four productions'
+/// worth of distinct ones. One past it gets a client used once.
+const MAX_KEPT_CLIENTS: usize = 256;
 /// How long resolving one builder's host name may take, waiting for a lookup
 /// slot included.
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -138,35 +157,6 @@ pub(crate) fn max_builder_preferences() -> usize {
     MAX_BUILDER_ENTRIES
         * (preset::MIN_SEED_LOOKAHEAD as usize + 1)
         * preset::slots_per_epoch() as usize
-}
-
-/// beacon-APIs' `Gloas.BuilderPreferencesEntry`: one proposer's preferences
-/// for one builder.
-///
-/// Not the block-production `BuilderEntry`, which a validator client sends
-/// with `produceBlockV4`. `Debug` leaves out the URL, which may carry a
-/// credential in its path, and the auth data (see
-/// [`BuilderRequestAuth`](ethlambda_types::beacon::builder::BuilderRequestAuth)).
-#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode, Serialize, Deserialize)]
-pub(crate) struct BuilderPreferencesEntry {
-    pub(crate) proposer_pubkey: BlsPubkey,
-    /// The UTF-8 bytes of the URL in SSZ, the string itself in JSON.
-    #[serde(with = "ethlambda_types::beacon::builder::url_text")]
-    pub(crate) url: SszList<u8, MAX_BUILDER_URL_SIZE>,
-    pub(crate) auth: SignedBuilderRequestAuth,
-    #[serde(with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare")]
-    pub(crate) max_execution_payment: u64,
-}
-
-impl std::fmt::Debug for BuilderPreferencesEntry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BuilderPreferencesEntry")
-            .field("proposer_pubkey", &self.proposer_pubkey)
-            .field("url_len", &self.url.len())
-            .field("auth", &self.auth)
-            .field("max_execution_payment", &self.max_execution_payment)
-            .finish()
-    }
 }
 
 /// The permits for [`MAX_CONCURRENT_BATCHES`] submissions, one per
@@ -232,9 +222,9 @@ where
         .map_err(|_| std::io::Error::other("the lookup did not run to its end"))?
 }
 
-/// Where and how this endpoint may connect: whether private addresses are
-/// allowed (`--allow-private-builder-urls`), how host names are resolved, and
-/// the time limits.
+/// Where and how requests to a caller's builder URLs may connect: whether
+/// private addresses are allowed (`--allow-private-builder-urls`), how host
+/// names are resolved, and the time limits.
 ///
 /// Layered by `start_beacon_rpc_server`. A router built without one (a
 /// test's) gets [`BuilderEgress::default`], which refuses private addresses.
@@ -304,6 +294,8 @@ async fn post_builder_preferences(
     Extension(sync_status): Extension<SyncStatusController>,
     Extension(admission): Extension<Admission>,
     egress: Option<Extension<BuilderEgress>>,
+    warm_ups: Option<Extension<WarmUps>>,
+    State(store): State<Store>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -344,6 +336,15 @@ async fn post_builder_preferences(
     }
 
     let failures = forward(&entries, &egress).await;
+    if let Some(Extension(warm_ups)) = warm_ups {
+        let current = current_slot(&store.config());
+        let failed: HashSet<usize> = failures.iter().map(|failure| failure.index).collect();
+        for (index, entry) in entries.iter().enumerate() {
+            if !failed.contains(&index) {
+                warm_ups.note(&entry.url, entry.auth.message.slot, current);
+            }
+        }
+    }
     debug!(
         entries = entries.len(),
         failed = failures.len(),
@@ -587,30 +588,37 @@ enum AuthorityHost {
 
 /// Which builder an entry goes to: what one HTTP client serves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Authority {
+pub(super) struct Authority {
     scheme: String,
     host: AuthorityHost,
     port: u16,
 }
 
-/// Where one entry is submitted, once its URL passed every check.
+/// Where one request goes, once the builder's URL passed every check.
 #[derive(Debug)]
-struct Target {
-    endpoint: Url,
-    authority: Authority,
+pub(super) struct Target {
+    pub(super) endpoint: Url,
+    pub(super) authority: Authority,
 }
 
 /// The `submitBuilderPreferences` URL of `entry`'s builder, or why the entry
 /// cannot be submitted. Neither the URL nor the auth data appear in the
 /// reason.
 fn target_of(entry: &BuilderPreferencesEntry) -> Result<Target, Cow<'static, str>> {
-    if entry.url.is_empty() {
-        return Err("url is empty".into());
-    }
     if entry.auth.message.data.is_empty() {
         return Err("auth.message.data is empty, which no builder accepts".into());
     }
-    let text = std::str::from_utf8(&entry.url).map_err(|_| "url is not UTF-8")?;
+    let pubkey = format!("0x{}", hex::encode(entry.proposer_pubkey.0));
+    builder_endpoint(&entry.url, &["builder_preferences", &pubkey])
+}
+
+/// `url`'s builder API endpoint `/eth/v1/builder/{path}`, or why no request
+/// may go there. The URL does not appear in the reason.
+pub(super) fn builder_endpoint(url: &[u8], path: &[&str]) -> Result<Target, Cow<'static, str>> {
+    if url.is_empty() {
+        return Err("url is empty".into());
+    }
+    let text = std::str::from_utf8(url).map_err(|_| "url is not UTF-8")?;
     let url = Url::parse(text).map_err(|_| "url is not a valid absolute URL")?;
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
@@ -628,13 +636,13 @@ fn target_of(entry: &BuilderPreferencesEntry) -> Result<Target, Cow<'static, str
     };
     let port = url.port_or_known_default().ok_or("url has no port")?;
 
-    let pubkey = format!("0x{}", hex::encode(entry.proposer_pubkey.0));
     let mut endpoint = url.clone();
     endpoint
         .path_segments_mut()
         .map_err(|_| "url cannot carry a path")?
         .pop_if_empty()
-        .extend(["eth", "v1", "builder", "builder_preferences", &pubkey]);
+        .extend(["eth", "v1", "builder"])
+        .extend(path);
     Ok(Target {
         endpoint,
         authority: Authority {
@@ -662,11 +670,11 @@ fn host_of(host: &str) -> AuthorityHost {
 }
 
 /// One batch's HTTP client per builder, each built once, on first use: its
-/// host resolved and checked by [`check_addresses`], then the client pinned
-/// to the addresses that passed ([`client_for`]). Every other entry for the
-/// same builder shares it, rather than building a client of its own. A
-/// failure is kept too, so a builder whose name does not resolve is not
-/// asked about again for every entry.
+/// host resolved and checked by [`check_addresses`], then the client pinned to
+/// the addresses that passed ([`client_for`]). Every other entry for the same
+/// builder shares it, rather than building a client of its own. A failure is
+/// kept too, so a builder whose name does not resolve is not asked about again
+/// for every entry.
 ///
 /// Lives no longer than its batch: at most one entry per distinct builder in
 /// it, and its clients, which keep no idle connection, are dropped with it.
@@ -691,7 +699,67 @@ impl BuilderClients {
         };
         cell.get_or_init(|| async {
             let addresses = check_addresses(egress, authority).await?;
-            client_for(egress, authority, &addresses)
+            client_for(egress, authority, &addresses, 0)
+        })
+        .await
+        .clone()
+    }
+}
+
+/// The HTTP clients bid requests, warm-ups and signed blocks share, one per
+/// builder, each keeping one idle connection: the connection a warm-up opened
+/// before the slot carries the bid request, and then the signed block.
+///
+/// Built and pinned as [`BuilderClients`]' are, so a kept client still
+/// connects to checked addresses alone. It is dropped, and the name resolved
+/// and checked again, after [`KEPT_CLIENT_LIFETIME`].
+#[derive(Clone, Default)]
+pub(crate) struct KeptClients(Arc<Mutex<HashMap<Authority, KeptClient>>>);
+
+struct KeptClient {
+    since: Instant,
+    client: Arc<OnceCell<ClientOf>>,
+}
+
+impl KeptClient {
+    fn is_fresh(&self) -> bool {
+        let lifetime = match self.client.get() {
+            Some(Err(_)) => FAILED_CLIENT_LIFETIME,
+            Some(Ok(_)) | None => KEPT_CLIENT_LIFETIME,
+        };
+        self.since.elapsed() < lifetime
+    }
+}
+
+impl std::fmt::Debug for KeptClients {
+    /// Names no builder: a URL's host may be private to its proposer.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptClients").finish_non_exhaustive()
+    }
+}
+
+impl KeptClients {
+    /// `authority`'s client, built if none is held. Callers for one builder
+    /// wait on a single lookup; one that gives up leaves it to the next.
+    pub(super) async fn of(&self, egress: &BuilderEgress, authority: &Authority) -> ClientOf {
+        let cell = {
+            let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            kept.retain(|_, client| client.is_fresh());
+            if kept.len() >= MAX_KEPT_CLIENTS && !kept.contains_key(authority) {
+                Arc::default()
+            } else {
+                kept.entry(authority.clone())
+                    .or_insert_with(|| KeptClient {
+                        since: Instant::now(),
+                        client: Arc::default(),
+                    })
+                    .client
+                    .clone()
+            }
+        };
+        cell.get_or_init(|| async {
+            let addresses = check_addresses(egress, authority).await?;
+            client_for(egress, authority, &addresses, 1)
         })
         .await
         .clone()
@@ -763,16 +831,16 @@ static BUILDER_TLS: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
     config
 });
 
-/// An HTTP client for one batch's requests to `authority`, pinned to
-/// `addresses`, the ones [`check_addresses`] passed for its host.
+/// An HTTP client for requests to `authority`, pinned to `addresses`, the ones
+/// [`check_addresses`] passed for its host.
 ///
-/// Keeps no idle connection (`pool_max_idle_per_host(0)`), so each request's
-/// connection closes once its answer is read rather than lingering in a
-/// pool; the client itself is dropped with its batch ([`BuilderClients`]).
+/// Keeps at most `idle` connections open once their answers are read, each for
+/// [`KEPT_CONNECTION_IDLE`]. A batch's client keeps none ([`BuilderClients`]).
 fn client_for(
     egress: &BuilderEgress,
     authority: &Authority,
     addresses: &[SocketAddr],
+    idle: usize,
 ) -> Result<reqwest::Client, Cow<'static, str>> {
     let builder = reqwest::Client::builder()
         // rustls, not whatever backend reqwest's unified features pick
@@ -780,7 +848,8 @@ fn client_for(
         .use_preconfigured_tls(BUILDER_TLS.clone())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .pool_max_idle_per_host(0)
+        .pool_max_idle_per_host(idle)
+        .pool_idle_timeout(KEPT_CONNECTION_IDLE)
         .connect_timeout(egress.connect_timeout)
         .timeout(egress.request_timeout);
     let builder = match &authority.host {
@@ -823,17 +892,22 @@ async fn submit(
     if status == reqwest::StatusCode::ACCEPTED {
         return Ok(());
     }
+    Err(refusal(response).await)
+}
+
+/// What a builder's answer other than success says, with its status.
+pub(super) async fn refusal(response: reqwest::Response) -> Cow<'static, str> {
+    let status = response.status().as_u16();
     let detail = diagnostic(response).await;
-    let message = if detail.is_empty() {
-        format!("the builder answered {}", status.as_u16())
+    if detail.is_empty() {
+        format!("the builder answered {status}").into()
     } else {
-        format!("the builder answered {}: {detail}", status.as_u16())
-    };
-    Err(message.into())
+        format!("the builder answered {status}: {detail}").into()
+    }
 }
 
 /// A failed request's reason, without the URL `reqwest` would print.
-fn transport_failure(err: &reqwest::Error) -> Cow<'static, str> {
+pub(super) fn transport_failure(err: &reqwest::Error) -> Cow<'static, str> {
     if err.is_timeout() {
         "the builder did not answer in time".into()
     } else if err.is_connect() {
@@ -872,10 +946,11 @@ mod tests {
         body::Bytes,
         http::{Request, StatusCode, Uri, header},
     };
-    use ethlambda_types::beacon::builder::BuilderRequestAuth;
-    use ethlambda_types::beacon::primitives::BlsSignature;
+    use ethlambda_types::beacon::builder::{BuilderRequestAuth, SignedBuilderRequestAuth};
+    use ethlambda_types::beacon::primitives::{BlsPubkey, BlsSignature};
     use http_body_util::BodyExt as _;
     use libssz::SszEncode as _;
+    use libssz_types::SszList;
     use tower::ServiceExt as _;
 
     use super::*;
@@ -1419,6 +1494,59 @@ mod tests {
         assert!(lookups.values().all(|&count| count == 1), "{lookups:?}");
     }
 
+    /// A kept client is reused without another lookup, and a failed lookup is
+    /// not held for as long: the next caller after it asks again.
+    #[tokio::test]
+    async fn a_kept_client_is_reused_and_a_failed_lookup_soon_forgotten() {
+        let lookups = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let counted = lookups.clone();
+        let resolver: Resolver = Arc::new(move |host: String, port: u16| {
+            *counted.lock().unwrap().entry(host.clone()).or_default() += 1;
+            Box::pin(async move {
+                if host == "unknown.test" {
+                    return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "unknown"));
+                }
+                Ok(vec![SocketAddr::new(loopback(), port)])
+            })
+        });
+        let policy = BuilderEgress {
+            resolver,
+            ..BuilderEgress::new(true)
+        };
+        let authority = |host: &str| Authority {
+            scheme: "http".to_owned(),
+            host: host_of(host),
+            port: 18_550,
+        };
+        let clients = KeptClients::default();
+        let age = |host: &str, by: Duration| {
+            let mut kept = clients.0.lock().unwrap();
+            kept.get_mut(&authority(host)).unwrap().since -= by;
+        };
+        for _ in 0..3 {
+            assert!(clients.of(&policy, &authority("a.test")).await.is_ok());
+            assert!(
+                clients
+                    .of(&policy, &authority("unknown.test"))
+                    .await
+                    .is_err()
+            );
+        }
+        let count = |host: &str| lookups.lock().unwrap()[host];
+        assert_eq!((count("a.test"), count("unknown.test")), (1, 1));
+
+        age("a.test", FAILED_CLIENT_LIFETIME);
+        age("unknown.test", FAILED_CLIENT_LIFETIME);
+        let _ = clients.of(&policy, &authority("a.test")).await;
+        let _ = clients.of(&policy, &authority("unknown.test")).await;
+        assert_eq!((count("a.test"), count("unknown.test")), (1, 2));
+
+        // Past its lifetime the name is resolved, and checked, again.
+        age("a.test", KEPT_CLIENT_LIFETIME);
+        let _ = clients.of(&policy, &authority("a.test")).await;
+        assert_eq!(count("a.test"), 2);
+    }
+
     /// The connection a submission opens is closed once its answer is read,
     /// not kept idle in a pool until the batch ends: here the batch goes on
     /// for its whole deadline (another builder never resolves), and the first
@@ -1636,6 +1764,40 @@ mod tests {
 
     /// Without the policy layered, private addresses are refused: the safe
     /// default for a router built any other way.
+    /// The builders that accepted are noted for their entry's slot, so their
+    /// connections are opened ahead of it. One that refused is not.
+    #[tokio::test]
+    async fn only_the_builders_that_accepted_are_contacted_ahead_of_the_slot() {
+        let accepting = FakeBuilder::accepting().await;
+        let refusing =
+            FakeBuilder::start(StatusCode::BAD_REQUEST, "", Vec::new(), Duration::ZERO).await;
+        let store = store();
+        let slot = current_slot(&store.config()) + 2;
+        let entries = [&accepting, &refusing].map(|builder| {
+            let mut entry = entry(&builder.url(), b"x");
+            entry.auth.message.slot = slot;
+            entry
+        });
+        let warm_ups = WarmUps::default();
+        let app = routes()
+            .with_state(store)
+            .layer(Extension(SyncStatusController::default()))
+            .layer(Extension(egress(true, Vec::new())))
+            .layer(Extension(warm_ups.clone()));
+        let request = post_json(
+            serde_json::to_vec(&entries).unwrap(),
+            Some("gloas"),
+            "application/json",
+        );
+
+        let (status, _) = respond(app, request).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let noted = warm_ups.take(slot);
+        let ports: Vec<u16> = noted.keys().map(|authority| authority.port).collect();
+        assert_eq!(ports, [accepting.address.port()]);
+    }
+
     #[tokio::test]
     async fn a_router_without_a_policy_refuses_private_builders() {
         let builder = FakeBuilder::accepting().await;
@@ -1985,6 +2147,7 @@ mod tests {
     async fn a_saturated_node_answers_503_without_reading_the_body() {
         let app = Router::new()
             .route(PATH, post(post_builder_preferences))
+            .with_state(store())
             .layer(Extension(Admission(Arc::new(Semaphore::new(0)))))
             .layer(Extension(SyncStatusController::default()));
         let answer = tokio::time::timeout(Duration::from_secs(5), respond(app, endless_request()))
@@ -2006,6 +2169,7 @@ mod tests {
         };
         let app = Router::new()
             .route(PATH, post(post_builder_preferences))
+            .with_state(store())
             .layer(Extension(Admission(permits.clone())))
             .layer(Extension(SyncStatusController::default()))
             .layer(Extension(policy));

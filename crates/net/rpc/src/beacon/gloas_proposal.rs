@@ -16,13 +16,13 @@
 //! with `include_payload=false`.
 //!
 //! The node always builds a local payload when it has an execution client, and
-//! may instead build on a bid it saw over p2p (`bid_selection` decides, from the
-//! request's `BuilderConfig`). A bid-won block comes back bare: the builder
+//! may instead build on a builder's bid: one it saw over p2p, or one it asked
+//! for, beside the local build, from the `builders` of the request's
+//! `BuilderConfig` (`gloas_builder`). `bid_selection` decides, from the terms
+//! that config gives each bid. A bid-won block comes back bare: the builder
 //! reveals the payload, so nothing is cached here and this node never signs or
-//! publishes an envelope for it. The `builders` entries of the config (bid
-//! requests to a builder's URL, each with the proposer's signed
-//! `BuilderRequestAuth`) are decoded and left alone: this node does not yet ask
-//! builders for bids over HTTP (`docs/spec_deviations.md`).
+//! publishes an envelope for it. `Eth-Builder-Url` then names the builder a
+//! requested bid came from.
 //!
 //! A self-built payload's fee recipient and gas target come from the signed
 //! proposer preferences for the slot when this node holds them.
@@ -49,7 +49,7 @@
 //! Entries are shared rather than copied when read.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ops::Deref,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -80,6 +80,7 @@ use ethlambda_state_transition::beacon::{
     bls,
     builder_market::SharedBuilderMarket,
     execution_block_hash::compute_execution_block_hash,
+    fork_choice::get_slot_component_duration_ms,
     fork_choice::{gloas_verify_data_column_sidecar, gloas_verify_data_column_sidecar_kzg_proofs},
     gloas_block_production::{
         GloasBidBlockInputs, GloasBlockInputs, GloasPayloadInputs, GloasProduced,
@@ -88,14 +89,18 @@ use ethlambda_state_transition::beacon::{
         parse_gloas_execution_requests,
     },
     gossip::execution_payload_bid::is_gas_limit_target_compatible,
-    helpers::{accessors::get_domain, misc::compute_signing_root},
+    helpers::{
+        accessors::{ActiveBalanceCacheExt as _, get_domain},
+        gloas::builder_payment_quorum_threshold_for,
+        misc::compute_signing_root,
+    },
     payload_attestation_pool::SharedPayloadAttestationPool,
     stf::{
         ExecutionEngine,
         block::{BlockProcessingOptions, RandaoVerification},
         gloas::{
-            apply_parent_execution_payload, verify_execution_payload_envelope,
-            verify_execution_payload_envelope_signature,
+            apply_parent_execution_payload, verify_execution_payload_bid_signature,
+            verify_execution_payload_envelope, verify_execution_payload_envelope_signature,
         },
     },
     sync_committee_pool::SharedSyncCommitteePool,
@@ -110,7 +115,7 @@ use ethlambda_types::{
             altair::SyncAggregate,
             deneb::Blob,
             gloas::{
-                BeaconBlock, ExecutionPayloadEnvelope, ExecutionRequests,
+                BeaconBlock, BuilderIndex, ExecutionPayloadEnvelope, ExecutionRequests,
                 SignedExecutionPayloadBid, SignedExecutionPayloadEnvelope,
                 SignedProposerPreferences,
             },
@@ -127,15 +132,21 @@ use ethlambda_types::{
 use libssz::SszEncode as _;
 use libssz_derive::{SszDecode, SszEncode};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::beacon::publication::{import_status, proposer_equivocates};
 use crate::beacon::{
     ApiError, BodyEncoding,
     admission::RpcAdmission,
-    bid_selection::{LocalCandidate, PayloadChoice, bid_total_gwei, choose_payload, wei_u128},
-    builder_config::{BuilderConfig, decode_builder_config, usable_entries},
+    bid_selection::{
+        BidCandidate, BidTerms, LocalCandidate, PayloadChoice, choose_payload, wei_u128,
+    },
+    builder_client::unix_millis,
+    builder_config::{BuilderConfig, BuilderEntry, decode_builder_config, usable_entries},
+    builder_flow::breaker::{self, Trip},
     emit_accepted,
+    gloas_builder::{BidQuery, GloasBuilders, RequestedBid},
     graffiti::{self, OwnVersion},
     proposal::{
         Blobs, CellKzgProofs, PAYLOAD_BUILD_WINDOW, decimal, operation_candidates, prepared_build,
@@ -144,6 +155,7 @@ use crate::beacon::{
     ptc::require_gloas_or_absent,
     validator::head,
 };
+use crate::metrics::{inc_bid_rejection, inc_builder_fallback, inc_payload_source};
 use crate::shared::content::{Encoding, with_consensus_version};
 // The node's custody set as the Beacon API's handles carry it, renamed so it
 // cannot be confused with the engine's bitfield of the same name.
@@ -445,7 +457,11 @@ async fn post_produce_block(
     Extension(cache): Extension<PayloadCache>,
     Extension(own_version): Extension<OwnVersion>,
     Extension(sync_status): Extension<SyncStatusController>,
-    ahead: Option<Extension<PreparedPayloads>>,
+    // Paired because axum takes at most 16 extractors.
+    (ahead, builders): (
+        Option<Extension<PreparedPayloads>>,
+        Option<Extension<GloasBuilders>>,
+    ),
     admission: Option<Extension<RpcAdmission>>,
     headers: HeaderMap,
     body: Bytes,
@@ -494,10 +510,6 @@ async fn post_produce_block(
         Ok(config) => config,
         Err(err) => return err.into_response(),
     };
-    let builders = usable_entries(&builder_config, slot);
-    if builders > 0 {
-        debug!(%slot, builders, "Not consulting the builder entries of the block production request");
-    }
     // Before the head is read, as `produceBlockV3` does.
     if sync_status.get() == SyncStatus::Syncing {
         return ApiError::ServiceUnavailable("the node is syncing").into_response();
@@ -526,7 +538,8 @@ async fn post_produce_block(
         &RpcAdmission::of(admission),
         engine.as_ref(),
         &market,
-        &builder_config,
+        &builders.map(|Extension(b)| b).unwrap_or_default(),
+        builder_config,
         &ptc_pool,
         &sync_pool,
         &fee_recipients,
@@ -544,6 +557,7 @@ async fn post_produce_block(
         body,
         included,
         payload_value,
+        builder_url,
     } = match produced {
         Ok(answer) => answer,
         Err(err) => return err.into_response(),
@@ -560,6 +574,9 @@ async fn post_produce_block(
     );
     if let Ok(value) = HeaderValue::from_str(&payload_value) {
         response_headers.insert("eth-execution-payload-value", value);
+    }
+    if let Some(url) = builder_url {
+        response_headers.insert("eth-builder-url", url);
     }
     // Not computed: nothing here reads it, and the bid comparison compares
     // execution payload values only.
@@ -585,6 +602,8 @@ struct Answer {
     body: Vec<u8>,
     included: bool,
     payload_value: String,
+    /// `Eth-Builder-Url`: where the bid the block is built on was requested.
+    builder_url: Option<HeaderValue>,
 }
 
 /// The answer for `production`, encoded as `plan` says. A self-built
@@ -602,6 +621,7 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
                 body,
                 included: false,
                 payload_value,
+                builder_url: bid.builder_url,
             })
         }
         Production::Local(Produced {
@@ -663,14 +683,16 @@ fn answer(production: Production, plan: AnswerPlan) -> Result<Answer, ApiError> 
                 body,
                 included,
                 payload_value,
+                builder_url: None,
             })
         }
     }
 }
 
-/// A bid's total payment in Wei, the unit `Eth-Execution-Payload-Value` is in.
-fn bid_payload_value(bid: &SignedExecutionPayloadBid) -> String {
-    (u128::from(bid_total_gwei(&bid.message)) * 1_000_000_000).to_string()
+/// What a bid counts as paying in Wei, the unit `Eth-Execution-Payload-Value`
+/// is in.
+fn bid_payload_value(bid: &BidCandidate) -> String {
+    (u128::from(bid.total_gwei()) * 1_000_000_000).to_string()
 }
 
 /// `produceBlockV4`'s JSON body, its fields in the order the `json!` value it
@@ -719,7 +741,7 @@ enum Production {
     /// so there is no envelope and nothing to cache.
     Bid {
         block: BeaconBlock,
-        bid: SignedExecutionPayloadBid,
+        bid: BidCandidate,
     },
 }
 
@@ -773,19 +795,20 @@ struct Prepared {
 /// the registry reads and large bodies the other gates admit, nor behind a
 /// flood of duty or `liveness` requests filling the duty gate: preparing the
 /// proposal (the head state advanced to the slot), and then, once the
-/// execution client's payload and the market's bids are in, everything else
-/// in one task: the pools' candidates copied out under their locks and
-/// aggregated after, the block assembled (packing checks every operation's
-/// signature, and the state transition computes the state root), and the
-/// answer encoded. No permit is held across the engine's build or the bids'
-/// wait.
+/// execution client's payload and the requested bids are in, everything else
+/// in one task: the bids checked (a signature each) and the payload chosen,
+/// the pools' candidates copied out under their locks and aggregated after,
+/// the block assembled (packing checks every operation's signature, and the
+/// state transition computes the state root), and the answer encoded. No
+/// permit is held across the engine's build or the bids' wait.
 #[allow(clippy::too_many_arguments)]
 async fn produce(
     store: &Store,
     admission: &RpcAdmission,
     engine: Option<&EngineClient>,
     market: &SharedBuilderMarket,
-    builder_config: &BuilderConfig,
+    builders: &GloasBuilders,
+    builder_config: BuilderConfig,
     ptc_pool: &SharedPayloadAttestationPool,
     sync_pool: &SharedSyncCommitteePool,
     fee_recipients: &FeeRecipients,
@@ -813,16 +836,25 @@ async fn produce(
         prepared.preferences.as_ref(),
     );
 
-    // The local build first: bids keep arriving while the engine works, and
-    // are read once it is done. The execution client's version is asked
-    // alongside the build rather than before it, so a healthy execution client
-    // costs the block nothing for its version and a silent one costs it at most
-    // the version's own timeout.
-    let (local, el_version) = tokio::join!(
+    let health = BuilderHealth::of(builders, &prepared);
+    let asks_builders = asks_builders(&health, &builder_config, market, fee_recipient, &prepared);
+    // Cancelled once the local payload is known to be the one built on whatever
+    // the builders bid.
+    let bids_are_moot = CancellationToken::new();
+
+    // The local build first: p2p bids keep arriving while the engine works, and
+    // are read once it is done. The builders are asked alongside it, so they
+    // delay the block only by what they take beyond the build, never by more
+    // than their timeouts, and not at all once the execution client asks for its
+    // own payload to be used (`should_override_builder`). The execution client's
+    // version is asked alongside the build rather than before it, so a healthy
+    // execution client costs the block nothing for its version and a silent one
+    // costs it at most the version's own timeout.
+    let (local, el_version, requested) = tokio::join!(
         async {
             match engine {
-                Some(engine) => Some(
-                    build_local(
+                Some(engine) => {
+                    let local = build_local(
                         store,
                         engine,
                         fee_recipient,
@@ -831,8 +863,14 @@ async fn produce(
                         ahead,
                         slot,
                     )
-                    .await,
-                ),
+                    .await;
+                    if let Ok(local) = &local
+                        && local.built.should_override_builder
+                    {
+                        bids_are_moot.cancel();
+                    }
+                    Some(local)
+                }
                 None => None,
             }
         },
@@ -842,6 +880,19 @@ async fn produce(
                 None => None,
             }
         },
+        async {
+            if !asks_builders {
+                return Vec::new();
+            }
+            let config = store.config();
+            tokio::select! {
+                bids = requested_bids(builders, &config, &builder_config, &prepared) => bids,
+                () = bids_are_moot.cancelled() => {
+                    debug!(%slot, "The execution client overrides the builders; not waiting for bids");
+                    Vec::new()
+                }
+            }
+        },
     );
     let graffiti = graffiti::with_client_versions(graffiti, el_version.as_ref(), own_version);
     let (local, local_error) = match local {
@@ -849,27 +900,32 @@ async fn produce(
         Some(Err(err)) => (None, Some(err)),
         None => (None, None),
     };
-    let bids = candidate_bids(market, fee_recipient, &prepared);
     let candidate = local.as_ref().map(|local| LocalCandidate {
         value_wei: wei_u128(&local.built.block_value),
         should_override_builder: local.built.should_override_builder,
     });
-    let choice = choose_payload(
-        candidate.as_ref(),
-        &bids,
-        builder_config.min_bid,
-        builder_config.builder_boost_factor,
-    );
 
-    let store = store.clone();
+    let (store, market) = (store.clone(), market.clone());
     let (ptc_pool, sync_pool) = (ptc_pool.clone(), sync_pool.clone());
     admission
         .proposal_jobs
         .run_blocking(move || {
+            let config = store.config();
+            let bids = candidate_bids(
+                &config,
+                &market,
+                fee_recipient,
+                &prepared,
+                &builder_config,
+                requested,
+                &health,
+                candidate.is_some(),
+            );
+            let choice = choose_payload(candidate.as_ref(), bids);
             let candidates =
                 gather_candidates(&store, &ptc_pool, &sync_pool, slot, prepared.head_root);
             let production = assemble_production(
-                &store.config(),
+                &config,
                 &prepared,
                 choice,
                 local,
@@ -879,6 +935,13 @@ async fn produce(
                 graffiti,
                 slot,
             )?;
+            if asks_builders {
+                inc_payload_source(match &production {
+                    Production::Local(_) => "local",
+                    Production::Bid { bid, .. } if bid.builder_url.is_some() => "builder",
+                    Production::Bid { .. } => "p2p_bid",
+                });
+            }
             answer(production, plan)
         })
         .await?
@@ -941,8 +1004,8 @@ fn assemble_production(
     // for a bid block that a failed bid may yet hand back to the local one.
     let mut candidates = Some(candidates);
     if let Some(PayloadChoice::Bid(bid)) = choice {
-        let builder_index = bid.message.builder_index;
-        let value_gwei = bid_total_gwei(&bid.message);
+        let builder_index = bid.signed.message.builder_index;
+        let value_gwei = bid.total_gwei();
         let for_bid = if local.is_some() {
             candidates.clone()
         } else {
@@ -956,7 +1019,7 @@ fn assemble_production(
                 assemble_on_bid(
                     config,
                     prepared,
-                    bid.clone(),
+                    bid.signed.clone(),
                     for_bid,
                     randao_reveal,
                     graffiti,
@@ -970,6 +1033,7 @@ fn assemble_production(
                     %slot,
                     builder_index,
                     value_gwei,
+                    requested = bid.builder_url.is_some(),
                     "Produced gloas block on a builder bid"
                 );
                 return Ok(Production::Bid { block, bid });
@@ -1022,51 +1086,291 @@ fn assemble_production(
     }))
 }
 
-/// The pooled bids this node could build on at the prepared slot: on the same
-/// parent payload the local build extends, with its `prev_randao`, paying the
-/// proposer's fee recipient, at a gas limit compatible with the proposer's
-/// target, and packable into a block on the advanced state. Value descending.
-///
-/// gloas `validator.md` requires the fee recipient and the gas limit of every
-/// external builder's bid, however the bid was obtained (consensus-specs
-/// #5916). Both are the proposer's signed preferences' when this node holds
-/// them, else the ones the self-build uses: `prepare_beacon_proposer`'s or
-/// `--fallback-fee-recipient`'s recipient, and the parent bid's gas limit as
-/// the target. The recipient is `fee_recipient`, [`gloas_fee_recipient`]'s
-/// answer read once for the whole production, so it is the one the local
-/// build was asked to pay. With none of those recipients known there is no
-/// recipient to hold a bid to (the zero address the self-build falls back to
-/// is not the proposer's), so no bid is taken. Nor is one while this node does
-/// not know the gas limit of the payload the bids extend, which theirs steps
-/// from ([`parent_payload_gas_limit`]).
-///
-/// Bids on the head's parent (a proposer reorg) are not considered.
-fn candidate_bids(
+/// What the chain says of how far external builders can be trusted with the
+/// prepared slot, from the head state alone.
+struct BuilderHealth {
+    /// Why the circuit breaker is tripped, if it is: no external bid is trusted.
+    trip: Option<Trip>,
+    /// The builders that withheld a payload since the start of the previous
+    /// epoch on this chain. None of their bids is trusted until that epoch
+    /// has passed, one to two epochs after the offence.
+    withholders: HashSet<BuilderIndex>,
+}
+
+impl BuilderHealth {
+    fn of(builders: &GloasBuilders, prepared: &Prepared) -> Self {
+        let BeaconState::Gloas(state) = &prepared.state else {
+            // Production refused every other fork's slot.
+            return Self {
+                trip: None,
+                withholders: HashSet::new(),
+            };
+        };
+        let quorum = prepared
+            .active_balances
+            .total_active_balance(&prepared.state)
+            .and_then(builder_payment_quorum_threshold_for);
+        let withheld = match quorum {
+            Ok(quorum) => breaker::withheld_payloads(state, quorum),
+            Err(err) => {
+                warn!(slot = %state.slot, %err, "No builder payment quorum; counting no payload as withheld");
+                Vec::new()
+            }
+        };
+        let on_full_parent =
+            prepared.inputs.head_block_hash == state.latest_execution_payload_bid.block_hash;
+        // Neither syncing nor on an optimistic head: production refused both.
+        let trip = breaker::check_gloas(state, &builders.fallback, &withheld, on_full_parent).err();
+        Self {
+            trip,
+            withholders: withheld.into_iter().map(|w| w.builder).collect(),
+        }
+    }
+
+    fn trusts(&self, bid: &BidCandidate) -> bool {
+        self.trip.is_none() && !self.withholders.contains(&bid.signed.message.builder_index)
+    }
+}
+
+/// Whether to ask the request's builders for bids: it names one that can be
+/// asked, a bid could be taken at all ([`BidRules::of`]), and the circuit
+/// breaker is quiet.
+fn asks_builders(
+    health: &BuilderHealth,
+    builder_config: &BuilderConfig,
     market: &SharedBuilderMarket,
-    (fee_recipient, source): (ExecutionAddress, FeeRecipientSource),
+    fee_recipient: (ExecutionAddress, FeeRecipientSource),
     prepared: &Prepared,
-) -> Vec<SignedExecutionPayloadBid> {
+) -> bool {
     let slot = prepared.state.slot();
-    let Some(parent_gas_limit) = parent_payload_gas_limit(market, prepared) else {
-        debug!(%slot, "The parent payload's gas limit is unknown; taking no bid");
+    if usable_entries(builder_config, slot).next().is_none()
+        || BidRules::of(market, fee_recipient, prepared).is_none()
+    {
+        return false;
+    }
+    if let Some(trip) = health.trip {
+        inc_builder_fallback(trip.label());
+        info!(
+            %slot,
+            reason = trip.label(),
+            "The circuit breaker keeps the builders out; asking none for a bid"
+        );
+        return false;
+    }
+    true
+}
+
+/// What the request's builders bid for a block on the prepared parent.
+async fn requested_bids(
+    builders: &GloasBuilders,
+    config: &Config,
+    builder_config: &BuilderConfig,
+    prepared: &Prepared,
+) -> Vec<RequestedBid> {
+    let Ok(proposer) = prepared.state.validator(prepared.proposer) else {
         return Vec::new();
     };
-    if source == FeeRecipientSource::Unknown {
-        debug!(%slot, "The proposer's fee recipient is unknown; taking no bid");
-        return Vec::new();
+    let slot = prepared.state.slot();
+    let cutoff_ms = config
+        .genesis_time_ms()
+        .saturating_add(slot.saturating_mul(config.slot_duration_ms))
+        .saturating_add(get_slot_component_duration_ms(builders.cutoff_bps, config));
+    let left = Duration::from_millis(cutoff_ms.saturating_sub(unix_millis() as u64));
+    let query = BidQuery {
+        slot,
+        parent_hash: prepared.inputs.head_block_hash,
+        parent_root: prepared.head_root,
+        proposer: proposer.pubkey,
+        cutoff: tokio::time::Instant::now() + left,
+    };
+    builders.request_bids(builder_config, &query).await
+}
+
+/// What every external builder's bid must satisfy at the prepared slot, however
+/// it was obtained: on the same parent payload the local build extends, with
+/// its `prev_randao`, paying the proposer's fee recipient, at a gas limit
+/// compatible with the proposer's target, and packable into a block on the
+/// advanced state.
+///
+/// gloas `validator.md` requires the fee recipient and the gas limit
+/// (consensus-specs #5916). Both are the proposer's signed preferences' when
+/// this node holds them, else the ones the self-build uses:
+/// `prepare_beacon_proposer`'s or `--fallback-fee-recipient`'s recipient, and
+/// the parent bid's gas limit as the target. The recipient is
+/// [`gloas_fee_recipient`]'s answer read once for the whole production, so it
+/// is the one the local build was asked to pay.
+///
+/// Bids on the head's parent (a proposer reorg) are not considered.
+struct BidRules {
+    fee_recipient: ExecutionAddress,
+    parent_gas_limit: u64,
+}
+
+impl BidRules {
+    /// `None` when no bid can be taken: with no recipient known there is none
+    /// to hold a bid to (the zero address the self-build falls back to is not
+    /// the proposer's), and a bid's gas limit steps from the parent payload's,
+    /// which this node may not know ([`parent_payload_gas_limit`]).
+    fn of(
+        market: &SharedBuilderMarket,
+        (fee_recipient, source): (ExecutionAddress, FeeRecipientSource),
+        prepared: &Prepared,
+    ) -> Option<Self> {
+        let slot = prepared.state.slot();
+        let Some(parent_gas_limit) = parent_payload_gas_limit(market, prepared) else {
+            debug!(%slot, "The parent payload's gas limit is unknown; taking no bid");
+            return None;
+        };
+        if source == FeeRecipientSource::Unknown {
+            debug!(%slot, "The proposer's fee recipient is unknown; taking no bid");
+            return None;
+        }
+        Some(Self {
+            fee_recipient,
+            parent_gas_limit,
+        })
     }
-    let target_gas_limit = prepared.inputs.target_gas_limit;
-    market
+
+    /// Everything but the signature, or the rule broken, as a metric label.
+    fn check(
+        &self,
+        config: &Config,
+        prepared: &Prepared,
+        signed: &SignedExecutionPayloadBid,
+    ) -> Result<(), &'static str> {
+        let bid = &signed.message;
+        let max_blobs = config.max_blobs_per_block(compute_epoch_at_slot(prepared.state.slot()));
+        if bid.parent_block_hash != prepared.inputs.head_block_hash {
+            return Err("parent_hash");
+        }
+        if bid.prev_randao != prepared.inputs.prev_randao {
+            return Err("prev_randao");
+        }
+        if bid.fee_recipient != self.fee_recipient {
+            return Err("fee_recipient");
+        }
+        if !is_gas_limit_target_compatible(
+            self.parent_gas_limit,
+            bid.gas_limit,
+            prepared.inputs.target_gas_limit,
+        ) {
+            return Err("gas_limit");
+        }
+        if bid.blob_kzg_commitments.len() as u64 > max_blobs {
+            return Err("too_many_blobs");
+        }
+        if !bid_is_includable(&prepared.state, signed, &prepared.parent_requests) {
+            return Err("not_includable");
+        }
+        Ok(())
+    }
+}
+
+/// Whether the bid `entry` requested may be built on: [`BidRules::check`], a
+/// builder the entry accepts, and the builder's signature, which gossip has
+/// already checked on a pooled bid and nothing has on this one.
+fn check_requested_bid(
+    rules: &BidRules,
+    config: &Config,
+    prepared: &Prepared,
+    entry: &BuilderEntry,
+    signed: &SignedExecutionPayloadBid,
+) -> Result<(), &'static str> {
+    rules.check(config, prepared, signed)?;
+    let BeaconState::Gloas(state) = &prepared.state else {
+        return Err("not_includable");
+    };
+    let signer = state
+        .builders
+        .get(signed.message.builder_index as usize)
+        .ok_or("not_includable")?;
+    if !entry.builder_pubkeys.is_empty() && !entry.builder_pubkeys.contains(&signer.pubkey) {
+        return Err("builder_pubkey");
+    }
+    match verify_execution_payload_bid_signature(&prepared.state, signed) {
+        Ok(true) => Ok(()),
+        _ => Err("signature"),
+    }
+}
+
+/// The bids this node could build on: the ones the request's builders answered
+/// with, each under its entry's terms, then the pooled ones, under the config's
+/// own. Blocking: a signature is verified for every requested bid that breaks
+/// no other rule.
+///
+/// The bids [`BuilderHealth`] does not trust are left out, unless the slot
+/// would otherwise go without a block: with no local build and no trusted bid,
+/// a block whose payload may be withheld beats none.
+#[allow(clippy::too_many_arguments)]
+fn candidate_bids(
+    config: &Config,
+    market: &SharedBuilderMarket,
+    fee_recipient: (ExecutionAddress, FeeRecipientSource),
+    prepared: &Prepared,
+    builder_config: &BuilderConfig,
+    requested: Vec<RequestedBid>,
+    health: &BuilderHealth,
+    has_local: bool,
+) -> Vec<BidCandidate> {
+    let Some(rules) = BidRules::of(market, fee_recipient, prepared) else {
+        return Vec::new();
+    };
+    let slot = prepared.state.slot();
+    let mut candidates = Vec::new();
+    for RequestedBid {
+        entry: index,
+        signed,
+        url,
+    } in requested
+    {
+        let Some(entry) = builder_config.builders.get(index) else {
+            continue;
+        };
+        if let Err(reason) = check_requested_bid(&rules, config, prepared, entry, &signed) {
+            inc_bid_rejection(reason);
+            warn!(%slot, entry = index, reason, "Refusing a builder's bid");
+            continue;
+        }
+        candidates.push(BidCandidate {
+            signed,
+            terms: BidTerms {
+                max_execution_payment: entry.max_execution_payment,
+                min_bid: entry.min_bid,
+                builder_boost_factor: entry.builder_boost_factor,
+            },
+            builder_url: Some(url),
+        });
+    }
+    let pooled = market
         .bids_for(slot, prepared.head_root, prepared.inputs.head_block_hash)
         .into_iter()
-        .filter(|signed| {
-            let bid = &signed.message;
-            bid.prev_randao == prepared.inputs.prev_randao
-                && bid.fee_recipient == fee_recipient
-                && is_gas_limit_target_compatible(parent_gas_limit, bid.gas_limit, target_gas_limit)
-                && bid_is_includable(&prepared.state, signed, &prepared.parent_requests)
-        })
-        .collect()
+        .filter(|signed| rules.check(config, prepared, signed).is_ok())
+        .map(|signed| BidCandidate {
+            signed,
+            // Gossip takes no bid with an execution payment, so the cap, which
+            // the config has none of for p2p bids, never applies.
+            terms: BidTerms {
+                max_execution_payment: u64::MAX,
+                min_bid: builder_config.min_bid,
+                builder_boost_factor: builder_config.builder_boost_factor,
+            },
+            builder_url: None,
+        });
+    candidates.extend(pooled);
+    let (trusted, untrusted): (Vec<_>, Vec<_>) =
+        candidates.into_iter().partition(|bid| health.trusts(bid));
+    if untrusted.is_empty() {
+        return trusted;
+    }
+    let last_resort = trusted.is_empty() && !has_local;
+    info!(
+        %slot,
+        bids = untrusted.len(),
+        last_resort,
+        reason = health.trip.map_or("withheld_payload", Trip::label),
+        "Bids from builders not trusted with this slot"
+    );
+    if last_resort { untrusted } else { trusted }
 }
 
 /// The gas limit of the execution payload the prepared build extends, the one

@@ -8,21 +8,28 @@
 //! header. Across the epoch's worth of slots before the proposal, a slot `i`
 //! was empty iff `block_roots[i] == block_roots[i - 1]`, since
 //! `process_slots` carries the previous root forward over an empty slot.
+//!
+//! From gloas a builder that fails leaves no empty slot: the block lands and
+//! its payload never does. So there ([`check_gloas`]) the same thresholds count
+//! withheld payloads, and slots without a block, which are a proposer's failure
+//! and not a builder's, are not counted. See [`withheld_payloads`] for which
+//! payloads those are.
 
 use ethlambda_state_transition::beacon::helpers::accessors::get_block_root_at_slot;
-use ethlambda_types::beacon::containers::BeaconState;
-use ethlambda_types::beacon::preset::slots_per_epoch;
-use ethlambda_types::beacon::primitives::Slot;
+use ethlambda_types::beacon::containers::{BeaconState, gloas};
+use ethlambda_types::beacon::preset::{slots_per_epoch, slots_per_historical_root};
+use ethlambda_types::beacon::primitives::{Epoch, Gwei, Slot};
 use ethlambda_types::beacon::signing::compute_epoch_at_slot;
 
 /// How unhealthy the chain may look before block production skips the
 /// builder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FallbackThresholds {
-    /// The most consecutive empty slots allowed right before the proposal.
+    /// The most consecutive empty slots allowed right before the proposal; on
+    /// gloas, the most payloads withheld in a row.
     pub skips: u64,
     /// The most empty slots allowed in the epoch's worth of slots before the
-    /// proposal.
+    /// proposal; on gloas, the most withheld payloads.
     pub skips_per_epoch: u64,
     /// The most epochs the proposal may be past the finalized checkpoint.
     pub epochs_since_finalization: u64,
@@ -52,6 +59,8 @@ pub(crate) enum Trip {
     NoFinality,
     ConsecutiveSkips,
     SkipsPerEpoch,
+    ConsecutiveWithheld,
+    WithheldPerEpoch,
 }
 
 impl Trip {
@@ -63,11 +72,13 @@ impl Trip {
             Self::NoFinality => "no_finality",
             Self::ConsecutiveSkips => "consecutive_skips",
             Self::SkipsPerEpoch => "skips_per_epoch",
+            Self::ConsecutiveWithheld => "consecutive_withheld",
+            Self::WithheldPerEpoch => "withheld_per_epoch",
         }
     }
 }
 
-/// Whether the builder may be used for a block at `state`'s slot.
+/// Whether the builder may be used for a block at `state`'s slot, before gloas.
 ///
 /// `state` is the head state advanced to the proposal slot. `optimistic` and
 /// `syncing` are the node's own view, which the state cannot know.
@@ -84,11 +95,7 @@ pub(crate) fn check(
         return Err(Trip::OptimisticHead);
     }
     let slot = state.slot();
-    let since_finalization =
-        compute_epoch_at_slot(slot).saturating_sub(state.finalized_checkpoint().epoch);
-    if since_finalization > thresholds.epochs_since_finalization {
-        return Err(Trip::NoFinality);
-    }
+    check_finality(slot, state.finalized_checkpoint().epoch, thresholds)?;
     // Every slot between the head block and the proposal was empty, so the
     // run is the distance between them: Lighthouse's `head_skips`.
     let head_slot = state.latest_block_header().slot;
@@ -100,6 +107,100 @@ pub(crate) fn check(
     let in_window = (window_start..slot).filter(|&i| is_empty(state, i)).count() as u64;
     if in_window > thresholds.skips_per_epoch {
         return Err(Trip::SkipsPerEpoch);
+    }
+    Ok(())
+}
+
+fn check_finality(
+    slot: Slot,
+    finalized: Epoch,
+    thresholds: &FallbackThresholds,
+) -> Result<(), Trip> {
+    if compute_epoch_at_slot(slot).saturating_sub(finalized) > thresholds.epochs_since_finalization
+    {
+        return Err(Trip::NoFinality);
+    }
+    Ok(())
+}
+
+/// A payload its builder owed the chain and did not deliver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Withheld {
+    pub(crate) slot: Slot,
+    pub(crate) builder: gloas::BuilderIndex,
+}
+
+/// The payloads withheld on `state`'s chain since the start of the previous
+/// epoch, in slot order. `quorum` is the builder payment quorum
+/// (`builder_payment_quorum_threshold_for`).
+///
+/// Read off `builder_pending_payments`: a bid's payment stays there until its
+/// payload lands, which clears it, or its epoch is settled. One still there at
+/// the quorum is a builder the chain charges for a block whose payload never
+/// came. That leaves out what is no builder's fault or not known to be: a
+/// self-build (no payment), a block too few attested to, whose builder may
+/// rightly hold back, and a block whose proposer was slashed (its payment is
+/// deleted). It also leaves out a bid that pays only off chain, which the state
+/// does not record.
+///
+/// The head block is never here, whether or not its payload arrived: votes for
+/// it are only counted by the blocks after it. So a builder is held to account
+/// one block late.
+///
+/// A payload revealed in time but skipped by the next proposer reads the same
+/// as one withheld.
+pub(crate) fn withheld_payloads(state: &gloas::BeaconState, quorum: Gwei) -> Vec<Withheld> {
+    // The first half of the list is the previous epoch's slots, the second
+    // the current one's.
+    let first_slot_plus_epoch = state.slot - state.slot % slots_per_epoch();
+    state
+        .builder_pending_payments
+        .iter()
+        .enumerate()
+        .filter(|(_, payment)| payment.withdrawal.amount > 0 && payment.weight >= quorum)
+        .filter_map(|(index, payment)| {
+            Some(Withheld {
+                slot: (first_slot_plus_epoch + index as u64).checked_sub(slots_per_epoch())?,
+                builder: payment.withdrawal.builder_index,
+            })
+        })
+        .collect()
+}
+
+/// Whether external builders may be trusted with a gloas block at `state`'s
+/// slot: [`check`] with withheld payloads in place of empty slots.
+///
+/// `state` is the head state advanced to the proposal slot, `withheld` its
+/// [`withheld_payloads`], and `on_full_parent` whether the block extends the
+/// head's payload, which the state does not show yet and which ends a run.
+/// Blocks without a payload that are not in `withheld` neither extend a run nor
+/// end it.
+pub(crate) fn check_gloas(
+    state: &gloas::BeaconState,
+    thresholds: &FallbackThresholds,
+    withheld: &[Withheld],
+    on_full_parent: bool,
+) -> Result<(), Trip> {
+    let slot = state.slot;
+    check_finality(slot, state.finalized_checkpoint.epoch, thresholds)?;
+    let revealed = |slot: &Slot| {
+        let index = (slot % slots_per_historical_root() as u64) as usize;
+        state.execution_payload_availability.get(index) == Some(true)
+    };
+    let consecutive = match withheld.first() {
+        Some(first) if !on_full_parent => {
+            let run_start = (first.slot..slot).rev().find(revealed).unwrap_or(0);
+            withheld.iter().filter(|w| w.slot >= run_start).count() as u64
+        }
+        _ => 0,
+    };
+    if consecutive > thresholds.skips {
+        return Err(Trip::ConsecutiveWithheld);
+    }
+    let window_start = slot.saturating_sub(slots_per_epoch());
+    let in_window = withheld.iter().filter(|w| w.slot >= window_start).count() as u64;
+    if in_window > thresholds.skips_per_epoch {
+        return Err(Trip::WithheldPerEpoch);
     }
     Ok(())
 }
@@ -258,6 +359,107 @@ mod tests {
     fn an_empty_run_that_does_not_end_right_before_the_proposal_is_not_consecutive() {
         // Five empty slots, but slot 99 had a block.
         assert_eq!(check_at(&state_at(100, &[90, 91, 92, 93, 94], 2)), Ok(()));
+    }
+
+    const QUORUM: Gwei = 1_000;
+
+    /// A gloas state at slot 100 (epoch 3), finalized at epoch 2, where every
+    /// payload landed except those of `withheld`, whose payments reached
+    /// `weight`. Slot 64 is the first whose payments the state still holds.
+    fn gloas_at_100(withheld: &[Slot], weight: Gwei) -> gloas::BeaconState {
+        let BeaconState::Gloas(mut state) = with_signing_validators_at(ForkName::Gloas, 8) else {
+            unreachable!("built as gloas")
+        };
+        state.slot = 100;
+        state.finalized_checkpoint.epoch = 2;
+        for slot in 0..99u64 {
+            let landed = !withheld.contains(&slot);
+            state
+                .execution_payload_availability
+                .set(slot as usize, landed)
+                .unwrap();
+        }
+        for &slot in withheld {
+            let payment = &mut state.builder_pending_payments[(slot - 64) as usize];
+            payment.weight = weight;
+            payment.withdrawal.amount = 1;
+            payment.withdrawal.builder_index = slot % 2;
+        }
+        state
+    }
+
+    fn check_withheld(state: &gloas::BeaconState, on_full_parent: bool) -> Result<(), Trip> {
+        let withheld = withheld_payloads(state, QUORUM);
+        check_gloas(
+            state,
+            &FallbackThresholds::DEFAULT,
+            &withheld,
+            on_full_parent,
+        )
+    }
+
+    #[test]
+    fn a_withheld_payload_is_one_whose_builder_the_chain_charges() {
+        let state = gloas_at_100(&[70, 97], QUORUM);
+        let withheld = [(70, 0), (97, 1)].map(|(slot, builder)| Withheld { slot, builder });
+        assert_eq!(withheld_payloads(&state, QUORUM), withheld);
+        assert_eq!(
+            withheld_payloads(&gloas_at_100(&[70, 97], QUORUM - 1), QUORUM),
+            []
+        );
+        // Epoch 0 has no epoch before it for the first half to stand for.
+        let mut early = gloas_at_100(&[70, 97], QUORUM);
+        early.slot = 40 - 32;
+        assert_eq!(withheld_payloads(&early, QUORUM).len(), 1);
+    }
+
+    #[test]
+    fn four_payloads_withheld_in_a_row_trip_and_a_revealed_one_ends_the_run() {
+        let trip = Err(Trip::ConsecutiveWithheld);
+        assert_eq!(
+            check_withheld(&gloas_at_100(&[96, 97, 98], QUORUM), false),
+            Ok(())
+        );
+        let four = gloas_at_100(&[95, 96, 97, 98], QUORUM);
+        assert_eq!(check_withheld(&four, false), trip);
+        // The block extends the head's payload, so the run is over.
+        assert_eq!(check_withheld(&four, true), Ok(()));
+        // Slot 96's payload landed.
+        assert_eq!(
+            check_withheld(&gloas_at_100(&[93, 94, 95, 97, 98], QUORUM), false),
+            Ok(())
+        );
+        // Slot 96 had no payload and nobody to blame: the run goes on over it.
+        let mut gap = gloas_at_100(&[94, 95, 97, 98], QUORUM);
+        gap.execution_payload_availability.set(96, false).unwrap();
+        assert_eq!(check_withheld(&gap, false), trip);
+    }
+
+    #[test]
+    fn nine_payloads_withheld_in_an_epoch_trip_and_older_ones_do_not_count() {
+        let nine = [70, 72, 74, 76, 78, 80, 82, 84, 86];
+        let state = gloas_at_100(&nine, QUORUM);
+        assert_eq!(check_withheld(&state, true), Err(Trip::WithheldPerEpoch));
+        // Slot 66 is more than an epoch back.
+        let eight_recent = [66, 72, 74, 76, 78, 80, 82, 84, 86];
+        assert_eq!(
+            check_withheld(&gloas_at_100(&eight_recent, QUORUM), true),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn slots_without_a_block_do_not_trip_gloas_and_lost_finality_does() {
+        let mut state = gloas_at_100(&[], QUORUM);
+        for slot in 60..100 {
+            state
+                .execution_payload_availability
+                .set(slot, false)
+                .unwrap();
+        }
+        assert_eq!(check_withheld(&state, false), Ok(()));
+        state.slot = 200;
+        assert_eq!(check_withheld(&state, false), Err(Trip::NoFinality));
     }
 
     #[test]

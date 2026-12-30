@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use ethlambda_types::beacon::builder::SignedValidatorRegistrationV1;
+use ethlambda_types::beacon::builder::{BuilderPreferencesEntry, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::SingleAttestation;
@@ -1385,15 +1385,22 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
     /// answer is logged, a refusal at `warn!`, since a proposal is rare and a
     /// node refusing one is worth seeing. Only when no node accepted is this
     /// an error.
-    async fn publish_block(&self, fork: ForkName, body: &[u8]) -> Result<Published> {
+    async fn publish_block(
+        &self,
+        fork: ForkName,
+        body: &[u8],
+        builder_url: Option<&str>,
+    ) -> Result<Published> {
         let what = "publish_block";
         if !self.broadcast.blocks {
             return self
-                .try_each(what, |node| node.publish_block(fork, body))
+                .try_each(what, |node| node.publish_block(fork, body, builder_url))
                 .await;
         }
         let answers = self
-            .broadcast_to_all(what, Sent::Nothing, |node| node.publish_block(fork, body))
+            .broadcast_to_all(what, Sent::Nothing, |node| {
+                node.publish_block(fork, body, builder_url)
+            })
             .await;
         let accepted = answers.iter().any(|(_, answer)| answer.is_ok());
         for (position, answer) in &answers {
@@ -1595,6 +1602,18 @@ impl<B: BeaconNodeApi> BeaconNodeApi for FallbackBeaconNode<B> {
             }
             other => other,
         }
+    }
+
+    /// To every node, for the reason the trait gives. Quiet: the caller reports
+    /// it once.
+    async fn submit_builder_preferences(&self, entries: &[BuilderPreferencesEntry]) -> Result<()> {
+        self.try_all_quiet(
+            "submit_builder_preferences",
+            "some builder of this proposal was not told its preferences",
+            |node| node.submit_builder_preferences(entries),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Fails over like any query: the envelope the node cached is only on the
@@ -2388,12 +2407,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_node_a_publish_fails_over_to_gets_the_builder_url_too() {
+        let fallback =
+            FallbackBeaconNode::new(vec![MockBeaconNode::failing("down"), MockBeaconNode::new()]);
+        let url = "https://builder.example.com";
+
+        fallback
+            .publish_block(ForkName::Gloas, b"body", Some(url))
+            .await
+            .expect("the second node accepts it");
+        assert_eq!(
+            fallback.nodes[1].published_builder_urls(),
+            vec![Some(url.to_string())]
+        );
+    }
+
+    #[tokio::test]
     async fn a_block_is_published_to_the_first_node_that_accepts_it() {
         let fallback =
             FallbackBeaconNode::new(vec![MockBeaconNode::failing("down"), MockBeaconNode::new()]);
 
         let outcome = fallback
-            .publish_block(ForkName::Electra, b"body")
+            .publish_block(ForkName::Electra, b"body", None)
             .await
             .expect("the second node accepts it");
         assert_eq!(outcome, Published::Imported);
@@ -2418,7 +2453,7 @@ mod tests {
         ]);
 
         let outcome = fallback
-            .publish_block(ForkName::Electra, b"body")
+            .publish_block(ForkName::Electra, b"body", None)
             .await
             .expect("202 is not an error");
         assert_eq!(outcome, Published::BroadcastNotImported);
@@ -2892,7 +2927,7 @@ mod tests {
             .expect("a block");
         assert_eq!(block.producer, Producer::at(1));
         fallback
-            .publish_block(ForkName::Electra, b"body")
+            .publish_block(ForkName::Electra, b"body", None)
             .await
             .expect("published");
         fallback
@@ -3501,11 +3536,13 @@ mod tests {
         });
 
         let deadline = TIMEOUT / 4;
-        let outcome =
-            tokio::time::timeout(deadline, fallback.publish_block(ForkName::Electra, b"body"))
-                .await
-                .expect("answered before a deadline shorter than the hang")
-                .expect("two nodes took it");
+        let outcome = tokio::time::timeout(
+            deadline,
+            fallback.publish_block(ForkName::Electra, b"body", None),
+        )
+        .await
+        .expect("answered before a deadline shorter than the hang")
+        .expect("two nodes took it");
         assert_eq!(outcome, Published::Imported);
         assert!(!fallback.health().tiers().contains(&(1, Tier::Failing)));
         for position in [0, 2] {
@@ -3519,7 +3556,7 @@ mod tests {
 
         let started = tokio::time::Instant::now();
         fallback
-            .publish_block(ForkName::Electra, b"next")
+            .publish_block(ForkName::Electra, b"next", None)
             .await
             .expect("two nodes took it");
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -3567,7 +3604,7 @@ mod tests {
         ])
         .with_broadcast(blocks);
         let outcome = fallback
-            .publish_block(ForkName::Electra, b"body")
+            .publish_block(ForkName::Electra, b"body", None)
             .await
             .expect("one node took it");
         assert_eq!(outcome, Published::BroadcastNotImported);
@@ -3578,7 +3615,7 @@ mod tests {
         ])
         .with_broadcast(blocks);
         let err = down
-            .publish_block(ForkName::Electra, b"body")
+            .publish_block(ForkName::Electra, b"body", None)
             .await
             .expect_err("no node took it");
         assert!(matches!(err, Error::AllBeaconNodesFailed(_)), "got {err:?}");

@@ -109,11 +109,12 @@
 //! offence. Slashing protection refuses it, so a retry is merely useless rather
 //! than dangerous, but the caller should not be relying on that.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use ethlambda_types::beacon::builder::{
-    BuilderEntry, BuilderRequestAuth, SignedBuilderRequestAuth,
+    BuilderEntry, BuilderPreferencesEntry, BuilderRequestAuth, SignedBuilderRequestAuth,
 };
 use ethlambda_types::beacon::constants::BUILDER_INDEX_SELF_BUILD;
 use ethlambda_types::beacon::fork::ForkName;
@@ -192,6 +193,8 @@ struct SignedBlock {
     /// signed into its body (gloas only).
     payload: Option<GloasPayload>,
     builder_index: Option<u64>,
+    /// See [`ProducedBlock::builder_url`](crate::beacon_node::block_contents::ProducedBlock::builder_url).
+    builder_url: Option<String>,
     body: Vec<u8>,
 }
 
@@ -311,6 +314,15 @@ struct BidTerms {
     builders: Vec<ResolvedBuilderEntry>,
 }
 
+/// The builders told about an upcoming proposal; see
+/// [`ProposalService::submit_builder_preferences`].
+struct ToldBuilders {
+    pubkey: BlsPubkey,
+    builders: Vec<ResolvedBuilderEntry>,
+    /// Every one of them took it, or has yet to answer.
+    settled: bool,
+}
+
 pub struct ProposalService<B> {
     beacon_node: Arc<B>,
     context: Arc<SigningContext>,
@@ -349,6 +361,8 @@ pub struct ProposalService<B> {
     /// Where each proposal's outcome is counted, and its block's later check.
     /// `None` counts and checks nothing.
     performance: Option<Arc<Performance>>,
+    /// The builder preferences sent for the slots still ahead.
+    told_builders: Mutex<BTreeMap<Slot, ToldBuilders>>,
 }
 
 impl<B: BeaconNodeApi + 'static> ProposalService<B> {
@@ -369,6 +383,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             preferences: None,
             tasks: TaskTracker::new(),
             performance: None,
+            told_builders: Mutex::default(),
         }
     }
 
@@ -447,7 +462,8 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
     }
 
     /// `builders`, each with `pubkey`'s signed authorization for `slot`, in
-    /// order, ready for `produceBlockV4`'s body.
+    /// order, ready for `produceBlockV4`'s body, or for the preferences sent
+    /// ahead of it.
     ///
     /// One signature per distinct `data`, since entries that share it share
     /// the message: on a remote signer each is a round trip. All of them at
@@ -516,7 +532,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
                         builder = position,
                         %err,
                         "Builder request authorization not signed; that builder is left out of \
-                         the block request"
+                         the request"
                     );
                     continue;
                 }
@@ -533,6 +549,116 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             }
         }
         signed
+    }
+
+    /// Tell the builders of each gloas proposal in `duties`, all of them after
+    /// `current`, the execution payment its proposer counts
+    /// (`submitBuilderPreferences`, which builder-specs has a proposer send
+    /// each of its builders for every slot in the proposer lookahead).
+    ///
+    /// Once per proposal and configuration: again when the slot's proposer or
+    /// its builders change, and once more in the slot before the proposal when
+    /// some builder did not take it. A failure costs no bid by itself: a builder
+    /// without preferences may still bid.
+    pub async fn submit_builder_preferences(
+        &self,
+        current: Slot,
+        duties: Vec<ProposerDutyDto>,
+        store: &RwLock<ValidatorStore>,
+    ) {
+        {
+            let mut told = self.told_builders();
+            *told = told.split_off(&(current + 1));
+        }
+        let sends = duties.iter().filter_map(|duty| {
+            let slot = duty.slot;
+            let pubkey = parse_pubkey(&duty.pubkey).ok()?;
+            let fork = self
+                .context
+                .config()
+                .fork_at_epoch(compute_epoch_at_slot(slot));
+            let builders = self.bid_terms(fork, &pubkey).builders;
+            self.owes_builders(current, slot, pubkey, &builders)
+                .then(|| self.tell_builders(slot, pubkey, builders, store))
+        });
+        futures_util::future::join_all(sends).await;
+    }
+
+    fn told_builders(&self) -> std::sync::MutexGuard<'_, BTreeMap<Slot, ToldBuilders>> {
+        self.told_builders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `slot`'s builders are still to be told, recording them as told
+    /// if so: a later poll finds them so while this send is under way.
+    fn owes_builders(
+        &self,
+        current: Slot,
+        slot: Slot,
+        pubkey: BlsPubkey,
+        builders: &[ResolvedBuilderEntry],
+    ) -> bool {
+        let mut told = self.told_builders();
+        let done = told.get(&slot).is_some_and(|told| {
+            told.pubkey == pubkey
+                && told.builders == builders
+                && (told.settled || slot > current + 1)
+        });
+        if done || builders.is_empty() {
+            return false;
+        }
+        let entry = ToldBuilders {
+            pubkey,
+            builders: builders.to_vec(),
+            settled: true,
+        };
+        told.insert(slot, entry);
+        true
+    }
+
+    async fn tell_builders(
+        &self,
+        slot: Slot,
+        pubkey: BlsPubkey,
+        builders: Vec<ResolvedBuilderEntry>,
+        store: &RwLock<ValidatorStore>,
+    ) {
+        let entries: Vec<BuilderPreferencesEntry> = self
+            .signed_builders(store, &pubkey, slot, &builders)
+            .await
+            .into_iter()
+            .map(|entry| BuilderPreferencesEntry {
+                proposer_pubkey: pubkey,
+                url: entry.url,
+                auth: entry.auth,
+                max_execution_payment: entry.max_execution_payment,
+            })
+            .collect();
+        // `signed_builders` has warned of the ones it left out.
+        let mut settled = entries.len() == builders.len();
+        if !entries.is_empty() {
+            match self.beacon_node.submit_builder_preferences(&entries).await {
+                Ok(()) => debug!(%slot, builders = entries.len(), "Builder preferences submitted"),
+                Err(err) => {
+                    settled = false;
+                    warn!(
+                        %slot,
+                        pubkey = %encode_hex(&pubkey.0),
+                        %err,
+                        "Not every builder took this proposal's preferences; they are still \
+                         asked for a bid at the slot"
+                    );
+                }
+            }
+        }
+        if !settled
+            && let Some(told) = self.told_builders().get_mut(&slot)
+            && told.pubkey == pubkey
+            && told.builders == builders
+        {
+            told.settled = false;
+        }
     }
 
     /// Give the service the proposer preferences this client published, so
@@ -936,6 +1062,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         let payload = produced.take_gloas_payload();
         let builder_index = produced.builder_index();
         let producer = produced.producer;
+        let builder_url = produced.builder_url.take();
         Ok(SignedBlock {
             pubkey,
             fork,
@@ -944,6 +1071,7 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             producer,
             payload,
             builder_index,
+            builder_url,
             body: produced.into_signed_ssz(signature),
         })
     }
@@ -979,10 +1107,11 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
             producer,
             payload,
             builder_index,
+            builder_url,
             body,
             ..
         } = signed;
-        let publish = self.publish(fork, &body, slot, validator);
+        let publish = self.publish(fork, &body, builder_url.as_deref(), slot, validator);
         let published = before(deadline, slot, publish).await.inspect_err(|err| {
             // Cut while the request was in flight: the node may still import
             // the block, so it is checked like one that is out. A refusal is
@@ -1230,10 +1359,14 @@ impl<B: BeaconNodeApi + 'static> ProposalService<B> {
         &self,
         fork: ForkName,
         body: &[u8],
+        builder_url: Option<&str>,
         slot: Slot,
         validator: u64,
     ) -> Result<Published> {
-        let published = self.beacon_node.publish_block(fork, body).await?;
+        let published = self
+            .beacon_node
+            .publish_block(fork, body, builder_url)
+            .await?;
         match published {
             Published::Imported => {
                 info!(%slot, validator, bytes = body.len(), "Block published");
@@ -1918,6 +2051,7 @@ mod tests {
                 block: BlindedBeaconBlock::from(empty_block_for(slot(), 7)),
             },
             producer: Default::default(),
+            builder_url: None,
         };
         assert!(!ProposalService::<MockBeaconNode>::compares_fee_recipient(
             &blinded
@@ -2917,6 +3051,29 @@ mod gloas_tests {
         assert!(node.envelope_requests().is_empty());
     }
 
+    /// The builder a node names with a block goes back with it, so whichever
+    /// node publishes the block can hand it over. A block that names none is
+    /// published without one.
+    #[tokio::test]
+    async fn the_builder_a_block_names_is_sent_back_with_it() {
+        let url = "https://builder.example.com";
+        for (node, expected) in [
+            (
+                MockBeaconNode::new().with_builder_url(url),
+                Some(url.to_string()),
+            ),
+            (MockBeaconNode::new(), None),
+        ] {
+            let (store, pubkey) = store();
+            let node = Arc::new(node.with_gloas_block(slot(), 7, 3, false));
+            service(node.clone())
+                .propose(slot(), &duty(&pubkey), &store)
+                .await
+                .expect("proposes");
+            assert_eq!(node.published_builder_urls(), vec![expected]);
+        }
+    }
+
     /// An envelope for another block must never be signed. The block is out
     /// already, so the proposal still reports it, but nothing is revealed.
     #[tokio::test]
@@ -3205,6 +3362,65 @@ mod gloas_tests {
             request.builders[0].auth.signature, request.builders[2].auth.signature,
             "one message, one signature"
         );
+    }
+
+    /// Builders are told once per proposal and configuration, and again in the
+    /// slot before the proposal when some did not take it.
+    #[tokio::test]
+    async fn builders_are_told_the_preferences_of_an_upcoming_proposal() {
+        let (store, pubkey) = store();
+        let payment = |payment: &str| {
+            serde_json::json!({ "builders": [
+                { "url": "https://builder.example.com/", "max_execution_payment": payment },
+            ]})
+        };
+        let paying = |amount: &str| {
+            let settings = with_defaults(BuilderDefaults::default());
+            configure(&settings, &pubkey, payment(amount));
+            settings
+        };
+        let duties = || vec![duty(&pubkey)];
+
+        let node = Arc::new(MockBeaconNode::new());
+        let service = service_with(node.clone(), paying("250"));
+        let told = || node.builder_preferences.lock().unwrap().len();
+        for current in [slot() - 3, slot() - 2, slot() - 1] {
+            service
+                .submit_builder_preferences(current, duties(), &store)
+                .await;
+        }
+        assert_eq!(told(), 1);
+        let entry = node.builder_preferences.lock().unwrap()[0][0].clone();
+        assert_eq!(entry.proposer_pubkey, pubkey);
+        assert_eq!(entry.url.as_ref(), b"https://builder.example.com/");
+        assert_eq!(entry.auth.message.slot, slot());
+        assert_eq!(entry.max_execution_payment, 250);
+
+        configure(&service.settings, &pubkey, payment("300"));
+        service
+            .submit_builder_preferences(slot() - 1, duties(), &store)
+            .await;
+        assert_eq!(told(), 2);
+
+        // A builder that did not take it: once more, in the slot before.
+        let node =
+            Arc::new(MockBeaconNode::new().failing_call("submit_builder_preferences", "refused"));
+        let service = service_with(node.clone(), paying("250"));
+        let told = || node.builder_preferences.lock().unwrap().len();
+        let counts = [(slot() - 3, 1), (slot() - 2, 1), (slot() - 1, 2)];
+        for (current, count) in counts {
+            service
+                .submit_builder_preferences(current, duties(), &store)
+                .await;
+            assert_eq!(told(), count, "at slot {current}");
+        }
+
+        // No builders, nothing to tell.
+        let node = Arc::new(MockBeaconNode::new());
+        self_build_only(node.clone())
+            .submit_builder_preferences(slot() - 1, duties(), &store)
+            .await;
+        assert!(node.builder_preferences.lock().unwrap().is_empty());
     }
 
     /// `--self-build-only` overrides a key's own configuration: no builder is
