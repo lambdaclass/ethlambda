@@ -531,7 +531,10 @@ where
         })
         .await?;
     settings.set_gas_limit_schedule(spec.gas_limit_schedule.clone());
-    pq_keys.check_network(spec.deposit_chain_id)?;
+    // With `--network` the keystores were compared with it at load.
+    if config.network.is_none() {
+        pq_keys.check_network(spec.deposit_chain_id)?;
+    }
     // After the preset is adopted and before any duty runs, so every proposal
     // duty this client discovers is measured. From the answers above alone:
     // measuring asks the beacon node nothing.

@@ -1100,16 +1100,17 @@ pub struct SignedBeaconBlock {
 
 /// The PQ beacon state: heze's without the sync committees (EIP-8390) and the
 /// PQ registrations (EIP-8530), with the attesting sets and the core entry
-/// budget (EIP-8558). 42 fields over 50 positions, in the specification's
-/// order: heze's reshaped, then the attesting sets at 48 and the core entry
+/// budget (EIP-8558). 42 fields over 51 positions, in the specification's
+/// order: heze's reshaped, then the attesting sets at 48, the core entry
 /// budget at 49 and the pending validator deposits at 50 (EIP-8394).
 ///
 /// Positions 8, 9 and 10 (`eth1_data`, `eth1_data_votes`,
 /// `eth1_deposit_index`), 22 and 23 (`current_sync_committee`,
-/// `next_sync_committee`), 28 (`deposit_requests_start_index`), 46 and 47
+/// `next_sync_committee`), 28 (`deposit_requests_start_index`), 34
+/// (`pending_deposits`), 46 and 47
 /// (`validator_pq_registrations`, `builder_pq_registrations`) are inactive:
 /// the specification's
-/// `active_fields(width=51, gaps=(8, 9, 10, 22, 23, 28, 46, 47))`. Every
+/// `active_fields(width=51, gaps=(8, 9, 10, 22, 23, 28, 34, 46, 47))`. Every
 /// other field sits where heze has it.
 ///
 /// `validators` and `builders` hold each XMSS key in its 48-byte request form

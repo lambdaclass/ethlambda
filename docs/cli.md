@@ -1009,7 +1009,8 @@ public key, the VRF root, the network and the role under the password's
 checksum. A keystore with any of `chain_id`, `role` and `vrf_root` is held to it
 in full, and one for another network or role is refused: at load when
 `--network` names the network, else once the beacon node has served its
-`DEPOSIT_CHAIN_ID`, before anything signs. Keystores of the two earlier drafts,
+`DEPOSIT_CHAIN_ID`, before anything signs (a node that does not serve it needs
+`--network`). Keystores of the two earlier drafts,
 which eth2-val-tools and the first devnets write, have none of the three fields.
 They still load, each with a warning; their checksum covers the ciphertext and
 at most the public key, so their network is only their path's word and another

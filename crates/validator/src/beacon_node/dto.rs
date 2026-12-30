@@ -930,11 +930,10 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
         duration_ms.or_else(|| seconds.map(|s| s * 1_000)),
         "SLOT_DURATION_MS (or SECONDS_PER_SLOT)",
     )?;
-    // Compared with the network an ERC-8519 keystore records. Every node serves
-    // it; one that did not would have leanXMSS keys refused, never signed with.
-    if let Some(chain_id) = spec_u64(value, "DEPOSIT_CHAIN_ID")? {
-        config.deposit_chain_id = chain_id;
-    }
+    // Compared with the network an ERC-8519 keystore records. A node that does
+    // not serve it leaves 0, no network's: the preset's own default would pass a
+    // mainnet key on whatever network the node is on.
+    config.deposit_chain_id = spec_u64(value, "DEPOSIT_CHAIN_ID")?.unwrap_or(0);
     if slot_duration_ms == 0 {
         return Err(Error::Decode(
             "config/spec: the slot duration is 0".to_string(),
@@ -1619,6 +1618,18 @@ mod tests {
         assert_eq!(config.fork_epoch(ForkName::Electra), 364_032);
         // Untouched by the response, so still the mainnet default.
         assert_eq!(config.min_genesis_time, Config::mainnet().min_genesis_time);
+    }
+
+    /// A keystore's network is compared with this one, so an absent key must
+    /// not read as mainnet's.
+    #[test]
+    fn an_unserved_deposit_chain_id_is_no_networks() {
+        let mut response = complete_spec(&[("DEPOSIT_CHAIN_ID", "3151908")]);
+        let config = config_from_spec_response(&response).expect("builds");
+        assert_eq!(config.deposit_chain_id, 3_151_908);
+        response.as_object_mut().unwrap().remove("DEPOSIT_CHAIN_ID");
+        let config = config_from_spec_response(&response).expect("builds");
+        assert_eq!(config.deposit_chain_id, 0);
     }
 
     /// The key the specification actually ships now. Reading only the old one
