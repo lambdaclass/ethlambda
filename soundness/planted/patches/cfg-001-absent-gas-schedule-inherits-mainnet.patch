@@ -1,0 +1,15 @@
+# Planted bug: a config file that does not name GAS_LIMIT_SCHEDULE gets mainnet's entries
+# Invariant: CFG-001
+# Expect: beacon::config::tests::an_absent_gloas_schedule_is_unscheduled_not_mainnets
+diff --git a/crates/common/types/src/beacon/config.rs b/crates/common/types/src/beacon/config.rs
+index 7d5fa7b3e..10b001b8c 100644
+--- a/crates/common/types/src/beacon/config.rs
++++ b/crates/common/types/src/beacon/config.rs
+@@ -975,7 +975,6 @@ pub struct Config {
+     /// is at its own gloas epoch, and [`GasLimitSchedule::check`] refuses an
+     /// entry before gloas, so a network with gloas later or unscheduled that
+     /// inherited it would fail to start.
+-    #[serde(default)]
+     pub gas_limit_schedule: GasLimitSchedule,
+ }
+ 

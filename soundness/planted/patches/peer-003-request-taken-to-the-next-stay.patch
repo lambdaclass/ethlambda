@@ -2,16 +2,14 @@
 # Invariant: PEER-003
 # Expect: swarm_adapter::tests::a_request_for_a_stay_that_ended_does_not_reach_the_next
 diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
-index acb0dd27..2d416329 100644
+index b051ce4e..c07e9eba 100644
 --- a/crates/net/p2p/src/swarm_adapter.rs
 +++ b/crates/net/p2p/src/swarm_adapter.rs
-@@ -599,9 +599,7 @@ impl LiveConnections {
+@@ -727,7 +727,7 @@ impl LiveConnections {
          else {
              return true;
          };
--        let open = connections
--            .iter()
--            .any(|connection| self.0.contains(connection));
+-        let open = self.stay_open(Some(connections));
 +        let open = !connections.is_empty();
          if !open {
              trace!(%peer, ?protocol, "Swarm adapter: dropping a request for a stay that has ended");

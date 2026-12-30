@@ -706,6 +706,7 @@ mod tests {
             pubkey: pubkey(byte),
             status: status.to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         }
     }
 
@@ -895,6 +896,7 @@ mod tests {
                 pubkey: pubkey(byte),
                 status: "active_ongoing".to_string(),
                 slashed: false,
+                withdrawal_prefix: None,
             })
             .collect();
         node

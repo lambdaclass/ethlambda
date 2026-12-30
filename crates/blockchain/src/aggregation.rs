@@ -2315,12 +2315,14 @@ mod tests {
             &mut head_state.justified_slots,
             FINALIZED_SLOT,
             TARGET_SLOT,
-        );
+        )
+        .unwrap();
         ethlambda_state_transition::justified_slots_ops::set_justified(
             &mut head_state.justified_slots,
             FINALIZED_SLOT,
             TARGET_SLOT,
-        );
+        )
+        .unwrap();
         // The votes below name `hashes[0]` as their head, so that block has to
         // sit inside the head-vote window: an entry whose head has aged out of
         // it scores zero on this axis by design.
@@ -2445,12 +2447,14 @@ mod tests {
             &mut head_state.justified_slots,
             FINALIZED_SLOT,
             TARGET_SLOT,
-        );
+        )
+        .unwrap();
         ethlambda_state_transition::justified_slots_ops::set_justified(
             &mut head_state.justified_slots,
             FINALIZED_SLOT,
             TARGET_SLOT,
-        );
+        )
+        .unwrap();
         // The head descends from the carrier, and reads back as an empty-bodied
         // block so the window walk can step through it to reach the carrier.
         head_state.latest_block_header.parent_root = carrier_root;
@@ -2509,12 +2513,14 @@ mod tests {
             &mut head_state.justified_slots,
             FINALIZED_SLOT,
             TARGET_SLOT,
-        );
+        )
+        .unwrap();
         ethlambda_state_transition::justified_slots_ops::set_justified(
             &mut head_state.justified_slots,
             FINALIZED_SLOT,
             TARGET_SLOT,
-        );
+        )
+        .unwrap();
         // The votes below name `hashes[0]` as their head, so that block has to
         // sit inside the head-vote window: an entry whose head has aged out of
         // it scores zero on this axis by design.

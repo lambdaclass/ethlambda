@@ -1,0 +1,19 @@
+# Planted bug: A committee subscription's or proposer preparation's quoted number is trimmed and read with Rust's u64 parser, which takes a leading +, so "+1" and " 1 " are accepted
+# Invariant: API-007
+# Expect: beacon::validator::tests::subscription_and_preparation_entries_are_objects_of_unsigned_decimals
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..a343f8e1 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -245,8 +245,9 @@ pub(crate) mod strict_quoted {
+ 
+     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+         let text = String::deserialize(deserializer)?;
+-        super::parse_strict_u64(&text)
+-            .ok_or_else(|| D::Error::custom(format!("not an unsigned decimal: {text:?}")))
++        text.trim()
++            .parse()
++            .map_err(|_| D::Error::custom(format!("not an unsigned decimal: {text:?}")))
+     }
+ }
+ 

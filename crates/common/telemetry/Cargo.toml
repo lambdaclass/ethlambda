@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 ethlambda-metrics.workspace = true
+ethlambda-types.workspace = true
 hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

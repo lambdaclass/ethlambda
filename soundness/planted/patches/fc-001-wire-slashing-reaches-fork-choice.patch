@@ -1,0 +1,15 @@
+# Planted bug: the chain actor's last guard logs and goes on, so a slashing delivered after the fork removes its validators' votes
+# Invariant: FC-001
+# Expect: tests::a_wire_attester_slashing_is_not_applied_while_eip_8560_applies
+diff --git a/crates/blockchain/src/lib.rs b/crates/blockchain/src/lib.rs
+index 852f9455b..aded54a79 100644
+--- a/crates/blockchain/src/lib.rs
++++ b/crates/blockchain/src/lib.rs
+@@ -2945,7 +2945,6 @@ impl BlockChainServer {
+                 current_epoch,
+                 "Not applying an attester slashing: EIP-8560 disables attester slashings"
+             );
+-            return;
+         }
+         let slashing = fork_choice::AttesterSlashing::Electra(slashing);
+         match fork_choice::on_attester_slashing(&mut self.store, &slashing) {

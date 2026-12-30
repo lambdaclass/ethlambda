@@ -1,0 +1,18 @@
+# Planted bug: the key routes' body extractor parses the body's bytes without first checking they are UTF-8, so bytes that are not, in a member the request does not define, are skipped unread and the request imports or deletes its keys
+# Invariant: API-006
+# Expect: http_api::remotekeys::tests::a_body_that_is_not_utf8_is_refused_whole
+diff --git a/crates/validator/src/http_api/keystores.rs b/crates/validator/src/http_api/keystores.rs
+index 9cbfa200..fd9982a3 100644
+--- a/crates/validator/src/http_api/keystores.rs
++++ b/crates/validator/src/http_api/keystores.rs
+@@ -424,9 +424,7 @@ where
+         let bytes = axum::body::Bytes::from_request(request, state)
+             .await
+             .map_err(|rejection| Utf8JsonRejection::Json(rejection.into()))?;
+-        let text = std::str::from_utf8(&bytes).map_err(Utf8JsonRejection::NotUtf8)?;
+-        let Json(value) =
+-            Json::<T>::from_bytes(text.as_bytes()).map_err(Utf8JsonRejection::Json)?;
++        let Json(value) = Json::<T>::from_bytes(&bytes).map_err(Utf8JsonRejection::Json)?;
+         Ok(Utf8Json(value))
+     }
+ }

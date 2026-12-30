@@ -1,0 +1,15 @@
+# Planted bug: a column range answer its request does not allow still goes through the checks
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_that_breaks_its_bounds_is_never_checked
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..cf71ff96 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4344,7 +4344,6 @@ fn take_column_range_answer(
+             %reason,
+             "Refusing a DataColumnsByRange answer"
+         );
+-        return;
+     }
+ 
+     if server.blockchain.is_none() {

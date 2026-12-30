@@ -23,25 +23,27 @@ jobs:
     steps:
       - uses: actions/checkout@v6.1.0
 
-      - name: Check LICENSE file exists
+      - name: Check license files exist
         run: |
-          if [ ! -f LICENSE ]; then
-            echo "::error::LICENSE file is missing"
-            exit 1
-          fi
-          echo "License file present"
+          for f in LICENSE-MIT LICENSE-APACHE; do
+            if [ ! -f "$f" ]; then
+              echo "::error::$f is missing"
+              exit 1
+            fi
+          done
+          echo "License files present"
 
-      - name: Check all packages reference LICENSE
+      - name: Check all packages are MIT OR Apache-2.0
         run: |
           MISSING=$(cargo metadata --format-version 1 --no-deps 2>/dev/null | \
-            jq -r '.packages[] | select(.license != "LICENSE") | .name')
+            jq -r '.packages[] | select(.license != "MIT OR Apache-2.0") | .name')
 
           if [ -n "$MISSING" ]; then
-            echo "::error::The following packages do not reference 'LICENSE':"
+            echo "::error::The following packages are not licensed MIT OR Apache-2.0:"
             echo "$MISSING"
             echo ""
-            echo "Ensure each Cargo.toml has: license = \"LICENSE\""
+            echo "Ensure each Cargo.toml has: license.workspace = true (or license = \"MIT OR Apache-2.0\")"
             exit 1
           fi
 
-          echo "All packages correctly reference LICENSE file"
+          echo "All packages are MIT OR Apache-2.0"

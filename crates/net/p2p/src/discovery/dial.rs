@@ -14,6 +14,7 @@
 //! rest.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use ethlambda_types::time::unix_now_ms;
@@ -24,6 +25,7 @@ use ethrex_p2p::types::Node;
 use ethrex_rlp::encode::RLPEncode;
 use libp2p::PeerId;
 use libp2p::swarm::{ConnectionId, dial_opts::DialOpts};
+use lru::LruCache;
 use spawned_concurrency::tasks::ActorRef;
 use tokio::sync::mpsc;
 use tracing::{trace, warn};
@@ -37,6 +39,7 @@ use super::{
     LocalEnrWriter, SpawnedDiscovery,
 };
 use crate::admission_limits::{DialClass, lean_max_connections};
+use crate::beacon::messages::Goodbye;
 use crate::swarm_adapter::{DialDenial, DialOutcome};
 use crate::{ConnectionDirection, P2PServer, Wire, metrics};
 use ethlambda_types::beacon::primitives::Epoch;
@@ -416,15 +419,17 @@ const DISCOVERY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// times a second, and a disk that refused one write usually refuses the next,
 /// so retrying on every tick would log a warning at that rate for as long as
 /// the disk stays full. The saves that happen once (at startup, at a fork
-/// boundary, at shutdown) do not wait for it.
+/// boundary, when `syncnets` or `cgc` is republished, at shutdown) do not wait
+/// for it.
 const FAILED_ENR_SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Save the record discovery serves to the data directory, if it is not the
 /// one last saved, trying at once whatever an earlier save did.
 ///
 /// Called once as the P2P actor starts, so the startup record is on disk
-/// before the first tick; right after a fork boundary republishes `eth2`; and
-/// once more when the actor stops, after [`DiscoveryState::stop_server`], so
+/// before the first tick; right after an edit of this crate's own moves the
+/// record, as a fork boundary's republished `eth2` does; and once more when
+/// the actor stops, after [`DiscoveryState::stop_server`], so
 /// an IP vote after the last tick is not lost to a graceful shutdown. Dial
 /// ticks save through [`save_served_enr_on_tick`] instead. What is saved is
 /// what the next start takes its address and its `seq` floor from
@@ -704,9 +709,11 @@ pub(crate) async fn dial_tick(
     // answers `Goodbye(129)`, "too many peers", within the same millisecond —
     // and the rate is what wins it. That rate used to be smuggled into the
     // batch size because the tick itself was a flat 5s; it is in the tick now.
+    let alone = server.connected_peers.is_empty();
     while discovery.candidates.front().is_some_and(|candidate| {
         candidate.peer_id == discovery.local_peer_id
             || server.connected_peers.contains_key(&candidate.peer_id)
+            || server.redial_holds.is_held(&candidate.peer_id, alone, now)
     }) {
         discovery.candidates.pop_front();
     }
@@ -1016,6 +1023,58 @@ impl DeniedCandidates {
     }
 }
 
+/// How long a peer that said `goodbye` is not dialed, or `None` when its reason
+/// does not hold it back. Prysm's waits (`backOffTime` in `rpc_goodbye.go`),
+/// which has no code 252 and is followed here as if it were 251.
+fn goodbye_backoff(goodbye: Goodbye) -> Option<Duration> {
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    match goodbye.reason_label() {
+        "irrelevant_network" | "unable_to_verify_network" => Some(24 * HOUR),
+        "bad_score" | "banned" | "banned_ip" => Some(2 * HOUR),
+        "client_shutdown" => Some(HOUR),
+        "too_many_peers" => Some(5 * MINUTE),
+        "fault" => Some(2 * MINUTE),
+        _ => None,
+    }
+}
+
+/// How many peers' goodbyes are remembered, the latest ones.
+const MAX_REDIAL_HOLDS: NonZeroUsize = NonZeroUsize::new(4096).expect("non-zero");
+
+/// The peers that said `Goodbye`, each with when it may be dialed again
+/// ([`goodbye_backoff`]). Holds back this node's own dials only: a peer that
+/// dials in is as welcome as any other.
+#[derive(Debug)]
+pub(crate) struct RedialHolds(LruCache<PeerId, Instant>);
+
+impl Default for RedialHolds {
+    fn default() -> Self {
+        Self(LruCache::new(MAX_REDIAL_HOLDS))
+    }
+}
+
+impl RedialHolds {
+    /// Note that `peer` said `goodbye` at `now`. It does not shorten a hold the
+    /// peer is under already.
+    pub(crate) fn note_goodbye(&mut self, peer: PeerId, goodbye: Goodbye, now: Instant) {
+        let Some(backoff) = goodbye_backoff(goodbye) else {
+            return;
+        };
+        let until = now + backoff;
+        let until = self.0.get(&peer).map_or(until, |held| until.max(*held));
+        self.0.put(peer, until);
+    }
+
+    /// Whether `peer` is not to be dialed yet at `now`, by a node that is
+    /// `alone`, connected to nobody, or not. Alone, no hold counts: after a
+    /// restart of the whole network every peer may be held for an hour, and
+    /// nobody would dial.
+    pub(crate) fn is_held(&self, peer: &PeerId, alone: bool, now: Instant) -> bool {
+        !alone && self.0.peek(peer).is_some_and(|until| *until > now)
+    }
+}
+
 /// Spaces the dials this node starts, the crawl's and the bootnodes' alike, at
 /// least [`DIAL_INTERVAL_AT_ZERO_PEERS`] apart.
 #[derive(Debug, Default)]
@@ -1125,7 +1184,8 @@ impl BootnodeDials {
 ///
 /// Needs no discovery: a node peering from its bootnode list alone has no other
 /// way to a peer, so a refused bootnode dropped here would be gone for good.
-/// Never given up on for the same reason, however often it is refused.
+/// Never given up on for the same reason, however often it is refused, though
+/// one that said `Goodbye` waits out its hold ([`RedialHolds`]).
 pub(crate) async fn dial_bootnode(
     server: &mut P2PServer,
     peer_id: PeerId,
@@ -1137,6 +1197,12 @@ pub(crate) async fn dial_bootnode(
     if server.connected_peers.contains_key(&peer_id) {
         server.bootnode_dials.0.remove(&peer_id);
         return None;
+    }
+    // Asked again at the usual interval rather than once its hold is over, since
+    // the hold stops counting when the last peer leaves.
+    let alone = server.connected_peers.is_empty();
+    if server.redial_holds.is_held(&peer_id, alone, now) {
+        return Some(PEER_REDIAL_INTERVAL);
     }
     // Nor past what the swarm would admit: the bootnode would answer only for
     // this node to hang up on it.
@@ -1924,6 +1990,79 @@ mod tests {
         discovery
             .candidates
             .extend(peers.iter().copied().map(candidate));
+    }
+
+    #[test]
+    fn a_goodbye_holds_back_the_next_dial_by_its_reason() {
+        let start = Instant::now();
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        for (reason, held) in [
+            (1, 60),
+            (2, 24 * 60),
+            (3, 2),
+            (128, 24 * 60),
+            (129, 5),
+            (250, 2 * 60),
+            (251, 2 * 60),
+            (252, 2 * 60),
+        ] {
+            let (mut holds, peer) = (RedialHolds::default(), random_peer());
+            holds.note_goodbye(peer, Goodbye { reason }, start);
+            let over = start + minutes(held);
+            assert!(holds.is_held(&peer, false, over - Duration::from_millis(1)));
+            assert!(!holds.is_held(&peer, false, over), "reason {reason}");
+            assert!(!holds.is_held(&random_peer(), false, start));
+        }
+        for reason in [0, 999] {
+            let (mut holds, peer) = (RedialHolds::default(), random_peer());
+            holds.note_goodbye(peer, Goodbye { reason }, start);
+            assert!(!holds.is_held(&peer, false, start), "reason {reason}");
+        }
+
+        // A milder reason does not shorten a hold.
+        let (mut holds, peer) = (RedialHolds::default(), random_peer());
+        holds.note_goodbye(peer, Goodbye { reason: 251 }, start);
+        holds.note_goodbye(peer, Goodbye { reason: 3 }, start);
+        assert!(holds.is_held(&peer, false, start + minutes(119)));
+    }
+
+    /// Neither the crawl nor the bootnode timer dials a peer that banned this
+    /// node until its hold is over, and the peers behind it are still dialed.
+    #[tokio::test]
+    async fn a_peer_that_banned_this_node_is_not_dialed_while_it_has_others() {
+        let mut server = beacon_server().await;
+        let [banned, other, bootnode, connected] = std::array::from_fn(|_| random_peer());
+        let addr: libp2p::Multiaddr = "/ip4/203.0.113.1/tcp/9000".parse().unwrap();
+        server.bootnode_addrs.insert(bootnode, vec![addr]);
+        let inbound = ConnectionDirection::Inbound;
+        server.connected_peers.insert(connected, inbound);
+        let start = Instant::now();
+        for peer in [banned, bootnode] {
+            let goodbye = Goodbye { reason: 251 };
+            server.redial_holds.note_goodbye(peer, goodbye, start);
+        }
+        let dials = record_dials(&mut server, |_| DialOutcome::Queued);
+
+        queue(&mut server, &[banned, other]);
+        assert_eq!(dial_tick(&mut server, 200, start).await, DialTick::Dialed);
+        let wait = dial_bootnode(&mut server, bootnode, start).await;
+        assert_eq!(wait, Some(PEER_REDIAL_INTERVAL));
+        assert_eq!(*dials.lock().unwrap(), [(other, DialClass::Ordinary)]);
+
+        // With nobody left, the hold no longer counts.
+        server.connected_peers.clear();
+        let alone = start + Duration::from_secs(12);
+        assert_eq!(dial_bootnode(&mut server, bootnode, alone).await, None);
+        queue(&mut server, &[banned]);
+        let then = alone + Duration::from_secs(1);
+        assert_eq!(dial_tick(&mut server, 200, then).await, DialTick::Dialed);
+        assert_eq!(
+            dials.lock().unwrap()[1..],
+            [
+                (bootnode, DialClass::Bootnode),
+                (banned, DialClass::Ordinary)
+            ]
+        );
     }
 
     #[tokio::test]

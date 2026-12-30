@@ -1,0 +1,15 @@
+# Planted bug: a column range request names its columns in the order the custody set lists them
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_request_names_its_columns_ascending_and_once
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..60881545 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4192,7 +4192,6 @@ pub(crate) async fn request_beacon_data_columns_by_range(
+         // Ascending and once each, the order the answer is held to
+         // (`check_column_range_answer`): a server that answers in the order it
+         // was asked is then never refused for it.
+-        columns.sort_unstable();
+         columns.dedup();
+         let Ok(column_indices) = ColumnIndices::try_from(columns.clone()) else {
+             // This node's own custody set is bounded by NUMBER_OF_COLUMNS, so

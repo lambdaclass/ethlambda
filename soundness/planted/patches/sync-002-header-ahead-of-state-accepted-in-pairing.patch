@@ -1,0 +1,16 @@
+# Planted bug: a header ahead of its state is paired as one at the state's slot is, so it passes with a block committing to that state
+# Invariant: SYNC-002
+# Expect: checkpoint_sync::tests::a_header_ahead_of_its_state_is_rejected_in_pairing
+diff --git a/bin/ethlambda/src/checkpoint_sync.rs b/bin/ethlambda/src/checkpoint_sync.rs
+index 290e2d94..dd7e4241 100644
+--- a/bin/ethlambda/src/checkpoint_sync.rs
++++ b/bin/ethlambda/src/checkpoint_sync.rs
+@@ -691,7 +691,7 @@ fn verify_beacon_anchor_pairing(
+
+     let mut header = state.latest_block_header().clone();
+     match state.slot().cmp(&header.slot) {
+-        std::cmp::Ordering::Less => return Err(CheckpointSyncError::BlockHeaderSlotExceedsState),
++        std::cmp::Ordering::Less => header.state_root = state.hash_tree_root(),
+         std::cmp::Ordering::Equal => {
+             let canonical = state.to_canonical();
+             header.state_root = canonical.as_ref().unwrap_or(state).hash_tree_root();

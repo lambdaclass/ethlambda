@@ -1,0 +1,17 @@
+# Planted bug: a lean block header is not hashed against the root it is stored under, so a damaged one whose slot and parent_root still fit its diff is rebuilt into the state and served
+# Invariant: SYNC-002
+# Expect: tests::test_get_latest_finalized_state_over_a_header_that_is_not_its_blocks_is_a_500
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index d68552f..bdd6ed7 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -583,9 +583,4 @@ fn read_lean_header(
+         return Ok(None);
+     };
+-    let header_root = header.hash_tree_root();
+-    if header_root != *block_root {
+-        let reason = format!("the header stored for {block_root} hashes to {header_root}");
+-        return Err(corrupt_state(root, reason));
+-    }
+     Ok(Some(header))
+ }

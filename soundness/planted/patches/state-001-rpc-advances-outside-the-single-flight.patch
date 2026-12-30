@@ -1,0 +1,22 @@
+# Planted bug: a duty or attestation data request advances the head state with its own process_slots, outside the store's checkpoint single flight
+# Invariant: STATE-001
+# Expect: beacon::validator::tests::a_duty_state_advance_joins_the_stores_single_flight
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 8406469c..d41f5248 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -653,11 +653,9 @@ pub(crate) fn state_for_epoch(
+         epoch,
+         root: head_root,
+     };
+-    store
+-        .advance_checkpoint_state_shared(key, || {
+-            checkpoint_state(store, &target, &store.config()).ok()
+-        })
+-        .ok_or(ApiError::Internal("advancing the head state failed"))
++    let _ = key;
++    checkpoint_state(store, &target, &store.config())
++        .map_err(|_| ApiError::Internal("advancing the head state failed"))
+ }
+ 
+ /// Runs `compute`, which computes duties and encodes them as JSON, on the

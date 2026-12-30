@@ -1,0 +1,25 @@
+# Planted bug: POST /eth/v1/validator/duties/ptc/{epoch} answers an index the head state's registry does not hold with no duty rather than a 400, and a pre-gloas epoch empty whatever indices it names
+# Invariant: API-007
+# Expect: beacon::ptc::tests::an_unknown_validator_index_is_a_400_whatever_the_epoch
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..ca7fdd20 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -221,17 +221,6 @@ fn ptc_duties(
+             "epoch is more than one past the current",
+         ));
+     }
+-    // Every index must name a validator of the head's registry, which any
+-    // state advanced from it below holds as well. Judged before an epoch
+-    // without a committee is answered empty, so an unknown index is a `400`
+-    // whatever the epoch, as for attester and sync duties.
+-    let known = head_state.validator_count();
+-    if wanted
+-        .iter()
+-        .any(|&index| !usize::try_from(index).is_ok_and(|index| index < known))
+-    {
+-        return Err(ApiError::BadRequest("unknown validator index"));
+-    }
+ 
+     // The fork epoch's committee does not exist until the fork, so it is not
+     // served before then (see the handler). Only while the head is before the

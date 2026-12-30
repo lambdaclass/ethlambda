@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/validator/proposer_preferences reads the market without waiting for another request's turn at the same proposal slot and dependent root to end, so a request racing a publish that then fails finds the preferences cached and answers 200 though they were never published
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::a_request_racing_a_failing_publish_of_the_same_preferences_fails_too
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index d6353b44..bc95e97e 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -240,7 +240,7 @@ impl PreferencesInFlight {
+     ) -> Option<std::sync::MutexGuard<'a, HashSet<(Slot, H256)>>> {
+         let shared = &*self.0;
+         let keys = shared.keys.lock().unwrap_or_else(PoisonError::into_inner);
+-        if !keys.contains(&key) {
++        if true || !keys.contains(&key) {
+             return Some(keys);
+         }
+         #[cfg(test)]

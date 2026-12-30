@@ -1,0 +1,18 @@
+# Planted bug: the unrequested envelopes of a by-root answer are dropped before it is judged, so padding hides behind the filter
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_by_root_answer_with_more_than_was_asked_is_refused
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..475566f2 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -478,6 +478,10 @@ fn settle_by_root_answer(
+     let received = envelopes.len();
+     trace!(%peer, %block_root, received, "Received ExecutionPayloadEnvelopesByRoot response");
+ 
++    let envelopes: Vec<_> = envelopes
++        .into_iter()
++        .filter(|envelope| envelope.message.beacon_block_root == block_root)
++        .collect();
+     // Refused whole: an attempt spent on this peer, like an answer with
+     // nothing in it.
+     if let Err(reason) = check_envelope_root_answer(&envelopes, &[block_root]) {

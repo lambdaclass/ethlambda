@@ -1,0 +1,17 @@
+# Planted bug: a beacon node that does not serve GLOAS_FORK_EPOCH is read as scheduling gloas at mainnet's epoch
+# Invariant: CFG-001
+# Expect: beacon_node::dto::tests::gloas_is_optional_but_its_epoch_needs_its_version
+diff --git a/crates/validator/src/beacon_node/dto.rs b/crates/validator/src/beacon_node/dto.rs
+index 6a431bd3b..32b2ec266 100644
+--- a/crates/validator/src/beacon_node/dto.rs
++++ b/crates/validator/src/beacon_node/dto.rs
+@@ -953,7 +953,8 @@ pub fn config_from_spec_response(value: &serde_json::Value) -> Result<Config> {
+             // The one fork a node may not know yet. Unscheduled is stated, not
+             // inherited from the defaults, so a default that changes cannot
+             // schedule a fork the node never named.
+-            config = config.with_fork_epoch(fork, epoch.unwrap_or(FAR_FUTURE_EPOCH));
++            let inherited = config.gloas_fork_epoch;
++            config = config.with_fork_epoch(fork, epoch.unwrap_or(inherited));
+             if epoch.is_some() && version.is_none() {
+                 return Err(Error::Decode(format!(
+                     "config/spec: {epoch_key} is present but {version_key} is absent"

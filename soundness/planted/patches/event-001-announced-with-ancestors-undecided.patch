@@ -1,0 +1,20 @@
+# Planted bug: a head is announced ahead of forkchoiceUpdated on its own VALID alone, with payloads below it still undecided
+# Invariant: EVENT-001
+# Expect: events::tests::a_head_is_validated_only_with_nothing_below_it_undecided
+diff --git a/crates/blockchain/src/beacon_payloads.rs b/crates/blockchain/src/beacon_payloads.rs
+index 7de00272c..2dc856b02 100644
+--- a/crates/blockchain/src/beacon_payloads.rs
++++ b/crates/blockchain/src/beacon_payloads.rs
+@@ -217,12 +217,6 @@ pub(crate) fn forkchoice_plan(store: &Store, head_root: H256) -> Option<Forkchoi
+ /// been validated (`remark_unvalidated_head`). The optimistic reading is still
+ /// asked, since it is what the head's events carry.
+ pub(crate) fn head_is_validated(store: &Store, head_root: H256, plan: &ForkchoicePlan) -> bool {
+-    if store.has_unvalidated_block_payloads()
+-        || store.has_beacon_optimistic_roots()
+-        || store.durable_verdicts_may_lag()
+-    {
+-        return false;
+-    }
+     let holder = if plan.gloas {
+         payload_holder(store, head_root, plan.state.head_block_hash)
+     } else {

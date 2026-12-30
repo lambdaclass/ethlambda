@@ -1,0 +1,18 @@
+# Planted bug: an envelope by-root answer may carry one block's envelope twice
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..fa534c33 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -420,9 +420,7 @@ fn check_envelope_root_answer(
+         if !requested.contains(&root) {
+             return Err(format!("block {root} was not asked for"));
+         }
+-        if !seen.insert(root) {
+-            return Err(format!("two envelopes for block {root}"));
+-        }
++        seen.insert(root);
+     }
+     Ok(())
+ }

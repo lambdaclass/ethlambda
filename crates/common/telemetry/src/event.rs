@@ -2,6 +2,7 @@
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use ethlambda_types::primitives::HASH_SIZE;
 use serde::Serialize;
 
 /// Slots after a slot's start within which an event's wall clock still says
@@ -18,7 +19,7 @@ pub struct BlockEvent {
     pub stage: &'static str,
     pub at: Instant,
     pub slot: u64,
-    pub block_root: [u8; 32],
+    pub block_root: [u8; HASH_SIZE],
     /// How the block or column reached this node.
     pub source: &'static str,
     /// An outcome, on two stages only: the execution client's verdict on
@@ -186,7 +187,7 @@ mod tests {
             stage: "import_start",
             at,
             slot,
-            block_root: [0xab; 32],
+            block_root: [0xab; HASH_SIZE],
             source: "gossip",
             verdict: None,
             column_index: None,
@@ -224,7 +225,7 @@ mod tests {
             (GENESIS_MS + 2 * SLOT_MS) / 1_000
         );
         assert_eq!(row["time_into_slot_ms"], 300.0);
-        assert_eq!(row["block_root"], format!("0x{}", "ab".repeat(32)));
+        assert_eq!(row["block_root"], format!("0x{}", "ab".repeat(HASH_SIZE)));
         assert_eq!(row["source"], "gossip");
         assert!(row["verdict"].is_null());
         assert!(row["column_index"].is_null());

@@ -266,7 +266,9 @@ async fn run_with(keys: usize) {
             .expect("opens the record");
     let record_open = started.elapsed();
     let protection = SharedProtection::new(protection);
-    let record_path = dir.path().join(crate::slashing_protection::file::FILE_NAME);
+    let record_path = dir
+        .path()
+        .join(crate::slashing_protection::database::FILE_NAME);
 
     let head = Root::repeat_byte(0x77);
     let node = Arc::new(epoch_node(&pubkeys, &hex, head));
@@ -334,9 +336,12 @@ async fn run_with(keys: usize) {
         .export(&pubkeys)
         .expect("renders the record");
     let render = started.elapsed();
+    // The database and its write-ahead log, which holds the writes since
+    // the last fold.
     let record_bytes = std::fs::metadata(&record_path)
         .expect("the record exists")
-        .len();
+        .len()
+        + std::fs::metadata(record_path.with_extension("sqlite-wal")).map_or(0, |wal| wal.len());
     let rss_after = resident_mib();
 
     let polls = preferences_poll(&store, &hex, &settings).await;
@@ -591,6 +596,18 @@ async fn slot_work(
     let prepared = std::mem::take(&mut *node.preparations.lock().expect("lock"));
     assert_eq!(prepared.len(), resolved.len(), "slot {slot}");
 
+    // The record's logs folded into its rows at the end of the slot, as the
+    // duty loop does, once an epoch's writes have built up: after the write
+    // histogram is read, so it is no write of the slot's, and timed on its
+    // own for the slots that folded.
+    let started = Instant::now();
+    let folded = crate::slashing_protection::blocking(protection, |record| record.compact_if_due())
+        .await
+        .expect("folds the record's logs");
+    if folded {
+        timings.compaction.push(started.elapsed());
+    }
+
     clear(node);
 }
 
@@ -668,6 +685,7 @@ fn epoch_node(pubkeys: &[BlsPubkey], hex: &[String], head: Root) -> MockBeaconNo
             pubkey: *pubkey,
             status: "active_ongoing".to_string(),
             slashed: false,
+            withdrawal_prefix: None,
         })
         .collect();
     // The last epoch's refresh looks one ahead.
@@ -985,6 +1003,8 @@ struct Timings {
     writes: u64,
     write_seconds: f64,
     write_per_slot: Samples,
+    /// The slots whose end folded the record's logs: about one an epoch.
+    compaction: Samples,
     registration_check: Samples,
     /// The per-slot registration check after a setting changed, once an
     /// epoch: see [`epoch_work`].
@@ -1029,7 +1049,7 @@ impl Timings {
             show(report.key_setup)
         );
         println!(
-            "  slashing protection open:         {} (writes the {:.1} KiB record)",
+            "  slashing protection open:         {} (creates the {:.1} KiB record)",
             show(report.record_open),
             report.record_bytes as f64 / 1024.0
         );
@@ -1099,6 +1119,12 @@ impl Timings {
             "    of which rendering the record:  {} ({:.1} KiB, the export of every key)",
             show(report.render),
             report.rendered_bytes as f64 / 1024.0
+        );
+        println!(
+            "  slashing-protection fold:         {} ({} folds at a slot's end: the logs into \
+             the rows, the write-ahead log checkpointed)",
+            self.compaction.summary(false),
+            self.compaction.0.len()
         );
         println!(
             "  aggregation ({} aggregates):    {}",

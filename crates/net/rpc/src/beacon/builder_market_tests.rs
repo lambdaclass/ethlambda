@@ -381,21 +381,24 @@ fn chain_state() -> BeaconState {
     state
 }
 
-struct World {
+/// A gloas chain with a builder and a proposer for [`SLOT`]: shared with
+/// `proposer_preferences`'s own tests, which need preferences the gossip
+/// rules accept.
+pub(crate) struct World {
     /// The fork schedule the store runs on.
     config: Config,
-    store: Store,
+    pub(crate) store: Store,
     state: BeaconState,
     head_root: H256,
-    market: SharedBuilderMarket,
-    network: Arc<RecordingNetwork>,
+    pub(crate) market: SharedBuilderMarket,
+    pub(crate) network: Arc<RecordingNetwork>,
     fee_recipients: FeeRecipients,
 }
 
 impl World {
     /// The head block at slot 32 on a clock where that slot is running: the
     /// moment bids and preferences for the next slot arrive.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::at_clock(HEAD_SLOT)
     }
 
@@ -534,6 +537,9 @@ impl World {
             .merge(proposer_preferences::routes())
             .with_state(self.store.clone())
             .layer(Extension(p2p))
+            .layer(Extension(
+                proposer_preferences::PreferencesInFlight::default(),
+            ))
             .layer(Extension(engine.map(|engine| engine.client.clone())))
             .layer(Extension(ethlambda_blockchain::SyncStatusController::new(
                 ethlambda_blockchain::metrics::SyncStatus::Synced,
@@ -613,7 +619,11 @@ impl World {
     }
 
     /// The proposer's preferences for [`SLOT`], signed with its key.
-    fn preferences(&self, fee_recipient: ExecutionAddress, gas: u64) -> SignedProposerPreferences {
+    pub(crate) fn preferences(
+        &self,
+        fee_recipient: ExecutionAddress,
+        gas: u64,
+    ) -> SignedProposerPreferences {
         self.preferences_by(self.prepared().proposer, fee_recipient, gas)
     }
 
@@ -779,6 +789,14 @@ impl World {
             PARENT_PAYLOAD_GAS_LIMIT,
         );
         world.store.insert_verified_payload(1, &envelope);
+        // And `VALID`, as the chain actor records a verified envelope's
+        // verdict: the head builds on this payload, and a head on a payload
+        // not yet `VALID` is optimistic, which production refuses to build on.
+        world.store.insert_beacon_block_payload_status(
+            revealer_root,
+            1,
+            ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+        );
 
         let mut head_parent = revealer_root;
         let mut slot = 1;
@@ -787,6 +805,13 @@ impl World {
             let decoy = world.block_at(slot, head_parent, parent_hash, parent_hash, 31_000_000);
             head_parent = decoy.message_hash_tree_root();
             world.store.insert_signed_block(head_parent, decoy).unwrap();
+            // It commits to the parent payload's hash, so the head's flag
+            // reads that payload's verdict off it: `VALID` too.
+            world.store.insert_beacon_block_payload_status(
+                head_parent,
+                slot,
+                ethlambda_types::beacon::fork_choice::PayloadStatusEnum::Valid,
+            );
         }
         for _ in 0..empty {
             slot += 1;
@@ -1310,6 +1335,135 @@ async fn a_failed_local_build_falls_back_to_a_viable_bid() {
     assert_eq!(produced_block_bid(&reply), bid.message);
 }
 
+/// What production answers on an optimistic head.
+const OPTIMISTIC_HEAD: &str = "the head's execution payload has not been validated yet";
+
+/// An optimistic node must not propose, on its own payload or a builder's
+/// (`optimistic-sync.md`): production refuses an optimistic head with a `503`
+/// before it builds or takes a bid. From gloas on the head is the node fork
+/// choice picked, so a FULL head is optimistic while its own payload is, and
+/// the same block as an EMPTY head is not.
+#[tokio::test]
+async fn an_optimistic_full_head_is_a_503_even_with_a_pooled_bid() {
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    let mut world = World::proposing();
+    world.prepare_proposer(address(0xcc));
+    let bid = world.bid(5, address(0xcc));
+    world.prime_bid(&bid);
+    world.store.insert_beacon_block_payload_status(
+        world.head_root,
+        HEAD_SLOT,
+        PayloadStatusEnum::Syncing,
+    );
+
+    // Without an execution client the bid alone would be built on.
+    world
+        .store
+        .set_head_payload_status(world.head_root, PayloadStatus::Full);
+    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.json()["message"], OPTIMISTIC_HEAD);
+
+    world
+        .store
+        .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+    let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(produced_block_bid(&reply), bid.message);
+}
+
+/// An EMPTY head rests on the payload its block builds on: while that
+/// payload is not `VALID`, production is a `503`, a pooled bid
+/// notwithstanding.
+#[tokio::test]
+async fn an_empty_head_on_an_unvalidated_parent_payload_is_a_503_even_with_a_pooled_bid() {
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    for schedule in EVERY_SCHEDULE {
+        let backend = Arc::new(InMemoryBackend::default());
+        let (mut world, revealer) =
+            World::with_verified_parent_payload_on(backend, schedule, false, 0);
+        world.prepare_proposer(address(0xcc));
+        let bid = world.bid(5, address(0xcc));
+        world.prime_bid(&bid);
+        let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::OK,
+            "{schedule:?}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(produced_block_bid(&reply), bid.message);
+
+        world
+            .store
+            .insert_beacon_block_payload_status(revealer, 1, PayloadStatusEnum::Syncing);
+        let reply = produce(&world, None, true, &builder_config(0, 0)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{schedule:?}"
+        );
+        assert_eq!(reply.json()["message"], OPTIMISTIC_HEAD);
+    }
+}
+
+/// A FULL head whose own payload is `VALID` is not optimistic, though the
+/// verdict on the payload its block builds on lags: that `VALID` vouches for
+/// the chain through it. Production goes past the check (here on to the
+/// head's envelope, which a FULL head is built on and this world does not
+/// hold), where the EMPTY node of the same head is refused.
+#[test]
+fn a_full_head_whose_own_payload_is_valid_is_not_refused_as_optimistic() {
+    use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+    for schedule in EVERY_SCHEDULE {
+        let backend = Arc::new(InMemoryBackend::default());
+        let (mut world, revealer) =
+            World::with_verified_parent_payload_on(backend, schedule, false, 0);
+        let reveal = randao_reveal(&world.advanced());
+        world
+            .store
+            .insert_beacon_block_payload_status(revealer, 1, PayloadStatusEnum::Syncing);
+        world.store.insert_beacon_block_payload_status(
+            world.head_root,
+            HEAD_SLOT,
+            PayloadStatusEnum::Valid,
+        );
+        let refusal = |world: &World| {
+            prepare(
+                &world.store,
+                &world.market,
+                SLOT,
+                reveal,
+                RandaoVerification::Verify,
+            )
+            .err()
+        };
+        let optimistic = |refusal: &Option<crate::beacon::ApiError>| {
+            matches!(
+                refusal,
+                Some(crate::beacon::ApiError::ServiceUnavailable(message)) if *message == OPTIMISTIC_HEAD
+            )
+        };
+
+        world
+            .store
+            .set_head_payload_status(world.head_root, PayloadStatus::Full);
+        let full = refusal(&world);
+        assert!(!optimistic(&full), "{schedule:?}: {full:?}");
+
+        world
+            .store
+            .set_head_payload_status(world.head_root, PayloadStatus::Empty);
+        let empty = refusal(&world);
+        assert!(optimistic(&empty), "{schedule:?}: {empty:?}");
+    }
+}
+
 #[tokio::test]
 async fn bids_that_do_not_fit_the_slot_are_left_to_the_local_payload() {
     // Each would win on value (factor MAX against a 1 wei local build).
@@ -1643,6 +1797,13 @@ fn the_chain_names_a_pre_gloas_parent_payload_by_its_own_hash() {
             });
             let fulu_root = fulu.message_hash_tree_root();
             world.store.insert_signed_block(fulu_root, fulu).unwrap();
+            // Its payload `VALID`: the empty head's flag reads the fulu
+            // block's payload, the latest below it, and production refuses an
+            // optimistic head.
+            world.store.record_execution_verdict(
+                fulu_root,
+                ethlambda_storage::beacon_api_index::ExecutionVerdict::Valid,
+            );
             let state_bid = world.state_bid();
             let head = world.block_at(
                 HEAD_SLOT,
@@ -2300,6 +2461,70 @@ async fn valid_preferences_are_cached_and_published_once() {
     assert_eq!(world.network.proposer_preferences.lock().unwrap().len(), 1);
 }
 
+/// `serde_json` reading bytes skips a member an entry does not define
+/// without checking that it is UTF-8 (RFC 8259, section 8.1). A JSON body is
+/// read as text first: valid preferences beside such a member are a JSON
+/// `400` that does not quote it, and nothing is cached or published. The same
+/// preferences with text in its place go out.
+#[tokio::test]
+async fn a_preferences_body_that_is_not_utf8_is_refused_and_caches_nothing() {
+    let world = World::new();
+    let app = world.app(None);
+    let signed = world.preferences(address(0xaa), 30_000_000);
+    let entry = serde_json::to_string(&signed).unwrap();
+    let open = entry
+        .strip_suffix('}')
+        .expect("signed preferences are a JSON object");
+    let request = |payload: &[u8]| {
+        let mut body = format!(r#"[{open},"note":""#).into_bytes();
+        body.extend_from_slice(payload);
+        body.extend_from_slice(br#""}]"#);
+        Request::post("/eth/v1/validator/proposer_preferences")
+            .header("content-type", "application/json")
+            .header("eth-consensus-version", "gloas")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    let reply = send(&app, request(b"\xff")).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(!reply.body.contains(&0xff));
+    assert_eq!(reply.json()["code"], 400);
+    assert_eq!(reply.json()["message"], "invalid request body");
+    assert_eq!(
+        world
+            .market
+            .preferences(SLOT, signed.message.dependent_root),
+        None
+    );
+    assert!(
+        world
+            .network
+            .proposer_preferences
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    let reply = send(&app, request(b"text")).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(
+        world
+            .market
+            .preferences(SLOT, signed.message.dependent_root),
+        Some(signed.clone())
+    );
+    assert_eq!(
+        *world.network.proposer_preferences.lock().unwrap(),
+        vec![signed]
+    );
+}
+
 /// `GET /eth/v1/beacon/proposer_preferences` serves what the market holds,
 /// filtered by slot and dependent root, in JSON or SSZ.
 #[tokio::test]
@@ -2513,7 +2738,11 @@ async fn cached_preferences_resubmitted_are_a_200_without_a_publish() {
     let signed = world.preferences(address(0xaa), 30_000_000);
     assert!(world.market.record_preferences(signed.clone(), HEAD_SLOT));
 
-    let reply = send(&world.app(None), preferences_request(&[signed], None)).await;
+    let reply = send(
+        &world.app(None),
+        preferences_request(&[signed], Some("gloas")),
+    )
+    .await;
 
     assert_eq!(reply.status, StatusCode::OK);
     assert!(
@@ -2635,6 +2864,7 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
     }
     let plain = Request::post("/eth/v1/validator/proposer_preferences")
         .header("content-type", "text/plain")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from("[]"))
         .unwrap();
     assert_eq!(
@@ -2642,6 +2872,7 @@ async fn preferences_with_a_bad_header_type_body_or_count_are_refused() {
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
     let garbage = Request::post("/eth/v1/validator/proposer_preferences")
+        .header("eth-consensus-version", "gloas")
         .body(Body::from("not json"))
         .unwrap();
     assert_eq!(send(&app, garbage).await.status, StatusCode::BAD_REQUEST);

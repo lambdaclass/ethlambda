@@ -1,0 +1,21 @@
+# Planted bug: a precompute worker that unwinds out of a panic drops its report unsent, so the chain actor's epoch_precompute_in_flight is never cleared and no later epoch is precomputed
+# Invariant: STATE-001
+# Expect: epoch_precompute::tests::a_panicking_precompute_worker_still_reports_and_frees_the_next_epoch
+diff --git a/crates/blockchain/src/epoch_precompute.rs b/crates/blockchain/src/epoch_precompute.rs
+index 89760d5f..8af92a9e 100644
+--- a/crates/blockchain/src/epoch_precompute.rs
++++ b/crates/blockchain/src/epoch_precompute.rs
+@@ -358,12 +358,7 @@ impl<F: FnOnce(EpochPrecomputed)> ReportOnDrop<F> {
+ 
+ impl<F: FnOnce(EpochPrecomputed)> Drop for ReportOnDrop<F> {
+     fn drop(&mut self) {
+-        if let Some(report) = self.report.take() {
+-            report(EpochPrecomputed {
+-                key: self.key,
+-                result: Err("epoch precompute worker panicked".to_owned()),
+-            });
+-        }
++        self.report = None;
+     }
+ }
+ 

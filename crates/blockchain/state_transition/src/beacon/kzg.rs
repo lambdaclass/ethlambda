@@ -35,7 +35,7 @@ use num_bigint::BigUint;
 
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::hash::hash;
-use crate::beacon::primitives::{Bytes32, H256, KzgCommitment, KzgProof};
+use crate::beacon::primitives::{Bytes32, KzgCommitment, KzgProof};
 
 /// The cells (equivalently, proofs) produced from one extended blob: the
 /// fulu spec's `CELLS_PER_EXT_BLOB`-length vectors.
@@ -119,7 +119,7 @@ fn proofs_from_c_kzg(
 
 /// Converts a c-kzg field element into this module's [`Bytes32`].
 fn bytes32_from_c_kzg(raw: c_kzg::Bytes32) -> Bytes32 {
-    H256(*raw.as_ref())
+    Bytes32::from(*raw.as_ref())
 }
 
 /// The specification's `blob_to_kzg_commitment`
@@ -340,7 +340,7 @@ fn hash_to_bls_field(data: &[u8]) -> Bytes32 {
     // leading zero bytes; right-align it so the missing bytes come out zero.
     let mut bytes = [0u8; 32];
     bytes[32 - reduced.len()..].copy_from_slice(&reduced);
-    H256(bytes)
+    Bytes32::from(bytes)
 }
 
 /// The specification's `compute_challenge`
@@ -520,7 +520,7 @@ mod tests {
     fn hex_bytes32(value: &Value) -> Option<Bytes32> {
         let bytes = hex_bytes(value);
         let bytes: [u8; 32] = bytes.try_into().ok()?;
-        Some(H256(bytes))
+        Some(Bytes32::from(bytes))
     }
 
     /// Decodes a 48-byte hex string into a [`KzgCommitment`], or `None` if it

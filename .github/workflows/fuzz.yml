@@ -118,7 +118,8 @@ jobs:
     timeout-minutes: 330
     env:
       # Pinned like every other toolchain here, so a weekly run is
-      # reproducible. cargo-fuzz needs nightly for its sanitizer flags.
+      # reproducible. Fuzzing needs nightly for its sanitizer flags; building
+      # cargo-fuzz itself does not (see its install step).
       FUZZ_TOOLCHAIN: nightly-2026-11-30
       CARGO_FUZZ_VERSION: 0.13.1
       # Scheduled runs have no inputs; these are their defaults.
@@ -129,20 +130,32 @@ jobs:
         with:
           persist-credentials: false
 
+      # The pinned stable toolchain, then the build cache, keyed by the runner
+      # image like every other Rust cache here. Stable must be installed
+      # first: the cache step runs a plain `rustc -vV`, which
+      # rust-toolchain.toml resolves to the pinned stable, and a clean runner
+      # has no such compiler until this installs it.
+      - name: Setup Rust
+        id: rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-key: fuzz-libfuzzer
+          workspaces: fuzz -> target
+
       - name: Install the nightly toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.FUZZ_TOOLCHAIN }}
 
-      - name: Restore the build cache
-        uses: swatinem/rust-cache@v2.9.3
-        with:
-          key: fuzz-libfuzzer
-          workspaces: fuzz -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
+      # Built with the pinned stable toolchain, named explicitly, not nightly:
+      # cargo-fuzz's lockfile pins rustix 0.36, whose build script turns on
+      # nightly-only `rustc_attrs` code when it finds a nightly compiler, and
+      # current nightlies reject that code. The tool still drives nightly
+      # below, through `cargo "+$FUZZ_TOOLCHAIN" fuzz`.
       - name: Install cargo-fuzz
-        run: cargo "+$FUZZ_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+        env:
+          STABLE_TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: cargo "+$STABLE_TOOLCHAIN" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
 
       - name: Validate inputs
         id: inputs

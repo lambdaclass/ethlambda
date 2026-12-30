@@ -1,0 +1,18 @@
+# Planted bug: a vote past the window whose block tree passes the finalized epoch at another block is rejected, not ignored
+# Invariant: GOSSIP-001
+# Expect: beacon::gossip::tests::past_the_window_the_block_tree_answers
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+index 217f44518..5ee3e3fd1 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/mod.rs
+@@ -822,7 +822,9 @@ pub(crate) fn vote_descends_from_finalized(
+         None if state_records_checkpoint(state, finalized) => true,
+         None => match finalized_ancestry(store, beacon_block_root) {
+             FinalizedAncestry::Descends => true,
+-            FinalizedAncestry::Conflicts => false,
++            FinalizedAncestry::Conflicts => {
++                return Err(Outcome::Reject(RejectReason::FinalizedNotAncestor));
++            }
+             FinalizedAncestry::Unknown => {
+                 return Err(Outcome::Ignore(IgnoreReason::AncestryUnknown));
+             }

@@ -1,0 +1,16 @@
+# Planted bug: GET /eth/v1/validator/attestation_data reads committee_index with Rust's u64 parser, which takes a leading +, so committee_index=%2B0 is answered rather than refused with a 400
+# Invariant: API-007
+# Expect: beacon::validator::tests::the_attestation_data_query_is_strict
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..896e8bdc 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -1383,7 +1383,7 @@ async fn get_attestation_data(
+         Ok(None) => return ApiError::BadRequest("slot is required").into_response(),
+         Err(err) => return err.into_response(),
+     };
+-    if let Err(err) = query_u64(&pairs, "committee_index") {
++    if let Err(err) = crate::beacon::query_scalar(&pairs, "committee_index").and_then(|value| value.map(str::parse::<u64>).transpose().map_err(|_| ApiError::BadRequest("invalid committee_index"))) {
+         return err.into_response();
+     }
+     if let Err(err) = require_execution_client(&engine) {

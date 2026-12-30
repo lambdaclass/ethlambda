@@ -1,0 +1,17 @@
+# Planted bug: a column by-root answer may carry a column nobody asked for
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_root_answer_padded_with_unrequested_columns_fails_its_request
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..e6fc76d3 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4534,9 +4534,6 @@ fn check_column_root_answer(
+     let mut seen = HashSet::with_capacity(sidecars.len());
+     for sidecar in sidecars {
+         let index = sidecar.index();
+-        if !requested.contains(&index) {
+-            return Err(format!("column {index} was not asked for"));
+-        }
+         if !seen.insert(index) {
+             return Err(format!("column {index} sent twice"));
+         }

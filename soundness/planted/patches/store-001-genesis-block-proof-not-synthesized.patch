@@ -1,0 +1,15 @@
+# Planted bug: the lean genesis block, which has no proof row, is no longer read with an empty proof, so it reads as absent
+# Invariant: STORE-001
+# Expect: store::tests::finality_never_prunes_the_genesis_block_or_state
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index feb2000e0..3d7323143 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5083,7 +5083,6 @@ impl Store {
+             // Synthesis only covers the genesis-style anchor (slot 0). For any
+             // other slot a missing proof (pruned finalized block, or genuine
+             // corruption) surfaces as `None` rather than a fabricated block.
+-            None if header.slot == 0 => MultiMessageAggregate::default(),
+             None => return None,
+         };
+ 

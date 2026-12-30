@@ -219,10 +219,11 @@ struct GossipMessage {
 impl GossipMessage {
     /// The Unix time in milliseconds the message arrives at.
     ///
-    /// A message whose specification rule takes no time (the envelope and
-    /// the slashings, as of v1.7.0-beta.6) names none, yet every rule here
-    /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
-    /// the store at. Nothing that rule checks depends on the reading.
+    /// A message whose specification rule takes no time (the envelope, the
+    /// proposer slashing, and before fulu the attester slashing, as of
+    /// v1.7.3) names none, yet every rule here takes one, so it arrives at
+    /// `store_ms`, the clock [`build_store`] left the store at. Nothing that
+    /// rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {
         self.current_time_ms.unwrap_or(store_ms)
     }
@@ -657,7 +658,7 @@ fn run_case(case: &Case) -> Result<(), String> {
     let mut store = build_store(case, &meta, state, &config)?;
     // `on_block` records no head, and the rules that read `get_head(store)`
     // read the recorded one, which the chain actor keeps current. Without
-    // this it stays at the anchor, which v1.7.0-beta.5's
+    // this it stays at the anchor, which the
     // `missed_period_boundary_slot` vectors tell apart: their head is a block
     // a sync committee period past the anchor. Only for those topics: a case
     // for another may override finality with a root the store does not hold,
@@ -846,8 +847,7 @@ fn run_case(case: &Case) -> Result<(), String> {
                 let slashing = if case.fork.has_payload_envelopes() {
                     let slashing =
                         gloas::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?;
-                    electra::AttesterSlashing::try_from(&slashing)
-                        .map_err(|err| format!("converting {}: {err:?}", message.message))?
+                    electra::AttesterSlashing::from(&slashing)
                 } else {
                     electra::AttesterSlashing::from_ssz_bytes(&bytes).map_err(decoding)?
                 };

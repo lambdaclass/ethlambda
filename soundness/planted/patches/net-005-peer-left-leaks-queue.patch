@@ -1,0 +1,16 @@
+# Planted bug: a peer's last connection closing leaves its lanes behind: what waited is not ended, and the peer comes back to places still taken
+# Invariant: NET-005
+# Expect: swarm_adapter::tests::a_peer_that_left_ends_what_it_had_waiting
+diff --git a/crates/net/p2p/src/swarm_adapter.rs b/crates/net/p2p/src/swarm_adapter.rs
+index b051ce4e..c7883027 100644
+--- a/crates/net/p2p/src/swarm_adapter.rs
++++ b/crates/net/p2p/src/swarm_adapter.rs
+@@ -1314,7 +1314,7 @@ impl OutboundRequests {
+             SwarmEvent::ConnectionClosed {
+                 peer_id,
+                 connection_id,
+-                num_established: 0,
++                num_established: u32::MAX,
+                 ..
+             } => self.peer_left(*peer_id, *connection_id),
+             _ => Vec::new(),

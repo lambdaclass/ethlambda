@@ -1,0 +1,198 @@
+name: CI Slack Notifications
+
+# Tells Slack how every monitored workflow ended on `main`, from one place and
+# with one card layout (.github/scripts/format_slack_message.py):
+#
+#   failure, timed_out, startup_failure -> ETHLAMBDA_INTERNO_SLACK_WEBHOOK
+#                                          (#ethereum_clients_interno)
+#   success                             -> ETHLAMBDA_NOTIFICATIONS_SLACK_WEBHOOK
+#                                          (#ethereum_clients_notifications)
+#   cancelled, skipped, anything else   -> nothing
+#
+# Only runs of a push to main or of a schedule count. Pull requests and merge
+# groups never post, and neither do a monitored workflow's manual dispatches.
+#
+# Three workflows report on their own instead, each from a job of its own:
+#   - Kurtosis Assertoor names the assertoor tests and Commit-Boost conditions
+#     that failed, which the jobs API does not know.
+#   - Release reports its tag pushes (release candidates) from notify-release:
+#     the pre-release card goes to #ethereum_clients_general. Its pushes to
+#     main (the `unstable` images) are reported here.
+#   - Release promotion reports from notify-promotion: the release card goes
+#     to #ethereum_clients_general.
+# A run that fails to start (`startup_failure`: a workflow file, permission or
+# action that does not load) runs none of its jobs, its notify job included,
+# so for those three runs this workflow reports a startup failure, and only
+# that, to #ethereum_clients_interno.
+#
+# The workflows are not filtered by branch: a tag push's and a release
+# event's runs have no `main` to match. The job's `if:` does all the
+# selecting, so a pull request's run of a listed workflow still starts this
+# one, which then skips its job.
+#
+# `workflow_run` reads this file from the default branch, so a change to it
+# takes effect only once merged. A manual dispatch posts sample cards, always
+# to the test channel, so a layout change can be previewed in Slack.
+
+on:
+  workflow_run:
+    # Workflow names (their `name:`), not file names. A typo here fails
+    # silently; test_format_slack_message.py checks every name exists.
+    workflows:
+      - "CI"
+      - "Daily CI Test"
+      - "Daily Lines of Code Report"
+      - "Docker Security"
+      - "Era replay"
+      - "Fuzz"
+      - "Kurtosis Minimal Devnet"
+      - "Multi-EL Interop"
+      - "Nightly Performance Benchmarks"
+      - "OpenAPI Conformance"
+      - "Consensus Spec Refs"
+      - "Publish ethlambda docs to GitHub Pages"
+      - "Release"
+      - "Security & Supply-Chain Audit"
+      - "verify-lockfile"
+      # Startup failures only, see the header.
+      - "Kurtosis Assertoor"
+      - "Release promotion"
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sample:
+        description: "Which sample cards to post to the test channel"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - failure
+          - success
+          - prerelease
+          - release
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  notify:
+    name: Post ${{ github.event.workflow_run.name }} result
+    # Two cases, which never overlap:
+    #   - a monitored workflow's push to main or scheduled run, any reported
+    #     conclusion. The head branch alone would match a fork's pull request
+    #     from its own `main`, so the event is checked too. The two workflows
+    #     listed for their startup failures only are left out by name.
+    #   - a startup failure of a run whose own notify job would have reported
+    #     it: a Kurtosis Assertoor push to main, a Release tag push (any head
+    #     other than main), a Release promotion.
+    if: >-
+      github.event_name == 'workflow_run' && (
+        (
+          github.event.workflow_run.name != 'Kurtosis Assertoor' &&
+          github.event.workflow_run.name != 'Release promotion' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule') &&
+          contains(fromJSON('["success","failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
+        ) || (
+          github.event.workflow_run.conclusion == 'startup_failure' && (
+            (github.event.workflow_run.name == 'Kurtosis Assertoor' &&
+              github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push') ||
+            (github.event.workflow_run.name == 'Release' &&
+              github.event.workflow_run.head_branch != 'main' && github.event.workflow_run.event == 'push') ||
+            (github.event.workflow_run.name == 'Release promotion' &&
+              (github.event.workflow_run.event == 'release' || github.event.workflow_run.event == 'workflow_dispatch'))
+          )
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The default branch's scripts. The monitored run's own commit is never
+      # checked out.
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      # Files, not shell variables: commit subjects and job names are only
+      # ever read by the formatter.
+      - name: Collect the run and its jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          jq '.workflow_run' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/run.json"
+          # The jobs of the attempt that just ended. Without them the card
+          # still goes out, only without the failed-job list.
+          if ! gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"; then
+            echo "::warning::could not list the jobs of run $RUN_ID attempt $RUN_ATTEMPT"
+            rm -f "$RUNNER_TEMP/jobs.jsonl"
+          fi
+
+      - name: Build the Slack message
+        env:
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+          kind=workflow-failure
+          if [ "$CONCLUSION" = "success" ]; then
+            kind=workflow-success
+          fi
+          jobs=()
+          if [ -f "$RUNNER_TEMP/jobs.jsonl" ]; then
+            jobs=(--jobs "$RUNNER_TEMP/jobs.jsonl")
+          fi
+          python3 .github/scripts/format_slack_message.py "$kind" \
+            --run "$RUNNER_TEMP/run.json" "${jobs[@]}" --output "$RUNNER_TEMP/slack.json"
+
+      # Each secret in its own variable, and the one to post to chosen by
+      # name: publish_slack.sh reads only that one, so a missing secret fails
+      # the step rather than posting to the other channel.
+      - name: Post to Slack
+        env:
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          WEBHOOK_NOTIFICATIONS: ${{ secrets.ETHLAMBDA_NOTIFICATIONS_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ${{ github.event.workflow_run.conclusion == 'success' && 'ETHLAMBDA_NOTIFICATIONS_SLACK_WEBHOOK' || 'ETHLAMBDA_INTERNO_SLACK_WEBHOOK' }}
+        run: bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/slack.json"
+
+  samples:
+    name: Post sample cards (${{ inputs.sample }}) to the test channel
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      # Each card is marked as a sample in its text and footer. Made-up
+      # release cards must never reach a production channel, so the test
+      # webhook is the only one this job is given.
+      - name: Build and post the samples
+        env:
+          SAMPLE: ${{ inputs.sample }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WEBHOOK_TEST: ${{ secrets.ETHLAMBDA_TEST_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ETHLAMBDA_TEST_SLACK_WEBHOOK
+        run: |
+          set -euo pipefail
+          if [ "$SAMPLE" = "all" ]; then
+            kinds=(failure success prerelease release)
+          else
+            kinds=("$SAMPLE")
+          fi
+          for kind in "${kinds[@]}"; do
+            payload="$RUNNER_TEMP/sample-$kind.json"
+            python3 .github/scripts/format_slack_message.py sample --kind "$kind" \
+              --repository "$REPOSITORY" --server-url "$SERVER_URL" --sha "$SHA" \
+              --run-url "$RUN_URL" --output "$payload"
+            bash .github/scripts/publish_slack.sh "$payload"
+          done

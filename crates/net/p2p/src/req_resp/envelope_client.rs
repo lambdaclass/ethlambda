@@ -17,7 +17,10 @@ use spawned_concurrency::tasks::{Context, send_after};
 use tracing::{debug, error, trace};
 
 use super::Request;
-use super::handlers::{choose_fetch_peer, request_next_beacon_range_batch, retire_root_attempt};
+use super::handlers::{
+    check_answer_length, choose_fetch_peer, neighbours, request_next_beacon_range_batch,
+    retire_root_attempt,
+};
 use crate::beacon::decode::fork_at_slot;
 use crate::beacon::envelope_checks;
 use crate::beacon::messages::ExecutionPayloadEnvelopesByRangeRequest;
@@ -192,8 +195,8 @@ fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) 
 /// says why); it is what tells a batch that fell back to by-root lookups from
 /// one whose slots simply held no payload.
 fn unlinked_neighbours(envelopes: &[SignedExecutionPayloadEnvelope]) -> Option<(u64, u64)> {
-    envelopes.windows(2).find_map(|pair| {
-        let (earlier, later) = (pair[0].payload(), pair[1].payload());
+    neighbours(envelopes).find_map(|(earlier, later)| {
+        let (earlier, later) = (earlier.payload(), later.payload());
         (later.parent_hash != earlier.block_hash)
             .then_some((earlier.slot_number, later.slot_number))
     })
@@ -398,32 +401,39 @@ pub async fn fetch_envelope_from_peer(server: &mut P2PServer, block_root: H256) 
     true
 }
 
-/// Keep the envelopes of `envelopes` that answer a by-root request for
-/// `block_root`. Returns them with how many were dropped.
+/// Check that an `ExecutionPayloadEnvelopesByRoot` answer is one its request
+/// allows (gloas `p2p-interface.md`): no more envelopes than `requested` names
+/// roots, each of a block asked for, and none sent twice.
 ///
-/// Mirrors [`retain_requested_columns`]: nothing downstream asks whether an
-/// envelope was wanted, so an unsolicited one would otherwise be checked and
-/// handed to the chain actor on a peer's say-so.
-fn retain_requested_envelopes(
-    envelopes: Vec<SignedExecutionPayloadEnvelope>,
-    block_root: H256,
-) -> (Vec<SignedExecutionPayloadEnvelope>, usize) {
-    let received = envelopes.len();
-    let kept: Vec<_> = envelopes
-        .into_iter()
-        .filter(|envelope| envelope.beacon_block_root() == block_root)
-        .collect();
-    let dropped = received - kept.len();
-    (kept, dropped)
+/// Judged on the answer as received, with nothing filtered out first: nothing
+/// downstream asks whether an envelope was wanted, so an unrequested one would
+/// otherwise be checked and handed to the chain actor on the peer's say-so.
+fn check_envelope_root_answer(
+    envelopes: &[SignedExecutionPayloadEnvelope],
+    requested: &[H256],
+) -> Result<(), String> {
+    let most = u64::try_from(requested.len()).unwrap_or(u64::MAX);
+    check_answer_length(envelopes.len(), most)?;
+    let mut seen = HashSet::with_capacity(envelopes.len());
+    for envelope in envelopes {
+        let root = envelope.beacon_block_root();
+        if !requested.contains(&root) {
+            return Err(format!("block {root} was not asked for"));
+        }
+        if !seen.insert(root) {
+            return Err(format!("two envelopes for block {root}"));
+        }
+    }
+    Ok(())
 }
 
 /// Take delivery of an `ExecutionPayloadEnvelopesByRoot` answer.
 ///
-/// An answer with no envelope for the requested root, an empty one included, is
-/// a failed attempt and goes through [`handle_envelope_fetch_failure`], the
-/// same way a block-by-root answer does. What does match goes through the
-/// envelope checks (`beacon::envelope_checks`), which hand the chain actor the
-/// ones that pass.
+/// An empty answer, or one the request does not allow
+/// ([`check_envelope_root_answer`]), is a failed attempt: it spends one, as
+/// [`handle_envelope_fetch_failure`] does, and asks again after the backoff.
+/// Any other goes through the envelope checks (`beacon::envelope_checks`),
+/// which hand the chain actor the envelopes that pass.
 pub(super) async fn handle_envelopes_by_root_response(
     server: &mut P2PServer,
     peer: PeerId,
@@ -468,18 +478,15 @@ fn settle_by_root_answer(
     let received = envelopes.len();
     trace!(%peer, %block_root, received, "Received ExecutionPayloadEnvelopesByRoot response");
 
-    let (envelopes, unrequested) = retain_requested_envelopes(envelopes, block_root);
-    if unrequested > 0 {
-        debug!(
-            %peer,
-            %block_root,
-            unrequested,
-            "Dropping envelopes the ExecutionPayloadEnvelopesByRoot request did not ask for"
-        );
+    // Refused whole: an attempt spent on this peer, like an answer with
+    // nothing in it.
+    if let Err(reason) = check_envelope_root_answer(&envelopes, &[block_root]) {
+        debug!(%peer, %block_root, received, %reason, "Refusing an ExecutionPayloadEnvelopesByRoot answer");
+        return ByRootAnswer::Failed(fail_envelope_attempt(server, block_root, peer));
     }
 
     if envelopes.is_empty() {
-        debug!(%peer, %block_root, "ExecutionPayloadEnvelopesByRoot response carried no matching envelope");
+        debug!(%peer, %block_root, "ExecutionPayloadEnvelopesByRoot response carried no envelope");
         return ByRootAnswer::Failed(fail_envelope_attempt(server, block_root, peer));
     }
 
@@ -582,24 +589,48 @@ async fn send_envelopes_by_range_request(
     true
 }
 
-/// Keep the envelopes of a range answer that fall in `[start_slot, end_slot]`,
-/// in slot order, with how many were dropped. An envelope outside the span is
-/// dropped on its own rather than failing the answer, the way a block outside
-/// its range is. The sort is what lets the chain actor see a parent's envelope
-/// before its child's.
-fn retain_envelopes_in_range(
-    envelopes: Vec<SignedExecutionPayloadEnvelope>,
+/// Check that an `ExecutionPayloadEnvelopesByRange` answer is one its request
+/// allows (gloas `p2p-interface.md`, by reference to `BeaconBlocksByRange`):
+/// no more envelopes than the slots `start_slot..=end_slot`, nor than any one
+/// request may be answered with; each at a slot asked for; and in strictly
+/// ascending slot order, so none comes twice. That order is what lets the
+/// chain actor see a parent's envelope before its child's, so an answer
+/// without it is refused rather than sorted. A block has one envelope, at its
+/// own slot, so none may be named at two.
+///
+/// `end_slot` is the last slot asked for, not the one after it, so a request
+/// running past `u64::MAX` is held to the slots up to that one, itself
+/// included.
+///
+/// Two neighbours whose payloads do not build on one another are no fault
+/// here; see [`unlinked_neighbours`].
+fn check_envelope_range_answer(
+    envelopes: &[SignedExecutionPayloadEnvelope],
     start_slot: u64,
     end_slot: u64,
-) -> (Vec<SignedExecutionPayloadEnvelope>, usize) {
-    let received = envelopes.len();
-    let mut kept: Vec<_> = envelopes
-        .into_iter()
-        .filter(|envelope| (start_slot..=end_slot).contains(&envelope.payload().slot_number))
-        .collect();
-    kept.sort_by_key(|envelope| envelope.payload().slot_number);
-    let dropped = received - kept.len();
-    (kept, dropped)
+) -> Result<(), String> {
+    let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
+    check_answer_length(envelopes.len(), slots.min(MAX_REQUEST_PAYLOADS))?;
+    let slot_of = |envelope: &SignedExecutionPayloadEnvelope| envelope.payload().slot_number;
+    for slot in envelopes.iter().map(slot_of) {
+        if !(start_slot..=end_slot).contains(&slot) {
+            return Err(format!("slot {slot} was not asked for"));
+        }
+    }
+    for (earlier, later) in neighbours(envelopes) {
+        let (earlier, later) = (slot_of(earlier), slot_of(later));
+        if later <= earlier {
+            return Err(format!("slot {later} follows slot {earlier}"));
+        }
+    }
+    let mut seen = HashSet::with_capacity(envelopes.len());
+    for envelope in envelopes {
+        let root = envelope.beacon_block_root();
+        if !seen.insert(root) {
+            return Err(format!("two envelopes for block {root}"));
+        }
+    }
+    Ok(())
 }
 
 /// Take delivery of an `ExecutionPayloadEnvelopesByRange` answer.
@@ -610,11 +641,12 @@ fn retain_envelopes_in_range(
 /// so once it has been forwarded the same peer is asked for the slots after
 /// its last envelope ([`resume_range_after_envelopes`]), and range sync stays
 /// held meanwhile. An empty answer, or one that reaches the end, releases
-/// range sync; the envelopes still missing then are asked for by root, since
-/// the chain actor re-asks every slot for each parent still missing one. That
-/// includes whatever the answer left out before its last envelope, which is
-/// noticed where it shows ([`unlinked_neighbours`]) and not asked of this peer
-/// again.
+/// range sync, and so does one the request does not allow
+/// ([`check_envelope_range_answer`]), of which nothing is taken. The envelopes
+/// still missing then are asked for by root, since the chain actor re-asks
+/// every slot for each parent still missing one. That includes whatever the
+/// answer left out before its last envelope, which is noticed where it shows
+/// ([`unlinked_neighbours`]) and not asked of this peer again.
 pub(super) async fn handle_envelopes_by_range_response(
     server: &mut P2PServer,
     peer: PeerId,
@@ -637,9 +669,19 @@ pub(super) async fn handle_envelopes_by_range_response(
         return;
     }
 
-    let (envelopes, dropped) = retain_envelopes_in_range(envelopes, start_slot, end_slot);
-    if dropped > 0 {
-        debug!(%peer, start_slot, end_slot, dropped, "Dropping out-of-range envelopes");
+    // Refused whole, and settled as an empty answer would be: range sync is
+    // released, and the envelopes still missing are asked for by root.
+    if let Err(reason) = check_envelope_range_answer(&envelopes, start_slot, end_slot) {
+        debug!(
+            %peer,
+            start_slot,
+            end_slot,
+            received,
+            %reason,
+            "Refusing an ExecutionPayloadEnvelopesByRange answer"
+        );
+        release_envelope_gate(server, ctx, session).await;
+        return;
     }
     if let Some((earlier_slot, later_slot)) = unlinked_neighbours(&envelopes) {
         debug!(
@@ -702,38 +744,6 @@ mod tests {
             },
             signature: Default::default(),
         })
-    }
-
-    #[test]
-    fn a_by_root_envelope_answer_keeps_only_the_requested_root() {
-        let asked = H256::repeat_byte(1);
-        let other = H256::repeat_byte(2);
-        let answer = vec![envelope_for(5, other), envelope_for(5, asked)];
-
-        let (kept, dropped) = retain_requested_envelopes(answer, asked);
-
-        assert_eq!(kept, vec![envelope_for(5, asked)]);
-        assert_eq!(dropped, 1);
-    }
-
-    #[test]
-    fn a_range_envelope_answer_keeps_the_span_in_slot_order() {
-        let root = H256::repeat_byte(1);
-        let answer = vec![
-            envelope_for(12, root),
-            envelope_for(9, root),
-            envelope_for(10, root),
-            envelope_for(11, root),
-        ];
-
-        let (kept, dropped) = retain_envelopes_in_range(answer, 10, 11);
-
-        let slots: Vec<u64> = kept
-            .iter()
-            .map(|envelope| envelope.payload().slot_number)
-            .collect();
-        assert_eq!(slots, vec![10, 11]);
-        assert_eq!(dropped, 2);
     }
 
     /// What a range answer left out starts after its last envelope; an answer
@@ -973,10 +983,11 @@ mod tests {
             &(first_gloas_slot + 5..=first_gloas_slot + 9)
         ));
         // A chain with no gloas scheduled never does.
-        assert!(!range_reaches_gloas(
-            &Config::mainnet(),
-            &(0..=u64::MAX / 2)
-        ));
+        let unscheduled = Config::mainnet().with_fork_epoch(
+            ForkName::Gloas,
+            ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH,
+        );
+        assert!(!range_reaches_gloas(&unscheduled, &(0..=u64::MAX / 2)));
     }
 
     #[test]
@@ -1274,6 +1285,224 @@ mod tests {
         assert!(server.pending_envelope_requests.is_empty());
     }
 
+    /// A by-root answer that repeats the envelope it was asked for, or adds
+    /// one nobody asked for, is refused whole: an attempt spent on its
+    /// sender, and nothing forwarded, though the envelope asked for is in it.
+    #[tokio::test]
+    async fn a_by_root_answer_with_more_than_was_asked_is_refused() {
+        let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
+        let root = H256::repeat_byte(4);
+        let other = H256::repeat_byte(5);
+        let peer = PeerId::random();
+        pending_lookup(&mut server, root, 1);
+
+        for answer in [
+            vec![envelope_for(9, root), envelope_for(9, root)],
+            vec![envelope_for(9, root), envelope_for(8, other)],
+            vec![envelope_for(8, other), envelope_for(9, root)],
+        ] {
+            let refused = settle_by_root_answer(&mut server, peer, root, answer);
+            assert!(
+                matches!(refused, ByRootAnswer::Failed(FailedAttempt::Retry(_))),
+                "{refused:?}"
+            );
+        }
+        let pending = &server.pending_envelope_requests[&root];
+        assert_eq!(pending.attempts, 4);
+        assert!(pending.failed_peers.contains(&peer));
+
+        // The envelope alone still answers the lookup.
+        let taken = settle_by_root_answer(&mut server, peer, root, vec![envelope_for(9, root)]);
+        assert_eq!(taken, ByRootAnswer::Forward(vec![envelope_for(9, root)]));
+        assert!(server.pending_envelope_requests.is_empty());
+    }
+
+    fn refused(reason: &str) -> Result<(), String> {
+        Err(reason.to_owned())
+    }
+
+    /// A by-root answer carries at most one envelope per root asked, each of
+    /// a block asked for, and no block's envelope twice.
+    #[test]
+    fn a_by_root_answer_names_each_requested_block_once() {
+        let [one, two, three] = [4, 5, 6].map(H256::repeat_byte);
+        let check = |answered: &[H256], requested: &[H256]| {
+            let envelopes: Vec<_> = answered.iter().map(|&root| envelope_for(9, root)).collect();
+            check_envelope_root_answer(&envelopes, requested)
+        };
+        assert_eq!(check(&[], &[one]), Ok(()));
+        assert_eq!(check(&[one], &[one]), Ok(()));
+        assert_eq!(check(&[two, one], &[one, two]), Ok(()));
+        assert_eq!(check(&[two], &[one, two]), Ok(()));
+
+        let over = refused("2 items, more than the 1 the request allows");
+        assert_eq!(check(&[one, one], &[one]), over);
+        assert_eq!(check(&[one, two], &[one]), over);
+        let twice = refused(&format!("two envelopes for block {one}"));
+        assert_eq!(check(&[one, one], &[one, two]), twice);
+        let unasked = refused(&format!("block {three} was not asked for"));
+        assert_eq!(check(&[three], &[one]), unasked);
+        assert_eq!(check(&[one, three], &[one, two]), unasked);
+    }
+
+    /// The root [`range_answer`] gives the block of `slot`: another one for each
+    /// slot of any 256 in a row.
+    fn block_at(slot: u64) -> H256 {
+        H256::repeat_byte(slot as u8)
+    }
+
+    /// The envelopes of a range answer at `slots`, in the order given.
+    fn range_answer(slots: &[u64]) -> Vec<SignedExecutionPayloadEnvelope> {
+        slots
+            .iter()
+            .map(|&slot| envelope_for(slot, block_at(slot)))
+            .collect()
+    }
+
+    /// A range answer carries at most one envelope per slot asked, each at a
+    /// slot asked for, in strictly ascending slot order. A slot with no
+    /// payload is no fault.
+    #[test]
+    fn a_range_answer_is_bounded_and_strictly_ascending() {
+        let check = |slots: &[u64], start, end| {
+            check_envelope_range_answer(&range_answer(slots), start, end)
+        };
+        assert_eq!(check(&[], 20, 21), Ok(()));
+        assert_eq!(check(&[20, 21], 20, 21), Ok(()));
+        assert_eq!(check(&[20, 23], 20, 23), Ok(()));
+
+        assert_eq!(
+            check(&[20, 21, 22], 20, 21),
+            refused("3 items, more than the 2 the request allows")
+        );
+        assert_eq!(
+            check(&[21, 20], 20, 21),
+            refused("slot 20 follows slot 21"),
+            "an answer out of order is refused, not sorted"
+        );
+        assert_eq!(check(&[20, 20], 20, 21), refused("slot 20 follows slot 20"));
+        assert_eq!(
+            check(&[20, 22, 21], 20, 23),
+            refused("slot 21 follows slot 22")
+        );
+        // However wide the span, no answer passes the protocol's ceiling.
+        let over: Vec<u64> = (0..=MAX_REQUEST_PAYLOADS).collect();
+        let most = MAX_REQUEST_PAYLOADS;
+        assert_eq!(
+            check(&over, 0, u64::MAX),
+            refused(&format!(
+                "{} items, more than the {most} the request allows",
+                most + 1
+            ))
+        );
+    }
+
+    /// A block has one envelope, so a range answer that names one block at two
+    /// slots is refused, however far apart they are.
+    #[test]
+    fn a_range_answer_names_each_block_at_one_slot() {
+        let [one, two, three] = [4, 5, 6].map(H256::repeat_byte);
+        let check = |answered: &[(u64, H256)]| {
+            let envelopes: Vec<_> = answered
+                .iter()
+                .map(|&(slot, root)| envelope_for(slot, root))
+                .collect();
+            check_envelope_range_answer(&envelopes, 20, 23)
+        };
+        let twice = refused(&format!("two envelopes for block {one}"));
+        assert_eq!(check(&[(20, one), (21, two), (23, three)]), Ok(()));
+        assert_eq!(check(&[(20, one), (21, one)]), twice);
+        assert_eq!(check(&[(20, one), (21, two), (23, one)]), twice);
+    }
+
+    /// An envelope outside the span fails the answer. Both ends of the span
+    /// are in it, a span ending at `u64::MAX` included.
+    #[test]
+    fn a_range_answer_is_held_to_the_slots_asked_for() {
+        let check = |slots: &[u64], start, end| {
+            check_envelope_range_answer(&range_answer(slots), start, end)
+        };
+        assert_eq!(
+            check(&[19, 21], 20, 22),
+            refused("slot 19 was not asked for")
+        );
+        assert_eq!(
+            check(&[20, 23], 20, 22),
+            refused("slot 23 was not asked for")
+        );
+        assert_eq!(check(&[20, 22], 20, 22), Ok(()));
+
+        let top = u64::MAX;
+        assert_eq!(check(&[top - 1, top], top - 1, top), Ok(()));
+        assert_eq!(check(&[top], top, top), Ok(()));
+        assert_eq!(
+            check(&[top - 2, top], top - 1, top),
+            refused(&format!("slot {} was not asked for", top - 2))
+        );
+        assert_eq!(
+            check(&[0], top - 1, top),
+            refused("slot 0 was not asked for"),
+            "the span does not wrap"
+        );
+    }
+
+    /// A range answer the request does not allow is taken by nobody: none of
+    /// it reaches the chain actor, though envelopes asked for are in it, and
+    /// range sync goes on as after an empty answer, with nothing more asked
+    /// of the peer for the span. The same envelopes in bounds are forwarded,
+    /// and hold range sync until they are.
+    #[tokio::test]
+    async fn a_refused_range_answer_forwards_nothing_and_releases_range_sync() {
+        use crate::beacon::envelope_checks::tests::{Recorder, Seen};
+
+        let context = crate::req_resp::handlers::tests::elsewhere().await;
+        for (slots, taken) in [
+            (&[21, 20][..], false),
+            (&[20, 20], false),
+            (&[19, 20], false),
+            (&[20, 21, 22], false),
+            (&[20, 21], true),
+        ] {
+            let (mut server, peer) = gloas_server_with_a_peer().await;
+            let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+            server.blockchain = Some(Arc::new(Recorder(sender)));
+            let session = start_session(&mut server, peer, 20..22);
+            server.range_sync_state.as_mut().unwrap().envelopes_pending = true;
+            // Nothing is left to ask for once the envelopes are in, so only
+            // the gate is observed.
+            server.range_sync_state.as_mut().unwrap().current_range = 22..22;
+            let span = EnvelopeSpan {
+                start_slot: 20,
+                end_slot: 21,
+                follow_ups_until: Instant::now() + ENVELOPE_FOLLOW_UP_WINDOW,
+            };
+
+            handle_envelopes_by_range_response(
+                &mut server,
+                peer,
+                span,
+                Some(session),
+                range_answer(slots),
+                &context.context(),
+            )
+            .await;
+
+            let held = server.range_sync_state.as_ref().unwrap().envelopes_pending;
+            assert_eq!(held, taken, "{slots:?}");
+            assert!(server.outbound_requests.is_empty(), "{slots:?}");
+            // The last sender goes with the server: what is left in the
+            // channel after that is all the chain actor was sent.
+            if taken {
+                for slot in [20, 21] {
+                    let envelope = Seen::Envelope(block_at(slot), slot);
+                    assert_eq!(received.recv().await, Some(envelope));
+                }
+            }
+            drop(server);
+            assert_eq!(received.recv().await, None, "{slots:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_by_root_lookup_gives_up_when_the_ladder_is_spent() {
         let mut server = crate::test_support::unconnected_beacon_server(Config::mainnet(), 0).await;
@@ -1292,7 +1521,7 @@ mod tests {
     }
 
     /// The range answer reaches the chain actor after the blocks the batch
-    /// handed it, and in slot order, whichever order the peer listed them.
+    /// handed it, and in slot order, the order the peer must list them in.
     #[tokio::test]
     async fn range_envelopes_are_forwarded_after_the_batch_blocks_in_slot_order() {
         use crate::beacon::envelope_checks::tests::{Recorder, Seen};
@@ -1301,7 +1530,6 @@ mod tests {
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
         let chain = Arc::new(Recorder(sender));
         server.blockchain = Some(chain.clone());
-        let root = H256::repeat_byte(3);
 
         // What `handle_beacon_blocks_by_range_response` does before it asks
         // for the span's envelopes.
@@ -1315,10 +1543,10 @@ mod tests {
             );
         }
         // The handler's own steps, less the actor `Context` it also needs for
-        // the release message: filter to the span in slot order, then check
-        // and forward with a completion callback.
-        let (answer, _) =
-            retain_envelopes_in_range(vec![envelope_for(21, root), envelope_for(20, root)], 20, 21);
+        // the release message: judge the answer, then check and forward it
+        // with a completion callback.
+        let answer = range_answer(&[20, 21]);
+        assert_eq!(check_envelope_range_answer(&answer, 20, 21), Ok(()));
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
         envelope_checks::check_and_forward_then(
             &server,
@@ -1330,8 +1558,10 @@ mod tests {
 
         assert_eq!(received.recv().await, Some(Seen::Block(20)));
         assert_eq!(received.recv().await, Some(Seen::Block(21)));
-        assert_eq!(received.recv().await, Some(Seen::Envelope(root, 20)));
-        assert_eq!(received.recv().await, Some(Seen::Envelope(root, 21)));
+        for slot in [20, 21] {
+            let envelope = Seen::Envelope(block_at(slot), slot);
+            assert_eq!(received.recv().await, Some(envelope));
+        }
         // The release comes only after the last envelope was sent.
         assert_eq!(done_rx.recv().await, Some(()));
     }

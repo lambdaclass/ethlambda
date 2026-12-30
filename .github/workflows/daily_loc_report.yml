@@ -71,21 +71,29 @@ jobs:
       - name: Post results to workflow summary
         run: cat loc_report_github.txt >> "$GITHUB_STEP_SUMMARY"
 
+      # Daily reports go to #ethereum_clients_interno. Each secret is in its
+      # own variable, and the one to post to chosen by name: publish_slack.sh
+      # reads only that one, so a missing secret fails the step rather than
+      # posting to the other channel.
       - name: Post to Slack
         env:
-          SLACK_WEBHOOK: >-
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          WEBHOOK_TEST: ${{ secrets.ETHLAMBDA_TEST_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: >-
             ${{ (github.event_name == 'schedule' || inputs.target == 'prod')
-                && secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK
-                || secrets.ETHLAMBDA_TEST_SLACK_WEBHOOK }}
+                && 'ETHLAMBDA_INTERNO_SLACK_WEBHOOK'
+                || 'ETHLAMBDA_TEST_SLACK_WEBHOOK' }}
         run: bash .github/scripts/publish_slack.sh loc_report_slack.json
 
+      # Each chat id in its own variable, chosen below, for the same reason as
+      # the Slack webhooks: `cond && secrets.A || secrets.B` reads B whenever
+      # A is empty.
       - name: Post to Telegram (weekly, or manual opt-in)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ETHLAMBDA_CHAT_ID: >-
-            ${{ (github.event_name == 'schedule' || inputs.target == 'prod')
-                && secrets.TELEGRAM_ETHLAMBDA_CHAT_ID
-                || secrets.TELEGRAM_ETHLAMBDA_TEST_CHAT_ID }}
+          PROD_CHAT_ID: ${{ secrets.TELEGRAM_ETHLAMBDA_CHAT_ID }}
+          TEST_CHAT_ID: ${{ secrets.TELEGRAM_ETHLAMBDA_TEST_CHAT_ID }}
+          TO_PROD: ${{ github.event_name == 'schedule' || inputs.target == 'prod' }}
         run: |
           # Scheduled runs only post to Telegram on Monday (UTC).
           # Manual runs require post_telegram=true to opt in.
@@ -99,4 +107,15 @@ jobs:
             echo "Skipping Telegram post (manual run, post_telegram not enabled)"
             exit 0
           fi
-          bash .github/scripts/publish_telegram.sh loc_report_telegram.txt
+          if [[ "$TO_PROD" == "true" ]]; then
+            chat_id="$PROD_CHAT_ID"
+            chat_secret=TELEGRAM_ETHLAMBDA_CHAT_ID
+          else
+            chat_id="$TEST_CHAT_ID"
+            chat_secret=TELEGRAM_ETHLAMBDA_TEST_CHAT_ID
+          fi
+          if [[ -z "$chat_id" ]]; then
+            echo "::error::$chat_secret resolved to an empty value; nothing was sent"
+            exit 1
+          fi
+          TELEGRAM_ETHLAMBDA_CHAT_ID="$chat_id" bash .github/scripts/publish_telegram.sh loc_report_telegram.txt

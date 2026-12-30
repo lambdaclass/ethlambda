@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/validator/proposer_preferences reads its body before judging its headers, so a body past the size limit is a 413 whatever its Content-Type or Eth-Consensus-Version says
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::the_headers_are_judged_before_an_oversized_body
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index d6353b44..757645ea 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -112,7 +112,7 @@ pub(crate) fn routes() -> Router<Store> {
+         // POST alone, so another method is still a `405`.
+         .route(
+             "/eth/v1/validator/proposer_preferences",
+-            post(post_proposer_preferences.layer(middleware::from_fn(submission_headers))),
++            post(post_proposer_preferences),
+         )
+         .route(
+             "/eth/v1/beacon/proposer_preferences",

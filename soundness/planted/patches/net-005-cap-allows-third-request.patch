@@ -1,0 +1,16 @@
+# Planted bug: a peer may have three requests open on one protocol, one past the cap it enforces against this node
+# Invariant: NET-005
+# Expect: req_resp::request_gate::tests::a_third_request_waits_and_goes_out_when_one_of_the_two_ends
+diff --git a/crates/net/p2p/src/req_resp/request_gate.rs b/crates/net/p2p/src/req_resp/request_gate.rs
+index ab97c623..a3b371f6 100644
+--- a/crates/net/p2p/src/req_resp/request_gate.rs
++++ b/crates/net/p2p/src/req_resp/request_gate.rs
+@@ -167,7 +167,7 @@ impl<T> RequestGate<T> {
+             .or_default();
+         // A place freed while requests wait goes to the oldest of them at
+         // once (`finished`), so a free place with a queue is never seen here.
+-        if lane.open.len() < MAX_CONCURRENT_REQUESTS {
++        if lane.open.len() <= MAX_CONCURRENT_REQUESTS {
+             lane.open.insert(id);
+             return Admission::Send(item);
+         }

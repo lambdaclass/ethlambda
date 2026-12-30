@@ -1,4 +1,4 @@
-.PHONY: help fmt lint inert-paths-check prost-limit-check bench update cooldown-check update-cargo-lock check-cargo-lock docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-ethrex test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
+.PHONY: help fmt lint inert-paths-check prost-limit-check git-deps-check bench update cooldown-check update-cargo-lock check-cargo-lock docker-build shadow-build shadow-docker-build run-devnet test test-consensus test-node test-beacon test-beacon-mainnet test-beacon-minimal consensus-spec-tests cryptography-specs docs docs-deps docs-serve slashing-protection-interchange-tests
 
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -6,13 +6,11 @@ help: ## 📚 Show help for each of the Makefile recipes
 fmt: ## 🎨 Format all code using rustfmt
 	cargo fmt --all
 
-lint: inert-paths-check prost-limit-check ## 🔍 Run clippy on all workspace crates
+lint: inert-paths-check prost-limit-check git-deps-check ## 🔍 Run clippy on all workspace crates
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	# The spectests are `test = false` (stale leanSpec fixtures), which
 	# `--all-targets` skips: lint them by name so they keep compiling
 	cargo clippy --locked --workspace --test forkchoice_spectests --test signature_spectests --test stf_spectests --test ssz_spectests --test interchange_vectors -- -D warnings
-	# The binary's `include-ethrex` code is cfg'd out of the passes above
-	cargo clippy --locked --workspace --all-targets --features ethlambda/include-ethrex -- -D warnings
 	# Storage alone, with its `rocksdb` feature off: in a workspace build the
 	# binary turns the feature on, so a test that needs it would pass above
 	# and break a plain `cargo test -p ethlambda-storage`. Same as CI's Lint
@@ -31,9 +29,10 @@ lint: inert-paths-check prost-limit-check ## 🔍 Run clippy on all workspace cr
 # - Each macro line plus the two after it, which catches the form rustfmt
 #   produces for a long path: `include_str!(` with the path on the next line. A
 #   path assembled further away (`concat!` across many lines) or a file opened
-#   at run time still gets past it; CLAUDE.md ("Docs-only changes skip CI")
-#   states the rule for those. A line after the macro that is not its path (a
-#   comment naming `docs/`, say) can match too: a false positive, see below.
+#   at run time still gets past it; docs/development.md ("Docs-only changes
+#   skip CI") states the rule for those. A line after the macro that is not its
+#   path (a comment naming `docs/`, say) can match too: a false positive, see
+#   below.
 # - Only the source lines are matched (`grep -h`), not the file name grep would
 #   put in front of each, so a `.rs` file that itself lives under a `docs/`
 #   directory is not a hit for its own path. The second scan, run only on a
@@ -100,24 +99,14 @@ TEST=cargo test --locked --profile release-fast
 # else.
 CONSENSUS_CRATES=ethlambda-types ethlambda-fork-choice ethlambda-state-transition ethlambda-blockchain ethlambda-crypto ethlambda-ssz-tree
 
-# The embedded execution client, tested apart from both halves: ethrex's RPC
-# and node crates are a large build neither half otherwise needs, so it runs as
-# a third part, in parallel with them. `test-node` excludes it.
-ETHREX_CRATES=ethlambda-ethrex
-
-test: test-consensus test-node test-ethrex ## 🧪 Run all tests
+test: test-consensus test-node ## 🧪 Run all tests
 
 test-consensus: leanSpec/fixtures ## 🧪 Run the consensus half of the workspace suite
 	$(TEST) $(addprefix -p ,$(CONSENSUS_CRATES))
 
 test-node: leanSpec/fixtures slashing-protection-interchange-tests ## 🧪 Run the node half of the workspace suite
-	$(TEST) --workspace $(addprefix --exclude ,$(CONSENSUS_CRATES) $(ETHREX_CRATES))
+	$(TEST) --workspace $(addprefix --exclude ,$(CONSENSUS_CRATES))
 	$(TEST) -p ethlambda-validator --test interchange_vectors
-
-# The engine and the binary run again with the feature on, for their
-# `include-ethrex` code: the in-process transport and the `--ethrex.*` flags.
-test-ethrex: ## 🧪 Run the embedded-ethrex tests (include-ethrex feature)
-	$(TEST) $(addprefix -p ,$(ETHREX_CRATES)) -p ethlambda-engine -p ethlambda --features ethlambda/include-ethrex
 
 # The spec binary selects its preset at runtime from BEACON_SPEC_PRESET, so both
 # presets run off one build of it.
@@ -220,6 +209,14 @@ check-cargo-lock: ## 🔍 Fail if a Cargo.lock file is out of sync with its mani
 	cargo metadata --locked --format-version 1 --manifest-path tooling/heap-profile/Cargo.toml > /dev/null
 	cargo metadata --locked --format-version 1 --manifest-path tooling/rpc_bench/Cargo.toml > /dev/null
 
+# A crate of a git dependency that cargo reads one way while resolving this
+# workspace and another way on its own makes `cargo install --locked` fail,
+# which no build notices: it is how installing v2.0.0 that way came to fail.
+# The script says how that happens and what it compares. It needs the
+# dependencies fetched and builds nothing; `make lint` and CI's Lint job run it.
+git-deps-check: ## 🔎 Fail if cargo reads a git dependency's crate differently from Cargo.lock
+	@python3 .github/scripts/check_git_dependencies.py
+
 BENCH_ARGS ?= synthetic --mock-crypto
 
 bench: ## 🏁 Benchmark block building offline (override BENCH_ARGS to customize)
@@ -275,7 +272,7 @@ leanSpec/fixtures:
 # definition of correctness for that module, so it should move only when we choose
 # to move it. The release publishes no checksums for these assets, so unlike the
 # leanSpec bundle below there is nothing to verify against.
-CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.0-beta.6
+CONSENSUS_SPEC_TESTS_VERSION ?= v1.7.3
 CONSENSUS_SPEC_TESTS_BASE_URL ?= https://github.com/ethereum/consensus-specs/releases/download/$(CONSENSUS_SPEC_TESTS_VERSION)
 
 # Which fixture trees to fetch. A run reads its own preset's tree and nothing

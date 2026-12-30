@@ -1,0 +1,20 @@
+# Planted bug: POST /eth/v1/validator/{pubkey}/feerecipient reads its body through axum::Json again, which skips a member the request does not define without checking it is UTF-8, so such a request sets the fee recipient
+# Invariant: API-006
+# Expect: http_api::proposer::tests::a_body_that_is_not_utf8_is_refused_without_changing_settings
+diff --git a/crates/validator/src/http_api/proposer.rs b/crates/validator/src/http_api/proposer.rs
+index a95e6235..816b5473 100644
+--- a/crates/validator/src/http_api/proposer.rs
++++ b/crates/validator/src/http_api/proposer.rs
+@@ -327,10 +327,10 @@ pub async fn get_fee_recipient(
+ pub async fn set_fee_recipient(
+     State(context): State<KeymanagerContext>,
+     Path(pubkey): Path<String>,
+-    body: Result<Utf8Json<ObjectBody<SetFeeRecipientRequest>>, Utf8JsonRejection>,
++    body: Result<Json<ObjectBody<SetFeeRecipientRequest>>, JsonRejection>,
+ ) -> Result<StatusCode, ApiError> {
+     let pubkey = parse_path_key(&pubkey)?;
+-    let Utf8Json(ObjectBody(request)) = body?;
++    let Json(ObjectBody(request)) = body?;
+     let address = fee_recipient_from_text(&request.ethaddress)
+         .map_err(|why| ApiError::BadRequest(format!("ethaddress {why}")))?;
+ 

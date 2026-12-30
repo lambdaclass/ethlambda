@@ -4,6 +4,10 @@ name: Nightly Performance Benchmarks
 # micro-benchmarks (BLS batch verification, KZG batch verification, 1M-validator
 # fork-choice weights, fast confirmation, 2.4M pubkey cache ingest, and
 # validator duties at scale), publishing a summary table and JSON artifacts.
+#
+# A green scheduled run also posts its summary to #ethereum_clients_interno
+# (a manual run only when asked to, through `target`). Whether the run passed
+# or failed is posted by ci_slack_notifications.yml.
 
 on:
   schedule:
@@ -21,6 +25,15 @@ on:
           - crypto-consensus
           - validator-storage
         default: all
+      target:
+        description: "Post the summary to Slack: not at all, the test channel, or prod"
+        required: false
+        type: choice
+        options:
+          - none
+          - test
+          - prod
+        default: none
 
 permissions:
   contents: read
@@ -138,3 +151,28 @@ jobs:
           path: ${{ runner.temp }}/perf-results
           retention-days: 30
           if-no-files-found: warn
+
+      # After the upload, so the card's artifact link has something to open.
+      # Each secret is in its own variable, and the one to post to chosen by
+      # name: publish_slack.sh reads only that one, so a missing secret fails
+      # the step rather than posting to the other channel.
+      - name: Post daily benchmark report to Slack
+        if: success() && (github.event_name == 'schedule' || inputs.target != 'none')
+        env:
+          WEBHOOK_INTERNO: ${{ secrets.ETHLAMBDA_INTERNO_SLACK_WEBHOOK }}
+          WEBHOOK_TEST: ${{ secrets.ETHLAMBDA_TEST_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: >-
+            ${{ (github.event_name == 'schedule' || inputs.target == 'prod')
+                && 'ETHLAMBDA_INTERNO_SLACK_WEBHOOK'
+                || 'ETHLAMBDA_TEST_SLACK_WEBHOOK' }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/format_slack_message.py daily-perf \
+            --results-dir "$RUNNER_TEMP/perf-results" --sha "$SHA" \
+            --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL" \
+            --output "$RUNNER_TEMP/perf-slack.json"
+          bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/perf-slack.json"

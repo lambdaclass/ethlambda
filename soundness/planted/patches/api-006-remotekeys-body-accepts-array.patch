@@ -1,0 +1,32 @@
+# Planted bug: the remote key import body is also read from a JSON array, its remote_keys taken by position as a derived Deserialize takes it
+# Invariant: API-006
+# Expect: http_api::remotekeys::tests::a_body_that_is_not_an_object_is_refused
+diff --git a/crates/validator/src/http_api/remotekeys.rs b/crates/validator/src/http_api/remotekeys.rs
+index 96166ee2..d5e8ff21 100644
+--- a/crates/validator/src/http_api/remotekeys.rs
++++ b/crates/validator/src/http_api/remotekeys.rs
+@@ -94,13 +94,23 @@ enum ImportMember {
+ 
+ impl<'de> Deserialize<'de> for ImportRequest {
+     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+-        deserializer.deserialize_map(ImportRequestVisitor)
++        deserializer.deserialize_any(ImportRequestVisitor)
+     }
+ }
+ 
+ struct ImportRequestVisitor;
+ 
+ impl<'de> serde::de::Visitor<'de> for ImportRequestVisitor {
++    fn visit_seq<A: serde::de::SeqAccess<'de>>(
++        self,
++        mut seq: A,
++    ) -> Result<ImportRequest, A::Error> {
++        let remote_keys = seq
++            .next_element()?
++            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
++        Ok(ImportRequest { remote_keys })
++    }
++
+     type Value = ImportRequest;
+ 
+     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -113,6 +113,11 @@ macro_rules! check_light_client {
 }
 
 #[derive(serde::Deserialize)]
+struct Meta {
+    valid: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct RootFile {
     root: String,
 }

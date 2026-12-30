@@ -579,21 +579,47 @@ pub mod mainnet {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
-    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    // --- Type-specific SSZ bounds of gloas messages ---
     //
-    // A progressive list has no limit, so from gloas these three wire
-    // messages bound their uncompressed size here instead of through their
-    // type. Each equals the largest encoding of the bounded electra (or, for
-    // the bid, fulu-sized) type it replaces.
+    // The largest encoding of three wire messages whose lists are progressive,
+    // read before a payload is decompressed. The specification listed them as
+    // preset values while those lists had no limit (through v1.7.0-beta.5);
+    // since v1.7.1 they follow from the types, as every other message's does.
+
+    use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
+
+    /// Fixed 32-byte non-CL-root fields (`ExecutionBlockHash`, `Bytes32`).
+    const BYTES32_SIZE: usize = 32;
+
+    /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
+    /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
+    /// each).
+    const ATTESTATION_DATA_SIZE: usize = 4 * 8 + 3 * HASH_SIZE;
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (8 + 4 + BLS_SIGNATURE_SIZE)
+        + (4 + ATTESTATION_DATA_SIZE
+            + BLS_SIGNATURE_SIZE
+            + MAX_COMMITTEES_PER_SLOT.div_ceil(8)
+            + (MAX_VALIDATORS_PER_SLOT / 8 + 1));
 
     /// The most bytes a gloas `AttesterSlashing` may encode to.
-    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 2_097_616;
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize =
+        8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+    ///
+    /// `ExecutionPayloadBid` carries two CL roots (`parent_block_root`,
+    /// `execution_requests_root`), two EL block hashes (`parent_block_hash`,
+    /// `block_hash`), and `prev_randao` (`Bytes32`).
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (2 * HASH_SIZE
+            + 3 * BYTES32_SIZE
+            + ADDRESS_SIZE
+            + 5 * 8
+            + 4
+            + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 }
 
 /// The minimal preset: the same shape as [`mainnet`], scaled down so spec test
@@ -1106,18 +1132,44 @@ pub mod minimal {
     /// builder payments owed for the previous and current epoch.
     pub const BUILDER_PENDING_PAYMENTS_LENGTH: usize = 2 * SLOTS_PER_EPOCH as usize;
 
-    // --- Type-specific SSZ bounds (EIP-7688, `gloas/p2p-interface.md`) ---
+    // --- Type-specific SSZ bounds of gloas messages ---
+
+    use crate::beacon::primitives::{ADDRESS_SIZE, BLS_SIGNATURE_SIZE, HASH_SIZE, KZG_POINT_SIZE};
+
+    /// Fixed 32-byte non-CL-root fields (`ExecutionBlockHash`, `Bytes32`).
+    const BYTES32_SIZE: usize = 32;
+
+    /// Fixed SSZ size of `AttestationData`: `slot` (8) + `index` (8) +
+    /// `beacon_block_root` (`HASH_SIZE`) + two `Checkpoint`s (`8 + HASH_SIZE`
+    /// each).
+    const ATTESTATION_DATA_SIZE: usize = 4 * 8 + 3 * HASH_SIZE;
 
     /// The most bytes a gloas `SignedAggregateAndProof` may encode to.
     /// Smaller than mainnet's because `MAX_COMMITTEES_PER_SLOT` is.
-    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 1_462;
+    pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (8 + 4 + BLS_SIGNATURE_SIZE)
+        + (4 + ATTESTATION_DATA_SIZE
+            + BLS_SIGNATURE_SIZE
+            + MAX_COMMITTEES_PER_SLOT.div_ceil(8)
+            + (MAX_VALIDATORS_PER_SLOT / 8 + 1));
 
     /// The most bytes a gloas `AttesterSlashing` may encode to. Smaller than
     /// mainnet's because `MAX_VALIDATORS_PER_SLOT` is.
-    pub const MAX_ATTESTER_SLASHING_SIZE: usize = 131_536;
+    pub const MAX_ATTESTER_SLASHING_SIZE: usize =
+        8 + 2 * (4 + ATTESTATION_DATA_SIZE + BLS_SIGNATURE_SIZE + MAX_VALIDATORS_PER_SLOT * 8);
 
     /// The most bytes a `SignedExecutionPayloadBid` may encode to.
-    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = 196_932;
+    ///
+    /// `ExecutionPayloadBid` carries two CL roots (`parent_block_root`,
+    /// `execution_requests_root`), two EL block hashes (`parent_block_hash`,
+    /// `block_hash`), and `prev_randao` (`Bytes32`).
+    pub const MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE: usize = (4 + BLS_SIGNATURE_SIZE)
+        + (2 * HASH_SIZE
+            + 3 * BYTES32_SIZE
+            + ADDRESS_SIZE
+            + 5 * 8
+            + 4
+            + MAX_BLOB_COMMITMENTS_PER_BLOCK * KZG_POINT_SIZE);
 }
 
 // ================================================================
@@ -1875,6 +1927,13 @@ mod tests {
 
         assert_eq!(mainnet::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16_384);
         assert_eq!(minimal::MAX_BUILDERS_PER_WITHDRAWALS_SWEEP, 16);
+
+        assert_eq!(mainnet::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, 16_829);
+        assert_eq!(mainnet::MAX_ATTESTER_SLASHING_SIZE, 2_097_616);
+        assert_eq!(mainnet::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, 196_932);
+        assert_eq!(minimal::MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE, 1_462);
+        assert_eq!(minimal::MAX_ATTESTER_SLASHING_SIZE, 131_536);
+        assert_eq!(minimal::MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE, 196_932);
     }
 
     /// Every derived constant computed from more than one preset value, checked

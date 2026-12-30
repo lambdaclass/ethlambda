@@ -1,0 +1,16 @@
+# Planted bug: a gloas sidecar of a column range answer may name the fulu block of an earlier slot
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_has_each_block_at_one_slot
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..ec77ad59 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4466,7 +4466,7 @@ fn check_column_range_answer(
+             return Err(format!("slot {next_slot} follows slot {previous_slot}"));
+         }
+         if next_slot > previous_slot {
+-            if has_gloas {
++            if has_gloas && matches!(previous, DataColumnSidecar::Gloas(_)) {
+                 earlier_blocks.insert(previous.block_root());
+             }
+             if let DataColumnSidecar::Gloas(next) = next

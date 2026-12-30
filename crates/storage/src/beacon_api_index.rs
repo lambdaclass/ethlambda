@@ -54,9 +54,9 @@ use ethlambda_types::{
         containers::{BeaconState, SignedBeaconBlock},
         fork::ForkName,
         fork_choice::PayloadStatusEnum,
-        primitives::BlsSignature,
+        primitives::{BlsSignature, Root},
     },
-    primitives::H256,
+    primitives::HASH_SIZE,
 };
 
 use crate::{
@@ -104,15 +104,15 @@ pub const BACKFILL_BATCH: usize = 256;
 pub struct BlockSummary {
     pub slot: u64,
     pub proposer_index: u64,
-    pub parent_root: H256,
+    pub parent_root: Root,
     /// The block's declared post-state root.
-    pub state_root: H256,
-    pub body_root: H256,
+    pub state_root: Root,
+    pub body_root: Root,
     pub fork: ForkName,
     pub signature: BlsSignature,
 }
 
-const BLOCK_SUMMARY_LEN: usize = 8 + 8 + 32 + 32 + 32 + 1 + 96;
+const BLOCK_SUMMARY_LEN: usize = 8 + 8 + 3 * HASH_SIZE + 1 + 96;
 
 impl BlockSummary {
     /// The summary of `block`. Hashes the body once, for `body_root`.
@@ -145,15 +145,15 @@ impl BlockSummary {
             return None;
         }
         let u64_at = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
-        let root_at = |at: usize| H256(bytes[at..at + 32].try_into().unwrap());
+        let root_at = |at: usize| Root::from_slice(&bytes[at..at + HASH_SIZE]);
         Some(Self {
             slot: u64_at(0),
             proposer_index: u64_at(8),
             parent_root: root_at(16),
-            state_root: root_at(48),
-            body_root: root_at(80),
-            fork: ForkName::from_selector(bytes[112])?,
-            signature: BlsSignature(bytes[113..].try_into().ok()?),
+            state_root: root_at(16 + HASH_SIZE),
+            body_root: root_at(16 + 2 * HASH_SIZE),
+            fork: ForkName::from_selector(bytes[16 + 3 * HASH_SIZE])?,
+            signature: BlsSignature(bytes[16 + 3 * HASH_SIZE + 1..].try_into().ok()?),
         })
     }
 }
@@ -173,12 +173,12 @@ pub enum StateLocationKind {
 /// stored state it is, or is advanced from, and the slot it is at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateLocation {
-    pub block_root: H256,
+    pub block_root: Root,
     pub state_slot: u64,
     pub kind: StateLocationKind,
 }
 
-const STATE_LOCATION_LEN: usize = 32 + 8 + 1;
+const STATE_LOCATION_LEN: usize = HASH_SIZE + 8 + 1;
 
 impl StateLocation {
     fn encode(&self) -> Vec<u8> {
@@ -197,9 +197,9 @@ impl StateLocation {
             return None;
         }
         Some(Self {
-            block_root: H256(bytes[..32].try_into().ok()?),
-            state_slot: u64::from_be_bytes(bytes[32..40].try_into().ok()?),
-            kind: match bytes[40] {
+            block_root: Root::try_from_slice(&bytes[..HASH_SIZE])?,
+            state_slot: u64::from_be_bytes(bytes[HASH_SIZE..HASH_SIZE + 8].try_into().ok()?),
+            kind: match bytes[HASH_SIZE + 8] {
                 0 => StateLocationKind::BlockPostState,
                 1 => StateLocationKind::Advanced,
                 _ => return None,
@@ -214,7 +214,7 @@ impl StateLocation {
     /// merkle root otherwise. Never the stored representation's plain
     /// `hash_tree_root`, which differs from the canonical root whenever the
     /// cache is filled.
-    pub fn of(block_root: H256, state: &BeaconState) -> (H256, Self) {
+    pub fn of(block_root: Root, state: &BeaconState) -> (Root, Self) {
         let kind = if state.slot() == state.latest_block_header().slot {
             StateLocationKind::BlockPostState
         } else {
@@ -287,7 +287,7 @@ pub struct IndexState {
 
 /// How long an [`IndexState::cursor`] is: a `BlockHeaders` key, which is a
 /// block root.
-const INDEX_CURSOR_LEN: usize = 32;
+const INDEX_CURSOR_LEN: usize = HASH_SIZE;
 
 /// An encoded [`IndexState`] before its cursor: revision, completeness flag,
 /// indexed count and the cursor's length.
@@ -361,23 +361,23 @@ pub enum BackfillProgress {
     Complete,
 }
 
-fn block_key(root: &H256) -> Vec<u8> {
+fn block_key(root: &Root) -> Vec<u8> {
     [BLOCK, &root.0].concat()
 }
 
-fn slot_key(slot: u64, root: &H256) -> Vec<u8> {
+fn slot_key(slot: u64, root: &Root) -> Vec<u8> {
     [SLOT, &slot.to_be_bytes(), &root.0].concat()
 }
 
-fn parent_key(parent: &H256, slot: u64, root: &H256) -> Vec<u8> {
+fn parent_key(parent: &Root, slot: u64, root: &Root) -> Vec<u8> {
     [PARENT, &parent.0, &slot.to_be_bytes(), &root.0].concat()
 }
 
-fn state_key(state_root: &H256) -> Vec<u8> {
+fn state_key(state_root: &Root) -> Vec<u8> {
     [STATE, &state_root.0].concat()
 }
 
-fn execution_key(root: &H256) -> Vec<u8> {
+fn execution_key(root: &Root) -> Vec<u8> {
     [EXECUTION, &root.0].concat()
 }
 
@@ -392,12 +392,17 @@ fn pending_proposer_key(slot: u64, proposer: u64) -> Vec<u8> {
 
 /// The roots a parked-proposer row records: one or two. `None` for a row of
 /// any other length, which reads as unknown.
-fn decode_pending_proposer_roots(bytes: &[u8]) -> Option<Vec<H256>> {
-    let count = bytes.len() / 32;
-    if !bytes.len().is_multiple_of(32) || count == 0 || count > MAX_PENDING_PROPOSER_ROOTS {
+fn decode_pending_proposer_roots(bytes: &[u8]) -> Option<Vec<Root>> {
+    let count = bytes.len() / HASH_SIZE;
+    if !bytes.len().is_multiple_of(HASH_SIZE) || count == 0 || count > MAX_PENDING_PROPOSER_ROOTS {
         return None;
     }
-    Some(bytes.chunks_exact(32).map(H256::from_slice).collect())
+    Some(
+        bytes
+            .chunks_exact(HASH_SIZE)
+            .map(Root::from_slice)
+            .collect(),
+    )
 }
 
 /// What a newly parked block does to its parked-proposer row
@@ -447,14 +452,14 @@ pub(crate) enum CursorUpdate {
     /// `NotValidated` ancestors for good.
     Keep,
     /// Record where the unfinished promotion resumes.
-    Set(H256),
+    Set(Root),
     /// Remove the row: no promotion is unfinished.
     Clear,
 }
 
 /// The three rows a beacon block contributes: its summary and its slot and
 /// parent entries. Written in the batch that writes the block itself.
-pub(crate) fn block_entries(root: &H256, block: &SignedBeaconBlock) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn block_entries(root: &Root, block: &SignedBeaconBlock) -> Vec<(Vec<u8>, Vec<u8>)> {
     let summary = BlockSummary::of(block);
     vec![
         (block_key(root), summary.encode()),
@@ -467,7 +472,7 @@ pub(crate) fn block_entries(root: &H256, block: &SignedBeaconBlock) -> Vec<(Vec<
 }
 
 /// The row recording where the state with `state_root` lives.
-pub(crate) fn state_entry(state_root: &H256, location: &StateLocation) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn state_entry(state_root: &Root, location: &StateLocation) -> (Vec<u8>, Vec<u8>) {
     (state_key(state_root), location.encode())
 }
 
@@ -485,7 +490,7 @@ fn storage(err: crate::api::Error) -> Error {
 
 /// Whether a summary row is indexed for the block at `root`, which only an
 /// import or the backfill writes.
-pub(crate) fn is_indexed_in(view: &dyn StorageReadView, root: &H256) -> Result<bool, Error> {
+pub(crate) fn is_indexed_in(view: &dyn StorageReadView, root: &Root) -> Result<bool, Error> {
     view.contains(Table::Metadata, &block_key(root))
         .map_err(storage)
 }
@@ -497,7 +502,7 @@ pub(crate) fn is_indexed_in(view: &dyn StorageReadView, root: &H256) -> Result<b
 /// Read failures and rows that do not decode are errors, never a `None`.
 pub(crate) fn indexed_block_summary_in(
     view: &dyn StorageReadView,
-    root: &H256,
+    root: &Root,
 ) -> Result<Option<BlockSummary>, Error> {
     match view
         .read_with(Table::Metadata, &block_key(root), BlockSummary::decode)
@@ -511,7 +516,10 @@ pub(crate) fn indexed_block_summary_in(
 
 /// A block's slot and parent root, read through `view`: off its summary row
 /// when one is indexed, else out of its block row.
-fn block_link_in(view: &dyn StorageReadView, root: &H256) -> Result<Option<(u64, H256)>, Error> {
+pub(crate) fn block_link_in(
+    view: &dyn StorageReadView,
+    root: &Root,
+) -> Result<Option<(u64, Root)>, Error> {
     if let Some(summary) = indexed_block_summary_in(view, root)? {
         return Ok(Some((summary.slot, summary.parent_root)));
     }
@@ -542,7 +550,7 @@ pub(crate) struct FinalizedChain {
     /// block's ancestors. `None` when no row of it is known to.
     indexed_through: Option<u64>,
     /// The finalized block's ancestors above `indexed_through`, by slot.
-    walked: std::collections::BTreeMap<u64, H256>,
+    walked: std::collections::BTreeMap<u64, Root>,
 }
 
 impl FinalizedChain {
@@ -587,7 +595,7 @@ impl FinalizedChain {
     /// Whether the block at `root` and `slot` is finalized. `indexed` says
     /// whether the canonical index, in the view this was read from, names it
     /// at its slot.
-    pub(crate) fn contains(&self, root: &H256, slot: u64, indexed: bool) -> bool {
+    pub(crate) fn contains(&self, root: &Root, slot: u64, indexed: bool) -> bool {
         if slot > self.checkpoint.slot {
             return false;
         }
@@ -611,7 +619,7 @@ impl Store {
     /// Read failures and rows that do not decode are errors, never a `None`,
     /// and so is a block row that decodes as a lean block: it has no beacon
     /// summary (its accessors panic), and a beacon store never writes one.
-    pub fn api_block_summary(&self, root: &H256) -> Result<Option<BlockSummary>, Error> {
+    pub fn api_block_summary(&self, root: &Root) -> Result<Option<BlockSummary>, Error> {
         if let Some(summary) = self.api_indexed_block_summary(root)? {
             return Ok(Some(summary));
         }
@@ -629,13 +637,13 @@ impl Store {
     /// which decodes the whole block and hashes its body.
     ///
     /// Read failures and rows that do not decode are errors, never a `None`.
-    pub fn api_indexed_block_summary(&self, root: &H256) -> Result<Option<BlockSummary>, Error> {
+    pub fn api_indexed_block_summary(&self, root: &Root) -> Result<Option<BlockSummary>, Error> {
         let view = self.backend_ref().begin_read().map_err(storage)?;
         indexed_block_summary_in(view.as_ref(), root)
     }
 
     /// Every indexed block root at `slot`, on any branch, in root order.
-    pub fn api_block_roots_at_slot(&self, slot: u64) -> Result<Vec<H256>, Error> {
+    pub fn api_block_roots_at_slot(&self, slot: u64) -> Result<Vec<Root>, Error> {
         self.api_block_roots_at_slot_capped(slot, usize::MAX)
     }
 
@@ -646,7 +654,7 @@ impl Store {
         &self,
         slot: u64,
         limit: usize,
-    ) -> Result<Vec<H256>, Error> {
+    ) -> Result<Vec<Root>, Error> {
         let prefix = [SLOT, &slot.to_be_bytes()].concat();
         let view = self.backend_ref().begin_read().map_err(storage)?;
         let mut roots = Vec::new();
@@ -658,16 +666,16 @@ impl Store {
             let (key, _) = entry.map_err(storage)?;
             let root = key
                 .get(prefix.len()..)
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .and_then(Root::try_from_slice)
                 .ok_or_else(|| Error::CorruptIndex("slot index key".to_owned()))?;
-            roots.push(H256(root));
+            roots.push(root);
         }
         Ok(roots)
     }
 
     /// Every indexed child of `parent_root`, on any branch, as
     /// `(slot, root)` in slot order.
-    pub fn api_block_children(&self, parent_root: &H256) -> Result<Vec<(u64, H256)>, Error> {
+    pub fn api_block_children(&self, parent_root: &Root) -> Result<Vec<(u64, Root)>, Error> {
         self.api_block_children_capped(parent_root, None, usize::MAX)
     }
 
@@ -677,10 +685,10 @@ impl Store {
     /// stops at `limit`, so neither filter reads or keeps rows it drops.
     pub fn api_block_children_capped(
         &self,
-        parent_root: &H256,
+        parent_root: &Root,
         slot: Option<u64>,
         limit: usize,
-    ) -> Result<Vec<(u64, H256)>, Error> {
+    ) -> Result<Vec<(u64, Root)>, Error> {
         let mut prefix = [PARENT, &parent_root.0].concat();
         let parent_prefix_len = prefix.len();
         if let Some(slot) = slot {
@@ -696,10 +704,10 @@ impl Store {
             let (key, _) = entry.map_err(storage)?;
             let rest = key
                 .get(parent_prefix_len..)
-                .filter(|rest| rest.len() == 40)
+                .filter(|rest| rest.len() == 8 + HASH_SIZE)
                 .ok_or_else(|| Error::CorruptIndex("parent index key".to_owned()))?;
             let slot = u64::from_be_bytes(rest[..8].try_into().expect("8 bytes"));
-            children.push((slot, H256(rest[8..].try_into().expect("32 bytes"))));
+            children.push((slot, Root::from_slice(&rest[8..])));
         }
         Ok(children)
     }
@@ -711,7 +719,7 @@ impl Store {
     /// A hit says where the state *was* stored, not that it still is: a
     /// caller rebuilding it must still find the block's state, which
     /// finalized-state pruning may since have deleted.
-    pub fn api_state_location(&self, state_root: &H256) -> Result<Option<StateLocation>, Error> {
+    pub fn api_state_location(&self, state_root: &Root) -> Result<Option<StateLocation>, Error> {
         if let Some(location) = self.recent_state_location(state_root) {
             return Ok(Some(location));
         }
@@ -732,7 +740,7 @@ impl Store {
 
     /// The persisted execution verdict on `root`'s payload, `None` when none
     /// was ever recorded.
-    pub fn api_execution_verdict(&self, root: &H256) -> Result<Option<ExecutionVerdict>, Error> {
+    pub fn api_execution_verdict(&self, root: &Root) -> Result<Option<ExecutionVerdict>, Error> {
         let view = self.backend_ref().begin_read().map_err(storage)?;
         Self::read_execution_verdict(view.as_ref(), root)
     }
@@ -758,7 +766,7 @@ impl Store {
     /// chain actor's import and validation paths, whose consensus work must
     /// not stop over an API-only row, and a missing row reads as "unknown",
     /// which the API answers conservatively.
-    pub fn record_execution_verdict(&self, root: H256, verdict: ExecutionVerdict) {
+    pub fn record_execution_verdict(&self, root: Root, verdict: ExecutionVerdict) {
         if self.chain != Chain::Beacon {
             return;
         }
@@ -782,7 +790,7 @@ impl Store {
 
     /// The root an unfinished `VALID` promotion resumes from, `None` when
     /// every promotion finished. A row that is not one root is an error.
-    pub(crate) fn api_promotion_cursor(&self) -> Result<Option<H256>, Error> {
+    pub(crate) fn api_promotion_cursor(&self) -> Result<Option<Root>, Error> {
         let view = self.backend_ref().begin_read().map_err(storage)?;
         let Some(bytes) = view
             .get(Table::Metadata, PROMOTION_CURSOR)
@@ -790,10 +798,10 @@ impl Store {
         else {
             return Ok(None);
         };
-        if bytes.len() != 32 {
+        if bytes.len() != HASH_SIZE {
             return Err(Error::CorruptIndex("execution promotion cursor".to_owned()));
         }
-        Ok(Some(H256::from_slice(&bytes)))
+        Ok(Some(Root::from_slice(&bytes)))
     }
 
     /// Mark every root in `promoted` `Valid` and apply `cursor` to the
@@ -801,7 +809,7 @@ impl Store {
     /// without the other.
     pub(crate) fn write_promotions(
         &self,
-        promoted: &[H256],
+        promoted: &[Root],
         cursor: CursorUpdate,
     ) -> Result<(), Error> {
         let valid = vec![ExecutionVerdict::Valid.encode()];
@@ -837,7 +845,7 @@ impl Store {
         &self,
         slot: u64,
         proposer: u64,
-        root: H256,
+        root: Root,
     ) -> PendingProposerRow {
         let key = pending_proposer_key(slot, proposer);
         let held = self
@@ -891,7 +899,7 @@ impl Store {
     pub(crate) fn for_each_pending_proposer_row(
         &self,
         from_slot: u64,
-        mut each: impl FnMut(u64, u64, Option<Vec<H256>>),
+        mut each: impl FnMut(u64, u64, Option<Vec<Root>>),
     ) -> Result<(), Error> {
         let view = self.backend_ref().begin_read().map_err(storage)?;
         for entry in view
@@ -975,7 +983,7 @@ impl Store {
     /// path's form of [`Self::api_execution_verdict`].
     pub(crate) fn read_execution_verdict(
         view: &dyn StorageReadView,
-        root: &H256,
+        root: &Root,
     ) -> Result<Option<ExecutionVerdict>, Error> {
         match view
             .read_with(Table::Metadata, &execution_key(root), |bytes| {
@@ -992,7 +1000,7 @@ impl Store {
     /// Whether the block at `root` and `slot` is finalized: at or below the
     /// finalized checkpoint's slot **and** on the finalized chain, by
     /// [`FinalizedChain`]'s rule, read off one snapshot.
-    pub fn is_beacon_block_finalized(&self, root: &H256, slot: u64) -> Result<bool, Error> {
+    pub fn is_beacon_block_finalized(&self, root: &Root, slot: u64) -> Result<bool, Error> {
         let view = self.backend_ref().begin_snapshot_read().map_err(storage)?;
         let finalized = FinalizedChain::read(view.as_ref(), slot)?;
         let indexed = crate::store::canonical_root_in(view.as_ref(), slot)? == Some(*root);
@@ -1006,7 +1014,7 @@ impl Store {
     /// Every answer is read off one snapshot, so they all describe one chain:
     /// a head or finality move commits in one batch, and a list answered one
     /// block at a time across one could call both sides of a reorg canonical.
-    pub fn beacon_block_statuses(&self, blocks: &[(H256, u64)]) -> Result<Vec<BlockStatus>, Error> {
+    pub fn beacon_block_statuses(&self, blocks: &[(Root, u64)]) -> Result<Vec<BlockStatus>, Error> {
         let view = self.backend_ref().begin_snapshot_read().map_err(storage)?;
         let lowest = blocks
             .iter()
@@ -1097,7 +1105,7 @@ impl Store {
                 visited += 1;
                 next = successor(&key);
                 index.cursor = Some(key.to_vec());
-                let Ok(root) = <[u8; 32]>::try_from(&key[..]).map(H256) else {
+                let Some(root) = Root::try_from_slice(&key) else {
                     return Err(Error::CorruptIndex("block row key".to_owned()));
                 };
                 let block = crate::store::try_decode_beacon_block_value(&value)
@@ -1199,9 +1207,9 @@ impl Store {
                 let (key, _) = entry.map_err(storage)?;
                 let root = key
                     .get(8..)
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .and_then(Root::try_from_slice)
                     .ok_or_else(|| Error::CorruptIndex("LiveChain key".to_owned()))?;
-                roots.push(H256(root));
+                roots.push(root);
             }
             let mut missing = None;
             for root in roots {
@@ -1262,7 +1270,7 @@ enum StoredState {
 fn stored_state_kind(
     view: &dyn StorageReadView,
     block_slot: u64,
-    root: &H256,
+    root: &Root,
 ) -> Result<Option<StoredState>, Error> {
     let key = encode_slot_root_key(block_slot, root);
     if view.contains(Table::StateDiffs, &key).map_err(storage)? {
@@ -1290,9 +1298,9 @@ mod tests {
         let summary = BlockSummary {
             slot: 77,
             proposer_index: 9,
-            parent_root: H256::repeat_byte(1),
-            state_root: H256::repeat_byte(2),
-            body_root: H256::repeat_byte(3),
+            parent_root: Root::repeat_byte(1),
+            state_root: Root::repeat_byte(2),
+            body_root: Root::repeat_byte(3),
             fork: ForkName::Fulu,
             signature: BlsSignature([7; 96]),
         };
@@ -1309,19 +1317,19 @@ mod tests {
             StateLocationKind::Advanced,
         ] {
             let location = StateLocation {
-                block_root: H256::repeat_byte(4),
+                block_root: Root::repeat_byte(4),
                 state_slot: 1 << 40,
                 kind,
             };
             assert_eq!(StateLocation::decode(&location.encode()), Some(location));
         }
         let mut bytes = StateLocation {
-            block_root: H256::ZERO,
+            block_root: Root::ZERO,
             state_slot: 0,
             kind: StateLocationKind::Advanced,
         }
         .encode();
-        bytes[40] = 9;
+        bytes[HASH_SIZE + 8] = 9;
         assert_eq!(StateLocation::decode(&bytes), None);
     }
 
@@ -1332,7 +1340,7 @@ mod tests {
             IndexState {
                 revision: INDEX_REVISION,
                 complete: true,
-                cursor: Some(vec![0xab; 32]),
+                cursor: Some(vec![0xab; HASH_SIZE]),
                 indexed: 12,
             },
         ] {
@@ -1431,7 +1439,7 @@ mod tests {
 
     #[test]
     fn slot_keys_sort_in_slot_order() {
-        let root = H256::repeat_byte(5);
+        let root = Root::repeat_byte(5);
         assert!(slot_key(255, &root) < slot_key(256, &root));
         assert!(parent_key(&root, 1, &root) < parent_key(&root, 1 << 32, &root));
         assert!(successor(&[1, 2]) > vec![1, 2]);

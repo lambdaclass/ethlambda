@@ -1,0 +1,16 @@
+# Planted bug: an envelope range answer may carry two envelopes at one slot
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_range_answer_is_bounded_and_strictly_ascending
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..4af81af2 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -619,7 +619,7 @@ fn check_envelope_range_answer(
+     }
+     for (earlier, later) in neighbours(envelopes) {
+         let (earlier, later) = (slot_of(earlier), slot_of(later));
+-        if later <= earlier {
++        if later < earlier {
+             return Err(format!("slot {later} follows slot {earlier}"));
+         }
+     }

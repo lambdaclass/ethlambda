@@ -25,6 +25,22 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
+from format_slack_message import (
+    COLOR_INFO,
+    PROJECT,
+    bullets_within,
+    card,
+    check_limits,
+    code_block,
+    context_block,
+    escape,
+    fence_line,
+    fields_blocks,
+    header_block,
+    link,
+    section_block,
+)
+
 
 # Crates whose entire contents are test infrastructure and should never
 # appear in the "no tests" totals or per-crate listing.
@@ -87,17 +103,71 @@ def format_diff(cur: int, old: int) -> str:
     return ""
 
 
-def main() -> None:
-    by_file = warloc_by_file()
-    crates = workspace_crates()
-    buckets = group_by_crate(by_file, crates)
+def headline_delta(cur: int, old: int | None) -> str:
+    """A total's change for the Slack card; nothing on the first run."""
+    if old is None:
+        return ""
+    if cur == old:
+        return "no change"
+    return f"{cur - old:+,}"
 
-    rows = [
-        {"path": c, "main": b["main"], "tests": b["tests"]}
-        for c, b in buckets.items()
-    ]
-    rows.sort(key=lambda r: -r["main"])
 
+def slack_payload(
+    per_crate: list[dict],
+    totals: dict,
+    old_totals: dict | None,
+    date_utc: str,
+    short: str,
+    commit_url: str,
+) -> dict:
+    """The daily Slack card: totals first, then the per-crate table in a code
+    block (so its columns line up), then the date and commit."""
+    old_main = old_totals["total_main"] if old_totals else None
+    old_with = old_totals["total_with_tests"] if old_totals else None
+
+    def total(value: int, old: int | None) -> str:
+        delta = headline_delta(value, old)
+        return f"`{value:,}`" + (f"  ({delta})" if delta else "")
+
+    blocks = fields_blocks([
+        ("Total (no tests)", total(totals["total_main"], old_main)),
+        ("Total (with tests)", total(totals["total_with_tests"], old_with)),
+    ])
+    # `crates/` is on almost every path and only widens the table.
+    names = [r["path"][len("crates/"):] if r["path"].startswith("crates/") else r["path"] for r in per_crate]
+    if per_crate:
+        width = max(len(name) for name in names)
+        rows = [
+            fence_line(f"{name:<{width}}  {r['loc']:>7,}  {r['diff'].strip('()')}".rstrip())
+            for name, r in zip(names, per_crate)
+        ]
+        table = bullets_within(rows, 2800, "… {} more crates")
+        blocks.append(section_block(f"*Per crate (no tests)*\n{code_block(table)}"))
+    blocks.append(context_block([
+        date_utc,
+        link(commit_url, f"`{short}`") if commit_url else f"`{escape(short)}`",
+        "Rust lines via cargo-warloc",
+    ]))
+
+    main_delta = headline_delta(totals["total_main"], old_main)
+    text = f"📊 Daily LoC Report · {totals['total_main']:,} LoC (no tests)"
+    if main_delta:
+        text += f", {main_delta}"
+    text += f" · {date_utc}"
+    payload = card(text, header_block(f"📊 {PROJECT} Daily LoC Report"), COLOR_INFO, blocks)
+    check_limits(payload)
+    return payload
+
+
+def render(
+    rows: list[dict],
+    old: dict | None,
+    sha: str,
+    date_utc: str,
+    commit_url: str,
+) -> dict[str, str]:
+    """Every output file's contents, from the per-crate rows (sorted) and
+    the previous run's report, if any."""
     total_main = sum(r["main"] for r in rows)
     total_tests = sum(r["tests"] for r in rows)
     total_with_tests = total_main + total_tests
@@ -108,26 +178,23 @@ def main() -> None:
         "total_with_tests": total_with_tests,
         "crates": rows,
     }
-    Path("loc_report.json").write_text(json.dumps(new_report))
 
     # Resolve previous values (default = current → blank deltas on first run).
-    old_path = Path("loc_report.json.old")
-    if old_path.exists():
-        old = json.loads(old_path.read_text())
+    if old is not None:
         old_main = old.get("total_main", total_main)
         old_with = old.get("total_with_tests", total_with_tests)
         old_crates = {c["path"]: c["main"] for c in old.get("crates", [])}
+        old_totals = {"total_main": old_main, "total_with_tests": old_with}
     else:
         old_main = total_main
         old_with = total_with_tests
         old_crates = {r["path"]: r["main"] for r in rows}
+        old_totals = None
 
     main_diff = format_diff(total_main, old_main)
     with_diff = format_diff(total_with_tests, old_with)
 
-    sha = os.environ.get("GITHUB_SHA") or _run(["git", "rev-parse", "HEAD"]).strip()
     short = sha[:7]
-    date_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     per_crate = []
     for r in rows:
@@ -158,35 +225,10 @@ def main() -> None:
         f"Total Rust LoC (with tests): {total_with_tests} {with_diff}".rstrip(),
         "```",
     ]
-    Path("loc_report_github.txt").write_text("\n".join(gh_lines) + "\n")
 
     # --- Slack Block Kit ------------------------------------------------------
-    per_crate_slack = "\n".join(
-        f"*{r['path']}*: {r['loc']} {r['diff']}".rstrip() for r in per_crate
-    )
-    totals_slack = (
-        f"*Total (no tests):* {total_main} {main_diff}".rstrip()
-        + "\n"
-        + f"*Total (with tests):* {total_with_tests} {with_diff}".rstrip()
-    )
-    slack_payload = {
-        "blocks": [
-            {"type": "header",
-             "text": {"type": "plain_text", "text": "Daily ethlambda LoC Report"}},
-            {"type": "section",
-             "text": {"type": "mrkdwn",
-                      "text": f"_Date:_ {date_utc} • _Commit:_ `{short}`"}},
-            {"type": "divider"},
-            {"type": "header",
-             "text": {"type": "plain_text", "text": "Per-crate (no tests)"}},
-            {"type": "section",
-             "text": {"type": "mrkdwn", "text": per_crate_slack}},
-            {"type": "divider"},
-            {"type": "section",
-             "text": {"type": "mrkdwn", "text": totals_slack}},
-        ]
-    }
-    Path("loc_report_slack.json").write_text(json.dumps(slack_payload))
+    totals = {"total_main": total_main, "total_with_tests": total_with_tests}
+    slack = slack_payload(per_crate, totals, old_totals, date_utc, short, commit_url)
 
     # --- Telegram (HTML parse mode) ------------------------------------------
     def esc(s: str) -> str:
@@ -207,8 +249,37 @@ def main() -> None:
         f"<b>Total Rust LoC (no tests):</b>   {total_main} {main_diff}".rstrip(),
         f"<b>Total Rust LoC (with tests):</b> {total_with_tests} {with_diff}".rstrip(),
     ]
-    Path("loc_report_telegram.txt").write_text("\n".join(tg_lines) + "\n")
 
+    return {
+        "loc_report.json": json.dumps(new_report),
+        "loc_report_github.txt": "\n".join(gh_lines) + "\n",
+        "loc_report_slack.json": json.dumps(slack, ensure_ascii=False),
+        "loc_report_telegram.txt": "\n".join(tg_lines) + "\n",
+    }
+
+
+def main() -> None:
+    by_file = warloc_by_file()
+    crates = workspace_crates()
+    buckets = group_by_crate(by_file, crates)
+
+    rows = [
+        {"path": c, "main": b["main"], "tests": b["tests"]}
+        for c, b in buckets.items()
+    ]
+    rows.sort(key=lambda r: -r["main"])
+
+    old_path = Path("loc_report.json.old")
+    old = json.loads(old_path.read_text()) if old_path.exists() else None
+
+    sha = os.environ.get("GITHUB_SHA") or _run(["git", "rev-parse", "HEAD"]).strip()
+    date_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repository = os.environ.get("GITHUB_REPOSITORY", "lambdaclass/ethlambda")
+    commit_url = f"{server}/{repository}/commit/{sha}"
+
+    for name, contents in render(rows, old, sha, date_utc, commit_url).items():
+        Path(name).write_text(contents)
 
 if __name__ == "__main__":
     main()

@@ -1,0 +1,29 @@
+# Planted bug: the payload attestation pool listing is copied, aggregated and encoded on an unbounded blocking task, outside the job and medium-response gates
+# Invariant: API-005
+# Expect: beacon::ptc::tests::the_pool_listing_is_admitted_through_the_medium_response_gate
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..227617e9 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -920,8 +920,8 @@ async fn get_pool_payload_attestations(
+         Ok(encoding) => encoding,
+         Err(err) => return err.into_response(),
+     };
+-    let encoded = RpcAdmission::of(admission)
+-        .run_medium_body(move || {
++    let _ = admission;
++    let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
+             let held = pool
+                 .lock()
+                 .unwrap_or_else(PoisonError::into_inner)
+@@ -935,7 +935,9 @@ async fn get_pool_payload_attestations(
+                 })),
+             }
+         })
+-        .await;
++        .await
++        .unwrap_or_else(|_| Err(ApiError::Internal("aggregating the pool failed")))
++        .map(axum::body::Body::from);
+     match encoded {
+         Ok(body) => with_consensus_version(
+             crate::beacon::encoded_body_response(body, encoding),

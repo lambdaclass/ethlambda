@@ -1,0 +1,16 @@
+# Planted bug: a head with no recorded verdict counts as validated, and is announced as not optimistic before the answer says otherwise
+# Invariant: EVENT-001
+# Expect: tests::a_head_without_a_valid_verdict_waits_for_forkchoice_updated
+diff --git a/crates/blockchain/src/beacon_payloads.rs b/crates/blockchain/src/beacon_payloads.rs
+index 7de00272c..7ae8175df 100644
+--- a/crates/blockchain/src/beacon_payloads.rs
++++ b/crates/blockchain/src/beacon_payloads.rs
+@@ -231,7 +231,7 @@ pub(crate) fn head_is_validated(store: &Store, head_root: H256, plan: &Forkchoic
+     holder.is_some_and(|holder| {
+         matches!(
+             store.api_execution_verdict(&holder),
+-            Ok(Some(ExecutionVerdict::Valid))
++            Ok(Some(ExecutionVerdict::Valid) | None)
+         )
+     }) && !head_node_is_optimistic(store, head_root, plan.gloas, plan.payload_status)
+ }

@@ -2,8 +2,10 @@ name: Era replay
 
 # Replays real chain history from nimbus .era files through the beacon state
 # transition and checks the result against the states stored in the files.
-# Nothing is built here: it runs the image docker_publish.yaml pushes for the
-# same commit. See docs/era_replay.md.
+# Nothing is built here: it runs the image release.yaml pushes for the same
+# commit, or for the first later one on main that has an image. See
+# docs/era_replay.md. A push run's result, with every failed
+# entry, is posted to Slack by ci_slack_notifications.yml.
 
 on:
   push:
@@ -40,9 +42,9 @@ jobs:
   wait-for-image:
     name: Wait for image
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 115
     outputs:
-      image: ${{ steps.image.outputs.image }}
+      image: ${{ steps.wait.outputs.image }}
     steps:
       - name: Name the image
         id: image
@@ -52,20 +54,65 @@ jobs:
         run: |
           echo "image=${INPUT_IMAGE:-ghcr.io/lambdaclass/ethlambda:sha-${SHA::7}}" >> "$GITHUB_OUTPUT"
 
+      # A push whose release.yaml run is replaced while it waits in the queue
+      # never gets an image, so a push run also takes the image of a later
+      # commit on main that descends from this one (main can list side-branch
+      # commits that do not). The oldest available wins. A dispatch runs exactly
+      # the image it names. The deadline covers a release run in progress plus
+      # the one queued behind it.
       - name: Wait for the image tag to exist
+        id: wait
         env:
           IMAGE: ${{ steps.image.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          deadline=$((SECONDS + 75 * 60))
-          until docker manifest inspect "$IMAGE" > /dev/null 2>&1; do
+          deadline=$((SECONDS + 110 * 60))
+          while true; do
+            candidates=("$IMAGE")
+            # Full SHA behind each candidate, empty for $IMAGE itself.
+            shas=("")
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              # Oldest first. Empty unless main is strictly ahead of this
+              # commit; a failed request is retried on the next round.
+              later=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" \
+                --jq 'select(.status == "ahead") | .commits[].sha') || later=""
+              while IFS= read -r sha; do
+                [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || continue
+                candidates+=("${IMAGE%:*}:sha-${sha:0:7}")
+                shas+=("$sha")
+              done <<< "$later"
+            fi
+            for i in "${!candidates[@]}"; do
+              candidate=${candidates[i]}
+              sha=${shas[i]}
+              if docker manifest inspect "$candidate" > /dev/null 2>&1; then
+                if [[ -n "$sha" ]]; then
+                  # `.commits` of a compare also lists the side-branch commits
+                  # merged into main, whose images lack $GITHUB_SHA.
+                  status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$sha" \
+                    --jq '.status') || status=""
+                  if [[ "$status" != ahead ]]; then
+                    echo "skipping $candidate: $sha does not descend from $GITHUB_SHA, or the check failed"
+                    continue
+                  fi
+                  echo "::notice::$IMAGE is not published; using $candidate, a later commit on main"
+                fi
+                echo "$candidate is available"
+                echo "image=$candidate" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
             if (( SECONDS >= deadline )); then
-              echo "::error::$IMAGE was not published within 75 minutes"
+              if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+                echo "::error::neither $IMAGE nor a later main image was published within 110 minutes"
+              else
+                echo "::error::$IMAGE was not published within 110 minutes"
+              fi
               exit 1
             fi
             echo "$IMAGE not published yet, retrying in 60 s"
             sleep 60
           done
-          echo "$IMAGE is available"
 
   matrix:
     name: Select eras
@@ -93,10 +140,15 @@ jobs:
           # Hoodi: era 8 holds the last deneb blocks (electra epoch 2048) and
           # the electra upgrade runs in our closing process_slots; 198+199 is
           # the fulu upgrade (fulu epoch 50688 = file 198) plus the first fulu
-          # era. Full Hoodi eras fit the job limit only with the per-epoch
+          # era; 561+562 is the same for gloas (epoch 143616). Full Hoodi eras fit the job limit only with the per-epoch
           # total-active-balance cache from #648; without it a deneb-era block
           # costs about 4.6 s, because get_base_reward_per_increment scans the
           # registry per attestation.
+          #
+          # Sepolia 1379 and 1380 are separate entries so that 1380 starts from
+          # the stored gloas state: Sepolia crossed the fork before
+          # consensus-specs #5808 changed `upgrade_to_gloas`, so our upgrade
+          # does not reproduce its state. Hoodi's fork came after it.
           default='[
             {"network":"mainnet","eras":"566"},
             {"network":"mainnet","eras":"758"},
@@ -106,12 +158,14 @@ jobs:
             {"network":"mainnet","eras":"latest"},
             {"network":"hoodi","eras":"8"},
             {"network":"hoodi","eras":"198+199"},
+            {"network":"hoodi","eras":"561+562"},
             {"network":"hoodi","eras":"latest"},
             {"network":"sepolia","eras":"222"},
             {"network":"sepolia","eras":"518"},
             {"network":"sepolia","eras":"869"},
             {"network":"sepolia","eras":"1065+1066"},
-            {"network":"sepolia","eras":"1378"}
+            {"network":"sepolia","eras":"1379"},
+            {"network":"sepolia","eras":"1380"}
           ]'
           if [[ -n "$OVERRIDE" ]]; then
             include=$(printf '%s\n' $OVERRIDE | jq -R -s -c '
@@ -171,46 +225,3 @@ jobs:
           name: era-replay-${{ matrix.network }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/report-*.json
           if-no-files-found: ignore
-
-  notify:
-    name: Post failure to Slack
-    needs: [wait-for-image, matrix, replay]
-    if: failure() && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6.1.0
-
-      - name: Find the failing entries
-        id: failed
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.run_id }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          names=$(gh api --paginate \
-            "repos/$REPOSITORY/actions/runs/$RUN_ID/jobs" \
-            --jq '.jobs[] | select(.conclusion == "failure") | .name' \
-            | paste -sd, - | sed 's/,/, /g')
-          echo "names=$names" >> "$GITHUB_OUTPUT"
-
-      - name: Build Slack payload
-        # Context values go through the environment and `jq` assembles the
-        # JSON, so a name containing `"` or a newline cannot break the payload.
-        env:
-          FAILED: ${{ steps.failed.outputs.names }}
-          SHA: ${{ github.sha }}
-          COMMIT_URL: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          # The backticks are literal Slack mrkdwn, not command substitution.
-          # shellcheck disable=SC2016
-          text=$(printf '❌ *Era replay* failed on <%s|`%s`>\nFailing: %s\n<%s|View run>' \
-            "$COMMIT_URL" "${SHA::7}" "${FAILED:-see the run}" "$RUN_URL")
-          jq -n --arg text "$text" \
-            '{blocks: [{type: "section", text: {type: "mrkdwn", text: $text}}]}' \
-            > era_replay_slack.json
-
-      - name: Post to Slack
-        env:
-          SLACK_WEBHOOK: ${{ secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK }}
-        run: bash .github/scripts/publish_slack.sh era_replay_slack.json

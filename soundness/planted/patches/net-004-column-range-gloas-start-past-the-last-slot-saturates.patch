@@ -1,0 +1,17 @@
+# Planted bug: slot u64::MAX is taken for a gloas slot on a chain that schedules gloas at an epoch starting past it, and its columns are withheld
+# Invariant: NET-004
+# Expect: store::tests::a_column_range_ending_at_the_last_slot_serves_it
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 1b813306..5a3f8ed5 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -6466,7 +6466,8 @@ impl Store {
+     /// configuration schedules the fork at an epoch that starts past
+     /// `u64::MAX`, as `FAR_FUTURE_EPOCH`, which stands for not scheduled, does.
+     fn first_gloas_slot(&self) -> Option<u64> {
+-        self.config.gloas_fork_epoch.checked_mul(slots_per_epoch())
++        let epoch = self.config.gloas_fork_epoch;
++        (epoch != u64::MAX).then(|| epoch.saturating_mul(slots_per_epoch()))
+     }
+ 
+     /// Gloas: the stored envelopes of payloads on the canonical chain, for the

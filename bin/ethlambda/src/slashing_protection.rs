@@ -57,10 +57,14 @@ pub(crate) fn run(options: SlashingProtectionOptions) -> eyre::Result<()> {
                 .map_err(|err| eyre::eyre!("{}: {err}", file.display()))?;
             // Parsed once: the file can be tens of megabytes in the complete
             // format, and its chain is needed before the record is opened.
-            let staged = SlashingProtection::stage(&interchange)?;
+            let staged = SlashingProtection::stage(interchange)?;
             let mut protection =
                 SlashingProtection::open_offline(&validators_dir, Some(staged.root()))?;
             let validators = protection.absorb(Some(&staged), &[])?.named;
+            // Closed here rather than dropped, so a record that could not be
+            // left a single file says so: the import itself is on disk
+            // either way.
+            protection.close()?;
             info!(
                 validators,
                 file = %file.display(),
@@ -134,4 +138,87 @@ fn write_export(path: &std::path::Path, interchange: &str) -> std::io::Result<()
         .inspect_err(|_| {
             let _ = std::fs::remove_file(path);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ethlambda_validator::slashing_protection::database::FILE_NAME;
+
+    use super::*;
+
+    fn import(validators_dir: &Path, interchange: &str) -> eyre::Result<()> {
+        let source = tempfile::tempdir()?;
+        let file = source.path().join("interchange.json");
+        std::fs::write(&file, interchange)?;
+        run(SlashingProtectionOptions {
+            action: Action::Import {
+                validators_dir: validators_dir.to_path_buf(),
+                file,
+            },
+        })
+    }
+
+    fn export(validators_dir: &Path) -> String {
+        let out = tempfile::tempdir().expect("temp dir");
+        let file = out.path().join("exported.json");
+        run(SlashingProtectionOptions {
+            action: Action::Export {
+                validators_dir: validators_dir.to_path_buf(),
+                pubkeys: Vec::new(),
+                file: file.clone(),
+            },
+        })
+        .expect("exports");
+        std::fs::read_to_string(file).expect("reads the export")
+    }
+
+    /// A one-validator interchange with `extension` written into each of its
+    /// objects.
+    fn interchange(slot: u64, extension: &str) -> String {
+        format!(
+            r#"{{"metadata":{{"interchange_format_version":"5","genesis_validators_root":"0x{}"{extension}}},"data":[{{"pubkey":"0x{}","signed_blocks":[{{"slot":"{slot}"{extension}}}],"signed_attestations":[{{"source_epoch":"2","target_epoch":"3"{extension}}}]{extension}}}]{extension}}}"#,
+            "42".repeat(32),
+            "01".repeat(48),
+        )
+    }
+
+    /// A file holding members EIP-3076 does not define is imported for the
+    /// ones it does, into a directory with no record yet, and what is
+    /// exported from there imports anywhere else as the same record.
+    #[test]
+    fn a_file_with_members_the_eip_does_not_define_is_imported_without_them() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        import(dir.path(), &interchange(97, r#","extension":{"a":[null]}"#)).expect("imports");
+        let exported = export(dir.path());
+        assert_eq!(exported, interchange(97, ""));
+
+        let other = tempfile::tempdir().expect("temp dir");
+        import(other.path(), &exported).expect("imports its own export");
+        assert_eq!(export(other.path()), exported);
+    }
+
+    /// A `signing_root` of `null` is not one left out: the import is refused,
+    /// creating no record where there was none and leaving one that exists as
+    /// it was.
+    #[test]
+    fn a_file_with_a_null_signing_root_is_refused_and_changes_nothing() {
+        let blocks = r#""slot":"200""#;
+        let votes = r#""target_epoch":"3""#;
+        for member in [blocks, votes] {
+            let history =
+                interchange(200, "").replace(member, &format!(r#"{member},"signing_root":null"#));
+            let dir = tempfile::tempdir().expect("temp dir");
+            let record = dir.path().join(FILE_NAME);
+
+            assert!(import(dir.path(), &history).is_err(), "{member}");
+            assert!(!record.exists(), "a refused import creates no record");
+
+            import(dir.path(), &interchange(97, "")).expect("imports");
+            let before = std::fs::read(&record).expect("reads the record");
+            assert!(import(dir.path(), &history).is_err(), "{member}");
+            assert_eq!(std::fs::read(&record).expect("reads the record"), before);
+        }
+    }
 }

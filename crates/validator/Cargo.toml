@@ -58,6 +58,11 @@ scrypt = { version = "0.11", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hmac = "0.12"
 sha2.workspace = true
+# The slashing-protection record (`slashing_protection::database`). `bundled`
+# compiles SQLite into the binary rather than linking the system's, so the
+# version, and the durability behavior the record relies on, is the same on
+# every platform and image.
+rusqlite = { version = "0.43", features = ["bundled"] }
 aes = "0.8"
 ctr = "0.9"
 unicode-normalization = "0.1"
@@ -68,6 +73,10 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["serde"] }
 
 axum = "0.8.1"
+# `http_api::keystores::Utf8Json` decides a JSON `Content-Type` as
+# `axum::Json` does, which parses the header with this crate. Already in the
+# workspace's dependency tree through axum; this makes it a direct one.
+mime = "0.3.17"
 
 # Constant-time comparison for the keymanager API's bearer token.
 subtle = "2.6"

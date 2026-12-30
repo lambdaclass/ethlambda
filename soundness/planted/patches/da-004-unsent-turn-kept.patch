@@ -1,0 +1,17 @@
+# Planted bug: a peer sent nothing goes to the back of the line as if it had been asked
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::only_the_request_that_did_not_go_out_is_undone
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..869e3602 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2234,9 +2234,6 @@ pub(crate) async fn send_column_batch(server: &mut P2PServer, mut batch: ColumnB
+             None => take_back_unsent_asks(server, peer, &asks, &beyond_custody),
+         }
+     }
+-    for (peer, turn_before) in turns_before {
+-        server.custody_ledger.give_back_turn(peer, turn_before);
+-    }
+ }
+ 
+ /// Send `peer` one `DataColumnsByRoot` request for `asks`. `None` when it did

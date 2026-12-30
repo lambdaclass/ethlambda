@@ -1,0 +1,17 @@
+# Planted bug: an envelope by-root answer may carry the envelope of a block nobody asked for
+# Invariant: NET-004
+# Expect: req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once
+diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
+index aefdb574..3304c8e3 100644
+--- a/crates/net/p2p/src/req_resp/envelope_client.rs
++++ b/crates/net/p2p/src/req_resp/envelope_client.rs
+@@ -417,9 +417,6 @@ fn check_envelope_root_answer(
+     let mut seen = HashSet::with_capacity(envelopes.len());
+     for envelope in envelopes {
+         let root = envelope.message.beacon_block_root;
+-        if !requested.contains(&root) {
+-            return Err(format!("block {root} was not asked for"));
+-        }
+         if !seen.insert(root) {
+             return Err(format!("two envelopes for block {root}"));
+         }

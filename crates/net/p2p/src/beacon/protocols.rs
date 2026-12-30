@@ -48,8 +48,10 @@ pub const MAX_REQUEST_PAYLOADS: u64 = 128;
 
 /// `MAX_REQUEST_BLOCKS`: the ceiling phase0 put on either block request.
 ///
-/// This is what an inbound request is *judged* against, because it is the
-/// widest a peer may ever legitimately have been built to ask for.
+/// This is what an inbound by-range request's `count` is *judged* against,
+/// because it is the widest a peer may ever legitimately have been built to ask
+/// for. It is also how many roots a by-root request may name before deneb;
+/// from deneb on that is [`MAX_REQUEST_BLOCKS_DENEB`].
 pub const MAX_REQUEST_BLOCKS: u64 = 1024;
 
 /// `MAX_REQUEST_BLOCKS_DENEB`: the ceiling from deneb on, and so the real one
@@ -61,12 +63,16 @@ pub const MAX_REQUEST_BLOCKS: u64 = 1024;
 /// asking for more than this is a protocol violation, while *receiving* a
 /// request for more than this is only a peer running pre-deneb logic. The spec
 /// allows "Clients MAY limit the number of blocks in the response", so that
-/// peer is answered with this many rather than refused.
+/// peer is answered with this many rather than refused. A by-root request's
+/// body is the list of roots itself, whose limit deneb lowered to this: from
+/// deneb on one naming more is longer than its type allows and is refused
+/// unread (`req_resp::bounds`), while before deneb it may name up to
+/// [`MAX_REQUEST_BLOCKS`] and is answered with this many.
 pub const MAX_REQUEST_BLOCKS_DENEB: u64 = 128;
 
 // Everything this node sends is built to the deneb ceiling and everything it
-// serves is truncated to it, while an inbound request is judged against the
-// phase0 one. Reversing the two would put every outbound request over the limit
+// serves is truncated to it, while an inbound by-range request is judged against
+// the phase0 one. Reversing the two would put every outbound request over the limit
 // the peer enforces, so it is refused at compile time rather than in a test.
 const _: () = assert!(
     MAX_REQUEST_BLOCKS_DENEB < MAX_REQUEST_BLOCKS,

@@ -1,0 +1,15 @@
+# Planted bug: the publish check is inverted, so a submission no peer took is refused as covered when sent again
+# Invariant: API-008
+# Expect: beacon::sync_committee::tests::a_contribution_no_peer_got_is_published_on_retry
+diff --git a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+--- a/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
++++ b/crates/blockchain/state_transition/src/beacon/sync_committee_pool.rs
+@@ -586,7 +586,7 @@ impl SyncCommitteePool {
+         let slot = signed.message.contribution.slot;
+         let key = aggregator_key(signed);
+         let again = match self.unbroadcast_contributions.get(slot, key) {
+-            Some(held) if held.object == *signed && held.attempt.is_none() => true,
++            Some(held) if held.object == *signed && held.attempt.is_some() => true,
+             // Its aggregator was admitted: covered bits come first, as ever.
+             Some(_) => {
+                 self.contribution_seen(signed)?;

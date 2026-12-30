@@ -1,0 +1,16 @@
+# Planted bug: blobs an envelope's body sends that are not the cached ones are gossiped with their cell proofs unverified
+# Invariant: API-009
+# Expect: beacon::gloas_proposal::tests::an_envelope_with_blobs_gossips_every_column_and_verifies_only_blobs_in_the_body
+diff --git a/crates/net/rpc/src/beacon/gloas_proposal.rs b/crates/net/rpc/src/beacon/gloas_proposal.rs
+index b1d577804..9583077fd 100644
+--- a/crates/net/rpc/src/beacon/gloas_proposal.rs
++++ b/crates/net/rpc/src/beacon/gloas_proposal.rs
+@@ -2110,7 +2110,7 @@ async fn post_envelope_emitting(
+         return ApiError::BadRequest("the blobs do not match the bid's commitments")
+             .into_response();
+     }
+-    let verify_cell_proofs = matches!(blob_source, BlobSource::Supplied(..));
++    let verify_cell_proofs = false;
+ 
+     // The signature, the block hash and the columns' proofs are CPU-bound;
+     // off the runtime.

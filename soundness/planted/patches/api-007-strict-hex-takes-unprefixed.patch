@@ -1,0 +1,16 @@
+# Planted bug: A root, signature or fee recipient of a request body is read with or without its 0x, so a fee recipient written as bare hex digits is prepared
+# Invariant: API-007
+# Expect: beacon::validator::tests::a_repeated_member_or_a_loose_fee_recipient_changes_nothing
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..e92a0354 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -267,7 +267,7 @@ pub(crate) mod strict_hex {
+         deserializer: D,
+     ) -> Result<[u8; WIDTH], D::Error> {
+         let text = String::deserialize(deserializer)?;
+-        text.strip_prefix("0x")
++        Some(text.strip_prefix("0x").unwrap_or(&text))
+             .and_then(|digits| hex::decode(digits).ok())
+             .and_then(|bytes| <[u8; WIDTH]>::try_from(bytes).ok())
+             .ok_or_else(|| D::Error::custom(format!("not 0x and {} hex digits", 2 * WIDTH)))

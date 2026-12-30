@@ -52,7 +52,7 @@ word() {
 # workflows, not expansions.
 # shellcheck disable=SC2016
 {
-  promote_build_arg='--build-arg SOURCE_IMAGE="$IMAGE:$RC_TAG$SUFFIX"'
+  promote_build_arg='--build-arg SOURCE_IMAGE="$IMAGE:$RC_TAG"'
   candidate_channel='GIT_BRANCH=${{ needs.meta.outputs.channel }}'
   # Every `channel=` assignment in release.yaml, in order: a candidate's (the
   # tag after its first `-`, so `rc.1` for v0.2.0-rc.1), then a main push's.

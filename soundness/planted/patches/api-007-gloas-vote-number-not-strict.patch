@@ -1,0 +1,16 @@
+# Planted bug: A payload attestation vote's validator_index is trimmed and read with Rust's u64 parser, which takes a leading +, so a vote naming "+N" or " N " is pooled and published
+# Invariant: API-007
+# Expect: beacon::ptc::tests::a_vote_is_read_from_strict_json_only
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..284a0221 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -496,7 +496,7 @@ struct Failure {
+ /// `0x` and the hex digits of their exact width ([`strict_hex`]).
+ #[derive(Deserialize)]
+ struct PayloadAttestationMessageJson {
+-    #[serde(deserialize_with = "strict_quoted::deserialize")]
++    #[serde(deserialize_with = "ethlambda_types::beacon::serde_helpers::quoted_or_bare::deserialize")]
+     validator_index: ValidatorIndex,
+     data: JsonObject<PayloadAttestationDataJson>,
+     #[serde(deserialize_with = "strict_hex::signature")]

@@ -1,0 +1,16 @@
+# Planted bug: a recorded MetaData sequence number at u64::MAX starts the node at 0
+# Invariant: PEER-007
+# Expect: beacon::handler::tests::the_starting_metadata_seq_number_is_zero_or_above_the_record
+diff --git a/crates/net/p2p/src/beacon/mod.rs b/crates/net/p2p/src/beacon/mod.rs
+index 6cff6d7..bcecefc 100644
+--- a/crates/net/p2p/src/beacon/mod.rs
++++ b/crates/net/p2p/src/beacon/mod.rs
+@@ -248,7 +248,7 @@ impl BeaconWire {
+ /// A record at `u64::MAX` starts there rather than wrapping to 0, which peers
+ /// would take as a number below the one they hold.
+ pub(crate) fn starting_metadata_seq_number(recorded: Option<u64>) -> u64 {
+-    recorded.map_or(0, |recorded| recorded.saturating_add(1))
++    recorded.map_or(0, |recorded| recorded.wrapping_add(1))
+ }
+ 
+ /// Warn that the `MetaData` sequence number is at `u64::MAX` and can move no

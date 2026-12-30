@@ -1,0 +1,16 @@
+# Planted bug: an ask past the sidecar bound wraps what is left of it, so the next block joins a request that cannot be sent
+# Invariant: DA-004
+# Expect: req_resp::handlers::tests::an_ask_no_identifier_can_carry_ends_its_lookup_alone
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index 1f4d8464..0e231ef2 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -2182,7 +2182,7 @@ impl ColumnBatch {
+             let mut sidecars: usize = 0;
+             for ask in asks {
+                 let full = request.len() >= MAX_BLOCKS_PER_COLUMN_REQUEST
+-                    || MAX_COLUMNS_PER_REQUEST.saturating_sub(sidecars) < ask.columns.len();
++                    || MAX_COLUMNS_PER_REQUEST.wrapping_sub(sidecars) < ask.columns.len();
+                 if full && !request.is_empty() {
+                     requests.push((peer, std::mem::take(&mut request)));
+                     sidecars = 0;

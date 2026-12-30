@@ -7,13 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Slack channel to post to (test channel or prod)"
-        required: true
-        default: "test"
+        description: "Post the result to Slack: not at all, or to the test channel"
+        required: false
         type: choice
         options:
+          - none
           - test
-          - prod
+        default: none
+
+# A scheduled run's result is posted to Slack by ci_slack_notifications.yml:
+# a failure to #ethereum_clients_interno, a pass to
+# #ethereum_clients_notifications. That workflow ignores manual runs, which
+# post only when asked to (`target: test`) and only to the test channel, from
+# the notify job below, so no run is posted twice.
 
 # Allow one daily run at a time; don't cancel an in-progress run.
 concurrency:
@@ -49,45 +55,64 @@ jobs:
           make-target: test-${{ matrix.half }}
 
   notify:
-    name: Post result to Slack
+    name: Post result to the test channel
     # `result` is already the worst outcome across the matrix legs, so a green
     # report means every half was green.
     needs: test
-    # Run even when the test job fails or is cancelled, so we always report.
-    if: always()
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.target == 'test' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
 
-      - name: Build Slack payload
-        # Context values are passed through the environment (never interpolated
-        # directly into the script) and the JSON is assembled with `jq`, so a
-        # ref name containing `"`, `\`, or a newline can't break the payload.
+      # The run is still in progress when it is read, so the card's kind comes
+      # from the test job's result, not from the run. The run and its jobs are
+      # details: when the API does not answer, the card is built from what
+      # this run knows and still goes out.
+      - name: Build the Slack message
         env:
+          GH_TOKEN: ${{ github.token }}
           TEST_RESULT: ${{ needs.test.result }}
+          WORKFLOW: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
-          RUN_NUMBER: ${{ github.run_number }}
+          SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          case "$TEST_RESULT" in
-            success)   emoji="✅"; status="passed";;
-            failure)   emoji="❌"; status="FAILED";;
-            cancelled) emoji="⚠️"; status="was cancelled";;
-            *)         emoji="❔"; status="finished with status \`$TEST_RESULT\`";;
-          esac
-          # The backticks below are literal Slack mrkdwn, not command
-          # substitution, so SC2016's single-quote warning is a false positive.
-          # shellcheck disable=SC2016
-          text=$(printf '%s *Daily CI Test* %s on `%s`\n<%s|View run #%s>' \
-            "$emoji" "$status" "$REF_NAME" "$RUN_URL" "$RUN_NUMBER")
-          jq -n --arg text "$text" \
-            '{blocks: [{type: "section", text: {type: "mrkdwn", text: $text}}]}' \
-            > ci_result_slack.json
+          set -euo pipefail
+          if ! gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"; then
+            echo "::warning::could not read run $RUN_ID; the card is built without it"
+            rm -f "$RUNNER_TEMP/run.json"
+          fi
+          if ! gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[]' > "$RUNNER_TEMP/jobs.jsonl"; then
+            echo "::warning::could not list the jobs of run $RUN_ID attempt $RUN_ATTEMPT; the card has no job list"
+            rm -f "$RUNNER_TEMP/jobs.jsonl"
+          fi
+          context=(
+            --run "$RUNNER_TEMP/run.json" --jobs "$RUNNER_TEMP/jobs.jsonl"
+            --workflow "$WORKFLOW" --event "$EVENT_NAME" --branch "$REF_NAME" --sha "$SHA"
+            --repository "$REPOSITORY" --server-url "$SERVER_URL" --run-url "$RUN_URL"
+          )
+          if [ "$TEST_RESULT" = "success" ]; then
+            python3 .github/scripts/format_slack_message.py workflow-success "${context[@]}" \
+              --output "$RUNNER_TEMP/slack.json"
+          else
+            python3 .github/scripts/format_slack_message.py workflow-failure "${context[@]}" \
+              --conclusion failure --output "$RUNNER_TEMP/slack.json"
+          fi
 
       - name: Post to Slack
         env:
-          SLACK_WEBHOOK: >-
-            ${{ (github.event_name == 'schedule' || inputs.target == 'prod')
-                && secrets.ETHLAMBDA_GENERAL_SLACK_WEBHOOK
-                || secrets.ETHLAMBDA_TEST_SLACK_WEBHOOK }}
-        run: bash .github/scripts/publish_slack.sh ci_result_slack.json
+          WEBHOOK_TEST: ${{ secrets.ETHLAMBDA_TEST_SLACK_WEBHOOK }}
+          SLACK_WEBHOOK_NAME: ETHLAMBDA_TEST_SLACK_WEBHOOK
+        run: bash .github/scripts/publish_slack.sh "$RUNNER_TEMP/slack.json"

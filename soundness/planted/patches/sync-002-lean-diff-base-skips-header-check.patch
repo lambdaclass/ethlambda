@@ -1,0 +1,15 @@
+# Planted bug: the snapshot a lean diff walk ends on is held to its block by the state's slot alone, so an older block's state advanced to that slot is taken for the base and the rebuilt history is not the chain's
+# Invariant: SYNC-002
+# Expect: state_writer::tests::a_lean_walk_refuses_a_base_with_another_blocks_header
+diff --git a/crates/storage/src/state_writer.rs b/crates/storage/src/state_writer.rs
+index fb9605e..0844386 100644
+--- a/crates/storage/src/state_writer.rs
++++ b/crates/storage/src/state_writer.rs
+@@ -897,7 +897,6 @@ pub(crate) fn reconstruct_state(
+             .transpose()
+             .map_err(corrupt)?
+         {
+-            lean_snapshot_matches_block_header(&snapshot, &header).map_err(corrupt)?;
+             // For a caller that gets the snapshot itself, as in `rebuild_state`.
+             snapshot.latest_block_header.state_root = header.state_root;
+             if target.is_some() && snapshot.slot != slot {

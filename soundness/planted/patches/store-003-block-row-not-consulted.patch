@@ -1,0 +1,16 @@
+# Planted bug: a state row at any slot answers for the block, whatever slot its own row names
+# Invariant: STORE-003
+# Expect: store::tests::has_state_at_finds_a_stored_state_only_at_its_blocks_slot
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 32877d419..305bc1a5f 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -5916,7 +5916,7 @@ impl Store {
+         }
+         // No block row, no state, as in `has_state`.
+         let stored = try_block_slot(self.backend.as_ref(), self.chain, root)?;
+-        Ok(stored == Some(slot))
++        Ok(stored.is_some())
+     }
+ 
+     /// Whether the state cache or `pending_states` holds `root`'s post-state.

@@ -1,0 +1,24 @@
+# Planted bug: POST /eth/v1/validator/proposer_preferences answers an entry validate refused with that refusal when another request's turn at its proposal slot and dependent root outlasts the wait, so a request racing a handoff still under way is refused as already seen instead of told to retry
+# Invariant: API-007
+# Expect: beacon::proposer_preferences::tests::a_refused_entry_whose_key_a_turn_holds_past_the_wait_is_told_to_retry
+diff --git a/crates/net/rpc/src/beacon/proposer_preferences.rs b/crates/net/rpc/src/beacon/proposer_preferences.rs
+index 84f80aa0..80878967 100644
+--- a/crates/net/rpc/src/beacon/proposer_preferences.rs
++++ b/crates/net/rpc/src/beacon/proposer_preferences.rs
+@@ -551,7 +551,7 @@ fn refusal_failure(
+             debug!(%slot, validator, "Proposer preferences cached meanwhile; not republishing");
+             None
+         }
+-        Some(false) => {
++        Some(false) | None => {
+             let (outcome, reason) = verdict.labels();
+             warn!(%slot, validator, outcome, reason, "Refused submitted proposer preferences");
+             Some(Failure {
+@@ -559,7 +559,6 @@ fn refusal_failure(
+                 message: describe(verdict),
+             })
+         }
+-        None => Some(still_handed_over(index, signed)),
+     }
+ }
+ 

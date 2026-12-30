@@ -62,7 +62,7 @@ pub enum Error {
         expected: &'static str,
     },
     /// A directory's finalized checkpoint names no root. This is a defensive
-    /// guard, not a state either bootstrap path can reach: `init_beacon`
+    /// guard, not a state either bootstrap path can reach: `init_beacon_anchor`
     /// writes the anchor in the same atomic batch as the rest of the
     /// metadata, and `init_store` always anchors at a real block root, so a
     /// crash either leaves no metadata at all (later reads panic in

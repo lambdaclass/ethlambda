@@ -1,0 +1,17 @@
+# Planted bug: a column range answer may carry a column nobody asked for
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_range_answer_is_held_to_the_slots_and_columns_asked_for
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..da8cdb3d 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -4448,9 +4448,6 @@ fn check_column_range_answer(
+         if !(start_slot..=end_slot).contains(&slot) {
+             return Err(format!("slot {slot} was not asked for"));
+         }
+-        if !columns.contains(&index) {
+-            return Err(format!("column {index} was not asked for"));
+-        }
+     }
+     // A fulu header fixes its block's slot along with its root. A gloas
+     // sidecar names the two side by side, so only the answer's earlier slots

@@ -1,0 +1,16 @@
+# Planted bug: a backend that refuses to commit the beacon anchor panics the node instead of failing get_forkchoice_store
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_writes_the_whole_anchor_or_nothing
+diff --git a/crates/storage/src/store.rs b/crates/storage/src/store.rs
+index 694db884..76d436fe 100644
+--- a/crates/storage/src/store.rs
++++ b/crates/storage/src/store.rs
+@@ -3318,7 +3318,7 @@ impl Store {
+             let timeliness_entries = vec![(root.to_ssz(), timely.map(u8::from).to_vec())];
+             batch.put_batch(Table::BlockTimeliness, timeliness_entries)?;
+         }
+-        batch.commit()?;
++        batch.commit().expect("commit");
+
+         info!(
+             genesis_time = runtime_config.genesis_time,

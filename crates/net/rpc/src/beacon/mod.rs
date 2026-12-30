@@ -291,14 +291,15 @@ impl BodyEncoding {
     /// wants. The media type is matched ignoring ASCII case, as RFC 9110
     /// has it (`Application/JSON` is JSON), and its parameters are ignored. A
     /// value that is not visible ASCII names no media type, so it is a 415
-    /// too, not read as an absent header.
+    /// too, not read as an absent header, and so is a header named more than
+    /// once ([`single_content_type`]).
     pub(crate) fn from_headers(headers: &axum::http::HeaderMap) -> Result<Self, ApiError> {
         let unsupported = || {
             ApiError::UnsupportedMediaType(
                 "Content-Type must be application/json or application/octet-stream",
             )
         };
-        let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+        let Some(raw) = single_content_type(headers)? else {
             return Ok(Self::Json);
         };
         let content_type = raw.to_str().map_err(|_| unsupported())?;
@@ -385,9 +386,10 @@ pub(crate) async fn json_body_only(
 
 /// `Content-Type` for a request body a route reads as JSON only: absent (the
 /// body is taken as JSON) or `application/json`, with any parameters and in
-/// any letter case. Anything else is a `415`.
+/// any letter case. Anything else is a `415`, a header named more than once
+/// included ([`single_content_type`]).
 pub(crate) fn require_json_content_type(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
-    let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+    let Some(raw) = single_content_type(headers)? else {
         return Ok(());
     };
     let is_json = raw.to_str().is_ok_and(|content_type| {
@@ -405,6 +407,24 @@ pub(crate) fn require_json_content_type(headers: &axum::http::HeaderMap) -> Resu
             "Content-Type must be application/json",
         ))
     }
+}
+
+/// A request's `Content-Type`, `None` when it has none, or a `415` when it
+/// has more than one field line. A body is in one media type, and the field
+/// is not a list RFC 9110 (5.3) lets a sender repeat: reading one line of
+/// several would take a body for a type its other lines deny, whichever line
+/// that is.
+fn single_content_type(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<&axum::http::HeaderValue>, ApiError> {
+    let mut lines = headers.get_all(axum::http::header::CONTENT_TYPE).iter();
+    let first = lines.next();
+    if lines.next().is_some() {
+        return Err(ApiError::UnsupportedMediaType(
+            "Content-Type must be named once",
+        ));
+    }
+    Ok(first)
 }
 
 /// A response whose body was encoded elsewhere (on the blocking pool), tagged

@@ -1,0 +1,16 @@
+# Planted bug: POST /eth/v1/validator/duties/attester/{epoch} takes json_only as a layer over the whole method router, so a GET whose Accept refuses JSON is a 406 rather than the 405 it is
+# Invariant: API-007
+# Expect: beacon::validator::tests::a_method_a_route_does_not_serve_is_a_405_whatever_the_media_types
+diff --git a/crates/net/rpc/src/beacon/validator.rs b/crates/net/rpc/src/beacon/validator.rs
+index 280ee792..ec2ace89 100644
+--- a/crates/net/rpc/src/beacon/validator.rs
++++ b/crates/net/rpc/src/beacon/validator.rs
+@@ -81,7 +81,7 @@ pub(crate) fn routes() -> Router<Store> {
+             "/eth/v1/validator/duties/attester/{epoch}",
+             post(post_attester_duties)
+                 .route_layer(json_body())
+-                .route_layer(json_answer()),
++                .layer(json_answer()),
+         )
+         .route(
+             "/eth/v1/validator/duties/sync/{epoch}",

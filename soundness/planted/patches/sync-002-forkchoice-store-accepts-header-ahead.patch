@@ -1,0 +1,21 @@
+# Planted bug: get_forkchoice_store anchors on a state whose latest_block_header is ahead of it, as long as the block commits to that header
+# Invariant: SYNC-002
+# Expect: beacon::fork_choice::tests::get_forkchoice_store_rejects_a_header_ahead_of_its_state
+diff --git a/crates/blockchain/state_transition/src/beacon/fork_choice.rs b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+index 80c57e0f..cb7d170e 100644
+--- a/crates/blockchain/state_transition/src/beacon/fork_choice.rs
++++ b/crates/blockchain/state_transition/src/beacon/fork_choice.rs
+@@ -1326,12 +1326,7 @@ pub fn get_forkchoice_store(
+     // are refused even when the block commits to exactly that header.
+     let mut header = anchor_state.latest_block_header().clone();
+     match anchor_state.slot().cmp(&header.slot) {
+-        std::cmp::Ordering::Less => {
+-            verify(
+-                false,
+-                "anchor_state.slot >= anchor_state.latest_block_header.slot",
+-            )?;
+-        }
++        std::cmp::Ordering::Less => {}
+         std::cmp::Ordering::Equal => {
+             anchor_state.latest_block_header_mut().state_root = Root::ZERO;
+             let anchor_state_root = anchor_state.hash_tree_root();

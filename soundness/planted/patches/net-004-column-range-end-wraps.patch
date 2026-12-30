@@ -1,0 +1,16 @@
+# Planted bug: a column range running past u64::MAX wraps, and is answered empty
+# Invariant: NET-004
+# Expect: req_resp::handlers::tests::a_column_range_running_past_the_last_slot_serves_up_to_it
+diff --git a/crates/net/p2p/src/req_resp/handlers.rs b/crates/net/p2p/src/req_resp/handlers.rs
+index dac37d60..0300e343 100644
+--- a/crates/net/p2p/src/req_resp/handlers.rs
++++ b/crates/net/p2p/src/req_resp/handlers.rs
+@@ -3991,7 +3991,7 @@ fn data_columns_by_range(
+     if request.start_slot < floor {
+         return Err(ColumnRangeRefusal::BeforeEarliest);
+     }
+-    let end_slot = request.start_slot.saturating_add(last_offset);
++    let end_slot = request.start_slot.wrapping_add(last_offset);
+     let columns: Vec<u64> = request
+         .columns
+         .iter()

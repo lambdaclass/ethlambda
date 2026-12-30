@@ -297,8 +297,8 @@ pub mod quoted_u64_seq {
 
     /// A list [`deserialize`] can fill one element at a time: libssz's
     /// const-bounded `SszList`, the preset-bounded
-    /// [`PresetList`](crate::beacon::preset_sized::PresetList), and a
-    /// [`BoundedProgressiveList`](crate::beacon::bounded_progressive::BoundedProgressiveList).
+    /// [`PresetList`](crate::beacon::preset_sized::PresetList) and its
+    /// progressive counterpart.
     pub trait BoundedList<T>: Default {
         /// The most elements the list holds.
         fn bound() -> usize;
@@ -330,21 +330,14 @@ pub mod quoted_u64_seq {
     }
 
     impl<T, L: crate::beacon::preset::Length> BoundedList<T>
-        for crate::beacon::bounded_progressive::BoundedProgressiveList<T, L>
+        for crate::beacon::preset_sized::PresetProgressiveList<T, L>
     {
         fn bound() -> usize {
             L::get()
         }
 
         fn push_bounded(&mut self, value: T) -> Result<(), libssz_types::TypeError> {
-            if self.len() >= L::get() {
-                return Err(libssz_types::TypeError::OverCapacity {
-                    max: L::get(),
-                    got: self.len() + 1,
-                });
-            }
-            self.push(value);
-            Ok(())
+            self.push(value)
         }
     }
 }
@@ -571,7 +564,7 @@ pub mod seq {
 
     /// The inverse: a JSON array of elements, collected into the foreign
     /// collection through its `TryFrom<Vec<T>>`, which is where a length bound
-    /// is checked (an unbounded progressive list's conversion cannot fail).
+    /// is checked (the conversion to a list with no limit cannot fail).
     pub fn deserialize<'de, D, C, T>(deserializer: D) -> Result<C, D::Error>
     where
         D: serde::Deserializer<'de>,

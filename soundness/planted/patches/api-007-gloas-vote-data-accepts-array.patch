@@ -1,0 +1,25 @@
+# Planted bug: A payload attestation vote's data is read through its derived Deserialize, which also takes its members by position from an array, so a vote whose data is written as an array is pooled and published
+# Invariant: API-007
+# Expect: beacon::ptc::tests::a_vote_is_read_from_strict_json_only
+diff --git a/crates/net/rpc/src/beacon/ptc.rs b/crates/net/rpc/src/beacon/ptc.rs
+index 073f4ec3..014650e5 100644
+--- a/crates/net/rpc/src/beacon/ptc.rs
++++ b/crates/net/rpc/src/beacon/ptc.rs
+@@ -498,7 +498,7 @@ struct Failure {
+ struct PayloadAttestationMessageJson {
+     #[serde(deserialize_with = "strict_quoted::deserialize")]
+     validator_index: ValidatorIndex,
+-    data: JsonObject<PayloadAttestationDataJson>,
++    data: PayloadAttestationDataJson,
+     #[serde(deserialize_with = "strict_hex::signature")]
+     signature: BlsSignature,
+ }
+@@ -516,7 +516,7 @@ struct PayloadAttestationDataJson {
+ 
+ impl From<PayloadAttestationMessageJson> for PayloadAttestationMessage {
+     fn from(json: PayloadAttestationMessageJson) -> Self {
+-        let JsonObject(data) = json.data;
++        let data = json.data;
+         Self {
+             validator_index: json.validator_index,
+             data: PayloadAttestationData {

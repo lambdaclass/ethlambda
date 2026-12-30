@@ -36,7 +36,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use ethlambda_blockchain::EventBus;
+use ethlambda_blockchain::metrics::SyncStatus;
+use ethlambda_blockchain::{EventBus, SyncStatusController};
 use ethlambda_engine::EngineClient;
 use ethlambda_network_api::{GossipEvent, GossipEventKind, RpcToP2PRef};
 use ethlambda_state_transition::beacon::gossip::{
@@ -51,7 +52,7 @@ use ethlambda_types::{
             gloas,
         },
         fork::ForkName,
-        primitives::{CommitteeIndex, Root, Slot, ValidatorIndex},
+        primitives::{CommitteeIndex, HASH_SIZE, Root, Slot, ValidatorIndex},
         signing::compute_epoch_at_slot,
     },
     primitives::HashTreeRoot as _,
@@ -65,7 +66,7 @@ use crate::beacon::{
     admission::RpcAdmission,
     decode_list, emit_accepted,
     submissions::{self, Kind, Reservation, SubmissionLedger, TryClaim},
-    validator::{require_execution_client, require_validated},
+    validator::require_execution_client,
 };
 use crate::shared::content::{Encoding, with_consensus_version};
 
@@ -1257,9 +1258,7 @@ async fn claim_and_publish_aggregate(
 fn pooled_shape(aggregate: &SignedAggregateAndProof) -> Option<electra::Attestation> {
     match aggregate {
         SignedAggregateAndProof::Electra(signed) => Some(signed.message.aggregate.clone()),
-        SignedAggregateAndProof::Gloas(signed) => {
-            electra::Attestation::try_from(&signed.message.aggregate).ok()
-        }
+        SignedAggregateAndProof::Gloas(signed) => Some((&signed.message.aggregate).into()),
         SignedAggregateAndProof::Phase0(_) => None,
     }
 }
@@ -1527,12 +1526,13 @@ struct AggregateQuery {
 /// aggregated. A 404 when it holds none, which is what the endpoint specifies
 /// and what an aggregator reads as "nothing to publish".
 ///
-/// A 503 when the aggregate votes for a block whose execution payload is still
-/// unvalidated (see [`require_validated`]). That block is the one the votes
-/// name, which need not be this node's head. Also a 503 on a node run without
-/// an execution client (see [`require_execution_client`]), whose blocks all
-/// go unvalidated. A query missing a parameter, or with one that does not
-/// parse, is a 400 in the Beacon API's error shape.
+/// A 503 when the aggregate votes for an optimistic node (see
+/// [`voted_node_is_optimistic`]). That node is the one the votes name, which
+/// need not be this node's head. Also a 503 on a node run without an
+/// execution client (see [`require_execution_client`]), whose blocks all go
+/// unvalidated, and while the node is syncing, as the Beacon API lists. A
+/// query missing a parameter, or with one that does not parse, is a 400 in
+/// the Beacon API's error shape.
 ///
 /// JSON unless `Accept` asks for `application/octet-stream`, in which case
 /// the body is the bare SSZ attestation (gloas's container at a gloas slot,
@@ -1551,15 +1551,16 @@ struct AggregateQuery {
 async fn get_aggregate_attestation(
     State(store): State<Store>,
     Extension(engine): Extension<Option<EngineClient>>,
+    Extension(sync_status): Extension<SyncStatusController>,
     admission: Option<Extension<RpcAdmission>>,
     query: Result<Query<AggregateQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let Ok(Query(query)) = query else {
-        return ApiError::BadRequest(
-            "attestation_data_root, slot and committee_index are required: a 32-byte hex root \
-             and unsigned integers",
-        )
+        return ApiError::BadRequestDetail(format!(
+            "attestation_data_root, slot and committee_index are required: a {HASH_SIZE}-byte hex \
+             root and unsigned integers"
+        ))
         .into_response();
     };
     // Before anything is aggregated: an `Accept` refusing both encodings can
@@ -1570,6 +1571,9 @@ async fn get_aggregate_attestation(
     };
     if let Err(err) = require_execution_client(&engine) {
         return err.into_response();
+    }
+    if sync_status.get() == SyncStatus::Syncing {
+        return ApiError::ServiceUnavailable("the node is syncing").into_response();
     }
     let fork = store
         .config()
@@ -1596,7 +1600,7 @@ async fn get_aggregate_attestation(
 /// `GET /eth/v2/validator/aggregate_attestation`'s body for `query`, in
 /// `encoding`, tagged `fork`: the votes copied out of the pool under its lock,
 /// aggregated after it is released. A 404 when the pool holds no vote for
-/// the query, a 503 when the voted block is unvalidated.
+/// the query, a 503 when the voted node is optimistic.
 ///
 /// Blocking: aggregates BLS signatures.
 fn encode_aggregate(
@@ -1617,7 +1621,12 @@ fn encode_aggregate(
         .ok_or_else(not_found)?
         .aggregate()
         .ok_or_else(not_found)?;
-    require_validated(store, aggregate.data.beacon_block_root)?;
+    let data = &aggregate.data;
+    if voted_node_is_optimistic(store, fork, data.beacon_block_root, data.index) {
+        return Err(ApiError::ServiceUnavailable(
+            "the execution payload the attestations vote for has not been validated yet",
+        ));
+    }
     // The pool holds electra-shaped votes; a gloas or heze slot is served the
     // same vote in gloas's container, whose JSON is the same shape and whose
     // SSZ is gloas's own.
@@ -1633,6 +1642,26 @@ fn encode_aggregate(
             version: fork.as_str(),
             data: aggregate,
         }),
+    }
+}
+
+/// Whether the fork-choice node that votes naming `root` and `index`, at a
+/// slot of `fork`, are for rests on a payload the execution client has not
+/// validated: an aggregator must not sign over it (`optimistic-sync.md`).
+///
+/// From gloas `index` is the payload vote: `1` is for the block's FULL node,
+/// which rests on the block's own payload alone
+/// ([`crate::shared::optimistic::envelope_is_optimistic`]); `0` is for the
+/// block itself, which rests on the payload it builds on
+/// ([`crate::shared::optimistic::block_is_optimistic`]). Before gloas `index`
+/// names a committee, and a block's payload is its own, which the block's
+/// flag reads. A vote at the first gloas slots for the last pre-gloas block's
+/// payload reads that block's own payload too, through the optimistic set.
+fn voted_node_is_optimistic(store: &Store, fork: ForkName, root: Root, index: u64) -> bool {
+    if fork >= ForkName::Gloas && index == 1 {
+        crate::shared::optimistic::envelope_is_optimistic(store, root)
+    } else {
+        crate::shared::optimistic::block_is_optimistic(store, root)
     }
 }
 
@@ -2175,7 +2204,8 @@ mod tests {
     ) -> (StatusCode, serde_json::Value) {
         let app = routes()
             .with_state(fixture.store.clone())
-            .layer(Extension(engine));
+            .layer(Extension(engine))
+            .layer(Extension(SyncStatusController::default()));
         let uri = format!(
             "/eth/v2/validator/aggregate_attestation?attestation_data_root={data_root}&slot={slot}&committee_index={committee}"
         );
@@ -2259,6 +2289,103 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    /// From gloas `data.index` is the payload vote, so an aggregate is refused
+    /// by the node its votes are for: index `1` by the voted block's own
+    /// payload alone, index `0` by the payload the block builds on.
+    #[tokio::test]
+    async fn a_gloas_aggregate_is_refused_by_the_node_its_votes_are_for() {
+        use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
+        let fixture = fixture_at(ForkName::Gloas, 3);
+        let head_slot = fixture.state.slot();
+        let block_slot = head_slot + 1;
+        let block = crate::test_utils::gloas_beacon_block(
+            block_slot,
+            fixture.head_root,
+            Root::repeat_byte(1),
+            Root::repeat_byte(2),
+        );
+        let block_root = block.message_hash_tree_root();
+        // The store is a handle: this clone shares the fixture's pools and
+        // verdicts.
+        let mut store = fixture.store.clone();
+        store
+            .insert_signed_block(block_root, block)
+            .expect("insert gloas block");
+        // As in `a_gloas_vote_for_a_payload_never_seen_is_refused`.
+        let mut post = fixture.state.clone();
+        *post.slot_mut() = block_slot;
+        post.latest_block_header_mut().slot = block_slot;
+        post.latest_block_header_mut().parent_root = fixture.head_root;
+        store
+            .insert_state(block_root, post)
+            .expect("insert the block's state");
+        // Its envelope verified and its payload `VALID`, so a vote for the
+        // payload is pooled.
+        store.insert_verified_payload(
+            block_slot,
+            &crate::test_utils::gloas_envelope(block_root, block_slot).into(),
+        );
+        store.insert_beacon_block_payload_status(block_root, block_slot, PayloadStatusEnum::Valid);
+        let slot = head_slot + 3;
+        let roots = (block_root, block_root);
+        let block_vote = attestation_for(&fixture, slot, roots, 0, 0, 0);
+        let payload_vote = attestation_for(&fixture, slot, roots, 1, 0, 1);
+        let (status, json) = submit(&fixture, &[block_vote.clone(), payload_vote.clone()]).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let ask = |vote: &SingleAttestation| {
+            let (fixture, root) = (&fixture, vote.data.hash_tree_root());
+            async move { get_aggregate(fixture, root, slot, 0).await.0 }
+        };
+        assert_eq!(ask(&payload_vote).await, StatusCode::OK);
+        assert_eq!(ask(&block_vote).await, StatusCode::OK);
+
+        // The block's own payload `SYNCING`: the vote for it is refused, the
+        // vote for the block, which rests on its parent's payload, is not.
+        store.insert_beacon_block_payload_status(
+            block_root,
+            block_slot,
+            PayloadStatusEnum::Syncing,
+        );
+        assert_eq!(ask(&payload_vote).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ask(&block_vote).await, StatusCode::OK);
+
+        // Its own `VALID`, and the payload it builds on, the pre-gloas head's,
+        // unvalidated: the other way round.
+        store.insert_beacon_block_payload_status(block_root, block_slot, PayloadStatusEnum::Valid);
+        store.insert_beacon_optimistic_root(fixture.head_root, head_slot);
+        assert_eq!(ask(&payload_vote).await, StatusCode::OK);
+        assert_eq!(ask(&block_vote).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// An aggregate is a `503` while the node is syncing, as the Beacon API
+    /// lists, and served once it is synced.
+    #[tokio::test]
+    async fn an_aggregate_is_a_503_while_syncing() {
+        let fixture = fixture();
+        let votes = [attestation(&fixture, 0, 0), attestation(&fixture, 0, 1)];
+        let (status, _) = submit(&fixture, &votes).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = votes[0].data;
+        let uri = format!(
+            "/eth/v2/validator/aggregate_attestation?attestation_data_root={}&slot={}&committee_index=0",
+            data.hash_tree_root(),
+            data.slot
+        );
+        for (sync, expected) in [
+            (SyncStatus::Syncing, StatusCode::SERVICE_UNAVAILABLE),
+            (SyncStatus::Synced, StatusCode::OK),
+        ] {
+            let response = routes()
+                .with_state(fixture.store.clone())
+                .layer(Extension(idle_engine()))
+                .layer(Extension(SyncStatusController::new(sync)))
+                .oneshot(Request::get(uri.as_str()).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{sync:?}");
+        }
+    }
+
     /// The aggregate endpoint's raw answer to `uri` with `accept`.
     async fn get_aggregate_raw(
         fixture: &Fixture,
@@ -2267,7 +2394,8 @@ mod tests {
     ) -> (StatusCode, HeaderMap, Bytes) {
         let app = routes()
             .with_state(fixture.store.clone())
-            .layer(Extension(idle_engine()));
+            .layer(Extension(idle_engine()))
+            .layer(Extension(SyncStatusController::default()));
         let mut request = Request::get(uri);
         if let Some(accept) = accept {
             request = request.header(header::ACCEPT, accept);
@@ -2413,6 +2541,7 @@ mod tests {
         let app = routes()
             .with_state(fixture.store.clone())
             .layer(Extension(idle_engine()))
+            .layer(Extension(SyncStatusController::default()))
             .layer(Extension(admission));
         let mut request = Request::get(uri);
         if let Some(accept) = accept {

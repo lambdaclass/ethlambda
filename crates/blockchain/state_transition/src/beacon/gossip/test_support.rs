@@ -45,8 +45,18 @@ pub(crate) fn store(finalized_slot: Slot) -> Store {
 
 /// [`store`] under a fork schedule of the test's own.
 pub(crate) fn store_with_config(finalized_slot: Slot, config: Config) -> Store {
+    store_on(Arc::new(InMemoryBackend::new()), finalized_slot, config)
+}
+
+/// [`store_with_config`] over a backend the test keeps a handle to, for one
+/// that changes rows behind the store's back.
+pub(crate) fn store_on(
+    backend: Arc<InMemoryBackend>,
+    finalized_slot: Slot,
+    config: Config,
+) -> Store {
     Store::init_beacon(
-        Arc::new(InMemoryBackend::new()),
+        backend,
         GENESIS_TIME,
         config,
         Root::ZERO,
@@ -71,6 +81,24 @@ pub(crate) fn empty_block(slot: Slot, parent_root: Root) -> SignedBeaconBlock {
         },
         signature: Default::default(),
     })
+}
+
+/// A `LiveChain` row for `root` at `slot` under `parent_root`, beside an
+/// empty block stored for it when it has none: the finalized-ancestry walk
+/// reads each block's slot off its stored block, so a row with no block
+/// behind it is a block the walk cannot place, which production never
+/// writes.
+pub(crate) fn insert_indexed_block(store: &mut Store, slot: Slot, root: Root, parent_root: Root) {
+    if store
+        .stored_block_slot(&root)
+        .expect("read block slot")
+        .is_none()
+    {
+        store
+            .insert_pending_block(root, empty_block(slot, parent_root))
+            .expect("insert block");
+    }
+    store.insert_live_chain_entry(slot, root, parent_root);
 }
 
 /// The epoch [`store_finalized_past_a_fork`] finalizes.
@@ -105,7 +133,16 @@ pub(crate) struct PastAFork {
 /// `fork_base`'s `LiveChain` rows, both below `finalized`'s slot; every block
 /// keeps its `BlockHeaders` row.
 pub(crate) fn store_finalized_past_a_fork() -> PastAFork {
-    let mut store = store(0);
+    store_finalized_past_a_fork_on(Arc::new(InMemoryBackend::new()))
+}
+
+/// [`store_finalized_past_a_fork`] over a backend the test keeps a handle to.
+pub(crate) fn store_finalized_past_a_fork_on(backend: Arc<InMemoryBackend>) -> PastAFork {
+    let mut store = store_on(
+        backend,
+        0,
+        Config::mainnet().with_fork_epoch(ForkName::Fulu, 0),
+    );
     let epoch_start = compute_start_slot_at_epoch(FINALIZED_EPOCH);
     let finalized = Root::repeat_byte(0xf0);
     let descendant = Root::repeat_byte(0xf1);

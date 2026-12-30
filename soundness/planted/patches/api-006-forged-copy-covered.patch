@@ -1,0 +1,22 @@
+# Planted bug: a covered submission is answered as a success whatever its own verdict, forgeries included
+# Invariant: API-006
+# Expect: beacon::sync_committee::tests::a_copy_after_an_admitted_contribution_is_seen_even_with_a_bad_signature
+diff --git a/crates/net/rpc/src/beacon/sync_committee.rs b/crates/net/rpc/src/beacon/sync_committee.rs
+--- a/crates/net/rpc/src/beacon/sync_committee.rs
++++ b/crates/net/rpc/src/beacon/sync_committee.rs
+@@ -681,14 +681,13 @@ fn admit_contributions(
+                 Outcome::Accept => Ok(()),
+                 refused => Err(refused),
+             };
+-            let valid = verdict.is_ok();
+             let admitted = match pool.admit_submitted_contribution(&signed, verdict) {
+                 Ok(attempt) => {
+                     admitted_here.push(signed.clone());
+                     Ok(Admitted::Publish(attempt))
+                 }
+                 Err(Outcome::Ignore(IgnoreReason::CoveredBits))
+-                    if valid && pool.covered_by_broadcast(&signed, &admitted_here) =>
++                    if pool.covered_by_broadcast(&signed, &admitted_here) =>
+                 {
+                     Ok(Admitted::Covered)
+                 }

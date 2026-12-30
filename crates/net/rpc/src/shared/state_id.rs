@@ -720,6 +720,56 @@ mod tests {
         assert_eq!(resolved.slot(), 0);
     }
 
+    /// A store anchored at genesis still resolves `genesis` once finality has
+    /// pruned the states of the intervals below it: the prune leaves the
+    /// slot-0 state, and the block stays indexed. Read through a reopened
+    /// store, whose empty cache cannot hide a deleted row.
+    #[tokio::test]
+    async fn genesis_outlives_the_finalized_state_prune() {
+        use crate::test_utils::{beacon_fixture_on, phase0_beacon_block, phase0_beacon_state};
+        use ethlambda_storage::{ForkCheckpoints, StorageBackend, backend::InMemoryBackend};
+        use ethlambda_types::{beacon::fork::ForkName, checkpoint::Checkpoint};
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::default());
+        let fixture = beacon_fixture_on(backend.clone(), 0);
+        let mut store = fixture.store;
+        let interval = ForkName::Phase0.snapshot_interval();
+
+        // A chain on from the fixture's head, finalized two intervals in.
+        let finalized_slot = 2 * interval + 1;
+        let mut parent = fixture.head_root;
+        let mut finalized = None;
+        for slot in fixture.head_slot + 1..=finalized_slot + 1 {
+            let block = phase0_beacon_block(slot, parent);
+            let root = block.message_hash_tree_root();
+            let state = BeaconState::Phase0(phase0_beacon_state(slot, parent));
+            store.insert_signed_block(root, block).unwrap();
+            store.insert_state(root, state).unwrap();
+            if slot == finalized_slot {
+                finalized = Some(Checkpoint { root, slot });
+            }
+            parent = root;
+        }
+        let checkpoints = ForkCheckpoints::new(parent, None, finalized);
+        store.update_checkpoints(checkpoints).unwrap();
+        let pruned = store.prune_finalized_states().unwrap();
+        assert_eq!(pruned.map(|range| range.end), Some(2 * interval));
+        drop(store);
+
+        let reopened = Store::from_db_state(backend).unwrap().unwrap();
+        // The prune ran: the state of the genesis block's child is gone.
+        assert!(reopened.get_state(&fixture.head_root).unwrap().is_none());
+        let genesis = resolve_in(&reopened, "genesis").await.unwrap();
+        assert_eq!(genesis.block_root, fixture.anchor_root);
+        assert_eq!(genesis.slot(), 0);
+        assert_eq!(
+            BlockId::Genesis.resolve_beacon(&reopened),
+            Ok(fixture.anchor_root)
+        );
+        let block = reopened.get_admitted_block(&fixture.anchor_root).unwrap();
+        assert_eq!(block.map(|block| block.slot()), Some(0));
+    }
+
     /// A slot with no block is the latest block's state advanced to it, and
     /// the same state is found again by its root through the head state's
     /// `state_roots`.
