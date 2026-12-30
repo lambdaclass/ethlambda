@@ -205,8 +205,8 @@ pub enum BlindedBlock {
 }
 
 impl BlindedBlock {
-    /// `block`'s blinded form, or `None` for a gloas (or lean) block, which
-    /// has none.
+    /// `block`'s blinded form, or `None` for a gloas or heze (or lean) block,
+    /// which has none.
     pub fn of(block: &SignedBeaconBlock) -> Option<Self> {
         Some(match block {
             SignedBeaconBlock::Phase0(_) | SignedBeaconBlock::Altair(_) => {
@@ -292,7 +292,11 @@ impl BlindedBlock {
             }
             SignedBeaconBlock::Electra(signed) => Self::Electra(blind_electra(signed)),
             SignedBeaconBlock::Fulu(signed) => Self::Fulu(blind_electra(signed)),
-            SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Lean(_) => return None,
+            SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_)
+            | SignedBeaconBlock::Lean(_) => {
+                return None;
+            }
         })
     }
 

@@ -800,7 +800,7 @@ pub(crate) mod test_utils {
         pub(crate) fail_blocks: std::sync::atomic::AtomicBool,
         pub(crate) envelopes: std::sync::Mutex<
             Vec<(
-                ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
+                ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
                 Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
             )>,
         >,
@@ -955,9 +955,7 @@ pub(crate) mod test_utils {
 
         fn publish_execution_payload_envelope(
             &self,
-            envelope: Box<
-                ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
-            >,
+            envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             sidecars: Vec<ethlambda_types::beacon::containers::DataColumnSidecar>,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             self.envelopes.lock().unwrap().push((*envelope, sidecars));

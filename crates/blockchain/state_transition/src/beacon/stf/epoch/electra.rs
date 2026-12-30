@@ -83,7 +83,8 @@ pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
 
 /// Steps 1-9 as the specification lists them, one function per step, with
 /// gloas's [`process_builder_pending_payments`](super::gloas::process_builder_pending_payments)
-/// between the last two on a gloas state.
+/// between the last two on a gloas or heze state, and without step 6 (the
+/// eth1 data reset) on a heze state.
 ///
 /// The path [`super::single_pass`] replaces for registries it can fuse, and
 /// falls back to for states it cannot (see there). Steps 1-3 run through the
@@ -113,15 +114,20 @@ pub(super) fn process_unfused_steps(
     // own doc and `process_slashings`'s own doc for why `super::registry`'s
     // copy is no longer correct from here on.
     process_slashings(state, config)?;
-    super::process_eth1_data_reset(state)?;
+    let fork = state.fork_name();
+    // [Modified in Heze:EIP8015] Removed `process_eth1_data_reset`: a heze
+    // state has no vote list to clear.
+    if has_eth1_data_votes(fork) {
+        super::process_eth1_data_reset(state)?;
+    }
     // [New in Electra:EIP7251], [Modified in Fulu]: fulu's own copy retires
     // the eth1-bridge gate (see `super::fulu::process_pending_deposits`).
-    // [Modified in Gloas:EIP8061]: gloas's own activation-only churn.
-    let fork = state.fork_name();
+    // [Modified in Gloas:EIP8061]: gloas's own activation-only churn, which
+    // heze keeps.
     match fork {
         ForkName::Electra => process_pending_deposits(state, config)?,
         ForkName::Fulu => super::fulu::process_pending_deposits(state, config)?,
-        ForkName::Gloas => super::gloas::process_pending_deposits(state, config)?,
+        ForkName::Gloas | ForkName::Heze => super::gloas::process_pending_deposits(state, config)?,
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -136,12 +142,47 @@ pub(super) fn process_unfused_steps(
     }
     // [New in Electra:EIP7251]
     process_pending_consolidations(state, config)?;
-    // [New in Gloas:EIP7732]
-    if fork == ForkName::Gloas {
+    // [New in Gloas:EIP7732], kept by heze.
+    if has_builder_pending_payments(fork) {
         super::gloas::process_builder_pending_payments(state)?;
     }
     // [Modified in Electra:EIP7251]
     process_effective_balance_updates(state)
+}
+
+/// Whether `fork`'s state still carries `eth1_data_votes`, which
+/// `process_eth1_data_reset` clears: heze removed the list (EIP-8015), and
+/// with it the step. Every fork that reaches [`process_unfused_steps`] is
+/// named, so the fork after heze has to say whether it keeps it.
+pub(super) fn has_eth1_data_votes(fork: ForkName) -> bool {
+    match fork {
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Gloas => true,
+        ForkName::Heze => false,
+        ForkName::Lean => lean_state_unreachable("has_eth1_data_votes"),
+    }
+}
+
+/// Whether `fork`'s epoch processing settles builder payments
+/// (`process_builder_pending_payments`, gloas's EIP-7732, kept by heze).
+pub(super) fn has_builder_pending_payments(fork: ForkName) -> bool {
+    match fork {
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu => false,
+        ForkName::Gloas | ForkName::Heze => true,
+        ForkName::Lean => lean_state_unreachable("has_builder_pending_payments"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -449,7 +490,7 @@ pub(crate) fn drain_pending_deposits(
         let eth1_bridge_gate = match &fields {
             PendingQueueFields::Electra(electra_state) => Some((
                 electra_state.eth1_deposit_index,
-                fields.deposit_requests_start_index(),
+                electra_state.deposit_requests_start_index,
             )),
             PendingQueueFields::Fulu(_) | PendingQueueFields::Gloas(_) => None,
         };
@@ -580,6 +621,15 @@ pub(crate) fn apply_pending_deposit(
 
     match existing_index {
         Some(index) => increase_balance(state, index as ValidatorIndex, deposit.amount),
+        // [New in Heze:EIP8365] No new validator with BLS withdrawal
+        // credentials: the deposit is skipped without a refund, whenever it
+        // was submitted. Ahead of the signature check, as in the
+        // specification, so it costs no verification.
+        None if creates_no_bls_credential_validator(state.fork_name())
+            && deposit.withdrawal_credentials.0[0] == constants::BLS_WITHDRAWAL_PREFIX =>
+        {
+            Ok(())
+        }
         None if is_valid_deposit_signature(
             deposit.pubkey,
             deposit.withdrawal_credentials,
@@ -600,6 +650,29 @@ pub(crate) fn apply_pending_deposit(
         // `crate::beacon::stf::operations::apply_deposit` documents for its own,
         // block-processing deposit path.
         None => Ok(()),
+    }
+}
+
+/// Whether a pending deposit for an unknown key is dropped when it names BLS
+/// (`0x00`) withdrawal credentials (heze, EIP-8365), rather than creating a
+/// validator that can never be withdrawn or exited from the execution layer.
+///
+/// Every fork that reaches [`apply_pending_deposit`] is named, so the fork
+/// after heze has to say whether it keeps the rule.
+fn creates_no_bls_credential_validator(fork: ForkName) -> bool {
+    match fork {
+        ForkName::Heze => true,
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Gloas => false,
+        ForkName::Lean => crate::beacon::lean_boundary::lean_fork_unreachable(
+            "creates_no_bls_credential_validator",
+        ),
     }
 }
 
@@ -856,7 +929,7 @@ mod tests {
         let mut fields = pending_queue_fields(&mut state, "test setup").unwrap();
         assert_eq!(
             fields.deposit_requests_start_index(),
-            constants::UNSET_DEPOSIT_REQUESTS_START_INDEX
+            Some(constants::UNSET_DEPOSIT_REQUESTS_START_INDEX)
         );
         fields.push_pending_deposit(deposit.clone()).unwrap();
 

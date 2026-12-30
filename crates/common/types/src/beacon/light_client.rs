@@ -121,7 +121,8 @@ pub fn schema(fork: ForkName) -> ForkName {
         ForkName::Capella => ForkName::Capella,
         ForkName::Deneb => ForkName::Deneb,
         ForkName::Electra | ForkName::Fulu => ForkName::Electra,
-        ForkName::Gloas => ForkName::Gloas,
+        // Heze keeps gloas's containers (see the `Heze` variants).
+        ForkName::Gloas | ForkName::Heze => ForkName::Gloas,
         ForkName::Lean => lean_fork_unreachable("light_client::schema"),
     }
 }
@@ -531,6 +532,7 @@ macro_rules! dispatch {
             $name::Electra($data) => $body,
             $name::Fulu($data) => $body,
             $name::Gloas($data) => $body,
+            $name::Heze($data) => $body,
         }
     };
 }
@@ -547,6 +549,7 @@ macro_rules! map_fork {
             Electra = electra,
             Fulu = electra,
             Gloas = gloas,
+            Heze = gloas,
         ])
     };
     (
@@ -575,6 +578,7 @@ macro_rules! build_fork {
             Electra = electra,
             Fulu = electra,
             Gloas = gloas,
+            Heze = gloas,
         ])
     };
     (
@@ -609,6 +613,10 @@ macro_rules! light_client_enum {
             Electra(electra::$name),
             Fulu(electra::$name),
             Gloas(gloas::$name),
+            /// Heze keeps gloas's light client containers: its state is a
+            /// progressive container whose retired fields stay inactive gaps,
+            /// so every proven field keeps gloas's generalized index.
+            Heze(gloas::$name),
         }
 
         impl $name {
@@ -622,6 +630,7 @@ macro_rules! light_client_enum {
                     Self::Electra(_) => ForkName::Electra,
                     Self::Fulu(_) => ForkName::Fulu,
                     Self::Gloas(_) => ForkName::Gloas,
+                    Self::Heze(_) => ForkName::Heze,
                 }
             }
 
@@ -715,7 +724,7 @@ concrete_header!(altair: Altair | Bellatrix);
 concrete_header!(capella: Capella);
 // Electra's and fulu's header is deneb's, the same type.
 concrete_header!(deneb: Deneb | Electra | Fulu);
-concrete_header!(gloas: Gloas);
+concrete_header!(gloas: Gloas | Heze);
 
 impl LightClientHeader {
     /// The beacon block header.
@@ -794,7 +803,9 @@ impl LightClientUpdate {
             ForkName::Electra | ForkName::Fulu => {
                 electra::LightClientUpdateShape::from_ssz_bytes(bytes).map(drop)?
             }
-            ForkName::Gloas => gloas::LightClientUpdateShape::from_ssz_bytes(bytes).map(drop)?,
+            ForkName::Gloas | ForkName::Heze => {
+                gloas::LightClientUpdateShape::from_ssz_bytes(bytes).map(drop)?
+            }
             ForkName::Phase0 => {
                 return Err(Error::UnsupportedForFork {
                     function: "LightClientUpdate::check_ssz",
@@ -1067,6 +1078,13 @@ mod tests {
             ForkName::Electra => LightClientHeader::Electra(deneb()),
             ForkName::Fulu => LightClientHeader::Fulu(deneb()),
             ForkName::Gloas => LightClientHeader::Gloas(gloas::LightClientHeader {
+                beacon,
+                execution_block_hash: Root::repeat_byte(seed),
+                execution_branch: branch(seed, EXECUTION_BLOCK_HASH_GINDEX_GLOAS)
+                    .try_into()
+                    .unwrap(),
+            }),
+            ForkName::Heze => LightClientHeader::Heze(gloas::LightClientHeader {
                 beacon,
                 execution_block_hash: Root::repeat_byte(seed),
                 execution_branch: branch(seed, EXECUTION_BLOCK_HASH_GINDEX_GLOAS)

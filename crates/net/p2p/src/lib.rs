@@ -5259,9 +5259,7 @@ pub(crate) mod test_support {
         }
         fn new_execution_payload_envelope(
             &self,
-            _envelope: Box<
-                ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
-            >,
+            _envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             _arrival: ethlambda_network_api::BlockArrival,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
@@ -5295,7 +5293,7 @@ pub(crate) mod test_support {
     pub(crate) fn envelope(
         root_byte: u8,
         builder_index: u64,
-    ) -> ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope {
+    ) -> ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope {
         use ethlambda_types::beacon::containers::{bellatrix, gloas};
         use ethlambda_types::beacon::primitives::{
             Bytes32, ExecutionAddress, ExecutionBlockHash, Uint256,
@@ -5332,6 +5330,7 @@ pub(crate) mod test_support {
             },
             signature: Default::default(),
         }
+        .into()
     }
 
     /// A real, unconnected beacon `P2PServer`, built the same way

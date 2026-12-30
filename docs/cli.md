@@ -225,10 +225,8 @@ permissively: absent keys fall back to mainnet's values, except
 `ATTESTER_SLASHINGS_DISABLED_EPOCH`, which fall back to unscheduled, empty and
 never (a file that names no gloas has not scheduled it, whatever mainnet
 has), numbers are accepted quoted or bare, and unrecognised keys (on a current
-config, the keys of forks this build does not model: heze's and izar's
-schedules, and EIP-7805's inclusion-list keys, such as
-`INCLUSION_LIST_DUE_BPS`) are dropped
-with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
+config, EIP-7805's inclusion-list values, which no fork this build models
+carries) are dropped with one warning line naming each. Its `PRESET_BASE` (`mainnet` or `minimal`)
 selects the preset the process runs, before anything is decoded against it; a
 missing or unknown one is a hard startup error. The validator client adopts
 the preset its beacon node's `/eth/v1/config/spec` reports. With its optional
@@ -347,7 +345,7 @@ warning about a scheduled fork the build claims but does not follow (above),
 and `refuse_unfollowable_fork` in `main.rs` refuses an anchor at such a fork
 with `UnsupportedFork` (see
 [Verification Checks](checkpoint_sync.md#verification-checks)). A fork the
-build does not model at all, such as heze, never reaches either: its keys are
+build does not model at all never reaches either: its keys are
 dropped by the ignored-keys warning instead.
 
 Three `Config` keys, `GAS_LIMIT_SCHEDULE` (EIP-8261), `MIN_TRANSACTION_GAS` and
@@ -438,7 +436,7 @@ them in that directory's `bootstrap_nodes.yaml`.
 It follows the resolved network as a non-validating follower. It anchors a
 RocksDB-backed store at a checkpoint-synced (or resumed) finalized state, joins
 the network's gossip and req/resp, and the chain actor imports blocks from there
-(phase0 through gloas), runs fork choice, and, with `--execution-endpoint`,
+(phase0 through heze, and PQ), runs fork choice, and, with `--execution-endpoint`,
 asks an execution client about payloads. It never proposes or attests. See [`beacon_wire.md`](./beacon_wire.md) for what goes on the wire and
 how to check a run against the live network.
 

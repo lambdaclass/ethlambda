@@ -306,8 +306,8 @@ fn ptc_duties(
     // leaves when the head is a slot short of the boundary. Through fork
     // choice's checkpoint-state cache (`attestation_data` and the attester
     // duties read the same entries), so a repeated request does no epoch
-    // processing.
-    let readable_from_head = matches!(*head_state, BeaconState::Gloas(_))
+    // processing. A gloas or heze head carries the committee window.
+    let readable_from_head = head_state.gloas_family().is_some()
         && epoch <= state_epoch.saturating_add(preset::MIN_SEED_LOOKAHEAD);
     let state: Arc<BeaconState> = if readable_from_head {
         head_state
@@ -393,37 +393,22 @@ async fn get_payload_attestation_data(
     if let Err(err) = require_validated(&store, data.beacon_block_root) {
         return err.into_response();
     }
+    let fork = super::envelope_era_fork(&store.config(), slot);
     let response = match encoding {
         Encoding::Ssz => ssz_response(data.to_ssz()),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "data": data,
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
-/// The number of blob commitments in a gloas block's bid.
+/// The number of blob commitments in a gloas or heze block's bid.
 fn bid_commitment_count(block: &SignedBeaconBlock) -> Option<usize> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => Some(
-            inner
-                .message
-                .body
-                .signed_execution_payload_bid
-                .message
-                .blob_kzg_commitments
-                .len(),
-        ),
-        SignedBeaconBlock::Phase0(_)
-        | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Bellatrix(_)
-        | SignedBeaconBlock::Capella(_)
-        | SignedBeaconBlock::Deneb(_)
-        | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_)
-        | SignedBeaconBlock::Lean(_) => None,
-    }
+    block
+        .execution_payload_bid()
+        .map(|bid| bid.blob_kzg_commitments.len())
 }
 
 /// The block of `slot` on the head's chain, if there is one.
@@ -547,15 +532,19 @@ impl From<PayloadAttestationMessageJson> for PayloadAttestationMessage {
     }
 }
 
+/// The forks a vote submission may name: gloas, and heze, which keeps the
+/// container.
+const VOTE_FORKS: &[ForkName] = &[ForkName::Gloas, ForkName::Heze];
+
 /// The headers of `POST /eth/v1/beacon/pool/payload_attestations`, judged
 /// before any of the body is read: `Eth-Consensus-Version` first (missing, or
-/// naming another fork than gloas, a `400`), then `Content-Type`
+/// naming a fork that is not one of [`VOTE_FORKS`], a `400`), then `Content-Type`
 /// ([`super::BodyEncoding::from_headers`], a `415`). A body past the size
 /// limit is therefore answered for its headers, never with a `413` that would
 /// hide them.
 async fn vote_headers(request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let judged = crate::beacon::bids::require_consensus_version(headers, &[ForkName::Gloas])
+    let judged = crate::beacon::bids::require_consensus_version(headers, VOTE_FORKS)
         .and_then(|_| super::BodyEncoding::from_headers(headers));
     match judged {
         Ok(_) => next.run(request).await,
@@ -565,8 +554,10 @@ async fn vote_headers(request: Request, next: Next) -> Response {
 
 /// `POST /eth/v1/beacon/pool/payload_attestations`.
 ///
-/// `Eth-Consensus-Version` is required, and must name gloas; it and
-/// `Content-Type` are judged before the body is read ([`vote_headers`]). The
+/// `Eth-Consensus-Version` is required, and must name gloas, or heze, which
+/// keeps the container (this node's validator client names the fork of the
+/// slot voted in); it and `Content-Type` are judged before the body is read
+/// ([`vote_headers`]). The
 /// body is the SSZ `List[PayloadAttestationMessage, PTC_SIZE]` or a JSON
 /// array of the same messages ([`PayloadAttestationMessageJson`]): more than
 /// `PTC_SIZE` of them is a `400` before the pool or the ledger is read. Each
@@ -899,14 +890,14 @@ fn check_messages(
         .collect()
 }
 
-/// `Eth-Consensus-Version` is optional here, and must name gloas when given:
-/// the container exists from that fork alone.
+/// `Eth-Consensus-Version` is optional here, and must name gloas or heze when
+/// given: the container exists from gloas on, and heze keeps it.
 pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiError> {
     let Some(value) = headers.get("eth-consensus-version") else {
         return Ok(());
     };
     match value.to_str().ok().and_then(ForkName::parse) {
-        Some(ForkName::Gloas) => Ok(()),
+        Some(ForkName::Gloas | ForkName::Heze) => Ok(()),
         Some(
             ForkName::Phase0
             | ForkName::Altair
@@ -918,7 +909,7 @@ pub(crate) fn require_gloas_or_absent(headers: &HeaderMap) -> Result<(), ApiErro
             | ForkName::Lean,
         )
         | None => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version must name gloas",
+            "Eth-Consensus-Version must name gloas or heze",
         )),
     }
 }
@@ -963,6 +954,11 @@ async fn get_pool_payload_attestations(
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
     };
+    // Tagged with the fork of the slot asked for, or of the wall clock's.
+    let fork = super::envelope_era_fork(
+        &store.config(),
+        slot.unwrap_or_else(|| crate::beacon::node::wall_slot(&store)),
+    );
     let encoded = RpcAdmission::of(admission)
         .run_medium_body(move || {
             let held = pool
@@ -973,17 +969,16 @@ async fn get_pool_payload_attestations(
             match encoding {
                 Encoding::Ssz => Ok(data.to_ssz()),
                 Encoding::Json => to_json_bytes(&serde_json::json!({
-                    "version": ForkName::Gloas.as_str(),
+                    "version": fork.as_str(),
                     "data": data,
                 })),
             }
         })
         .await;
     match encoded {
-        Ok(body) => with_consensus_version(
-            crate::beacon::encoded_body_response(body, encoding),
-            ForkName::Gloas,
-        ),
+        Ok(body) => {
+            with_consensus_version(crate::beacon::encoded_body_response(body, encoding), fork)
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -1987,7 +1982,7 @@ mod tests {
         // A verified payload had its data, whatever columns are stored.
         let (mut store, root) = store_with_head(gloas_state(), gloas_config(), 1);
         let envelope = crate::test_utils::gloas_envelope(root, slot);
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
         assert_eq!(ask(store).await, true);
     }
 

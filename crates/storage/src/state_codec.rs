@@ -60,7 +60,8 @@ pub(crate) fn snapshot_state_slot(bytes: &[u8]) -> Option<u64> {
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Gloas => BeaconState::slot_from_ssz(ssz).ok(),
+        | ForkName::Gloas
+        | ForkName::Heze => BeaconState::slot_from_ssz(ssz).ok(),
     }
 }
 

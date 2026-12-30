@@ -492,6 +492,7 @@ fn bid_fork(version: &str) -> Result<ForkName, BuilderError> {
             | ForkName::Capella
             | ForkName::Deneb
             | ForkName::Gloas
+            | ForkName::Heze
             | ForkName::Lean,
         )
         | None => Err(BuilderError::UnsupportedFork(version.to_owned())),

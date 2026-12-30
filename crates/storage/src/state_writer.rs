@@ -1228,7 +1228,8 @@ impl StateWriter {
             | BeaconState::Deneb(_)
             | BeaconState::Electra(_)
             | BeaconState::Fulu(_)
-            | BeaconState::Gloas(_)) => {
+            | BeaconState::Gloas(_)
+            | BeaconState::Heze(_)) => {
                 let slot = beacon_state.slot();
                 let parent_root = beacon_state.latest_block_header().parent_root;
                 let interval = beacon_state.fork_name().snapshot_interval();
@@ -1273,7 +1274,8 @@ impl StateWriter {
             | BeaconState::Deneb(_)
             | BeaconState::Electra(_)
             | BeaconState::Fulu(_)
-            | BeaconState::Gloas(_)) => beacon_state.latest_block_header().slot,
+            | BeaconState::Gloas(_)
+            | BeaconState::Heze(_)) => beacon_state.latest_block_header().slot,
         };
         let key = encode_slot_root_key(block_slot, &root);
         let mut batch = self.backend.begin_write().expect("write batch");

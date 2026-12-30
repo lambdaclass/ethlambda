@@ -40,7 +40,7 @@ use ethlambda_storage::{
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::DataColumnSidecar;
 use ethlambda_types::beacon::containers::SignedBeaconBlock;
-use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
+use ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope;
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::fork_digest::compute_fork_digest;
 use ethlambda_types::beacon::preset;
@@ -656,7 +656,8 @@ where
     };
     let bounds_for = |context: &[u8]| match fork_of(context)? {
         ForkName::Fulu => Ok(fulu_bounds.clone()),
-        ForkName::Gloas => Ok(gloas_bounds.clone()),
+        // Heze changes nothing about a sidecar: its columns are gloas's.
+        ForkName::Gloas | ForkName::Heze => Ok(gloas_bounds.clone()),
         fork @ (ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -735,7 +736,7 @@ where
 {
     for envelope in envelopes {
         let encoded = envelope.to_ssz();
-        let slot = envelope.message.payload.slot_number;
+        let slot = envelope.payload().slot_number;
         if !fits_one_chunk(encoded.len()) {
             warn!(
                 slot,
@@ -902,19 +903,26 @@ where
         max_bytes: Some(budget),
     };
     let schedule = ForkSchedule::new(config, genesis_validators_root);
-    let bounds_for = |context: &[u8]| {
-        if !chunk_fork(&schedule, context).is_some_and(carries_envelopes) {
-            return Err(invalid(format!(
-                "execution payload envelope chunk context {} is not a gloas-or-later fork digest",
-                hex::encode(context),
-            )));
-        }
-        Ok(bounds::execution_payload_envelope())
+    // The context names the container: gloas's envelope or heze's. The check
+    // below then holds it to the payload's own slot, so an envelope cannot
+    // arrive as the other fork's.
+    let envelope_fork = |context: &[u8]| {
+        chunk_fork(&schedule, context)
+            .filter(|fork| carries_envelopes(*fork))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "execution payload envelope chunk context {} is not a gloas-or-later fork digest",
+                    hex::encode(context),
+                ))
+            })
     };
+    let bounds_for =
+        |context: &[u8]| envelope_fork(context).map(bounds::execution_payload_envelope);
     let decode_chunk = |context: &[u8], payload: &[u8]| {
-        let envelope = SignedExecutionPayloadEnvelope::from_ssz_bytes(payload)
-            .map_err(|err| invalid(format!("execution payload envelope chunk: {err:?}")))?;
-        let slot = envelope.message.payload.slot_number;
+        let envelope =
+            SignedExecutionPayloadEnvelope::from_ssz(envelope_fork(context)?, payload)
+                .map_err(|err| invalid(format!("execution payload envelope chunk: {err:?}")))?;
+        let slot = envelope.payload().slot_number;
         let expected = schedule.digest_at(slot / preset::slots_per_epoch());
         if context != expected {
             warn!(
@@ -1018,19 +1026,48 @@ mod tests {
 /// Test fixtures shared by the codec and handler tests.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use ethlambda_types::beacon::containers::gloas::{
-        ExecutionPayload, ExecutionPayloadEnvelope, SignedExecutionPayloadEnvelope,
-    };
+    use ethlambda_types::beacon::containers::gloas::{ExecutionPayload, ExecutionPayloadEnvelope};
+    use ethlambda_types::beacon::containers::{SignedExecutionPayloadEnvelope, gloas, heze};
     use ethlambda_types::beacon::preset;
     use ethlambda_types::beacon::primitives::{ExecutionBlockHash, Root};
 
-    /// An otherwise-empty envelope for the block `beacon_block_root` at `slot`,
-    /// revealing the payload `block_hash`.
+    /// [`gloas_envelope`], as the fork-tagged type the wire code carries.
     pub(crate) fn envelope(
         beacon_block_root: Root,
         slot: u64,
         block_hash: ExecutionBlockHash,
     ) -> SignedExecutionPayloadEnvelope {
+        gloas_envelope(beacon_block_root, slot, block_hash).into()
+    }
+
+    /// The same envelope as [`envelope`]'s, as heze's container: the payload
+    /// and the names are gloas's, the (empty) execution requests heze's.
+    pub(crate) fn heze_envelope(
+        beacon_block_root: Root,
+        slot: u64,
+        block_hash: ExecutionBlockHash,
+    ) -> SignedExecutionPayloadEnvelope {
+        let gloas = gloas_envelope(beacon_block_root, slot, block_hash);
+        heze::SignedExecutionPayloadEnvelope {
+            message: heze::ExecutionPayloadEnvelope {
+                payload: gloas.message.payload,
+                execution_requests: gloas.message.execution_requests.into(),
+                builder_index: gloas.message.builder_index,
+                beacon_block_root: gloas.message.beacon_block_root,
+                parent_beacon_block_root: gloas.message.parent_beacon_block_root,
+            },
+            signature: gloas.signature,
+        }
+        .into()
+    }
+
+    /// An otherwise-empty gloas envelope for the block `beacon_block_root` at
+    /// `slot`, revealing the payload `block_hash`.
+    pub(crate) fn gloas_envelope(
+        beacon_block_root: Root,
+        slot: u64,
+        block_hash: ExecutionBlockHash,
+    ) -> gloas::SignedExecutionPayloadEnvelope {
         let payload = ExecutionPayload {
             parent_hash: Default::default(),
             fee_recipient: Default::default(),
@@ -1054,7 +1091,7 @@ pub(crate) mod test_support {
             block_access_list: Default::default(),
             slot_number: slot,
         };
-        SignedExecutionPayloadEnvelope {
+        gloas::SignedExecutionPayloadEnvelope {
             message: ExecutionPayloadEnvelope {
                 payload,
                 execution_requests: Default::default(),

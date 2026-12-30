@@ -12,11 +12,11 @@
 //! See `tests/formats/transition/README.md` in the pinned specification
 //! checkout for the format in full. In outline: `meta.yaml` names
 //! [`Meta::post_fork`], the fork the case ends on, and [`Meta::fork_epoch`],
-//! the epoch that fork activates at (overriding [`Config`]'s own schedule for
-//! that one boundary, per [`Config::with_fork_epoch`]'s own doc). The fork the
-//! case *starts* on is never written down explicitly: the README states that
-//! forks activate strictly in sequence, so it is always [`ForkName::previous`]
-//! of `post_fork`. `pre.ssz_snappy` and `post.ssz_snappy` are a
+//! the epoch that fork activates at. The fork the case *starts* on is never
+//! written down explicitly: the README states that forks activate strictly in
+//! sequence, so it is always [`ForkName::previous`] of `post_fork`, and
+//! [`case_config`] schedules it, and every fork before it, from genesis.
+//! `pre.ssz_snappy` and `post.ssz_snappy` are a
 //! [`BeaconState`] of the starting and ending fork respectively; the numbered
 //! `blocks_<index>.ssz_snappy` files are [`SignedBeaconBlock`]s, of the
 //! starting fork's shape up through [`Meta::fork_block`] and the ending
@@ -64,8 +64,6 @@
 //! boundary slot for that case, which is the same thing a real chain does when
 //! it produces no block for the epoch a fork activates in.
 
-use std::sync::Arc;
-
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::config::Config;
 use ethlambda_state_transition::beacon::containers::{BeaconState, SignedBeaconBlock};
@@ -74,7 +72,7 @@ use ethlambda_state_transition::beacon::primitives::Epoch;
 use ethlambda_state_transition::beacon::stf::{self, ExecutionEngine, OwnedBlockCaches};
 use libtest_mimic::Trial;
 
-use super::{Case, collect, preset};
+use super::{Case, collect, fork_active_from_genesis, preset};
 
 /// One case's `meta.yaml`.
 ///
@@ -88,8 +86,7 @@ struct Meta {
     /// recognize still has to produce a readable failure message rather than
     /// a serde error pointing at the wrong layer.
     post_fork: String,
-    /// The epoch [`Self::post_fork`] activates at, overriding [`Config`]'s own
-    /// schedule for this one boundary via [`Config::with_fork_epoch`].
+    /// The epoch [`Self::post_fork`] activates at; see [`case_config`].
     fork_epoch: Epoch,
     /// The index of the last `blocks_<index>.ssz_snappy` file still shaped
     /// like the fork before [`Self::post_fork`]. Every later index, up to
@@ -100,6 +97,18 @@ struct Meta {
     fork_block: Option<usize>,
     /// How many `blocks_<index>.ssz_snappy` files the case carries.
     blocks_count: usize,
+}
+
+/// The schedule a case runs under: `post_fork` at the case's `fork_epoch`, and
+/// every fork before it from genesis, since the chain is already on the fork
+/// before `post_fork` when the case starts. No case ships a `config.yaml` to
+/// say so.
+///
+/// The earlier epochs matter: a heze block may carry a payload attestation for
+/// the last gloas slot, and gloas's `get_ptc` asserts that slot's epoch is not
+/// before `GLOAS_FORK_EPOCH`, which fails while gloas is unscheduled.
+fn case_config(case: &Case, post_fork: ForkName, fork_epoch: Epoch) -> Config {
+    fork_active_from_genesis(case).with_fork_epoch(post_fork, fork_epoch)
 }
 
 /// Applies every block in the case, letting [`stf::process_slots`] perform the
@@ -119,7 +128,6 @@ fn apply_blocks(
     state: &mut BeaconState,
     config: &Config,
 ) -> Result<(), String> {
-    let config = config.clone().with_fork_epoch(post_fork, meta.fork_epoch);
     // A missing `fork_block` means every block already belongs to `post_fork`
     // (index 0 included); otherwise `fork_block` is the *last* pre-fork
     // index, so the first post-fork one is the index right after it.
@@ -153,7 +161,7 @@ fn apply_blocks(
             state.latest_block_header_mut().state_root = root;
         }
 
-        stf::state_transition(state, &block, true, &config, &engine, caches.caches())
+        stf::state_transition(state, &block, true, config, &engine, caches.caches())
             .map_err(|err| format!("block {index} rejected: {err:?}"))?;
 
         previous_state_root = Some(block.state_root());
@@ -167,7 +175,7 @@ fn apply_blocks(
         if let Some(root) = previous_state_root.take() {
             state.latest_block_header_mut().state_root = root;
         }
-        stf::process_slots(state, boundary_slot, &config)
+        stf::process_slots(state, boundary_slot, config)
             .map_err(|err| format!("advancing to the fork boundary: {err:?}"))?;
     }
 
@@ -175,12 +183,10 @@ fn apply_blocks(
 }
 
 pub fn trials() -> Vec<Trial> {
-    let config = Arc::new(Config::active());
     let cases = collect(preset(), "transition", "core");
     let mut trials = vec![super::discovery_trial("transition", cases.len())];
 
     for case in cases {
-        let config = Arc::clone(&config);
         trials.push(super::case_trial("transition", case, move |case| {
             let meta: Meta = case.yaml("meta");
             let post_fork = ForkName::parse(&meta.post_fork).unwrap_or_else(|| {
@@ -204,6 +210,7 @@ pub fn trials() -> Vec<Trial> {
                 .previous()
                 .unwrap_or_else(|| panic!("{}: post_fork can never be phase0", case.id()));
 
+            let config = case_config(case, post_fork, meta.fork_epoch);
             let mut state = BeaconState::from_ssz(pre_fork, &case.ssz_bytes("pre"))
                 .map_err(|err| format!("the fixture's pre-state does not decode: {err:?}"))?;
 

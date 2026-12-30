@@ -176,7 +176,9 @@ use tracing::{debug, error, warn};
 use crate::beacon::config::Config;
 use crate::beacon::constants;
 use crate::beacon::containers::shared::Validator;
-use crate::beacon::containers::{AttestationData, BeaconState, Checkpoint, SignedBeaconBlock};
+use crate::beacon::containers::{
+    AttestationData, BeaconState, Checkpoint, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
 use crate::beacon::containers::{bellatrix, deneb, electra, fulu, gloas, phase0};
 use crate::beacon::error::{Error, Result, verify};
 use crate::beacon::fork::ForkName;
@@ -235,7 +237,7 @@ pub use ethlambda_types::beacon::fork_choice::{
 /// [`phase0::Attestation`] outright, and fulu shares [`electra::Attestation`]
 /// the same way [`SignedBeaconBlock::Fulu`] shares
 /// [`electra::SignedBeaconBlock`]. Gloas has its own, since EIP-7688 makes its
-/// `aggregation_bits` unbounded, which is a different Rust type.
+/// `aggregation_bits` a progressive bitlist, which is a different Rust type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attestation {
     Phase0(phase0::Attestation),
@@ -281,7 +283,10 @@ impl ForkRules {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu => ForkRules::PreGloas,
-            ForkName::Gloas => ForkRules::Gloas,
+            // Heze has no fork-choice document of its own (the inclusion
+            // lists it once added went back to a feature fork), so a heze
+            // block is handled under gloas's rules.
+            ForkName::Gloas | ForkName::Heze => ForkRules::Gloas,
             ForkName::Lean => lean_fork_unreachable("ForkRules::of"),
         }
     }
@@ -578,6 +583,13 @@ pub fn block_operations(block: &SignedBeaconBlock) -> (Vec<Attestation>, Vec<Att
             AttesterSlashing::Electra,
         ),
         SignedBeaconBlock::Gloas(block) => wrap_operations(
+            block.message.body.attestations.iter(),
+            block.message.body.attester_slashings.iter(),
+            Attestation::Gloas,
+            AttesterSlashing::Gloas,
+        ),
+        // Heze's body keeps gloas's attestation and slashing containers.
+        SignedBeaconBlock::Heze(block) => wrap_operations(
             block.message.body.attestations.iter(),
             block.message.body.attester_slashings.iter(),
             Attestation::Gloas,
@@ -3660,15 +3672,13 @@ pub fn get_proposer_head(
 /// is therefore a caller bug, reported by name rather than assumed away, the
 /// same projection `helpers::gloas::gloas_state_ref` gives a state.
 fn gloas_bid(block: &SignedBeaconBlock) -> Result<&gloas::ExecutionPayloadBid> {
-    match block {
-        SignedBeaconBlock::Gloas(inner) => {
-            Ok(&inner.message.body.signed_execution_payload_bid.message)
-        }
-        other => Err(Error::UnsupportedForFork {
+    // Heze keeps gloas's bid, so a heze block answers too.
+    block
+        .execution_payload_bid()
+        .ok_or_else(|| Error::UnsupportedForFork {
             function: "gloas_bid",
-            fork: other.fork_name(),
-        }),
-    }
+            fork: block.fork_name(),
+        })
 }
 
 /// Whether `root` names a block this store holds and that block is
@@ -3830,7 +3840,8 @@ pub fn payload_timeliness(store: &Store, root: Root, timely: bool) -> Result<boo
 
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == timely).count() as u64;
-    Ok(matching > preset::payload_timely_threshold())
+    let threshold = preset::ptc_size() as u64 / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR;
+    Ok(matching > threshold)
 }
 
 /// `payload_data_availability` (gloas `fork-choice.md`): whether `root`'s
@@ -3857,7 +3868,8 @@ pub fn payload_data_availability(store: &Store, root: Root, available: bool) -> 
 
     let votes: Vec<bool> = vote.into_iter().flatten().collect();
     let matching = votes.iter().filter(|&&v| v == available).count() as u64;
-    Ok(matching > preset::data_availability_timely_threshold())
+    let threshold = preset::ptc_size() as u64 / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR;
+    Ok(matching > threshold)
 }
 
 /// `get_parent_payload_status` (gloas `fork-choice.md`): whether `block`
@@ -4641,6 +4653,9 @@ pub fn is_valid_terminal_pow_block(block: &PowBlock, parent: &PowBlock, config: 
 /// set, replaces the PoW-chain lookup with a direct hash comparison; every
 /// network that shipped the Merge left it unset, so the common path is the
 /// `get_pow_block` chain below.
+///
+/// A terminal block that is the execution chain's genesis block has no parent
+/// to check: reaching the terminal total difficulty itself is enough.
 pub fn validate_merge_block(
     store: &Store,
     block: &bellatrix::BeaconBlock,
@@ -4663,7 +4678,7 @@ pub fn validate_merge_block(
     let pow_block = get_pow_block(store, parent_hash).ok_or(Error::SpecAssert(
         "get_pow_block(block.body.execution_payload.parent_hash) is not None",
     ))?;
-    // The proof-of-work genesis block has no parent (consensus-specs #5952).
+    // Genesis block has no parent.
     if pow_block.parent_hash.is_zero() {
         return verify(
             pow_block.total_difficulty >= config.terminal_total_difficulty,
@@ -6094,6 +6109,8 @@ pub fn on_block_speculative(
         // imported, and its full payload branch stays unreachable, since
         // building on it requires `is_payload_verified` above.
         SignedBeaconBlock::Gloas(block) => Some(&block.message.body.payload_attestations),
+        // Heze changes nothing here: the same gate, the same votes.
+        SignedBeaconBlock::Heze(block) => Some(&block.message.body.payload_attestations),
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("fork_choice::on_block"),
     };
 
@@ -6390,13 +6407,17 @@ pub fn on_block_speculative(
 /// with `is_from_block` set and a default signature. Each message is judged
 /// against the state of the block its attestation names (the specification's
 /// `store.block_states[data.beacon_block_root]`), read once per payload
-/// attestation rather than once per attester.
+/// attestation rather than once per attester. A genesis-slot state has no
+/// payload attestation to read.
 pub fn notify_ptc_messages(
     store: &mut Store,
     state: &BeaconState,
     payload_attestations: &[gloas::PayloadAttestation],
     config: &Config,
 ) -> Result<()> {
+    if state.slot() == 0 {
+        return Ok(());
+    }
     for payload_attestation in payload_attestations {
         let indexed =
             gloas_helpers::get_indexed_payload_attestation(state, payload_attestation, config)?;
@@ -6611,7 +6632,7 @@ fn apply_payload_attestation_message(
 /// verified is checked again and recorded again, which is idempotent.
 pub fn on_execution_payload_envelope(
     store: &mut Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     sidecars: &[gloas::DataColumnSidecar],
     engine: &stf::ExecutionEngine,
@@ -6639,7 +6660,7 @@ pub fn on_execution_payload_envelope(
 /// the fixture runner hands [`on_execution_payload_envelope`].
 pub fn check_execution_payload_envelope(
     store: &Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     sidecars: &[gloas::DataColumnSidecar],
     engine: &stf::ExecutionEngine,
@@ -6658,7 +6679,7 @@ pub fn check_execution_payload_envelope(
 /// taken on trust, so the KZG batch is not repeated on every envelope.
 pub fn check_execution_payload_envelope_columns_verified(
     store: &Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     engine: &stf::ExecutionEngine,
 ) -> Result<()> {
@@ -6669,13 +6690,12 @@ pub fn check_execution_payload_envelope_columns_verified(
 /// vouched for every sampled column, which skips only the availability step.
 fn check_envelope(
     store: &Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
     config: &Config,
     sidecars: Option<&[gloas::DataColumnSidecar]>,
     engine: &stf::ExecutionEngine,
 ) -> Result<()> {
-    let envelope = &signed_envelope.message;
-    let block_root = envelope.beacon_block_root;
+    let block_root = signed_envelope.beacon_block_root();
 
     // The corresponding beacon block root needs to be known.
     let state = store
@@ -6716,9 +6736,9 @@ fn check_envelope(
 /// a block the store does not hold is the only case this refuses.
 pub fn accept_execution_payload_envelope(
     store: &mut Store,
-    signed_envelope: &gloas::SignedExecutionPayloadEnvelope,
+    signed_envelope: &SignedExecutionPayloadEnvelope,
 ) {
-    let block_root = signed_envelope.message.beacon_block_root;
+    let block_root = signed_envelope.beacon_block_root();
     let Some((slot, _parent)) = store.block_entry(&block_root) else {
         return;
     };
@@ -7057,7 +7077,7 @@ mod tests {
             .expect("get")
             .expect("the block is in the store")
             .slot();
-        store.insert_verified_payload(slot, &envelope);
+        store.insert_verified_payload(slot, &envelope.into());
     }
 
     /// A fulu signed block with an empty body and a zero signature, for the
@@ -10186,30 +10206,28 @@ mod tests {
             .unwrap();
         verify_payload(&mut store, a_root);
 
-        let exactly_threshold = vec![Some(true); preset::payload_timely_threshold() as usize];
-        store.set_payload_timeliness_vote(a_root, exactly_threshold.clone());
+        let timely_threshold =
+            preset::ptc_size() / constants::PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR as usize;
+        let available_threshold =
+            preset::ptc_size() / constants::DATA_AVAILABILITY_THRESHOLD_DENOMINATOR as usize;
+        let exactly_threshold = vec![Some(true); timely_threshold];
+        store.set_payload_timeliness_vote(a_root, exactly_threshold);
         assert!(
             !payload_timeliness(&store, a_root, true).unwrap(),
             "exactly the threshold's worth of matching votes must not be enough"
         );
-        store.set_payload_timeliness_vote(
-            a_root,
-            vec![Some(true); preset::payload_timely_threshold() as usize + 1],
-        );
+        store.set_payload_timeliness_vote(a_root, vec![Some(true); timely_threshold + 1]);
         assert!(
             payload_timeliness(&store, a_root, true).unwrap(),
             "one more than the threshold must be enough"
         );
 
-        store.set_payload_data_availability_vote(a_root, exactly_threshold);
+        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold]);
         assert!(
             !payload_data_availability(&store, a_root, true).unwrap(),
             "the same strict threshold applies to the data-availability vote"
         );
-        store.set_payload_data_availability_vote(
-            a_root,
-            vec![Some(true); preset::data_availability_timely_threshold() as usize + 1],
-        );
+        store.set_payload_data_availability_vote(a_root, vec![Some(true); available_threshold + 1]);
         assert!(payload_data_availability(&store, a_root, true).unwrap());
     }
 
@@ -13551,6 +13569,54 @@ mod tests {
         assert!(verify_column_cells_batch(&[short, long]).is_err());
     }
 
+    /// A merge transition block on the execution chain's genesis block: valid
+    /// when that block reached the terminal total difficulty, with no parent to
+    /// look up. No vector covers it (consensus-specs #5952 ships none).
+    #[test]
+    fn a_terminal_execution_genesis_block_needs_no_parent() {
+        let mut config = Config::mainnet();
+        config.terminal_total_difficulty = Uint256::from_u128(100);
+        let mut store = empty_store();
+        let mut insert = |hash: u8, parent_hash: Root, total_difficulty: u128| {
+            let block_hash = Root::repeat_byte(hash);
+            let total_difficulty = Uint256::from_u128(total_difficulty);
+            insert_pow_block(
+                &mut store,
+                PowBlock {
+                    block_hash,
+                    parent_hash,
+                    total_difficulty,
+                },
+            );
+            block_hash
+        };
+        let terminal_genesis = insert(1, Root::ZERO, 100);
+        let early_genesis = insert(2, Root::ZERO, 99);
+        // Any other block still needs its parent, which is not known here.
+        let orphan = insert(3, Root::repeat_byte(0xee), 100);
+
+        let validate = |parent_hash: Root| {
+            let mut block = bellatrix::BeaconBlock {
+                slot: 1,
+                proposer_index: 0,
+                parent_root: Root::ZERO,
+                state_root: Root::ZERO,
+                body: bellatrix::BeaconBlockBody::empty(),
+            };
+            block.body.execution_payload.parent_hash = parent_hash;
+            failed_assertion(validate_merge_block(&store, &block, &config))
+        };
+        assert_eq!(validate(terminal_genesis), None);
+        assert_eq!(
+            validate(early_genesis),
+            Some("pow_block.total_difficulty >= TERMINAL_TOTAL_DIFFICULTY")
+        );
+        assert_eq!(
+            validate(orphan),
+            Some("get_pow_block(pow_block.parent_hash) is not None")
+        );
+    }
+
     // -----------------------------------------------------------------------
     // EIP-8560: temporarily disable attester slashings
     // -----------------------------------------------------------------------
@@ -13562,14 +13628,13 @@ mod tests {
             payload_inputs,
         };
         use crate::beacon::gloas_block_production::{
-            GloasBlockInputs, assemble_gloas_block, gloas_payload_inputs,
+            GloasBlockInputs, ProposalRequests, assemble_gloas_block, gloas_payload_inputs,
             test_support as gloas_support,
         };
         use crate::beacon::helpers::accessors::{PubkeyIndexCache, get_beacon_proposer_index};
         use crate::beacon::helpers::fulu::initialize_proposer_lookahead;
         use crate::beacon::primitives::Bytes32;
         use crate::beacon::stf::block::BlockProcessingOptions;
-        use ethlambda_types::beacon::containers::gloas::ExecutionRequests;
 
         const EIP_8560_ASSERTION: &str = "EIP-8560: len(block.body.attester_slashings) == 0";
 
@@ -13690,7 +13755,7 @@ mod tests {
 
             let state =
                 advance_to_slot(&anchor_state, anchor_state.slot() + 1, &config).expect("advanced");
-            let requests = ExecutionRequests::default();
+            let requests = ProposalRequests::default();
             let inputs = gloas_payload_inputs(
                 &state,
                 false,
@@ -13717,7 +13782,7 @@ mod tests {
                     parent_execution_requests: requests,
                     execution_payload: gloas_support::payload_for(&inputs),
                     blob_kzg_commitments: Vec::new(),
-                    execution_requests: ExecutionRequests::default(),
+                    execution_requests: ProposalRequests::default(),
                     sync_aggregate: empty_sync_aggregate(),
                 },
                 &config,
@@ -13725,11 +13790,9 @@ mod tests {
                 BlockProcessingOptions::default(),
             )
             .expect("a valid gloas block");
-            let signature = gloas_support::sign_block(&state, &produced.block);
-            let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
-                message: produced.block,
-                signature,
-            });
+            let (message, _) = produced.into_gloas().expect("a gloas state");
+            let signature = gloas_support::sign_block(&state, &message);
+            let block = SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock { message, signature });
             let store = anchored_store(anchor_state, anchor_block, &config, block.slot());
             (config, store, block)
         }

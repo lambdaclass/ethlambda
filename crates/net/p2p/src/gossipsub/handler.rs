@@ -660,9 +660,10 @@ fn triage_attestation(
     })
 }
 
-/// Decode a gloas execution payload envelope and run its cheap gossip checks.
+/// Decode an execution payload envelope and run its cheap gossip checks.
 /// Same shape as [`triage_block`]; the envelope's slot is its payload's
-/// `slot_number`, the one it is published under.
+/// `slot_number`, the one it is published under. The topic's fork says
+/// whether the bytes are gloas's envelope or heze's.
 fn triage_envelope(
     server: &P2PServer,
     wire: &BeaconWire,
@@ -670,7 +671,8 @@ fn triage_envelope(
     payload: &[u8],
 ) -> Dispatch {
     const KIND: &str = beacon_topics::EXECUTION_PAYLOAD;
-    let envelope = match beacon_decode::decode_execution_payload_envelope(payload) {
+    let fork = topic.fork;
+    let envelope = match beacon_decode::decode_execution_payload_envelope(fork, payload) {
         Ok(envelope) => envelope,
         Err(err) => {
             metrics::inc_beacon_gossip(KIND, "decode_failed");
@@ -679,14 +681,15 @@ fn triage_envelope(
         }
     };
     metrics::inc_beacon_gossip(KIND, "decoded");
-    let slot = envelope.message.payload.slot_number;
+    let slot = envelope.payload().slot_number;
     if let Err(outcome) = check_topic_digest(wire, topic, KIND, slot) {
         return Dispatch::Report(outcome);
     }
     debug!(
-        slot = envelope.message.payload.slot_number,
-        builder_index = envelope.message.builder_index,
-        block_root = %ShortRoot(&envelope.message.beacon_block_root.0),
+        slot,
+        builder_index = envelope.builder_index(),
+        block_root = %ShortRoot(&envelope.beacon_block_root().0),
+        fork = fork.as_str(),
         bytes = payload.len(),
         "Beacon execution payload envelope decoded"
     );
@@ -1276,16 +1279,14 @@ pub async fn publish_beacon_block(
 /// peers.
 pub async fn publish_execution_payload_envelope(
     server: &mut P2PServer,
-    envelope: ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope,
+    envelope: ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope,
     sidecars: Vec<DataColumnSidecar>,
 ) {
-    let slot = envelope.message.payload.slot_number;
-    let block_root = envelope.message.beacon_block_root;
+    let slot = envelope.payload().slot_number;
+    let block_root = envelope.beacon_block_root();
     // Gossip never echoes a node's own message, so its own envelope is a
     // known payload for bid validation only because it is recorded here.
-    server
-        .builder_market
-        .record_execution_payload(&envelope.message);
+    server.builder_market.record_signed_envelope(&envelope);
     let Some(beacon) = server.wire.beacon() else {
         error!(
             slot,
@@ -1309,7 +1310,7 @@ pub async fn publish_execution_payload_envelope(
     let envelope_published = server
         .swarm_handle
         .publish_reporting(topic, compress_message(&envelope.to_ssz()));
-    let builder_index = envelope.message.builder_index;
+    let builder_index = envelope.builder_index();
 
     let mut published_columns = 0usize;
     for sidecar in &sidecars {
@@ -2389,14 +2390,22 @@ mod tests {
         let payload = envelope.to_ssz();
 
         assert!(matches!(
-            triage_envelope(&server, beacon(&server), &topic_for(beacon(&server), ForkName::Gloas, envelope.message.payload.slot_number), &payload),
+            triage_envelope(
+                &server,
+                beacon(&server),
+                &topic_for(
+                    beacon(&server),
+                    ForkName::Gloas,
+                    envelope.payload().slot_number
+                ),
+                &payload
+            ),
             Dispatch::Validate(Validated::Envelope(decoded)) if *decoded == envelope
         ));
 
-        server.seen_envelopes.record(
-            envelope.message.beacon_block_root,
-            envelope.message.builder_index,
-        );
+        server
+            .seen_envelopes
+            .record(envelope.beacon_block_root(), envelope.builder_index());
         assert!(matches!(
             triage_envelope(
                 &server,
@@ -2404,7 +2413,7 @@ mod tests {
                 &topic_for(
                     beacon(&server),
                     ForkName::Gloas,
-                    envelope.message.payload.slot_number
+                    envelope.payload().slot_number
                 ),
                 &payload
             ),
@@ -2845,7 +2854,12 @@ mod tests {
         let gloas_column = |slot| shaped_gloas_sidecar(slot).to_ssz();
         let envelope = |slot| {
             let mut envelope = crate::test_support::envelope(1, 3);
-            envelope.message.payload.slot_number = slot;
+            let ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope::Gloas(gloas) =
+                &mut envelope
+            else {
+                unreachable!("built as gloas")
+            };
+            gloas.message.payload.slot_number = slot;
             envelope.to_ssz()
         };
         let payload_attestation = |slot| {
@@ -2958,6 +2972,8 @@ mod tests {
     #[tokio::test]
     async fn eip_8560_ignores_the_attester_slashing_topic_before_reading_it() {
         let config = every_digest_config();
+        let heze_epoch = config.gloas_fork_epoch + 1;
+        let config = config.with_fork_epoch(ForkName::Heze, heze_epoch);
         let server = unconnected_beacon_server(config.clone(), 0).await;
         assert!(
             gossip::operations::attester_slashings_disabled(&server.store, unix_now_ms()),
@@ -2968,7 +2984,12 @@ mod tests {
             attestation_1: indexed_attestation(),
             attestation_2: indexed_attestation(),
         };
-        for fork in [ForkName::Electra, ForkName::Fulu, ForkName::Gloas] {
+        for fork in [
+            ForkName::Electra,
+            ForkName::Fulu,
+            ForkName::Gloas,
+            ForkName::Heze,
+        ] {
             let name =
                 beacon_topics::topic_name(digest_of(wire, fork), beacon_topics::ATTESTER_SLASHING);
             assert!(

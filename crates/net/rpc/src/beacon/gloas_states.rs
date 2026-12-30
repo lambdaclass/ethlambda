@@ -19,10 +19,7 @@ use axum::{
 };
 use ethlambda_state_transition::beacon::helpers::gloas::get_ptc;
 use ethlambda_storage::Store;
-use ethlambda_types::beacon::{
-    containers::{BeaconState, gloas},
-    fork::ForkName,
-};
+use ethlambda_types::beacon::containers::GloasFamily;
 use libssz::SszEncode as _;
 use serde::Serialize;
 
@@ -48,15 +45,16 @@ pub(crate) fn routes() -> Router<Store> {
 
 const PRE_GLOAS: ApiError = ApiError::BadRequest("the requested state is prior to Gloas");
 
-/// The gloas state `state_id` names, or the error the Beacon API gives for
-/// one that does not resolve or is older than gloas.
+/// The gloas or heze state `state_id` names, or the error the Beacon API
+/// gives for one that does not resolve or is older than gloas. Heze keeps
+/// every field these endpoints serve.
 async fn load_gloas(
     store: &Store,
     admission: &RpcAdmission,
     state_id: &str,
 ) -> Result<ResolvedState, ApiError> {
     let resolved = resolve(store, admission, state_id).await?;
-    if !matches!(resolved.state.as_ref(), BeaconState::Gloas(_)) {
+    if resolved.state.gloas_family().is_none() {
         return Err(PRE_GLOAS);
     }
     Ok(resolved)
@@ -127,8 +125,8 @@ async fn versioned_queue<T: Serialize + 'static>(
     admission: Option<Extension<RpcAdmission>>,
     state_id: &str,
     headers: &HeaderMap,
-    ssz: fn(&gloas::BeaconState) -> Vec<u8>,
-    items: fn(&gloas::BeaconState) -> Vec<&T>,
+    ssz: fn(&GloasFamily<'_>) -> Vec<u8>,
+    items: for<'a> fn(&GloasFamily<'a>) -> Vec<&'a T>,
 ) -> Response {
     let encoding = match accepted_encoding(headers) {
         Ok(encoding) => encoding,
@@ -139,22 +137,24 @@ async fn versioned_queue<T: Serialize + 'static>(
         Ok(found) => found,
         Err(err) => return err.into_response(),
     };
+    // The state's own fork: gloas, or heze, which keeps the field.
+    let fork = resolved.state.fork_name();
     let encode = move || {
-        let BeaconState::Gloas(inner) = resolved.state.as_ref() else {
+        let Some(inner) = resolved.state.gloas_family() else {
             return Err(PRE_GLOAS);
         };
         match encoding {
-            Encoding::Ssz => Ok(ssz(inner)),
+            Encoding::Ssz => Ok(ssz(&inner)),
             Encoding::Json => to_json_bytes(&Envelope {
-                version: ForkName::Gloas.as_str(),
+                version: fork.as_str(),
                 execution_optimistic: resolved.execution_optimistic,
                 finalized: resolved.finalized,
-                data: items(inner),
+                data: items(&inner),
             }),
         }
     };
     match admission.run_medium_body(encode).await {
-        Ok(body) => with_consensus_version(encoded_body_response(body, encoding), ForkName::Gloas),
+        Ok(body) => with_consensus_version(encoded_body_response(body, encoding), fork),
         Err(err) => err.into_response(),
     }
 }
@@ -206,8 +206,10 @@ mod tests {
         http::{Request, StatusCode},
     };
     use ethlambda_state_transition::beacon::helpers::test_state::with_signing_validators_at;
+    use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::{
         config::Config,
+        containers::BeaconState,
         containers::gloas::{BuilderPendingPayment, BuilderPendingWithdrawal},
         primitives::ExecutionAddress,
     };
@@ -248,7 +250,8 @@ mod tests {
 
         let (mut store, _) = gloas_store();
         let (slot, head_root) = store.beacon_head().expect("a head");
-        store.insert_verified_payload(slot, &crate::test_utils::gloas_envelope(head_root, slot));
+        let envelope = crate::test_utils::gloas_envelope(head_root, slot).into();
+        store.insert_verified_payload(slot, &envelope);
         let admission = RpcAdmission {
             medium_responses: Gate::new("medium", 1, 0, std::time::Duration::ZERO),
             ..RpcAdmission::default()

@@ -105,6 +105,11 @@ pub fn payload_inputs(state: &BeaconState, config: &Config) -> Result<PayloadInp
         BeaconState::Gloas(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
         }
+        // Heze keeps gloas's bid-centred block, so this function builds one
+        // no more than it builds gloas's.
+        BeaconState::Heze(_) => {
+            return Err(Error::SpecAssert("block production does not support heze"));
+        }
         BeaconState::Lean(_) => lean_state_unreachable("payload_inputs"),
     };
     Ok(PayloadInputs {
@@ -407,7 +412,8 @@ pub fn pack_operations(state: &BeaconState, candidates: Operations, config: &Con
     // consensus-specs v1.7.0-beta.5, `slash_validator` itself clears a slashed
     // proposer's builder payments, so gloas no longer modifies
     // `process_proposer_slashing`).
-    let at_gloas = matches!(state, BeaconState::Gloas(_));
+    // Heze keeps gloas's operation containers.
+    let at_gloas = matches!(state, BeaconState::Gloas(_) | BeaconState::Heze(_));
     // One table for the whole scratch pass, slashings included (a slashing
     // starts an exit too): the scratch state is at the block's own slot, so
     // its total active balance cannot change between candidates.
@@ -609,7 +615,7 @@ pub fn assemble_block(
 fn full_body(state: &BeaconState, inputs: BlockInputs) -> Result<BeaconBlockBody> {
     Ok(BeaconBlockBody {
         randao_reveal: inputs.randao_reveal,
-        eth1_data: state.eth1_data().clone(),
+        eth1_data: state.eth1_data()?.clone(),
         graffiti: inputs.graffiti,
         attestations: inputs
             .attestations
@@ -691,6 +697,9 @@ fn post_state(
         }
         BeaconState::Gloas(_) => {
             return Err(Error::SpecAssert("block production does not support gloas"));
+        }
+        BeaconState::Heze(_) => {
+            return Err(Error::SpecAssert("block production does not support heze"));
         }
         BeaconState::Lean(_) => lean_state_unreachable("post_state"),
     };
@@ -1754,10 +1763,10 @@ mod tests {
         let mut voting = full.clone();
         voting.body.eth1_data = Eth1Data {
             deposit_root: Root::repeat_byte(0x99),
-            deposit_count: state.eth1_data().deposit_count,
+            deposit_count: state.eth1_data().unwrap().deposit_count,
             block_hash: Root::repeat_byte(0x98),
         };
-        assert_ne!(&voting.body.eth1_data, state.eth1_data());
+        assert_ne!(&voting.body.eth1_data, state.eth1_data().unwrap());
         let mut post = post_state(
             &state,
             &voting,
@@ -1774,7 +1783,7 @@ mod tests {
         wrong_root.state_root = Root::repeat_byte(7);
         assert!(check(&wrong_root).is_err());
         let mut stale_vote = BlindedBeaconBlock::from(voting);
-        stale_vote.body.eth1_data = state.eth1_data().clone();
+        stale_vote.body.eth1_data = state.eth1_data().unwrap().clone();
         assert!(
             check(&stale_vote).is_err(),
             "the submitted vote is the one judged"

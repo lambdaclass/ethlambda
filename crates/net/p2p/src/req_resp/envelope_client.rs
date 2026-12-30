@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::containers::gloas::SignedExecutionPayloadEnvelope;
+use ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope;
 use ethlambda_types::primitives::H256;
 use libp2p::PeerId;
 use lru::LruCache;
@@ -176,7 +176,7 @@ pub(crate) struct UnansweredEnvelopes {
 /// asks as soon as the child of a block missing its payload is held, and every
 /// slot after that.
 fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) -> Option<u64> {
-    let last_slot = envelopes.last()?.message.payload.slot_number;
+    let last_slot = envelopes.last()?.payload().slot_number;
     (last_slot < end_slot).then(|| last_slot + 1)
 }
 
@@ -196,7 +196,7 @@ fn unanswered_tail(envelopes: &[SignedExecutionPayloadEnvelope], end_slot: u64) 
 /// one whose slots simply held no payload.
 fn unlinked_neighbours(envelopes: &[SignedExecutionPayloadEnvelope]) -> Option<(u64, u64)> {
     neighbours(envelopes).find_map(|(earlier, later)| {
-        let (earlier, later) = (&earlier.message.payload, &later.message.payload);
+        let (earlier, later) = (earlier.payload(), later.payload());
         (later.parent_hash != earlier.block_hash)
             .then_some((earlier.slot_number, later.slot_number))
     })
@@ -416,7 +416,7 @@ fn check_envelope_root_answer(
     check_answer_length(envelopes.len(), most)?;
     let mut seen = HashSet::with_capacity(envelopes.len());
     for envelope in envelopes {
-        let root = envelope.message.beacon_block_root;
+        let root = envelope.beacon_block_root();
         if !requested.contains(&root) {
             return Err(format!("block {root} was not asked for"));
         }
@@ -611,7 +611,7 @@ fn check_envelope_range_answer(
 ) -> Result<(), String> {
     let slots = end_slot.saturating_sub(start_slot).saturating_add(1);
     check_answer_length(envelopes.len(), slots.min(MAX_REQUEST_PAYLOADS))?;
-    let slot_of = |envelope: &SignedExecutionPayloadEnvelope| envelope.message.payload.slot_number;
+    let slot_of = |envelope: &SignedExecutionPayloadEnvelope| envelope.payload().slot_number;
     for slot in envelopes.iter().map(slot_of) {
         if !(start_slot..=end_slot).contains(&slot) {
             return Err(format!("slot {slot} was not asked for"));
@@ -625,7 +625,7 @@ fn check_envelope_range_answer(
     }
     let mut seen = HashSet::with_capacity(envelopes.len());
     for envelope in envelopes {
-        let root = envelope.message.beacon_block_root;
+        let root = envelope.beacon_block_root();
         if !seen.insert(root) {
             return Err(format!("two envelopes for block {root}"));
         }
@@ -777,9 +777,9 @@ mod tests {
         // before; the slots between hold none.
         let payload = |slot: u64, built_on: u64| {
             let mut envelope =
-                crate::beacon::encoding::test_support::envelope(root, slot, hash(slot));
+                crate::beacon::encoding::test_support::gloas_envelope(root, slot, hash(slot));
             envelope.message.payload.parent_hash = hash(built_on);
-            envelope
+            SignedExecutionPayloadEnvelope::from(envelope)
         };
         let (first, second, third) = (payload(10, 9), payload(15, 10), payload(20, 15));
 

@@ -267,7 +267,8 @@ fn advance_to_block(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Gloas => {}
+        | ForkName::Gloas
+        | ForkName::Heze => {}
         ForkName::Lean => lean_block_unreachable("beacon rewards"),
     }
     // Checked here because `advance_to_slot` hands such a state back as it is.
@@ -574,7 +575,8 @@ fn snapshot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Fulu
-        | ForkName::Gloas => altair_snapshot(state, config, steps),
+        | ForkName::Gloas
+        | ForkName::Heze => altair_snapshot(state, config, steps),
         ForkName::Lean => lean_state_unreachable("attestation rewards"),
     }
 }
@@ -828,7 +830,7 @@ fn max_effective_balance(fork: ForkName) -> Gwei {
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb => preset::MAX_EFFECTIVE_BALANCE,
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             preset::MAX_EFFECTIVE_BALANCE_ELECTRA
         }
         ForkName::Lean => lean_fork_unreachable("max_effective_balance"),

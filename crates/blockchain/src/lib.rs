@@ -1070,7 +1070,9 @@ fn data_availability_for(
         // block's own import (see `beacon_envelope`). So a gloas block has
         // nothing to wait for here, and `on_block` reads no availability
         // evidence for it.
-        SignedBeaconBlock::Gloas(_) => Some(fork_choice::DataAvailability::NotRequired),
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => {
+            Some(fork_choice::DataAvailability::NotRequired)
+        }
         // `process_block` dispatches a lean block to `store::on_block` before
         // this function is ever reached, so this arm is never observed for
         // one; named on its own rather than folded into the group above so
@@ -1950,7 +1952,8 @@ impl BlockChainServer {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_)
-            | SignedBeaconBlock::Gloas(_)) => {
+            | SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_)) => {
                 let config = self.store.config();
                 // Cloned out before `fork_choice::on_block` below takes
                 // `&mut self.store`: an owned `Arc` handle, rather than a
@@ -3746,7 +3749,8 @@ impl BlockChainServer {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_)
-            | SignedBeaconBlock::Gloas(_) => (None, 0),
+            | SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_) => (None, 0),
         };
         timings.guards_end = Some(Instant::now());
         let (timings, outcome) = self.process_block(signed_block, timings).await;

@@ -116,6 +116,13 @@ struct ProgressiveTree {
 impl ProgressiveTree {
     /// The tree of a container whose fields are all active, as gloas's are.
     fn of_container(leaves: &[Root]) -> Self {
+        Self::with_gaps(leaves, &[])
+    }
+
+    /// The tree of a container with inactive positions, as heze's state and
+    /// body have: `leaves` holds a zero leaf at each position in `gaps`, which
+    /// the active-fields bitvector leaves unset.
+    fn with_gaps(leaves: &[Root], gaps: &[usize]) -> Self {
         let mut subtrees = Vec::new();
         let mut remaining = leaves;
         let mut width = 1;
@@ -133,7 +140,7 @@ impl ProgressiveTree {
         }
 
         let mut active_fields = Root::ZERO;
-        for field in 0..leaves.len() {
+        for field in (0..leaves.len()).filter(|field| !gaps.contains(field)) {
             active_fields.0[field / 8] |= 1 << (field % 8);
         }
         Self {
@@ -175,6 +182,10 @@ impl FieldTree {
     fn of_state(state: &BeaconState, field_roots: &[Root]) -> Self {
         match state {
             BeaconState::Gloas(_) => Self::Progressive(ProgressiveTree::of_container(field_roots)),
+            BeaconState::Heze(_) => Self::Progressive(ProgressiveTree::with_gaps(
+                field_roots,
+                &containers::heze::BEACON_STATE_INACTIVE_FIELDS,
+            )),
             BeaconState::Phase0(_)
             | BeaconState::Altair(_)
             | BeaconState::Bellatrix(_)
@@ -356,7 +367,9 @@ impl StateGindices {
                 current_sync_committee: CURRENT_SYNC_COMMITTEE_GINDEX_ELECTRA,
                 next_sync_committee: NEXT_SYNC_COMMITTEE_GINDEX_ELECTRA,
             },
-            ForkName::Gloas => Self {
+            // Heze's retired state fields are inactive gaps, so every other
+            // field keeps gloas's generalized index.
+            ForkName::Gloas | ForkName::Heze => Self {
                 finalized_root: FINALIZED_ROOT_GINDEX_GLOAS,
                 current_sync_committee: CURRENT_SYNC_COMMITTEE_GINDEX_GLOAS,
                 next_sync_committee: NEXT_SYNC_COMMITTEE_GINDEX_GLOAS,
@@ -475,6 +488,29 @@ pub fn block_to_light_client_header(block: &SignedBeaconBlock) -> LightClientHea
                 execution_branch: fixed_branch(branch),
             })
         }
+        // Gloas's header, from a body whose retired fields are inactive gaps:
+        // the bid keeps gloas's position, so the branch has gloas's depth.
+        SignedBeaconBlock::Heze(block) => {
+            let body = &block.message.body;
+            let signed_bid = &body.signed_execution_payload_bid;
+            let bid = ProgressiveTree::of_container(&signed_bid.message.field_roots());
+            let signature_root = signed_bid.signature.hash_tree_root();
+            let signed_bid_root = hash_concat(bid.root().as_slice(), signature_root.as_slice());
+            let body_tree = ProgressiveTree::with_gaps(
+                &body.field_roots(signed_bid_root),
+                &containers::heze::BEACON_BLOCK_BODY_INACTIVE_FIELDS,
+            );
+
+            let mut branch = Vec::with_capacity(floorlog2(EXECUTION_BLOCK_HASH_GINDEX_GLOAS));
+            bid.extend_branch(PARENT_BLOCK_HASH_FIELD, &mut branch);
+            branch.push(signature_root);
+            body_tree.extend_branch(SIGNED_EXECUTION_PAYLOAD_BID_FIELD, &mut branch);
+            LightClientHeader::Heze(gloas::LightClientHeader {
+                beacon: beacon(body_tree.root()),
+                execution_block_hash: signed_bid.message.parent_block_hash,
+                execution_branch: fixed_branch(branch),
+            })
+        }
         SignedBeaconBlock::Lean(_) => lean_block_unreachable("block_to_light_client_header"),
     }
 }
@@ -526,7 +562,7 @@ pub fn get_lc_execution_root(header: &LightClientHeader, config: &Config) -> Roo
                 without_blob_gas(&header.execution).hash_tree_root()
             }
         }
-        LightClientHeader::Gloas(header) => {
+        LightClientHeader::Gloas(header) | LightClientHeader::Heze(header) => {
             if fork >= ForkName::Gloas {
                 return header.execution_block_hash;
             }
@@ -541,8 +577,7 @@ pub fn get_lc_execution_root(header: &LightClientHeader, config: &Config) -> Roo
                     containers::capella::ExecutionPayloadHeader::empty().hash_tree_root(),
                 )
             };
-            // The empty header alone, not genesis's own, whose branch leads to
-            // a payload header like any other block's (consensus-specs #5707).
+            // The empty header, not a block's at slot 0 (v1.7.0-beta.6).
             if *header == gloas::LightClientHeader::empty() {
                 return empty_root;
             }
@@ -599,7 +634,7 @@ pub fn is_valid_light_client_header(header: &LightClientHeader, config: &Config)
             }
             proves_payload(&header.execution_branch)
         }
-        LightClientHeader::Gloas(header) => {
+        LightClientHeader::Gloas(header) | LightClientHeader::Heze(header) => {
             let gindex = if fork >= ForkName::Gloas {
                 EXECUTION_BLOCK_HASH_GINDEX_GLOAS
             } else if fork >= ForkName::Deneb {
@@ -933,7 +968,7 @@ pub trait LightClientData: Sized {
     /// The fork this data is from.
     fn fork_name(&self) -> ForkName;
 
-    /// The same data one fork later. Gloas's, the newest, is returned as it is.
+    /// The same data one fork later. Heze's, the newest, is returned as it is.
     fn upgrade_once(self, config: &Config) -> Self;
 }
 
@@ -950,7 +985,9 @@ impl LightClientData for LightClientHeader {
             Self::Deneb(pre) => Self::Electra(upgrade_lc_header_to_electra(pre)),
             Self::Electra(pre) => Self::Fulu(upgrade_lc_header_to_fulu(pre)),
             Self::Fulu(pre) => Self::Gloas(upgrade_lc_header_to_gloas(pre, config)),
-            Self::Gloas(_) => self,
+            // Heze keeps gloas's containers, so its upgrade is the identity.
+            Self::Gloas(pre) => Self::Heze(pre),
+            Self::Heze(_) => self,
         }
     }
 }
@@ -968,7 +1005,9 @@ impl LightClientData for LightClientBootstrap {
             Self::Deneb(pre) => Self::Electra(upgrade_lc_bootstrap_to_electra(pre)),
             Self::Electra(pre) => Self::Fulu(upgrade_lc_bootstrap_to_fulu(pre)),
             Self::Fulu(pre) => Self::Gloas(upgrade_lc_bootstrap_to_gloas(pre, config)),
-            Self::Gloas(_) => self,
+            // Heze keeps gloas's containers, so its upgrade is the identity.
+            Self::Gloas(pre) => Self::Heze(pre),
+            Self::Heze(_) => self,
         }
     }
 }
@@ -986,7 +1025,9 @@ impl LightClientData for LightClientUpdate {
             Self::Deneb(pre) => Self::Electra(upgrade_lc_update_to_electra(pre)),
             Self::Electra(pre) => Self::Fulu(upgrade_lc_update_to_fulu(pre)),
             Self::Fulu(pre) => Self::Gloas(upgrade_lc_update_to_gloas(pre, config)),
-            Self::Gloas(_) => self,
+            // Heze keeps gloas's containers, so its upgrade is the identity.
+            Self::Gloas(pre) => Self::Heze(pre),
+            Self::Heze(_) => self,
         }
     }
 }
@@ -1004,7 +1045,9 @@ impl LightClientData for LightClientFinalityUpdate {
             Self::Deneb(pre) => Self::Electra(upgrade_lc_finality_update_to_electra(pre)),
             Self::Electra(pre) => Self::Fulu(upgrade_lc_finality_update_to_fulu(pre)),
             Self::Fulu(pre) => Self::Gloas(upgrade_lc_finality_update_to_gloas(pre, config)),
-            Self::Gloas(_) => self,
+            // Heze keeps gloas's containers, so its upgrade is the identity.
+            Self::Gloas(pre) => Self::Heze(pre),
+            Self::Heze(_) => self,
         }
     }
 }
@@ -1022,7 +1065,9 @@ impl LightClientData for LightClientOptimisticUpdate {
             Self::Deneb(pre) => Self::Electra(upgrade_lc_optimistic_update_to_electra(pre)),
             Self::Electra(pre) => Self::Fulu(upgrade_lc_optimistic_update_to_fulu(pre)),
             Self::Fulu(pre) => Self::Gloas(upgrade_lc_optimistic_update_to_gloas(pre, config)),
-            Self::Gloas(_) => self,
+            // Heze keeps gloas's containers, so its upgrade is the identity.
+            Self::Gloas(pre) => Self::Heze(pre),
+            Self::Heze(_) => self,
         }
     }
 }
@@ -1185,6 +1230,10 @@ pub fn derive_light_client_update(
 
     let finality = match finalized_block {
         Some(finalized_block) => {
+            // The zero root stands for a checkpoint nothing has finalized yet.
+            // Genesis by its own root, which a chain whose first blocks skip
+            // a whole epoch finalizes, has a header like any other block
+            // (v1.7.0-beta.6).
             let finalized_root = attested_state.finalized_checkpoint().root;
             let header = if finalized_root.is_zero() {
                 verify(
@@ -1514,6 +1563,9 @@ pub fn validate_light_client_update(
             "update.finalized_header == LightClientHeader.empty()",
         )?;
     } else {
+        // An empty header proves the zero root, of a checkpoint nothing has
+        // finalized yet; genesis's own header is checked like any other
+        // (v1.7.0-beta.6).
         let finalized_root = if finalized_header.is_empty() {
             Bytes32::ZERO
         } else {

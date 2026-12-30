@@ -291,7 +291,7 @@ pub(crate) fn routes() -> Router<Store> {
 }
 
 /// `POST /eth/v1/validator/builder_preferences`, JSON or SSZ by
-/// `Content-Type`, with `Eth-Consensus-Version: gloas` required.
+/// `Content-Type`, with `Eth-Consensus-Version` gloas or heze required.
 ///
 /// Checked in order, everything before the body is read: the version (`400`),
 /// the media type (`415`), the node syncing (`503`) and a free submission
@@ -490,15 +490,15 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeq<'_, T> {
     }
 }
 
-/// `Eth-Consensus-Version` is required here and must name gloas, the only
-/// fork the endpoint exists in.
+/// `Eth-Consensus-Version` is required here and must name gloas or heze, the
+/// forks the endpoint exists in (heze keeps gloas's builder market).
 fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
     let fork = headers
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
     match fork {
-        Some(ForkName::Gloas) => Ok(()),
+        Some(ForkName::Gloas | ForkName::Heze) => Ok(()),
         Some(
             ForkName::Phase0
             | ForkName::Altair
@@ -510,7 +510,7 @@ fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
             | ForkName::Lean,
         )
         | None => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version is required and must name gloas",
+            "Eth-Consensus-Version is required and must name gloas or heze",
         )),
     }
 }

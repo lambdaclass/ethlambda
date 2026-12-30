@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use ethlambda_types::beacon::builder::{BuilderConfig, SignedValidatorRegistrationV1};
 use ethlambda_types::beacon::config::Config;
+use ethlambda_types::beacon::containers::ExecutionPayloadEnvelope;
 use ethlambda_types::beacon::containers::altair;
 use ethlambda_types::beacon::containers::electra::{Attestation, SingleAttestation};
 use ethlambda_types::beacon::containers::gloas;
@@ -57,7 +58,7 @@ use crate::beacon_node::dto::{
 use crate::beacon_node::health::SyncStatus;
 use crate::beacon_node::{
     AggregateAttestation, AggregateKind, AttesterDuties, BeaconCommitteeSelection, BeaconNodeApi,
-    BlockRequest, Delivery, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
+    BlockRequest, Delivery, EnvelopeBody, Genesis, Liveness, ProposerDuties, PtcDuties, Published,
     SignedAggregates, SyncCommitteeSelection, ValidatorDetails, ValidatorEntry,
     validate_attestation_data, validate_liveness, validate_produced_block, validate_selections,
     validate_sync_contribution,
@@ -1137,9 +1138,10 @@ impl HttpBeaconNode {
         };
         let url = format!("{}{path}", self.base_url);
         let response = Self::ssz_answer(url, response).await?;
-        if response.fork != ForkName::Gloas {
+        if response.fork != request.fork {
             return Err(Error::InconsistentResponse(format!(
-                "asked for a gloas block for slot {}, node answered with a {} one",
+                "asked for a {} block for slot {}, node answered with a {} one",
+                request.fork.as_str(),
                 request.slot,
                 response.fork.as_str()
             )));
@@ -1151,7 +1153,7 @@ impl HttpBeaconNode {
                     .to_string(),
             )
         })?;
-        let block = ProducedBlock::from_gloas_ssz(included, &response.body)?;
+        let block = ProducedBlock::from_gloas_ssz(response.fork, included, &response.body)?;
         // Enforced here rather than at the call site so failover works: see the
         // contract on `BeaconNodeApi::produce_block`.
         validate_produced_block(request, &block)?;
@@ -1647,27 +1649,28 @@ impl BeaconNodeApi for HttpBeaconNode {
         &self,
         slot: Slot,
         block_root: Root,
-    ) -> Result<gloas::ExecutionPayloadEnvelope> {
+    ) -> Result<ExecutionPayloadEnvelope> {
         let path = format!(
             "/eth/v1/validator/execution_payload_envelopes/{slot}/{}",
             encode_hex(&block_root.0)
         );
         let response = self.get_ssz(&path).await?;
-        if response.fork != ForkName::Gloas {
+        if !response.fork.has_payload_envelopes() {
             return Err(Error::InconsistentResponse(format!(
                 "node answered an envelope request with a {} body",
                 response.fork.as_str()
             )));
         }
-        let envelope = gloas::ExecutionPayloadEnvelope::from_ssz_bytes(&response.body)
+        // Decoded as the fork the node names, gloas's envelope or heze's.
+        let envelope = ExecutionPayloadEnvelope::from_ssz(response.fork, &response.body)
             .map_err(|err| Error::Decode(format!("execution payload envelope: {err:?}")))?;
         // The envelope is signed as it stands, so one for another block must
         // never reach the signing path. Enforced here so failover can act on it.
-        if envelope.beacon_block_root != block_root {
+        if envelope.beacon_block_root() != block_root {
             return Err(Error::InconsistentResponse(format!(
                 "asked for the envelope of block {}, node answered with one for block {}",
                 encode_hex(&block_root.0),
-                encode_hex(&envelope.beacon_block_root.0)
+                encode_hex(&envelope.beacon_block_root().0)
             )));
         }
         Ok(envelope)
@@ -1675,7 +1678,7 @@ impl BeaconNodeApi for HttpBeaconNode {
 
     async fn publish_execution_payload_envelope(
         &self,
-        body: &[u8],
+        body: EnvelopeBody<'_>,
         blob_data_included: bool,
     ) -> Result<()> {
         let url = format!(
@@ -1685,10 +1688,10 @@ impl BeaconNodeApi for HttpBeaconNode {
         let response = self
             .client
             .post(&url)
-            .header("Eth-Consensus-Version", ForkName::Gloas.as_str())
+            .header("Eth-Consensus-Version", body.fork.as_str())
             .header("Eth-Blob-Data-Included", blob_data_included.to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(body.to_vec())
+            .body(body.ssz.to_vec())
             .send()
             .await
             .map_err(|err| Error::BeaconNode {
@@ -1753,11 +1756,12 @@ impl BeaconNodeApi for HttpBeaconNode {
     /// [`Self::handle_pool_submission`].
     async fn submit_payload_attestations(
         &self,
+        fork: ForkName,
         messages: &[gloas::PayloadAttestationMessage],
     ) -> Result<usize> {
         self.post_pool(
             "/eth/v1/beacon/pool/payload_attestations",
-            ForkName::Gloas.as_str(),
+            fork.as_str(),
             &messages.to_vec(),
             messages.len(),
         )
@@ -1845,8 +1849,9 @@ impl BeaconNodeApi for HttpBeaconNode {
                 }
             }),
             // Gloas's attestation is its own container, with its own hash tree
-            // root, so it is decoded as one and signed over as one.
-            ForkName::Gloas => AggregateKind::Gloas(match body {
+            // root, so it is decoded as one and signed over as one. Heze keeps
+            // that container.
+            ForkName::Gloas | ForkName::Heze => AggregateKind::Gloas(match body {
                 BlockBody::Ssz(bytes) => decode_ssz("gloas aggregate", &bytes)?,
                 BlockBody::Json(data) => serde_json::from_value(data).map_err(|err| {
                     Error::Decode(format!("gloas aggregate: {}", decode_text(&err)))
@@ -2533,7 +2538,9 @@ mod tests {
             );
 
             // Remembered for that route alone.
-            node.submit_payload_attestations(&[]).await.expect("taken");
+            node.submit_payload_attestations(ForkName::Gloas, &[])
+                .await
+                .expect("taken");
             assert_eq!(seen.lock().expect("lock")[3..], [SSZ, JSON], "{refusal:?}");
         }
     }

@@ -661,12 +661,14 @@ mod tests {
     };
     use crate::req_resp::encoding::test_support::{NothingMore, length_prefix};
     use crate::req_resp::encoding::{MAX_PAYLOAD_SIZE, decode_payload};
-    use ethlambda_types::beacon::config::Config;
+    use ethlambda_types::beacon::config::{Config, HezeForkEpoch};
     use ethlambda_types::beacon::containers::fulu::{
         self, ColumnIndices, DataColumnsByRootIdentifier,
     };
     use ethlambda_types::beacon::containers::shared;
-    use ethlambda_types::beacon::containers::{DataColumnSidecar, SignedBeaconBlock, gloas};
+    use ethlambda_types::beacon::containers::{
+        DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
+    };
     use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::fork_choice::PayloadStatus;
     use ethlambda_types::beacon::fork_digest::compute_fork_digest;
@@ -2622,7 +2624,7 @@ mod tests {
         );
     }
 
-    fn envelope_at(slot: u64, byte: u8) -> gloas::SignedExecutionPayloadEnvelope {
+    fn envelope_at(slot: u64, byte: u8) -> SignedExecutionPayloadEnvelope {
         crate::beacon::encoding::test_support::envelope(
             Root::repeat_byte(byte),
             slot,
@@ -2717,6 +2719,62 @@ mod tests {
             } => assert_eq!(decoded, envelopes),
             other => panic!("decoded as {other:?}"),
         }
+    }
+
+    /// A heze envelope goes out under the heze digest and comes back as
+    /// heze's container; the same bytes under the gloas digest are refused,
+    /// since the context no longer matches the payload's slot.
+    #[tokio::test]
+    async fn a_heze_envelope_round_trips_under_the_heze_digest_only() {
+        let config =
+            gloas_config().with_fork_epoch(ForkName::Heze, gloas_config().gloas_fork_epoch + 64);
+        let heze_epoch = config.fork_epoch(ForkName::Heze);
+        let slot = heze_epoch * preset::slots_per_epoch() + 1;
+        let envelope = crate::beacon::encoding::test_support::heze_envelope(
+            Root::repeat_byte(1),
+            slot,
+            Root::repeat_byte(1),
+        );
+        assert_eq!(envelope.fork(), ForkName::Heze);
+        let stream_protocol =
+            StreamProtocol::new(protocols::EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_V1);
+
+        let mut buffer = Cursor::new(Vec::new());
+        codec_for(config.clone())
+            .write_response(
+                &stream_protocol,
+                &mut buffer,
+                Response::success(ResponsePayload::ExecutionPayloadEnvelopes(vec![
+                    envelope.clone(),
+                ])),
+            )
+            .await
+            .expect("writes");
+        let bytes = buffer.into_inner();
+        assert_eq!(
+            bytes[1..5],
+            compute_fork_digest(&config, mainnet_gvr(), heze_epoch)
+        );
+        let decoded = codec_for(config.clone())
+            .read_response(&stream_protocol, &mut Cursor::new(bytes))
+            .await
+            .expect("reads");
+        match decoded {
+            Response::Success {
+                payload: ResponsePayload::ExecutionPayloadEnvelopes(decoded),
+            } => assert_eq!(decoded, vec![envelope.clone()]),
+            other => panic!("decoded as {other:?}"),
+        }
+
+        let gloas_digest = compute_fork_digest(&config, mainnet_gvr(), config.gloas_fork_epoch);
+        let mut buffer = Cursor::new(Vec::new());
+        write_success_chunk(&mut buffer, "test", &gloas_digest, envelope.to_ssz())
+            .await
+            .expect("writes");
+        let result = codec_for(config)
+            .read_response(&stream_protocol, &mut Cursor::new(buffer.into_inner()))
+            .await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -3034,13 +3092,16 @@ mod tests {
         }
     }
 
-    /// Mainnet's schedule with gloas after its last blob-schedule entry, so
-    /// that every fork and every entry has a digest of its own.
+    /// Mainnet's schedule with gloas after its last blob-schedule entry and
+    /// heze after gloas, so that every fork and every entry has a digest of
+    /// its own.
     fn every_digest_config() -> Config {
         let base = Config::mainnet();
         let last_entry = base.blob_schedule.iter().map(|entry| entry.epoch).max();
+        let gloas_fork_epoch = last_entry.expect("mainnet schedules blobs") + 64;
         Config {
-            gloas_fork_epoch: last_entry.expect("mainnet schedules blobs") + 64,
+            gloas_fork_epoch,
+            heze_fork_epoch: HezeForkEpoch(gloas_fork_epoch + 64),
             ..base
         }
     }

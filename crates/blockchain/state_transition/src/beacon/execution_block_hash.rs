@@ -16,7 +16,6 @@ use sha3::{Digest, Keccak256};
 use crate::beacon::containers::gloas;
 use crate::beacon::hash::hash;
 use crate::beacon::primitives::{Bytes32, ExecutionBlockHash, H256, Root, U256};
-use crate::beacon::stf::gloas::get_execution_requests_list;
 
 /// The specification's `keccak256`.
 pub fn keccak256(data: &[u8]) -> Bytes32 {
@@ -51,12 +50,17 @@ fn trie_root(entries: Vec<(Vec<u8>, &[u8])>) -> Bytes32 {
 
 /// The specification's `compute_execution_block_hash`: the hash of the
 /// execution block header `payload` describes, with
-/// `parent_beacon_block_root` and the requests hash of `execution_requests`
-/// filled in from the envelope.
+/// `parent_beacon_block_root` and the requests hash of the envelope's
+/// execution requests filled in.
+///
+/// `execution_requests_list` is the envelope's requests in their EIP-7685
+/// encoding (`get_execution_requests_list`), not the container: gloas and
+/// heze carry different containers, and the hash is over the encoded list
+/// either way.
 pub fn compute_execution_block_hash(
     payload: &gloas::ExecutionPayload,
     parent_beacon_block_root: Root,
-    execution_requests: &gloas::ExecutionRequests,
+    execution_requests_list: &[Vec<u8>],
 ) -> ExecutionBlockHash {
     let ommers_hash = keccak256(&rlp::list(&[]));
     let transactions: Vec<&[u8]> = payload
@@ -79,8 +83,8 @@ pub fn compute_execution_block_hash(
         .collect();
     let withdrawals_root = compute_ordered_trie_root(&withdrawals);
     let mut request_hashes = Vec::new();
-    for request in get_execution_requests_list(execution_requests) {
-        request_hashes.extend_from_slice(&hash(&request).0);
+    for request in execution_requests_list {
+        request_hashes.extend_from_slice(&hash(request).0);
     }
     let requests_hash = hash(&request_hashes);
     let block_access_list_hash = keccak256(&payload.block_access_list);

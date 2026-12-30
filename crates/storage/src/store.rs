@@ -28,11 +28,14 @@ use ethlambda_types::{
         bits_is_subset, validator_indices,
     },
     beacon::{
-        config::{AttesterSlashingsDisabledEpoch, Config, GasLimitSchedule, MinTransactionGas},
+        config::{
+            AttesterSlashingsDisabledEpoch, Config, GasLimitSchedule, HezeForkEpoch,
+            HezeForkVersion, MinTransactionGas,
+        },
         constants::{GENESIS_SLOT, NUM_BLOCK_TIMELINESS_DEADLINES},
         containers::{
             BeaconState, Checkpoint as BeaconCheckpoint, DataColumnSidecar, SignedBeaconBlock,
-            gloas,
+            SignedExecutionPayloadEnvelope,
         },
         fork::ForkName,
         fork_choice::{
@@ -204,6 +207,26 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.min_transaction_gas = from.min_transaction_gas,
+    },
+    ConfigRow {
+        name: "HEZE_FORK_VERSION",
+        key: b"config_heze_fork_version",
+        encode: |config| config.heze_fork_version.to_row_ssz(),
+        decode: |bytes, config| {
+            config.heze_fork_version = HezeForkVersion::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.heze_fork_version = from.heze_fork_version,
+    },
+    ConfigRow {
+        name: "HEZE_FORK_EPOCH",
+        key: b"config_heze_fork_epoch",
+        encode: |config| config.heze_fork_epoch.to_row_ssz(),
+        decode: |bytes, config| {
+            config.heze_fork_epoch = HezeForkEpoch::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| into.heze_fork_epoch = from.heze_fork_epoch,
     },
     ConfigRow {
         name: "ATTESTER_SLASHINGS_DISABLED_EPOCH",
@@ -387,7 +410,8 @@ const KEY_DATA_COLUMNS_PRUNED_BELOW: &[u8] = b"data_columns_pruned_below";
 /// same policy every previous change followed.
 ///
 /// A `Config` key added since 7 needs no bump: it gets a row of its own (see
-/// `ConfigRow`), which a directory written before it simply lacks.
+/// `ConfigRow`), which a directory written before it simply lacks. Heze's fork
+/// version and epoch were added that way.
 pub const DB_VERSION: u64 = 7;
 
 /// The consensus protocol a data directory holds.
@@ -1538,9 +1562,8 @@ fn stored_bid_hashes(view: &dyn StorageReadView, root: H256) -> Result<Option<Bi
     };
     let block = try_decode_beacon_block_value(&bytes).ok_or(Error::CorruptBlock(root))?;
     match block {
-        SignedBeaconBlock::Gloas(block) => {
-            let bid = &block.message.body.signed_execution_payload_bid.message;
-            Ok(Some(BidHashes {
+        SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_) => {
+            Ok(block.execution_payload_bid().map(|bid| BidHashes {
                 builds_on: bid.parent_block_hash,
                 commits_to: bid.block_hash,
             }))
@@ -1628,18 +1651,36 @@ struct EnvelopeCandidate {
 /// envelopes that came before it included. So a row is decoded before it is
 /// handed over, whether or not anything is read out of it, and one that does
 /// not decode is an error the answer can end at.
+///
+/// A row holds the envelope as its block's fork's container, with no tag of
+/// its own: heze's envelope differs from gloas's (its execution requests are
+/// wider), and which one a row is follows from `fork`, the fork of the block
+/// the row is keyed by ([`stored_block_fork`]). An envelope is only ever
+/// stored for a block of its own fork, so a row always decodes as what it was
+/// written as, whatever the fork schedule says of its slot.
 fn decode_stored_envelope(
+    fork: ForkName,
     slot: u64,
     root: &H256,
     ssz: &[u8],
-) -> Result<gloas::SignedExecutionPayloadEnvelope, Error> {
-    gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(ssz).map_err(|err| {
+) -> Result<SignedExecutionPayloadEnvelope, Error> {
+    SignedExecutionPayloadEnvelope::from_ssz(fork, ssz).map_err(|err| {
         let root = ShortRoot(&root.0);
         let reason = format!(
             "the stored execution payload envelope of block {root} at slot {slot} does not decode: {err:?}"
         );
         Error::Storage(reason.into())
     })
+}
+
+/// The fork of the stored beacon block `root`: the tag its `BlockHeaders` row
+/// opens with, read without decoding the block. `None` when no block is on
+/// record for `root`, or its tag names no fork this build knows.
+fn stored_block_fork(view: &dyn StorageReadView, root: &H256) -> Result<Option<ForkName>, Error> {
+    let tag = view.read_with(Table::BlockHeaders, &root.to_ssz(), |value| {
+        value.first().copied()
+    })?;
+    Ok(tag.flatten().and_then(ForkName::from_selector))
 }
 
 /// One envelope out of [`CanonicalEnvelopes`], as it goes on the wire.
@@ -1698,13 +1739,18 @@ impl CanonicalEnvelopes {
         let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
             return Ok(None);
         };
+        // The row's container is its block's fork's. A block gone since the
+        // plan (an invalidated one) leaves nothing to serve.
+        let Some(fork) = stored_block_fork(view.as_ref(), &root)? else {
+            return Ok(None);
+        };
         // Every row is decoded, the head's too, though only a successor's bid
         // needs a field out of it; see `decode_stored_envelope`.
-        let envelope = decode_stored_envelope(slot, &root, &ssz)?;
+        let envelope = decode_stored_envelope(fork, slot, &root, &ssz)?;
         let on_chain = match link {
             PayloadLink::FullHead => true,
             PayloadLink::BuiltOnBy(parent_block_hash) => {
-                envelope.message.payload.block_hash == parent_block_hash
+                envelope.payload().block_hash == parent_block_hash
             }
         };
         Ok(on_chain.then_some(StoredEnvelope { slot, ssz }))
@@ -1760,7 +1806,10 @@ impl EnvelopesOfBlocks {
         let Some(ssz) = view.get(Table::ExecutionPayloadEnvelopes, &key)? else {
             return Ok(None);
         };
-        decode_stored_envelope(slot, root, &ssz)?;
+        let Some(fork) = stored_block_fork(view.as_ref(), root)? else {
+            return Ok(None);
+        };
+        decode_stored_envelope(fork, slot, root, &ssz)?;
         Ok(Some(StoredEnvelope { slot, ssz }))
     }
 }
@@ -2258,7 +2307,8 @@ fn try_peek_beacon_block_slot(value: &[u8]) -> Option<u64> {
             | ForkName::Deneb
             | ForkName::Electra
             | ForkName::Fulu
-            | ForkName::Gloas,
+            | ForkName::Gloas
+            | ForkName::Heze,
         ) => {}
     }
     let offset = u32::from_le_bytes(ssz.get(..4)?.try_into().ok()?) as usize;
@@ -4758,7 +4808,8 @@ impl Store {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_)
-            | SignedBeaconBlock::Gloas(_)) => {
+            | SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_)) => {
                 Some((beacon_block.slot(), beacon_block.proposer_index()))
             }
         };
@@ -4787,7 +4838,8 @@ impl Store {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_)
-            | SignedBeaconBlock::Gloas(_)) => {
+            | SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_)) => {
                 // The whole signed block, in one row, through the same
                 // `write_beacon_block` `insert_signed_block`'s beacon arm
                 // uses: no `BlockBodies` row (a beacon block has no
@@ -4944,7 +4996,8 @@ impl Store {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_)
-            | SignedBeaconBlock::Gloas(_)) => {
+            | SignedBeaconBlock::Gloas(_)
+            | SignedBeaconBlock::Heze(_)) => {
                 let slot = beacon_block.slot();
                 let parent_root = beacon_block.parent_root();
 
@@ -6492,7 +6545,8 @@ impl Store {
             | BeaconState::Deneb(_)
             | BeaconState::Electra(_)
             | BeaconState::Fulu(_)
-            | BeaconState::Gloas(_)) => {
+            | BeaconState::Gloas(_)
+            | BeaconState::Heze(_)) => {
                 let (state_root, location) = StateLocation::of(root, beacon);
                 self.recent_state_locations
                     .lock()
@@ -7012,13 +7066,23 @@ impl Store {
     pub fn insert_verified_payload(
         &mut self,
         slot: u64,
-        envelope: &gloas::SignedExecutionPayloadEnvelope,
+        envelope: &SignedExecutionPayloadEnvelope,
     ) {
-        let root = envelope.message.beacon_block_root;
+        let root = envelope.beacon_block_root();
         debug_assert_eq!(
             beacon_block_slot(self.backend.as_ref(), &root),
             Some(slot),
             "the slot must be the envelope's block's own"
+        );
+        // The row carries no fork tag: a reader takes the container from the
+        // block's fork, so the envelope must be that fork's.
+        debug_assert_eq!(
+            self.backend
+                .begin_read()
+                .ok()
+                .and_then(|view| stored_block_fork(view.as_ref(), &root).ok().flatten()),
+            Some(envelope.fork()),
+            "the envelope must be its block's fork's container"
         );
         let entries = vec![(encode_slot_root_key(slot, &root), envelope.to_ssz())];
         let mut batch = self.backend.begin_write().expect("write batch");
@@ -7069,13 +7133,18 @@ impl Store {
     pub fn get_execution_payload_envelope(
         &self,
         root: &H256,
-    ) -> Result<Option<gloas::SignedExecutionPayloadEnvelope>, Error> {
+    ) -> Result<Option<SignedExecutionPayloadEnvelope>, Error> {
         // Every failure is an error for the caller, never a panic: the Beacon
         // API reads envelopes through here and answers one with a 500.
-        let Some(slot) = try_block_slot(self.backend.as_ref(), Chain::Beacon, root)? else {
+        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        let Some(slot) = checked_block_slot_in(view.as_ref(), Chain::Beacon, root)? else {
             return Ok(None);
         };
-        let view = self.backend.begin_read().map_err(Error::Storage)?;
+        // The row holds its block's fork's container: see
+        // `decode_stored_envelope`.
+        let Some(fork) = stored_block_fork(view.as_ref(), root)? else {
+            return Ok(None);
+        };
         let bytes = view
             .get(
                 Table::ExecutionPayloadEnvelopes,
@@ -7084,7 +7153,7 @@ impl Store {
             .map_err(Error::Storage)?;
         bytes
             .map(|bytes| {
-                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
+                SignedExecutionPayloadEnvelope::from_ssz(fork, &bytes)
                     .map_err(|_| Error::CorruptEnvelope(*root))
             })
             .transpose()
@@ -7350,7 +7419,8 @@ impl Store {
                 .and_then(|bytes| bytes.first().copied())
                 .and_then(ForkName::from_selector);
             let is_gloas = match fork {
-                Some(ForkName::Gloas) => true,
+                // Heze's blocks have envelopes and payload votes like gloas's.
+                Some(ForkName::Gloas | ForkName::Heze) => true,
                 Some(
                     ForkName::Phase0
                     | ForkName::Altair
@@ -9771,6 +9841,7 @@ mod tests {
     use crate::committee_cache::{Lookup, ShufflingKey};
     use ethlambda_types::beacon::committees::EpochCommittees;
     use ethlambda_types::beacon::containers::Checkpoint as BeaconCheckpoint;
+    use ethlambda_types::beacon::containers::gloas;
     // Only the tests name a status variant: the store itself stores and hands
     // back whole `PayloadStatusV1` values without ever reading the tag.
     use ethlambda_types::beacon::fork_choice::PayloadStatusEnum;
@@ -12721,7 +12792,12 @@ mod tests {
                 .historical_roots()
                 .ptr_eq(resident.historical_roots())
         );
-        assert!(decoded.eth1_data_votes().ptr_eq(resident.eth1_data_votes()));
+        assert!(
+            decoded
+                .eth1_data_votes()
+                .unwrap()
+                .ptr_eq(resident.eth1_data_votes().unwrap())
+        );
         let (BeaconState::Electra(decoded_electra), BeaconState::Electra(resident_electra)) =
             (decoded.as_ref(), resident.as_ref())
         else {
@@ -14502,6 +14578,8 @@ mod tests {
             [
                 "GAS_LIMIT_SCHEDULE",
                 "MIN_TRANSACTION_GAS",
+                "HEZE_FORK_VERSION",
+                "HEZE_FORK_EPOCH",
                 "ATTESTER_SLASHINGS_DISABLED_EPOCH"
             ]
         );
@@ -14609,7 +14687,7 @@ mod tests {
     }
 
     /// An envelope for `root` with every field at its zero value.
-    fn test_envelope(root: H256) -> gloas::SignedExecutionPayloadEnvelope {
+    fn test_envelope(root: H256) -> SignedExecutionPayloadEnvelope {
         let payload = gloas::ExecutionPayload {
             parent_hash: Default::default(),
             fee_recipient: Default::default(),
@@ -14643,6 +14721,7 @@ mod tests {
             },
             signature: Default::default(),
         }
+        .into()
     }
 
     /// A beacon directory whose finalized checkpoint is the epoch-1 boundary
@@ -14685,6 +14764,80 @@ mod tests {
         })
     }
 
+    /// An envelope row carries no fork tag. It is read back as its block's
+    /// fork's container, so a gloas block's and a heze block's envelopes sit
+    /// in one table and each decodes as what it was written as, whatever the
+    /// schedule says of their slots (this one never schedules heze).
+    #[test]
+    fn an_envelope_is_read_back_as_its_blocks_forks_container() {
+        use ethlambda_types::beacon::containers::heze;
+
+        let mut store = Store::init_beacon(
+            Arc::new(InMemoryBackend::new()),
+            0,
+            gloas_config_from(0),
+            H256::ZERO,
+            Store::beacon_checkpoint_as_stored(BeaconCheckpoint::default()),
+            0,
+        );
+        let gloas_block = gloas_test_block(1, H256::ZERO);
+        let gloas_root = gloas_block.message_hash_tree_root();
+        store
+            .insert_signed_block(gloas_root, gloas_block)
+            .expect("insert the gloas block");
+        let heze_block = SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+            message: heze::BeaconBlock {
+                slot: 2,
+                proposer_index: 0,
+                parent_root: gloas_root,
+                state_root: H256::ZERO,
+                body: heze::BeaconBlockBody::empty(),
+            },
+            signature: Default::default(),
+        });
+        let heze_root = heze_block.message_hash_tree_root();
+        store
+            .insert_signed_block(heze_root, heze_block)
+            .expect("insert the heze block");
+
+        let gloas_envelope = test_envelope(gloas_root);
+        let as_gloas = gloas_envelope.as_gloas().expect("built as gloas");
+        let heze_envelope =
+            SignedExecutionPayloadEnvelope::Heze(heze::SignedExecutionPayloadEnvelope {
+                message: heze::ExecutionPayloadEnvelope {
+                    payload: as_gloas.message.payload.clone(),
+                    execution_requests: as_gloas.message.execution_requests.clone().into(),
+                    builder_index: as_gloas.message.builder_index,
+                    beacon_block_root: heze_root,
+                    parent_beacon_block_root: gloas_root,
+                },
+                signature: Default::default(),
+            });
+        // The two containers do not share an encoding, even when empty.
+        assert_ne!(gloas_envelope.to_ssz().len(), heze_envelope.to_ssz().len());
+        store.insert_verified_payload(1, &gloas_envelope);
+        store.insert_verified_payload(2, &heze_envelope);
+
+        assert_eq!(
+            store.get_execution_payload_envelope(&gloas_root).unwrap(),
+            Some(gloas_envelope.clone())
+        );
+        assert_eq!(
+            store.get_execution_payload_envelope(&heze_root).unwrap(),
+            Some(heze_envelope.clone())
+        );
+        // Serving by root checks each row by decoding it, as its own fork's.
+        let served: Vec<Vec<u8>> = store
+            .execution_payload_envelopes_of([gloas_root, heze_root])
+            .expect("plan")
+            .map(|stored| stored.expect("the row decodes").ssz)
+            .collect();
+        assert_eq!(
+            served,
+            vec![gloas_envelope.to_ssz(), heze_envelope.to_ssz()]
+        );
+    }
+
     /// Mainnet's configuration with gloas starting at `epoch` instead of
     /// mainnet's own. The envelope planner serves nothing before the fork.
     fn gloas_config_from(epoch: u64) -> Config {
@@ -14700,13 +14853,14 @@ mod tests {
         store: &Store,
         start_slot: u64,
         end_slot: u64,
-    ) -> Vec<gloas::SignedExecutionPayloadEnvelope> {
+    ) -> Vec<SignedExecutionPayloadEnvelope> {
         store
             .canonical_execution_payload_envelopes(start_slot, end_slot)
             .expect("plan")
             .map(|stored| {
                 let stored = stored.expect("read");
-                gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&stored.ssz).expect("decode")
+                SignedExecutionPayloadEnvelope::from_ssz(ForkName::Gloas, &stored.ssz)
+                    .expect("decode")
             })
             .collect()
     }
@@ -18466,7 +18620,7 @@ mod tests {
     /// slot a full decode yields, for every fork shape the table can hold.
     #[test]
     fn peeking_a_beacon_block_slot_equals_decoding_it() {
-        use ethlambda_types::beacon::containers::{altair, electra, gloas};
+        use ethlambda_types::beacon::containers::{altair, electra, gloas, heze};
 
         let altair_block = SignedBeaconBlock::Altair(altair::SignedBeaconBlock {
             message: altair::BeaconBlock {
@@ -18504,10 +18658,20 @@ mod tests {
                 },
                 signature: Default::default(),
             }),
+            SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+                message: heze::BeaconBlock {
+                    slot: 0x0e0f_1011,
+                    proposer_index: 6,
+                    parent_root: root(8),
+                    state_root: root(9),
+                    body: heze::BeaconBlockBody::empty(),
+                },
+                signature: Default::default(),
+            }),
         ];
         // The fork tag is part of the value; the newest fork in `ALL` is among
         // the blocks above.
-        assert_eq!(blocks[5].fork_name(), *ForkName::ALL.last().unwrap());
+        assert_eq!(blocks[6].fork_name(), *ForkName::ALL.last().unwrap());
         for block in blocks {
             let value = encode_beacon_block_value(&block);
             assert_eq!(

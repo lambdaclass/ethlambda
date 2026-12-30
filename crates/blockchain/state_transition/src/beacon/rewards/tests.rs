@@ -77,6 +77,13 @@ fn parent_of_a_block(fork: ForkName, config: &Config) -> BeaconState {
             };
             inner.proposer_lookahead = lookahead;
         }
+        ForkName::Heze => {
+            let lookahead = lookahead().unwrap();
+            let BeaconState::Heze(inner) = &mut state else {
+                unreachable!("built as heze")
+            };
+            inner.proposer_lookahead = lookahead;
+        }
         _ => {}
     }
     *state.sync_committees_mut().unwrap().0 = committee_of(&state, 0..MEMBERS);
@@ -161,10 +168,11 @@ fn votes_of_every_kind(fork: ForkName, slot: Slot) -> Vec<Vote> {
     // One slot too late for the source vote, which has `isqrt` of an epoch.
     let late = slot - epoch_start.isqrt() - 1;
 
-    // Cast in the empty slot after the parent, for the parent. A gloas block
-    // here builds on the parent's payload, so its voters saw that too.
+    // Cast in the empty slot after the parent, for the parent. A gloas or
+    // heze block here builds on the parent's payload, so its voters saw that
+    // too.
     let timely = |members| Vote {
-        payload_present: fork == ForkName::Gloas,
+        payload_present: fork.has_payload_envelopes(),
         ..Vote::new(slot - 1, members, SOURCE | TARGET | HEAD)
     };
     let mut votes = vec![

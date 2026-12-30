@@ -11,7 +11,8 @@
 //! of consensus-specs v1.7.3, which is what the conformance vectors are
 //! generated from. Electra modifies the exit
 //! rule (consensus-specs #5764): an exit for a validator with pending partial
-//! withdrawals is ignored. They apply under an electra, fulu or gloas head.
+//! withdrawals is ignored. They apply under an electra, fulu, gloas or heze
+//! head.
 //!
 //! Each function splits where the specification first reads `state`:
 //! `cheap_checks` is everything before it (the seen records, the clock, and
@@ -341,7 +342,8 @@ pub fn cheap_checks(
 /// operations of electra onward, where the specification would validate older
 /// forks' shapes too.
 ///
-/// Gloas changes none of these four rules. Its attester slashing has electra's
+/// Gloas changes none of these four rules, and neither does heze. Gloas's
+/// attester slashing (heze's too) has electra's
 /// fields (only the merkle root differs), so the gossip layer hands it over in
 /// electra's shape (see [`BeaconOperation`]), and gloas's
 /// `is_valid_indexed_attestation` bounds the indices by
@@ -355,7 +357,7 @@ pub fn stateful_checks(store: &Store, operation: &BeaconOperation, now_ms: u64) 
     };
     if !matches!(
         state.fork_name(),
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze
     ) {
         return Outcome::Ignore(IgnoreReason::StateUnavailable);
     }
@@ -987,6 +989,30 @@ mod tests {
         );
     }
 
+    /// Heze keeps the rule: a slashing under a schedule past heze is ignored
+    /// like one at gloas.
+    #[test]
+    fn eip_8560_still_applies_at_heze() {
+        let store = crate::beacon::gossip::test_support::store_with_config(
+            0,
+            crate::beacon::config::Config::mainnet()
+                .with_fork_epoch(ForkName::Fulu, 0)
+                .with_fork_epoch(ForkName::Gloas, 1)
+                .with_fork_epoch(ForkName::Heze, 2)
+                .with_attester_slashings_disabled_epoch(1),
+        );
+        let at_heze = slot_start_ms(&store, 2 * crate::beacon::preset::slots_per_epoch());
+        assert_eq!(
+            cheap_checks(
+                &SeenOperations::default(),
+                &store,
+                &slashing_over(&[3], &[3]),
+                at_heze
+            ),
+            Err(Outcome::Ignore(IgnoreReason::AttesterSlashingsDisabled))
+        );
+    }
+
     #[test]
     fn a_bls_change_before_capella_is_ignored() {
         let seen = SeenOperations::default();
@@ -1314,6 +1340,13 @@ mod tests {
     fn a_validly_signed_exit_is_accepted_under_a_gloas_head() {
         let state =
             crate::beacon::helpers::test_state::with_signing_validators_at(ForkName::Gloas, 8);
+        assert_eq!(signed_exit_verdict(state), Outcome::Accept);
+    }
+
+    #[test]
+    fn a_validly_signed_exit_is_accepted_under_a_heze_head() {
+        let state =
+            crate::beacon::helpers::test_state::with_signing_validators_at(ForkName::Heze, 8);
         assert_eq!(signed_exit_verdict(state), Outcome::Accept);
     }
 

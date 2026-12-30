@@ -125,7 +125,7 @@ pub type Transactions =
 pub type Withdrawals = PresetProgressiveList<Withdrawal, preset::MaxWithdrawalsPerPayload>;
 /// The serialized block access list of an [`ExecutionPayload`] (EIP-7928).
 pub type BlockAccessList = ProgressiveList<u8>;
-/// Execution-layer-triggered deposit requests.
+/// Execution-layer-triggered deposit requests. Unbounded from gloas on.
 pub type DepositRequests = ProgressiveList<DepositRequest>;
 /// Execution-layer-triggered withdrawal requests.
 pub type WithdrawalRequests = PresetProgressiveList<

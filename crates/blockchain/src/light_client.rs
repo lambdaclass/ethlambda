@@ -798,6 +798,8 @@ impl<'a> Source<'a> {
             };
             return self.store.get_signed_block(&genesis);
         }
+        // Genesis by its own root, which a chain whose first blocks skip a
+        // whole epoch finalizes, is carried as its own header (v1.7.0-beta.6).
         self.store.get_signed_block(&root)
     }
 
