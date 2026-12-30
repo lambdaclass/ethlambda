@@ -80,7 +80,10 @@ ethlambda replay-era --network <mainnet|sepolia|hoodi|dir> --era-dir <dir> \
 Every era needs two files, its own and its predecessor's: about 1.5 GB for a
 recent mainnet era. The command logs one line per era start and end and a
 progress line every 512 blocks, and exits non-zero on any failure, after
-writing the report. A mismatch names the era, slot, expected and actual roots.
+writing the report. Exit code 3 means the host failed to send the era files, so
+nothing was replayed and there is no report; a failed replay, a local error such
+as a full disk, or an era the host does not list exits with 1. A mismatch names the era,
+slot, expected and actual roots.
 
 The e2store reader (`bin/ethlambda/src/era/e2store.rs`) reads the trailing slot
 indices first and then seeks to single records, so a file is never held in memory
@@ -88,9 +91,10 @@ whole; only the one state being decoded is.
 
 ## CI
 
-`.github/workflows/era_replay.yml` runs every four hours on the latest `main`
-commit, and on manual dispatch. It does not run per push, since a full replay
-takes hours; a scheduled run still in progress finishes before the next starts.
+`.github/workflows/era_replay.yml` runs twice a day, at 00:17 and 12:17 UTC, on
+the latest `main` commit, and on manual dispatch. It does not run per push, since
+a full replay takes hours; a scheduled run still in progress finishes before the
+next starts.
 It builds nothing: it waits for `release.yaml`'s
 `ghcr.io/lambdaclass/ethlambda:sha-<7>` tag and runs `replay-era` in it, one job
 per entry. A commit whose release run was replaced while queued never gets an
@@ -109,8 +113,13 @@ the first fulu era, and `561+562` is the same for gloas (epoch 143616). Sepolia
 
 Each job uploads its `report.json`. A scheduled run's result goes to Slack through
 `ci_slack_notifications.yml`: a failure lists the commit that was replayed, each failing entry
-with the step it failed at, and the run URL. Manual dispatch takes an `image` and
-an `eras` override of space-separated `network:era[+era...][@K]` entries, where
+with the step it failed at, and the run URL. An entry whose files the host
+failed to send fails at `Download era files from <network>.era.nimbus.team`, not at
+`Replay`. On Sepolia, whose host has been down for days at a time, it is skipped
+instead: the job passes with a warning, and the Slack card says how many entries
+were not replayed and leaves them out of its job count. An era that a working
+host does not list always fails at `Replay`, on Sepolia too. Manual dispatch
+takes an `image` and an `eras` override of space-separated `network:era[+era...][@K]` entries, where
 `@K` adds `--max-blocks K` (single era only), e.g.
 `mainnet:290 hoodi:199 hoodi:9@512`.
 

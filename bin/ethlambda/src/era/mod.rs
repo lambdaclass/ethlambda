@@ -29,6 +29,24 @@ pub(crate) enum EraArg {
     Latest,
 }
 
+/// Exit code when the era host failed to send the files, so nothing was
+/// replayed. `era_replay.yml` reads it to tell a host that is down from a
+/// failed replay, which exits with 1.
+const DOWNLOAD_FAILED: i32 = 3;
+
+/// Exit with [`DOWNLOAD_FAILED`] if the host failed. A local error, such as a
+/// full disk, is returned: a connection's I/O error is only ever the source of
+/// a `reqwest` one.
+fn or_exit<T>(download: eyre::Result<T>) -> eyre::Result<T> {
+    match download {
+        Err(err) if !err.is::<std::io::Error>() => {
+            eprintln!("Error: {err:?}");
+            std::process::exit(DOWNLOAD_FAILED)
+        }
+        result => result,
+    }
+}
+
 fn parse_era(value: &str) -> Result<EraArg, String> {
     if value == "latest" {
         return Ok(EraArg::Latest);
@@ -97,7 +115,7 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
 
     // Resolve `latest` and check the numbers before downloading gigabytes.
     let remote = if options.download {
-        Some(runtime.block_on(download::list_remote(&name))?)
+        Some(or_exit(runtime.block_on(download::list_remote(&name)))?)
     } else {
         None
     };
@@ -133,7 +151,7 @@ pub(crate) fn run(options: ReplayEraOptions) -> eyre::Result<()> {
                 let file_name = remote.get(&era).ok_or_else(|| {
                     eyre!("{} does not list {name} era {era}", download::host(&name))
                 })?;
-                runtime.block_on(download::fetch(&name, file_name, &options.era_dir))?
+                or_exit(runtime.block_on(download::fetch(&name, file_name, &options.era_dir)))?
             }
         };
         paths.insert(era, path);
