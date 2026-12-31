@@ -343,7 +343,7 @@ impl BlockChainServer {
     /// queues.
     pub(crate) async fn receive_envelope_with(
         &mut self,
-        envelope: gloas::SignedExecutionPayloadEnvelope,
+        envelope: impl Into<SignedExecutionPayloadEnvelope>,
         event_ms: u64,
         columns: EnvelopeColumns,
     ) {
