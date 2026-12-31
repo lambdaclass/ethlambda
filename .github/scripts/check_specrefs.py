@@ -46,7 +46,7 @@ from pathlib import Path
 
 SPEC_VERSION = "v1.7.5"
 SPEC_URL = f"https://github.com/ethereum/consensus-specs/archive/refs/tags/{SPEC_VERSION}.tar.gz"
-SPEC_SHA256 = "8dc51d75c8ccaeec35f5a676f94e3071d464c81167d99904756f2222b9736a27"
+SPEC_SHA256 = "25a859c1b5882609284722098618d9a6da0599b9a1f17209d2072db435baa7a7"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SRC_DIR = Path("crates/blockchain/state_transition/src/beacon")
