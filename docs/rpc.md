@@ -845,7 +845,7 @@ the chain actor writes, so no request waits on the actor.
 - **`pool/proposer_slashings`, `pool/attester_slashings`, `pool/voluntary_exits`
   and `pool/bls_to_execution_changes`**: `GET` lists the pool. `POST` runs the
   specification's `validate_*_gossip` rule for the topic against the head's
-  post-state as it is (consensus-specs v1.7.4; no `process_*` and no
+  post-state as it is (consensus-specs v1.7.5; no `process_*` and no
   state advance, and an attester slashing's range and slashability checks run
   before its BLS checks), pools the operation and gossips it on the topic. The
   rules apply under an electra, fulu or gloas head. An attester slashing's JSON
@@ -1534,7 +1534,7 @@ mainnet and minimal presets. `VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE` is
 `"0x05"` and `BUILDER_PQ_REGISTRATION_REQUEST_TYPE` is `"0x06"`.
 `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
 `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR` are both `"2"`, as defined in
-consensus-specs `v1.7.4`.
+consensus-specs `v1.7.5`.
 `GENESIS_TIME` is absent: `/eth/v1/beacon/genesis` reports it.
 `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261) is a list of `{"EPOCH", "GAS_LIMIT"}`
 entries with quoted values, ascending by epoch, as `BLOB_SCHEDULE` is and as

@@ -6,16 +6,11 @@
 //! split by cost like [`super::payload_attestation`]'s: the `*_cheap_checks`
 //! read the message, the clock and the seen caches; the `*_stateful_checks`
 //! read the head state and verify signatures. Neither fulu nor gloas changes
-//! the rules.
+//! the rules. The signing domain comes from the config's fork schedule at the
+//! message's epoch (see [`crate::beacon::helpers::sync_committee`]).
 //!
-//! Deliberate departures from the specification:
+//! A deliberate departure from the specification:
 //!
-//! - The signing domain comes from the config's fork schedule at the message's
-//!   epoch (see [`crate::beacon::helpers::sync_committee`]), not from
-//!   `state.fork`. A head that lags across a fork boundary would otherwise
-//!   reject honest messages. The committee is chosen by the message's slot,
-//!   as the specification does too since consensus-specs #5838
-//!   (v1.7.0-beta.5; `state.slot + 1` before it).
 //! - The head state is read from the state cache, never rebuilt. A miss is
 //!   `IGNORE`, like the other topics' uncached states, and so is a period the
 //!   head state's committees cannot answer for ([`IgnoreReason::SyncCommitteeUnavailable`]).

@@ -819,7 +819,7 @@ debug assertion bounds it).
 ## Heze
 
 **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-`containers/heze.rs` has its containers at consensus-specs `v1.7.4`
+`containers/heze.rs` has its containers at consensus-specs `v1.7.5`
 (hegota-devnet-1), with #5987's
 post-quantum material sizes (80 bytes for a validator, 40 for a builder,
 the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
@@ -899,7 +899,7 @@ request types `0x05`/`0x06` in the list.
   from before the fork is verified against gloas's `ExecutionRequests`
   (`process_parent_execution_payload`). Nothing removes a registration: an
   exit or a consolidation keeps it, and its key stays taken (#6050).
-- The rules are consensus-specs `v1.7.4`'s: a
+- The rules are consensus-specs `v1.7.5`'s: a
   validator with `0x01` credentials may register (#5975), and may replace
   the rest of its material under its own key (#5956). A request whose
   `pq_data` starts with 32 zero bytes is a consolidation into the validator
@@ -916,7 +916,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.4 vector is
+variable and `safe_execution_block_hash`. Every v1.7.5 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1229,7 +1229,7 @@ that is not ignored passes on both presets:
 | mainnet | 9698 | 789 |
 | minimal | 64876 | 2279 |
 
-These are the counts at `v1.7.4`, each the spec binary's own run
+These are the counts at `v1.7.4`, the release before, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
 here).
 
@@ -1258,7 +1258,7 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   ones, and electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.4.
+  are not curve points: every `fast_confirmation` case at v1.7.5.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
@@ -1287,8 +1287,7 @@ heze that is not ignored runs. The ignored cases are deliberate exclusions:
   `get_lc_execution_root`, and the collector, whose finalized checkpoint also
   moves on to a later epoch that names the same block.
 
-Merged into the specification after `v1.7.4`, for the release to come, and
-already followed here without vectors:
+`v1.7.5` changes these rules through heze:
 
 - Gloas data column gossip ignores a sidecar at or before the finalized slot
   (#6122).
@@ -1355,7 +1354,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.4` fixtures match the implemented fork.
+the pinned `v1.7.5` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.

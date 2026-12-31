@@ -1048,7 +1048,7 @@ pub fn cheap_checks_gloas(
         return Err(Outcome::Ignore(IgnoreReason::FutureSlot));
     }
     // [IGNORE] The sidecar is from a slot greater than the latest finalized
-    // slot. Merged into the specification after v1.7.4 (consensus-specs #6122).
+    // slot (consensus-specs #6122, v1.7.5).
     if sidecar.slot <= finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }

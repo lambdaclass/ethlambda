@@ -1099,14 +1099,12 @@ message's slot and the signing domain from the config's fork schedule.
 - **Specification:** `p2p-interface.md`'s `get_sync_subcommittee_pubkeys` and
   `validator.md`'s `compute_subnets_for_sync_committee` pick the committee by
   the message's `slot + 1` (consensus-specs #5838, v1.7.0-beta.5; `state.slot +
-  1` before it), as ethlambda always has, but at v1.7.4 `get_domain(state, ..)`
-  takes the fork version from `state.fork`. The next release is to take it from
-  the message's slot, as ethlambda does (consensus-specs #6110).
+  1` before it), and the fork version by the message's slot (#6110, v1.7.5;
+  `state.fork` before it), both as ethlambda always has.
 - **ethlambda:** the domain comes from `Config`'s schedule at the message's
   epoch (`helpers::sync_committee`), and the validator client signs with the
-  same domain. When the head is in the message's fork the answer is the
-  specification's. When it lags across a fork boundary, the specification
-  would reject honest messages and this does not.
+  same domain, so a head that lags across a fork boundary rejects no honest
+  message.
 - **Unanswerable cases are IGNORE:** a head state that is not cached is
   `IGNORE` (`state_unavailable`), like every other topic, and a period the head
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,

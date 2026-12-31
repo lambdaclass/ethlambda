@@ -1,7 +1,7 @@
 //! The Fast Confirmation Rule (FCR), after consensus-specs' `phase0`,
 //! `bellatrix` and `gloas` `fast-confirmation.md`.
 //!
-//! **Spec version: consensus-specs `v1.7.4`**, the release the rest of
+//! **Spec version: consensus-specs `v1.7.5`**, the release the rest of
 //! this crate is pinned to, whose `fast_confirmation` fixtures run against this
 //! module (`tests/beacon_spec/fast_confirmation.rs`). The rule was ported from
 //! `master` at `f993cf2` before that, and `v1.7.0-beta.5` adds one change on
@@ -9,7 +9,7 @@
 //! gloas empty-slot discount counts the parent's PENDING node beside its
 //! payload node (#5789). No release since changes a rule of it
 //! (#6045 only names the lookup of a checkpoint's state). A later bump should
-//! diff the three files above against `v1.7.4`.
+//! diff the three files above against `v1.7.5`.
 //!
 //! One Rust function per specification function, named as the specification
 //! names it, so the two can be read side by side. Two deliberate shapes differ
