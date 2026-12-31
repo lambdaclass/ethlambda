@@ -3,7 +3,7 @@
 The `beacon` module of `ethlambda-state-transition`
 (`crates/blockchain/state_transition/src/beacon/`) implements the Ethereum
 **Beacon Chain** consensus specification,
-[`ethereum/consensus-specs`][specs], phase0 through gloas.
+[`ethereum/consensus-specs`][specs], phase0 through heze.
 
 This is not the Lean consensus protocol the rest of the crate implements. The two
 sit in one crate for the reason their types sit in one crate: a caller
@@ -712,7 +712,7 @@ builder market in [Builder market](rpc.md#builder-market).
 
 ### Progressive lists and the registry
 
-EIP-7688 merkleizes most lists in the gloas state and body as a chain of growing
+EIP-7688 merkleizes most lists in the gloas and heze state and body as a chain of growing
 subtrees (EIP-7916), and makes the big containers progressive (EIP-7495); a
 progressive container has no fixed depth. Such a list may still have a limit,
 which changes neither its root nor its encoding: a longer encoding does not
@@ -724,8 +724,9 @@ gloas no longer takes, has a limit of zero. The other progressive lists are
 libssz's `ProgressiveList`. The exceptions stay tree-backed, through
 `ethlambda_ssz_tree::ProgressiveList`, which has the same persistent nodes,
 update buffer and rebase as the bounded `List` and the same method set, so a
-gloas state shares subtrees with its parent the way earlier ones do:
-`validators` and `balances`, the inactivity scores and `pending_deposits`. The
+gloas or heze state shares subtrees with its parent the way earlier ones do:
+`validators` and `balances`, the inactivity scores, `pending_deposits` and
+heze's `validator_pq_registrations`. The
 two participation lists are `ProgressiveFlatList`s, to the bounded `FlatList`
 what `ProgressiveList` is to `List`.
 
@@ -816,15 +817,114 @@ balances in index order. The table grows to the highest voting index, which is
 why `set_latest_message` only takes indices from validated attestations (a
 debug assertion bounds it).
 
+## Heze
+
+**Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
+`containers/heze.rs` has its containers at consensus-specs `v1.7.5`
+(hegota-devnet-1), with #5987's
+post-quantum material sizes (80 bytes for a validator, 40 for a builder,
+the first 40 unique; leanVM 0.24's 160-bit keys), its `sweep_threshold` and
+`target_index`, and #5990's `slot` (EIP-8015, EIP-8365, EIP-8483): the
+state and block body without the eth1
+bridge's fields, which keep their positions as inactive `active_fields` bits,
+and the post-quantum registration containers with the wider
+`ExecutionRequests` and payload envelope. Its state transition is written
+(`stf/heze.rs`, `upgrade_to_heze`; see below), and the node follows a heze chain: gossip, fork choice, the
+chain actor, storage, req/resp and the engine request take a heze block and
+its envelope. It proposes on one too: `produceBlockV4`, the block and
+envelope publish endpoints, the duties and vote endpoints and the validator
+client serve a heze slot with heze's containers. Things to know when
+touching it:
+
+- **The payload envelope is fork-tagged**:
+  `containers::SignedExecutionPayloadEnvelope` is `Gloas(..)` or `Heze(..)`,
+  since heze's `ExecutionRequests` is wider and the two containers share no
+  encoding. Nothing in the bytes says which one they are, so the fork comes
+  from context: a gossip topic's digest, a response chunk's context bytes,
+  the anchor block's fork, and in storage the fork tag of the block the row
+  is keyed by. An envelope is only valid for a block of its own fork
+  (`verify_execution_payload_envelope` and the gossip rule both say so; the
+  bid's commitment to the requests root would tell them apart anyway).
+- **So is what a proposer signs** (`containers::proposal`): `ProposedBlock`
+  (the unsigned block) and the unsigned `ExecutionPayloadEnvelope`. Block
+  production (`gloas_block_production.rs`) builds whichever the state's
+  fork is, from one code path: the requests travel as `ProposalRequests`
+  (heze's container, which gloas's widens into losslessly), and the body
+  and envelope are the fork's own. On the Beacon API the fork is the
+  slot's, named in `Eth-Consensus-Version` both ways; the validator client
+  decodes, signs and publishes as the fork the node names, which must be
+  the slot's (`ProducedBlock::from_gloas_ssz`, `EnvelopeBody`).
+- The eth1 accessors (`eth1_data`, `eth1_data_votes`, `eth1_deposit_index`
+  and their `_mut`s) return `Result`, and are `UnsupportedForFork` at heze.
+- `BeaconState::gloas_family`/`gloas_family_mut` (`containers/gloas_family.rs`)
+  borrow the fields gloas and heze share at one type, and
+  `SignedBeaconBlock::execution_payload_bid` the bid both carry. Code that
+  still pattern-matches `BeaconState::Gloas(..)` or compares
+  `== ForkName::Gloas` does not see a heze value; the compiler only flags
+  the exhaustive matches. Ask `fork.has_payload_envelopes()` for "gloas or
+  later". One known leftover: the `execution_payload_bid`,
+  `payload_attestation_message` and `proposer_preferences` event streams
+  are tagged `gloas` at a heze slot too (`Versioned::gloas`; the event bus
+  has no schedule to ask).
+- `beacon::heze_test_chain` (`test-utils` feature) builds a signed heze
+  chain by hand: an anchor, blocks and their envelopes, real signatures
+  and block hashes. The gossip, fork choice and chain actor tests use it
+  alongside the pinned release's heze fixtures.
+
+### Heze's state transition
+
+**Heze** is gloas with three EIPs, and its state transition is the gloas
+code plus what they change, in `stf/heze.rs` and `upgrade_to_heze`. Its
+fixtures run across the consensus spec runners:
+`HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`. Gossip runs gloas's rules
+on a heze block and envelope, with the two registration request lists'
+limits enforced at decode and checked for values built in memory; the
+engine is asked about a heze payload with `engine_newPayloadV5` and
+request types `0x05`/`0x06` in the list.
+
+- The gloas block and epoch code runs on both forks' states through
+  `helpers::gloas::gloas_state`/`gloas_state_ref`, which hand out the
+  gloas-family view (`containers::GloasFamily`), not a `gloas::BeaconState`.
+  `PendingQueueFields::Gloas` and `ChurnCursorsMut::Gloas` hold that view
+  too, and serve a heze state.
+- EIP-8015: `stf::heze::process_block` has no `process_eth1_data`,
+  `process_operations` takes the body's lists as `stf::gloas::Operations`
+  (no `deposits` for heze), and the shared epoch driver
+  (`stf::epoch::gloas::process_epoch`) skips `process_eth1_data_reset` at
+  heze.
+- EIP-8365: `apply_pending_deposit` creates no validator with `0x00`
+  credentials for a deposit processed at `HEZE_FORK_EPOCH` or later, ahead of
+  the signature check.
+- EIP-8483: the parent payload's two registration lists are processed in
+  `stf::heze::apply_parent_execution_payload`; their list types hold the limit
+  of 1,024 requests each wherever they are read. A full parent
+  from before the fork is verified against gloas's `ExecutionRequests`
+  (`process_parent_execution_payload`). Nothing removes a registration: an
+  exit or a consolidation keeps it, and its key stays taken (#6050).
+  A payload brings up to 1,024 registrations to a list that grows towards one
+  entry per validator, so `NamedRegistrations` reads the registry and the list
+  once per payload for what its requests name instead of searching them for each
+  request, and
+  `ValidatorPqRegistrations` is an `ethlambda_ssz_tree::ProgressiveList`, which
+  rehashes only what changed.
+- The rules are consensus-specs `v1.7.5`'s: a
+  validator with `0x01` credentials may register (#5975), and may replace
+  the rest of its material under its own key (#5956). A request whose
+  `pq_data` starts with 32 zero bytes is a consolidation into the validator
+  whose BLS key fills the rest, accepted only into another, active
+  validator registered for itself that has not initiated an exit (#6050),
+  with a zero sweep threshold, and stored
+  with zeroed `pq_data` (#5987). Every write records `state.slot` (#5990).
+
 ## Fast Confirmation Rule
 
 `beacon::fast_confirmation` implements the Fast Confirmation Rule (FCR) of
 consensus-specs' `phase0`, `bellatrix` and `gloas` `fast-confirmation.md`, at
 the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
-through gloas) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
+through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.3 vector is
+variable and `safe_execution_block_hash`. Every v1.7.5 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1032,7 +1132,7 @@ time, on a blocking worker, and the import resumes from the result.
 | Gate | Skipped while the sync tracker says syncing. The head trigger skips a head more than a slot behind the wall clock; the timer trigger skips a head before `E`'s first slot, since the tracker reports a stalled network as synced and advancing such a head would replay every epoch it missed. Either way a worker crosses one epoch boundary at most. At most one worker runs; a key already cached is not recomputed. |
 | Work | Clone the head state, `process_slots` to the first slot of `E+1`, flush pending writes, `hash_tree_root` (so the tree nodes' hashes are memoized), send the state back to the actor. A state the worker joins instead (see Store) was advanced by `process_slots` alone, so the worker runs `hash_tree_root` on it before sending it: the tree nodes memoize their hashes through the shared `Arc`, so that warms the cached entry itself, and `process_slots` still runs once. The worker reports to the actor however it ends; one that panics reports a failure, which frees the actor's one worker slot for the next epoch. |
 | Store | The store's state cache under `CacheKey::CheckpointState { epoch: E+1, root: head_root }`. `fork_choice::checkpoint_state` derives the same value for that checkpoint (the checkpoint block's post-state advanced to the epoch's first slot), so attestation targets for `E+1` hit it too. The worker advances through the store's checkpoint single flight (`Store::advance_checkpoint_state_shared`), so a Beacon API duty or attestation data request for the same key joins it, or it joins theirs, rather than either running a second epoch transition. |
-| Consume | `on_block` looks up `CheckpointState { block_epoch, parent_root }` when the parent's slot is before the epoch's first slot and the block is at or after it. A hit clones the entry, advances any remaining skipped slots, and applies the block with `stf::apply_block`; the post-state is identical to the inline path's. |
+| Consume | `on_block` looks up `CheckpointState { block_epoch, parent_root }` when the parent's slot is before the epoch's first slot and the block is at or after it. A hit clones the entry, advances any remaining skipped slots, and applies the block with `stf::apply_block`; the post-state is identical to the inline path's. Block production (`advance_for_proposal`) and the Beacon API's block publish checks (`advance_published_parent`) resume from the same entry; production records it on a miss, a publish does not. |
 | Miss | Today's path: clone the parent state and run `stf::state_transition`. A block that arrives while the worker is still running takes this path too; the late result is stored and goes unused by it. |
 
 The code lives in `crates/blockchain/src/epoch_precompute.rs` (triggers, worker,
@@ -1128,16 +1228,16 @@ Two things that arrangement has to be careful about:
 
 ## Status
 
-All eight forks, phase0 through gloas, have containers, fork upgrades, state
+All nine forks, phase0 through heze, have containers, fork upgrades, state
 transitions, and epoch processing. At the pinned fixture release every case
 that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 7945 | 753 |
-| minimal | 54255 | 2047 |
+| mainnet | 9713 | 799 |
+| minimal | 64899 | 2289 |
 
-These are the counts at `v1.7.3`, each the spec binary's own run
+These are the counts at `v1.7.5`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
 here).
 
@@ -1145,10 +1245,10 @@ Minimal runs more cases because the release ships more fixtures for it, and it
 runs two runners mainnet does not. `genesis`'s `initialization` and `validity`:
 the release ships no mainnet `genesis` fixtures, so that whole runner is added
 to minimal runs only (`tests/beacon_spec/genesis.rs`). And `fast_confirmation`,
-1294 cases from altair through gloas, which the release likewise ships for
-minimal alone, all of them ignored (see below). Three of the `light_client`
-runner's four handlers (`sync`, `update_ranking`, `data_collection`) are
-minimal-only too; `single_merkle_proof` ships for both.
+from altair through heze, which the release likewise ships for minimal alone,
+all of them ignored (see below). Three of the `light_client` runner's four
+handlers (`sync`, `update_ranking`, `data_collection`) are minimal-only too;
+`single_merkle_proof` ships for both.
 
 The gossip validation vectors this crate's `gossip.rs` runner covers come from
 the same tree as every other suite. The node validates the topics in
@@ -1156,22 +1256,99 @@ the same tree as every other suite. The node validates the topics in
 ignored by name rather than left unmatched.
 
 Nothing is ignored for being unimplemented in the state transition or fork
-choice: `HIGHEST_IMPLEMENTED_FORK` is gloas, and every gloas case that is not
-ignored runs. The ignored cases are deliberate exclusions:
+choice: `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`, and every case through
+heze that is not ignored runs. The ignored cases are deliberate exclusions:
 
 - `networking/gossip_*` cases outside what the node validates: every fork's
   cases for topics it has no validator for (`IGNORED_HANDLERS`), cases from
-  forks a validated topic's rules do not cover (`validated_forks`: fulu and
-  gloas for every validated topic except the four gloas-only ones, and
-  electra too for the four operation topics, whose rules take an electra
-  head), and the vectors in `SKIPPED`, which assume a bad-block cache.
-- The `heze` and `izar` fixture trees, one ignored entry each. See "Accounting for every fork
-  directory" below.
+  forks a validated topic's rules do not cover (`validated_forks`: fulu,
+  gloas and heze for every validated topic except the four gloas-and-later
+  ones, and electra too for the four operation topics), and the vectors in
+  `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.3.
+  are not curve points: every `fast_confirmation` case at v1.7.5.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
+
+`v1.7.0`, betas included, changed these rules:
+
+- PTC thresholds use `PAYLOAD_TIMELY_THRESHOLD_DENOMINATOR` and
+  `DATA_AVAILABILITY_THRESHOLD_DENOMINATOR`, both 2 (#5974). Fork choice
+  requires more than `PTC_SIZE` divided by the corresponding denominator
+  in matching votes.
+- Attestation aggregation and sync-committee contribution production skip
+  signatures whose aggregate is the point at infinity (#5906).
+- Malformed KZG inputs fail column proof verification instead of surfacing
+  library errors (#5904). Gloas's `DataColumn`, `KzgProofs` and
+  `CellsBitList` carry `MAX_BLOB_COMMITMENTS_PER_BLOCK` limits (#5911).
+- Gossip compares a message's slot against the clock's slot before computing
+  its start time, so a far-future slot cannot overflow that computation
+  (#5895).
+- Unknown attached validator indices add no balance but still require the
+  validator custody floor; only an empty attached set has no requirement
+  (#5918).
+- Light client data takes genesis, finalized by its own root when a chain's
+  first blocks skip a whole epoch, as an update's finalized header. The zero
+  checkpoint root, not a block at slot 0, is what the empty header stands for:
+  in `create_light_client_update`, `validate_light_client_update`, gloas's
+  `get_lc_execution_root`, and the collector, whose finalized checkpoint also
+  moves on to a later epoch that names the same block.
+
+`v1.7.5` changes these rules through heze:
+
+- Gloas data column gossip ignores a sidecar at or before the finalized slot
+  (#6122).
+- Sync committee messages, contributions and selection proofs are signed under
+  the fork version of the message's slot, not the head state's (#6110). The node
+  and the validator client always did.
+
+`v1.7.4` changes these rules through heze:
+
+- Heze skips a pending deposit that would create a validator with `0x00`
+  credentials only if it was processed at `HEZE_FORK_EPOCH` or later; an earlier
+  one still creates it (#6107).
+- A gossiped bid's parent payload is looked up among fork choice's verified
+  payloads, not those seen on gossip (#6103).
+- Attestation, aggregate and payload attestation gossip take their committees
+  from the attested block's state, advanced to the target epoch, not the head's
+  (#6108).
+
+`v1.7.3` changes one rule through heze:
+
+- EIP-8560 starts at the config key `ATTESTER_SLASHINGS_DISABLED_EPOCH`, in
+  fulu or later, instead of at `GLOAS_FORK_EPOCH` (#6072). A network that leaves
+  the key out never disables attester slashings, so a devnet that wants the rule
+  from genesis sets it to 0.
+
+`v1.7.2` changes these rules through heze:
+
+- Heze keeps a PQ registration when its validator exits or consolidates and
+  when its builder exits, and ignores a PQ consolidation into a target that has
+  initiated an exit (#6050).
+- `beacon_block` gossip rejects a block carrying an attester slashing right
+  after the already-seen check (#6057).
+
+It is also the first release to ship `izar` vectors. This branch does not model
+that fork, so its tree is reported as one ignored trial,
+`fixture_forks/unmodeled/izar`.
+
+`v1.7.1` changes these rules:
+
+- EIP-8560 disables attester slashings from gloas on (#6043): `on_block` and
+  `beacon_block` gossip refuse a block carrying one, `attester_slashing` gossip
+  ignores them, and proposers include none. The state transition still
+  processes them. See
+  [spec_deviations.md](./spec_deviations.md#eip-8560-attester-slashings-disabled).
+- `validate_merge_block` accepts a terminal PoW block that is the execution
+  chain's genesis block, which has no parent to check (#5952). No vector covers
+  it, so a unit test does.
+- `get_checkpoint_state` names the `store.checkpoint_states` lookup (#6045),
+  with no change in behavior.
+
+Bid gossip validation requires matching held preferences and checks the fee
+recipient and gas-limit compatibility. Bid selection checks both again against
+the proposer's own preferences (#5916, `gloas_proposal.rs`).
 
 ## Accounting for every fork directory
 
@@ -1180,16 +1357,19 @@ a name that does not parse is skipped. That skip is silent in a way the
 `HIGHEST_IMPLEMENTED_FORK` gate is not: the cases never become tests, so they are
 not counted as ignored either, and nothing in the output says they exist.
 
-`gloas` does not take this silent path: `ForkName::parse("gloas")` succeeds, so
-its cases become ordinary tests, individually named and run. `heze` and `izar`,
-the forks after gloas, are still unparseable and would be silently skipped
-without this section's own accounting.
+`gloas` and `heze` do not take this silent path: both directory names parse,
+and their cases become ordinary tests, individually named and run under the
+same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
+the pinned `v1.7.5` fixtures match the implemented fork.
+`beacon::heze_test_chain` still supplies hand-built chains with real
+signatures, state roots and block hashes for the gossip, fork choice and
+chain actor tests alongside those fixtures.
 
-So `UNMODELED_FORKS` names both. `v1.7.3` ships a directory for each,
-reported as one ignored test apiece, and
+`UNMODELED_FORKS` names `izar` alone at the pinned release, and
 `fixture_forks/every_directory_is_accounted_for` fails if the tree holds a fork
-directory that is neither parseable nor listed. A release that adds a fork
-forces a decision instead of quietly widening the gap.
+directory that is neither parseable nor listed. Although #5927 made EIP-7805
+a feature fork again, this release ships no `eip7805` directory. A release
+that adds it forces a decision instead of quietly widening the gap.
 
 | Suite | Covers |
 |-------|--------|
@@ -1205,14 +1385,14 @@ forces a decision instead of quietly widening the gap.
 
 ### Fork choice is fixture-verified
 
-223 mainnet `fork_choice` cases pass, covering bellatrix's `on_merge_block`/
+Mainnet `fork_choice` cases pass, covering bellatrix's `on_merge_block`/
 terminal-PoW validation, the `v1.7.0` proposer-boost dependent-root gate and
 `get_proposer_head`'s proposer-equivocation branch, deneb's blob data
-availability, fulu's column data availability, and gloas's payload-aware
-suites: `get_head`, `get_parent_payload_status`, `on_block`, `on_attestation`,
-`on_execution_payload_envelope`, `on_payload_attestation_message`,
-`payload_data_availability`, `payload_timeliness` and `ex_ante`. Gloas
-accounts for 58 of the 223.
+availability, fulu's column data availability, and gloas's and heze's
+payload-aware suites: `get_head`, `get_parent_payload_status`, `on_block`,
+`on_attestation`, `on_execution_payload_envelope`,
+`on_payload_attestation_message`, `payload_data_availability`,
+`payload_timeliness` and `ex_ante`.
 
 The release still ships no phase0 `fork_choice` suite: the earliest is
 altair's, built from altair-shaped states even though altair changes nothing

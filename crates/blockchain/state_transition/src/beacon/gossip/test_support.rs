@@ -364,6 +364,25 @@ pub(crate) mod builder_scene {
         })
     }
 
+    /// Stores a gloas block at `slot` as `root`, with `message` as its verified envelope.
+    pub(crate) fn insert_verified_envelope(
+        store: &mut Store,
+        root: Root,
+        slot: Slot,
+        message: gloas::ExecutionPayloadEnvelope,
+    ) {
+        let mut block = gloas::SignedBeaconBlock::default();
+        block.message.slot = slot;
+        store
+            .insert_pending_block(root, SignedBeaconBlock::Gloas(block))
+            .expect("insert the block");
+        let envelope = gloas::SignedExecutionPayloadEnvelope {
+            message,
+            signature: Default::default(),
+        };
+        store.insert_verified_payload(slot, &envelope.into());
+    }
+
     /// An empty store, gloas from genesis, anchored (and headed) at `PARENT`,
     /// whose block the caller must store.
     fn gloas_store_at(parent_slot: Slot) -> Store {
@@ -448,9 +467,15 @@ pub(crate) mod builder_scene {
         edit(inner);
         state.apply_pending_mutations();
         let mut store = gloas_store_at(parent_slot);
-        store
-            .insert_pending_block(PARENT, block_at(state.slot()))
-            .expect("insert the parent");
+        // A verified payload is its block's fork's container, so the parent that
+        // revealed one is a gloas block.
+        let parent_envelope = test_support::envelope_with_gas_limit(
+            parent_block_hash(),
+            PARENT_GAS_LIMIT,
+            PARENT,
+            vec![],
+        );
+        insert_verified_envelope(&mut store, PARENT, state.slot(), parent_envelope.clone());
         store
             .insert_state(PARENT, state.clone())
             .expect("insert the parent state");
@@ -474,12 +499,7 @@ pub(crate) mod builder_scene {
             },
         );
         assert!(market.record_preferences(preferences, bid_slot - 1));
-        market.record_execution_payload(&test_support::envelope_with_gas_limit(
-            parent_block_hash(),
-            PARENT_GAS_LIMIT,
-            PARENT,
-            vec![],
-        ));
+        market.record_execution_payload(&parent_envelope);
         let bid = test_support::sign_bid(
             &state,
             gloas::ExecutionPayloadBid {

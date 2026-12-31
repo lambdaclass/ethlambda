@@ -6,10 +6,11 @@
 //! right, and the round trip catches a field that decodes but encodes back
 //! differently, which a root check alone can miss.
 //!
-//! From gloas on, the `ssz_limit` suite (consensus-specs #5979) adds encodings
-//! of every list with a declared `LIMIT`, filled to that limit and to one past
-//! it. The second kind is marked `valid: false` in `meta.yaml`, ships nothing to
-//! compare against, and must not decode.
+//! The `ssz_limit` suite (consensus-specs #5979) exercises the limits of
+//! progressive lists (#5642). Each of its cases carries a `meta.yaml` with
+//! `valid`: a valid case (a list at its limit) is checked as above, and an
+//! invalid one (one element past it) ships no `roots.yaml` and must fail to
+//! decode.
 //!
 //! The case's `value.yaml` is deliberately unused. Reading it would mean a serde
 //! implementation for every container, and it tests nothing the other two files
@@ -23,7 +24,7 @@
 
 use ethlambda_state_transition::beacon::ForkName;
 use ethlambda_state_transition::beacon::containers::{
-    altair, bellatrix, capella, deneb, electra, fulu, gloas, phase0, shared,
+    altair, bellatrix, capella, deneb, electra, fulu, gloas, heze, phase0, shared,
 };
 use ethlambda_state_transition::beacon::light_client;
 use ethlambda_state_transition::beacon::primitives::{HashTreeRoot, Root};
@@ -32,22 +33,25 @@ use libtest_mimic::Trial;
 
 use super::{Case, collect_all_handlers, preset};
 
-/// Decodes a case, then checks its root and its re-encoding.
+/// Decodes a case, then checks its root and its re-encoding; or, for a case
+/// its `meta.yaml` marks invalid, that it does not decode.
 fn check<T>(case: &Case) -> Result<(), String>
 where
     T: SszDecode + SszEncode + HashTreeRoot,
 {
     let bytes = case.ssz_bytes("serialized");
-    let decoded = T::from_ssz_bytes(&bytes);
 
-    // A case without `meta.yaml` is valid.
-    if case.yaml_opt("meta").is_some_and(|meta: Meta| !meta.valid) {
-        return match decoded {
-            Ok(_) => Err("an encoding marked invalid decoded".to_string()),
+    let valid = case
+        .yaml_opt::<MetaFile>("meta")
+        .is_none_or(|meta| meta.valid);
+    if !valid {
+        return match T::from_ssz_bytes(&bytes) {
+            Ok(_) => Err("decoded, but the case is invalid, so it must not".to_string()),
             Err(_) => Ok(()),
         };
     }
-    let value = decoded.map_err(|err| format!("decode failed: {err:?}"))?;
+
+    let value = T::from_ssz_bytes(&bytes).map_err(|err| format!("decode failed: {err:?}"))?;
 
     // Disambiguated because the generic bound brings both this crate's
     // convenience trait and libssz's underlying one into scope.
@@ -118,6 +122,12 @@ struct RootFile {
     root: String,
 }
 
+/// An `ssz_limit` case's `meta.yaml`. No other suite ships one.
+#[derive(serde::Deserialize)]
+struct MetaFile {
+    valid: bool,
+}
+
 fn parse_root(hex_root: &str) -> Root {
     let stripped = hex_root.strip_prefix("0x").unwrap_or(hex_root);
     let bytes = hex::decode(stripped).expect("roots.yaml holds a hex string");
@@ -156,22 +166,22 @@ pub fn trials() -> Vec<Trial> {
                 "VoluntaryExit" => check::<shared::VoluntaryExit>(case),
                 "SignedVoluntaryExit" => check::<shared::SignedVoluntaryExit>(case),
 
-                // Gloas (EIP-7688) widens the attestation containers again,
-                // from electra's lists to progressive ones with the same limit,
-                // so these arms have to come before the `>= Electra` arms
-                // below, which would otherwise catch a gloas case first and
-                // check it against electra's shape.
-                "Attestation" if fork == ForkName::Gloas => check::<gloas::Attestation>(case),
-                "IndexedAttestation" if fork == ForkName::Gloas => {
+                // Gloas (EIP-7688) reshapes the attestation containers again,
+                // from electra's lists to progressive ones, and heze keeps
+                // them, so these arms have to come before the `>= Electra`
+                // arms below, which would otherwise catch a gloas or heze case
+                // first and check it against electra's shape.
+                "Attestation" if fork >= ForkName::Gloas => check::<gloas::Attestation>(case),
+                "IndexedAttestation" if fork >= ForkName::Gloas => {
                     check::<gloas::IndexedAttestation>(case)
                 }
-                "AttesterSlashing" if fork == ForkName::Gloas => {
+                "AttesterSlashing" if fork >= ForkName::Gloas => {
                     check::<gloas::AttesterSlashing>(case)
                 }
-                "AggregateAndProof" if fork == ForkName::Gloas => {
+                "AggregateAndProof" if fork >= ForkName::Gloas => {
                     check::<gloas::AggregateAndProof>(case)
                 }
-                "SignedAggregateAndProof" if fork == ForkName::Gloas => {
+                "SignedAggregateAndProof" if fork >= ForkName::Gloas => {
                     check::<gloas::SignedAggregateAndProof>(case)
                 }
 
@@ -239,6 +249,9 @@ pub fn trials() -> Vec<Trial> {
                 // the builder registry and payload-timeliness bookkeeping are
                 // new fields, so it needs its own type too.
                 "BeaconState" if fork == ForkName::Gloas => check::<gloas::BeaconState>(case),
+                // Heze (EIP-8015, EIP-8483) drops the eth1 bridge's fields
+                // and adds the PQ registrations.
+                "BeaconState" if fork == ForkName::Heze => check::<heze::BeaconState>(case),
 
                 "BeaconBlock" if fork == ForkName::Phase0 => check::<phase0::BeaconBlock>(case),
                 "BeaconBlockBody" if fork == ForkName::Phase0 => {
@@ -293,6 +306,13 @@ pub fn trials() -> Vec<Trial> {
                 }
                 "SignedBeaconBlock" if fork == ForkName::Gloas => {
                     check::<gloas::SignedBeaconBlock>(case)
+                }
+                // Heze's body drops `eth1_data` and `deposits` (EIP-8015) and
+                // carries heze's wider parent execution requests (EIP-8483).
+                "BeaconBlock" if fork == ForkName::Heze => check::<heze::BeaconBlock>(case),
+                "BeaconBlockBody" if fork == ForkName::Heze => check::<heze::BeaconBlockBody>(case),
+                "SignedBeaconBlock" if fork == ForkName::Heze => {
+                    check::<heze::SignedBeaconBlock>(case)
                 }
 
                 // Fulu does not change the block's shape: its body still carries
@@ -352,10 +372,10 @@ pub fn trials() -> Vec<Trial> {
                 // signed envelope, so there is no header left to commit to in
                 // its place; only `ExecutionPayload` itself still exists, now
                 // progressive (EIP-7688) and carrying `block_access_list`
-                // (EIP-7928) and `slot_number` (EIP-8061). Ahead of the
-                // `>= Deneb` arm below, which would otherwise catch a gloas
-                // case first.
-                "ExecutionPayload" if fork == ForkName::Gloas => {
+                // (EIP-7928) and `slot_number` (EIP-8061), which heze keeps.
+                // Ahead of the `>= Deneb` arm below, which would otherwise
+                // catch a gloas or heze case first.
+                "ExecutionPayload" if fork >= ForkName::Gloas => {
                     check::<gloas::ExecutionPayload>(case)
                 }
                 "ExecutionPayload" if fork >= ForkName::Deneb => {
@@ -386,6 +406,10 @@ pub fn trials() -> Vec<Trial> {
                 // otherwise catch a gloas case first.
                 "NewPayloadRequest" if fork == ForkName::Gloas => {
                     check::<gloas::NewPayloadRequest>(case)
+                }
+                // Heze's carries its own, wider `ExecutionRequests`.
+                "NewPayloadRequest" if fork == ForkName::Heze => {
+                    check::<heze::NewPayloadRequest>(case)
                 }
                 "NewPayloadRequest" if fork >= ForkName::Electra => {
                     check::<electra::NewPayloadRequest>(case)
@@ -432,6 +456,10 @@ pub fn trials() -> Vec<Trial> {
                 "ExecutionRequests" if fork == ForkName::Gloas => {
                     check::<gloas::ExecutionRequests>(case)
                 }
+                // Heze (EIP-8483) appends the two PQ registration lists.
+                "ExecutionRequests" if fork == ForkName::Heze => {
+                    check::<heze::ExecutionRequests>(case)
+                }
                 "ExecutionRequests" if fork >= ForkName::Electra => {
                     check::<electra::ExecutionRequests>(case)
                 }
@@ -456,15 +484,12 @@ pub fn trials() -> Vec<Trial> {
                 "DataColumnSidecar" if fork == ForkName::Fulu => {
                     check::<fulu::DataColumnSidecar>(case)
                 }
-                "DataColumnSidecar" if fork == ForkName::Gloas => {
+                // Heze changes nothing about the columns.
+                "DataColumnSidecar" if fork >= ForkName::Gloas => {
                     check::<gloas::DataColumnSidecar>(case)
                 }
-                "MatrixEntry" if matches!(fork, ForkName::Fulu | ForkName::Gloas) => {
-                    check::<fulu::MatrixEntry>(case)
-                }
-                "DataColumnsByRootIdentifier"
-                    if matches!(fork, ForkName::Fulu | ForkName::Gloas) =>
-                {
+                "MatrixEntry" if fork >= ForkName::Fulu => check::<fulu::MatrixEntry>(case),
+                "DataColumnsByRootIdentifier" if fork >= ForkName::Fulu => {
                     check::<fulu::DataColumnsByRootIdentifier>(case)
                 }
 
@@ -482,13 +507,13 @@ pub fn trials() -> Vec<Trial> {
                 "PartialDataColumnSidecar" if fork == ForkName::Fulu => {
                     check::<fulu::PartialDataColumnSidecar>(case)
                 }
-                "PartialDataColumnSidecar" if fork == ForkName::Gloas => {
+                "PartialDataColumnSidecar" if fork >= ForkName::Gloas => {
                     check::<gloas::PartialDataColumnSidecar>(case)
                 }
                 "PartialDataColumnPartsMetadata" if fork == ForkName::Fulu => {
                     check::<fulu::PartialDataColumnPartsMetadata>(case)
                 }
-                "PartialDataColumnPartsMetadata" if fork == ForkName::Gloas => {
+                "PartialDataColumnPartsMetadata" if fork >= ForkName::Gloas => {
                     check::<gloas::PartialDataColumnPartsMetadata>(case)
                 }
                 "PartialDataColumnHeader" if fork == ForkName::Fulu => {
@@ -497,7 +522,7 @@ pub fn trials() -> Vec<Trial> {
                 "PartialDataColumnGroupID" if fork == ForkName::Fulu => {
                     check::<fulu::PartialDataColumnGroupID>(case)
                 }
-                "PartialDataColumnGroupID" if fork == ForkName::Gloas => {
+                "PartialDataColumnGroupID" if fork >= ForkName::Gloas => {
                     check::<gloas::PartialDataColumnGroupID>(case)
                 }
 
@@ -519,6 +544,13 @@ pub fn trials() -> Vec<Trial> {
                 "IndexedPayloadAttestation" => check::<gloas::IndexedPayloadAttestation>(case),
                 "ExecutionPayloadBid" => check::<gloas::ExecutionPayloadBid>(case),
                 "SignedExecutionPayloadBid" => check::<gloas::SignedExecutionPayloadBid>(case),
+                // Heze's envelope carries its wider `ExecutionRequests`.
+                "ExecutionPayloadEnvelope" if fork == ForkName::Heze => {
+                    check::<heze::ExecutionPayloadEnvelope>(case)
+                }
+                "SignedExecutionPayloadEnvelope" if fork == ForkName::Heze => {
+                    check::<heze::SignedExecutionPayloadEnvelope>(case)
+                }
                 "ExecutionPayloadEnvelope" => check::<gloas::ExecutionPayloadEnvelope>(case),
                 "SignedExecutionPayloadEnvelope" => {
                     check::<gloas::SignedExecutionPayloadEnvelope>(case)
@@ -526,27 +558,64 @@ pub fn trials() -> Vec<Trial> {
                 "ProposerPreferences" => check::<gloas::ProposerPreferences>(case),
                 "SignedProposerPreferences" => check::<gloas::SignedProposerPreferences>(case),
 
-                // The progressive collections with a declared limit, which are
-                // handlers of their own for the `ssz_limit` suite.
-                "AggregationBits" => check::<gloas::AggregationBits>(case),
-                "AttestingIndices" => check::<gloas::AttestingIndices>(case),
-                "Attestations" => check::<gloas::Attestations>(case),
-                "AttesterSlashings" => check::<gloas::AttesterSlashings>(case),
-                "ProposerSlashings" => check::<gloas::ProposerSlashings>(case),
-                "Deposits" => check::<gloas::Deposits>(case),
-                "VoluntaryExits" => check::<gloas::VoluntaryExits>(case),
-                "BLSToExecutionChanges" => check::<gloas::BlsToExecutionChanges>(case),
-                "BlobKZGCommitments" => check::<gloas::BlobKzgCommitments>(case),
-                "Transactions" => check::<gloas::Transactions>(case),
-                "Withdrawals" => check::<gloas::Withdrawals>(case),
-                "WithdrawalRequests" => check::<gloas::WithdrawalRequests>(case),
-                "ConsolidationRequests" => check::<gloas::ConsolidationRequests>(case),
-                "BuilderDepositRequests" => check::<gloas::BuilderDepositRequests>(case),
-                "BuilderExitRequests" => check::<gloas::BuilderExitRequests>(case),
-                "PayloadAttestations" => check::<gloas::PayloadAttestations>(case),
-                "DataColumn" => check::<gloas::DataColumn>(case),
-                "KZGProofs" => check::<gloas::KzgProofs>(case),
-                "CellsBitList" => check::<gloas::CellsBitList>(case),
+                // New in heze (EIP-8483): the post-quantum registrations.
+                "ValidatorPQRegistrationRequest" => {
+                    check::<heze::ValidatorPqRegistrationRequest>(case)
+                }
+                "ValidatorPQRegistration" => check::<heze::ValidatorPqRegistration>(case),
+                "BuilderPQRegistrationRequest" => check::<heze::BuilderPqRegistrationRequest>(case),
+                "BuilderPQRegistration" => check::<heze::BuilderPqRegistration>(case),
+
+                // The progressive list and bitlist types themselves, which
+                // the fixtures ship from gloas on, for their `ssz_limit`
+                // cases (consensus-specs #5979). Heze keeps gloas's.
+                "AggregationBits" if fork >= ForkName::Gloas => {
+                    check::<gloas::AggregationBits>(case)
+                }
+                "Attestations" if fork >= ForkName::Gloas => check::<gloas::Attestations>(case),
+                "AttesterSlashings" if fork >= ForkName::Gloas => {
+                    check::<gloas::AttesterSlashings>(case)
+                }
+                "AttestingIndices" if fork >= ForkName::Gloas => {
+                    check::<gloas::AttestingIndices>(case)
+                }
+                "BLSToExecutionChanges" if fork >= ForkName::Gloas => {
+                    check::<gloas::BlsToExecutionChanges>(case)
+                }
+                "BlobKZGCommitments" if fork >= ForkName::Gloas => {
+                    check::<gloas::BlobKzgCommitments>(case)
+                }
+                "BuilderDepositRequests" if fork >= ForkName::Gloas => {
+                    check::<gloas::BuilderDepositRequests>(case)
+                }
+                "BuilderExitRequests" if fork >= ForkName::Gloas => {
+                    check::<gloas::BuilderExitRequests>(case)
+                }
+                "CellsBitList" if fork >= ForkName::Gloas => check::<gloas::CellsBitList>(case),
+                "ConsolidationRequests" if fork >= ForkName::Gloas => {
+                    check::<gloas::ConsolidationRequests>(case)
+                }
+                "DataColumn" if fork >= ForkName::Gloas => check::<gloas::DataColumn>(case),
+                "Deposits" if fork >= ForkName::Gloas => check::<gloas::Deposits>(case),
+                "KZGProofs" if fork >= ForkName::Gloas => check::<gloas::KzgProofs>(case),
+                "PayloadAttestations" if fork >= ForkName::Gloas => {
+                    check::<gloas::PayloadAttestations>(case)
+                }
+                "ProposerSlashings" if fork >= ForkName::Gloas => {
+                    check::<gloas::ProposerSlashings>(case)
+                }
+                "Transactions" if fork >= ForkName::Gloas => check::<gloas::Transactions>(case),
+                "VoluntaryExits" if fork >= ForkName::Gloas => check::<gloas::VoluntaryExits>(case),
+                "WithdrawalRequests" if fork >= ForkName::Gloas => {
+                    check::<gloas::WithdrawalRequests>(case)
+                }
+                "Withdrawals" if fork >= ForkName::Gloas => check::<gloas::Withdrawals>(case),
+                "ValidatorPQRegistrationRequests" => {
+                    check::<heze::ValidatorPqRegistrationRequests>(case)
+                }
+                "BuilderPQRegistrationRequests" => {
+                    check::<heze::BuilderPqRegistrationRequests>(case)
+                }
 
                 "LightClientHeader" => check_light_client!(LightClientHeader, case),
                 "LightClientBootstrap" => check_light_client!(LightClientBootstrap, case),

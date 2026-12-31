@@ -107,6 +107,14 @@ impl From<SignedProposerPreferencesJson> for SignedProposerPreferences {
     }
 }
 
+/// The forks a submission may name. The preferences are a gloas container,
+/// signed at the proposal slot's fork, so a client names gloas even during the
+/// epoch before it (this one's validator client takes the fork of the
+/// preference's slot), and heze at a heze slot, since heze keeps the
+/// container. Fulu is still accepted, as leniency towards a client that names
+/// the fork of its wall clock instead.
+const SUBMISSION_FORKS: &[ForkName] = &[ForkName::Fulu, ForkName::Gloas, ForkName::Heze];
+
 pub(crate) fn routes() -> Router<Store> {
     Router::new()
         // The headers are judged before the body is read, by a layer of the
@@ -127,11 +135,12 @@ pub(crate) fn routes() -> Router<Store> {
 /// narrowed by `?slot` and `?dependent_root`, in `(proposal_slot,
 /// dependent_root)` order. "Upcoming" is the wall clock's slot or later: the
 /// market prunes past slots only when it records new preferences, so it can
-/// still hold some. Always versioned `gloas`, the one fork whose preferences
-/// exist. The SSZ form is `ProgressiveList[SignedProposerPreferences]`, whose
-/// bytes are the fixed-size entries in order. Each filter is named at most
-/// once: `slot` an unsigned decimal ([`query_u64`]), `dependent_root` a
-/// `0x`-prefixed root, anything else a `400`.
+/// still hold some. Versioned `gloas`, or `heze` from that fork on, which
+/// keeps the container. The SSZ form is
+/// `ProgressiveList[SignedProposerPreferences]`, whose bytes are the
+/// fixed-size entries in order. Each filter is named at most once: `slot` an
+/// unsigned decimal ([`query_u64`]), `dependent_root` a `0x`-prefixed root,
+/// anything else a `400`.
 async fn get_proposer_preferences(
     Query(pairs): Query<Vec<(String, String)>>,
     State(store): State<Store>,
@@ -158,14 +167,17 @@ async fn get_proposer_preferences(
     let mut held = market.preferences_matching(slot, dependent_root);
     let wall_slot = crate::beacon::node::wall_slot(&store);
     held.retain(|signed| signed.message.proposal_slot >= wall_slot);
+    // Tagged with the fork of the slot asked for, or of the wall clock's:
+    // gloas, or heze, which keeps the container.
+    let fork = super::envelope_era_fork(&store.config(), slot.unwrap_or(wall_slot));
     let response = match encoding {
         Encoding::Ssz => ssz_response(held.iter().flat_map(|signed| signed.to_ssz()).collect()),
         Encoding::Json => crate::json_response(serde_json::json!({
-            "version": ForkName::Gloas.as_str(),
+            "version": fork.as_str(),
             "data": held,
         })),
     };
-    with_consensus_version(response, ForkName::Gloas)
+    with_consensus_version(response, fork)
 }
 
 /// The headers of `POST /eth/v1/validator/proposer_preferences`, judged
@@ -176,12 +188,7 @@ async fn get_proposer_preferences(
 /// them.
 async fn submission_headers(request: Request, next: Next) -> Response {
     let headers = request.headers();
-    // The preferences are a gloas container, signed at the proposal slot's
-    // fork, so a client names gloas even during the epoch before it (this
-    // one's validator client takes the fork of the preference's slot). Fulu
-    // is still accepted, as leniency towards a client that names the fork of
-    // its wall clock instead.
-    let judged = require_consensus_version(headers, &[ForkName::Fulu, ForkName::Gloas])
+    let judged = require_consensus_version(headers, SUBMISSION_FORKS)
         .and_then(|_| BodyEncoding::from_headers(headers));
     match judged {
         Ok(_) => next.run(request).await,

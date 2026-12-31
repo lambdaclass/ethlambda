@@ -32,7 +32,10 @@ use ethlambda_p2p::MAX_PAYLOAD_SIZE;
 use ethlambda_p2p::beacon::decode;
 use ethlambda_state_transition::beacon::fork_choice;
 use ethlambda_types::beacon::config::Config;
-use ethlambda_types::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
+use ethlambda_types::beacon::containers::{
+    BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope,
+};
+use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
 use ethlambda_types::beacon::primitives::Root;
 use ethlambda_types::block::SignedBlock;
@@ -819,19 +822,21 @@ enum EnvelopeFetchError {
     Request(#[from] reqwest::Error),
     #[error(transparent)]
     Body(#[from] BodyError),
-    #[error("SSZ deserialization failed: {0:?}")]
-    Decode(DecodeError),
+    #[error("the answer does not decode as a {0} execution payload envelope")]
+    Decode(ForkName),
     #[error("the envelope is for another block")]
     WrongBlock,
 }
 
 /// Fetch the execution payload envelope of the block at `anchor_root` from one
-/// peer.
+/// peer, decoded as `fork`'s container: the anchor block's own fork, which
+/// says whether the bytes are gloas's envelope or heze's.
 async fn fetch_envelope(
     client: &Client,
     base_url: &str,
     anchor_root: Root,
-) -> Result<gloas::SignedExecutionPayloadEnvelope, EnvelopeFetchError> {
+    fork: ForkName,
+) -> Result<SignedExecutionPayloadEnvelope, EnvelopeFetchError> {
     let url = format!("{base_url}{}", beacon_envelope_path(anchor_root));
     let response = client
         .get(&url)
@@ -842,9 +847,9 @@ async fn fetch_envelope(
         return Err(EnvelopeFetchError::Unknown);
     }
     let bytes = read_body(response.error_for_status()?, MAX_PAYLOAD_SIZE).await?;
-    let envelope = gloas::SignedExecutionPayloadEnvelope::from_ssz_bytes(&bytes)
-        .map_err(EnvelopeFetchError::Decode)?;
-    if envelope.message.beacon_block_root != anchor_root {
+    let envelope = SignedExecutionPayloadEnvelope::from_ssz(fork, &bytes)
+        .map_err(|_| EnvelopeFetchError::Decode(fork))?;
+    if envelope.beacon_block_root() != anchor_root {
         return Err(EnvelopeFetchError::WrongBlock);
     }
     Ok(envelope)
@@ -862,13 +867,14 @@ async fn fetch_envelope(
 pub async fn fetch_anchor_envelope(
     urls: &[String],
     anchor_root: Root,
-) -> Option<gloas::SignedExecutionPayloadEnvelope> {
+    fork: ForkName,
+) -> Option<SignedExecutionPayloadEnvelope> {
     let client = build_client()
         .inspect_err(|err| info!(%err, "Skipping the anchor envelope fetch"))
         .ok()?;
     for url in urls {
         let base_url = trim_trailing_slash(url);
-        match fetch_envelope(&client, base_url, anchor_root).await {
+        match fetch_envelope(&client, base_url, anchor_root, fork).await {
             Ok(envelope) => {
                 info!(%url, "Fetched the anchor's execution payload envelope");
                 return Some(envelope);
@@ -1614,7 +1620,7 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod anchor_envelope_tests {
     use super::*;
-    use libssz::SszEncode as _;
+    use ethlambda_types::beacon::containers::gloas;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
@@ -1649,7 +1655,7 @@ pub(crate) mod anchor_envelope_tests {
         (url, rx)
     }
 
-    fn envelope_for(root: Root) -> gloas::SignedExecutionPayloadEnvelope {
+    fn envelope_for(root: Root) -> SignedExecutionPayloadEnvelope {
         let payload = gloas::ExecutionPayload {
             parent_hash: Default::default(),
             fee_recipient: Default::default(),
@@ -1683,6 +1689,7 @@ pub(crate) mod anchor_envelope_tests {
             },
             signature: Default::default(),
         }
+        .into()
     }
 
     #[tokio::test]
@@ -1691,7 +1698,7 @@ pub(crate) mod anchor_envelope_tests {
         let envelope = envelope_for(root);
         let (url, mut requests) = serve("200 OK", envelope.to_ssz()).await;
 
-        let fetched = fetch_anchor_envelope(&[url], root).await;
+        let fetched = fetch_anchor_envelope(&[url], root, ForkName::Gloas).await;
 
         assert_eq!(fetched, Some(envelope));
         let line = requests.recv().await.unwrap();
@@ -1711,12 +1718,12 @@ pub(crate) mod anchor_envelope_tests {
         let (knows, _) = serve("200 OK", envelope.to_ssz()).await;
 
         assert_eq!(
-            fetch_anchor_envelope(std::slice::from_ref(&unknown), root).await,
+            fetch_anchor_envelope(std::slice::from_ref(&unknown), root, ForkName::Gloas).await,
             None,
             "a 404 is not an envelope"
         );
         assert_eq!(
-            fetch_anchor_envelope(&[unknown, knows], root).await,
+            fetch_anchor_envelope(&[unknown, knows], root, ForkName::Gloas).await,
             Some(envelope)
         );
     }
@@ -1782,7 +1789,7 @@ pub(crate) mod anchor_envelope_tests {
         let root = Root::repeat_byte(7);
         let (url, _) = serve("200 OK", vec![0; MAX_PAYLOAD_SIZE + 1]).await;
 
-        let envelope = fetch_envelope(&client, &url, root).await;
+        let envelope = fetch_envelope(&client, &url, root, ForkName::Gloas).await;
         assert!(matches!(
             envelope,
             Err(EnvelopeFetchError::Body(BodyError::TooLarge { max })) if max == MAX_PAYLOAD_SIZE
@@ -1806,10 +1813,16 @@ pub(crate) mod anchor_envelope_tests {
         let (garbage, _) = serve("200 OK", vec![1, 2, 3]).await;
         let (other, _) = serve("200 OK", envelope_for(Root::repeat_byte(8)).to_ssz()).await;
 
-        assert_eq!(fetch_anchor_envelope(&[broken], root).await, None);
-        assert_eq!(fetch_anchor_envelope(&[garbage], root).await, None);
         assert_eq!(
-            fetch_anchor_envelope(&[other], root).await,
+            fetch_anchor_envelope(&[broken], root, ForkName::Gloas).await,
+            None
+        );
+        assert_eq!(
+            fetch_anchor_envelope(&[garbage], root, ForkName::Gloas).await,
+            None
+        );
+        assert_eq!(
+            fetch_anchor_envelope(&[other], root, ForkName::Gloas).await,
             None,
             "an envelope for another block must not be handed over"
         );

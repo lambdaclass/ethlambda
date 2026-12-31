@@ -495,6 +495,24 @@ pub(crate) fn copy_if_listened<T: Clone>(
         .then(|| object.clone())
 }
 
+/// The fork a gloas-era container for `slot` is tagged with in a response:
+/// the slot's own fork once that is gloas or later, and gloas before, since
+/// the containers behind these endpoints (bids, payload attestations,
+/// proposer preferences) exist from gloas on and heze keeps them unchanged.
+pub(crate) fn envelope_era_fork(
+    config: &ethlambda_types::beacon::config::Config,
+    slot: u64,
+) -> ethlambda_types::beacon::fork::ForkName {
+    use ethlambda_types::beacon::fork::ForkName;
+    let epoch = ethlambda_types::beacon::signing::compute_epoch_at_slot(slot);
+    let fork = config.fork_at_epoch(epoch);
+    if fork.has_payload_envelopes() {
+        fork
+    } else {
+        ForkName::Gloas
+    }
+}
+
 /// Decode the array a batch-submission endpoint takes, as JSON or as the SSZ
 /// `List[T, ...]` of the same elements, by the request's `Content-Type`.
 pub(crate) fn decode_list<T>(

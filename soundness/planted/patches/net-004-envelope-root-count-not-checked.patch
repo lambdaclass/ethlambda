@@ -2,7 +2,7 @@
 # Invariant: NET-004
 # Expect: req_resp::envelope_client::tests::a_by_root_answer_names_each_requested_block_once
 diff --git a/crates/net/p2p/src/req_resp/envelope_client.rs b/crates/net/p2p/src/req_resp/envelope_client.rs
-index aefdb574..262fe804 100644
+index c33e680..2a1264d 100644
 --- a/crates/net/p2p/src/req_resp/envelope_client.rs
 +++ b/crates/net/p2p/src/req_resp/envelope_client.rs
 @@ -413,7 +413,7 @@ fn check_envelope_root_answer(
@@ -13,4 +13,4 @@ index aefdb574..262fe804 100644
 +    let _ = check_answer_length(envelopes.len(), most);
      let mut seen = HashSet::with_capacity(envelopes.len());
      for envelope in envelopes {
-         let root = envelope.message.beacon_block_root;
+         let root = envelope.beacon_block_root();

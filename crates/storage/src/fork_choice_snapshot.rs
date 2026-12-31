@@ -47,25 +47,14 @@ pub struct NodeExecutionHashes {
 }
 
 impl NodeExecutionHashes {
-    /// The hashes `block` names.
+    /// The hashes `block` names: a gloas or heze block's from its bid.
     pub fn of(block: &SignedBeaconBlock) -> Self {
-        match block {
-            SignedBeaconBlock::Gloas(block) => {
-                let bid = &block.message.body.signed_execution_payload_bid.message;
-                Self {
-                    payload: bid.block_hash,
-                    bid_parent: Some(bid.parent_block_hash),
-                }
-            }
-            // A lean block, never in a beacon store, names no payload either.
-            SignedBeaconBlock::Phase0(_)
-            | SignedBeaconBlock::Altair(_)
-            | SignedBeaconBlock::Bellatrix(_)
-            | SignedBeaconBlock::Capella(_)
-            | SignedBeaconBlock::Deneb(_)
-            | SignedBeaconBlock::Electra(_)
-            | SignedBeaconBlock::Fulu(_)
-            | SignedBeaconBlock::Lean(_) => Self {
+        match block.execution_payload_bid() {
+            Some(bid) => Self {
+                payload: bid.block_hash,
+                bid_parent: Some(bid.parent_block_hash),
+            },
+            None => Self {
                 payload: block.execution_block_hash().unwrap_or_default(),
                 bid_parent: None,
             },

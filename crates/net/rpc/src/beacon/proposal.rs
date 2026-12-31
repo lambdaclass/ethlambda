@@ -201,9 +201,10 @@ async fn post_block(
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
-    if !matches!(fork, Some(ForkName::Fulu | ForkName::Gloas)) {
-        return ApiError::BadRequest("Eth-Consensus-Version must be fulu or gloas").into_response();
-    }
+    let Some(fork @ (ForkName::Fulu | ForkName::Gloas | ForkName::Heze)) = fork else {
+        return ApiError::BadRequest("Eth-Consensus-Version must be fulu, gloas or heze")
+            .into_response();
+    };
     let encoding = match BodyEncoding::from_headers(&headers) {
         Ok(encoding) => encoding,
         Err(err) => return err.into_response(),
@@ -213,9 +214,9 @@ async fn post_block(
         Ok(body) => body,
         Err(refusal) => return refusal,
     };
-    if fork == Some(ForkName::Gloas) {
+    if fork != ForkName::Fulu {
         return post_gloas_block(
-            &store, &p2p, &published, &admission, encoding, body, validation,
+            &store, &p2p, &published, &admission, encoding, fork, body, validation,
         )
         .await;
     }
@@ -424,7 +425,10 @@ fn passes_consensus(
 
 /// The gloas half of `publishBlockV2`: a bare `SignedBeaconBlock`, since a
 /// gloas block carries no payload and no blobs of its own (the envelope and
-/// the data columns follow through `publishExecutionPayloadEnvelope`).
+/// the data columns follow through `publishExecutionPayloadEnvelope`). A heze
+/// block is published the same way, as heze's own container: `fork` is the
+/// request's `Eth-Consensus-Version`, which says which of the two the body
+/// is, and must be the fork of the block's slot.
 ///
 /// Checked as the fulu one is, before it goes anywhere: the parent is held
 /// and descends from the finalized checkpoint, the slot is after the
@@ -432,19 +436,21 @@ fn passes_consensus(
 /// slot's, and the proposer's signature verifies against the parent's state
 /// advanced to the slot. Everything from the decode on runs on the blocking
 /// pool under the publish gate ([`check_gloas_block`]).
+#[allow(clippy::too_many_arguments)]
 async fn post_gloas_block(
     store: &Store,
     p2p: &RpcToP2PRef,
     published: &PublishedProposals,
     admission: &RpcAdmission,
     encoding: BodyEncoding,
+    fork: ForkName,
     body: AdmittedBody,
     validation: BroadcastValidation,
 ) -> Response {
     let checking = store.clone();
     let checked = admission
         .publish_jobs
-        .run_blocking(move || check_gloas_block(&checking, encoding, body, validation))
+        .run_blocking(move || check_gloas_block(&checking, encoding, fork, body, validation))
         .await;
     let block = match checked {
         Ok(Ok(block)) => block,
@@ -465,31 +471,56 @@ async fn post_gloas_block(
     broadcast(store, p2p, claim, block, Vec::new(), validation).await
 }
 
-/// A gloas block's checks, on the blocking pool: the body decodes, the slot
-/// is a gloas one after the finalized slot and not in the future, the parent
-/// is held (and is the finalized block if it is at or below the finalized
-/// slot), the block is after the parent, its proposer is the slot's and
-/// signed it, gossip's rules on the body's counts, the bid's blob count, the
-/// finalized ancestry, the bid's parent and the parent payload it builds on
-/// hold (`gossip::block::publication_checks`), and `validation` passes.
+/// A gloas or heze block's checks, on the blocking pool: the body decodes as
+/// `fork`'s container (the request's `Eth-Consensus-Version`, which must be
+/// the fork of the block's slot), the slot is a gloas or heze one after the
+/// finalized slot and not in the future, the parent is held (and is the
+/// finalized block if it is at or below the finalized slot), the block is
+/// after the parent, its proposer is the slot's and signed it, gossip's rules
+/// on the body's counts, the bid's blob count, the finalized ancestry, the
+/// bid's parent and the parent payload it builds on hold
+/// (`gossip::block::publication_checks`), and `validation` passes.
 fn check_gloas_block(
     store: &Store,
     encoding: BodyEncoding,
+    fork: ForkName,
     body: AdmittedBody,
     validation: BroadcastValidation,
 ) -> Result<containers::SignedBeaconBlock, ApiError> {
-    let signed = encoding
-        .decode::<containers::gloas::SignedBeaconBlock>(&body)
-        .ok_or(ApiError::BadRequest(
-            "the body is not a gloas SignedBeaconBlock",
-        ))?;
+    let block = match fork {
+        ForkName::Heze => encoding
+            .decode::<containers::heze::SignedBeaconBlock>(&body)
+            .map(containers::SignedBeaconBlock::Heze),
+        ForkName::Gloas => encoding
+            .decode::<containers::gloas::SignedBeaconBlock>(&body)
+            .map(containers::SignedBeaconBlock::Gloas),
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Lean => {
+            return Err(ApiError::BadRequest(
+                "Eth-Consensus-Version must be gloas or heze",
+            ));
+        }
+    }
+    .ok_or(ApiError::BadRequest(
+        "the body is not the fork's SignedBeaconBlock",
+    ))?;
     drop(body);
-    let block = containers::SignedBeaconBlock::Gloas(signed);
     let config = store.config();
+    if config.fork_at_epoch(compute_epoch_at_slot(block.slot())) != fork {
+        return Err(ApiError::BadRequest(
+            "the block's slot is not in Eth-Consensus-Version's fork",
+        ));
+    }
     require_gloas_slot(
         &config,
         block.slot(),
-        "blocks are accepted for gloas slots only",
+        "blocks are accepted for gloas and heze slots only",
     )?;
     refuse_future_slot(&config, block.slot())?;
     refuse_finalized_slot(store, block.slot())?;
@@ -561,14 +592,17 @@ pub(crate) fn publication_refusal(what: &str, outcome: &Outcome) -> ApiError {
     }
 }
 
-/// Refuses a slot the schedule does not place at gloas.
+/// Refuses a slot the schedule does not place at gloas or heze, the forks
+/// whose blocks commit to a bid and whose payload travels in an envelope.
+/// The endpoints behind this serve both: each handles the slot's own fork's
+/// containers.
 pub(crate) fn require_gloas_slot(
     config: &Config,
     slot: Slot,
     message: &'static str,
 ) -> Result<(), ApiError> {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas => Ok(()),
+        ForkName::Gloas | ForkName::Heze => Ok(()),
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
@@ -643,6 +677,7 @@ pub(super) fn require_fulu_slot(
         | ForkName::Deneb
         | ForkName::Electra
         | ForkName::Gloas
+        | ForkName::Heze
         | ForkName::Lean => Err(ApiError::BadRequest(message)),
     }
 }
@@ -2248,10 +2283,10 @@ mod tests {
         let mut voting = valid.message.clone();
         voting.body.eth1_data = ethlambda_types::beacon::containers::Eth1Data {
             deposit_root: H256::repeat_byte(0x99),
-            deposit_count: advanced.eth1_data().deposit_count,
+            deposit_count: advanced.eth1_data().unwrap().deposit_count,
             block_hash: H256::repeat_byte(0x98),
         };
-        assert_ne!(&voting.body.eth1_data, advanced.eth1_data());
+        assert_ne!(&voting.body.eth1_data, advanced.eth1_data().unwrap());
         let post_state_of = |message: &BeaconBlock| {
             let mut post = advanced.clone();
             let scratch = ethlambda_state_transition::beacon::stf::OwnedBlockCaches::default();
@@ -2460,7 +2495,7 @@ mod tests {
         store.insert_signed_block(parent_root, parent).unwrap();
         let mut envelope = crate::test_utils::gloas_envelope(parent_root, parent_slot);
         envelope.message.payload.block_hash = H256::repeat_byte(PARENT_BLOCK_HASH);
-        store.insert_verified_payload(parent_slot, &envelope);
+        store.insert_verified_payload(parent_slot, &envelope.into());
     }
 
     /// A gloas store with the produced block's parent finalized, the block's
@@ -2546,8 +2581,9 @@ mod tests {
                 Box::new(move |block| {
                     let commitments = max_blobs as usize + 1;
                     let commitment = ethlambda_types::beacon::primitives::KzgCommitment([5; 48]);
-                    bid(block).blob_kzg_commitments =
-                        vec![commitment; commitments].try_into().unwrap();
+                    bid(block).blob_kzg_commitments = vec![commitment; commitments]
+                        .try_into()
+                        .expect("within the commitment list's limit");
                 }),
             ),
             (
@@ -2615,7 +2651,7 @@ mod tests {
             attestation_2: indexed(),
         }]
         .try_into()
-        .unwrap();
+        .expect("one slashing is within the limit");
         let signed = containers::gloas::SignedBeaconBlock {
             signature: sign_block(&state, &block),
             message: block,
@@ -2637,62 +2673,6 @@ mod tests {
         let (status, json) = gloas_poster(store, &network)(&signed, "gossip").await;
         assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(network.blocks.lock().unwrap().len(), 1);
-    }
-
-    /// A block subject to EIP-8560 is built without the pool's attester
-    /// slashings, which stay pooled; a block before `ATTESTER_SLASHINGS_DISABLED_EPOCH`, or
-    /// one built with enforcement off, packs them. The other operations are
-    /// offered either way. Both proposal paths (`produceBlockV3`'s fulu one
-    /// and `produceBlockV4`'s gloas one) take their candidates from here.
-    #[test]
-    fn eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block() {
-        use ethlambda_types::beacon::containers::{electra, shared};
-        use ethlambda_types::beacon::operation::BeaconOperation;
-
-        let config = Config::mainnet()
-            .with_fork_epoch(ForkName::Fulu, 0)
-            .with_fork_epoch(ForkName::Gloas, 2)
-            .with_attester_slashings_disabled_epoch(2);
-        let state = with_signing_validators_at(ForkName::Fulu, 8);
-        let (mut store, _root) = beacon_store_with_config(state, config);
-        let indexed = || electra::IndexedAttestation {
-            attesting_indices: vec![3u64].try_into().unwrap(),
-            data: Default::default(),
-            signature: Default::default(),
-        };
-        let slashing = electra::AttesterSlashing {
-            attestation_1: indexed(),
-            attestation_2: indexed(),
-        };
-        let exit = shared::SignedVoluntaryExit::default();
-        assert!(
-            store
-                .operation_pool()
-                .insert(BeaconOperation::AttesterSlashing(slashing.clone()))
-        );
-        assert!(
-            store
-                .operation_pool()
-                .insert(BeaconOperation::VoluntaryExit(exit.clone()))
-        );
-        let gloas_slot = 2 * preset::slots_per_epoch();
-
-        let at_gloas = operation_candidates(&store, gloas_slot);
-        assert!(at_gloas.attester_slashings.is_empty());
-        assert_eq!(at_gloas.voluntary_exits, vec![exit.clone()]);
-        assert_eq!(
-            store.operation_pool().attester_slashings(),
-            vec![slashing.clone()],
-            "still pooled"
-        );
-
-        let before_gloas = operation_candidates(&store, gloas_slot - 1);
-        assert_eq!(before_gloas.attester_slashings, vec![slashing.clone()]);
-
-        store.set_enforce_eip_8560(false);
-        let off = operation_candidates(&store, gloas_slot);
-        assert_eq!(off.attester_slashings, vec![slashing]);
-        assert_eq!(off.voluntary_exits, vec![exit]);
     }
 
     /// A gloas block whose bid builds on its parent's payload is held back
@@ -2822,6 +2802,68 @@ mod tests {
             *network.blocks.lock().unwrap(),
             vec![containers::SignedBeaconBlock::Gloas(other)]
         );
+    }
+
+    /// A block subject to EIP-8560, gloas's or heze's, is built without the
+    /// pool's attester slashings, which stay pooled; a block before
+    /// `GLOAS_FORK_EPOCH`, or one built with enforcement off, packs them. The
+    /// other operations are offered either way. Both proposal paths
+    /// (`produceBlockV3`'s fulu one and `produceBlockV4`'s gloas and heze one)
+    /// take their candidates from here.
+    #[test]
+    fn eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_or_heze_block() {
+        use ethlambda_types::beacon::containers::{electra, shared};
+        use ethlambda_types::beacon::operation::BeaconOperation;
+
+        let config = Config::mainnet()
+            .with_fork_epoch(ForkName::Fulu, 0)
+            .with_fork_epoch(ForkName::Gloas, 2)
+            .with_fork_epoch(ForkName::Heze, 3)
+            .with_attester_slashings_disabled_epoch(2);
+        let state = with_signing_validators_at(ForkName::Fulu, 8);
+        let (mut store, _root) = beacon_store_with_config(state, config);
+        let indexed = || electra::IndexedAttestation {
+            attesting_indices: vec![3u64].try_into().unwrap(),
+            data: Default::default(),
+            signature: Default::default(),
+        };
+        let slashing = electra::AttesterSlashing {
+            attestation_1: indexed(),
+            attestation_2: indexed(),
+        };
+        let exit = shared::SignedVoluntaryExit::default();
+        assert!(
+            store
+                .operation_pool()
+                .insert(BeaconOperation::AttesterSlashing(slashing.clone()))
+        );
+        assert!(
+            store
+                .operation_pool()
+                .insert(BeaconOperation::VoluntaryExit(exit.clone()))
+        );
+        let gloas_slot = 2 * preset::slots_per_epoch();
+
+        let at_gloas = operation_candidates(&store, gloas_slot);
+        assert!(at_gloas.attester_slashings.is_empty());
+        assert_eq!(at_gloas.voluntary_exits, vec![exit.clone()]);
+        assert_eq!(
+            store.operation_pool().attester_slashings(),
+            vec![slashing.clone()],
+            "still pooled"
+        );
+
+        let at_heze = operation_candidates(&store, 3 * preset::slots_per_epoch());
+        assert!(at_heze.attester_slashings.is_empty());
+        assert_eq!(at_heze.voluntary_exits, vec![exit.clone()]);
+
+        let before_gloas = operation_candidates(&store, gloas_slot - 1);
+        assert_eq!(before_gloas.attester_slashings, vec![slashing.clone()]);
+
+        store.set_enforce_eip_8560(false);
+        let off = operation_candidates(&store, gloas_slot);
+        assert_eq!(off.attester_slashings, vec![slashing]);
+        assert_eq!(off.voluntary_exits, vec![exit]);
     }
 
     /// A block the network actor did not take never went out, so it leaves

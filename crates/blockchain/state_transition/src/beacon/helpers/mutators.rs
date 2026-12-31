@@ -162,8 +162,10 @@ fn initiate_validator_exit_for_fork(
         // unchanged, the same way pyspec's own unmodified
         // `initiate_validator_exit` does on a gloas state: the churn it
         // draws through `compute_exit_epoch_and_update_churn` is already
-        // gloas's own by the time it gets here.
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => {
+        // gloas's own by the time it gets here. Nor does heze redefine it: an
+        // exit keeps the validator's post-quantum registration
+        // (consensus-specs #6050).
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => {
             crate::beacon::helpers::electra::initiate_validator_exit(
                 state,
                 index,
@@ -261,8 +263,8 @@ pub fn slash_validator(
     )?;
 
     // [New in Gloas:EIP7732] Remove pending builder payments for blocks
-    // proposed by the slashed validator.
-    if let BeaconState::Gloas(inner) = state {
+    // proposed by the slashed validator. A gloas-family rule: heze keeps it.
+    if let Some(inner) = state.gloas_family_mut() {
         for index in 0..inner.builder_pending_payments.len() {
             if inner.builder_pending_payments[index].proposer_index == slashed_index {
                 inner.builder_pending_payments[index] = Default::default();

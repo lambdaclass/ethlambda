@@ -235,9 +235,9 @@ pub enum IgnoreReason {
     BidLimitReached,
     /// The head state's sync committees cannot answer for the message's period.
     SyncCommitteeUnavailable,
-    /// An attester slashing on its own (gossip or the Beacon API) while
-    /// EIP-8560 applies at the wall clock's epoch: ignored before any other
-    /// rule of the topic, never applied to fork choice, never relayed.
+    /// An attester slashing on its own (gossip or the Beacon API) once the
+    /// clock has reached `ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560): ignored before any
+    /// other rule of the topic, never applied to fork choice, never relayed.
     AttesterSlashingsDisabled,
 }
 
@@ -659,14 +659,15 @@ pub(crate) fn is_current_or_previous_epoch(config: &Config, epoch: Epoch, now_ms
             .is_some_and(|next| is_within_epoch(config, next, now_ms))
 }
 
-/// Whether `slot` falls in gloas.
+/// Whether `slot` falls in gloas or a later fork, which keep gloas's
+/// attestation rules.
 ///
 /// A gloas subnet attestation is the same `SingleAttestation` as electra's, so
 /// the message's shape cannot say which rules apply; its slot's fork does.
 /// (A gloas aggregate has its own container, which says so itself.)
 pub(crate) fn is_gloas_slot(config: &Config, slot: Slot) -> bool {
     match config.fork_at_epoch(compute_epoch_at_slot(slot)) {
-        ForkName::Gloas => true,
+        ForkName::Gloas | ForkName::Heze => true,
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix

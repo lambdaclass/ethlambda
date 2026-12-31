@@ -51,7 +51,8 @@ pub(crate) fn routes() -> Router<Store> {
 
 /// A block's attestations in its own fork's shape: phase0's through deneb,
 /// electra's (committee bits) in electra and fulu, gloas's progressive list
-/// of the same container. Serialized straight from the block.
+/// of the same container in gloas and heze. Serialized straight from the
+/// block.
 struct BlockAttestations<'a>(&'a SignedBeaconBlock);
 
 impl Serialize for BlockAttestations<'_> {
@@ -76,6 +77,9 @@ impl Serialize for BlockAttestations<'_> {
                 seq::serialize(&block.message.body.attestations, serializer)
             }
             SignedBeaconBlock::Gloas(block) => {
+                seq::serialize(&block.message.body.attestations, serializer)
+            }
+            SignedBeaconBlock::Heze(block) => {
                 seq::serialize(&block.message.body.attestations, serializer)
             }
             SignedBeaconBlock::Lean(_) => Err(S::Error::custom("a lean block in a beacon store")),

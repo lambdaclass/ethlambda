@@ -147,7 +147,10 @@ fn arrival_topic(selector: u8, flags: u8, fork: ForkName) -> (ForkName, Cow<'sta
 /// last selector.
 fn gloas_and_altair_topics(kind: &str, payload: &[u8]) -> bool {
     match kind {
-        topics::EXECUTION_PAYLOAD => decode::decode_execution_payload_envelope(payload).is_ok(),
+        // Gloas's envelope: the topic this picks is under a gloas digest.
+        topics::EXECUTION_PAYLOAD => {
+            decode::decode_execution_payload_envelope(ForkName::Gloas, payload).is_ok()
+        }
         topics::EXECUTION_PAYLOAD_BID => decode::decode_execution_payload_bid(payload).is_ok(),
         topics::PROPOSER_PREFERENCES => decode::decode_proposer_preferences(payload).is_ok(),
         topics::PAYLOAD_ATTESTATION_MESSAGE => {

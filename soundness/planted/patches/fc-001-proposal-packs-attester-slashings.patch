@@ -1,6 +1,6 @@
 # Planted bug: block production offers the pooled attester slashings to a gloas block
 # Invariant: FC-001
-# Expect: beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block
+# Expect: beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_or_heze_block
 diff --git a/crates/net/rpc/src/beacon/proposal.rs b/crates/net/rpc/src/beacon/proposal.rs
 index da2bac070..686244926 100644
 --- a/crates/net/rpc/src/beacon/proposal.rs

@@ -442,18 +442,16 @@ from the Beacon API, and no other way.
   often. The head record and the equivalence above give the same verdict
   without a replay.
 
-## Known execution payloads are gossip-accepted or self-published envelopes only
+## A pre-gloas parent's own payload counts for a bid
 
-- **The specification:** `seen.execution_payloads` holds a payload for every
-  envelope accepted from gossip.
-- **ethlambda:** the known payloads are the market's, a 256-entry LRU filled by
-  envelopes that passed gossip validation and by envelopes this node publishes
-  (gossip never echoes a node's own messages). They are not persisted, and an
-  envelope that was queued and verified later, or fetched by request and
-  response, does not count. After a restart bids on a pre-restart payload are
-  IGNORE until new envelopes arrive.
-- **Exception:** a pre-gloas parent's own payload counts as known, with its
-  execution payload header's gas limit, see the fork boundary entry below.
+- **The specification:** a bid's parent payload is looked up among the verified
+  ones, `store.payloads` (consensus-specs #6103, v1.7.4; before it, among those
+  seen on gossip). A pre-gloas block has no envelope, so its payload is not
+  there.
+- **ethlambda:** the same lookup (`Store::verified_payload_gas_limit`), however
+  the envelope arrived, and across restarts for unfinalized blocks. A pre-gloas
+  parent's own payload counts too, with its execution payload header's gas
+  limit, see the fork boundary entry below.
 
 ## Proposer preferences are judged off cached states only
 
@@ -656,7 +654,7 @@ processing here even where the specification never reaches the failing check.
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
 fulu's and gloas's fork choice, gossip and validator rules in the pinned
-consensus-specs release (v1.7.3, #6043 and #6072). ethlambda enforces it by default. It departs from the
+consensus-specs release (v1.7.5; the rule is from v1.7.3, #6043 and #6072). ethlambda enforces it by default. It departs from the
 specification in the order of one check, in having no Izar bound yet, and in
 the opt-out the EIP asks for.
 
@@ -1101,13 +1099,12 @@ message's slot and the signing domain from the config's fork schedule.
 - **Specification:** `p2p-interface.md`'s `get_sync_subcommittee_pubkeys` and
   `validator.md`'s `compute_subnets_for_sync_committee` pick the committee by
   the message's `slot + 1` (consensus-specs #5838, v1.7.0-beta.5; `state.slot +
-  1` before it), as ethlambda always has, but `get_domain(state, ..)` takes the
-  fork version from `state.fork`.
+  1` before it), and the fork version by the message's slot (#6110, v1.7.5;
+  `state.fork` before it), both as ethlambda always has.
 - **ethlambda:** the domain comes from `Config`'s schedule at the message's
   epoch (`helpers::sync_committee`), and the validator client signs with the
-  same domain. When the head is in the message's fork the answer is the
-  specification's. When it lags across a fork boundary, the specification
-  would reject honest messages and this does not.
+  same domain, so a head that lags across a fork boundary rejects no honest
+  message.
 - **Unanswerable cases are IGNORE:** a head state that is not cached is
   `IGNORE` (`state_unavailable`), like every other topic, and a period the head
   state's two committees cannot cover is `IGNORE sync_committee_unavailable`,
@@ -1137,9 +1134,10 @@ whose first slots are empty (`WallClock` in `gossip::operations`).
   invalid messages grows with their square.
 
 `payload_attestation_message` takes its domain from the schedule at the vote's
-slot too, and it and the sync committee topics look for the committee before
-the validator, so a head that cannot answer for the slot is an IGNORE whether
-or not it knows the validator.
+slot too. It is judged on the voted block's own state, as the specification has
+it since consensus-specs #6108. It and the sync committee topics look for the
+committee before the validator, so a state that cannot answer for the slot is an
+IGNORE whether or not it knows the validator.
 
 ## Sync committee subnets are joined on request, immediately
 
@@ -1302,6 +1300,34 @@ signature, whichever way the node answered. Three departures:
 - **Until:** Lighthouse's `ValidatorAttestationDataQuery` makes
   `committee_index` optional. The gloas query can then omit it again, as the
   Beacon API asks.
+
+## The gossip event streams are tagged `gloas` at a heze slot
+
+- **Beacon API:** the `execution_payload_bid`, `payload_attestation_message`
+  and `proposer_preferences` events are `{version, data}`, with the fork of the
+  message's slot.
+- **ethlambda:** all three are tagged `gloas` at every slot, a heze one too
+  (`Versioned::gloas` in `crates/blockchain/src/events.rs`). The `data` is
+  right either way: heze keeps the three containers unchanged.
+- **Why:** the event bus is handed the message alone, with no fork schedule
+  to place its slot in. The request and response paths, which have the store,
+  tag these containers with the slot's fork (`envelope_era_fork`).
+- **Until:** the event bus is given the schedule, or the p2p and API sides
+  pass the fork with the event.
+
+## A heze payload goes through the Amsterdam Engine API methods
+
+- **Specification:** heze pairs with the Bogotá execution fork, whose Engine
+  API methods execution-apis has not settled.
+- **ethlambda:** a heze payload is built with `engine_forkchoiceUpdatedV4` and
+  `engine_getPayloadV6` and judged with `engine_newPayloadV5`, the methods
+  gloas uses. What heze adds travels inside them: request types `0x05` and
+  `0x06` (EIP-8483) in the `executionRequests` list.
+- **Why:** the payload is gloas's own container and the requests are an opaque
+  typed list to these methods, so nothing in their shape has to change for
+  heze. It is what the other clients' heze branches speak too.
+- **Until:** execution-apis names Bogotá's methods. If they differ, the three
+  calls take the new versions for a heze slot.
 
 ## `/eth/v1/beacon/blobs` with too few columns is a `404`
 

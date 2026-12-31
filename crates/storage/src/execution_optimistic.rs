@@ -392,40 +392,17 @@ impl Store {
             | SignedBeaconBlock::Deneb(_)
             | SignedBeaconBlock::Electra(_)
             | SignedBeaconBlock::Fulu(_) => Some(BlockPayloadLink::PreGloas),
-            SignedBeaconBlock::Gloas(block) => {
-                let parent_status = match self.get_signed_block(&block.message.parent_root).ok()? {
-                    None => None,
-                    Some(SignedBeaconBlock::Gloas(parent)) => {
-                        let wanted = block
-                            .message
-                            .body
-                            .signed_execution_payload_bid
-                            .message
-                            .parent_block_hash;
-                        let held = parent
-                            .message
-                            .body
-                            .signed_execution_payload_bid
-                            .message
-                            .block_hash;
-                        Some(if wanted == held {
-                            PayloadStatus::Full
-                        } else {
-                            PayloadStatus::Empty
-                        })
-                    }
-                    Some(
-                        SignedBeaconBlock::Phase0(_)
-                        | SignedBeaconBlock::Altair(_)
-                        | SignedBeaconBlock::Bellatrix(_)
-                        | SignedBeaconBlock::Capella(_)
-                        | SignedBeaconBlock::Deneb(_)
-                        | SignedBeaconBlock::Electra(_)
-                        | SignedBeaconBlock::Fulu(_),
-                    ) => Some(PayloadStatus::Full),
-                    // A lean block is never in a beacon store.
-                    Some(SignedBeaconBlock::Lean(_)) => None,
-                };
+            // Heze keeps gloas's bid, so its link is derived the same way.
+            block @ (SignedBeaconBlock::Gloas(_) | SignedBeaconBlock::Heze(_)) => {
+                let wanted = block.execution_payload_bid()?.parent_block_hash;
+                // `None` when the parent is not stored, which is the anchor.
+                let parent = self.get_signed_block(&block.parent_root()).ok()?;
+                let parent_status = parent.map(|parent| match parent.execution_payload_bid() {
+                    Some(held) if wanted == held.block_hash => PayloadStatus::Full,
+                    Some(_) => PayloadStatus::Empty,
+                    // A parent from before gloas carries its payload.
+                    None => PayloadStatus::Full,
+                });
                 Some(BlockPayloadLink::Gloas { parent_status })
             }
             // A lean block is never in a beacon store.
@@ -648,10 +625,10 @@ impl Store {
     /// The block whose payload `root`'s payload builds on, read from stored
     /// blocks alone so it works below finality: the parent block for a
     /// pre-gloas block (from its index summary, no block decode), and for a
-    /// gloas block the nearest ancestor whose payload hash its bid names.
-    /// `None` when there is none to find: a zero parent hash, a block this
-    /// store does not hold, or a pre-gloas ancestor that is not the one named
-    /// (a pre-gloas payload is its own block's, so nothing older can be).
+    /// gloas or heze block the nearest ancestor whose payload hash its bid
+    /// names. `None` when there is none to find: a zero parent hash, a block
+    /// this store does not hold, or a pre-gloas ancestor that is not the one
+    /// named (a pre-gloas payload is its own block's, so nothing older can be).
     fn durable_el_parent(&self, root: H256) -> Result<Option<H256>, Error> {
         let Some(summary) = self.api_block_summary(&root)? else {
             return Ok(None);
@@ -659,45 +636,31 @@ impl Store {
         if summary.fork < ForkName::Gloas {
             return Ok(Some(summary.parent_root));
         }
-        let Some(SignedBeaconBlock::Gloas(block)) = self.get_signed_block(&root)? else {
+        let Some(block) = self.get_signed_block(&root)? else {
             return Ok(None);
         };
-        let wanted = block
-            .message
-            .body
-            .signed_execution_payload_bid
-            .message
-            .parent_block_hash;
+        // A gloas or heze block names the payload it builds on in its bid.
+        let Some(bid) = block.execution_payload_bid() else {
+            return Ok(None);
+        };
+        let wanted = bid.parent_block_hash;
         if wanted.is_zero() {
             return Ok(None);
         }
-        let mut cursor = block.message.parent_root;
+        let mut cursor = block.parent_root();
         for _ in 0..MAX_DURABLE_PROMOTION_HOPS {
             let Some(ancestor) = self.get_signed_block(&cursor)? else {
                 return Ok(None);
             };
-            // Past a pre-gloas block there is no bid to go further back by.
-            let (hash, is_gloas) = match &ancestor {
-                SignedBeaconBlock::Gloas(gloas) => {
-                    let bid = &gloas.message.body.signed_execution_payload_bid.message;
-                    (Some(bid.block_hash), true)
-                }
-                SignedBeaconBlock::Phase0(_)
-                | SignedBeaconBlock::Altair(_)
-                | SignedBeaconBlock::Bellatrix(_)
-                | SignedBeaconBlock::Capella(_)
-                | SignedBeaconBlock::Deneb(_)
-                | SignedBeaconBlock::Electra(_)
-                | SignedBeaconBlock::Fulu(_) => {
-                    (ancestor.execution_block_hash_if_execution_block(), false)
-                }
-                // A lean block is never in a beacon store.
-                SignedBeaconBlock::Lean(_) => return Ok(None),
+            let bid = ancestor.execution_payload_bid();
+            let hash = match bid {
+                Some(bid) => Some(bid.block_hash),
+                None => ancestor.execution_block_hash_if_execution_block(),
             };
             if hash == Some(wanted) {
                 return Ok(Some(cursor));
             }
-            if !is_gloas {
+            if bid.is_none() {
                 return Ok(None);
             }
             cursor = ancestor.parent_root();

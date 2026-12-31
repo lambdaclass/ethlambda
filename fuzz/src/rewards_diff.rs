@@ -509,7 +509,7 @@ fn block_rewards(input: &mut Input, fork: ForkName) -> Outcome {
         state = advance_to_slot(&parent, slot, &config).expect("empty slots process");
         proposer = get_beacon_proposer_index(&state).expect("sound validators to propose");
     }
-    let on_full_parent = fork == ForkName::Gloas && input.bool();
+    let on_full_parent = fork.has_payload_envelopes() && input.bool();
     let operations = fuzzed_operations(input, &state, on_full_parent);
 
     let (block, post_state) = reference::block_on(&state, &operations, &config)
@@ -630,6 +630,7 @@ fn parent_state(input: &mut Input, fork: ForkName, slot: Slot, config: &Config) 
         match &mut state {
             BeaconState::Fulu(inner) => inner.proposer_lookahead = lookahead,
             BeaconState::Gloas(inner) => inner.proposer_lookahead = lookahead,
+            BeaconState::Heze(inner) => inner.proposer_lookahead = lookahead,
             _ => unreachable!("a lookahead from fulu on"),
         }
     }
@@ -659,7 +660,7 @@ fn fuzzed_operations(input: &mut Input, state: &BeaconState, on_full_parent: boo
             let end = start + 1 + input.below((committee.len() - start) as u64) as usize;
             let mut vote = Vote::new(slot, start..end, 0);
             vote.wrong_target = input.chance(25);
-            vote.payload_present = fork == ForkName::Gloas
+            vote.payload_present = fork.has_payload_envelopes()
                 && !reference::is_for_its_own_slot(state, slot)
                 && input.bool();
             vote.earns = reference::earned_flags(state, &vote, on_full_parent);

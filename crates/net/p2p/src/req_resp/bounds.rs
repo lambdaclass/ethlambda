@@ -18,7 +18,7 @@ use std::ops::RangeInclusive;
 
 use ethlambda_types::beacon::config::Config;
 use ethlambda_types::beacon::containers::{
-    altair, bellatrix, capella, deneb, electra, gloas, phase0, shared,
+    altair, bellatrix, capella, deneb, electra, gloas, heze, phase0, shared,
 };
 use ethlambda_types::beacon::fork::ForkName;
 use ethlambda_types::beacon::preset;
@@ -165,6 +165,7 @@ pub(crate) fn block(fork: ForkName) -> Option<SizeBounds> {
         ForkName::Deneb => deneb::BeaconBlockBody::empty().encoded_len(),
         ForkName::Electra | ForkName::Fulu => electra::BeaconBlockBody::empty().encoded_len(),
         ForkName::Gloas => gloas::BeaconBlockBody::empty().encoded_len(),
+        ForkName::Heze => heze::BeaconBlockBody::empty().encoded_len(),
         ForkName::Lean => return None,
     };
     let smallest = SIGNED_BLOCK_AROUND_BODY + empty_body;
@@ -206,18 +207,21 @@ pub(crate) fn gloas_data_column_sidecar(config: &Config) -> SizeBounds {
         ..=size_bounds::max_data_column_sidecar_size(config)
 }
 
-/// The bounds of a `SignedExecutionPayloadEnvelope`: the offset to `message`
-/// and the signature, then the offsets to `payload` and `execution_requests`,
-/// `builder_index`, `beacon_block_root` and `parent_beacon_block_root`, with
-/// every list of the payload and the requests empty. A transaction has no
-/// limit but `MAX_PAYLOAD_SIZE`.
-pub(crate) fn execution_payload_envelope() -> SizeBounds {
+/// The bounds of `fork`'s `SignedExecutionPayloadEnvelope`: the offset to
+/// `message` and the signature, then the offsets to `payload` and
+/// `execution_requests`, `builder_index`, `beacon_block_root` and
+/// `parent_beacon_block_root`, with every list of the payload and the requests
+/// empty. Its transactions have no limit but `MAX_PAYLOAD_SIZE`. Heze carries
+/// gloas's payload, and requests with two more lists (EIP-8483), so its empty
+/// envelope is longer; the caller has checked `fork` carries envelopes.
+pub(crate) fn execution_payload_envelope(fork: ForkName) -> SizeBounds {
     let message = 2 * OFFSET + UINT64 + 2 * ROOT;
-    let empty = OFFSET
-        + BLS_SIGNATURE_SIZE
-        + message
-        + EMPTY_GLOAS_PAYLOAD
-        + gloas::ExecutionRequests::default().encoded_len();
+    let empty_requests = if fork.has_pq_registrations() {
+        heze::ExecutionRequests::default().encoded_len()
+    } else {
+        gloas::ExecutionRequests::default().encoded_len()
+    };
+    let empty = OFFSET + BLS_SIGNATURE_SIZE + message + EMPTY_GLOAS_PAYLOAD + empty_requests;
     empty..=MAX_PAYLOAD_SIZE
 }
 
@@ -299,6 +303,7 @@ pub(crate) mod test_support {
             }
             ForkName::Fulu => signed_block!(Fulu, electra, slot, electra::BeaconBlockBody::empty()),
             ForkName::Gloas => signed_block!(Gloas, gloas, slot, gloas::BeaconBlockBody::empty()),
+            ForkName::Heze => signed_block!(Heze, heze, slot, heze::BeaconBlockBody::empty()),
             ForkName::Lean => panic!("lean is no beacon fork"),
         }
     }
@@ -377,7 +382,7 @@ mod tests {
         REQUEST_SIZES, SINGLE_CHUNK_RESPONSE_SIZES, largest_block, smallest_block,
     };
     use super::*;
-    use crate::beacon::encoding::test_support::envelope;
+    use crate::beacon::encoding::test_support::{envelope, heze_envelope};
     use crate::beacon::messages::{
         DataColumnsByRangeRequest, DataColumnsByRootIdentifiers, ExecutionPayloadEnvelopeRoots,
     };
@@ -547,7 +552,11 @@ mod tests {
     #[test]
     fn the_envelope_bound_starts_at_the_envelope_with_every_list_empty() {
         let empty = envelope(Root::ZERO, 0, Root::ZERO).to_ssz().len();
-        assert_eq!(execution_payload_envelope(), empty..=MAX_PAYLOAD_SIZE);
+        let bounds = execution_payload_envelope(ForkName::Gloas);
+        assert_eq!(bounds, empty..=MAX_PAYLOAD_SIZE);
+        let empty = heze_envelope(Root::ZERO, 0, Root::ZERO).to_ssz().len();
+        let bounds = execution_payload_envelope(ForkName::Heze);
+        assert_eq!(bounds, empty..=MAX_PAYLOAD_SIZE);
     }
 
     #[test]

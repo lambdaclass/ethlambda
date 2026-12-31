@@ -644,7 +644,8 @@ impl Store {
                 | SignedBeaconBlock::Deneb(_)
                 | SignedBeaconBlock::Electra(_)
                 | SignedBeaconBlock::Fulu(_)
-                | SignedBeaconBlock::Gloas(_)),
+                | SignedBeaconBlock::Gloas(_)
+                | SignedBeaconBlock::Heze(_)),
             ) => Ok(Some(BlockSummary::of(&block))),
         }
     }

@@ -929,7 +929,9 @@ pub(crate) mod tests {
     use ethlambda_state_transition::beacon::helpers::test_state;
     use ethlambda_state_transition::beacon::kzg;
     use ethlambda_types::attestation::{SignedAggregatedAttestation, SignedAttestation};
-    use ethlambda_types::beacon::containers::{SignedAggregateAndProof, SignedBeaconBlock, gloas};
+    use ethlambda_types::beacon::containers::{
+        SignedAggregateAndProof, SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
+    };
     use ethlambda_types::beacon::fork::ForkName;
     use ethlambda_types::beacon::preset::BYTES_PER_BLOB;
     use ethlambda_types::beacon::primitives::{KzgCommitment, KzgProof, ValidatorIndex};
@@ -991,7 +993,7 @@ pub(crate) mod tests {
         }
         fn new_execution_payload_envelope(
             &self,
-            _: Box<gloas::SignedExecutionPayloadEnvelope>,
+            _: Box<SignedExecutionPayloadEnvelope>,
             _: BlockArrival,
         ) -> Result<(), ActorError> {
             Ok(())

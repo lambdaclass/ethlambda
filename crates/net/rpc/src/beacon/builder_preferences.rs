@@ -291,7 +291,7 @@ pub(crate) fn routes() -> Router<Store> {
 }
 
 /// `POST /eth/v1/validator/builder_preferences`, JSON or SSZ by
-/// `Content-Type`, with `Eth-Consensus-Version: gloas` required.
+/// `Content-Type`, with `Eth-Consensus-Version` gloas or heze required.
 ///
 /// Checked in order, everything before the body is read: the version (`400`),
 /// the media type (`415`), the node syncing (`503`) and a free submission
@@ -307,9 +307,10 @@ async fn post_builder_preferences(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(err) = require_gloas(&headers) {
-        return err.into_response();
-    }
+    let fork = match require_gloas(&headers) {
+        Ok(fork) => fork,
+        Err(err) => return err.into_response(),
+    };
     if let Err(err) = BodyEncoding::from_headers(&headers) {
         return err.into_response();
     }
@@ -343,7 +344,7 @@ async fn post_builder_preferences(
         return ApiError::BadRequest("no builder preferences given").into_response();
     }
 
-    let failures = forward(&entries, &egress).await;
+    let failures = forward(fork, &entries, &egress).await;
     debug!(
         entries = entries.len(),
         failed = failures.len(),
@@ -490,15 +491,16 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeq<'_, T> {
     }
 }
 
-/// `Eth-Consensus-Version` is required here and must name gloas, the only
-/// fork the endpoint exists in.
-fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
+/// `Eth-Consensus-Version` is required here and must name gloas or heze, the
+/// forks the endpoint exists in (heze keeps gloas's builder market). The fork
+/// it names is what the builder is told too.
+fn require_gloas(headers: &HeaderMap) -> Result<ForkName, ApiError> {
     let fork = headers
         .get("eth-consensus-version")
         .and_then(|value| value.to_str().ok())
         .and_then(ForkName::parse);
     match fork {
-        Some(ForkName::Gloas) => Ok(()),
+        Some(fork @ (ForkName::Gloas | ForkName::Heze)) => Ok(fork),
         Some(
             ForkName::Phase0
             | ForkName::Altair
@@ -510,7 +512,7 @@ fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
             | ForkName::Lean,
         )
         | None => Err(ApiError::BadRequest(
-            "Eth-Consensus-Version is required and must name gloas",
+            "Eth-Consensus-Version is required and must name gloas or heze",
         )),
     }
 }
@@ -522,6 +524,7 @@ fn require_gloas(headers: &HeaderMap) -> Result<(), ApiError> {
 /// still submitted. The whole batch is bounded by the policy's deadline, and
 /// an entry not done by then is reported as timed out.
 pub(crate) async fn forward(
+    fork: ForkName,
     entries: &[BuilderPreferencesEntry],
     egress: &BuilderEgress,
 ) -> Vec<Failure> {
@@ -548,7 +551,7 @@ pub(crate) async fn forward(
                 async move {
                     let outcome = async {
                         let client = clients.of(egress, &target.authority).await?;
-                        submit(client, target.endpoint, entry).await
+                        submit(client, target.endpoint, fork, entry).await
                     }
                     .await;
                     (index, outcome)
@@ -800,6 +803,7 @@ fn client_for(
 async fn submit(
     client: reqwest::Client,
     endpoint: Url,
+    fork: ForkName,
     entry: &BuilderPreferencesEntry,
 ) -> Result<(), Cow<'static, str>> {
     // The auth goes out as it came in: the same bytes and signature, written
@@ -813,7 +817,7 @@ async fn submit(
     let body = serde_json::to_vec(&request).map_err(|_| "could not encode the request")?;
     let response = client
         .post(endpoint)
-        .header("eth-consensus-version", ForkName::Gloas.as_str())
+        .header("eth-consensus-version", fork.as_str())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body)
         .send()
@@ -1082,7 +1086,7 @@ mod tests {
         ];
         let policy = egress(false, vec![("builder.test", vec![loopback()])]);
 
-        let failures = forward(&entries, &policy).await;
+        let failures = forward(ForkName::Gloas, &entries, &policy).await;
 
         let indices: Vec<usize> = failures.iter().map(|failure| failure.index).collect();
         assert_eq!(indices, [0, 1, 2]);
@@ -1111,7 +1115,7 @@ mod tests {
             entry("https://nowhere.test", b"x"),
             entry("https://unknown.test", b"x"),
         ];
-        let failures = forward(&entries, &policy).await;
+        let failures = forward(ForkName::Gloas, &entries, &policy).await;
         assert_eq!(failures.len(), 3);
         assert!(failures[0].message.contains("not publicly routable"));
         assert!(failures[1].message.contains("no address"));
@@ -1131,7 +1135,7 @@ mod tests {
         let literal = entry(&builder.url(), b"other");
         let policy = egress(true, vec![("builder.test", vec![loopback()])]);
 
-        let failures = forward(&[named.clone(), literal], &policy).await;
+        let failures = forward(ForkName::Gloas, &[named.clone(), literal], &policy).await;
 
         assert!(failures.is_empty(), "{failures:?}");
         let seen = builder.seen();
@@ -1208,7 +1212,7 @@ mod tests {
             entry(&good.url(), b""),
         ];
 
-        let failures = forward(&entries, &egress(true, Vec::new())).await;
+        let failures = forward(ForkName::Gloas, &entries, &egress(true, Vec::new())).await;
 
         let by_index: HashMap<usize, String> = failures
             .iter()
@@ -1249,6 +1253,7 @@ mod tests {
         let started = std::time::Instant::now();
 
         let failures = forward(
+            ForkName::Gloas,
             &[entry(&slow.url(), b"x"), entry(&good.url(), b"x")],
             &policy,
         )
@@ -1291,7 +1296,7 @@ mod tests {
             .collect();
         let started = std::time::Instant::now();
 
-        let failures = forward(&entries, &policy).await;
+        let failures = forward(ForkName::Gloas, &entries, &policy).await;
 
         let elapsed = started.elapsed();
         assert!(
@@ -1328,7 +1333,7 @@ mod tests {
             entry(&builder.named_url("fast.test"), b"x"),
         ];
 
-        let failures = forward(&entries, &policy).await;
+        let failures = forward(ForkName::Gloas, &entries, &policy).await;
 
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].index, 0);
@@ -1363,7 +1368,7 @@ mod tests {
             entries.push(entry(&builder.named_url("unknown.test"), b"x"));
         }
 
-        let failures = forward(&entries, &policy).await;
+        let failures = forward(ForkName::Gloas, &entries, &policy).await;
 
         assert_eq!(failures.len(), 5);
         assert_eq!(builder.seen().len(), 10);
@@ -1470,7 +1475,7 @@ mod tests {
             entry("http://never.test:1", b"x"),
         ];
 
-        let failures = forward(&entries, &policy).await;
+        let failures = forward(ForkName::Gloas, &entries, &policy).await;
 
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].index, 1);
@@ -1557,7 +1562,7 @@ mod tests {
             let builder =
                 FakeBuilder::start(StatusCode::BAD_REQUEST, body, Vec::new(), Duration::ZERO).await;
             let entries = [entry(&builder.url(), b"x")];
-            let failures = forward(&entries, &egress(true, Vec::new())).await;
+            let failures = forward(ForkName::Gloas, &entries, &egress(true, Vec::new())).await;
             assert_eq!(
                 failures[0].message,
                 format!("the builder answered 400: {reported}")

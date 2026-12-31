@@ -5,7 +5,7 @@
 //! The rules are the specification's `validate_payload_attestation_message_gossip`
 //! (`specs/gloas/p2p-interface.md`), split like [`super::envelope`]'s:
 //! [`cheap_checks`] reads the message, the clock, the seen cache and the
-//! config; [`stateful_checks`] reads the voted block and the head state's
+//! config; [`stateful_checks`] reads the voted block and its post-state's
 //! committee and verifies the signature.
 //!
 //! Deliberate departures from the specification:
@@ -14,11 +14,12 @@
 //!   specification rejects it, until a bad-block cache exists. An unseen block
 //!   is `IGNORE` as the specification says; nothing is queued, since the vote
 //!   is only valid within its own slot.
-//! - The head state is read from the state cache, never rebuilt. A miss is
-//!   `IGNORE`, like the other topics' uncached states.
+//! - The voted block's post-state (the committee's since consensus-specs #6108,
+//!   v1.7.4; the head's before it) is read from the state cache, never rebuilt.
+//!   A miss is `IGNORE`, like the other topics' uncached states.
 //! - The signing domain comes from the fork schedule at the vote's slot, not
-//!   from the head state, which may still be in the fork before it. The slot is
-//!   the clock's own, so the fork it names has begun.
+//!   from `state.fork`. The voted block is at the vote's slot, so the two agree
+//!   on a chain that follows the schedule.
 
 use std::num::NonZeroUsize;
 
@@ -136,18 +137,13 @@ fn stateful_checks_with(
         return Err(Outcome::Ignore(IgnoreReason::BlockNotAtSlot));
     }
 
-    // The committee is read off the head state, as the specification says.
-    // `head` is the root alone: `beacon_head` would decode the whole head block
-    // for a slot nothing here reads.
-    let Ok(head_root) = store.head() else {
-        return Err(Outcome::Ignore(IgnoreReason::Internal));
-    };
-    let Some(state) = store.cached_state(CacheKey::BlockState(head_root)) else {
+    // The committee is the voted block's own chain's, whichever branch the head
+    // is on.
+    let Some(state) = store.cached_state(CacheKey::BlockState(data.beacon_block_root)) else {
         return Err(Outcome::Ignore(IgnoreReason::StateUnavailable));
     };
-    // A slot the head's committee window cannot answer is not the sender's
-    // fault. Asked first: a head that far behind may not know the validator
-    // either.
+    // The block is at the vote's slot, so its state's window always covers it;
+    // a state that cannot answer is not the sender's fault.
     let config = store.config();
     let Ok(ptc) = get_ptc(&state, data.slot, &config) else {
         return Err(Outcome::Ignore(IgnoreReason::PtcUnavailable));
@@ -282,24 +278,28 @@ mod tests {
         );
     }
 
+    /// The head (the anchor root) has no state here: the voted block's alone
+    /// answers, so a vote on another branch than the head's is judged too.
     #[test]
-    fn a_vote_is_ignored_when_the_head_state_is_not_cached() {
-        let mut store = store(0);
+    fn a_vote_is_judged_on_the_voted_blocks_state_not_the_heads() {
+        let mut store = gloas_store();
+        let state = with_signing_validators_at(ForkName::Gloas, 8);
         store
             .insert_pending_block(BLOCK_ROOT, fulu_block(5))
             .expect("insert the block");
-        // Only the voted block has a state; the head (the anchor root) has none.
         store
-            .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
+            .insert_state(BLOCK_ROOT, state.clone())
             .expect("insert the state");
-        assert_eq!(
-            stateful_checks(&store, &message(5)),
-            Outcome::Ignore(IgnoreReason::StateUnavailable)
-        );
+        assert_ne!(store.head().expect("head root"), BLOCK_ROOT);
+        let mut message = message(5);
+        let domain = get_domain_from_schedule(&store.config(), &state, DOMAIN_PTC_ATTESTER, 0);
+        let signing_root = compute_signing_root(message.data.hash_tree_root(), domain);
+        message.signature = sign_for(0, signing_root);
+        assert_eq!(stateful_checks(&store, &message), Outcome::Accept);
     }
 
     #[test]
-    fn a_vote_outside_the_head_states_committee_window_is_ignored_with_its_own_reason() {
+    fn a_vote_outside_the_states_committee_window_is_ignored_with_its_own_reason() {
         let mut store = gloas_store();
         let slot = 10 * preset::slots_per_epoch();
         store
@@ -308,32 +308,25 @@ mod tests {
         store
             .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
             .expect("insert the voted block's state");
-        let head = store.head().expect("head root");
-        store
-            .insert_state(head, with_validators_at(ForkName::Gloas, 8))
-            .expect("insert the head state");
         assert_eq!(
             stateful_checks(&store, &message(slot)),
             Outcome::Ignore(IgnoreReason::PtcUnavailable)
         );
     }
 
-    /// A head whose committee window does not reach the vote's slot may lack
+    /// A state whose committee window does not reach the vote's slot may lack
     /// its validator too: the vote is ignored for the first, not rejected for
     /// the second.
     #[test]
     fn a_vote_no_window_answers_is_ignored_even_from_an_unknown_validator() {
         let mut store = gloas_store();
         let slot = 10 * preset::slots_per_epoch();
-        let head = store.head().expect("head root");
         store
             .insert_pending_block(BLOCK_ROOT, fulu_block(slot))
             .expect("insert the block");
-        for root in [BLOCK_ROOT, head] {
-            store
-                .insert_state(root, with_validators_at(ForkName::Gloas, 8))
-                .expect("insert the state");
-        }
+        store
+            .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
+            .expect("insert the state");
         let mut message = message(slot);
         message.validator_index = 8;
         assert_eq!(
@@ -342,11 +335,11 @@ mod tests {
         );
     }
 
-    /// A head state whose `fork` still names the version before the vote's
-    /// slot: the vote is signed under the schedule's version for its slot, and
-    /// one signed under the head's stale version is rejected.
+    /// A state whose `fork` still names the version before the vote's slot:
+    /// the vote is signed under the schedule's version for its slot, and one
+    /// signed under the stale version is rejected.
     #[test]
-    fn a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind() {
+    fn a_vote_is_judged_under_the_schedules_fork_when_the_states_is_behind() {
         let mut store = gloas_store();
         let config = store.config();
         let mut state = with_signing_validators_at(ForkName::Gloas, 8);
@@ -360,12 +353,9 @@ mod tests {
         store
             .insert_pending_block(BLOCK_ROOT, fulu_block(5))
             .expect("insert the block");
-        let head = store.head().expect("head root");
-        for root in [BLOCK_ROOT, head] {
-            store
-                .insert_state(root, state.clone())
-                .expect("insert the state");
-        }
+        store
+            .insert_state(BLOCK_ROOT, state)
+            .expect("insert the state");
         let signed_under = |version| {
             let mut message = message(5);
             let domain = compute_domain(DOMAIN_PTC_ATTESTER, version, genesis_validators_root);
@@ -385,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn a_validator_the_head_state_lacks_is_rejected() {
+    fn a_validator_the_state_lacks_is_rejected() {
         let mut store = gloas_store();
         store
             .insert_pending_block(BLOCK_ROOT, fulu_block(5))
@@ -393,10 +383,6 @@ mod tests {
         store
             .insert_state(BLOCK_ROOT, with_validators_at(ForkName::Gloas, 8))
             .expect("insert the voted block's state");
-        let head = store.head().expect("head root");
-        store
-            .insert_state(head, with_validators_at(ForkName::Gloas, 8))
-            .expect("insert the head state");
         let mut message = message(5);
         message.validator_index = 8;
         assert_eq!(

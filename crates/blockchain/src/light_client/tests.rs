@@ -14,7 +14,7 @@ use ethlambda_storage::{
 use ethlambda_types::{
     beacon::{
         config::Config,
-        containers::{altair, electra, gloas, shared, shared::BeaconBlockHeader},
+        containers::{altair, electra, gloas, heze, shared, shared::BeaconBlockHeader},
         preset::epochs_per_sync_committee_period,
     },
     checkpoint::Checkpoint,
@@ -152,6 +152,20 @@ fn unsigned_block(
             body.sync_aggregate = aggregate;
             SignedBeaconBlock::Gloas(gloas::SignedBeaconBlock {
                 message: gloas::BeaconBlock {
+                    slot,
+                    proposer_index: seed,
+                    parent_root,
+                    state_root,
+                    body,
+                },
+                signature: Default::default(),
+            })
+        }
+        ForkName::Heze => {
+            let mut body = heze::BeaconBlockBody::empty();
+            body.sync_aggregate = aggregate;
+            SignedBeaconBlock::Heze(heze::SignedBeaconBlock {
+                message: heze::BeaconBlock {
                     slot,
                     proposer_index: seed,
                     parent_root,
@@ -326,7 +340,12 @@ const OPTIMISTIC: Topic = Topic::LightClientOptimisticUpdate;
 /// encodings, whether or not anybody subscribed, and commits it.
 #[test]
 fn a_signed_head_publishes_its_parents_update() {
-    for fork in [ForkName::Altair, ForkName::Fulu, ForkName::Gloas] {
+    for fork in [
+        ForkName::Altair,
+        ForkName::Fulu,
+        ForkName::Gloas,
+        ForkName::Heze,
+    ] {
         let start = period_start(3);
         let mut chain = Chain::new(fork, start);
         assert!(

@@ -14,7 +14,6 @@ use axum::{
 };
 use ethlambda_storage::Store;
 use ethlambda_types::beacon::fork::ForkName;
-use libssz::SszEncode;
 
 use crate::{
     beacon::{
@@ -43,7 +42,7 @@ pub(crate) fn routes() -> Router<Store> {
 /// specification names no other status for them.
 ///
 /// Read and encoded on the blocking pool, and held under the medium-response
-/// gate until it has been sent (`RpcAdmission::run_medium_body`), so a `503`
+/// gate until it has been sent (`RpcAdmission::run_medium_body_with`), so a `503`
 /// when that gate is full: an envelope is a whole execution payload, megabytes
 /// of it, and its JSON twice that.
 async fn get_envelope(
@@ -57,17 +56,21 @@ async fn get_envelope(
         Err(err) => return err.into_response(),
     };
     let body = RpcAdmission::of(admission)
-        .run_medium_body(move || envelope_body(&store, &block_id, encoding))
+        .run_medium_body_with(move || envelope_body(&store, &block_id, encoding))
         .await;
     match body {
-        Ok(body) => with_consensus_version(encoded_body_response(body, encoding), ForkName::Gloas),
+        Ok((body, fork)) => with_consensus_version(encoded_body_response(body, encoding), fork),
         Err(err) => err.into_response(),
     }
 }
 
 /// The body of [`get_envelope`]'s answer. Blocking: store reads and an
-/// encoding.
-fn envelope_body(store: &Store, block_id: &str, encoding: Encoding) -> Result<Vec<u8>, ApiError> {
+/// encoding. The fork is the envelope's own, gloas or heze.
+fn envelope_body(
+    store: &Store,
+    block_id: &str,
+    encoding: Encoding,
+) -> Result<(Vec<u8>, ForkName), ApiError> {
     let not_found = ApiError::NotFound("Execution payload envelope not found");
     let read_failed = ApiError::Internal("store read failed");
     let root = match BlockId::parse(block_id).and_then(|id| id.resolve_beacon(store)) {
@@ -81,20 +84,20 @@ fn envelope_body(store: &Store, block_id: &str, encoding: Encoding) -> Result<Ve
         Ok(None) => return Err(not_found),
         Err(_) => return Err(read_failed),
     };
-    match encoding {
-        Encoding::Ssz => Ok(envelope.to_ssz()),
-        Encoding::Json => {
-            // Verified against its block's bid, so the payload's slot is the
-            // block's.
-            let slot = envelope.message.payload.slot_number;
-            to_json_bytes(&ResponseEnvelope {
-                version: ForkName::Gloas.as_str(),
-                execution_optimistic: envelope_is_optimistic(store, root),
-                finalized: is_finalized(store, root, slot)?,
-                data: envelope,
-            })
-        }
-    }
+    // Verified against its block's bid, so the payload's slot is the block's.
+    let slot = envelope.payload().slot_number;
+    // The envelope is its block's fork's container, and is reported as that.
+    let fork = envelope.fork();
+    let body = match encoding {
+        Encoding::Ssz => envelope.to_ssz(),
+        Encoding::Json => to_json_bytes(&ResponseEnvelope {
+            version: fork.as_str(),
+            execution_optimistic: envelope_is_optimistic(store, root),
+            finalized: is_finalized(store, root, slot)?,
+            data: envelope,
+        })?,
+    };
+    Ok((body, fork))
 }
 
 #[cfg(test)]
@@ -102,6 +105,7 @@ mod tests {
     use super::*;
     use crate::test_utils::{beacon_fixture, gloas_envelope, gloas_fixture};
     use axum::{body::Body, http::Request, http::StatusCode};
+    use ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope;
     use ethlambda_types::{beacon::fork_choice::PayloadStatusEnum, primitives::H256};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
@@ -133,7 +137,7 @@ mod tests {
         let (root, slot) = fixture.g1;
         fixture
             .store
-            .insert_verified_payload(slot, &gloas_envelope(root, slot));
+            .insert_verified_payload(slot, &gloas_envelope(root, slot).into());
 
         // No verdict recorded: NOT_VALIDATED, so optimistic.
         let response = get(fixture.store.clone(), &url(root), None).await;
@@ -197,7 +201,7 @@ mod tests {
     async fn a_stored_envelope_is_served_as_ssz_on_request() {
         let mut fixture = gloas_fixture();
         let (root, slot) = fixture.g1;
-        let envelope = gloas_envelope(root, slot);
+        let envelope = SignedExecutionPayloadEnvelope::from(gloas_envelope(root, slot));
         fixture.store.insert_verified_payload(slot, &envelope);
 
         let response = get(fixture.store, &url(root), Some("application/octet-stream")).await;

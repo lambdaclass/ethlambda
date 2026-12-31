@@ -1,10 +1,17 @@
 //! Gossip validation for the gloas `execution_payload` topic: a builder's
 //! `SignedExecutionPayloadEnvelope`, revealing the payload its bid committed to.
 //!
+//! A heze envelope goes through the same rules: heze modifies none. The limits
+//! of the two request lists its wider `ExecutionRequests` adds (EIP-8483) hold
+//! at decoding, as gloas's do; every rule reads the envelope through
+//! the fork-tagged
+//! [`SignedExecutionPayloadEnvelope`](crate::beacon::containers::SignedExecutionPayloadEnvelope)
+//! and its block through accessors both forks' blocks answer.
+//!
 //! The rules are the specification's `validate_execution_payload_envelope_gossip`
-//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.3, whose
-//! #5821, #5770 and #5802 hold the payload to its bid, its block's post-state
-//! and its own block hash), split the way [`super::column`]'s are:
+//! (`specs/gloas/p2p-interface.md`, as of consensus-specs v1.7.5; #5821,
+//! #5770 and #5802 hold the payload to its bid, its block's post-state and its
+//! own block hash), split the way [`super::column`]'s are:
 //! [`cheap_checks`] reads only the message, the seen cache and the store's
 //! finalized checkpoint, so the p2p actor runs it inline; [`stateful_checks`]
 //! reads the envelope's block and its post-state and verifies the signature, so
@@ -18,9 +25,10 @@
 //!   specification's "MAY be queued"), and so is a block whose post-state
 //!   exists but is not cached, since the chain actor verifies the signature
 //!   itself.
-//! - The block-independent limits (withdrawal and request counts, and no
-//!   empty transaction) run in [`cheap_checks`], so a message that no block
-//!   could make valid is never queued.
+//! - The rule that no transaction is empty runs in [`cheap_checks`], so a
+//!   message that no block could make valid is never queued. The withdrawal and
+//!   request counts have no rule since v1.7.0-beta.6: decoding enforces them
+//!   (consensus-specs #5642).
 //! - The finalized-slot `IGNORE` runs in [`cheap_checks`], ahead of the block
 //!   lookups the specification places before it. Both outcomes are `IGNORE`, so
 //!   only the metric label can differ, and an envelope too old to matter is
@@ -35,13 +43,17 @@ use super::column::judgeable_block_gloas;
 use super::{IgnoreReason, Outcome, QueueReason, RejectReason, finalized_start_slot};
 use crate::beacon::config::Config;
 use crate::beacon::containers::gloas::BuilderIndex;
-use crate::beacon::containers::{BeaconState, SignedBeaconBlock, gloas};
+use crate::beacon::containers::{
+    BeaconState, SignedBeaconBlock, SignedExecutionPayloadEnvelope, gloas,
+};
 use crate::beacon::execution_block_hash::compute_execution_block_hash;
 use crate::beacon::fork_choice::{self, PayloadStatus, Store};
 use crate::beacon::lean_boundary::lean_block_unreachable;
-use crate::beacon::primitives::{HashTreeRoot as _, Root};
+use crate::beacon::primitives::Root;
 use crate::beacon::stf::bellatrix::compute_timestamp_at_slot;
-use crate::beacon::stf::gloas::verify_execution_payload_envelope_signature;
+use crate::beacon::stf::gloas::{
+    envelope_execution_requests_list, verify_execution_payload_envelope_signature,
+};
 
 /// Gloas p2p config: a lower bound on the gas one transaction uses, which
 /// bounds how many transactions a payload of a given gas limit can carry
@@ -82,28 +94,33 @@ impl SeenEnvelopes {
 pub fn cheap_checks(
     seen: &SeenEnvelopes,
     store: &Store,
-    envelope: &gloas::SignedExecutionPayloadEnvelope,
+    envelope: &SignedExecutionPayloadEnvelope,
 ) -> Result<(), Outcome> {
-    let message = &envelope.message;
+    let payload = envelope.payload();
     // [IGNORE] The node has not seen another valid envelope for this block root
     // from this builder.
-    if seen.contains(message.beacon_block_root, message.builder_index) {
+    if seen.contains(envelope.beacon_block_root(), envelope.builder_index()) {
         return Err(Outcome::Ignore(IgnoreReason::AlreadySeen));
     }
     // [IGNORE] The envelope is from a slot greater than or equal to the latest
     // finalized slot. See the module documentation for its position.
-    if message.payload.slot_number < finalized_start_slot(store) {
+    if payload.slot_number < finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    transactions_not_empty(message).map_err(Outcome::Reject)
+    no_empty_transactions(envelope).map_err(Outcome::Reject)
 }
 
 /// [REJECT] The payload contains no empty transactions (consensus-specs
-/// #5821). Block-independent, so it runs before anything can be queued: the
-/// specification checks it after the block lookups, but an envelope invalid
-/// under every block is rejected either way.
-fn transactions_not_empty(message: &gloas::ExecutionPayloadEnvelope) -> Result<(), RejectReason> {
-    if message.payload.transactions.iter().any(|tx| tx.is_empty()) {
+/// #5821). Independent of the block, so it runs before anything can be queued.
+/// The withdrawal and request counts are limits of their lists' own types,
+/// which decoding enforces (consensus-specs #5642).
+fn no_empty_transactions(envelope: &SignedExecutionPayloadEnvelope) -> Result<(), RejectReason> {
+    if envelope
+        .payload()
+        .transactions
+        .iter()
+        .any(|tx| tx.is_empty())
+    {
         return Err(RejectReason::EmptyTransaction);
     }
     Ok(())
@@ -122,13 +139,13 @@ fn transactions_not_empty(message: &gloas::ExecutionPayloadEnvelope) -> Result<(
 fn parent_payload_gas_limit(
     store: &Store,
     block_root: Root,
-    block: &gloas::BeaconBlock,
+    block: &SignedBeaconBlock,
 ) -> Result<Option<u64>, Outcome> {
     fn internal<E>(_: E) -> Outcome {
         Outcome::Ignore(IgnoreReason::Internal)
     }
     let mut root = block_root;
-    let mut parent_root = block.parent_root;
+    let mut parent_root = block.parent_root();
     while store.has_block(&parent_root) {
         let parent_full = match store.payload_link(&root) {
             Some(link) => link.parent_status() == Some(PayloadStatus::Full),
@@ -154,7 +171,7 @@ fn parent_payload_gas_limit(
                 .get_execution_payload_envelope(&parent_root)
                 .map_err(internal)?
                 .ok_or(Outcome::Ignore(IgnoreReason::Internal))?;
-            return Ok(Some(envelope.message.payload.gas_limit));
+            return Ok(Some(envelope.payload().gas_limit));
         }
         root = parent_root;
         parent_root = match store.block_entry(&parent_root) {
@@ -177,7 +194,8 @@ fn pre_gloas_payload_gas_limit(block: &SignedBeaconBlock) -> Option<u64> {
         }
         SignedBeaconBlock::Phase0(_)
         | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Gloas(_) => None,
+        | SignedBeaconBlock::Gloas(_)
+        | SignedBeaconBlock::Heze(_) => None,
         SignedBeaconBlock::Lean(_) => {
             lean_block_unreachable("envelope::pre_gloas_payload_gas_limit")
         }
@@ -190,12 +208,12 @@ fn pre_gloas_payload_gas_limit(block: &SignedBeaconBlock) -> Option<u64> {
 fn get_max_payload_gas_limit(
     store: &Store,
     block_root: Root,
-    block: &gloas::BeaconBlock,
+    block: &SignedBeaconBlock,
+    bid_gas_limit: u64,
 ) -> Result<u64, Outcome> {
-    let bid = &block.body.signed_execution_payload_bid.message;
     Ok(match parent_payload_gas_limit(store, block_root, block)? {
         Some(parent) => parent.saturating_add((parent / 1024).saturating_sub(1)),
-        None => bid.gas_limit,
+        None => bid_gas_limit,
     })
 }
 
@@ -212,45 +230,37 @@ fn get_max_payload_gas_limit(
 /// so forwarding it without propagating is safe, whereas dropping it stalls
 /// sync: a fetched envelope for a block the actor is holding would be lost
 /// until the next per-slot re-ask.
-pub fn stateful_checks(store: &Store, envelope: &gloas::SignedExecutionPayloadEnvelope) -> Outcome {
-    let message = &envelope.message;
-    let payload = &message.payload;
+pub fn stateful_checks(store: &Store, envelope: &SignedExecutionPayloadEnvelope) -> Outcome {
+    let payload = envelope.payload();
+    let block_root = envelope.beacon_block_root();
     // [IGNORE] The envelope's block has been seen (MAY queue), and [REJECT] it
     // passes validation: see the module documentation for the latter.
-    let block = match judgeable_block_gloas(store, &message.beacon_block_root) {
+    let block = match judgeable_block_gloas(store, &block_root) {
         Ok(block) => block,
         Err(outcome) => return outcome,
     };
-    let block = match &block {
-        SignedBeaconBlock::Gloas(block) => &block.message,
-        // A block of any other fork carries no bid, so no envelope is valid
-        // for it.
-        SignedBeaconBlock::Phase0(_)
-        | SignedBeaconBlock::Altair(_)
-        | SignedBeaconBlock::Bellatrix(_)
-        | SignedBeaconBlock::Capella(_)
-        | SignedBeaconBlock::Deneb(_)
-        | SignedBeaconBlock::Electra(_)
-        | SignedBeaconBlock::Fulu(_) => return Outcome::Reject(RejectReason::BlockNotGloas),
-        SignedBeaconBlock::Lean(_) => lean_block_unreachable("envelope::stateful_checks"),
+    // A block of a fork before gloas carries no bid, so no envelope is valid
+    // for it.
+    let Some(bid) = block.execution_payload_bid() else {
+        return Outcome::Reject(RejectReason::BlockNotGloas);
     };
-    if let Err(outcome) = block_rules(store, block, message) {
+    if let Err(outcome) = block_rules(store, &block, bid, envelope) {
         return outcome;
     }
     // The rest reads the block's cached post-state, never rebuilt: a miss
     // would stall the verdict gossipsub waits on.
-    let Some(state) = store.cached_state(CacheKey::BlockState(message.beacon_block_root)) else {
+    let Some(state) = store.cached_state(CacheKey::BlockState(block_root)) else {
         return Outcome::Queue(QueueReason::StateNotCached);
     };
-    if let Err(outcome) = post_state_rules(&store.config(), block, &state, payload) {
+    if let Err(outcome) = post_state_rules(&store.config(), &block, &state, payload) {
         return outcome;
     }
     // [REJECT] The block hash is the hash of the header the payload describes
     // (#5770).
     let computed = compute_execution_block_hash(
         payload,
-        message.parent_beacon_block_root,
-        &message.execution_requests,
+        envelope.parent_beacon_block_root(),
+        &envelope_execution_requests_list(envelope),
     );
     if payload.block_hash != computed {
         return Outcome::Reject(RejectReason::BlockHashIncorrect);
@@ -267,28 +277,37 @@ pub fn stateful_checks(store: &Store, envelope: &gloas::SignedExecutionPayloadEn
     Outcome::Accept
 }
 
-/// The rules that hold an envelope to its block, `block` (the block at
-/// `message.beacon_block_root`), in the specification's order: from the
-/// slot to the transaction count.
+/// The rules that hold an envelope to its block, `block` (the block at the
+/// envelope's `beacon_block_root`), whose bid is `bid`, in the
+/// specification's order: from the slot to the transaction count. A gloas or
+/// heze block, with its own fork's envelope.
 fn block_rules(
     store: &Store,
-    block: &gloas::BeaconBlock,
-    message: &gloas::ExecutionPayloadEnvelope,
+    block: &SignedBeaconBlock,
+    bid: &gloas::ExecutionPayloadBid,
+    envelope: &SignedExecutionPayloadEnvelope,
 ) -> Result<(), Outcome> {
-    let payload = &message.payload;
-    let bid = &block.body.signed_execution_payload_bid.message;
+    let payload = envelope.payload();
     let reject = |reason| Err(Outcome::Reject(reason));
+    // The envelope is its block's fork's container: the topic it came on
+    // names the fork it was decoded as, and the block's slot names the
+    // block's. They differ only for an envelope sent on the other fork's
+    // digest, whose requests could not hash to the bid's commitment anyway
+    // (the two containers have different roots even when empty).
+    if envelope.fork() != block.fork_name() {
+        return reject(RejectReason::ExecutionRequestsRootMismatch);
+    }
     // [REJECT] The block's slot matches the payload's slot number.
-    if block.slot != payload.slot_number {
+    if block.slot() != payload.slot_number {
         return reject(RejectReason::SlotMismatch);
     }
     // [REJECT] The envelope's parent beacon block root is the block's parent
     // root (#5821).
-    if message.parent_beacon_block_root != block.parent_root {
+    if envelope.parent_beacon_block_root() != block.parent_root() {
         return reject(RejectReason::ParentBeaconBlockRootMismatch);
     }
     // [REJECT] The envelope is from the builder committed to by the bid.
-    if message.builder_index != bid.builder_index {
+    if envelope.builder_index() != bid.builder_index {
         return reject(RejectReason::BuilderIndexMismatch);
     }
     // [REJECT] The payload's previous randao is the bid's (#5821).
@@ -304,13 +323,13 @@ fn block_rules(
         return reject(RejectReason::BlockHashMismatch);
     }
     // [REJECT] The execution requests root matches the bid's.
-    if message.execution_requests.hash_tree_root() != bid.execution_requests_root {
+    if envelope.execution_requests_root() != bid.execution_requests_root {
         return reject(RejectReason::ExecutionRequestsRootMismatch);
     }
-    // The request-count and withdrawal-count limits ran in `cheap_checks`.
     // [REJECT] The transaction count is within what the parent payload's gas
     // limit allows (#5802).
-    let max_gas_limit = get_max_payload_gas_limit(store, message.beacon_block_root, block)?;
+    let block_root = envelope.beacon_block_root();
+    let max_gas_limit = get_max_payload_gas_limit(store, block_root, block, bid.gas_limit)?;
     if payload.transactions.len() as u64 > max_gas_limit / MIN_TRANSACTION_GAS {
         return reject(RejectReason::TooManyTransactions);
     }
@@ -321,27 +340,27 @@ fn block_rules(
 /// `state`.
 fn post_state_rules(
     config: &Config,
-    block: &gloas::BeaconBlock,
+    block: &SignedBeaconBlock,
     state: &BeaconState,
     payload: &gloas::ExecutionPayload,
 ) -> Result<(), Outcome> {
-    let BeaconState::Gloas(inner) = state else {
-        // A gloas block's post-state is gloas.
+    let Some(inner) = state.gloas_family() else {
+        // A gloas or heze block's post-state is in the gloas family.
         return Err(Outcome::Ignore(IgnoreReason::Internal));
     };
     // [REJECT] The payload builds on the execution head of the block's
     // post-state (#5821).
-    if payload.parent_hash != inner.latest_block_hash {
+    if payload.parent_hash != *inner.latest_block_hash {
         return Err(Outcome::Reject(RejectReason::ParentHashMismatch));
     }
     // [REJECT] The payload's timestamp is the block slot's (#5821).
-    if payload.timestamp != compute_timestamp_at_slot(state, block.slot, config) {
+    if payload.timestamp != compute_timestamp_at_slot(state, block.slot(), config) {
         return Err(Outcome::Reject(RejectReason::PayloadTimestamp));
     }
     // The empty-transaction rule ran in `cheap_checks`.
     // [REJECT] The withdrawals are the ones the post-state expects (#5821).
     // Equal lists are exactly the ones with equal roots.
-    if payload.withdrawals != inner.payload_expected_withdrawals {
+    if payload.withdrawals != *inner.payload_expected_withdrawals {
         return Err(Outcome::Reject(RejectReason::WithdrawalsMismatch));
     }
     Ok(())
@@ -358,22 +377,25 @@ fn post_state_rules(
 /// the block hash's computation or the signature, which the publisher runs
 /// itself, the signature ahead of the hash. No state cache is read: the
 /// caller has loaded the post-state, waiting for a block it does not hold
-/// yet rather than queueing the envelope.
+/// yet rather than queueing the envelope. A block of a fork before gloas
+/// carries no bid, so no envelope is valid for it.
 pub fn publication_checks(
     store: &Store,
-    block: &gloas::BeaconBlock,
+    block: &SignedBeaconBlock,
     post_state: &BeaconState,
-    envelope: &gloas::SignedExecutionPayloadEnvelope,
+    envelope: &SignedExecutionPayloadEnvelope,
 ) -> Result<(), Outcome> {
-    let message = &envelope.message;
     // [IGNORE] The envelope is from a slot greater than or equal to the latest
     // finalized slot.
-    if message.payload.slot_number < finalized_start_slot(store) {
+    if envelope.payload().slot_number < finalized_start_slot(store) {
         return Err(Outcome::Ignore(IgnoreReason::Finalized));
     }
-    transactions_not_empty(message).map_err(Outcome::Reject)?;
-    block_rules(store, block, message)?;
-    post_state_rules(&store.config(), block, post_state, &message.payload)
+    no_empty_transactions(envelope).map_err(Outcome::Reject)?;
+    let Some(bid) = block.execution_payload_bid() else {
+        return Err(Outcome::Reject(RejectReason::BlockNotGloas));
+    };
+    block_rules(store, block, bid, envelope)?;
+    post_state_rules(&store.config(), block, post_state, envelope.payload())
 }
 
 /// [`cheap_checks`] then [`stateful_checks`], for callers with no reason to
@@ -383,7 +405,7 @@ pub fn publication_checks(
 pub fn validate(
     seen: &SeenEnvelopes,
     store: &Store,
-    envelope: &gloas::SignedExecutionPayloadEnvelope,
+    envelope: &SignedExecutionPayloadEnvelope,
 ) -> Outcome {
     if let Err(outcome) = cheap_checks(seen, store, envelope) {
         return outcome;
@@ -396,7 +418,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::beacon::containers::electra;
+    use crate::beacon::containers::{electra, gloas};
     use crate::beacon::gossip::test_support::{fulu_parent, seen_envelopes, store};
     use crate::beacon::preset;
     use crate::beacon::primitives::Slot;
@@ -426,9 +448,14 @@ mod tests {
         }
     }
 
+    /// [`gloas_envelope`], as the fork-tagged type the rules take.
+    fn envelope(slot: Slot, withdrawals: usize) -> SignedExecutionPayloadEnvelope {
+        gloas_envelope(slot, withdrawals).into()
+    }
+
     /// An envelope naming `BLOCK_ROOT`, with `withdrawals` withdrawals in its
     /// payload. Nothing else in it is meant to be valid.
-    fn envelope(slot: Slot, withdrawals: usize) -> gloas::SignedExecutionPayloadEnvelope {
+    fn gloas_envelope(slot: Slot, withdrawals: usize) -> gloas::SignedExecutionPayloadEnvelope {
         let payload = gloas::ExecutionPayload {
             parent_hash: Default::default(),
             fee_recipient: Default::default(),
@@ -446,9 +473,10 @@ mod tests {
             base_fee_per_gas: Default::default(),
             block_hash: Default::default(),
             transactions: Default::default(),
+            // Unchecked, so a test can build one past the limit.
             withdrawals: vec![withdrawal(); withdrawals]
                 .try_into()
-                .expect("within the limit"),
+                .expect("within the payload limit"),
             blob_gas_used: 0,
             excess_blob_gas: 0,
             block_access_list: Default::default(),
@@ -501,7 +529,7 @@ mod tests {
             .body
             .signed_execution_payload_bid
             .message
-            .execution_requests_root = envelope.message.execution_requests.hash_tree_root();
+            .execution_requests_root = envelope.execution_requests_root();
         let mut store = store(0);
         store
             .insert_pending_block(BLOCK_ROOT, SignedBeaconBlock::Gloas(block))

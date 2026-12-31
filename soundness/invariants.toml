@@ -2346,6 +2346,7 @@ planted_patches = [
     "fc-001-opt-out-ignored.patch",
     "fc-001-pre-genesis-read-as-gloas.patch",
     "fc-001-proposal-packs-attester-slashings.patch",
+    "fc-001-publish-accepts-attester-slashing.patch",
     "fc-001-speculation-skips-the-check.patch",
     "fc-001-submission-checked-across-the-fork.patch",
     "fc-001-submission-not-refused.patch",
@@ -2401,7 +2402,7 @@ names = [
     "beacon::operations::tests::eip_8560_refuses_a_submitted_attester_slashing_before_any_other_check",
     "beacon::operations::tests::eip_8560_refuses_an_attester_slashing_checked_across_the_fork",
     "beacon::proposal::tests::a_gloas_block_carrying_an_attester_slashing_is_refused_unpublished_under_eip_8560",
-    "beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_block",
+    "beacon::proposal::tests::eip_8560_keeps_pooled_attester_slashings_out_of_a_gloas_or_heze_block",
 ]
 
 [[invariant]]
@@ -3216,8 +3217,7 @@ chain = "beacon"
 status = "enforced"
 title = "A head behind the clock is not held against an honest peer"
 summary = """
-The operation, payload attestation and sync committee topics are judged against
-the head's post-state, which is behind the wall clock while the node catches up
+The operation and sync committee topics are judged against the head's post-state, which is behind the wall clock while the node catches up
 and at the start of an epoch, or of a fork, whose first slots are empty.
 
 While the head state's epoch is before the clock's, a validator it does not
@@ -3228,9 +3228,9 @@ way. A slashing's domain is the one `get_domain` gives once the head reaches the
 clock's epoch, so one over a new fork's first slots is judged under that fork
 before any of its blocks is imported, and one over slots of a fork still to come
 under the current one. A payload attestation is judged under the schedule's fork
-at its slot. For it and for a sync committee message or contribution, a slot the
-head has no committee for is an IGNORE, asked before whether the head knows the
-validator.
+at its slot, on the voted block's post-state. For it and for a sync committee
+message or contribution, a slot that state has no committee for is an IGNORE,
+asked before whether the state knows the validator.
 """
 covers = [
     "crates/blockchain/state_transition/src/beacon/gossip/operations.rs",
@@ -3258,7 +3258,7 @@ names = [
     "beacon::gossip::operations::tests::a_slashing_over_a_fork_still_to_come_is_judged_under_the_current_one",
     "beacon::gossip::operations::tests::a_validator_newer_than_a_lagging_head_is_ignored_and_rejected_at_the_head",
     "beacon::gossip::operations::tests::a_lagging_head_still_rejects_what_no_later_state_accepts",
-    "beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_heads_is_behind",
+    "beacon::gossip::payload_attestation::tests::a_vote_is_judged_under_the_schedules_fork_when_the_states_is_behind",
     "beacon::gossip::payload_attestation::tests::a_vote_no_window_answers_is_ignored_even_from_an_unknown_validator",
     "beacon::gossip::sync_committee::tests::a_period_the_head_cannot_answer_is_ignored_even_from_an_unknown_validator",
 ]
@@ -3920,7 +3920,7 @@ target = "bin:ethlambda"
 names = [
     "tests::a_genesis_anchor_block_hashes_to_the_states_own_header_at_every_fork",
     "tests::a_gloas_genesis_becomes_an_anchor",
-    "tests::a_gloas_genesis_block_carries_the_states_latest_bid",
+    "tests::a_gloas_or_heze_genesis_block_carries_the_states_latest_bid",
 ]
 
 [[invariant]]

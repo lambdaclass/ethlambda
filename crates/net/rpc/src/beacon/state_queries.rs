@@ -961,12 +961,14 @@ impl QueueField {
     }
 
     /// The field's SSZ encoding in `state`'s fork (a progressive list from
-    /// gloas for the three queues), `None` when the fork lacks it.
+    /// gloas, heze included, for the three queues), `None` when the fork
+    /// lacks it.
     fn ssz(self, state: &BeaconState) -> Option<Vec<u8>> {
         Some(match (self, state) {
             (Self::PendingDeposits, BeaconState::Electra(s)) => s.pending_deposits.to_ssz(),
             (Self::PendingDeposits, BeaconState::Fulu(s)) => s.pending_deposits.to_ssz(),
             (Self::PendingDeposits, BeaconState::Gloas(s)) => s.pending_deposits.to_ssz(),
+            (Self::PendingDeposits, BeaconState::Heze(s)) => s.pending_deposits.to_ssz(),
             (Self::PendingConsolidations, BeaconState::Electra(s)) => {
                 s.pending_consolidations.to_ssz()
             }
@@ -974,6 +976,9 @@ impl QueueField {
                 s.pending_consolidations.to_ssz()
             }
             (Self::PendingConsolidations, BeaconState::Gloas(s)) => {
+                s.pending_consolidations.to_ssz()
+            }
+            (Self::PendingConsolidations, BeaconState::Heze(s)) => {
                 s.pending_consolidations.to_ssz()
             }
             (Self::PendingPartialWithdrawals, BeaconState::Electra(s)) => {
@@ -985,8 +990,12 @@ impl QueueField {
             (Self::PendingPartialWithdrawals, BeaconState::Gloas(s)) => {
                 s.pending_partial_withdrawals.to_ssz()
             }
+            (Self::PendingPartialWithdrawals, BeaconState::Heze(s)) => {
+                s.pending_partial_withdrawals.to_ssz()
+            }
             (Self::ProposerLookahead, BeaconState::Fulu(s)) => s.proposer_lookahead.to_ssz(),
             (Self::ProposerLookahead, BeaconState::Gloas(s)) => s.proposer_lookahead.to_ssz(),
+            (Self::ProposerLookahead, BeaconState::Heze(s)) => s.proposer_lookahead.to_ssz(),
             (Self::ProposerLookahead, BeaconState::Electra(_))
             | (
                 _,
@@ -1019,6 +1028,9 @@ impl Serialize for QueueView<'_> {
             (QueueField::PendingDeposits, BeaconState::Gloas(s)) => {
                 seq::serialize(&s.pending_deposits, serializer)
             }
+            (QueueField::PendingDeposits, BeaconState::Heze(s)) => {
+                seq::serialize(&s.pending_deposits, serializer)
+            }
             (QueueField::PendingConsolidations, BeaconState::Electra(s)) => {
                 seq::serialize(&s.pending_consolidations, serializer)
             }
@@ -1026,6 +1038,9 @@ impl Serialize for QueueView<'_> {
                 seq::serialize(&s.pending_consolidations, serializer)
             }
             (QueueField::PendingConsolidations, BeaconState::Gloas(s)) => {
+                seq::serialize(&s.pending_consolidations, serializer)
+            }
+            (QueueField::PendingConsolidations, BeaconState::Heze(s)) => {
                 seq::serialize(&s.pending_consolidations, serializer)
             }
             (QueueField::PendingPartialWithdrawals, BeaconState::Electra(s)) => {
@@ -1037,10 +1052,16 @@ impl Serialize for QueueView<'_> {
             (QueueField::PendingPartialWithdrawals, BeaconState::Gloas(s)) => {
                 seq::serialize(&s.pending_partial_withdrawals, serializer)
             }
+            (QueueField::PendingPartialWithdrawals, BeaconState::Heze(s)) => {
+                seq::serialize(&s.pending_partial_withdrawals, serializer)
+            }
             (QueueField::ProposerLookahead, BeaconState::Fulu(s)) => {
                 quoted_u64_seq::serialize(&s.proposer_lookahead, serializer)
             }
             (QueueField::ProposerLookahead, BeaconState::Gloas(s)) => {
+                quoted_u64_seq::serialize(&s.proposer_lookahead, serializer)
+            }
+            (QueueField::ProposerLookahead, BeaconState::Heze(s)) => {
                 quoted_u64_seq::serialize(&s.proposer_lookahead, serializer)
             }
             (QueueField::ProposerLookahead, BeaconState::Electra(_))

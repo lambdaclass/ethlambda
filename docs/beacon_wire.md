@@ -91,7 +91,10 @@ below. A gloas digest adds four more, `execution_payload`,
 `payload_attestation_message`, `execution_payload_bid` and
 `proposer_preferences`, which `BeaconTopics::for_fork` subscribes under gloas
 digests and not under earlier ones (so one epoch before the fork, when the
-digest is joined). An envelope is validated like a block
+digest is joined). A heze digest carries the same four; its
+`execution_payload` messages are heze's envelope container, which the
+handler decodes by the topic's digest's fork (the bytes do not say which fork's
+container they are). An envelope is validated like a block
 (its stateful half on the blocking pool) and goes to the chain actor on `Accept`
 and on `Queue`, since the actor holds an envelope whose block is not imported
 yet. A payload attestation is validated on the attestation permit pool and goes
@@ -115,7 +118,8 @@ index, and a dependent state is advanced at most four epochs. A bid is capped at
 (see the EIP-7688 bounds below). The node publishes both: a bid on the digest of
 its slot, preferences on the digest of the proposal slot, which in the epoch
 before gloas is the gloas digest already joined. Envelopes the node publishes
-itself are recorded as known payloads, since gossip never echoes them.
+itself are recorded in the market, since gossip never echoes them. A bid's parent
+payload has to be one fork choice verified; one only seen on gossip is IGNORE.
 
 This node joins that digest's topics an epoch ahead, as Lighthouse does since
 v8.3.0 and Prysm does, and so at the same moment as every peer that does: at
@@ -167,10 +171,10 @@ Every other topic's publish failures are logged by the swarm adapter, at
 | `sync_committee_contribution_and_proof` | `SignedContributionAndProof` |
 | `sync_committee_{subnet_id}` | `SyncCommitteeMessage` (joined on request only) |
 | `beacon_attestation_{subnet_id}` | `Attestation`, phase0 or electra's `SingleAttestation` (gloas keeps the latter) |
-| `execution_payload` | `SignedExecutionPayloadEnvelope`, gloas digests only |
-| `payload_attestation_message` | `PayloadAttestationMessage`, gloas digests only |
-| `execution_payload_bid` | `SignedExecutionPayloadBid`, gloas digests only |
-| `proposer_preferences` | `SignedProposerPreferences`, gloas digests only |
+| `execution_payload` | `SignedExecutionPayloadEnvelope` (gloas's container under a gloas digest, heze's under a heze digest), gloas digests on |
+| `payload_attestation_message` | `PayloadAttestationMessage`, gloas digests on |
+| `execution_payload_bid` | `SignedExecutionPayloadBid`, gloas digests on |
+| `proposer_preferences` | `SignedProposerPreferences`, gloas digests on |
 
 `beacon_attestation_{0..63}` is no longer wholly unsubscribed. This node holds
 `SUBNETS_PER_NODE` (2 on mainnet) long-lived subscriptions from that family,
@@ -352,7 +356,7 @@ the fulu specification asks for neither.
 `voluntary_exit`, `proposer_slashing`, `attester_slashing` and
 `bls_to_execution_change` are validated in p2p like aggregates, by
 `gossip::operations`: the specification's `validate_*_gossip` functions
-(consensus-specs v1.7.3), run against the fork-choice head's post-state
+(consensus-specs v1.7.5), run against the fork-choice head's post-state
 as it is, with no state advance and no `process_*`. A head behind the wall
 clock's epoch is not held against the sender: see
 [spec_deviations.md](./spec_deviations.md). The seen records (the
@@ -375,8 +379,8 @@ attestation pool beside it, which block production packs from
 goes to the chain actor, as one submitted to the Beacon API's pool does, and
 fork choice runs `on_attester_slashing` on it at once: the validators on both
 halves stop counting towards any block's weight before a block includes it.
-The rules run against an electra, fulu
-or gloas head; an older head IGNOREs (`state_unavailable`). Gloas changes one
+The rules run against an electra, fulu,
+gloas or heze head; an older head IGNOREs (`state_unavailable`). Gloas changes one
 of the four rules, ignoring attester slashings once they are disabled (EIP-8560,
 below), and otherwise only that operation's container: EIP-7688 makes `IndexedAttestation` progressive, which
 changes its merkle root, but no field, no limit and no byte of the encoding. An
@@ -384,7 +388,7 @@ changes its merkle root, but no field, no limit and no byte of the encoding. An
 fork, not the fork of its votes' slot (evidence about an old vote is still the
 current fork's payload type), then held in electra's shape by the rules, the
 pool and block production (`BeaconOperation`), and converted to gloas's
-container only for a gloas block's body. Every gloas slashing fits that shape, since
+container only for a gloas or heze block's body. Every gloas slashing fits that shape, since
 both containers limit the indices to `MAX_VALIDATORS_PER_SLOT`; one with more
 is REJECTed at decode. A phase0-shaped slashing (a pre-electra digest) is IGNOREd
 (`no_consumer`). Publishing sends the same bytes under any digest from electra
@@ -449,7 +453,7 @@ A subscription is kept only for a topic this node could subscribe or publish
 to: the global kinds, and every data column, attestation and sync committee
 subnet, under every digest still held at the first epoch of the digest the
 node starts on (`ForkSchedule::held_at`), and every later digest of the chain's schedule (fork and
-blob-parameter boundaries alike; gloas's four kinds under gloas digests only).
+blob-parameter boundaries alike; gloas's four kinds under gloas and heze digests only).
 Those are every digest the node can hold for the rest of the process: an
 earlier digest is still held for a couple of epochs after its successor's
 boundary (always the previous one, and older ones too on a devnet forking at
@@ -703,15 +707,17 @@ thread, in this order:
 1. The vote's block is known (`Store::has_block`); if not, IGNORE.
 2. **Committees, signatures and ancestry all resolve against the vote block's
    own cached post-state**
-   (`store.cached_state(CacheKey::BlockState(beacon_block_root))`), not the
-   specification's head state and not the target checkpoint's state either.
-   Three reasons converge: it is the attested chain's own state, so its
-   shuffling is the one the attesters were actually assigned, where the head
-   (or a checkpoint reached by replaying a different branch) can name the
-   wrong one; it is an `O(1)` cache read rather than a lookup or a replay; and
+   (`store.cached_state(CacheKey::BlockState(beacon_block_root))`), as the
+   specification does since consensus-specs #6108 (v1.7.4; the head's before
+   it). It is the attested chain's own state, so its shuffling is the one the
+   attesters were actually assigned, where the head can name the wrong one;
+   it is an `O(1)` cache read rather than a lookup or a replay; and
    its own `block_roots` answers the ancestry questions without a
    `Store::block_index` / `LiveChain` scan, as far back as they reach
    (`SLOTS_PER_HISTORICAL_ROOT` slots: 8,192 on mainnet, 64 on minimal).
+   Only a state two or more epochs behind the target, whose RANDAO mix for that
+   epoch is not final, is advanced for the committees (`vote_committee_state`),
+   at most four epochs, IGNORE past that.
 3. The signatures that need only a pubkey, before any committee derivation: an
    aggregate's selection proof and aggregator signature, an attestation's own
    signature. An unknown validator index REJECTs here rather than paying for a
@@ -1299,7 +1305,10 @@ The envelope has no slot of its own, so the epoch comes from
 `payload.slot_number`, which `verify_execution_payload_envelope` pins to the
 block's slot (a by-range answer takes it from the row's key, which is that
 block's slot). A chunk whose digest names no gloas-or-later scheduled fork, or
-not the digest its slot implies, ends the stream.
+not the digest its slot implies, ends the stream. The digest's fork also names
+the container: gloas's envelope or heze's, whose execution requests carry two
+more lists. A served row goes out as stored, checked by decoding it as its
+block's fork's container.
 
 | Protocol | Served from |
 | --- | --- |
