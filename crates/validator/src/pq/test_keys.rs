@@ -18,7 +18,7 @@ use ethlambda_types::beacon::primitives::{VrfRoot, XmssPubkey};
 
 use super::erc8517::{self, AccountPath, AccountSeed, Role};
 use super::key_files::{KEY_RECORD_SIZE, LEANVM_RELEASE, vrf_cache_size, xmss_cache_size};
-use super::keystore::{Erc8519Keystore, Identity, Kdf};
+use super::keystore::{Erc8519Keystore, Identity, Kdf, LogLifetimes};
 
 /// What a key directory holds.
 #[derive(Debug, Clone)]
@@ -32,6 +32,11 @@ pub struct KeySpec {
     /// keys are built from their seeds when loaded.
     pub caches: bool,
     pub password: String,
+    /// Whether the keystores are of ERC-8519's current format, which records
+    /// how many leaves and slots the trees are over: both ranges must then be
+    /// `0..=2^b - 1`. Those of #2446's otherwise, whose ranges only the
+    /// parameters file names.
+    pub current: bool,
     /// Which seeds the accounts take: two specs of one family, range and
     /// count hold the same keys. Each new spec is of a family of its own, so
     /// tests side by side in one process hold different keys; a test that
@@ -52,6 +57,7 @@ impl KeySpec {
             slots,
             caches: true,
             password: "orbit-test-password".to_string(),
+            current: false,
             family: NEXT_FAMILY.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -149,6 +155,10 @@ pub fn write_key_directory(root: &Path, spec: &KeySpec) -> KeyDirectory {
                 role: Role::Validator,
                 vrf_root: Some(key.vrf_root),
             },
+            spec.current.then(|| LogLifetimes {
+                xmss: log_lifetime(&spec.leaves),
+                vrf: Some(log_lifetime(&spec.slots)),
+            }),
             Some(key.path),
             "00000000-0000-0000-0000-000000000000",
             "",
@@ -175,6 +185,13 @@ pub fn write_key_directory(root: &Path, spec: &KeySpec) -> KeyDirectory {
     }
 }
 
+/// The `b` of a range `0..=2^b - 1`.
+fn log_lifetime(range: &RangeInclusive<u32>) -> u8 {
+    let count = u64::from(*range.end()) + 1;
+    assert!(*range.start() == 0 && count.is_power_of_two(), "{range:?}");
+    count.trailing_zeros() as u8
+}
+
 /// The bytes of one `.vrf` record: the root, then the cache.
 fn vrf_root_and_cache_size(slots: &RangeInclusive<u32>) -> usize {
     40 + vrf_cache_size(slots)
@@ -186,7 +203,7 @@ fn build_account(spec: &KeySpec, account: u64) -> (GeneratedKey, Vec<u8>, Vec<u8
         chain_id: spec.chain_id,
         role: Role::Validator,
         account,
-        generation: None,
+        generation: spec.current.then_some(0),
     };
     let account_seed = account_seed(spec.family, account);
     let xmss_seed = erc8517::xmss_seed(&account_seed);

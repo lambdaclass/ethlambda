@@ -1,5 +1,5 @@
-//! A full leanXMSS key signing from one stored level of its tree, whichever
-//! level that is: what ERC-8519's `.xmsscache` holds.
+//! A leanXMSS key signing from one stored level of its tree, whichever level
+//! that is: what ERC-8519's `.xmsscache` holds.
 //!
 //! leanVM's own key ([`leanvm_lean_xmss::LeanXmssExpandedSecretKey`]) loads
 //! level 10 alone, which is 84 MB for a full tree. The ERC's level 13 is
@@ -9,6 +9,12 @@
 //! `sign` makes it, byte for byte, and the path from the stored level and one
 //! subtree rebuilt from the seed. The subtree is kept until a leaf of another
 //! one signs, since a key uses its leaves in order.
+//!
+//! The key's leaves are `0..=last`, with `last` one below a power of two, as
+//! the ERC has them. The real nodes of a level, those with such a leaf below
+//! them, are then node 0 alone or an even number of nodes from node 0 on. So
+//! the only surrogate a path or a parent needs is node 1 of a level whose one
+//! real node is node 0, and it is kept beside that node.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,7 +22,9 @@ use leanvm_lean_xmss::internals::{self, Digest, N, PublicParam, V};
 use leanvm_lean_xmss::{LOG_LIFETIME, LeanXmssPublicKey};
 use rayon::prelude::*;
 
-use super::{LeafIndex, LeanXmssError, Message, Seed, Signature, one_time_leaf, one_time_secrets};
+use super::{
+    LeafIndex, LeanXmssError, Message, Seed, Signature, one_time_leaf, one_time_secrets, surrogate,
+};
 use ethlambda_types::beacon::constants::XMSS_SIGNATURE_SIZE;
 
 /// The levels a cache may store. Below 10 the file is over 160 MB; above 16
@@ -33,6 +41,8 @@ pub(super) struct LevelKey {
     seed: Seed,
     sk_prf: internals::SkPrf,
     public_key: LeanXmssPublicKey,
+    /// The last leaf of the key, whose first is 0.
+    last: LeafIndex,
     /// The stored level's height.
     level: usize,
     /// The tree from the stored level up to the root.
@@ -49,23 +59,29 @@ impl Drop for LevelKey {
 }
 
 impl LevelKey {
-    /// The key of `seed` whose tree has `nodes` at `level`. They must hash to
+    /// The key of `seed` over `0..=last` whose tree has `nodes` at `level`.
+    /// They must hash to
     /// `public_key`'s root, and the first and last must be the seed's, as
     /// [`super::SecretKey::from_cache_bytes`] asks of its own cache.
     pub(super) fn load(
         seed: &Seed,
         public_key: LeanXmssPublicKey,
+        last: LeafIndex,
         level: usize,
         nodes: Vec<Digest>,
     ) -> Result<Self, LeanXmssError> {
-        if !LEVELS.contains(&level) || nodes.len() != 1 << (LOG_LIFETIME - level) {
+        if !LEVELS.contains(&level)
+            || last & last.wrapping_add(1) != 0
+            || nodes.len() != (last >> level) as usize + 1
+        {
             return Err(LeanXmssError::CacheMismatch);
         }
-        let (public_param, sk_prf) = internals::key_values(seed, &(0..=LeafIndex::MAX));
+        let (public_param, sk_prf) = internals::key_values(seed, &(0..=last));
         let mut key = Self {
             seed: *seed,
             sk_prf,
             public_key,
+            last,
             level,
             upper: Vec::new(),
             recent: Mutex::new(None),
@@ -73,11 +89,12 @@ impl LevelKey {
         if public_param != *internals::pk_public_param(&public_key) {
             return Err(LeanXmssError::CacheMismatch);
         }
-        key.upper = levels_above(&public_param, level, 0, LOG_LIFETIME, nodes);
+        key.upper = key.tree().levels_above(level, 0, LOG_LIFETIME, nodes);
         if key.upper[LOG_LIFETIME - level][0] != *internals::pk_root(&public_key) {
             return Err(LeanXmssError::CacheMismatch);
         }
-        for index in [0, LeafIndex::MAX >> level] {
+        // The first one last: it stays cached, and a new key signs in it.
+        for index in [last >> level, 0] {
             key.subtree(index)?;
         }
         Ok(key)
@@ -85,6 +102,23 @@ impl LevelKey {
 
     pub(super) fn public_key(&self) -> LeanXmssPublicKey {
         self.public_key
+    }
+
+    pub(super) fn leaf_indices(&self) -> std::ops::RangeInclusive<LeafIndex> {
+        0..=self.last
+    }
+
+    /// Rebuilds and keeps the subtree `leaf_index` is in.
+    pub(super) fn prepare(&self, leaf_index: LeafIndex) -> Result<(), LeanXmssError> {
+        self.subtree(leaf_index >> self.level).map(drop)
+    }
+
+    fn tree(&self) -> Tree<'_> {
+        Tree {
+            seed: &self.seed,
+            public_param: internals::pk_public_param(&self.public_key),
+            last: self.last,
+        }
     }
 
     /// The signature of `message` at `leaf_index`, the one the scheme's own
@@ -127,8 +161,7 @@ impl LevelKey {
         {
             return Ok(subtree.clone());
         }
-        let public_param = internals::pk_public_param(&self.public_key);
-        let subtree = subtree(&self.seed, public_param, self.level, index);
+        let subtree = self.tree().subtree(self.level, index);
         if subtree[self.level][0] != self.upper[0][index as usize] {
             return Err(LeanXmssError::CacheNotOfSeed {
                 leaf_index: index << self.level,
@@ -140,40 +173,59 @@ impl LevelKey {
     }
 }
 
-/// Levels `0..=level` of the full tree under node `index` of `level`.
-fn subtree(seed: &Seed, public_param: &PublicParam, level: usize, index: u32) -> Vec<Vec<Digest>> {
-    let first = index << level;
-    let leaves = (0..1u32 << level)
-        .into_par_iter()
-        .map(|offset| one_time_leaf(seed, public_param, first + offset))
-        .collect();
-    levels_above(public_param, 0, first, level, leaves)
+/// What the nodes of a key's tree follow from.
+struct Tree<'a> {
+    seed: &'a Seed,
+    public_param: &'a PublicParam,
+    last: LeafIndex,
 }
 
-/// `nodes`, those of level `from` starting at index `first`, and every level
-/// above them up to `to`.
-fn levels_above(
-    public_param: &PublicParam,
-    from: usize,
-    first: u32,
-    to: usize,
-    nodes: Vec<Digest>,
-) -> Vec<Vec<Digest>> {
-    let mut levels = vec![nodes];
-    for level in from + 1..=to {
-        let below = levels[level - from - 1].as_chunks::<2>().0;
-        let first = first >> (level - from);
-        let nodes = below
-            .par_iter()
-            .with_min_len(1 << 10)
-            .enumerate()
-            .map(|(offset, children)| {
-                internals::node(public_param, level, first + offset as u32, children)
-            })
+impl Tree<'_> {
+    /// Levels `0..=level` of the tree under node `index` of `level`, which has
+    /// a leaf of the key below it.
+    fn subtree(&self, level: usize, index: u32) -> Vec<Vec<Digest>> {
+        let first = index << level;
+        let leaves = (first..=self.last.min(first | ((1 << level) - 1)))
+            .into_par_iter()
+            .map(|leaf| one_time_leaf(self.seed, self.public_param, leaf))
             .collect();
-        levels.push(nodes);
+        self.levels_above(0, first, level, leaves)
     }
-    levels
+
+    /// `nodes`, the real ones of level `from` starting at index `first`, and
+    /// every level above them up to `to`.
+    fn levels_above(
+        &self,
+        from: usize,
+        first: u32,
+        to: usize,
+        nodes: Vec<Digest>,
+    ) -> Vec<Vec<Digest>> {
+        let mut levels = vec![self.with_surrogate(from, nodes)];
+        for level in from + 1..=to {
+            let below = levels[level - from - 1].as_chunks::<2>().0;
+            let first = first >> (level - from);
+            let nodes = below
+                .par_iter()
+                .with_min_len(1 << 10)
+                .enumerate()
+                .map(|(offset, children)| {
+                    internals::node(self.public_param, level, first + offset as u32, children)
+                })
+                .collect();
+            levels.push(self.with_surrogate(level, nodes));
+        }
+        levels
+    }
+
+    /// `nodes` of `level`, and node 1's surrogate after them when node 0 is
+    /// the level's only real one.
+    fn with_surrogate(&self, level: usize, mut nodes: Vec<Digest>) -> Vec<Digest> {
+        if level < LOG_LIFETIME && self.last >> level == 0 {
+            nodes.push(surrogate(self.seed, self.public_param, level, 1));
+        }
+        nodes
+    }
 }
 
 /// The bytes of a signature before its path: the leaf index, the randomizer
@@ -293,19 +345,101 @@ mod tests {
         assert_eq!(plus(&base, 2), expected);
     }
 
-    /// The first node of ERC-8519's level 13 cache vector (ethereum/ERCs
-    /// #2449), whose key is ERC-8517's test case 2. The file's other 524,287
+    fn full<'a>(seed: &'a Seed, public_param: &'a PublicParam) -> Tree<'a> {
+        Tree {
+            seed,
+            public_param,
+            last: LeafIndex::MAX,
+        }
+    }
+
+    /// A shorter key signs from every level as the scheme's own key over the
+    /// same leaves does, and at no other leaf: ranges below one stored node,
+    /// of exactly one, and of several.
+    #[test]
+    fn a_shorter_key_signs_as_the_schemes_own() {
+        let message = message_from_signing_root(&[7; 32]);
+        for (log_lifetime, level) in [(0, 13), (2, 13), (2, 10), (12, 13), (13, 13), (15, 13)] {
+            let last = (1u32 << log_lifetime) - 1;
+            let own = SecretKey::pruned(&SEED, 0..=last.into()).unwrap();
+            let public_key = own.public_key();
+            let tree = Tree {
+                seed: &SEED,
+                public_param: internals::pk_public_param(&public_key.0),
+                last,
+            };
+            let nodes: Vec<Digest> = (0..=last >> level)
+                .map(|index| tree.subtree(level, index)[level][0])
+                .collect();
+            let load = |last, nodes: &[Digest]| {
+                SecretKey::from_level(&SEED, &public_key, last, level, nodes.as_flattened())
+            };
+            let key = load(last, &nodes).unwrap();
+            assert_eq!(key.leaf_indices(), 0..=last);
+            for leaf in [0, last / 2, last] {
+                key.prepare(leaf).unwrap();
+                assert_eq!(
+                    key.sign(&message, leaf.into()),
+                    own.sign(&message, leaf.into()),
+                    "2^{log_lifetime} leaves, level {level}, leaf {leaf}"
+                );
+            }
+            assert!(matches!(
+                key.sign(&message, u64::from(last) + 1),
+                Err(LeanXmssError::LeafOutsideKey { .. })
+            ));
+            // Another range, or one that is no power of two.
+            for other in [2 * last + 1, last + 1, last + 2] {
+                assert_eq!(
+                    load(other, &nodes).err(),
+                    Some(LeanXmssError::CacheMismatch)
+                );
+            }
+        }
+    }
+
+    /// ERC-8519's shortened validator: leaves 0 to 3 under one node of level
+    /// 13. The second root is what a made-up node there leads to, which the
+    /// validator client's test of a forged cache names.
+    #[test]
+    fn the_ercs_shortened_cache_gives_its_public_key() {
+        let seed = unhex("bcb87658344e5b7d392e08e62892996d035d25b31d369825d8c04540a39448ac");
+        let public_key: [u8; 40] = unhex(
+            "e286c0b665d14c236e86e5bb44eecb2d059c40fb31264802dba2ecbe51cb73385e36bc95a8d91b54",
+        );
+        let (public_param, _) = internals::key_values(&seed, &(0..=3));
+        assert_eq!(public_param, public_key[..N]);
+        let tree = Tree {
+            seed: &seed,
+            public_param: &public_param,
+            last: 3,
+        };
+        let node = tree.subtree(13, 0)[13][0];
+        assert_eq!(
+            hex::encode(node),
+            "de475bc0e98c313618e30e17cb34f32e5701ae3e"
+        );
+        let root = |node| tree.levels_above(13, 0, LOG_LIFETIME, vec![node])[19][0];
+        assert_eq!(root(node), public_key[N..]);
+        assert_eq!(
+            hex::encode(root([0x77; N])),
+            "971350efcfa848e6860bd2f52f40f7c1e4df3c08"
+        );
+    }
+
+    /// The first node of ERC-8519's level 13 cache vector, whose key is
+    /// ERC-8517's test case 2. The file's other 524,287
     /// nodes take hours to build.
     #[test]
     fn the_ercs_level_13_cache_starts_with_our_first_node() {
-        let seed = unhex("00d635c0a0c0ff0790158dde24c629ccfdf0e91ee5d3d871fc902a470b68c203");
+        let seed = unhex("52789e0af71ff8a311bb238c676102c07041405c3459462593751183b1914791");
         let public_key: [u8; 40] = unhex(
-            "c926d2c206749afa76419c5a9a52358d1aba17822543a38bf1ecc73c0422a3042f0e4cf087c1f198",
+            "ab64f6242ab6f940b5aef800a76804a47858437b985486d0f4e0a1d95a0e2042faa5c5693cd3702c",
         );
         let (public_param, _) = internals::key_values(&seed, &(0..=LeafIndex::MAX));
         assert_eq!(public_param, public_key[..N]);
-        let node = subtree(&seed, &public_param, 13, 0)[13][0];
-        assert_eq!(hex::encode(&node[..6]), "ca2467917411");
+        let node = full(&seed, &public_param).subtree(13, 0)[13][0];
+        assert_eq!(hex::encode(&node[..6]), "6a11ced2ab94");
     }
 
     /// Level 13 of a tree whose first and last nodes are the seed's and the
@@ -322,9 +456,10 @@ mod tests {
             })
             .collect();
         for index in [0, last] {
-            nodes[index as usize] = subtree(&SEED, &public_param, 13, index)[13][0];
+            nodes[index as usize] = full(&SEED, &public_param).subtree(13, index)[13][0];
         }
-        let root = levels_above(&public_param, 13, 0, LOG_LIFETIME, nodes.clone())[19][0];
+        let root =
+            full(&SEED, &public_param).levels_above(13, 0, LOG_LIFETIME, nodes.clone())[19][0];
         let mut bytes = [0; 40];
         bytes[..N].copy_from_slice(&public_param);
         bytes[N..].copy_from_slice(&root);
@@ -336,7 +471,8 @@ mod tests {
         let (public_key, nodes) = made_up();
         let flat = nodes.as_flattened();
         let load = |seed: &Seed, key: LeanXmssPublicKey, level, nodes: &[u8]| {
-            SecretKey::from_level(seed, &super::super::PublicKey(key), level, nodes)
+            let key = super::super::PublicKey(key);
+            SecretKey::from_level(seed, &key, LeafIndex::MAX, level, nodes)
         };
         let key = load(&SEED, public_key, 13, flat).unwrap();
         assert_eq!(key.leaf_indices(), 0..=LeafIndex::MAX);
@@ -348,6 +484,10 @@ mod tests {
             assert!(verify(&key.public_key(), &message, &signature), "{leaf}");
         }
         // A leaf under a node that is not the seed's: no path, no signature.
+        assert_eq!(
+            key.prepare(8192).unwrap_err(),
+            LeanXmssError::CacheNotOfSeed { leaf_index: 8192 }
+        );
         assert_eq!(
             key.sign(&message, 8192).unwrap_err(),
             LeanXmssError::CacheNotOfSeed { leaf_index: 8192 }
@@ -367,8 +507,7 @@ mod tests {
         let mut forged = nodes.clone();
         forged[0][0] ^= 1;
         let mut bytes = public_key.to_bytes();
-        let root = levels_above(
-            internals::pk_public_param(&public_key),
+        let root = full(&SEED, internals::pk_public_param(&public_key)).levels_above(
             13,
             0,
             LOG_LIFETIME,

@@ -916,10 +916,12 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
 
 - Validator client keys: ERC-8519 v5 `leanxmss` keystores (`pq::keystore`;
   pbkdf2 or scrypt with `dklen` 64, AES-256-CTR, the network, role, public
-  key and VRF root under the checksum; the two earlier drafts' checksums are
-  read with a warning) hold the ERC-8517 account seed, which `pq::erc8517`
-  expands into the leanXMSS and leanVRF seeds. A key over every leaf and slot
-  loads from ERC-8519's `.xmsscache` and `.vrfcache` (`pq::level_caches`). Discovered in the nested layout pq-keys writes
+  key, VRF root and the two trees' log lifetimes under the checksum; the three
+  earlier formats' checksums are read with a warning) hold the ERC-8517 account
+  seed, which `pq::erc8517` expands into the leanXMSS and leanVRF seeds. A
+  keystore whose lifetimes are shortened needs `--allow-devnet-pruning`. Keys
+  load from ERC-8519's `.xmsscache` and `.vrfcache` (`pq::level_caches`) where
+  those are beside the keystore. Discovered in the nested layout pq-keys writes
   (`<0xpubkey>/voting-keystore.json`) or Teku's flat one (`<0xpubkey>.json`,
   password `<0xpubkey>.txt`); a definitions entry naming a 40-byte key is a
   PQ key, never loaded into the BLS store. Both trees load from

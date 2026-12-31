@@ -126,6 +126,51 @@ fn check_scrypt_cost(n: u64, r: u64, p: u64) -> std::result::Result<(), String> 
     Ok(())
 }
 
+/// scrypt of `password` into `out`, its cost bounded first.
+pub(crate) fn derive_scrypt(
+    password: &[u8],
+    salt: &[u8],
+    (n, r, p): (u64, u64, u64),
+    out: &mut [u8],
+) -> std::result::Result<(), String> {
+    // RFC 7914 (which ERC-2335 references normatively) requires N to be a
+    // power of two: it is scrypt's cost parameter, expressed to the cipher as
+    // log2(N). A value that is not an exact power of two would silently
+    // truncate through `trailing_zeros`, deriving the wrong key and surfacing
+    // as a bad-password error instead of the corrupt file it is.
+    if n < 2 || !n.is_power_of_two() {
+        return Err(format!("scrypt n must be a power of two >= 2, got {n}"));
+    }
+    check_scrypt_cost(n, r, p)?;
+    let r = u32::try_from(r).map_err(|_| format!("scrypt r={r} out of range"))?;
+    let p = u32::try_from(p).map_err(|_| format!("scrypt p={p} out of range"))?;
+    let params = scrypt::Params::new(n.trailing_zeros() as u8, r, p, out.len())
+        .map_err(|err| format!("bad scrypt params: {err}"))?;
+    scrypt::scrypt(password, salt, &params, out).map_err(|err| format!("scrypt failed: {err}"))
+}
+
+/// PBKDF2 with HMAC-SHA256 of `password` into `out`, its rounds bounded first.
+pub(crate) fn derive_pbkdf2(
+    password: &[u8],
+    salt: &[u8],
+    c: u64,
+    prf: &str,
+    out: &mut [u8],
+) -> std::result::Result<(), String> {
+    if !(1..=MAX_PBKDF2_ROUNDS).contains(&c) {
+        return Err(format!(
+            "pbkdf2 c={c} is outside 1..={MAX_PBKDF2_ROUNDS}, the work this client will spend \
+             deriving one key"
+        ));
+    }
+    let c = u32::try_from(c).map_err(|_| format!("pbkdf2 c={c} out of range"))?;
+    if prf != "hmac-sha256" {
+        return Err(format!("unsupported prf {prf}"));
+    }
+    pbkdf2::pbkdf2::<hmac::Hmac<sha2::Sha256>>(password, salt, c, out)
+        .map_err(|err| format!("pbkdf2 failed: {err}"))
+}
+
 impl Keystore {
     /// Parse a keystore from its JSON form.
     pub fn from_json(json: &str) -> Result<Self> {
@@ -210,48 +255,19 @@ impl Keystore {
         let mut out = Zeroizing::new([0u8; 32]);
         match self.crypto.kdf.function.as_str() {
             "scrypt" => {
-                let n = self.u64_param(params, "n")?;
-                // RFC 7914 (which ERC-2335 references normatively) requires N
-                // to be a power of two: it is scrypt's cost parameter,
-                // expressed to the cipher as log2(N). A value that is not an
-                // exact power of two would silently truncate through
-                // `trailing_zeros`, deriving the wrong key and surfacing as a
-                // bad-password error instead of the corrupt file it is.
-                if n < 2 || !n.is_power_of_two() {
-                    return Err(self
-                        .keystore_error(format!("scrypt n must be a power of two >= 2, got {n}")));
-                }
-                let r = self.u64_param(params, "r")?;
-                let p = self.u64_param(params, "p")?;
-                check_scrypt_cost(n, r, p).map_err(|why| self.keystore_error(why))?;
-                let r = u32::try_from(r)
-                    .map_err(|_| self.keystore_error(format!("scrypt r={r} out of range")))?;
-                let p = u32::try_from(p)
-                    .map_err(|_| self.keystore_error(format!("scrypt p={p} out of range")))?;
-                // n was just verified to be an exact power of two, so this
-                // recovers its exponent rather than truncating it.
-                let log_n = n.trailing_zeros() as u8;
-                let scrypt_params = scrypt::Params::new(log_n, r, p, 32)
-                    .map_err(|err| self.keystore_error(format!("bad scrypt params: {err}")))?;
-                scrypt::scrypt(password, &salt, &scrypt_params, out.as_mut())
-                    .map_err(|err| self.keystore_error(format!("scrypt failed: {err}")))?;
+                let cost = (
+                    self.u64_param(params, "n")?,
+                    self.u64_param(params, "r")?,
+                    self.u64_param(params, "p")?,
+                );
+                derive_scrypt(password, &salt, cost, out.as_mut())
+                    .map_err(|why| self.keystore_error(why))?;
             }
             "pbkdf2" => {
                 let c = self.u64_param(params, "c")?;
-                if !(1..=MAX_PBKDF2_ROUNDS).contains(&c) {
-                    return Err(self.keystore_error(format!(
-                        "pbkdf2 c={c} is outside 1..={MAX_PBKDF2_ROUNDS}, the work this client \
-                         will spend deriving one key"
-                    )));
-                }
-                let c = u32::try_from(c)
-                    .map_err(|_| self.keystore_error(format!("pbkdf2 c={c} out of range")))?;
                 let prf = self.string_param(params, "prf")?;
-                if prf != "hmac-sha256" {
-                    return Err(self.keystore_error(format!("unsupported prf {prf}")));
-                }
-                pbkdf2::pbkdf2::<hmac::Hmac<sha2::Sha256>>(password, &salt, c, out.as_mut())
-                    .map_err(|err| self.keystore_error(format!("pbkdf2 failed: {err}")))?;
+                derive_pbkdf2(password, &salt, c, prf, out.as_mut())
+                    .map_err(|why| self.keystore_error(why))?;
             }
             other => {
                 return Err(self.keystore_error(format!("unsupported kdf {other}")));

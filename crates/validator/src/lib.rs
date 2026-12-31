@@ -211,6 +211,10 @@ pub struct ValidatorConfig {
     /// slashing-protection history holds blocks or attestations but no leaves
     /// (see [`pq::PqKeyStore::bind_leaf_counters`]).
     pub pq_first_unused_leaf: Option<u64>,
+    /// `--allow-devnet-pruning`: load a leanXMSS key whose keystore records
+    /// fewer than all `2^32` leaves or slots. See
+    /// [`pq::LoadOptions::allow_pruned`].
+    pub pq_allow_pruned: bool,
     /// `--pq-key-files-dir`: directories holding eth2-val-tools' `pq-keys`
     /// key files (`.json`, `.bin`, `.xmss`, `.vrf`), searched before the
     /// validators directory, its parent and the keystores' own directories.
@@ -449,6 +453,7 @@ where
                 .network
                 .as_ref()
                 .map(|network| network.chain.config.deposit_chain_id),
+            allow_pruned: config.pq_allow_pruned,
             key_files_dirs: config.pq_key_files_dirs.clone(),
             xmss_caches: cache_file(
                 pq::remote_caches::CacheKind::Xmss,

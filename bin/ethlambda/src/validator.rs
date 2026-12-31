@@ -297,6 +297,16 @@ pub(crate) struct ValidatorOptions {
     #[arg(long, requires = "init_slashing_protection")]
     pub(crate) pq_first_unused_leaf: Option<u64>,
 
+    /// Load leanXMSS keys whose ERC-8519 keystore records fewer than all
+    /// `2^32` leaves or VRF slots (`xmss_log_lifetime`, `vrf_log_lifetime`).
+    ///
+    /// For development networks, whose keys are shortened to be quick to
+    /// make. Without it such a keystore is refused, and with it one for
+    /// mainnet, Hoodi, Sepolia or Holesky still is. Keystores of the earlier
+    /// ERC-8519 formats record no range, and load without it.
+    #[arg(long, default_value = "false")]
+    pub(crate) allow_devnet_pruning: bool,
+
     /// Doppelganger protection: sign no attestation or block for a validator
     /// until the beacon node has seen it stay silent for a full epoch, and
     /// stop if it sees one of them act meanwhile, since that is another
@@ -593,6 +603,7 @@ async fn run_client(options: ValidatorOptions) -> eyre::Result<()> {
         self_build_only: options.self_build_only,
         init_slashing_protection: options.init_slashing_protection,
         pq_first_unused_leaf: options.pq_first_unused_leaf,
+        pq_allow_pruned: options.allow_devnet_pruning,
         pq_key_files_dirs: options.pq_key_files_dir,
         pq_xmss_cache_url: options.xmss_cache_url,
         pq_vrf_state_url: options.vrf_state_url,
@@ -824,6 +835,7 @@ mod tests {
             self_build_only: false,
             init_slashing_protection: false,
             pq_first_unused_leaf: None,
+            allow_devnet_pruning: false,
             enable_doppelganger_protection: false,
             distributed: false,
             shut_down_when_slashed: false,
@@ -1112,6 +1124,13 @@ mod tests {
         assert!(!parse(&[]).expect("parses").distributed);
         assert!(parse(&["--distributed"]).expect("parses").distributed);
         assert!(parse(&["--distributed", "--enable-doppelganger-protection"]).is_err());
+    }
+
+    #[test]
+    fn shortened_keys_are_refused_unless_asked_for() {
+        assert!(!parse(&[]).expect("parses").allow_devnet_pruning);
+        let options = parse(&["--allow-devnet-pruning"]).expect("parses");
+        assert!(options.allow_devnet_pruning);
     }
 
     /// A first unused leaf says where a leaf record starts, so it means

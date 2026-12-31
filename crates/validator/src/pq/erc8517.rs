@@ -58,14 +58,16 @@ impl Role {
     }
 }
 
-/// `m/5326/3600/<chain_id>/<role>/<account>`, every level hardened, and the
-/// `/<generation>` of a rotated key that ethereum/ERCs #2454 appends.
+/// `m/5326/3600/<chain_id>/<role>/<account>/<generation>`, every level
+/// hardened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AccountPath {
     pub chain_id: u64,
     pub role: Role,
     pub account: u64,
-    /// `None` for a path of the five levels ERC-8517 has without #2454.
+    /// 0 for an account's first keys, one more for each rotation. `None` for a
+    /// path of the five levels ERC-8517 had before it derived rotated keys,
+    /// which keystores of the ERC-8519 formats of that time carry.
     pub generation: Option<u64>,
 }
 
@@ -86,10 +88,10 @@ impl fmt::Display for AccountPath {
 impl FromStr for AccountPath {
     type Err = String;
 
-    /// Reads the path the way the key generator writes it: five decimal
-    /// levels after `m`, or six with a generation, without the hardened marker. The chain ID must be in
-    /// `[1, 2^31)`, the account below `2^31`, and the role one ERC-8517
-    /// defines.
+    /// Reads the path the way the key generator writes it: six decimal levels
+    /// after `m`, or the earlier five with no generation, without the hardened
+    /// marker. The chain ID must be in `[1, 2^31)`, the account and the
+    /// generation below `2^31`, and the role one ERC-8517 defines.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let bad = |why: &str| format!("path {text:?} is not an ERC-8517 account path: {why}");
         let mut levels = text.split('/');
@@ -98,9 +100,12 @@ impl FromStr for AccountPath {
         }
         let numbers = levels
             .map(|level| {
+                // `parse` alone would take a leading `+`.
                 level
                     .parse::<u64>()
-                    .map_err(|_| bad("a level is not a number"))
+                    .ok()
+                    .filter(|_| level.bytes().all(|byte| byte.is_ascii_digit()))
+                    .ok_or_else(|| bad("a level is not a number"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (levels, generation) = match numbers[..] {
@@ -165,36 +170,40 @@ mod tests {
         hex::decode(text).unwrap().try_into().unwrap()
     }
 
-    /// eth2-val-tools' ERC-8517 vectors: account seeds of the BIP-39 test
-    /// mnemonic and of a raw seed, with the leanXMSS and VRF seeds they
-    /// expand to.
+    /// ERC-8517's test cases 0 to 5: account seeds, with the leanXMSS and VRF
+    /// seeds they expand to. Case 2 is a builder's, which has no VRF.
     #[test]
     fn seeds_expand_as_the_known_answers() {
         let vectors = [
             (
-                "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1",
-                "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e",
-                Some("e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42"),
+                "ee1d40066f53bd0d20a88ab57c1280de92664310e9d761cbbdaeca74a4f423ee",
+                "ba3b36677abd2e43ea745ce0e5edb213f30ed7d9e57d12af13108bfca66f4143",
+                Some("e1519a65ee50baa9d450c011348cc35676a172de941b5f38b627e104001ede12"),
             ),
             (
-                "6f2f82f43e691d722ec3b2c3c6acd4e27e171089c32147e5b9287d18be9c34c1",
-                "635f163bd9e56ed4bfd6728a222848d9b165dc239f14addaa92f0831549555bb",
-                Some("8d3511f06d95a8e1a6ec04693bb5ad23c6315981472872529f70ef95795f528b"),
+                "608358cb660b25413ae950b20d1b48a247e48b4639cb367d9d7e0864949217ac",
+                "c8d90e161986b65ba4006bde8028cdb6d6e4a48fa7d5deaea918a41024d93da4",
+                Some("0456e2076e24bd7881540204d23594b8531e75fdbcd63e03013b56b90efc3149"),
             ),
             (
-                "c7e588290de2bacb01c12a2fdab2e5cb7d92d3eaa0ca7dd4964cc5dadc0004c6",
-                "00d635c0a0c0ff0790158dde24c629ccfdf0e91ee5d3d871fc902a470b68c203",
+                "470b58a1f4c83393bb23a1624580572e97498ee71db90638020242ba5e32dfb8",
+                "52789e0af71ff8a311bb238c676102c07041405c3459462593751183b1914791",
                 None,
             ),
             (
-                "0c605f1757ec93579bd21b36fc405485831805b12c83f7192a6d8e2e2288f029",
-                "0e3230b57757ab5f11b934431ddf1e487ef36d66bbd334b00aec0e70f95345ea",
-                Some("170aed89e7a5927d5d51f4879f26c35f20fc09fdc4d921bae4e9decd336b8e53"),
+                "18a45e80de0890e3fd960d7c292d99d1f1e47c2f718ca3519a3882765a58374e",
+                "77b9c9d51131b2838a1925b1a96b13a8d4365ab2d7422d2ce09cad8b0164101a",
+                Some("895afc24e4eb57281c848149244f667446b10ad73f327e0eb5e60471563b4fed"),
             ),
             (
-                "467efb6bfc0ee03abf8895395464b3b44600de04dd19d1454ca105ddccc3d0c6",
-                "3379ba16de185155bdb07f291453a6bd7892c2ec2bd18ee4133d849a38b29ca6",
-                Some("44c79c2244df1d8e6b4b30393e223681ed1e6f60c8d74640a63dcd7841b49ca6"),
+                "ee80d82949019113c4bac1dc6179d02ab0dcf2c2a57cf22a7e34af531d97097e",
+                "a25e5720b4f13345f1dff03ef8ecb7498fe88160f0789260a253b24464345d24",
+                Some("835f93ded2fcbf3503f479e018dcaa9a0746e637696a2c2b9530131665701239"),
+            ),
+            (
+                "43068227ffb4a0eccf2aa741137bcfce1def34d269be0061751daabdf7e4572e",
+                "8d256532b45f1ce581becdb15f4f91c2044bc79d2414d8a0326bdc337c4c51cc",
+                Some("b233521492f5a56d01591f0b6ed089747049dd5eee459c581a55858051ee273d"),
             ),
         ];
         for (account, xmss, vrf) in vectors {
@@ -231,9 +240,19 @@ mod tests {
             );
             assert_eq!(path.to_string(), text);
         }
-        let rotated: AccountPath = "m/5326/3600/1/0/4/2".parse().unwrap();
-        assert_eq!((rotated.account, rotated.generation), (4, Some(2)));
-        assert_eq!(rotated.to_string(), "m/5326/3600/1/0/4/2");
+        for (text, account, generation) in [
+            ("m/5326/3600/1/0/0/0", 0, 0),
+            ("m/5326/3600/1/0/4/2", 4, 2),
+            (
+                "m/5326/3600/2147483647/0/2147483647/2147483647",
+                2_147_483_647,
+                2_147_483_647,
+            ),
+        ] {
+            let path: AccountPath = text.parse().unwrap();
+            assert_eq!((path.account, path.generation), (account, Some(generation)));
+            assert_eq!(path.to_string(), text);
+        }
     }
 
     #[test]
@@ -252,6 +271,7 @@ mod tests {
             "m/5326/3600/1/2/0",
             "m/5326/3600/1/0/2147483648",
             "m/5326/3600/1/0/x",
+            "m/5326/3600/1/0/+1",
             "m/5326'/3600'/1'/0'/0'",
         ] {
             assert!(text.parse::<AccountPath>().is_err(), "{text:?}");

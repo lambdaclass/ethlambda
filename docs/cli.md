@@ -712,7 +712,7 @@ duty loop that a skipped node was let back in.
 | `--network` | none | The network every beacon node must be on: a built-in name (`mainnet`, `sepolia`, `hoodi`, `plataberget`) or a directory of published network files, resolved as `beacon --network` resolves it (a directory's `genesis.ssz` is decoded and its bootnodes file read, at startup). A node on another network (preset, genesis, slot duration or genesis fork version) is not used. Startup fails once every configured node has answered and none is on it, and waits while one has not answered. The fork schedule still comes from the beacon nodes and is only warned about when it differs from the network's, so a rescheduled fork needs the beacon nodes upgraded for the client to follow it. Nor does it pick which node the client starts from, since the network's config may be the stale side. Without it the client runs on the first answering node's chain. See [the chain check](#several-beacon-nodes-the-chain-check) |
 | `--broadcast` | none | Signed messages to send to every beacon node on this client's chain at once instead of the first that accepts them, comma-separated: `attestations` (attestations, aggregates, payload attestations), `blocks` (blocks and envelopes, never a blinded block), `sync-committee` (messages and contributions). `subscriptions` and `none` are accepted, as Lighthouse takes them, and change nothing, since subscriptions, fee recipients, builder registrations and proposer preferences always go to every node. See [Ranking and broadcast](#ranking-and-broadcast) |
 | `--validators-dir` | required | Directory holding the EIP-2335 keystores, the ERC-8519 leanXMSS keystores and `validator_definitions.yml`, which also lists the keys a remote signer holds (see [Remote signing](#remote-signing-web3signer)). Without that file, keystores in the Lighthouse layout (`<0xpubkey>/voting-keystore.json`, password in `--secrets-dir/<0xpubkey>`) and leanXMSS keystores in the flat Teku layout (`<0xpubkey>.json`, password in `--secrets-dir/<0xpubkey>.txt`) are discovered and the file is written. See [PQ validators](#pq-validators-leanxmss-keys) |
-| `--pq-key-files-dir` | none | Directory holding eth2-val-tools' `pq-keys` key files for the leanXMSS keys (`<fingerprint>-<chain>-validator.{json,bin,xmss,vrf}`): the ranges the keys were built over and their tree caches, which load a key without building it. Repeatable, searched in order before `--validators-dir`, its parent and each keystore's own directories. A key whose files are found nowhere is built over every leaf and slot, which takes hours. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--pq-key-files-dir` | none | Directory holding eth2-val-tools' `pq-keys` key files for the leanXMSS keys (`<fingerprint>-<chain>-validator.{json,bin,xmss,vrf}`): the ranges the keys were built over and their tree caches, which load a key without building it. Repeatable, searched in order before `--validators-dir`, its parent and each keystore's own directories. A key whose files are found nowhere is over the leaves and slots its keystore records, or, in an earlier keystore that records none, over every one, which takes hours to build. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--xmss-cache-url` | none | URL (read by HTTP range requests) or path of a file of leanXMSS tree caches by account, in the layout of eth2-val-tools' `.xmss` file: ethereum-package's `xmss_cache_url`. A key whose key files hold no cache loads from its record when the file is over the leaves its key files name. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--vrf-state-url` | none | URL (read by HTTP range requests) or path of a file of VRF roots and caches by account, in the layout of eth2-val-tools' `.vrf` file: ethereum-package's `vrf_state_url`. A key whose key files hold no VRF cache loads its tree from its record, and key files that name no VRF slots (`pq-keys --vrf=false`) take the file's range. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--secrets-dir` | required | Directory holding one password file per keystore, named after the validator's public key |
@@ -733,6 +733,7 @@ duty loop that a skipped node was let back in.
 | `--self-build-only` | off | Never sign a block built on a builder's payload (Lodestar's `executiononly`). From gloas each block request asks for no bid (`builder_boost_factor` `0`, `min_bid` `2^64 - 1`), and a block whose bid names a builder anyway, from a node that ignores `min_bid`, is refused before slashing protection records the slot. When the beacon node cannot build the payload itself, the slot is missed rather than built on a bid. Before gloas nothing changes: without `--builder-proposals` a blinded block is already refused. Conflicts with `--builder-proposals`, `--builder-boost-factor`, `--prefer-builder-proposals` and `--builder-min-bid` |
 | `--init-slashing-protection` | off | Register every loaded key with no slashing-protection record as never having signed, instead of refusing to start. Dangerous: only for keys that have signed nothing anywhere for at least two epochs, and even then it rules out a double vote only, not a surround of an older vote; a key with a history should bring it instead. Never lowers an existing record; remove it once the keys are registered, and startup warns while it is set for nothing. A leanXMSS key the record does not know has its leaves started too, past the first of its range. A key the record holds without its leaves is refused whatever the flag says, unless it has signed blocks or attestations and `--pq-first-unused-leaf` names where its leaves start. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--pq-first-unused-leaf` | the leaf after the range's first | Where the leaves of a leanXMSS key started by `--init-slashing-protection` start, for a key whose registration's proof of possession was signed at a later leaf than the first of its range, or that has signed under another client and brings no EIP-8559 history (an imported one names its leaves, and needs neither flag). One value for every key started, so past the highest leaf any of them used. Also how a key whose slashing history has blocks or attestations but no leaves (another client's version 5 interchange) is taken on: its leaves then start at it, which the operator vouches is past every leaf the key used. Refused below the second leaf of a key's range and above one past its last, and without `--init-slashing-protection`. A key whose leaves are recorded keeps them, and startup warns when the flag changes nothing. See [PQ validators](#pq-validators-leanxmss-keys) |
+| `--allow-devnet-pruning` | off | Load leanXMSS keys whose ERC-8519 keystore records fewer than all `2^32` leaves or VRF slots (`xmss_log_lifetime`, `vrf_log_lifetime` below 32), as development networks make them; without it they are refused. A keystore for mainnet, Hoodi, Sepolia or Holesky is refused with it too. Not needed for keystores of the earlier ERC-8519 formats, which record no range. See [PQ validators](#pq-validators-leanxmss-keys) |
 | `--enable-doppelganger-protection` | off | Sign no attestation or block for a validator until the beacon node has seen it stay silent for a full epoch, and stop if it sees one act meanwhile. Applies at every start and to every key the keymanager API imports, and costs two to three epochs of attestations each time. See [Doppelganger protection](#doppelganger-protection) |
 | `--distributed` | off | Distributed validator mode, for keys that are shares behind middleware such as Obol Charon: whether a validator aggregates attestations or sync committee contributions is decided by the combined selection proofs the middleware returns. `--beacon-nodes` must point at the middleware. Refused with `--enable-doppelganger-protection`. See [Distributed validators](#distributed-validators) |
 | `--shut-down-when-slashed` | off | Stop when the chain reports a loaded validator slashed, exiting with code `3`, rather than only dropping that key's duties: the proposer, attester and aggregation ones of a BLS key, every one of a leanXMSS key. See [Slashed validators](#slashed-validators) |
@@ -993,46 +994,69 @@ the registry does not hold. The beacon node is started as `ethlambda-pq
 beacon <flags>`: the image's `ethlambda-pq` only runs `ethlambda` with the same
 arguments.
 
+**Shortened keys.** Keystores that record a shorter lifetime need
+`--allow-devnet-pruning`, and nothing beside them but, optionally, their two
+cache files: no `pq-keys` key files. `--pq-key-files-dir` may name a directory
+that holds none.
+
 **What is read, and what is checked.**
 
 | File | What it holds | Checked against |
 |---|---|---|
-| `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the network's `chain_id`, the `role` (0, a validator), the `vrf_root`, the ERC-8517 path `m/5326/3600/<chain>/0/<account>` (or `""` when unknown), the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, encoded as for an EIP-2335 keystore (NFKD, control characters and so a trailing newline dropped); the network and role; the trees' roots |
-| `<keystore>.xmsscache` (or `.treecache`), `<keystore>.vrfcache` | ERC-8519's caches, for a key over every leaf and slot: level 10 to 16 of the leanXMSS tree, level 16 of the VRF tree | The keystore's public key and `vrf_root`, which they must hash to; the seed, from which the first and last node are rebuilt |
-| `<fp>-<chain>-validator.json` | `leanvm` (`0.25`), and the leaf and slot ranges the keys were built over | The public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
+| `<0xpubkey>/voting-keystore.json` (or `<0xpubkey>.json`) | The ERC-8519 v5 `leanxmss` keystore: the 40-byte key, the network's `chain_id`, the `role` (0, a validator), the `vrf_root`, `xmss_log_lifetime` and `vrf_log_lifetime`, the ERC-8517 path `m/5326/3600/<chain>/0/<account>/<generation>` (or `""` when unknown), the account seed under pbkdf2 or scrypt (`dklen` 64) and AES-256-CTR | The definitions entry's key; the password, encoded as for an EIP-2335 keystore (NFKD, control characters and so a trailing newline dropped); the network and role; the trees' roots |
+| `<keystore>.xmsscache` (or `.treecache`), `<keystore>.vrfcache` | ERC-8519's caches: level 10 to 16 of the leanXMSS tree (13 is the ERC's), level `ceil(vrf_log_lifetime / 2)` of the VRF tree | The keystore's lifetimes, which their header must match; its public key and `vrf_root`, which they must hash to; the seed, from which the first and last node are rebuilt |
+| `<fp>-<chain>-validator.json` | `leanvm` (`0.25`), and the leaf and slot ranges the keys were built over | The keystore's own lifetimes, when it records them; the public key's parameter half, a hash of the seed and the leaf range; both caches' own ranges |
 | `<fp>-<chain>-validator.bin` | 80 bytes per account: the key, then the VRF root | The keystore's key; the VRF tree's root |
 | `<fp>-<chain>-validator.xmss` | Each account's leanXMSS tree cache: level 10 of the tree | The key's root, which it must hash to; the seed, from which its first and last node are rebuilt |
 | `<fp>-<chain>-validator.vrf` | Each account's VRF root and tree cache | The root, which it must hash to; the seed, whose first and last slot must open under it |
 
-**Keystore formats.** The final ERC-8519 format (ethereum/ERCs #2446) puts the
-public key, the VRF root, the network and the role under the password's
-checksum. A keystore with any of `chain_id`, `role` and `vrf_root` is held to it
-in full, and one for another network or role is refused: at load when
+**Keystore formats.** ERC-8519 (ethereum/ERCs `6604c3ba0`) puts the public
+key, the VRF root, the network, the role and the two lifetimes under the
+password's checksum. A key is over leaves `0` to `2^xmss_log_lifetime - 1` and
+slots `0` to `2^vrf_log_lifetime - 1`, 32 when a field is absent, and signs at
+no other leaf. A keystore for another network or role is refused: at load when
 `--network` names the network, else once the beacon node has served its
 `DEPOSIT_CHAIN_ID`, before anything signs (a node that does not serve it needs
-`--network`). Keystores of the two earlier drafts,
-which eth2-val-tools and the first devnets write, have none of the three fields.
-They still load, each with a warning; their checksum covers the ciphertext and
-at most the public key, so their network is only their path's word and another
-one is warned about, not refused. Without key files a key covers all `2^32`
-leaves and slots, as the ERC has it; key files name the shorter ranges devnet
-keys are built over.
+`--network`). Its path, unless empty, must name the key's generation.
 
-**Caches beside a keystore.** They are read only for a key over every leaf or
-slot, after the key files' and the precomputed ones. One of an unknown version,
-an unsupported level or the wrong length, or one that does not hash to the
+Keystores of three earlier formats still load, each with a warning. The checksum
+says which one a keystore is of, so a field changed, added or taken out reads as
+a wrong password:
+
+| Fields | The checksum covers | |
+|---|---|---|
+| `chain_id`, `role`, `vrf_root`, any lifetime | the IV, the ciphertext, the public key, the three fields, both lifetimes | the current format |
+| `chain_id`, `role`, `vrf_root`, no lifetime | the same without the lifetimes | ethereum/ERCs #2446 |
+| none of them | the ciphertext and the public key | eth2-val-tools |
+| none of them | the ciphertext | the first devnets |
+
+The last two are held to nothing but their path for a network and role: another
+network is warned about, another role refused, and so is a keystore with an
+empty path, which names no role. The three earlier formats do not record a
+range. Key files name it, and without them such a key covers all `2^32` leaves
+and slots. KDF costs are bounded as an EIP-2335 keystore's are: scrypt to 512
+MiB, `r` 64 and `p` 16, PBKDF2 to 10,000,000 rounds.
+
+**Caches beside a keystore.** They are read after the key files' and the
+precomputed ones. Their 10-byte header is the version, the level, and the first
+and last leaf or slot, which must be the keystore's range. Beside a keystore of
+an earlier format only a full key's are read, with that header or the two bytes
+(version and level) such caches had. One of an unknown version, an unsupported
+level, another range or the wrong length, or one that does not hash to the
 keystore's root, is ignored with a warning and the tree built instead, which
-takes hours. A key loaded from its `.xmsscache` rebuilds the subtree under one
-stored node, 8,192 one-time keys at level 13, for the first signature in it.
+takes hours for a full key. An `.xmsscache` that hashes to the public key and is
+not the seed's tree refuses the key. A key loaded from its `.xmsscache` rebuilds
+the subtree under one stored node, 8,192 one-time keys at level 13, for the
+first signature in it; startup does it for each key's next leaf.
 
 The keystore's account seed is expanded by ERC-8517 into the leanXMSS and VRF
-seeds. A path may carry the key-rotation level of ethereum/ERCs #2454, still
-open (`m/5326/3600/<chain>/<role>/<account>/<generation>`). This client reads
+seeds. A rotated key is the account's next generation, the path's last level;
+the earlier formats' paths may end at the account. This client reads
 paths and never derives an account seed from a mnemonic. The public key's parameter half is checked against the seed and the leaf
 range first, which takes one hash, so a wrong keystore or range is refused at
 once rather than after a build that takes hours over the full range. A cache
-over another range than the parameters file names is refused, since the two
-files are then of different keys. A cache that is only damaged is ignored with a
+of the key files over another range than the key's is refused, since the files
+are then of different keys. A cache that is only damaged is ignored with a
 warning and the tree built instead, but one that hashes to the keystore's public
 key and is not the seed's tree is refused: no key built from the seed would end
 on that public key either. A key that does not end on the keystore's public key,

@@ -36,9 +36,12 @@ const _: [(); VRF_PROOF_SIZE] = [(); size_of::<tree::VrfProof>()];
 /// from.
 pub const VRF_SEED_SIZE: usize = 32;
 
-/// The level of a full tree a [`VrfKey`] keeps: the one ERC-8519's `.vrfcache`
-/// stores by default, so [`VrfKey::from_level`] loads that level alone.
-pub const CACHE_LEVEL: usize = VRF_TREE_DEPTH / 2;
+/// The level a [`VrfKey`] over `2^log_lifetime` slots keeps: the one ERC-8519's
+/// `.vrfcache` stores by default, so [`VrfKey::from_level`] loads that level
+/// alone.
+pub const fn cache_level(log_lifetime: u8) -> usize {
+    (log_lifetime as usize).div_ceil(2)
+}
 
 /// A validator's VRF seed.
 pub type VrfSeed = [u8; VRF_SEED_SIZE];
@@ -121,13 +124,18 @@ impl VrfKey {
         Ok(Self { inner, slots })
     }
 
-    /// The full tree of `seed` under `root`, over every slot, from its nodes at
-    /// [`CACHE_LEVEL`], node 0 first. Checked as [`Self::from_cache_bytes`]
+    /// The tree of `seed` under `root`, over slots `0..=last`, from its nodes
+    /// at [`cache_level`], node 0 first. Checked as [`Self::from_cache_bytes`]
     /// checks its own cache.
-    pub fn from_level(seed: VrfSeed, root: &VrfRoot, nodes: &[u8]) -> Result<Self, LeanVrfError> {
+    pub fn from_level(
+        seed: VrfSeed,
+        root: &VrfRoot,
+        last: u32,
+        nodes: &[u8],
+    ) -> Result<Self, LeanVrfError> {
         let mut cache = Vec::with_capacity(8 + nodes.len());
         cache.extend_from_slice(&0u32.to_le_bytes());
-        cache.extend_from_slice(&u32::MAX.to_le_bytes());
+        cache.extend_from_slice(&last.to_le_bytes());
         cache.extend_from_slice(nodes);
         Self::from_cache_bytes(seed, root, &cache)
     }
@@ -249,6 +257,8 @@ mod tests {
     };
 
     const SEED: VrfSeed = [0x3c; VRF_SEED_SIZE];
+    /// The level a full tree keeps.
+    const CACHE_LEVEL: usize = cache_level(32);
 
     /// The exported `shake256` is the one the tree hashes with: a leaf over
     /// a proof's secret, computed both ways, is the same 40 bytes.
@@ -467,13 +477,13 @@ mod tests {
     #[test]
     fn the_ercs_cache_starts_with_our_first_node() {
         let seed: VrfSeed =
-            hex::decode("e5048c4e07939596458c5b78ce63143c8ba44d228254ab5d8e8325349d740b42")
+            hex::decode("e1519a65ee50baa9d450c011348cc35676a172de941b5f38b627e104001ede12")
                 .unwrap()
                 .try_into()
                 .unwrap();
         let key = VrfKey::pruned(seed, 0..=(1 << 16)).unwrap();
         let node = key.proof(1 << 16).unwrap()[1 + CACHE_LEVEL];
-        assert_eq!(hex::encode(&node[..6]), "ba65f4b62fe6");
+        assert_eq!(hex::encode(&node[..6]), "edc3f6c1553e");
     }
 
     /// A full tree whose first and last nodes at [`CACHE_LEVEL`] are the
@@ -502,7 +512,7 @@ mod tests {
             VrfRoot(level[0])
         };
         let root = root_of(&nodes);
-        let loaded = VrfKey::from_level(SEED, &root, nodes.as_flattened()).unwrap();
+        let loaded = VrfKey::from_level(SEED, &root, u32::MAX, nodes.as_flattened()).unwrap();
         assert_eq!((loaded.root(), loaded.slots()), (root, 0..=last));
         for slot in [0, 65_535, last] {
             let proof = loaded.proof(slot).unwrap();
@@ -510,12 +520,12 @@ mod tests {
         }
 
         let short = &nodes.as_flattened()[40..];
-        assert!(VrfKey::from_level(SEED, &root, short).is_err());
-        assert!(VrfKey::from_level([1; 32], &root, nodes.as_flattened()).is_err());
+        assert!(VrfKey::from_level(SEED, &root, u32::MAX, short).is_err());
+        assert!(VrfKey::from_level([1; 32], &root, u32::MAX, nodes.as_flattened()).is_err());
         nodes[0][0] ^= 1;
-        assert!(VrfKey::from_level(SEED, &root, nodes.as_flattened()).is_err());
+        assert!(VrfKey::from_level(SEED, &root, u32::MAX, nodes.as_flattened()).is_err());
         let forged = root_of(&nodes);
-        assert!(VrfKey::from_level(SEED, &forged, nodes.as_flattened()).is_err());
+        assert!(VrfKey::from_level(SEED, &forged, u32::MAX, nodes.as_flattened()).is_err());
     }
 
     #[test]

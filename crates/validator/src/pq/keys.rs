@@ -6,9 +6,9 @@
 //! it into the leanXMSS and VRF seeds, and both trees are loaded from
 //! eth2-val-tools' caches when their files are found
 //! ([`super::key_files::KeyFiles`]), else from ethereum-package's
-//! precomputed caches when given ([`super::remote_caches`]), else, for a key
-//! over every leaf and slot, from ERC-8519's cache files beside the keystore
-//! ([`super::level_caches`]), or built from the seeds when not.
+//! precomputed caches when given ([`super::remote_caches`]), else from
+//! ERC-8519's cache files beside the keystore ([`super::level_caches`]), or
+//! built from the seeds when not.
 //!
 //! # What a loaded key is checked against
 //!
@@ -16,12 +16,12 @@
 //! beside it, so neither is taken at its word:
 //!
 //! - The public key's parameter half must be the one the seed gives over the
-//!   parameters file's range ([`lean_xmss::is_key_of`]). A wrong keystore or
-//!   range is refused here, before anything is built.
+//!   key's range ([`lean_xmss::is_key_of`]). A wrong keystore or range is
+//!   refused here, before anything is built.
 //! - The keystore's network and role, when it records them, must be this
 //!   client's: at load when `--network` names the network, else as soon as the
 //!   beacon node does ([`PqKeyStore::check_network`]), before anything signs.
-//! - A cache must be over exactly the parameters file's range, and a cache
+//! - A cache of the key files must be over exactly the key's range, and one
 //!   that is not is refused rather than built around: the two files describe
 //!   different keys.
 //! - The cached level must hash to the public key's root, and its ends must be
@@ -50,13 +50,15 @@
 //! decides at startup where a key with no leaves recorded starts, or refuses
 //! it.
 //!
-//! The ranges the trees are built over come from the key files' parameters;
-//! with no key files the keys are the specification's, over every leaf and
-//! slot, which takes hours to build. Key files that name no VRF slots
-//! (`pq-keys --vrf=false`) take the VRF state file's range, and are refused
-//! without one. A key over a range is another key than
-//! the full one, so a keystore whose key files are missing does not load
-//! under the wrong range: its public key does not match.
+//! The ranges the trees are built over are the ones the keystore records
+//! ([`super::keystore::LogLifetimes`]), and key files that name others are
+//! refused. A keystore of an earlier format records none: they come from the
+//! key files' parameters, and with no key files the keys are the
+//! specification's, over every leaf and slot, which takes hours to build. Key
+//! files that name no VRF slots (`pq-keys --vrf=false`) take the VRF state
+//! file's range, and are refused without one. A key over a range is another
+//! key than the full one, so an earlier keystore whose key files are missing
+//! does not load under the wrong range: its public key does not match.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::RangeInclusive;
@@ -72,9 +74,9 @@ use tracing::{info, warn};
 
 use super::erc8517::{self, AccountPath, Role};
 use super::key_files::{KeyFiles, LEANVM_RELEASE};
-use super::keystore::{self, Erc8519Keystore, Identity};
+use super::keystore::{self, Erc8519Keystore, Expected, Identity, LogLifetimes};
 use super::leaf_counter;
-use super::level_caches::{self, Tree};
+use super::level_caches::{self, LevelCache, Tree};
 use super::remote_caches::{self, CacheFile};
 use crate::error::{Error, Result};
 use crate::keys::definitions::{SigningDefinition, ValidatorDefinitions};
@@ -345,6 +347,10 @@ pub struct LoadOptions {
     /// The `DEPOSIT_CHAIN_ID` of the network `--network` names: keystores of
     /// another are refused before anything is built.
     pub chain_id: Option<u64>,
+    /// `--allow-devnet-pruning`: whether a keystore may record fewer than all
+    /// `2^32` leaves or slots. A keystore of an earlier format records nothing
+    /// to refuse.
+    pub allow_pruned: bool,
     /// Directories holding eth2-val-tools' key files, searched first.
     pub key_files_dirs: Vec<PathBuf>,
     /// `--xmss-cache-url`: leanXMSS tree caches by account, read for a key
@@ -566,6 +572,7 @@ impl PqKeyStore {
                  unused leaf given (--pq-first-unused-leaf)"
             );
         }
+        self.prepare_next_leaves(protection);
         for key in self.keys.values() {
             if key.remaining(protection) == 0 {
                 warn!(
@@ -580,6 +587,30 @@ impl PqKeyStore {
             .into_iter()
             .map(|(key, _)| key.request_key())
             .collect())
+    }
+
+    /// Hashes, before any duty waits for it, the subtree each key's next leaf
+    /// is in, which its first signature would. Every one after it stays with
+    /// the signature that enters it.
+    fn prepare_next_leaves(&self, protection: &SlashingProtection) {
+        for key in self.keys.values() {
+            let Some(leaf) = key
+                .next_leaf(protection)
+                .and_then(|leaf| u32::try_from(leaf).ok())
+                .filter(|leaf| key.leaves().contains(leaf))
+            else {
+                continue;
+            };
+            // The signature that needs it fails with the same reason.
+            if let Err(err) = key.xmss.prepare(leaf) {
+                warn!(
+                    pubkey = %hex::encode(key.pubkey.0),
+                    leaf,
+                    %err,
+                    "This leanXMSS key cannot sign at its next leaf"
+                );
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -684,7 +715,21 @@ fn load_key(declared: &XmssPubkey, source: &KeySource, options: &LoadOptions) ->
     let password = zeroize::Zeroizing::new(password);
     let password = std::str::from_utf8(&password)
         .map_err(|_| refuse(format!("{} is not UTF-8", source.password.display())))?;
-    let account_seed = keystore.decrypt(password, options.chain_id, Role::Validator)?;
+    let expected = Expected {
+        chain_id: options.chain_id,
+        role: Role::Validator,
+        allow_pruned: options.allow_pruned,
+    };
+    let opened = keystore
+        .decrypt(password, expected)
+        .map_err(|err| match err {
+            Error::KeystoreBadPassword => refuse(format!(
+                "wrong password (read from {}) or modified keystore: its checksum does not match",
+                source.password.display()
+            )),
+            err => err,
+        })?;
+    let (account_seed, lifetimes) = (opened.seed, opened.lifetimes);
     let xmss_seed = erc8517::xmss_seed(&account_seed);
     let vrf_seed = erc8517::vrf_seed(&account_seed);
 
@@ -694,7 +739,23 @@ fn load_key(declared: &XmssPubkey, source: &KeySource, options: &LoadOptions) ->
         .transpose()?
         .flatten();
     let account = path.map_or(0, |path| path.account);
-    let leaves = files.as_ref().map_or(0..=u32::MAX, KeyFiles::leaves);
+    let recorded_slots = lifetimes.and_then(LogLifetimes::slots);
+    if let (Some(lifetimes), Some(files)) = (lifetimes, &files) {
+        let named = (files.leaves(), files.slots().or(recorded_slots.clone()));
+        if named != (lifetimes.leaves(), recorded_slots.clone()) {
+            return Err(refuse(format!(
+                "the leaves or slots it records (xmss_log_lifetime {}, vrf_log_lifetime {}) are \
+                 not those its key files name ({})",
+                lifetimes.xmss,
+                lifetimes.vrf.unwrap_or_default(),
+                files.params_path().display()
+            )));
+        }
+    }
+    let leaves = lifetimes
+        .map(LogLifetimes::leaves)
+        .or(files.as_ref().map(KeyFiles::leaves))
+        .unwrap_or(0..=u32::MAX);
     // A zero root names nothing: `pq-keys --vrf=false` writes a validator's
     // key record without one, as it writes a builder's.
     let named_root = files
@@ -713,7 +774,7 @@ fn load_key(declared: &XmssPubkey, source: &KeySource, options: &LoadOptions) ->
         ));
     }
     let named_root = recorded_root.or(named_root);
-    let named_slots = files.as_ref().and_then(KeyFiles::slots);
+    let named_slots = recorded_slots.or(files.as_ref().and_then(KeyFiles::slots));
     let mut vrf_record = files
         .as_ref()
         .map(|files| files.vrf_record(account))
@@ -755,12 +816,23 @@ fn load_key(declared: &XmssPubkey, source: &KeySource, options: &LoadOptions) ->
         files.as_ref().map(|files| (files, account)),
         &leaves,
         options.xmss_caches.as_deref().zip(path.as_ref()),
+        lifetimes,
     )
     .map_err(&refuse)?;
-    let beside = (vrf_record.is_none() && slots == (0..=u32::MAX))
-        .then_some(recorded_root)
-        .flatten()
-        .and_then(|root| vrf_beside(&vrf_seed, &root, &label, &source.keystore));
+    let beside = recorded_root
+        .filter(|_| vrf_record.is_none())
+        .and_then(|root| {
+            let (log_lifetime, short_header) =
+                beside_lifetime(lifetimes.map(|lifetimes| lifetimes.vrf), &slots)?;
+            vrf_beside(
+                &vrf_seed,
+                &root,
+                &label,
+                &source.keystore,
+                log_lifetime,
+                short_header,
+            )
+        });
     let vrf = match beside {
         Some(vrf) => vrf,
         None => load_vrf(&vrf_seed, vrf_record, vrf_from, &label, named_root, &slots)
@@ -812,17 +884,36 @@ fn find_key_files(
     Ok(None)
 }
 
-/// The VRF tree of a full key from the `.vrfcache` beside its keystore, or
-/// `None`, with a warning, when that is not `root`'s or not the seed's.
+/// Which caches beside a keystore its tree over `range` may load from: the
+/// tree's log lifetime and whether the cache may be one that names no range
+/// ([`level_caches::read`]). The recorded lifetime of a current keystore; of an
+/// earlier one, the full tree alone, which is all its format's caches held.
+fn beside_lifetime(
+    recorded: Option<Option<u8>>,
+    range: &RangeInclusive<u32>,
+) -> Option<(u8, bool)> {
+    match recorded {
+        Some(log_lifetime) => log_lifetime.map(|log_lifetime| (log_lifetime, false)),
+        None => (*range == (0..=u32::MAX)).then_some((32, true)),
+    }
+}
+
+/// The VRF tree from the `.vrfcache` beside its keystore, or `None`, with a
+/// warning, when that is not over `2^log_lifetime` slots, not `root`'s or not
+/// the seed's.
 fn vrf_beside(
     seed: &[u8; 32],
     root: &VrfRoot,
     label: &str,
     keystore: &Path,
+    log_lifetime: u8,
+    short_header: bool,
 ) -> Option<lean_vrf::VrfKey> {
-    let loaded = level_caches::read(keystore, Tree::Vrf).and_then(|cache| {
+    let last = level_caches::last_index(log_lifetime);
+    let read = level_caches::read(keystore, Tree::Vrf, log_lifetime, short_header);
+    let loaded = read.and_then(|cache| {
         cache
-            .map(|cache| lean_vrf::VrfKey::from_level(*seed, root, &cache.nodes))
+            .map(|cache| lean_vrf::VrfKey::from_level(*seed, root, last, &cache.nodes))
             .transpose()
             .map_err(|err| err.to_string())
     });
@@ -841,9 +932,10 @@ fn vrf_beside(
 /// The leanXMSS key: from the account's tree cache when there is one that
 /// loads for this seed, public key and range, built otherwise. The key files'
 /// cache (with the account it is kept under) is read first, then `remote`'s
-/// (`--xmss-cache-url`), then, for a full key, the one beside its keystore.
-/// Its public key must be the keystore's; see the module documentation for
-/// what is checked.
+/// (`--xmss-cache-url`), then the one beside its keystore. `lifetimes` are
+/// those a current keystore records. The key's public key must be the
+/// keystore's; see the module documentation for what is checked.
+#[allow(clippy::too_many_arguments)]
 fn load_xmss(
     seed: &[u8; 32],
     pubkey: &XmssPubkey,
@@ -852,6 +944,7 @@ fn load_xmss(
     files: Option<(&KeyFiles, u64)>,
     leaves: &RangeInclusive<u32>,
     remote: Option<(&CacheFile, &AccountPath)>,
+    lifetimes: Option<LogLifetimes>,
 ) -> std::result::Result<lean_xmss::SecretKey, String> {
     let public = lean_xmss::PublicKey::from(pubkey);
     let not_the_keystores = || {
@@ -893,23 +986,30 @@ fn load_xmss(
             ),
         }
     }
-    if *leaves == (0..=u32::MAX) {
-        let loaded = level_caches::read(keystore, Tree::Xmss).and_then(|cache| {
-            cache
-                .map(|cache| {
-                    lean_xmss::SecretKey::from_level(seed, &public, cache.level, &cache.nodes)
-                })
-                .transpose()
-                .map_err(|err| err.to_string())
-        });
-        match loaded {
-            Ok(Some(key)) => return Ok(key),
-            Ok(None) => {}
-            Err(err) => warn!(
+    if let Some((log_lifetime, short_header)) =
+        beside_lifetime(lifetimes.map(|lifetimes| Some(lifetimes.xmss)), leaves)
+    {
+        let ignored = |err: &dyn std::fmt::Display| {
+            warn!(
                 key = label,
                 %err,
                 "The leanXMSS cache does not load for this keystore; building the key instead"
-            ),
+            )
+        };
+        match level_caches::read(keystore, Tree::Xmss, log_lifetime, short_header) {
+            Ok(Some(LevelCache { level, nodes })) => {
+                match lean_xmss::SecretKey::from_level(seed, &public, *leaves.end(), level, &nodes)
+                {
+                    Ok(key) => return Ok(key),
+                    // As of the key files' cache above.
+                    Err(err @ lean_xmss::LeanXmssError::CacheNotOfSeed { .. }) => {
+                        return Err(err.to_string());
+                    }
+                    Err(err) => ignored(&err),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => ignored(&err),
         }
     }
     let width = u64::from(*leaves.end()) - u64::from(*leaves.start()) + 1;
@@ -930,9 +1030,10 @@ fn load_xmss(
     Ok(key)
 }
 
-/// Refuse a cache over another range than the parameters file's: the two
-/// files are of different keys, and building over the parameters' range would
-/// take one side of a disagreement nobody has looked at.
+/// Refuse a cache over another range than the key's, which the keystore or the
+/// parameters file names: the two files are of different keys, and building
+/// over the key's range would take one side of a disagreement nobody has
+/// looked at.
 fn check_cache_range<T: PartialEq + std::fmt::Display>(
     what: &str,
     unit: &str,
@@ -941,8 +1042,8 @@ fn check_cache_range<T: PartialEq + std::fmt::Display>(
 ) -> std::result::Result<(), String> {
     match cached {
         Some(cached) if cached != named => Err(format!(
-            "the {what} is over {unit} {}..={}, the parameters file names {}..={}: the key files \
-             are not of one key",
+            "the {what} is over {unit} {}..={}, the key is over {}..={}: the key files are not of \
+             one key",
             cached.start(),
             cached.end(),
             named.start(),
@@ -1308,6 +1409,7 @@ mod tests {
             [9; 16],
             key.pubkey,
             identity,
+            None,
             path,
             "",
             "",
@@ -1407,10 +1509,13 @@ mod tests {
 
         let name = format!("0x{}", hex::encode(directory.keys[0].pubkey.0));
         std::fs::write(directory.secrets_dir.join(&name), "not the password").unwrap();
-        assert!(matches!(
-            PqKeyStore::from_definitions(&definitions, &options(&directory)),
-            Err(Error::KeystoreBadPassword)
-        ));
+        match PqKeyStore::from_definitions(&definitions, &options(&directory)) {
+            Err(Error::PqKeys { path, reason }) => {
+                assert!(path.contains(&name), "{path}");
+                assert!(reason.contains("wrong password"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
         std::fs::write(directory.secrets_dir.join(&name), "orbit-test-password\n").unwrap();
         assert!(PqKeyStore::from_definitions(&definitions, &options(&directory)).is_ok());
 
@@ -1464,6 +1569,7 @@ mod tests {
                 role: Role::Validator,
                 vrf_root: Some(own.vrf_root),
             },
+            None,
             Some(own.path),
             "",
             "",
@@ -1494,7 +1600,7 @@ mod tests {
             match PqKeyStore::from_definitions(&definitions, &options(&directory)) {
                 Err(Error::PqKeys { reason, .. }) => {
                     assert!(reason.contains(what), "{reason}");
-                    assert!(reason.contains("parameters file names"), "{reason}");
+                    assert!(reason.contains("the key is over"), "{reason}");
                 }
                 other => panic!("{other:?}"),
             }
@@ -2194,5 +2300,235 @@ voting_keystore_password_path: /nowhere
         };
         let store = PqKeyStore::from_definitions(&definitions, &options).unwrap();
         assert_eq!(store.len(), 2);
+    }
+
+    /// Keystores of the current format beside pq-keys' files: loaded over the
+    /// ranges they record, with or without the caches, and refused with files
+    /// that name others, or when shortened keys are not allowed.
+    #[test]
+    fn current_keystores_load_over_the_ranges_they_record() {
+        let mut spec = KeySpec::new(2, 0..=15, 0..=63);
+        spec.chain_id = 3_151_908;
+        spec.current = true;
+        for caches in [true, false] {
+            spec.caches = caches;
+            let dir = tempfile::tempdir().unwrap();
+            let directory = write_key_directory(dir.path(), &spec);
+            let definitions = discovered(&directory);
+            let allowed = LoadOptions {
+                allow_pruned: true,
+                chain_id: Some(3_151_908),
+                ..options(&directory)
+            };
+            let load = |options: &LoadOptions| PqKeyStore::from_definitions(&definitions, options);
+            let store = load(&allowed).unwrap();
+            for generated in &directory.keys {
+                let key = store.get(&generated.pubkey).expect("loaded");
+                assert_eq!((key.leaves(), key.slots()), (0..=15, 0..=63));
+                assert_eq!(key.account_path().unwrap().generation, Some(0));
+            }
+            match load(&options(&directory)) {
+                Err(Error::Keystore { reason, .. }) => {
+                    assert!(reason.contains("--allow-devnet-pruning"), "{reason}")
+                }
+                other => panic!("{other:?}"),
+            }
+
+            let parameters = directory.key_files.with_extension("json");
+            let text = std::fs::read_to_string(&parameters).unwrap();
+            std::fs::write(&parameters, text.replace("0:15", "0:31")).unwrap();
+            match load(&allowed) {
+                Err(Error::PqKeys { reason, .. }) => {
+                    assert!(reason.contains("key files name"), "{reason}")
+                }
+                other => panic!("{other:?}"),
+            }
+
+            // With no key files at all the keystore alone is enough.
+            for extension in ["json", "bin", "xmss", "vrf"] {
+                let _ = std::fs::remove_file(directory.key_files.with_extension(extension));
+            }
+            assert_eq!(load(&allowed).unwrap().len(), 2);
+        }
+    }
+
+    /// ERC-8519's shortened validator: its seed, public key, VRF root and
+    /// caches, with nothing else beside the keystore.
+    struct Shortened {
+        _dir: tempfile::TempDir,
+        keystore: PathBuf,
+        password: PathBuf,
+        pubkey: XmssPubkey,
+    }
+
+    const SHORTENED_XMSS: &str = "010d0000000003000000de475bc0e98c313618e30e17cb34f32e5701ae3e";
+    const SHORTENED_VRF: &str = "010200000000070000001260209ae35a612583aae5a9c8e70c6b928980ccab93c138cc6250df03b00d54f36f5e877f89ddc69c022e58f5ea471f40b8419894546f44f43ff52a889a27db4ed738c88643c3ff125b3fbd5aa4bab5";
+
+    impl Shortened {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = hex::decode(
+                "e286c0b665d14c236e86e5bb44eecb2d059c40fb31264802dba2ecbe51cb73385e36bc95a8d91b54",
+            );
+            let this = Self {
+                keystore: dir.path().join("voting-keystore.json"),
+                password: dir.path().join("password"),
+                pubkey: XmssPubkey(bytes.unwrap().try_into().unwrap()),
+                _dir: dir,
+            };
+            std::fs::write(&this.password, "password").unwrap();
+            this.write(2, 3);
+            this
+        }
+
+        /// The keystore, with a checksum of its own, recording these lifetimes.
+        fn write(&self, xmss: u8, vrf: u8) {
+            let root = hex::decode(
+                "365fafdde7525be731d78ac0bfdafb8cb593515d31a6052319eda46c5613efdb41fd9cb5c8cf4654",
+            );
+            let keystore = Erc8519Keystore::encrypt(
+                &[0x11; 32],
+                "password",
+                crate::pq::keystore::Kdf::Pbkdf2 {
+                    salt: vec![0x12; 32],
+                    iterations: 1,
+                },
+                [0x13; 16],
+                self.pubkey,
+                Identity {
+                    chain_id: 12_345,
+                    role: Role::Validator,
+                    vrf_root: Some(VrfRoot(root.unwrap().try_into().unwrap())),
+                },
+                Some(LogLifetimes {
+                    xmss,
+                    vrf: Some(vrf),
+                }),
+                None,
+                "",
+                "",
+            );
+            std::fs::write(&self.keystore, keystore.unwrap().to_json()).unwrap();
+        }
+
+        fn write_cache(&self, extension: &str, hex: &str) {
+            let path = self.keystore.with_extension(extension);
+            std::fs::write(path, hex::decode(hex).unwrap()).unwrap();
+        }
+
+        fn load(&self) -> std::result::Result<Arc<PqKey>, String> {
+            let source = KeySource {
+                keystore: self.keystore.clone(),
+                password: self.password.clone(),
+            };
+            let options = LoadOptions {
+                validators_dir: self.keystore.parent().unwrap().to_path_buf(),
+                allow_pruned: true,
+                ..Default::default()
+            };
+            match PqKeyStore::load(vec![(self.pubkey, source)], &options) {
+                Ok(store) => Ok(store.get(&self.pubkey).unwrap()),
+                Err(Error::PqKeys { reason, .. }) => Err(reason),
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_ercs_shortened_validator_loads_from_its_seed_and_its_caches() {
+        let shortened = Shortened::new();
+        let built = shortened.load().unwrap();
+        assert!(built.xmss.cache_to_bytes().is_some());
+        shortened.write_cache("xmsscache", SHORTENED_XMSS);
+        shortened.write_cache("vrfcache", SHORTENED_VRF);
+        let cached = shortened.load().unwrap();
+        // From the level 13 file, not built around it.
+        assert!(cached.xmss.cache_to_bytes().is_none());
+
+        let root = Root::repeat_byte(0x42);
+        for key in [&built, &cached] {
+            assert_eq!((key.leaves(), key.slots()), (0..=3, 0..=7));
+            // Leaf 0 made the proof of possession, 1 to 3 sign once each, and
+            // then nothing does.
+            let shared = SlashingProtection::in_memory();
+            let mut protection = shared.lock().unwrap();
+            let store = PqKeyStore {
+                keys: BTreeMap::from([(key.pubkey, key.clone())]),
+            };
+            store
+                .bind_leaf_counters(&mut protection, true, None)
+                .unwrap();
+            let mut reserve = || {
+                reserve_leaves(
+                    &mut protection,
+                    std::slice::from_ref(key),
+                    PqSigning::Unslashable,
+                )
+                .pop()
+                .unwrap()
+            };
+            for leaf in 1..=3 {
+                let signature = reserve().unwrap().sign(root).unwrap();
+                assert_eq!(lean_xmss::signature_leaf_index(&signature.0), Ok(leaf));
+                assert!(verifies(key, root, &signature));
+            }
+            assert!(matches!(reserve(), Err(Error::LeafCounter { .. })));
+            assert!(key.vrf_proof(7).is_ok());
+            assert!(key.vrf_proof(8).is_err());
+        }
+        for slot in [0, 5, 7] {
+            assert_eq!(
+                built.vrf_proof(slot).unwrap(),
+                cached.vrf_proof(slot).unwrap()
+            );
+        }
+
+        // Another lifetime under a checksum of its own: the leanXMSS one is in
+        // the public parameter, the VRF one shows in the root.
+        shortened.write(3, 3);
+        assert!(
+            shortened
+                .load()
+                .unwrap_err()
+                .contains("is not the keystore's public key")
+        );
+        shortened.write(2, 4);
+        assert!(shortened.load().unwrap_err().contains("VRF tree"));
+    }
+
+    /// A key with one leaf has none left once that signed its proof of
+    /// possession.
+    #[test]
+    fn a_key_of_one_leaf_signs_nothing() {
+        let mut node = Node::new();
+        let dir = tempfile::tempdir().unwrap();
+        node.directory = write_key_directory(dir.path(), &KeySpec::new(1, 0..=0, 0..=0));
+        node.definitions = discovered(&node.directory);
+        let mut running = node.start(true, None).unwrap();
+        assert_eq!(running.key().remaining(&running.protection), 0);
+        assert!(matches!(running.sign(), Err(Error::LeafCounter { .. })));
+    }
+
+    /// A cache beside the keystore that hashes to its public key with nodes
+    /// the seed does not give refuses the key: none built from the seed ends
+    /// on that public key. One that does not hash to it is built around.
+    #[test]
+    fn a_cache_beside_the_keystore_of_another_seed_refuses_the_key() {
+        let mut shortened = Shortened::new();
+        let damaged = SHORTENED_XMSS.replace("de475b", "df475b");
+        shortened.write_cache("xmsscache", &damaged);
+        assert!(shortened.load().is_ok());
+
+        // The seed's public parameter, with the root a made-up node leads to:
+        // `the_ercs_shortened_cache_gives_its_public_key` in the crypto crate.
+        let mut forged = shortened.pubkey.0;
+        forged[20..]
+            .copy_from_slice(&hex::decode("971350efcfa848e6860bd2f52f40f7c1e4df3c08").unwrap());
+        shortened.pubkey = XmssPubkey(forged);
+        shortened.write(2, 3);
+        let file = format!("{}{}", &SHORTENED_XMSS[..20], "77".repeat(20));
+        shortened.write_cache("xmsscache", &file);
+        let refusal = shortened.load().unwrap_err();
+        assert!(refusal.contains("neither the cache nor"), "{refusal}");
     }
 }

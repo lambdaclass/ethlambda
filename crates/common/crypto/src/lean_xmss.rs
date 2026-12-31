@@ -28,7 +28,7 @@
 //! outside its range. The secret is a 32-byte seed; what [`SecretKey`] keeps
 //! beside it is one level of the tree, which [`SecretKey::cache_to_bytes`]
 //! saves and [`SecretKey::from_cache_bytes`] reloads without rehashing.
-//! A full key also loads from any level of [`CACHE_LEVELS`]
+//! A key over leaves `0..=last` also loads from any level of [`CACHE_LEVELS`]
 //! ([`SecretKey::from_level`]), as ERC-8519's `.xmsscache` files store it.
 //!
 //! # What ties a cache to its seed
@@ -304,6 +304,20 @@ fn one_time_leaf(
     internals::wots_pk(public_param, leaf, &ends)
 }
 
+/// The scheme's stand-in for node `index` of `level`, one with no leaf of the
+/// key's range below it.
+fn surrogate(
+    seed: &Seed,
+    public_param: &internals::PublicParam,
+    level: usize,
+    index: u32,
+) -> internals::Digest {
+    let mut out: internals::Digest = [0; internals::N];
+    let address = internals::adrs(internals::ADRS_SURROGATE, 0, level as u32, index);
+    secrets(seed, public_param, &address, &mut out);
+    out
+}
+
 /// Node `j` of [`CACHED_LEVEL`] as `seed` gives it, for the key of public
 /// parameter `public_param` over `leaves`: rebuilt from the one-time keys
 /// below it, at most `2^10`. The scheme's own rule: a node with no leaf of
@@ -315,12 +329,7 @@ fn cached_node(
     leaves: &RangeInclusive<LeafIndex>,
     j: LeafIndex,
 ) -> internals::Digest {
-    let surrogate = |level: usize, index: u32| {
-        let mut out: internals::Digest = [0; internals::N];
-        let address = internals::adrs(internals::ADRS_SURROGATE, 0, level as u32, index);
-        secrets(seed, public_param, &address, &mut out);
-        out
-    };
+    let surrogate = |level, index| surrogate(seed, public_param, level, index);
     // Whether a leaf of the range is below node `index` of `level`.
     let is_real = |level: usize, index: u32| {
         (leaves.start() >> level..=leaves.end() >> level).contains(&index)
@@ -365,7 +374,7 @@ pub struct SecretKey(Expanded);
 enum Expanded {
     /// The scheme's own, from its level 10 up.
     Scheme(scheme::LeanXmssExpandedSecretKey),
-    /// A full key's, from another level up.
+    /// One from another level up, over leaf 0 up to a last one.
     Level(level_key::LevelKey),
 }
 
@@ -434,9 +443,10 @@ impl SecretKey {
         Ok(key)
     }
 
-    /// The full key of `seed`, over every leaf, from the nodes of one level of
-    /// its tree, node 0 first: ERC-8519's cache. `level` must be one of
-    /// [`CACHE_LEVELS`].
+    /// The key of `seed` over leaves `0..=last` from the nodes of one level of
+    /// its tree that have a leaf of the range below them, node 0 first:
+    /// ERC-8519's cache. `level` must be one of [`CACHE_LEVELS`], and `last`
+    /// one below a power of two.
     ///
     /// `public_key` and the nodes are held to each other and to the seed as
     /// [`Self::from_cache_bytes`] holds them, and every node a signature's
@@ -446,13 +456,14 @@ impl SecretKey {
     pub fn from_level(
         seed: &Seed,
         public_key: &PublicKey,
+        last: LeafIndex,
         level: usize,
         nodes: &[u8],
     ) -> Result<Self, LeanXmssError> {
         let (nodes, []) = nodes.as_chunks::<{ internals::N }>() else {
             return Err(LeanXmssError::CacheMismatch);
         };
-        level_key::LevelKey::load(seed, public_key.0, level, nodes.to_vec())
+        level_key::LevelKey::load(seed, public_key.0, last, level, nodes.to_vec())
             .map(|key| Self(Expanded::Level(key)))
     }
 
@@ -477,7 +488,18 @@ impl SecretKey {
     pub fn leaf_indices(&self) -> RangeInclusive<LeafIndex> {
         match &self.0 {
             Expanded::Scheme(key) => key.leaf_indices(),
-            Expanded::Level(_) => 0..=LeafIndex::MAX,
+            Expanded::Level(key) => key.leaf_indices(),
+        }
+    }
+
+    /// Does ahead of time what the first signature under `leaf_index`'s stored
+    /// node would do: rebuild its subtree, which a key of another level
+    /// ([`Self::from_level`]) keeps for the leaves after it. The scheme's own
+    /// key rebuilds its small one for every signature and keeps none.
+    pub fn prepare(&self, leaf_index: LeafIndex) -> Result<(), LeanXmssError> {
+        match &self.0 {
+            Expanded::Scheme(_) => Ok(()),
+            Expanded::Level(key) => key.prepare(leaf_index),
         }
     }
 
