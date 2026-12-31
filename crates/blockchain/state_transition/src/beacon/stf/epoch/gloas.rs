@@ -93,11 +93,8 @@ use crate::beacon::primitives::Gwei;
 /// The steps from justification through the effective-balance updates, the
 /// builder payments and this module's [`process_pending_deposits`] included,
 /// run as one registry pass where the state allows it, the same driver
-/// electra and fulu use; see `super::single_pass`. A heze state never fuses
-/// (`single_pass::can_fuse`): it runs those steps one by one
-/// (`super::electra::process_unfused_steps`), which leave out the eth1 data
-/// reset for it and reach `initiate_validator_exit`, and with it the removal
-/// of an ejected validator's post-quantum registration, on every ejection.
+/// electra and fulu use; see `super::single_pass`. Heze's pass is gloas's
+/// without the eth1 data reset.
 pub fn process_epoch(state: &mut BeaconState, config: &Config) -> Result<()> {
     super::single_pass::process_steps_through_effective_balances(state, config)?;
     super::process_slashings_reset(state)?;

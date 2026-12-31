@@ -1,4 +1,4 @@
-# Planted bug: beacon_block gossip and the publish route drop EIP-8560's REJECT for a gloas block
+# Planted bug: beacon_block gossip drops EIP-8560's REJECT for a gloas block
 # Invariant: FC-001
 # Expect: beacon::gossip::block::tests::eip_8560_rejects_a_gloas_block_carrying_an_attester_slashing
 diff --git a/crates/blockchain/state_transition/src/beacon/gossip/block.rs b/crates/blockchain/state_transition/src/beacon/gossip/block.rs

@@ -1421,17 +1421,15 @@ impl BeaconState {
     }
 
     /// Shares `inactivity_scores` with `base`'s where both states keep the
-    /// same list kind (altair through fulu, both gloas, or both heze). Phase0
+    /// same list kind (altair through fulu, or both in the gloas family). Phase0
     /// has no scores, so any pairing with it does nothing, as does a pair
     /// straddling the gloas upgrade.
     ///
-    /// Gloas and heze are matched first, by name, for the reason
+    /// The gloas family is matched first, for the reason
     /// [`Self::rebase_participation_on`] gives.
     fn rebase_inactivity_scores_on(&mut self, base: &BeaconState) {
-        if let (BeaconState::Gloas(state), BeaconState::Gloas(base)) = (&mut *self, base) {
-            state.inactivity_scores.rebase_on(&base.inactivity_scores);
-        } else if let (BeaconState::Heze(state), BeaconState::Heze(base)) = (&mut *self, base) {
-            state.inactivity_scores.rebase_on(&base.inactivity_scores);
+        if let (Some(state), Some(base)) = (self.gloas_family_mut(), base.gloas_family()) {
+            state.inactivity_scores.rebase_on(base.inactivity_scores);
         } else if let (Ok((_, _, scores)), Ok((_, _, InactivityScoresRef::Bounded(base_scores)))) = (
             self.altair_validator_lists_mut(),
             base.altair_validator_lists(),

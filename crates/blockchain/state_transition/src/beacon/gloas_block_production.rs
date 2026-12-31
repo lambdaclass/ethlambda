@@ -75,7 +75,6 @@ use ethlambda_types::beacon::{
 /// request, which no gloas payload has.
 pub type ProposalRequests = heze::ExecutionRequests;
 
-/// `requests` as gloas's container, for a gloas block or envelope.
 /// `items` as the bounded list a container field holds. Past the list's
 /// limit the value would not decode anywhere else, so building one is the
 /// specification's failed assertion, as constructing it would be there.
@@ -86,6 +85,7 @@ where
     C::try_from(items).map_err(|_| Error::SpecAssert(limit))
 }
 
+/// `requests` as gloas's container, for a gloas block or envelope.
 fn gloas_requests(requests: &ProposalRequests) -> Result<ExecutionRequests> {
     requests.to_gloas().ok_or(Error::SpecAssert(
         "a gloas payload carries no post-quantum registration request",
@@ -108,8 +108,16 @@ pub fn apply_parent_execution_payload(
             active_balances,
             pubkey_indices,
         ),
-        // Gloas, and any other fork for the error gloas's own function gives.
-        _ => stf::gloas::apply_parent_execution_payload(
+        // Gloas, and any earlier fork for the error gloas's own function gives.
+        ForkName::Gloas
+        | ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Lean => stf::gloas::apply_parent_execution_payload(
             state,
             &gloas_requests(requests)?,
             config,
@@ -752,7 +760,16 @@ pub fn assemble_gloas_block(
     // two forks' containers have different roots even when empty.
     let execution_requests_root = match state.fork_name() {
         ForkName::Heze => inputs.execution_requests.hash_tree_root(),
-        _ => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
+        // An earlier fork fails on the bid below, which it has no field for.
+        ForkName::Gloas
+        | ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Lean => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
     };
     let bid = ExecutionPayloadBid {
         parent_block_hash: payload.parent_hash,

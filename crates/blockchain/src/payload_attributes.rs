@@ -525,10 +525,10 @@ fn prepare_gloas_proposal_on(
 
     // A gloas or heze head's payload is in its envelope; an earlier head's
     // ran inside the block, and has no requests for this block to carry.
-    let head_has_envelope = matches!(
-        store.get_signed_block(&head_root),
-        Ok(Some(block)) if block.execution_payload_bid().is_some()
-    );
+    let head_has_envelope = store
+        .get_signed_block(&head_root)
+        .map_err(|_| ProposalError::Internal("store read failed"))?
+        .is_some_and(|block| block.execution_payload_bid().is_some());
     let parent_requests: ProposalRequests = if build_on_full && head_has_envelope {
         let envelope = store
             .get_execution_payload_envelope(&head_root)

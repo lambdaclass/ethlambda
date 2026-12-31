@@ -725,7 +725,8 @@ libssz's `ProgressiveList`. The exceptions stay tree-backed, through
 `ethlambda_ssz_tree::ProgressiveList`, which has the same persistent nodes,
 update buffer and rebase as the bounded `List` and the same method set, so a
 gloas or heze state shares subtrees with its parent the way earlier ones do:
-`validators` and `balances`, the inactivity scores and `pending_deposits`. The
+`validators` and `balances`, the inactivity scores, `pending_deposits` and
+heze's `validator_pq_registrations`. The
 two participation lists are `ProgressiveFlatList`s, to the bounded `FlatList`
 what `ProgressiveList` is to `List`.
 
@@ -894,14 +895,16 @@ request types `0x05`/`0x06` in the list.
 - EIP-8365: `apply_pending_deposit` creates no validator with `0x00`
   credentials for a deposit processed at `HEZE_FORK_EPOCH` or later, ahead of
   the signature check.
-- EIP-8483: the parent payload's two registration lists are bounded and
-  processed in `stf::heze::apply_parent_execution_payload`. A full parent
+- EIP-8483: the parent payload's two registration lists are processed in
+  `stf::heze::apply_parent_execution_payload`; their list types hold the limit
+  of 1,024 requests each wherever they are read. A full parent
   from before the fork is verified against gloas's `ExecutionRequests`
   (`process_parent_execution_payload`). Nothing removes a registration: an
   exit or a consolidation keeps it, and its key stays taken (#6050).
   A payload brings up to 1,024 registrations to a list that grows towards one
-  entry per validator, so `RegisteredValidators` indexes the list by validator
-  and by key once per payload instead of scanning it for each request, and
+  entry per validator, so `NamedRegistrations` reads the registry and the list
+  once per payload for what its requests name instead of searching them for each
+  request, and
   `ValidatorPqRegistrations` is an `ethlambda_ssz_tree::ProgressiveList`, which
   rehashes only what changed.
 - The rules are consensus-specs `v1.7.5`'s: a
@@ -1343,11 +1346,9 @@ that fork, so its tree is reported as one ignored trial,
 - `get_checkpoint_state` names the `store.checkpoint_states` lookup (#6045),
   with no change in behavior.
 
-The bid-selection preference re-check (#5916) remains a separate follow-up.
-Bid gossip validation already requires matching held preferences and checks
-the fee recipient and gas-limit compatibility. Selection already filters the
-fee recipient when preferences are held, but that does not complete the
-preference re-check.
+Bid gossip validation requires matching held preferences and checks the fee
+recipient and gas-limit compatibility. Bid selection checks both again against
+the proposer's own preferences (#5916, `gloas_proposal.rs`).
 
 ## Accounting for every fork directory
 

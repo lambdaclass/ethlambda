@@ -78,7 +78,8 @@ pub(crate) fn require_consensus_version(
 
 /// `POST /eth/v1/beacon/execution_payload_bids`.
 ///
-/// 1. `Eth-Consensus-Version` is required, and must name gloas.
+/// 1. `Eth-Consensus-Version` is required, and must name gloas
+///    or heze.
 /// 2. An identical bid already pooled is a success without republishing, so a
 ///    builder that retries does not flood the topic.
 /// 3. The cheap rules run inline and the stateful ones (cached states, the

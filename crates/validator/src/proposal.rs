@@ -248,7 +248,17 @@ async fn sign_envelope<B: BeaconNodeApi>(
             envelope.builder_index()
         )));
     }
+    // A node answering with another fork's container would have this client
+    // sign what no node accepts.
     let fork = envelope.fork();
+    let expected = context.config().fork_at_epoch(compute_epoch_at_slot(slot));
+    if fork != expected {
+        return Err(Error::InconsistentResponse(format!(
+            "envelope for slot {slot} is a {} one, and the slot is in {}",
+            fork.as_str(),
+            expected.as_str()
+        )));
+    }
 
     let signature = context
         .sign_execution_payload_envelope(method, pubkey, &envelope, slot)

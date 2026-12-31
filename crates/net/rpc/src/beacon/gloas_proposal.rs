@@ -2011,7 +2011,7 @@ fn decode_envelope_body(
             let blobs = supplied(&contents.blobs, &contents.kzg_proofs);
             Ok((contents.signed_execution_payload_envelope.into(), blobs))
         }
-        (_, true) => {
+        (ForkName::Gloas, true) => {
             let contents = encoding
                 .decode::<GloasSignedEnvelopeContents>(body)
                 .ok_or_else(not_contents)?;
@@ -2024,12 +2024,25 @@ fn decode_envelope_body(
                 .ok_or_else(not_envelope)?;
             Ok((signed.into(), None))
         }
-        (_, false) => {
+        (ForkName::Gloas, false) => {
             let signed = encoding
                 .decode::<gloas::SignedExecutionPayloadEnvelope>(body)
                 .ok_or_else(not_envelope)?;
             Ok((signed.into(), None))
         }
+        (
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Lean,
+            _,
+        ) => Err(ApiError::BadRequest(
+            "Eth-Consensus-Version must be gloas or heze",
+        )),
     }
 }
 

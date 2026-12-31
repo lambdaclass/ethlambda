@@ -2,8 +2,8 @@
 //! `SignedExecutionPayloadEnvelope`, revealing the payload its bid committed to.
 //!
 //! A heze envelope goes through the same rules: heze modifies none. The limits
-//! of the two request lists its wider `ExecutionRequests` adds (EIP-8483) are
-//! checked with gloas's request limits; every rule reads the envelope through
+//! of the two request lists its wider `ExecutionRequests` adds (EIP-8483) hold
+//! at decoding, as gloas's do; every rule reads the envelope through
 //! the fork-tagged
 //! [`SignedExecutionPayloadEnvelope`](crate::beacon::containers::SignedExecutionPayloadEnvelope)
 //! and its block through accessors both forks' blocks answer.
@@ -25,11 +25,10 @@
 //!   specification's "MAY be queued"), and so is a block whose post-state
 //!   exists but is not cached, since the chain actor verifies the signature
 //!   itself.
-//! - The block-independent limits (withdrawal and request counts, and no
-//!   empty transaction) run in [`cheap_checks`], so a message that no block
-//!   could make valid is never queued. v1.7.0-beta.6 dropped the two count
-//!   rules, whose limits decoding now enforces (consensus-specs #5642); they
-//!   stay for an envelope built in memory.
+//! - The rule that no transaction is empty runs in [`cheap_checks`], so a
+//!   message that no block could make valid is never queued. The withdrawal and
+//!   request counts have no rule since v1.7.0-beta.6: decoding enforces them
+//!   (consensus-specs #5642).
 //! - The finalized-slot `IGNORE` runs in [`cheap_checks`], ahead of the block
 //!   lookups the specification places before it. Both outcomes are `IGNORE`, so
 //!   only the metric label can differ, and an envelope too old to matter is
@@ -327,7 +326,6 @@ fn block_rules(
     if envelope.execution_requests_root() != bid.execution_requests_root {
         return reject(RejectReason::ExecutionRequestsRootMismatch);
     }
-    // The request-count and withdrawal-count limits ran in `cheap_checks`.
     // [REJECT] The transaction count is within what the parent payload's gas
     // limit allows (#5802).
     let block_root = envelope.beacon_block_root();

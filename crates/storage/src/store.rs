@@ -1242,7 +1242,10 @@ pub(crate) struct BeaconScratch {
     pub(crate) verified_payloads: HashSet<H256>,
     /// `verified_payloads` by execution block hash, with the block's root and
     /// the payload's gas limit: what a builder's bid is judged on, read per
-    /// gossiped bid without decoding an envelope.
+    /// gossiped bid without decoding an envelope. Not pruned at finality (it
+    /// grows with `verified_payloads`, some 1 MB a day on mainnet): when the
+    /// finalized block's own payload was never revealed, bids still build on a
+    /// payload from below it.
     pub(crate) verified_payload_hashes: HashMap<ExecutionBlockHash, (H256, u64)>,
     /// Each imported block's payload link (which rules it is handled under,
     /// and which of its parent's payload branches it builds on), so the head

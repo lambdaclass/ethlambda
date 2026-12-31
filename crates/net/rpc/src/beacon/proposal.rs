@@ -492,9 +492,21 @@ fn check_gloas_block(
         ForkName::Heze => encoding
             .decode::<containers::heze::SignedBeaconBlock>(&body)
             .map(containers::SignedBeaconBlock::Heze),
-        _ => encoding
+        ForkName::Gloas => encoding
             .decode::<containers::gloas::SignedBeaconBlock>(&body)
             .map(containers::SignedBeaconBlock::Gloas),
+        ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Lean => {
+            return Err(ApiError::BadRequest(
+                "Eth-Consensus-Version must be gloas or heze",
+            ));
+        }
     }
     .ok_or(ApiError::BadRequest(
         "the body is not the fork's SignedBeaconBlock",

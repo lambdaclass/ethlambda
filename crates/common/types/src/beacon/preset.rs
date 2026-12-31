@@ -549,8 +549,8 @@ pub mod mainnet {
     pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
 
     /// Heze (EIP-8483): how many validator PQ registration requests one
-    /// execution payload may carry. The list itself is progressive, so this
-    /// is checked where the requests are read, not by the type.
+    /// execution payload may carry. The list is progressive, so this limit is
+    /// no part of its root; its type holds it at decoding.
     pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
 
     /// Heze (EIP-8483): the builder counterpart of
@@ -1103,8 +1103,8 @@ pub mod minimal {
     pub const MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD: u64 = 16;
 
     /// Heze (EIP-8483): how many validator PQ registration requests one
-    /// execution payload may carry. The list itself is progressive, so this
-    /// is checked where the requests are read, not by the type.
+    /// execution payload may carry. The list is progressive, so this limit is
+    /// no part of its root; its type holds it at decoding.
     pub const MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64 = 1_024;
 
     /// Heze (EIP-8483): the builder counterpart of
