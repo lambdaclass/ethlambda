@@ -540,9 +540,17 @@ pub const VRF_SECRET_BATCH_SIZE: u64 = 1 << 10;
 /// the top bit of its first byte set, so no BLS key starts with it.
 pub const XMSS_DEPOSIT_PREFIX: [u8; 8] = [0; 8];
 
-/// The [`Validator`](super::containers::pq::Validator) record's `version`
-/// (Izar): every record the specification builds has version 0.
-pub const VALIDATOR_RECORD_VERSION: u8 = 0;
+/// The `version` of a [`Validator`](super::containers::pq::Validator) record
+/// the Izar upgrade left without a registered key: by its heze withdrawal
+/// credentials, `0x00`, `0x01` or `0x02`. No rule reads it.
+pub const BLS_VALIDATOR_VERSION: u8 = 0;
+/// See [`BLS_VALIDATOR_VERSION`].
+pub const ETH1_VALIDATOR_VERSION: u8 = 1;
+/// See [`BLS_VALIDATOR_VERSION`].
+pub const COMPOUNDING_VALIDATOR_VERSION: u8 = 2;
+/// The `version` of a validator with a post-quantum key: one registered before
+/// the Izar upgrade, or deposited after it.
+pub const PQ_VALIDATOR_VERSION: u8 = 3;
 
 #[cfg(test)]
 mod tests {

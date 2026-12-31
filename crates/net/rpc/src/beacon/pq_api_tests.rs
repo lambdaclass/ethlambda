@@ -301,6 +301,14 @@ async fn the_spec_reports_every_pq_key() {
         ),
         ("ORBIT_SIZE", config.orbit_size.0.to_string()),
         (
+            "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR",
+            config.activation_churn_limit_quotient_izar.0.to_string(),
+        ),
+        (
+            "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
+            config.core_entry_churn_limit_quotient.0.to_string(),
+        ),
+        (
             "ATTESTATION_SUBNET_COUNT_IZAR",
             config.attestation_subnet_count_izar.0.to_string(),
         ),

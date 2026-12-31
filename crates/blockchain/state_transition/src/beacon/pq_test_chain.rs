@@ -1096,7 +1096,7 @@ mod tests {
 
     /// The measurements cycle grows and wraps the core with a fixed orbit, and
     /// keeps one core through each hold even when its members' rank changes
-    /// (consensus-specs `orbit-measurements-v1.7.4`, `test_core_size_cycle`).
+    /// (consensus-specs `orbit-measurements-v1.7.5`, `test_core_size_cycle`).
     #[test]
     fn the_core_size_cycle_ranks_a_core_at_each_size_and_holds_it() {
         use crate::beacon::config::{CoreSizeCycleEpochs, CoreSizeHoldEpochs, CoreSizeMax};

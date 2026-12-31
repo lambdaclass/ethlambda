@@ -268,6 +268,7 @@ fn extra_entries() -> impl Iterator<Item = (&'static str, String)> {
                 MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
                 MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
                 MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD,
+                MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR,
             )
         };
     }

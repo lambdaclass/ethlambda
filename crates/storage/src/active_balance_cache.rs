@@ -43,6 +43,9 @@ pub use crate::committee_cache::Lookup;
 pub struct ActiveBalanceKey {
     pub epoch: Epoch,
     pub decision_root: Root,
+    /// Whether the total is of the epoch's core alone (Izar) rather than of
+    /// every active validator.
+    pub core_only: bool,
 }
 
 /// How many distinct totals stay resident in an [`ActiveBalanceCache`].
@@ -123,6 +126,7 @@ mod tests {
         ActiveBalanceKey {
             epoch,
             decision_root: Root::repeat_byte(decision_root),
+            core_only: false,
         }
     }
 

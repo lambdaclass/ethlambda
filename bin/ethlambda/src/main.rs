@@ -2219,6 +2219,8 @@ fn first_config_difference(
         core_size_cycle_epochs: _,
         core_size_hold_epochs: _,
         orbit_size: _,
+        activation_churn_limit_quotient_izar: _,
+        core_entry_churn_limit_quotient: _,
 
         // Fork choice: weighting/timing knobs a node applies to its own view
         // of the chain. They change which head a node *prefers*, not which
@@ -2411,6 +2413,8 @@ fn first_config_difference(
             core_size_cycle_epochs,
             core_size_hold_epochs,
             orbit_size,
+            activation_churn_limit_quotient_izar,
+            core_entry_churn_limit_quotient,
         );
     }
     None
@@ -4090,7 +4094,7 @@ validators:
         let persisted = Config::mainnet();
         let scheduled = Config::mainnet().with_fork_epoch(ForkName::Pq, 500_000);
         type Change = fn(&mut Config);
-        let changes: [(&str, Change); 6] = [
+        let changes: [(&str, Change); 8] = [
             ("core_size:", |config| config.core_size = CoreSize(448)),
             ("core_size_max:", |config| {
                 config.core_size_max = CoreSizeMax(19_456)
@@ -4102,6 +4106,12 @@ validators:
                 config.core_size_hold_epochs = CoreSizeHoldEpochs(4)
             }),
             ("orbit_size:", |config| config.orbit_size = OrbitSize(64)),
+            ("activation_churn_limit_quotient_izar:", |config| {
+                config.activation_churn_limit_quotient_izar.0 = 8
+            }),
+            ("core_entry_churn_limit_quotient:", |config| {
+                config.core_entry_churn_limit_quotient.0 = 16
+            }),
             ("unregistered_validator_withdrawability_delay:", |config| {
                 config.unregistered_validator_withdrawability_delay =
                     UnregisteredValidatorWithdrawabilityDelay(8)

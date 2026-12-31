@@ -665,6 +665,11 @@ pub mod mainnet {
     /// Bounds the PQ `ExecutionRequests.validator_deposits` (EIP-8394).
     pub const MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD: u64 = 64;
 
+    // --- Pending deposits processing ---
+
+    /// The most pending validator deposits an epoch processes from Izar on.
+    pub const MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR: u64 = 128;
+
     /// The most a validator's effective balance, and its sweep threshold, may
     /// reach from Izar on (EIP-8561): 8,192 ETH.
     pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
@@ -1263,6 +1268,11 @@ pub mod minimal {
     /// Bounds the PQ `ExecutionRequests.validator_deposits` (EIP-8394).
     pub const MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD: u64 = 64;
 
+    // --- Pending deposits processing ---
+
+    /// The most pending validator deposits an epoch processes from Izar on.
+    pub const MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR: u64 = 128;
+
     /// The most a validator's effective balance, and its sweep threshold, may
     /// reach from Izar on (EIP-8561): 8,192 ETH.
     pub const MAX_EFFECTIVE_BALANCE_IZAR: u64 = 8_192_000_000_000;
@@ -1559,6 +1569,7 @@ shared! {
     MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD: u64,
     MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD: u64,
     MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD: u64,
+    MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR: u64,
     ATTESTING_SET_EPOCHS: usize,
     MAX_ATTESTATIONS_IZAR: usize,
     MAX_EFFECTIVE_BALANCE_IZAR: u64,
@@ -2242,15 +2253,15 @@ mod tests {
             MAX_ATTESTATION_SIGNATURES_PER_BLOCK, MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
             MAX_LEGACY_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD,
             MAX_VALIDATOR_DEPOSIT_REQUESTS_PER_PAYLOAD,
+            MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR,
             MAX_EFFECTIVE_BALANCE_IZAR,
         );
     }
 
-    /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` at
-    /// consensus-specs master (`b118d368`, what v1.7.5 will be) with the values
-    /// of `orbit-measurements-v1.7.4` (`4f13fb1d`), key for key. That branch
-    /// raises mainnet's `ATTESTING_SET_LIMIT` (master's is 16,384) and
-    /// `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (master's is 576).
+    /// The Izar preset files' values, `presets/{mainnet,minimal}/izar.yaml` on
+    /// consensus-specs `orbit-measurements-v1.7.5` (`3da78e0f`), key for key.
+    /// That branch raises mainnet's `ATTESTING_SET_LIMIT` (v1.7.5's is 16,384)
+    /// and `MAX_ATTESTATION_SIGNATURES_PER_BLOCK` (v1.7.5's is 576).
     #[test]
     fn izar_values_match_the_specifications_preset_files() {
         assert_eq!((mainnet::PTC_SIZE_IZAR, minimal::PTC_SIZE_IZAR), (64, 8));
@@ -2260,6 +2271,13 @@ mod tests {
             (32_768, 16_384)
         );
         assert_eq!(mainnet::MAX_ATTESTATIONS_IZAR, 16);
+        assert_eq!(
+            (
+                mainnet::MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR,
+                minimal::MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR
+            ),
+            (128, 128)
+        );
         assert_eq!(
             (
                 mainnet::MAX_ATTESTATION_SIGNATURES_PER_BLOCK,

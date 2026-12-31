@@ -177,7 +177,7 @@ fn check_pq(handler: &str, case: &Case) -> Option<Result<(), String>> {
 
 /// The mainnet `ssz_limit` cases, by handler and name, that want one index past
 /// v1.7.4's `ATTESTING_SET_LIMIT` of 16,384 refused. The core size sweep
-/// (consensus-specs `orbit-measurements-v1.7.4`) doubles the limit, so here
+/// (consensus-specs `orbit-measurements-v1.7.5`) doubles the limit, so here
 /// they decode. `at_limit` still runs, and `preset.rs` pins the raised limit.
 const SWEPT_LIMITS: &[(&str, &str)] = &[
     ("AttestingSet", "core_over_limit"),

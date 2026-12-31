@@ -904,7 +904,7 @@ request types `0x05`/`0x06` in the list.
 ## PQ (Izar)
 
 **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at
-`b118d368`, ahead of the pinned `v1.7.4` and on the way to `v1.7.5`; #6044
+`v1.7.5`, ahead of the vectors, which are still `v1.7.4`'s; #6044
 merged PQ Orbit into it, #6056 dropped EIP-8205; orb-devnet-2) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
 Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
 and selector 9 inside it. It lives in
@@ -1022,8 +1022,13 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
 - Every signature is leanXMSS and checked on its own, never in the BLS batch;
   an attestation carries one per attester, in validator-index order.
 - **`get_active_validator_indices` means the attesting set** (core and orbit)
-  at PQ, so committees, the total active balance, every churn limit, the
-  builder quorum and slashings do too. The base reward and the proposer draw
+  at PQ, so committees, the total active balance, the builder quorum and
+  slashings do too. The churn limits are shares of the core's stake alone
+  (`get_total_core_balance`, #6134), read through block processing's
+  `ActiveBalanceCache`: activation `ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR` with no
+  maximum, core entry `CORE_ENTRY_CHURN_LIMIT_QUOTIENT` (#6133), and exits and
+  consolidations with gloas's quotients. An epoch processes at most
+  `MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR` deposits (#6120). The base reward and the proposer draw
   read the whole active stake (`get_total_active_stake`,
   `get_attesting_candidates`). A state holds three epochs' sets; asked about
   another epoch the generic accessor answers nobody.
@@ -1040,13 +1045,16 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
 - The body has no voluntary exits and no payload attestations: a validator
   exits with a withdrawal request, and PTC votes reach fork choice only through
   `on_pq_payload_attestation_message`.
+- A registry record's `version` says where it came from (#6141): 3
+  (`PQ_VALIDATOR_VERSION`) for a registered or deposited key, else 0, 1 or 2 by
+  the validator's heze withdrawal credentials. No rule reads it.
 - Registry records keep a key in its 48-byte form (8 zero bytes, then the
   key). They are built from an `XmssPubkey` only, and encoding one with
   another prefix panics rather than dropping bytes.
 - A slot's committees must seat a PTC, so `CORE_SIZE + ORBIT_SIZE` (and the
   registry) needs at least `SLOTS_PER_EPOCH` validators.
 - **The core size sweep** (orb-devnet-2, consensus-specs branch
-  `orbit-measurements-v1.7.4`): `Config::compute_core_size(epoch)` grows the
+  `orbit-measurements-v1.7.5`): `Config::compute_core_size(epoch)` grows the
   core from `CORE_SIZE` to `CORE_SIZE_MAX` in `CORE_SIZE_CYCLE_EPOCHS` sizes, a
   whole number of attesters a slot apart, each held for
   `CORE_SIZE_HOLD_EPOCHS` epochs, then starts again. That is 160 to 640
@@ -1490,8 +1498,8 @@ not ignored runs. The ignored cases are deliberate exclusions:
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
 - PQ's cases, but for the `ssz_static` ones of containers that kept their
-  shape: the release's are v1.7.4's and the rules are `b118d368`'s
-  (`izar_cases_are_stale`). Until v1.7.5 is out, generate them from a
+  shape: the pinned vectors are v1.7.4's and the rules v1.7.5's
+  (`izar_cases_are_stale`). Until v1.7.5's vectors are out, generate them from a
   consensus-specs checkout and name the tree in `BEACON_SPEC_FIXTURES`:
   `make test reftests=true fork=izar preset=minimal` there, then
   `BEACON_SPEC_PRESET=minimal BEACON_SPEC_FIXTURES=<checkout>/reftests cargo

@@ -648,14 +648,14 @@ own_row_key! {
 }
 
 own_row_key! {
-    /// `CORE_SIZE_MAX` (consensus-specs `orbit-measurements-v1.7.4`): the core
+    /// `CORE_SIZE_MAX` (consensus-specs `orbit-measurements-v1.7.5`): the core
     /// size at the end of the measurements cycle, which starts at `CORE_SIZE`.
     /// Unused while [`CoreSizeCycleEpochs`] is one.
     CoreSizeMax(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 5_120;
 }
 
 own_row_key! {
-    /// `CORE_SIZE_CYCLE_EPOCHS` (consensus-specs `orbit-measurements-v1.7.4`):
+    /// `CORE_SIZE_CYCLE_EPOCHS` (consensus-specs `orbit-measurements-v1.7.5`):
     /// how many core sizes the measurements cycle goes through, each kept for
     /// [`CoreSizeHoldEpochs`]. One is the released specification's fixed-size
     /// core.
@@ -667,7 +667,7 @@ own_row_key! {
 }
 
 own_row_key! {
-    /// `CORE_SIZE_HOLD_EPOCHS` (consensus-specs `orbit-measurements-v1.7.4`):
+    /// `CORE_SIZE_HOLD_EPOCHS` (consensus-specs `orbit-measurements-v1.7.5`):
     /// for how many epochs each size of the measurements cycle keeps one core.
     /// Unused while [`CoreSizeCycleEpochs`] is one.
     CoreSizeHoldEpochs(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 2;
@@ -677,6 +677,19 @@ own_row_key! {
     /// `ORBIT_SIZE` (Izar, EIP-8558): how many validators outside the core an
     /// attesting set draws each epoch.
     OrbitSize(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 1_024;
+}
+
+own_row_key! {
+    /// `ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR` (Izar, EIP-8558): the share of the
+    /// core's stake that may activate in an epoch.
+    ActivationChurnLimitQuotientIzar(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 2_048;
+}
+
+own_row_key! {
+    /// `CORE_ENTRY_CHURN_LIMIT_QUOTIENT` (Izar, EIP-8558): the share of the
+    /// core's stake that may enter the core in an epoch, a displaced
+    /// validator's counted twice.
+    CoreEntryChurnLimitQuotient(u64) with "crate::beacon::serde_helpers::quoted_or_bare" = 32_768;
 }
 
 own_row_key! {
@@ -1163,6 +1176,12 @@ pub struct Config {
     pub core_size_hold_epochs: CoreSizeHoldEpochs,
     /// `ORBIT_SIZE` (PQ). Stored in a row of its own: see [`OrbitSize`].
     pub orbit_size: OrbitSize,
+    /// `ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR`. Stored in a row of its own: see
+    /// [`ActivationChurnLimitQuotientIzar`].
+    pub activation_churn_limit_quotient_izar: ActivationChurnLimitQuotientIzar,
+    /// `CORE_ENTRY_CHURN_LIMIT_QUOTIENT`. Stored in a row of its own: see
+    /// [`CoreEntryChurnLimitQuotient`].
+    pub core_entry_churn_limit_quotient: CoreEntryChurnLimitQuotient,
 
     // -- Fork choice ---------------------------------------------------------
     /// Percentage boost, relative to a single committee's weight, given to a
@@ -1505,6 +1524,8 @@ impl Config {
             core_size_cycle_epochs: CoreSizeCycleEpochs::default(),
             core_size_hold_epochs: CoreSizeHoldEpochs::default(),
             orbit_size: OrbitSize(1_024),
+            activation_churn_limit_quotient_izar: ActivationChurnLimitQuotientIzar(2_048),
+            core_entry_churn_limit_quotient: CoreEntryChurnLimitQuotient(32_768),
 
             proposer_score_boost: 40,
             reorg_head_weight_threshold: 20,
@@ -1663,6 +1684,8 @@ impl Config {
             core_size_cycle_epochs: CoreSizeCycleEpochs::default(),
             core_size_hold_epochs: CoreSizeHoldEpochs::default(),
             orbit_size: OrbitSize(32),
+            activation_churn_limit_quotient_izar: ActivationChurnLimitQuotientIzar(8),
+            core_entry_churn_limit_quotient: CoreEntryChurnLimitQuotient(16),
 
             proposer_score_boost: 40,
             reorg_head_weight_threshold: 20,
@@ -1895,7 +1918,7 @@ impl Config {
         self.core_size_cycle_epochs.0 != 1
     }
 
-    /// `compute_core_size` (consensus-specs `orbit-measurements-v1.7.4`): the
+    /// `compute_core_size` (consensus-specs `orbit-measurements-v1.7.5`): the
     /// target core size of `epoch`'s attesting set. It grows from `CORE_SIZE`
     /// to `CORE_SIZE_MAX` over a cycle, in whole attesters per slot, holding
     /// each size for `CORE_SIZE_HOLD_EPOCHS`, then starts again; the cycle is
@@ -2444,6 +2467,8 @@ SUBNETS_PER_NODE_IZAR: 1
         changed.core_size_cycle_epochs = CoreSizeCycleEpochs(7);
         changed.core_size_hold_epochs = CoreSizeHoldEpochs(8);
         changed.orbit_size = OrbitSize(3);
+        changed.activation_churn_limit_quotient_izar = ActivationChurnLimitQuotientIzar(9);
+        changed.core_entry_churn_limit_quotient = CoreEntryChurnLimitQuotient(10);
         changed.attestation_subnet_count_izar = AttestationSubnetCountIzar(4);
         changed.subnets_per_node_izar = SubnetsPerNodeIzar(5);
         assert_eq!(changed.to_ssz(), Config::mainnet().to_ssz());
@@ -2466,6 +2491,14 @@ SUBNETS_PER_NODE_IZAR: 1
             assert_eq!(config.core_size_hold_epochs, CoreSizeHoldEpochs::default());
             assert_eq!(config.orbit_size, OrbitSize::default());
             assert_eq!(
+                config.activation_churn_limit_quotient_izar,
+                ActivationChurnLimitQuotientIzar::default()
+            );
+            assert_eq!(
+                config.core_entry_churn_limit_quotient,
+                CoreEntryChurnLimitQuotient::default()
+            );
+            assert_eq!(
                 config.attestation_subnet_count_izar,
                 AttestationSubnetCountIzar::default()
             );
@@ -2481,7 +2514,7 @@ SUBNETS_PER_NODE_IZAR: 1
     }
 
     /// The Izar section of `configs/mainnet.yaml` on consensus-specs
-    /// `orbit-measurements-v1.7.4` (`4f13fb1d`): 160 to 640 attesters a slot,
+    /// `orbit-measurements-v1.7.5` (`3da78e0f`): 160 to 640 attesters a slot,
     /// the orbit's 32 included, in steps of 32, two epochs at each.
     #[test]
     fn the_measurements_config_cycles_the_core_size() {
@@ -2559,6 +2592,14 @@ SUBNETS_PER_NODE_IZAR: 1
         assert_eq!(json["CORE_SIZE_CYCLE_EPOCHS"], serde_json::json!("1"));
         assert_eq!(json["CORE_SIZE_HOLD_EPOCHS"], serde_json::json!("2"));
         assert_eq!(json["ORBIT_SIZE"], serde_json::json!("1024"));
+        assert_eq!(
+            json["ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR"],
+            serde_json::json!("2048")
+        );
+        assert_eq!(
+            json["CORE_ENTRY_CHURN_LIMIT_QUOTIENT"],
+            serde_json::json!("32768")
+        );
         assert_eq!(
             json["ATTESTATION_SUBNET_COUNT_IZAR"],
             serde_json::json!("1")

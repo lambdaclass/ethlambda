@@ -665,7 +665,7 @@ flag, and the points below that say so, are its own.
     fork choice. `POST /eth/v2/beacon/pool/attester_slashings` refuses the
     slashing with a `400` before any other check.
   - Other operations are unchanged.
-- **At Izar** nothing changes: consensus-specs #6135 (after `v1.7.4`, whose
+- **At Izar** nothing changes: consensus-specs #6135 (v1.7.5; v1.7.4's
   Izar took attester slashings back) keeps them disabled, so the epoch has no
   end. The state transition still processes a leanXMSS slashing.
 - **The chain actor's guard:** `on_wire_attester_slashing` also drops a
@@ -1267,16 +1267,11 @@ signature, whichever way the node answered. Three departures:
 - **Specification:** Izar allows 576 attestation signatures in a mainnet block
   (`MAX_ATTESTATION_SIGNATURES_PER_BLOCK`), two slots of its 5,120 core and
   1,024 orbit. The branch orb-devnet-2 measures with
-  (`orbit-measurements-v1.7.4`) raises it to 1,600, two slots of its largest
-  core. That branch is laid over `v1.7.4`, so its preset also keeps values Izar
-  has changed since: an orbit limit of 128, a 32-member PTC and a budget for
-  attester slashings.
-- **ethlambda:** compiles in 1,600 (and `ATTESTING_SET_LIMIT` 32,768, which no
-  root depends on) and takes the rest from Izar: an orbit limit of 96, a
-  64-member PTC, and no attester slashings.
-- **Effect:** every client of the devnet must use the same values. Another
-  PTC size gives another state root, and a block past a peer's limit is
-  invalid to it. The limits do not follow `CORE_SIZE_CYCLE_EPOCHS`: on a
+  (`orbit-measurements-v1.7.5`) raises it to 1,600, two slots of its largest
+  core, and `ATTESTING_SET_LIMIT` from 16,384 to 32,768.
+- **ethlambda:** compiles in that branch's limits.
+- **Effect:** every client of the devnet must use the same ones: a block past a
+  peer's limit is invalid to it. The limits do not follow `CORE_SIZE_CYCLE_EPOCHS`: on a
   network with a fixed core this build would, after missed slots, propose and
   accept blocks of more than 576 signatures that other clients refuse. So the
   limit has to go back to 576 before this code follows such a network.

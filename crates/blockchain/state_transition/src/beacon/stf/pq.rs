@@ -1420,7 +1420,7 @@ mod tests {
     fn deposit_state(churn: Gwei) -> (BeaconState, Config) {
         let mut config = Config::active();
         config.min_per_epoch_churn_limit_electra = churn;
-        config.churn_limit_quotient_gloas = u64::MAX;
+        config.activation_churn_limit_quotient_izar.0 = u64::MAX;
         let mut state = with_validators_at(ForkName::Pq, 8);
         let epoch = get_current_epoch(&state);
         state.validator_mut(6).unwrap().exit_epoch = epoch + 3;

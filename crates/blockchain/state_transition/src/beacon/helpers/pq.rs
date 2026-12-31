@@ -8,9 +8,9 @@
 //! PQ redefines `get_active_validator_indices` as the attesting set of the
 //! epoch, sorted: the core and the orbit together. Every inherited helper
 //! that calls it therefore means the attesting set at PQ: committees and
-//! their count, the total active balance (and with it every churn limit, the
-//! builder payment quorum and `process_slashings`), and the unslashed
-//! participating indices. [`crate::beacon::helpers::accessors`] dispatches
+//! their count, the total active balance (and with it the builder payment
+//! quorum and `process_slashings`), and the unslashed participating indices.
+//! The churn limits are shares of the core's balance alone. [`crate::beacon::helpers::accessors`] dispatches
 //! there for a PQ state. What the specification keeps on the whole active
 //! stake it names [`get_total_active_stake`]: the base reward, and the
 //! proposer draw ([`get_attesting_candidates`]).
@@ -441,11 +441,38 @@ pub fn get_beacon_proposer_indices(
     crate::beacon::helpers::gloas::compute_proposer_indices(state, epoch, seed, &indices)
 }
 
+/// `get_activation_churn_limit` (modified in Izar): a share of the core's
+/// stake, on which the weak subjectivity period depends, with no fixed
+/// maximum. The exit and consolidation limits are gloas's formulas over that
+/// stake (`helpers::electra::churn_balance`).
+pub fn get_activation_churn_limit(state: &BeaconState, config: &Config) -> Result<Gwei> {
+    let quotient = config.activation_churn_limit_quotient_izar.0;
+    Ok(floored_churn_limit(
+        get_total_core_balance(state)?,
+        quotient,
+        config,
+    ))
+}
+
 /// `get_core_entry_churn_limit`: the per-epoch budget for core entry, in
 /// units of quorum drift (an entrant's balance once, a displaced validator's
-/// twice): the exit churn limit.
+/// twice).
 pub fn get_core_entry_churn_limit(state: &BeaconState, config: &Config) -> Result<Gwei> {
-    crate::beacon::helpers::gloas::get_exit_churn_limit(state, config)
+    let quotient = config.core_entry_churn_limit_quotient.0;
+    Ok(floored_churn_limit(
+        get_total_core_balance(state)?,
+        quotient,
+        config,
+    ))
+}
+
+/// `balance / quotient`, no less than electra's minimum churn, rounded down to
+/// an effective balance increment.
+fn floored_churn_limit(balance: Gwei, quotient: u64, config: &Config) -> Gwei {
+    let churn = config
+        .min_per_epoch_churn_limit_electra
+        .max(balance / quotient);
+    churn - churn % preset::EFFECTIVE_BALANCE_INCREMENT
 }
 
 /// The rank `get_core_rank` gives a validator of effective balance
@@ -596,7 +623,7 @@ pub fn compute_core_indices_and_update_churn(
     Ok(staying)
 }
 
-/// `compute_ranked_core` (consensus-specs `orbit-measurements-v1.7.4`): the
+/// `compute_ranked_core` (consensus-specs `orbit-measurements-v1.7.5`): the
 /// best [`Config::compute_core_size`] non-exiting candidates of `epoch`, with
 /// no entry budget, sorted by validator index.
 pub fn compute_ranked_core(
@@ -865,5 +892,64 @@ mod tests {
     fn legacy_keys_are_derived_from_the_bls_key() {
         let pubkey = bls_key();
         assert_eq!(compute_legacy_xmss_pubkey(&pubkey).0, pubkey.0[..40]);
+    }
+
+    /// Every churn limit is its own quotient's share of the core's stake, not
+    /// of the attesting set's (consensus-specs #6133, #6134), through block
+    /// processing's cache too, which also holds the set's total.
+    #[test]
+    fn churn_limits_are_shares_of_the_cores_stake() {
+        use crate::beacon::fork::ForkName;
+        use crate::beacon::helpers::accessors::{
+            get_total_active_balance, total_active_balance_or_compute,
+        };
+        use crate::beacon::helpers::electra::{
+            compute_exit_epoch_and_update_churn, get_consolidation_churn_limit_for_fork,
+        };
+        use crate::beacon::helpers::test_state::with_validators_at;
+        use ethlambda_storage::ActiveBalanceCache;
+
+        const ETH: Gwei = 1_000_000_000;
+        let mut state = with_validators_at(ForkName::Pq, 64);
+        let epoch = get_current_epoch(&state);
+        let position = (epoch % preset::ATTESTING_SET_EPOCHS as u64) as usize;
+        let set = &mut pq_state_mut(&mut state, "test").unwrap().attesting_sets[position];
+        set.core = (0..32).collect::<Vec<_>>().try_into().unwrap();
+        set.orbit = (32..64).collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(get_total_core_balance(&state).unwrap(), 1_024 * ETH);
+        assert_eq!(get_total_active_balance(&state).unwrap(), 2_048 * ETH);
+
+        let mut config = Config::active();
+        config.min_per_epoch_churn_limit_electra = ETH;
+        config.max_per_epoch_activation_churn_limit_gloas = ETH;
+        config.activation_churn_limit_quotient_izar.0 = 4;
+        config.churn_limit_quotient_gloas = 8;
+        config.core_entry_churn_limit_quotient.0 = 16;
+        config.consolidation_churn_limit_quotient = 32;
+        assert_eq!(
+            get_activation_churn_limit(&state, &config).unwrap(),
+            256 * ETH,
+            "gloas's maximum does not apply"
+        );
+        assert_eq!(
+            get_core_entry_churn_limit(&state, &config).unwrap(),
+            64 * ETH
+        );
+
+        let cache = ActiveBalanceCache::default();
+        for cache in [None, Some(&cache), Some(&cache)] {
+            assert_eq!(
+                total_active_balance_or_compute(&state, cache).unwrap(),
+                2_048 * ETH
+            );
+            assert_eq!(
+                get_consolidation_churn_limit_for_fork(&state, &config, cache).unwrap(),
+                32 * ETH
+            );
+            let mut exited = state.clone();
+            compute_exit_epoch_and_update_churn(&mut exited, ETH, &config, cache).unwrap();
+            let left = pq_state(&exited, "test").unwrap().exit_balance_to_consume;
+            assert_eq!(left, 127 * ETH);
+        }
     }
 }

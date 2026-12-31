@@ -196,10 +196,11 @@ pub const PQ_RUNNERS: &[&str] = &[
 const FIXTURES_VAR: &str = "BEACON_SPEC_FIXTURES";
 
 /// Whether the PQ cases are older than the rules here: the release's
-/// are v1.7.4's, and Izar is at consensus-specs `b118d368` (v1.7.5), which
+/// are v1.7.4's, and Izar is at consensus-specs v1.7.5, which
 /// changed its state and its execution requests. `ssz_static` leaves out only
 /// the containers that changed ([`ssz_static`]). Vectors named by
-/// [`FIXTURES_VAR`] all run. Remove this once the release is v1.7.5.
+/// [`FIXTURES_VAR`] all run. Remove this once the pinned
+/// vectors are v1.7.5's.
 pub fn izar_cases_are_stale() -> bool {
     std::env::var_os(FIXTURES_VAR).is_none()
 }

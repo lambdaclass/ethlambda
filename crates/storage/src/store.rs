@@ -29,7 +29,8 @@ use ethlambda_types::{
     },
     beacon::{
         config::{
-            AttestationSubnetCountIzar, AttesterSlashingsDisabledEpoch, Config, CoreSize,
+            ActivationChurnLimitQuotientIzar, AttestationSubnetCountIzar,
+            AttesterSlashingsDisabledEpoch, Config, CoreEntryChurnLimitQuotient, CoreSize,
             CoreSizeCycleEpochs, CoreSizeHoldEpochs, CoreSizeMax, GasLimitSchedule, HezeForkEpoch,
             HezeForkVersion, IzarForkEpoch, IzarForkVersion, MinTransactionGas, OrbitSize,
             PqForkEpoch, PqForkVersion, SubnetsPerNodeIzar,
@@ -338,6 +339,32 @@ const CONFIG_ROWS: &[ConfigRow] = &[
             Ok(())
         },
         copy: |from, into| into.orbit_size = from.orbit_size,
+    },
+    ConfigRow {
+        name: "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR",
+        key: b"config_activation_churn_limit_quotient_izar",
+        encode: |config| config.activation_churn_limit_quotient_izar.to_row_ssz(),
+        decode: |bytes, config| {
+            config.activation_churn_limit_quotient_izar =
+                ActivationChurnLimitQuotientIzar::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| {
+            into.activation_churn_limit_quotient_izar = from.activation_churn_limit_quotient_izar
+        },
+    },
+    ConfigRow {
+        name: "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
+        key: b"config_core_entry_churn_limit_quotient",
+        encode: |config| config.core_entry_churn_limit_quotient.to_row_ssz(),
+        decode: |bytes, config| {
+            config.core_entry_churn_limit_quotient =
+                CoreEntryChurnLimitQuotient::from_row_ssz(bytes)?;
+            Ok(())
+        },
+        copy: |from, into| {
+            into.core_entry_churn_limit_quotient = from.core_entry_churn_limit_quotient
+        },
     },
     // This row and the next keep the keys they had when the specification
     // called them `*_PQ` (until consensus-specs #6044), so a directory written
@@ -12255,6 +12282,7 @@ mod tests {
         let key = crate::ActiveBalanceKey {
             epoch: 1,
             decision_root: H256::from([1u8; 32]),
+            core_only: false,
         };
 
         let (first, first_lookup) = clone.active_balance_cache().get_or_compute(key, || 42);
@@ -14049,6 +14077,8 @@ mod tests {
         config.core_size_cycle_epochs = CoreSizeCycleEpochs(4);
         config.core_size_hold_epochs = CoreSizeHoldEpochs(3);
         config.orbit_size = OrbitSize(64);
+        config.activation_churn_limit_quotient_izar = ActivationChurnLimitQuotientIzar(5);
+        config.core_entry_churn_limit_quotient = CoreEntryChurnLimitQuotient(6);
         config.attestation_subnet_count_izar = AttestationSubnetCountIzar(2);
         config.subnets_per_node_izar = SubnetsPerNodeIzar(2);
         config
@@ -14126,6 +14156,8 @@ mod tests {
                 "CORE_SIZE_CYCLE_EPOCHS",
                 "CORE_SIZE_HOLD_EPOCHS",
                 "ORBIT_SIZE",
+                "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR",
+                "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
                 "ATTESTATION_SUBNET_COUNT_IZAR",
                 "SUBNETS_PER_NODE_IZAR",
                 "ATTESTER_SLASHINGS_DISABLED_EPOCH",

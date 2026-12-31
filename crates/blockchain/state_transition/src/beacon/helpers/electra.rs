@@ -141,7 +141,7 @@ use crate::beacon::primitives::{
 use super::accessors::{
     ActiveBalanceCache, CommitteeCache, CommitteeCacheExt, committee_number,
     get_active_validator_indices, get_current_epoch, get_domain, get_seed,
-    get_total_active_balance, total_active_balance_or_compute,
+    get_total_active_balance, total_active_balance_or_compute, total_core_balance_or_compute,
 };
 use super::math::bytes_to_uint64;
 use super::misc::{compute_activation_exit_epoch, compute_epoch_at_slot, compute_signing_root};
@@ -848,8 +848,8 @@ pub fn initiate_validator_exit(
 ///
 /// # The total active balance
 ///
-/// Both churn limits are fractions of the total active balance, which costs a
-/// registry pass. Block processing passes its [`ActiveBalanceCache`] so a
+/// Both churn limits are fractions of the total active balance (of the core's
+/// from Izar on, see [`churn_balance`]), which costs a registry pass. Block processing passes its [`ActiveBalanceCache`] so a
 /// block's exits and withdrawal requests share one pass. Sound there because
 /// the total cannot change within an epoch: effective balances move only in
 /// epoch processing, and every activation or exit epoch assigned in a block is
@@ -866,7 +866,7 @@ pub fn compute_exit_epoch_and_update_churn(
     let current_epoch = get_current_epoch(state);
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => activation_exit_churn_limit_for,
-        // Heze and PQ keep gloas's churn.
+        // Heze keeps gloas's churn, and PQ its formula over the core's stake.
         ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::gloas::exit_churn_limit_for
         }
@@ -882,8 +882,7 @@ pub fn compute_exit_epoch_and_update_churn(
         }
         ForkName::Lean => lean_state_unreachable("compute_exit_epoch_and_update_churn"),
     };
-    let total_active_balance = total_active_balance_or_compute(state, active_balances)?;
-    let per_epoch_churn = churn_limit_for(total_active_balance, config);
+    let per_epoch_churn = churn_limit_for(churn_balance(state, active_balances)?, config);
 
     let mut fields = churn_cursors_mut(state, "compute_exit_epoch_and_update_churn")?;
 
@@ -989,6 +988,19 @@ impl ExitChurnCursor {
     }
 }
 
+/// The balance the exit and consolidation churn limits are shares of: the
+/// total active balance, and from Izar on the core's (consensus-specs #6134).
+fn churn_balance(
+    state: &BeaconState,
+    active_balances: Option<&ActiveBalanceCache>,
+) -> Result<Gwei> {
+    if state.fork_name() == ForkName::Pq {
+        total_core_balance_or_compute(state, active_balances)
+    } else {
+        total_active_balance_or_compute(state, active_balances)
+    }
+}
+
 /// The per-epoch consolidation churn limit for `state`'s own fork,
 /// dispatching between electra's [`get_consolidation_churn_limit`] (also
 /// fulu's, unmodified) and gloas's own
@@ -1012,7 +1024,7 @@ pub fn get_consolidation_churn_limit_for_fork(
 ) -> Result<Gwei> {
     let churn_limit_for: fn(Gwei, &Config) -> Gwei = match state.fork_name() {
         ForkName::Electra | ForkName::Fulu => consolidation_churn_limit_for,
-        // Heze and PQ keep gloas's churn.
+        // Heze keeps gloas's churn, and PQ its formula over the core's stake.
         ForkName::Gloas | ForkName::Heze | ForkName::Pq => {
             crate::beacon::helpers::gloas::consolidation_churn_limit_for
         }
@@ -1028,8 +1040,10 @@ pub fn get_consolidation_churn_limit_for_fork(
         }
         ForkName::Lean => lean_state_unreachable("get_consolidation_churn_limit_for_fork"),
     };
-    let total_active_balance = total_active_balance_or_compute(state, active_balances)?;
-    Ok(churn_limit_for(total_active_balance, config))
+    Ok(churn_limit_for(
+        churn_balance(state, active_balances)?,
+        config,
+    ))
 }
 
 /// Advances the consolidation-queue cursor for a consolidation moving

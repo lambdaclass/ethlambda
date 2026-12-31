@@ -25,13 +25,13 @@ use crate::beacon::error::{Error, Result};
 use crate::beacon::helpers::accessors::{get_current_epoch, get_previous_epoch};
 use crate::beacon::helpers::electra::pending_queue_fields;
 use crate::beacon::helpers::finality::is_in_inactivity_leak;
-use crate::beacon::helpers::gloas::{get_activation_churn_limit, gloas_state};
+use crate::beacon::helpers::gloas::gloas_state;
 use crate::beacon::helpers::izar;
 use crate::beacon::helpers::misc::compute_start_slot_at_epoch;
 use crate::beacon::helpers::mutators::{decrease_balance, increase_balance};
 use crate::beacon::helpers::pq::{
     self as pq_helpers, compute_attesting_set, compute_core_indices_and_update_churn,
-    compute_ranked_core, get_attesting_set, get_core_target_balance,
+    compute_ranked_core, get_activation_churn_limit, get_attesting_set, get_core_target_balance,
     get_eligible_validator_indices, get_total_core_balance, get_unslashed_participating_indices,
     pq_state_mut, set_attesting_set, starts_core_size, total_balance_of,
 };
@@ -264,7 +264,7 @@ pub fn process_rewards_and_penalties(state: &mut BeaconState, config: &Config) -
 // ---------------------------------------------------------------------------
 
 /// `process_pending_deposits` (modified in Izar, EIP-8394): the deposits of the
-/// post-quantum contract, within gloas's activation churn, each matched to a
+/// post-quantum contract, within the activation churn, each matched to a
 /// validator by its XMSS key. One for a known key tops its first holder up,
 /// and another creates the validator it describes. One for an exiting
 /// validator is postponed to the end of the queue.
@@ -308,7 +308,7 @@ pub fn process_pending_deposits(state: &mut BeaconState, config: &Config) -> Res
         if deposit.slot > finalized_slot {
             break;
         }
-        if position >= preset::MAX_PENDING_DEPOSITS_PER_EPOCH as usize {
+        if position >= preset::MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR as usize {
             break;
         }
         let key = deposit.pubkey.to_request_key();
@@ -370,7 +370,7 @@ pub fn get_validator_from_deposit(deposit: &pq::PendingValidatorDeposit) -> pq::
     let maximum = izar::deposit_max_effective_balance(deposit.max_effective_balance);
     let amount = deposit.amount;
     pq::Validator::from(pq::ValidatorRecord {
-        version: constants::VALIDATOR_RECORD_VERSION,
+        version: constants::PQ_VALIDATOR_VERSION,
         pubkey: deposit.pubkey,
         vrf_root: deposit.vrf_root,
         execution_address: deposit.execution_address,

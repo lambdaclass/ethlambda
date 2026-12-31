@@ -1439,8 +1439,15 @@ fn upgrade_validators_to_izar(pre: &heze::BeaconState) -> Result<Vec<pq::Validat
             } else {
                 ExecutionAddress::default()
             };
+            let version = match validator.withdrawal_credentials.0[0] {
+                constants::COMPOUNDING_WITHDRAWAL_PREFIX => {
+                    constants::COMPOUNDING_VALIDATOR_VERSION
+                }
+                constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX => constants::ETH1_VALIDATOR_VERSION,
+                _ => constants::BLS_VALIDATOR_VERSION,
+            };
             pq::ValidatorRecord {
-                version: constants::VALIDATOR_RECORD_VERSION,
+                version,
                 pubkey: pq_helpers::compute_legacy_xmss_pubkey(&validator.pubkey),
                 // Never checked: an unregistered validator is exited or
                 // slashed, so it does not propose (consensus-specs #6109).
@@ -1468,6 +1475,7 @@ fn upgrade_validators_to_izar(pre: &heze::BeaconState) -> Result<Vec<pq::Validat
         let validator = validators
             .get_mut(registration.validator_index as usize)
             .ok_or(Error::UnknownValidator(registration.validator_index))?;
+        validator.version = constants::PQ_VALIDATOR_VERSION;
         validator.pubkey = registration_xmss_pubkey(&registration.pq_data);
         validator.vrf_root = registration_vrf_root(&registration.pq_data);
         validator.max_effective_balance = get_upgrade_sweep_threshold(pre, registration)?;
@@ -2838,6 +2846,35 @@ mod tests {
         assert_eq!(validator.record().exit_epoch, FORK_EPOCH, "{index}");
     }
 
+    /// A validator's version follows its heze credentials, or is
+    /// `PQ_VALIDATOR_VERSION` once it takes a registered key (consensus-specs
+    /// #6141).
+    #[test]
+    fn versions_follow_the_credentials_and_the_registration() {
+        let mut pre = izar_case();
+        for (index, prefix) in [(8, 0), (9, 1), (10, 2), (11, 0), (12, 1), (13, 2)] {
+            pre.validators
+                .get_mut(index)
+                .unwrap()
+                .withdrawal_credentials = credentials(prefix, index);
+        }
+        let kept: Vec<_> = pre
+            .validator_pq_registrations
+            .iter()
+            .filter(|registration| !(8..14).contains(&registration.validator_index))
+            .cloned()
+            .collect();
+        pre.validator_pq_registrations = kept.into();
+        for index in 11..14 {
+            register(&mut pre, with_threshold(index, 0));
+        }
+        let versions: Vec<u8> = upgrade_validators_to_izar(&pre).unwrap()[8..14]
+            .iter()
+            .map(|validator| validator.version())
+            .collect();
+        assert_eq!(versions, [0, 1, 2, 3, 3, 3]);
+    }
+
     /// A registration's sweep threshold, in ETH, becomes the validator's
     /// maximum effective balance; zero or one outside
     /// `[MIN_ACTIVATION_BALANCE, MAX_EFFECTIVE_BALANCE_IZAR]` takes the one
@@ -2874,7 +2911,7 @@ mod tests {
 
         for index in [0, 8, 10] {
             let validator = post.validators.get(index).unwrap();
-            assert_eq!(validator.version(), constants::VALIDATOR_RECORD_VERSION);
+            assert_eq!(validator.version(), constants::PQ_VALIDATOR_VERSION);
             assert_eq!(
                 validator.record().withdrawal_credentials,
                 pq::NO_WITHDRAWAL_CREDENTIALS

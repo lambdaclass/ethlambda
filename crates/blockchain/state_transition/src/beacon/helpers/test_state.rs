@@ -796,7 +796,7 @@ pub fn pq_record_from(
         Default::default()
     };
     pq::Validator::from(pq::ValidatorRecord {
-        version: constants::VALIDATOR_RECORD_VERSION,
+        version: constants::PQ_VALIDATOR_VERSION,
         pubkey,
         vrf_root,
         execution_address,

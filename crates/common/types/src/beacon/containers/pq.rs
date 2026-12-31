@@ -183,8 +183,8 @@ pub struct Validator {
     /// The root of the tree whose leaves commit to the validator's per-slot
     /// RANDAO secrets (`is_valid_vrf_proof`).
     vrf_root: VrfRoot,
-    /// The record's version (Izar): 0 for every record the specification
-    /// builds.
+    /// The record's version (Izar): `PQ_VALIDATOR_VERSION`, or an earlier one
+    /// for a validator the upgrade found no registered key for.
     version: u8,
     /// Where the validator's withdrawals pay out, and the only address whose
     /// execution-layer requests act on it (Izar). Zero for a validator whose

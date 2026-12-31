@@ -562,6 +562,7 @@ fn active_balance_key(state: &BeaconState) -> Option<ActiveBalanceKey> {
     Some(ActiveBalanceKey {
         epoch,
         decision_root,
+        core_only: false,
     })
 }
 
@@ -618,6 +619,37 @@ pub fn total_active_balance_or_compute(
         Some(cache) => cache.total_active_balance(state),
         None => get_total_active_balance(state),
     }
+}
+
+/// [`total_active_balance_or_compute`] for a PQ state's core alone
+/// (`get_total_core_balance`), from the same cache and under the same rule.
+///
+/// [`active_balance_key`]'s argument covers it: the core of epoch `E` is fixed
+/// before `E - 1` starts, and the members' effective balances at its end.
+pub fn total_core_balance_or_compute(
+    state: &BeaconState,
+    cache: Option<&ActiveBalanceCache>,
+) -> Result<Gwei> {
+    let compute = || crate::beacon::helpers::pq::get_total_core_balance(state);
+    let Some(cache) = cache else {
+        return compute();
+    };
+    let Some(key) = active_balance_key(state) else {
+        crate::metrics::inc_total_active_balance_lookups("unkeyable");
+        return compute();
+    };
+    let key = ActiveBalanceKey {
+        core_only: true,
+        ..key
+    };
+    if let Some(total) = cache.get(key) {
+        crate::metrics::inc_total_active_balance_lookups("hit");
+        debug_assert_eq!(total, compute()?, "stale core balance cache entry");
+        return Ok(total);
+    }
+    crate::metrics::inc_total_active_balance_lookups("miss");
+    let total = compute()?;
+    Ok(cache.get_or_compute(key, || total).0)
 }
 
 /// Extends `ethlambda-storage`'s [`PubkeyIndexCache`] with the consensus logic
