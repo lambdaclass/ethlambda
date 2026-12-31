@@ -176,30 +176,13 @@ fn check_pq(handler: &str, case: &Case) -> Option<Result<(), String>> {
 }
 
 /// The mainnet `ssz_limit` cases, by handler and name, that want one index past
-/// v1.7.4's `ATTESTING_SET_LIMIT` of 16,384 refused. The core size sweep
+/// v1.7.5's `ATTESTING_SET_LIMIT` of 16,384 refused. The core size sweep
 /// (consensus-specs `orbit-measurements-v1.7.5`) doubles the limit, so here
 /// they decode. `at_limit` still runs, and `preset.rs` pins the raised limit.
 const SWEPT_LIMITS: &[(&str, &str)] = &[
     ("AttestingSet", "core_over_limit"),
     ("AttestingSet", "orbit_over_limit"),
     ("AttestingSetIndices", "over_limit"),
-];
-
-/// The containers whose PQ shape is not v1.7.4's, so the release's cases of
-/// them do not apply: see [`super::izar_cases_are_stale`].
-const RESHAPED_AFTER_RELEASE: &[&str] = &[
-    // Only its limit changed: electra's again, not 64.
-    "AttesterSlashings",
-    "BeaconBlock",
-    "BeaconBlockBody",
-    "BeaconState",
-    "BuilderDepositRequest",
-    "BuilderDepositRequests",
-    "ExecutionPayloadEnvelope",
-    "ExecutionRequests",
-    "NewPayloadRequest",
-    "SignedBeaconBlock",
-    "SignedExecutionPayloadEnvelope",
 ];
 
 pub fn trials() -> Vec<Trial> {
@@ -209,9 +192,6 @@ pub fn trials() -> Vec<Trial> {
     for (handler, case) in cases {
         let swept =
             preset() == "mainnet" && SWEPT_LIMITS.contains(&(handler.as_str(), case.name.as_str()));
-        let reshaped = case.fork == ForkName::Pq
-            && super::izar_cases_are_stale()
-            && RESHAPED_AFTER_RELEASE.contains(&handler.as_str());
         let trial = super::case_trial("ssz_static", case, move |case| {
             let fork = case.fork;
             if fork == ForkName::Pq
@@ -710,7 +690,7 @@ pub fn trials() -> Vec<Trial> {
                 _ => Err(format!("no container is mapped for {fork}/{handler}")),
             }
         });
-        trials.push(if swept || reshaped {
+        trials.push(if swept {
             trial.with_ignored_flag(true)
         } else {
             trial

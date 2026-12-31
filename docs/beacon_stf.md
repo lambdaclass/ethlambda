@@ -812,7 +812,7 @@ debug assertion bounds it).
 ## Heze
 
 **Heze is followed and proposed on** (`ForkName::Heze.is_followed()`).
-`containers/heze.rs` has its containers at consensus-specs `v1.7.4`
+`containers/heze.rs` has its containers at consensus-specs `v1.7.5`
 (hegota-devnet-1), with #5987's
 post-quantum material sizes (80 bytes for a validator, 40 for a builder,
 the first 40 unique; 160-bit keys, since leanVM 0.24), its `sweep_threshold` and
@@ -892,7 +892,7 @@ request types `0x05`/`0x06` in the list.
   from before the fork is verified against gloas's `ExecutionRequests`
   (`process_parent_execution_payload`). Nothing removes a registration: an
   exit or a consolidation keeps it, and its key stays taken (#6050).
-- The rules are consensus-specs `v1.7.4`'s: a
+- The rules are consensus-specs `v1.7.5`'s: a
   validator with `0x01` credentials may register (#5975), and may replace
   the rest of its material under its own key (#5956). A request whose
   `pq_data` starts with 32 zero bytes is a consolidation into the validator
@@ -904,7 +904,7 @@ request types `0x05`/`0x06` in the list.
 ## PQ (Izar)
 
 **PQ** (the specification's **Izar**: consensus-specs `specs/izar` at
-`v1.7.5`, ahead of the vectors, which are still `v1.7.4`'s; #6044
+`v1.7.5`; #6044
 merged PQ Orbit into it, #6056 dropped EIP-8205; orb-devnet-2) is `izar` outside the process (`ForkName::Pq.as_str()`, the only name `ForkName::parse` takes: the
 Beacon API's `version` and `Eth-Consensus-Version`) and keeps the variant name
 and selector 9 inside it. It lives in
@@ -1147,7 +1147,7 @@ the pinned release. Its `fast_confirmation` fixtures (minimal only, altair
 through heze) are collected by `tests/beacon_spec/fast_confirmation.rs`, which
 would replay them with the fork-choice runner and, at each `checks` step
 naming a `confirmed_root`, run `on_fast_confirmation` and compare every FCR
-variable and `safe_execution_block_hash`. Every v1.7.4 vector is
+variable and `safe_execution_block_hash`. Every v1.7.5 vector is
 generated with BLS ignored (`bls_setting: 2`), with stub signatures that are
 not curve points, and signature checks are never switched off, so each is
 reported as ignored instead. Until a release ships signed vectors, the rule is
@@ -1450,10 +1450,8 @@ that is not ignored passes on both presets:
 | `make test-beacon-mainnet` | 12,784 | 0 | 816 | 1,734 | 13 | 1,395 | 33 |
 | `make test-beacon-minimal` | 72,653 | 0 | 2,500 | 10,595 | 209 | 7,758 | 238 |
 
-These counts are from before PQ moved past the release: about 2,000 of its
-minimal cases and 1,100 of its mainnet ones are now ignored too (see below).
-They are the full target counts at `v1.7.4`, pinned by
-`CONSENSUS_SPEC_TESTS_VERSION` in the `Makefile`. Mainnet includes 11,097 spec
+They are the full target counts at `v1.7.4`, the release before the one
+`CONSENSUS_SPEC_TESTS_VERSION` pins in the `Makefile`. Mainnet includes 11,097 spec
 cases, 1,072 state-transition `--lib` tests and 615 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
 `data_collection` runner (`light_client_collection`, 18 cases), whose vectors
@@ -1492,22 +1490,18 @@ not ignored runs. The ignored cases are deliberate exclusions:
   electra too for the four operation topics), and the vectors in
   `SKIPPED`, which assume a bad-block cache.
 - Cases generated with BLS ignored (`bls_setting: 2`), whose stub signatures
-  are not curve points: every `fast_confirmation` case at v1.7.4, and PQ's
+  are not curve points: every `fast_confirmation` case at v1.7.5, and PQ's
   unsigned `sanity`, `operations/attestation` and `transition` cases.
   Signature checks are never switched off to run them, since a switch like
   that could easily skip checks in a production build (see
   [Cryptography](#cryptography)).
-- PQ's cases, but for the `ssz_static` ones of containers that kept their
-  shape: the pinned vectors are v1.7.4's and the rules v1.7.5's
-  (`izar_cases_are_stale`). Until v1.7.5's vectors are out, generate them from a
-  consensus-specs checkout and name the tree in `BEACON_SPEC_FIXTURES`:
-  `make test reftests=true fork=izar preset=minimal` there, then
-  `BEACON_SPEC_PRESET=minimal BEACON_SPEC_FIXTURES=<checkout>/reftests cargo
-  test -p ethlambda-state-transition --test beacon_spec_tests --profile
-  release-fast --features beacon-spec-tests -- izar`.
 - Three mainnet `ssz_limit` cases of `AttestingSet` and `AttestingSetIndices`
-  (`ssz_static.rs`'s `SWEPT_LIMITS`): they want one index past v1.7.4's
+  (`ssz_static.rs`'s `SWEPT_LIMITS`): they want one index past v1.7.5's
   `ATTESTING_SET_LIMIT` refused, and the core size sweep doubles the limit.
+
+To run vectors ahead of a release, generate them in a consensus-specs checkout
+(`make test reftests=true fork=izar preset=minimal`) and name the tree in
+`BEACON_SPEC_FIXTURES=<checkout>/reftests`.
 
 The Beacon API's attestation rewards refuse PQ, so PQ's `rewards` cases check
 the state transition's deltas only, and that the API still refuses.
@@ -1571,7 +1565,7 @@ not counted as ignored either, and nothing in the output says they exist.
 `gloas` and `heze` do not take this silent path: both directory names parse,
 and their cases become ordinary tests, individually named and run under the
 same deliberate exclusions. `HIGHEST_IMPLEMENTED_FORK` is `ForkName::Heze`;
-the pinned `v1.7.4` fixtures match the implemented fork.
+the pinned `v1.7.5` fixtures match the implemented fork.
 `beacon::heze_test_chain` still supplies hand-built chains with real
 signatures, state roots and block hashes for the gossip, fork choice and
 chain actor tests alongside those fixtures.

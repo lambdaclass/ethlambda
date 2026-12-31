@@ -214,7 +214,7 @@ pub fn genesis_with_keys(
                 } else {
                     constants::ETH1_ADDRESS_WITHDRAWAL_PREFIX
                 };
-                credentials.0[12..].fill(index as u8 + 1);
+                credentials.0[12..].fill((index as u8).wrapping_add(1));
                 let heze_record = crate::beacon::containers::shared::Validator {
                     withdrawal_credentials: credentials,
                     effective_balance: record.effective_balance,

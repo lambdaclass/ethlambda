@@ -635,7 +635,7 @@ processing here even where the specification never reaches the failing check.
 ## EIP-8560: attester slashings disabled
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
-fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.4`, #6043
+fulu's and gloas's rules in the pinned consensus-specs release (`v1.7.5`, #6043
 and #6072) and kept by every later fork. ethlambda enforces it by default; the
 flag, and the points below that say so, are its own.
 
@@ -686,7 +686,7 @@ flag, and the points below that say so, are its own.
   `Config`, and a block imported while enforcement was off stays imported after
   a restart with it on.
 - **Spec tests:** the harnesses run with enforcement on, as the node does; the
-  `v1.7.4` vectors cover fulu's, gloas's and heze's sides of it.
+  `v1.7.5` vectors cover fulu's, gloas's and heze's sides of it.
 - **Unknown parent:** the `beacon_block` rule runs right after the seen check,
   as the specification's does, before the parent is looked up. A subject block carrying an attester slashing whose parent is
   unknown is therefore REJECTed, not IGNOREd and queued: its body is invalid

@@ -236,7 +236,7 @@ impl GossipMessage {
     ///
     /// A message whose specification rule takes no time (the envelope, the
     /// proposer slashing and, before fulu's EIP-8560 rule, the attester
-    /// slashing, as of v1.7.4) names none, yet every rule here
+    /// slashing, as of v1.7.5) names none, yet every rule here
     /// takes one, so it arrives at `store_ms`, the clock [`build_store`] left
     /// the store at. Nothing that rule checks depends on the reading.
     fn arrival_ms(&self, store_ms: u64) -> u64 {
@@ -1099,7 +1099,6 @@ pub fn trials() -> Vec<Trial> {
             // A fork the handler's rules do not cover is ignored rather than
             // run; see [`validated_forks`].
             let ignored = !case.in_scope()
-                || (case.fork == ForkName::Pq && super::izar_cases_are_stale())
                 || !validated_forks(handler).contains(&case.fork)
                 || SKIPPED.iter().any(|(name, _)| *name == case.name);
             trials.push(super::case_trial("gossip", case, run_case).with_ignored_flag(ignored));

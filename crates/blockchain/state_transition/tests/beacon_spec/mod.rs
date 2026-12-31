@@ -195,16 +195,6 @@ pub const PQ_RUNNERS: &[&str] = &[
 /// consensus-specs checkout.
 const FIXTURES_VAR: &str = "BEACON_SPEC_FIXTURES";
 
-/// Whether the PQ cases are older than the rules here: the release's
-/// are v1.7.4's, and Izar is at consensus-specs v1.7.5, which
-/// changed its state and its execution requests. `ssz_static` leaves out only
-/// the containers that changed ([`ssz_static`]). Vectors named by
-/// [`FIXTURES_VAR`] all run. Remove this once the pinned
-/// vectors are v1.7.5's.
-pub fn izar_cases_are_stale() -> bool {
-    std::env::var_os(FIXTURES_VAR).is_none()
-}
-
 /// The root of the extracted fixture tree, or of the one [`FIXTURES_VAR`]
 /// names.
 ///
@@ -470,7 +460,7 @@ fn read_dir_sorted(path: &Path) -> Vec<fs::DirEntry> {
 /// Empty today. `gloas` and then `heze` moved out of this list once
 /// [`ForkName`] gained their variants, since their directories now parse and
 /// their cases fall under [`HIGHEST_IMPLEMENTED_FORK`]'s gate
-/// ([`Case::in_scope`]) instead of this one. At `v1.7.4` the release
+/// ([`Case::in_scope`]) instead of this one. At `v1.7.5` the release
 /// ships no directory under either preset tree that `ForkName::parse` does not
 /// know: no in-flight-EIP directory (`eipNNNN`) remains, `eip7805` included,
 /// although consensus-specs #5927 made EIP-7805 a feature fork again. A release
@@ -632,8 +622,7 @@ pub fn case_trial(
     run: impl FnOnce(&Case) -> Result<(), String> + Send + 'static,
 ) -> Trial {
     let unsigned_pq = case.fork == ForkName::Pq && fork_choice::bls_ignored(&case);
-    let stale = case.fork == ForkName::Pq && runner != "ssz_static" && izar_cases_are_stale();
-    let ignored = !case.in_scope() || unsigned_pq || stale;
+    let ignored = !case.in_scope() || unsigned_pq;
     let name = format!("{runner}/{}", case.id());
     Trial::test(name, move || run(&case).map_err(Failed::from)).with_ignored_flag(ignored)
 }
