@@ -567,7 +567,17 @@ impl ProducedBlock {
                     .map_err(|err| failed("bare block", &err))?;
                 (block, None)
             }
-            _ => {
+            (
+                ForkName::Phase0
+                | ForkName::Altair
+                | ForkName::Bellatrix
+                | ForkName::Capella
+                | ForkName::Deneb
+                | ForkName::Electra
+                | ForkName::Fulu
+                | ForkName::Lean,
+                _,
+            ) => {
                 return Err(Error::InconsistentResponse(format!(
                     "beacon node answered produceBlockV4 with a block for fork {name}, which has \
                      no bid-carrying block"

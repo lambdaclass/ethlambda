@@ -5,6 +5,7 @@
 //! any accessor needing one takes a [`Config`]. That is the only systematic
 //! difference between these signatures and the spec's.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -620,6 +621,16 @@ pub trait PubkeyIndexCacheExt {
     /// that is not registered costs one search, never a rebuild of the table.
     /// Counted in `lean_beacon_pubkey_index_lookups_total`.
     fn validator_index(&self, state: &BeaconState, pubkey: &BlsPubkey) -> Option<ValidatorIndex>;
+
+    /// [`Self::validator_index`] for every key of `pubkeys`, in order, with
+    /// one registry pass between them for the keys the table does not place.
+    /// For a payload's requests, whose senders choose the keys: a thousand
+    /// unregistered ones would otherwise search the registry a thousand times.
+    fn validator_indices(
+        &self,
+        state: &BeaconState,
+        pubkeys: &[&BlsPubkey],
+    ) -> Vec<Option<ValidatorIndex>>;
 }
 
 /// How many pubkeys [`PubkeyIndexCacheExt::verified_indices`] looks up per
@@ -691,6 +702,39 @@ impl PubkeyIndexCacheExt for PubkeyIndexCache {
         // Recorded so the next lookup of this pubkey on this chain is a hit.
         if let Some(index) = found {
             self.insert(pubkey, index);
+        }
+        found
+    }
+
+    fn validator_indices(
+        &self,
+        state: &BeaconState,
+        pubkeys: &[&BlsPubkey],
+    ) -> Vec<Option<ValidatorIndex>> {
+        let mut found = self.verified_indices(state, pubkeys);
+        let missed = found.iter().filter(|index| index.is_none()).count();
+        crate::metrics::inc_pubkey_index_lookups("hit", (found.len() - missed) as u64);
+        if missed == 0 {
+            return found;
+        }
+        crate::metrics::inc_pubkey_index_lookups("fallback", missed as u64);
+        let mut wanted: HashMap<&BlsPubkey, Option<ValidatorIndex>> = pubkeys
+            .iter()
+            .zip(&found)
+            .filter(|(_, index)| index.is_none())
+            .map(|(pubkey, _)| (*pubkey, None))
+            .collect();
+        for (index, validator) in state.iter_validators().enumerate() {
+            if let Some(place @ None) = wanted.get_mut(&validator.pubkey) {
+                let index = index as ValidatorIndex;
+                *place = Some(index);
+                self.insert(&validator.pubkey, index);
+            }
+        }
+        for (pubkey, index) in pubkeys.iter().zip(&mut found) {
+            if index.is_none() {
+                *index = wanted.get(pubkey).copied().flatten();
+            }
         }
         found
     }

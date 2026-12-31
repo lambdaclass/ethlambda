@@ -348,8 +348,9 @@ with `UnsupportedFork` (see
 build does not model at all never reaches either: its keys are
 dropped by the ignored-keys warning instead.
 
-Three `Config` keys, `GAS_LIMIT_SCHEDULE` (EIP-8261), `MIN_TRANSACTION_GAS` and
-`ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560), are stored in `Metadata` rows of their own (`CONFIG_ROWS` in
+Five `Config` keys, `GAS_LIMIT_SCHEDULE` (EIP-8261), `MIN_TRANSACTION_GAS`,
+`ATTESTER_SLASHINGS_DISABLED_EPOCH` (EIP-8560), `HEZE_FORK_VERSION` and
+`HEZE_FORK_EPOCH`, are stored in `Metadata` rows of their own (`CONFIG_ROWS` in
 `crates/storage/src/store.rs`), the pattern for every `Config` key added since
 `DB_VERSION` 7: no version bump, and a beacon directory that predates the key
 resumes, taking the config file's value (`Store::fill_missing_config_keys`)
@@ -436,7 +437,7 @@ them in that directory's `bootstrap_nodes.yaml`.
 It follows the resolved network as a non-validating follower. It anchors a
 RocksDB-backed store at a checkpoint-synced (or resumed) finalized state, joins
 the network's gossip and req/resp, and the chain actor imports blocks from there
-(phase0 through heze, and PQ), runs fork choice, and, with `--execution-endpoint`,
+(phase0 through heze), runs fork choice, and, with `--execution-endpoint`,
 asks an execution client about payloads. It never proposes or attests. See [`beacon_wire.md`](./beacon_wire.md) for what goes on the wire and
 how to check a run against the live network.
 

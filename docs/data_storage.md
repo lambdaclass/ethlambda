@@ -135,7 +135,7 @@ The thirteen variants of the `Table` enum (`crates/storage/src/api/tables.rs`):
 | `DataColumns`      | slot ‖ root ‖ column_index  | `DataColumnSidecar` (SSZ-encoded)         | yes: below the retention window, at finality (see [DataColumns](#datacolumns) below) |
 | `PendingDataColumns` | slot ‖ root ‖ column_index | `DataColumnSidecar` (SSZ-encoded), unverified | yes: on replay, below finalized, and wholly at startup |
 | `ExecutionPayloadEnvelopes` | slot ‖ root          | `SignedExecutionPayloadEnvelope` (SSZ) as its block's fork's container (gloas or heze), verified only | no: beacon block rows are kept too |
-| `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), gloas blocks only | no |
+| `BlockTimeliness`  | root                        | one byte per timeliness deadline (0 or 1), blocks from gloas on | no |
 | `BeaconUnrealizedJustifications` | root | `(slot, Checkpoint)` (beacon only) | yes: below the finalized block's own slot (see [below](#beaconunrealizedjustifications)) |
 
 ### Key encoding
@@ -297,6 +297,8 @@ different checkpoints.
 | `config_gas_limit_schedule`    | `List[GasLimitScheduleEntry, 32]` | both | `GAS_LIMIT_SCHEDULE` (gloas, EIP-8261); absent in a directory written before it |
 | `config_min_transaction_gas`   | `u64`        | both   | `MIN_TRANSACTION_GAS` (gloas, consensus-specs v1.7.0-beta.5); absent in a directory written before it |
 | `config_attester_slashings_disabled_epoch` | `u64` | both | `ATTESTER_SLASHINGS_DISABLED_EPOCH` (fulu, EIP-8560); absent in a directory written before it |
+| `config_heze_fork_version`     | `Bytes4`     | both   | `HEZE_FORK_VERSION`; absent in a directory written before it  |
+| `config_heze_fork_epoch`       | `u64`        | both   | `HEZE_FORK_EPOCH`; absent in a directory written before it    |
 | `head`                         | `H256`       | both   | Current fork choice head                                      |
 | `anchor_slot`                  | `u64`        | both   | The slot this directory's chain begins at                     |
 | `states_pruned_below`          | `u64`        | both   | Exclusive upper bound of the `States`/`StateDiffs` slots already range-deleted, except slot 0 (the genesis state), which is never deleted; absent means 0 |

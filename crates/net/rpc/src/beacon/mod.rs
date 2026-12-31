@@ -495,8 +495,6 @@ pub(crate) fn copy_if_listened<T: Clone>(
         .then(|| object.clone())
 }
 
-/// Decode the array a batch-submission endpoint takes, as JSON or as the SSZ
-/// `List[T, ...]` of the same elements, by the request's `Content-Type`.
 /// The fork a gloas-era container for `slot` is tagged with in a response:
 /// the slot's own fork once that is gloas or later, and gloas before, since
 /// the containers behind these endpoints (bids, payload attestations,
@@ -515,6 +513,8 @@ pub(crate) fn envelope_era_fork(
     }
 }
 
+/// Decode the array a batch-submission endpoint takes, as JSON or as the SSZ
+/// `List[T, ...]` of the same elements, by the request's `Content-Type`.
 pub(crate) fn decode_list<T>(
     headers: &axum::http::HeaderMap,
     body: &[u8],

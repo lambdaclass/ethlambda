@@ -394,7 +394,7 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `GET`, `POST` | `/eth/v2/beacon/pool/attester_slashings` | JSON | The pool's `AttesterSlashing`s (GET carries `Eth-Consensus-Version`, the fork of the wall clock's current epoch); validate, pool and gossip one, and add the validators it slashes to fork choice's equivocation set |
 | `GET`, `POST` | `/eth/v1/beacon/pool/voluntary_exits` | JSON | The pool's `SignedVoluntaryExit`s; validate, pool and gossip one |
 | `GET`, `POST` | `/eth/v1/beacon/pool/bls_to_execution_changes` | JSON | The pool's `SignedBLSToExecutionChange`s; POST takes an array |
-| `POST` | `/eth/v1/beacon/pool/payload_attestations` | *(status only)* | Validate, pool and gossip `PayloadAttestationMessage`s (gloas; JSON or SSZ body) |
+| `POST` | `/eth/v1/beacon/pool/payload_attestations` | *(status only)* | Validate, pool and gossip `PayloadAttestationMessage`s (gloas on; JSON or SSZ body) |
 | `GET` | `/eth/v1/beacon/pool/payload_attestations` | JSON / SSZ | The pool's votes as aggregated `PayloadAttestation`s (gloas) |
 | `POST` | `/eth/v1/validator/beacon_committee_subscriptions` | *(status only)* | Aggregators' entries join their committee's subnet, for at most the epochs duties are served for; every entry's validator counts as attached, for validator custody; an unknown validator is a `400` for the whole request |
 | `GET` | `/eth/v2/validator/aggregate_attestation` | JSON or SSZ | The pooled votes for a data root and committee, aggregated |
@@ -411,10 +411,10 @@ surface rather than sitting beside it; a `/lean/v0` path on a beacon node is a
 | `POST` | `/eth/v2/beacon/blocks` | *(status only)* | Gossip and import a signed fulu, gloas or heze block (`publishBlockV2`; JSON or SSZ body) |
 | `POST` | `/eth/v2/beacon/blinded_blocks` | *(status only)* | Hand a signed fulu blinded block to the builder to reveal (`publishBlindedBlockV2`; JSON or SSZ body) |
 | `POST` | `/eth/v1/beacon/execution_payload_envelopes` | *(status only)* | Gossip a signed envelope and its data columns (gloas, heze; JSON or SSZ body) |
-| `POST` | `/eth/v1/beacon/execution_payload_bids` | *(status only)* | Validate, pool and gossip a builder's `SignedExecutionPayloadBid` (gloas; JSON or SSZ body) |
-| `POST` | `/eth/v1/validator/proposer_preferences` | *(status only)* | Validate, cache and gossip `SignedProposerPreferences` (gloas; JSON or SSZ body) |
+| `POST` | `/eth/v1/beacon/execution_payload_bids` | *(status only)* | Validate, pool and gossip a builder's `SignedExecutionPayloadBid` (gloas on; JSON or SSZ body) |
+| `POST` | `/eth/v1/validator/proposer_preferences` | *(status only)* | Validate, cache and gossip `SignedProposerPreferences` (gloas on; JSON or SSZ body) |
 | `POST` | `/eth/v1/validator/builder_preferences` | *(status only)* | Forward each entry's `BuilderPreferencesRequest` to the builder its `url` names (gloas and heze; JSON or SSZ body; see [Builder preferences](#builder-preferences)) |
-| `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root` (each at most once, `slot` an unsigned decimal; else a `400`), versioned `gloas` |
+| `GET` | `/eth/v1/beacon/proposer_preferences` | JSON / SSZ | The signed preferences the node holds for proposal slots not yet past (from gossip and the POST above), narrowed by `?slot` and `?dependent_root` (each at most once, `slot` an unsigned decimal; else a `400`), versioned with the fork of the slot, `gloas` or `heze` |
 | `POST` | `/eth/v1/beacon/states/{state_id}/builders` | JSON | The gloas builder registry, filtered by id and status |
 | `GET` | `/eth/v1/beacon/states/{state_id}/ptc` | JSON / SSZ | The payload timeliness committee of `?slot` (default: the state's slot), from the state's `ptc_window`; a slot before gloas or outside the window, or one that is not an unsigned decimal named once, is a `400` |
 | `GET` | `/eth/v1/beacon/states/{state_id}/builder_pending_payments` | JSON / SSZ | The gloas state's `builder_pending_payments`, versioned |
@@ -543,7 +543,7 @@ the chain actor writes, so no request waits on the actor.
   validator and target epoch holds across requests (see Submissions). Each
   attestation that went out also goes into the node's **attestation pool**,
   since gossip never delivers a node its own messages. `Eth-Consensus-Version` must
-  name electra, fulu or gloas here and on `aggregate_and_proofs`, and must match
+  name electra, fulu, gloas or heze here and on `aggregate_and_proofs`, and must match
   the fork of each item's slot: a `gloas` header on a pre-gloas slot, or an older
   one on a gloas slot, fails that item (not the batch) with
   `Eth-Consensus-Version does not match the attestation slot's fork`. At a
@@ -580,7 +580,7 @@ the chain actor writes, so no request waits on the actor.
   request is a `400` and nothing is joined or recorded.
 - **`aggregate_attestation`** answers from the pool: every vote held for the
   data root and committee, as electra's `Attestation` with the BLS aggregate of
-  their signatures; at a gloas slot the answer is `{version: "gloas", data}`
+  their signatures; from gloas on the answer is `{version, data}`, `version` the slot's fork,
   with gloas's `Attestation` (the same JSON shape). `Accept:
   application/octet-stream` answers the bare SSZ container instead (gloas's at
   a gloas slot, electra's before); both encodings carry
@@ -605,7 +605,7 @@ the chain actor writes, so no request waits on the actor.
   per aggregator and target epoch holds across requests (see Submissions): the
   identical aggregate again is a success that publishes nothing, a different
   one is refused. The `Eth-Consensus-Version`
-  header picks the decoder: `gloas` takes gloas's `SignedAggregateAndProof`,
+  header picks the decoder: `gloas` and `heze` take gloas's `SignedAggregateAndProof`,
   the others electra's.
 - **Request body encodings.** `pool/attestations`, `pool/payload_attestations`
   and `aggregate_and_proofs` take either JSON (`application/json`, also the
@@ -771,9 +771,9 @@ the chain actor writes, so no request waits on the actor.
   `beacon_block`, then, if it carries blobs, all 128 data column sidecars, each
   on `data_column_sidecar_{compute_subnet_for_data_column_sidecar(index)}`, and
   last the chain actor gets this node's custody columns, then the block, to
-  import. Gloas: a bare `gloas::SignedBeaconBlock` (a gloas block carries no
+  import. Gloas and heze: a bare `SignedBeaconBlock` of the fork (its block carries no
   payload or blobs, so no sidecars go with it; they follow in the envelope). The
-  slot must be scheduled at gloas, have started and be after the finalized
+  slot must be in the header's fork, have started and be after the finalized
   slot, the parent must be held and pass the same finality check, the slot must be
   after the parent's, and the proposer and signature are checked against the
   parent's state advanced to the slot (all `400` otherwise), before the block is
@@ -1055,7 +1055,7 @@ message accepted from either side is seen by both.
 - **`POST /eth/v1/beacon/execution_payload_bids`** takes one
   `SignedExecutionPayloadBid`, as JSON (or no `Content-Type`) or SSZ
   (`application/octet-stream`, at most 196,932 bytes; any other type is `415`).
-  `Eth-Consensus-Version` is optional and must be `gloas` when present. An
+  `Eth-Consensus-Version` is required and must be `gloas` or `heze`. An
   identical bid already pooled is `200` and is not republished. Otherwise the
   gossip rules run (a known parent, the preferences for the slot and their fee
   recipient and gas limit, a known parent payload, an active funded builder, the
@@ -1070,7 +1070,7 @@ message accepted from either side is seen by both.
   entry read strictly (see
   [Admission and bounds](#admission-and-bounds)
   below). `Eth-Consensus-Version` is required (a missing one is a `400`) and
-  may be `fulu` or `gloas`. It and then `Content-Type` are judged on the
+  may be `fulu`, `gloas` or `heze`. It and then `Content-Type` are judged on the
   headers before any of the body is read, so a body past the size limit is a
   `400` or `415` for them rather than a `413`. Validator
   clients name `gloas` even during the epoch before the fork (the fork of the
@@ -1125,7 +1125,7 @@ received. A builder's `202` is success.
 
 | | |
 |---|---|
-| Request headers | `Eth-Consensus-Version: gloas` (required: missing or anything else is a `400`). `Content-Type` `application/json` (or none) or `application/octet-stream`; anything else is a `415` |
+| Request headers | `Eth-Consensus-Version: gloas` or `heze` (required: missing or anything else is a `400`). `Content-Type` `application/json` (or none) or `application/octet-stream`; anything else is a `415` |
 | `200` | Every entry was accepted by its builder |
 | `400` | An empty list or more entries than the list holds (refused before any entry past the limit is decoded: in SSZ from the first offset alone, in JSON as soon as one more element follows the limit's worth, that element only skipped over; the message names the limit), a body that does not decode, or one or more entries not accepted: `{code, message, failures: [{index, message}]}`, the others still submitted. An entry fails on its own for a URL that is not `http`/`https` with a host, carries credentials, a query or a fragment, an empty `auth.message.data`, an address that is not publicly routable (below), a builder that answers anything but `202` (its message, at most 256 bytes of the first 8 KiB, on one line: line breaks, control characters and bidirectional marks are written as escapes), a transport error, or the batch deadline |
 | `503` | The node is syncing, or four submissions are already being forwarded. Both are answered before the body is read |

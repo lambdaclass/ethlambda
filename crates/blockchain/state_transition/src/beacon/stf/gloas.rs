@@ -756,8 +756,12 @@ pub fn verify_execution_payload_envelope(
     // tell the two apart on its own (the containers have different roots
     // even when empty); this says so before any other check reads the
     // message.
+    //
+    // A state moved past its block into the next fork is of that fork, and
+    // the block's envelope is not. There the requests root below decides.
+    let block_epoch = compute_epoch_at_slot(state.latest_block_header().slot);
     verify(
-        signed_envelope.fork() == state.fork_name(),
+        signed_envelope.fork() == state.fork_name() || block_epoch < state.fork().epoch,
         "verify_execution_payload_envelope: the envelope is the state's fork's container",
     )?;
 
@@ -2444,6 +2448,48 @@ mod tests {
         fork.epoch = epoch;
         verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid())
             .expect("the block's epoch is before the fork");
+    }
+
+    /// The same with heze as the new fork: the state is a heze one, and the
+    /// envelope of its gloas block stays gloas's container. As heze's, under
+    /// the same signature domain, the bid did not commit to it.
+    #[test]
+    fn a_heze_state_past_a_gloas_block_verifies_the_gloas_envelope() {
+        let (state, config, signed) = envelope_and_state_past_its_block();
+        let config = config.with_fork_epoch(ForkName::Heze, get_current_epoch(&state));
+        let state = crate::beacon::upgrade::upgrade_to_heze(&state, &config).expect("upgrades");
+        assert_eq!(state.fork_name(), ForkName::Heze);
+        verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid())
+            .expect("the envelope is its block's fork's container");
+
+        let SignedExecutionPayloadEnvelope::Gloas(signed) = signed else {
+            unreachable!("built as gloas");
+        };
+        let message = heze::ExecutionPayloadEnvelope {
+            payload: signed.message.payload,
+            execution_requests: signed.message.execution_requests.into(),
+            builder_index: signed.message.builder_index,
+            beacon_block_root: signed.message.beacon_block_root,
+            parent_beacon_block_root: signed.message.parent_beacon_block_root,
+        };
+        let secret = crate::beacon::helpers::test_state::secret_key_for(0);
+        let block_epoch = compute_epoch_at_slot(state.latest_block_header().slot);
+        let domain = get_domain(&state, constants::DOMAIN_BEACON_BUILDER, Some(block_epoch));
+        let signing_root = compute_signing_root(message.hash_tree_root(), domain);
+        let signed = SignedExecutionPayloadEnvelope::Heze(heze::SignedExecutionPayloadEnvelope {
+            signature: BlsSignature(
+                secret
+                    .sign(signing_root.as_slice(), bls::DST, &[])
+                    .to_bytes(),
+            ),
+            message,
+        });
+        let result =
+            verify_execution_payload_envelope(&state, &signed, &config, &ExecutionEngine::valid());
+        assert!(
+            matches!(result, Err(Error::SpecAssert(why)) if why.contains("execution_requests_root")),
+            "expected the requests root check to fail, got {result:?}"
+        );
     }
 
     #[test]

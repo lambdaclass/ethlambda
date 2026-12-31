@@ -172,9 +172,9 @@ Every other topic's publish failures are logged by the swarm adapter, at
 | `sync_committee_{subnet_id}` | `SyncCommitteeMessage` (joined on request only) |
 | `beacon_attestation_{subnet_id}` | `Attestation`, phase0 or electra's `SingleAttestation` (gloas keeps the latter) |
 | `execution_payload` | `SignedExecutionPayloadEnvelope` (gloas's container under a gloas digest, heze's under a heze digest), gloas digests on |
-| `payload_attestation_message` | `PayloadAttestationMessage`, gloas digests only |
-| `execution_payload_bid` | `SignedExecutionPayloadBid`, gloas digests only |
-| `proposer_preferences` | `SignedProposerPreferences`, gloas digests only |
+| `payload_attestation_message` | `PayloadAttestationMessage`, gloas digests on |
+| `execution_payload_bid` | `SignedExecutionPayloadBid`, gloas digests on |
+| `proposer_preferences` | `SignedProposerPreferences`, gloas digests on |
 
 `beacon_attestation_{0..63}` is no longer wholly unsubscribed. This node holds
 `SUBNETS_PER_NODE` (2 on mainnet) long-lived subscriptions from that family,

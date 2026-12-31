@@ -115,11 +115,6 @@ pub fn validate_attestation_data(slot: Slot, fork: ForkName, data: &AttestationD
     Ok(())
 }
 
-/// The highest `AttestationData.index` a vote at `fork` can carry.
-///
-/// Every fork is named rather than compared against, so a fork added after
-/// gloas has to say what its index means instead of inheriting gloas's
-/// answer.
 /// A signed execution payload envelope ready to publish: its SSZ body, and the
 /// fork whose container it is. The node is told the fork in
 /// `Eth-Consensus-Version`, since gloas's and heze's envelopes are different
@@ -130,6 +125,11 @@ pub struct EnvelopeBody<'a> {
     pub ssz: &'a [u8],
 }
 
+/// The highest `AttestationData.index` a vote at `fork` can carry.
+///
+/// Every fork is named rather than compared against, so a fork added after
+/// gloas has to say what its index means instead of inheriting gloas's
+/// answer.
 fn highest_attestation_index(fork: ForkName) -> u64 {
     match fork {
         // A committee, and the one the query names: this client only ever

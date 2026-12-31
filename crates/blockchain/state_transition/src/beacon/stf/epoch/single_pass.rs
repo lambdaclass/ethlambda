@@ -52,8 +52,8 @@
 //! ([`super::electra::process_unfused_steps`]): the genesis epoch (no
 //! participation to account for), any state whose registry-sized lists
 //! disagree in length, where the specification's per-step errors depend on
-//! which step reads which list, and every heze state. Heze has no eth1
-//! data votes to reset (EIP-8015); the step-by-step path leaves that step out.
+//! which step reads which list. Heze has no eth1 data votes to reset
+//! (EIP-8015); both paths leave that step out.
 //!
 //! In debug builds (`release-fast` keeps debug assertions) a registry small
 //! enough to afford it is also run through the specification-shaped steps on
@@ -133,16 +133,15 @@ pub(super) fn dispatch(state: &mut BeaconState, config: &Config) -> Result<()> {
 ///
 /// It does when every registry-sized list is exactly as long as the registry,
 /// so no step can fail on a missing entry, and there is participation to
-/// account for. Never on a heze state: see this module's doc.
+/// account for.
 pub(super) fn can_fuse(state: &BeaconState) -> bool {
     let fuses_fork = match state.fork_name() {
-        ForkName::Electra | ForkName::Fulu | ForkName::Gloas => true,
+        ForkName::Electra | ForkName::Fulu | ForkName::Gloas | ForkName::Heze => true,
         ForkName::Phase0
         | ForkName::Altair
         | ForkName::Bellatrix
         | ForkName::Capella
         | ForkName::Deneb
-        | ForkName::Heze
         | ForkName::Lean => false,
     };
     if !fuses_fork {
@@ -400,18 +399,15 @@ impl ChurnLimits {
                     activation: combined,
                 })
             }
-            ForkName::Gloas => Ok(Self {
+            ForkName::Gloas | ForkName::Heze => Ok(Self {
                 exit: exit_churn_limit_for(total_active_balance, config),
                 activation: activation_churn_limit_for(total_active_balance, config),
             }),
-            // Heze never fuses (`can_fuse`): the loop does not remove an
-            // ejected validator's post-quantum registration.
             fork @ (ForkName::Phase0
             | ForkName::Altair
             | ForkName::Bellatrix
             | ForkName::Capella
-            | ForkName::Deneb
-            | ForkName::Heze) => Err(Error::UnsupportedForFork {
+            | ForkName::Deneb) => Err(Error::UnsupportedForFork {
                 function: "single-pass epoch processing",
                 fork,
             }),

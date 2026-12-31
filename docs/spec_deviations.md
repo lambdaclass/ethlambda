@@ -654,7 +654,7 @@ processing here even where the specification never reaches the failing check.
 
 EIP-8560 (temporarily disable attester slashings) is a soft fork, part of
 fulu's and gloas's fork choice, gossip and validator rules in the pinned
-consensus-specs release (v1.7.3, #6043 and #6072). ethlambda enforces it by default. It departs from the
+consensus-specs release (v1.7.5; the rule is from v1.7.3, #6043 and #6072). ethlambda enforces it by default. It departs from the
 specification in the order of one check, in having no Izar bound yet, and in
 the opt-out the EIP asks for.
 
@@ -1325,7 +1325,7 @@ signature, whichever way the node answered. Three departures:
   `0x06` (EIP-8483) in the `executionRequests` list.
 - **Why:** the payload is gloas's own container and the requests are an opaque
   typed list to these methods, so nothing in their shape has to change for
-  heze. It is what hegota-devnet-0's clients are expected to speak.
+  heze. It is what the other clients' heze branches speak too.
 - **Until:** execution-apis names Bogotá's methods. If they differ, the three
   calls take the new versions for a heze slot.
 

@@ -1,0 +1,16 @@
+# Planted bug: the publish route drops EIP-8560's REJECT for a gloas block
+# Invariant: FC-001
+# Expect: beacon::proposal::tests::a_gloas_block_carrying_an_attester_slashing_is_refused_unpublished_under_eip_8560
+diff --git a/crates/blockchain/state_transition/src/beacon/gossip/block.rs b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+index 1c79b77f9..58039eac8 100644
+--- a/crates/blockchain/state_transition/src/beacon/gossip/block.rs
++++ b/crates/blockchain/state_transition/src/beacon/gossip/block.rs
+@@ -313,7 +313,7 @@ pub fn publication_checks(
+ ) -> Result<(), Outcome> {
+     let config = store.config();
+     let ancestry = || finalized_ancestry(store, block.parent_root()).verdict();
+-    eip_8560_rule(store, block).map_err(Outcome::Reject)?;
++    let _ = eip_8560_rule(store, block);
+     let Some(bid) = block.execution_payload_bid() else {
+         blobs_within_limit(&config, block).map_err(Outcome::Reject)?;
+         ancestry()?;

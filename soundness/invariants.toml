@@ -2346,6 +2346,7 @@ planted_patches = [
     "fc-001-opt-out-ignored.patch",
     "fc-001-pre-genesis-read-as-gloas.patch",
     "fc-001-proposal-packs-attester-slashings.patch",
+    "fc-001-publish-accepts-attester-slashing.patch",
     "fc-001-speculation-skips-the-check.patch",
     "fc-001-submission-checked-across-the-fork.patch",
     "fc-001-submission-not-refused.patch",
