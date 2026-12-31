@@ -1259,6 +1259,13 @@ class Wiring(unittest.TestCase):
         # The artifact its card's commit comes from.
         self.assertIn("name: replayed-commit\n", text)
         self.assertIn("-n replayed-commit ", self.central())
+        # The exit code that tells a failed download from a failed replay.
+        era = (SCRIPTS.parents[1] / "bin/ethlambda/src/era/mod.rs").read_text(encoding="utf-8")
+        code = re.search(r"const DOWNLOAD_FAILED: i32 = (\d+);", era).group(1)
+        self.assertIn(f'if [[ "${{code:-0}}" == {code} ]]; then', text)
+        # The step whose jobs its card counts as skipped.
+        self.assertIn("name: Skip Sepolia, era files not downloaded\n", text)
+        self.assertIn('.name == "Skip Sepolia, era files not downloaded"', self.central())
 
     def test_daily_ci_posts_manual_runs_to_the_test_channel_only(self):
         text = workflow_text("daily_ci.yml")
