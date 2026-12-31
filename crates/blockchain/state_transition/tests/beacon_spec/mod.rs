@@ -609,8 +609,7 @@ pub fn fixture_fork_trials() -> Vec<Trial> {
 /// A case whose fork this crate does not implement is marked ignored rather than
 /// run, which is what [`Case::in_scope`] gates, and so is an unsigned PQ case
 /// (`bls_setting: 2`): its stub signatures would get it rejected whatever rule
-/// it is about, and so is one from before the rules here
-/// ([`izar_cases_are_stale`]). The harness used to tally those
+/// it is about. The harness used to tally those
 /// itself and print the count; the test harness counts ignored tests already,
 /// and names each one, which is strictly more than the tally said.
 ///

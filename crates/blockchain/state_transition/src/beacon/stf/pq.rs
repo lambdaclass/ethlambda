@@ -291,7 +291,8 @@ pub fn verify_execution_payload_envelope_signature(
         &pubkey,
         signed_envelope.message.hash_tree_root(),
         constants::DOMAIN_BEACON_BUILDER,
-        None,
+        // The block's epoch: a checkpoint anchor's state may be past its block.
+        Some(compute_epoch_at_slot(state.latest_block_header().slot)),
         &signed_envelope.signature,
     ))
 }

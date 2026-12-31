@@ -603,8 +603,8 @@ pub struct BuilderDepositRequest {
 }
 
 /// A deposit waiting for epoch processing under the XMSS key it is for:
-/// a [`ValidatorDepositRequest`] and the slot it was queued at, or a legacy
-/// deposit postponed until its validator is withdrawable.
+/// a [`ValidatorDepositRequest`] and the slot it was queued at. A legacy
+/// deposit is refunded, never queued.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, serde::Serialize, SszEncode, SszDecode, HashTreeRoot,
 )]

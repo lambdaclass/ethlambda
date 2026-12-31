@@ -777,7 +777,18 @@ pub fn assemble_gloas_block(
     // two forks' containers have different roots even when empty.
     let execution_requests_root = match state.fork_name() {
         ForkName::Heze => heze_requests(&inputs.execution_requests)?.hash_tree_root(),
-        _ => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
+        // PQ's blocks have a function of their own, and an earlier fork fails
+        // on the bid below, which it has no field for.
+        ForkName::Gloas
+        | ForkName::Pq
+        | ForkName::Phase0
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu
+        | ForkName::Lean => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
     };
     let bid = ExecutionPayloadBid {
         parent_block_hash: payload.parent_hash,

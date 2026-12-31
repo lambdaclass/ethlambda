@@ -203,15 +203,14 @@ pub(crate) fn check_constants(config: &Config) -> Result<(), ConstantsMismatch> 
     }
 }
 
-/// A `config.yaml` whose attesting set sizes the state transition cannot run
-/// with.
+/// A `config.yaml` with values the state transition cannot run with.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum AttestingSetSizesError {
+pub(crate) enum UnusableConfigError {
     #[error(
         "CORE_SIZE {core_size}, CORE_SIZE_MAX {core_size_max}, CORE_SIZE_CYCLE_EPOCHS \
          {cycle_epochs} and CORE_SIZE_HOLD_EPOCHS {hold_epochs} describe no core size cycle: \
-         the cycle and the hold need to be at least one, and a cycle of several needs both sizes to be multiples of SLOTS_PER_EPOCH, the maximum no \
-         smaller than CORE_SIZE"
+         the cycle and the hold need to be at least one, and a cycle of several needs both \
+         sizes to be multiples of SLOTS_PER_EPOCH, the maximum no smaller than CORE_SIZE"
     )]
     Cycle {
         core_size: u64,
@@ -224,17 +223,20 @@ pub(crate) enum AttestingSetSizesError {
          ATTESTING_SET_LIMIT, {limit}"
     )]
     TooLarge { core: u64, orbit: u64, limit: usize },
+    #[error("{0} is zero, and a churn limit is a balance divided by it")]
+    ZeroQuotient(&'static str),
 }
 
 /// Refuse the attesting set sizes the specification asserts against
-/// (`compute_core_size`, and the note on `ATTESTING_SET_LIMIT`).
+/// (`compute_core_size`, and the note on `ATTESTING_SET_LIMIT`), and a zero
+/// churn quotient, which the state transition would divide by.
 ///
-/// The state transition would refuse them too, but only at the fork, by
+/// The state transition would stop at them too, but only at the fork, by
 /// failing every block from there on.
-pub(crate) fn check_attesting_set_sizes(config: &Config) -> Result<(), AttestingSetSizesError> {
+pub(crate) fn check_usable(config: &Config) -> Result<(), UnusableConfigError> {
     // Whether the sizes describe a cycle does not depend on the epoch.
     if config.compute_core_size(0).is_none() {
-        return Err(AttestingSetSizesError::Cycle {
+        return Err(UnusableConfigError::Cycle {
             core_size: config.core_size.0,
             core_size_max: config.core_size_max.0,
             cycle_epochs: config.core_size_cycle_epochs.0,
@@ -244,7 +246,30 @@ pub(crate) fn check_attesting_set_sizes(config: &Config) -> Result<(), Attesting
     let (core, orbit) = (config.peak_core_size(), config.orbit_size.0);
     let limit = ethlambda_types::beacon::preset::attesting_set_limit();
     if core.saturating_add(orbit) > limit as u64 {
-        return Err(AttestingSetSizesError::TooLarge { core, orbit, limit });
+        return Err(UnusableConfigError::TooLarge { core, orbit, limit });
+    }
+    for (name, quotient) in [
+        ("CHURN_LIMIT_QUOTIENT", config.churn_limit_quotient),
+        (
+            "CHURN_LIMIT_QUOTIENT_GLOAS",
+            config.churn_limit_quotient_gloas,
+        ),
+        (
+            "CONSOLIDATION_CHURN_LIMIT_QUOTIENT",
+            config.consolidation_churn_limit_quotient,
+        ),
+        (
+            "ACTIVATION_CHURN_LIMIT_QUOTIENT_IZAR",
+            config.activation_churn_limit_quotient_izar.0,
+        ),
+        (
+            "CORE_ENTRY_CHURN_LIMIT_QUOTIENT",
+            config.core_entry_churn_limit_quotient.0,
+        ),
+    ] {
+        if quotient == 0 {
+            return Err(UnusableConfigError::ZeroQuotient(name));
+        }
     }
     Ok(())
 }
@@ -300,6 +325,26 @@ fn warn_if_unfollowed_fork_scheduled(network: &str, config: &Config) {
                  chain actor refuses every block of that fork"
             );
         }
+    }
+}
+
+/// Say at startup which core sizes the Izar upgrade of `config` will use: a
+/// `config.yaml` that lacks the `CORE_SIZE*` keys takes the defaults, and a node
+/// whose sizes are not the network's leaves its chain at the upgrade with only
+/// a state root mismatch to show for it.
+fn log_core_sizes(network: &str, config: &Config) {
+    if config.fork_epoch(ethlambda_types::beacon::fork::ForkName::Pq)
+        != ethlambda_types::beacon::constants::FAR_FUTURE_EPOCH
+    {
+        tracing::info!(
+            network,
+            core_size = config.core_size.0,
+            core_size_max = config.core_size_max.0,
+            cycle_epochs = config.core_size_cycle_epochs.0,
+            hold_epochs = config.core_size_hold_epochs.0,
+            orbit_size = config.orbit_size.0,
+            "Attesting set sizes of the Izar upgrade"
+        );
     }
 }
 
@@ -509,25 +554,33 @@ mod tests {
             config.core_size = CoreSize(core);
             config.core_size_max = CoreSizeMax(peak);
             config.core_size_cycle_epochs = CoreSizeCycleEpochs(cycle);
-            check_attesting_set_sizes(&config)
+            check_usable(&config)
         };
-        check_attesting_set_sizes(&Config::mainnet()).unwrap();
-        check_attesting_set_sizes(&Config::minimal()).unwrap();
+        check_usable(&Config::mainnet()).unwrap();
+        check_usable(&Config::minimal()).unwrap();
         // The measurements config, on the preset whose limit it was sized for.
         if ethlambda_types::beacon::preset::attesting_set_limit() == 32_768 {
             with(4_096, 19_456, 16).unwrap();
         }
         for (core, peak, cycle) in [(4_096, 8_192, 0), (4_096, 2_048, 16), (4_096, 8_191, 16)] {
             let err = with(core, peak, cycle).unwrap_err();
-            assert!(matches!(err, AttestingSetSizesError::Cycle { .. }), "{err}");
+            assert!(matches!(err, UnusableConfigError::Cycle { .. }), "{err}");
         }
         for (core, peak, cycle) in [(4_096, 1 << 20, 16), (1 << 20, 1 << 20, 1)] {
             let err = with(core, peak, cycle).unwrap_err();
-            assert!(
-                matches!(err, AttestingSetSizesError::TooLarge { .. }),
-                "{err}"
-            );
+            assert!(matches!(err, UnusableConfigError::TooLarge { .. }), "{err}");
         }
+    }
+
+    #[test]
+    fn a_zero_churn_quotient_is_refused() {
+        let mut config = Config::mainnet();
+        config.churn_limit_quotient_gloas = 0;
+        let err = check_usable(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("CHURN_LIMIT_QUOTIENT_GLOAS"),
+            "{err}"
+        );
     }
 
     #[test]

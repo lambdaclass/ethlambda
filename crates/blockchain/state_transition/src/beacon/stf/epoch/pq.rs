@@ -410,6 +410,13 @@ pub fn process_attesting_set_update(state: &mut BeaconState, config: &Config) ->
         .ok_or(Error::ArithmeticOverflow(
             "process_attesting_set_update: current_epoch + MIN_SEED_LOOKAHEAD + 1",
         ))?;
+    // The specification's assertions on the sizes hold for every epoch, one that
+    // only copies the core before it included.
+    if config.compute_core_size(epoch).is_none() {
+        return Err(Error::SpecAssert(
+            "compute_core_size: CORE_SIZE_CYCLE_EPOCHS, CORE_SIZE_HOLD_EPOCHS and the core sizes",
+        ));
+    }
     let core = if !config.core_size_cycles() {
         compute_core_indices_and_update_churn(state, epoch, config)?
     } else if starts_core_size(epoch, config) {

@@ -56,10 +56,10 @@ pub(crate) enum NetworkDirError {
         source: super::ConstantsMismatch,
     },
     #[error("{}: {source}", path.display())]
-    AttestingSetSizes {
+    Unusable {
         path: PathBuf,
         #[source]
-        source: super::AttestingSetSizesError,
+        source: super::UnusableConfigError,
     },
     // `{fork:?}` rather than `{fork}`: `ForkName` exposes `as_str` and does not
     // implement `Display`.
@@ -103,11 +103,9 @@ impl NetworkDir {
             path: config_path.clone(),
             source,
         })?;
-        super::check_attesting_set_sizes(&parsed.config).map_err(|source| {
-            NetworkDirError::AttestingSetSizes {
-                path: config_path.clone(),
-                source,
-            }
+        super::check_usable(&parsed.config).map_err(|source| NetworkDirError::Unusable {
+            path: config_path.clone(),
+            source,
         })?;
 
         let genesis_path = base.join(GENESIS_STATE_FILE);
@@ -142,6 +140,7 @@ impl NetworkDir {
         let mut config = parsed.config;
         super::derive_genesis_fields(&mut config, genesis_state.genesis_time());
         super::warn_if_unfollowed_fork_scheduled(config.config_name.as_str(), &config);
+        super::log_core_sizes(config.config_name.as_str(), &config);
 
         Ok(Self {
             config,

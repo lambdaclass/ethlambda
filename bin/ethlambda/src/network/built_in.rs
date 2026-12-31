@@ -87,6 +87,7 @@ impl BuiltInNetwork {
             .try_into()
             .expect("a built-in network's name fits a ConfigName");
         super::warn_if_unfollowed_fork_scheduled(self.name(), &config);
+        super::log_core_sizes(self.name(), &config);
 
         Ok(BuiltIn {
             config,

@@ -1095,7 +1095,7 @@ signs PQ duties too (`crates/validator/src/pq/`, below).
   (`0x07`) and `builder_deposits` (`0x08`), which name an XMSS key and an
   address and carry no signature. A validator deposit waits in
   `pending_validator_deposits`, the state's last field, and
-  `process_pending_deposits` applies it within gloas's churn; the state has no
+  `process_pending_deposits` applies it within Izar's activation churn (above); the state has no
   `pending_deposits`. A deposit of either old contract is refunded to the
   address in its credentials (`queue_legacy_deposit_refund`): a builder
   withdrawal under `BUILDER_INDEX_DEPOSIT_REFUND`, a reserved index that no

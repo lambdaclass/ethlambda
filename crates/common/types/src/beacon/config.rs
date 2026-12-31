@@ -1680,7 +1680,7 @@ impl Config {
                 2_048,
             ),
             core_size: CoreSize(224),
-            core_size_max: CoreSizeMax::default(),
+            core_size_max: CoreSizeMax(224),
             core_size_cycle_epochs: CoreSizeCycleEpochs::default(),
             core_size_hold_epochs: CoreSizeHoldEpochs::default(),
             orbit_size: OrbitSize(32),
