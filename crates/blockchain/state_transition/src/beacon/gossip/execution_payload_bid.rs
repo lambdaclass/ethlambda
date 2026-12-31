@@ -351,7 +351,7 @@ pub(crate) fn cached_checkpoint_state(
         return Some(state);
     }
     let state = store.cached_state(CacheKey::BlockState(root))?;
-    if state.slot() >= compute_start_slot_at_epoch(epoch) {
+    if compute_epoch_at_slot(state.slot()) >= epoch {
         return store.advance_checkpoint_state(key, || Some(state));
     }
     advanced_checkpoint_state(store, epoch, root, &state)
