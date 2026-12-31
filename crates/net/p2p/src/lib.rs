@@ -5261,6 +5261,7 @@ pub(crate) mod test_support {
             &self,
             _envelope: Box<ethlambda_types::beacon::containers::SignedExecutionPayloadEnvelope>,
             _arrival: ethlambda_network_api::BlockArrival,
+            _: ethlambda_network_api::EnvelopeColumns,
         ) -> Result<(), spawned_concurrency::error::ActorError> {
             Ok(())
         }
