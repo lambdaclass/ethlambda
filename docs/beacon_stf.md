@@ -1447,21 +1447,21 @@ that is not ignored passes on both presets:
 
 | Command | Passed | Failed | Ignored | Heze passed | Heze ignored | PQ passed | PQ ignored |
 |---------|--------|--------|---------|-------------|--------------|-----------|------------|
-| `make test-beacon-mainnet` | 12,784 | 0 | 816 | 1,734 | 13 | 1,395 | 33 |
-| `make test-beacon-minimal` | 72,653 | 0 | 2,500 | 10,595 | 209 | 7,758 | 238 |
+| `make test-beacon-mainnet` | 12,791 | 0 | 823 | 1,742 | 13 | 1,387 | 20 |
+| `make test-beacon-minimal` | 72,900 | 0 | 2,505 | 10,613 | 209 | 7,980 | 217 |
 
-They are the full target counts at `v1.7.4`, the release before the one
-`CONSENSUS_SPEC_TESTS_VERSION` pins in the `Makefile`. Mainnet includes 11,097 spec
-cases, 1,072 state-transition `--lib` tests and 615 blockchain `--lib` tests.
+They are the full target counts at `v1.7.5`, the release
+`CONSENSUS_SPEC_TESTS_VERSION` pins in the `Makefile`. Mainnet includes 11,101 spec
+cases, 1,075 state-transition `--lib` tests and 615 blockchain `--lib` tests.
 Minimal runs the spec binary and the chain actor's light client
-`data_collection` runner (`light_client_collection`, 18 cases), whose vectors
+`data_collection` runner (`light_client_collection`, 20 cases), whose vectors
 ship for minimal alone. Its heze count is lower than at `v1.7.0-beta.6`, which
 still shipped `ssz_static` cases for the eth1 and deposit containers heze
 removes (#6001).
 
 Heze's 209 ignored minimal cases are 196 `fast_confirmation` cases with
 `bls_setting: 2` and 13 gossip skips. Its 13 ignored mainnet cases are the
-gossip skips. PQ's are the same 196 and 12 gossip skips, and 14 more unsigned
+gossip skips. PQ's are the same 196 and 12 gossip skips, and 9 more
 cases on minimal (8 on mainnet). Heze's `LightClient*` cases run: heze keeps gloas's light client
 containers.
 
