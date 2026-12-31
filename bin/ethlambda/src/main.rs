@@ -82,7 +82,7 @@ use serde::Deserialize;
 use tracing::{error, info, warn};
 use tracing_subscriber::{
     EnvFilter, Layer, Registry,
-    filter::{FilterExt, filter_fn},
+    filter::{FilterExt, LevelFilter, filter_fn},
     layer::{Filter, SubscriberExt},
     registry::LookupSpan,
 };
@@ -196,7 +196,9 @@ where
     };
     EnvFilter::builder()
         .parse_lossy(directives)
-        .and(filter_fn(|event| !is_full_queue(event)))
+        // Without a hint of its own, this half would hide `EnvFilter`'s, and
+        // every disabled `debug!` in the process would be asked about.
+        .and(filter_fn(|event| !is_full_queue(event)).with_max_level_hint(LevelFilter::TRACE))
 }
 
 /// Benchmark logging: WARN and above, on stderr, so that the report owns stdout

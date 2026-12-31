@@ -1709,9 +1709,9 @@ mod tests {
             .await
             .start();
         let _taken = server
-            .gossip_validation_permits
+            .column_validation_permits
             .clone()
-            .acquire_many_owned(crate::GOSSIP_VALIDATION_PERMITS as u32)
+            .acquire_many_owned(crate::COLUMN_VALIDATION_PERMITS as u32)
             .await
             .expect("open");
 

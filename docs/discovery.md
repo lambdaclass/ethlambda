@@ -440,8 +440,9 @@ retried for as long as it takes, at most 12 s apart. Dials start at least 20 ms
 apart, bootnodes' included, and however late their timers fire.
 
 A peer that said `Goodbye` is not dialed again at once (`RedialHolds`). Neither
-the crawl nor a bootnode's timer dials it before its hold is over. The holds are
-Prysm's:
+the crawl nor a bootnode's timer dials it before its hold is over, or before the
+peer has come back by itself and had its `Status` accepted, which ends the hold.
+The holds are Prysm's:
 
 | Reason | Hold |
 | --- | --- |

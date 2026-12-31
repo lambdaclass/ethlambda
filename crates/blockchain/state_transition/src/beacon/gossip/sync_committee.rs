@@ -420,6 +420,10 @@ pub fn message_stateful_checks_batch(
     store: &Store,
     messages: &[(&SyncCommitteeMessage, u64)],
 ) -> Vec<Result<Vec<(u64, usize)>, Outcome>> {
+    // A batch of columns alone has none, and needs no head state.
+    if messages.is_empty() {
+        return Vec::new();
+    }
     let state = match head_state(store) {
         Ok(state) => state,
         Err(outcome) => return vec![Err(outcome); messages.len()],

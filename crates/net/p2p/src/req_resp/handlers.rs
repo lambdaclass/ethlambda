@@ -781,6 +781,7 @@ fn accept_beacon_status(
             if !server.lifecycles.status_accepted(&peer, &connection, now) {
                 return None;
             }
+            server.redial_holds.clear(&peer);
             server.coverage.status_accepted(peer, peer_digest);
             if let BeaconStatus::V2(v2) = status {
                 server

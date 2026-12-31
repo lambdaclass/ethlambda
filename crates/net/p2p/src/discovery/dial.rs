@@ -1072,6 +1072,13 @@ impl RedialHolds {
         self.0.put(peer, until);
     }
 
+    /// Forget `peer`'s goodbye: it is back, and its `Status` was accepted. A
+    /// bootnode that restarted would otherwise stay undialed for the rest of
+    /// the hour the next time its connection drops.
+    pub(crate) fn clear(&mut self, peer: &PeerId) {
+        self.0.pop(peer);
+    }
+
     /// Whether `peer` is not to be dialed yet at `now`, by a node that is
     /// `alone`, connected to nobody, or not. Alone, no hold counts: after a
     /// restart of the whole network every peer may be held for an hour, and
@@ -2151,6 +2158,10 @@ mod tests {
         holds.note_goodbye(peer, Goodbye { reason: 251 }, start);
         holds.note_goodbye(peer, Goodbye { reason: 3 }, start);
         assert!(holds.is_held(&peer, false, start + minutes(119)));
+
+        // Back, with a `Status` this node accepts: the goodbye is over.
+        holds.clear(&peer);
+        assert!(!holds.is_held(&peer, false, start));
     }
 
     /// Neither the crawl nor the bootnode timer dials a peer that banned this

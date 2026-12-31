@@ -471,8 +471,8 @@ impl EngineClient {
     }
 
     /// One `getPayload` attempt, and a second at once if the first one's answer
-    /// was lost: a connection that failed, or a body that does not parse. Both
-    /// fit in one [`ENGINE_GET_PAYLOAD_TIMEOUT`].
+    /// was lost: a connection that failed, an HTTP error status, or a body that
+    /// does not parse. Both fit in one [`ENGINE_GET_PAYLOAD_TIMEOUT`].
     ///
     /// The build is then most likely still there, and asking for it again costs
     /// a round trip where a new build costs a whole build window. Not after an
@@ -485,10 +485,12 @@ impl EngineClient {
     ) -> Result<T, EngineError> {
         let started = Instant::now();
         let ask = |timeout| self.call_with_attempts(method, json!([payload_id]), timeout, 1);
-        match ask(ENGINE_GET_PAYLOAD_TIMEOUT).await {
-            Err(EngineError::Transport(_) | EngineError::Decode(_)) => {
+        let first = ask(ENGINE_GET_PAYLOAD_TIMEOUT).await;
+        let left = ENGINE_GET_PAYLOAD_TIMEOUT.saturating_sub(started.elapsed());
+        match first {
+            Err(EngineError::Transport(_) | EngineError::Decode(_)) if !left.is_zero() => {
                 info!(method, "No usable answer; asking for the same build again");
-                ask(ENGINE_GET_PAYLOAD_TIMEOUT.saturating_sub(started.elapsed())).await
+                ask(left).await
             }
             outcome => outcome,
         }

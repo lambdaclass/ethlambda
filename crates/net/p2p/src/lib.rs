@@ -295,7 +295,7 @@ const GOSSIP_VALIDATION_PERMITS: usize = 128;
 /// checks or in them. They are checked in batches ([`beacon::batched`]) by a
 /// few workers, so this bounds what waits, not what runs: four blocks' worth
 /// for a node that custodies every column, at up to about 45 KiB each with 21
-/// blobs. One arriving with none free goes on to the chain checks instead (see
+/// blobs. One arriving with none free is dropped as `Ignore(Overloaded)` (see
 /// [`beacon::verdict::spawn_stateful_checks`]).
 const COLUMN_VALIDATION_PERMITS: usize = 512;
 

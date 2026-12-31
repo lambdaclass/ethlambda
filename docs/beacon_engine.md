@@ -624,7 +624,8 @@ Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A ladder could
 not deliver the slot's payload in time.
 
 One exception (`EngineClient::collect_build`): when the answer was lost, because
-the connection failed (`Transport`) or the body does not parse (`Decode`), the
+the connection failed or gave an HTTP error status (`Transport`), or the body
+does not parse (`Decode`), the
 same payload id is asked for once more, at once and within the same second. No answer arrived, so the build
 is most likely still there, and asking again costs a round trip where a new
 build costs `PAYLOAD_BUILD_WINDOW` and more. A timeout or an RPC error is not
