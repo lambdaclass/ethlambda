@@ -1226,10 +1226,10 @@ that is not ignored passes on both presets:
 
 | Preset | Fixture cases passed | Ignored |
 |--------|----------------------|---------|
-| mainnet | 9698 | 789 |
-| minimal | 64876 | 2279 |
+| mainnet | 9713 | 799 |
+| minimal | 64899 | 2289 |
 
-These are the counts at `v1.7.4`, the release before, each the spec binary's own run
+These are the counts at `v1.7.5`, each the spec binary's own run
 (`make test-beacon-mainnet` also runs the lib tests, which are not counted
 here).
 
