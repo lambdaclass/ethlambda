@@ -899,6 +899,11 @@ request types `0x05`/`0x06` in the list.
   from before the fork is verified against gloas's `ExecutionRequests`
   (`process_parent_execution_payload`). Nothing removes a registration: an
   exit or a consolidation keeps it, and its key stays taken (#6050).
+  A payload brings up to 1,024 registrations to a list that grows towards one
+  entry per validator, so `RegisteredValidators` indexes the list by validator
+  and by key once per payload instead of scanning it for each request, and
+  `ValidatorPqRegistrations` is an `ethlambda_ssz_tree::ProgressiveList`, which
+  rehashes only what changed.
 - The rules are consensus-specs `v1.7.5`'s: a
   validator with `0x01` credentials may register (#5975), and may replace
   the rest of its material under its own key (#5956). A request whose
