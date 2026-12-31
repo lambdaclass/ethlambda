@@ -37,6 +37,7 @@ use crate::beacon::helpers::finality::{get_eligible_validator_indices, is_in_ina
 use crate::beacon::helpers::misc::{compute_epoch_at_slot, compute_signing_root};
 use crate::beacon::helpers::participation_reference;
 use crate::beacon::helpers::test_state::sign_for;
+use crate::beacon::lean_state_unreachable;
 use crate::beacon::preset;
 use crate::beacon::primitives::{
     BlsPubkey, BlsSignature, DomainType, Epoch, ExecutionBlockHash, Gwei, HashTreeRoot as _, Root,
@@ -547,7 +548,15 @@ pub fn parent_at(state: &BeaconState, slot: Slot, config: &Config) -> Result<Bea
             inner.latest_execution_payload_bid =
                 parent_bid(heze::ExecutionRequests::default().hash_tree_root());
         }
-        _ => {}
+        // Their blocks carry the payload itself, so there is no bid to set up.
+        BeaconState::Phase0(_)
+        | BeaconState::Altair(_)
+        | BeaconState::Bellatrix(_)
+        | BeaconState::Capella(_)
+        | BeaconState::Deneb(_)
+        | BeaconState::Electra(_)
+        | BeaconState::Fulu(_) => {}
+        BeaconState::Lean(_) => lean_state_unreachable("parent_at"),
     }
     Ok(state)
 }

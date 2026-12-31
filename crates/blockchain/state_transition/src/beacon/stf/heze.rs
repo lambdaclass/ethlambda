@@ -490,9 +490,10 @@ fn register_validator(
     }
     // Overwrite an existing registration for the validator.
     if let Some(position) = registered.positions.get(&validator_index) {
+        let len = list.len();
         let entry = list.get_mut(*position).ok_or(Error::IndexOutOfBounds {
             index: *position,
-            len: registered.positions.len(),
+            len,
         })?;
         let replaced = core::mem::replace(entry, registration);
         // The key it no longer holds is free again.

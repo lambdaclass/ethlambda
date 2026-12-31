@@ -177,6 +177,25 @@ impl ForkName {
         }
     }
 
+    /// Whether this fork's execution requests carry EIP-8483's two
+    /// post-quantum registration lists (heze, and any fork after it).
+    ///
+    /// An explicit match for [`Self::has_payload_envelopes`]'s reasons.
+    pub const fn has_pq_registrations(self) -> bool {
+        match self {
+            ForkName::Heze => true,
+            ForkName::Phase0
+            | ForkName::Altair
+            | ForkName::Bellatrix
+            | ForkName::Capella
+            | ForkName::Deneb
+            | ForkName::Electra
+            | ForkName::Fulu
+            | ForkName::Gloas
+            | ForkName::Lean => false,
+        }
+    }
+
     /// The one-byte tag this fork is stored under in a `States` value.
     ///
     /// Spelled out rather than `self as u8`. The variant order is already

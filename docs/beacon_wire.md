@@ -475,7 +475,7 @@ A subscription is kept only for a topic this node could subscribe or publish
 to: the global kinds, and every data column, attestation and sync committee
 subnet, under every digest still held at the first epoch of the digest the
 node starts on (`ForkSchedule::held_at`), and every later digest of the chain's schedule (fork and
-blob-parameter boundaries alike; gloas's four kinds under gloas digests only).
+blob-parameter boundaries alike; gloas's four kinds under gloas and heze digests only).
 Those are every digest the node can hold for the rest of the process: an
 earlier digest is still held for a couple of epochs after its successor's
 boundary (always the previous one, and older ones too on a devnet forking at

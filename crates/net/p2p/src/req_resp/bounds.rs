@@ -216,7 +216,7 @@ pub(crate) fn gloas_data_column_sidecar(config: &Config) -> SizeBounds {
 /// envelope is longer; the caller has checked `fork` carries envelopes.
 pub(crate) fn execution_payload_envelope(fork: ForkName) -> SizeBounds {
     let message = 2 * OFFSET + UINT64 + 2 * ROOT;
-    let empty_requests = if fork >= ForkName::Heze {
+    let empty_requests = if fork.has_pq_registrations() {
         heze::ExecutionRequests::default().encoded_len()
     } else {
         gloas::ExecutionRequests::default().encoded_len()
