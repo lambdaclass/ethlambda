@@ -34,6 +34,8 @@
 //! types, which decoding enforces (`beacon::preset_sized`). The assertions
 //! stay, as a check on lists built in memory, which the types do not bound.
 
+use std::collections::HashMap;
+
 use libssz::SszEncode as _;
 
 use crate::beacon::config::Config;
@@ -47,7 +49,7 @@ use crate::beacon::helpers::capella::withdrawal_address;
 use crate::beacon::helpers::electra::has_execution_withdrawal_credential;
 use crate::beacon::helpers::misc::compute_epoch_at_slot;
 use crate::beacon::helpers::predicates::is_active_validator;
-use crate::beacon::primitives::HashTreeRoot as _;
+use crate::beacon::primitives::{HashTreeRoot as _, ValidatorIndex};
 use crate::beacon::rewards::{NoopRewardCollector, RewardCollector};
 use crate::beacon::stf::signatures::SignatureBatch;
 use crate::metrics::{StfPhase, timed};
@@ -240,8 +242,11 @@ pub fn apply_parent_execution_payload(
         pubkey_indices,
     )?;
     // [New in Heze:EIP8483]
-    for request in requests.validator_pq_registrations.iter() {
-        process_validator_pq_registration_request(state, request, pubkey_indices)?;
+    if !requests.validator_pq_registrations.is_empty() {
+        let mut registered = RegisteredValidators::of(state)?;
+        for request in requests.validator_pq_registrations.iter() {
+            register_validator(state, request, pubkey_indices, &mut registered)?;
+        }
     }
     // [New in Heze:EIP8483]
     for request in requests.builder_pq_registrations.iter() {
@@ -268,6 +273,56 @@ fn heze_state<'a>(
             fork: other.fork_name(),
         }),
     }
+}
+
+/// Where the state's validator registrations are, by validator and by public
+/// key, so that a payload of 1,024 requests reads the whole list once and not
+/// twice per request.
+///
+/// Both keys are unique in the list: [`register_validator`], its only writer,
+/// overwrites a validator's entry rather than adding a second one, and refuses
+/// a public key another validator holds.
+struct RegisteredValidators {
+    /// The position in the list of each registered validator's entry.
+    positions: HashMap<ValidatorIndex, usize>,
+    /// The validator holding each public key. A consolidation holds none.
+    holders: HashMap<[u8; heze::PQ_PUBKEY_LENGTH], ValidatorIndex>,
+}
+
+impl RegisteredValidators {
+    fn of(state: &mut BeaconState) -> Result<Self> {
+        let list = &heze_state(state, "RegisteredValidators::of")?.validator_pq_registrations;
+        let mut registered = Self {
+            positions: HashMap::with_capacity(list.len()),
+            holders: HashMap::with_capacity(list.len()),
+        };
+        for (position, registration) in list.iter().enumerate() {
+            let index = registration.validator_index;
+            registered.positions.insert(index, position);
+            if registration.is_for_itself() {
+                registered
+                    .holders
+                    .insert(pq_pubkey(&registration.pq_data), index);
+            }
+        }
+        Ok(registered)
+    }
+}
+
+/// The public key PQ data starts with.
+fn pq_pubkey(pq_data: &heze::PqData) -> [u8; heze::PQ_PUBKEY_LENGTH] {
+    core::array::from_fn(|i| pq_data[i])
+}
+
+/// `process_validator_pq_registration_request` on its own: see
+/// [`register_validator`].
+pub fn process_validator_pq_registration_request(
+    state: &mut BeaconState,
+    request: &heze::ValidatorPqRegistrationRequest,
+    pubkey_indices: &PubkeyIndexCache,
+) -> Result<()> {
+    let mut registered = RegisteredValidators::of(state)?;
+    register_validator(state, request, pubkey_indices, &mut registered)
 }
 
 /// `process_validator_pq_registration_request` (new in heze, consolidations
@@ -300,10 +355,13 @@ fn heze_state<'a>(
 ///
 /// Either kind replaces the validator's entry if it has one, kind included,
 /// and records the current slot in it.
-pub fn process_validator_pq_registration_request(
+///
+/// `registered` describes the state's list, and is kept up to date with it.
+fn register_validator(
     state: &mut BeaconState,
     request: &heze::ValidatorPqRegistrationRequest,
     pubkey_indices: &PubkeyIndexCache,
+    registered: &mut RegisteredValidators,
 ) -> Result<()> {
     let Some(validator_index) = pubkey_indices.validator_index(state, &request.validator_pubkey)
     else {
@@ -327,13 +385,8 @@ pub fn process_validator_pq_registration_request(
     let (target_index, pq_data) = match request.consolidation_target() {
         None => {
             // Verify the public key is not already registered.
-            let inner = heze_state(state, "process_validator_pq_registration_request")?;
-            let key = &request.pq_data[..heze::PQ_PUBKEY_LENGTH];
-            let taken = inner.validator_pq_registrations.iter().any(|registration| {
-                registration.validator_index != validator_index
-                    && registration.pq_data[..heze::PQ_PUBKEY_LENGTH] == *key
-            });
-            if taken {
+            let holder = registered.holders.get(&pq_pubkey(&request.pq_data));
+            if holder.is_some_and(|holder| *holder != validator_index) {
                 return Ok(());
             }
             (validator_index, request.pq_data)
@@ -360,10 +413,13 @@ pub fn process_validator_pq_registration_request(
                 return Ok(());
             }
             // Verify the target has registered for itself.
-            let inner = heze_state(state, "process_validator_pq_registration_request")?;
-            let target_registered = inner.validator_pq_registrations.iter().any(|registration| {
-                registration.validator_index == target_index && registration.is_for_itself()
-            });
+            let list = &heze_state(state, "process_validator_pq_registration_request")?
+                .validator_pq_registrations;
+            let target_registered = registered
+                .positions
+                .get(&target_index)
+                .and_then(|position| list.get(*position))
+                .is_some_and(heze::ValidatorPqRegistration::is_for_itself);
             if !target_registered {
                 return Ok(());
             }
@@ -373,29 +429,38 @@ pub fn process_validator_pq_registration_request(
 
     let slot = state.slot();
     let inner = heze_state(state, "process_validator_pq_registration_request")?;
+    let list = &mut inner.validator_pq_registrations;
+    let registration = heze::ValidatorPqRegistration {
+        validator_index,
+        pq_data,
+        target_index,
+        sweep_threshold: request.sweep_threshold,
+        slot,
+    };
+    if registration.is_for_itself() {
+        registered
+            .holders
+            .insert(pq_pubkey(&pq_data), validator_index);
+    }
     // Overwrite an existing registration for the validator.
-    if let Some(registration) = inner
-        .validator_pq_registrations
-        .iter_mut()
-        .find(|registration| registration.validator_index == validator_index)
-    {
-        registration.pq_data = pq_data;
-        registration.target_index = target_index;
-        registration.sweep_threshold = request.sweep_threshold;
-        registration.slot = slot;
+    if let Some(position) = registered.positions.get(&validator_index) {
+        let entry = list.get_mut(*position).ok_or(Error::IndexOutOfBounds {
+            index: *position,
+            len: registered.positions.len(),
+        })?;
+        let replaced = core::mem::replace(entry, registration);
+        // The key it no longer holds is free again.
+        if replaced.is_for_itself()
+            && replaced.pq_data[..heze::PQ_PUBKEY_LENGTH] != pq_data[..heze::PQ_PUBKEY_LENGTH]
+        {
+            registered.holders.remove(&pq_pubkey(&replaced.pq_data));
+        }
         return Ok(());
     }
 
-    inner
-        .validator_pq_registrations
-        .push(heze::ValidatorPqRegistration {
-            validator_index,
-            pq_data,
-            target_index,
-            sweep_threshold: request.sweep_threshold,
-            slot,
-        });
-    Ok(())
+    registered.positions.insert(validator_index, list.len());
+    list.push(registration)
+        .map_err(|_| Error::SpecAssert("validator_pq_registrations has no limit"))
 }
 
 /// `process_builder_pq_registration_request` (new in heze).
@@ -607,6 +672,97 @@ mod tests {
             .iter()
             .map(|registration| (registration.validator_index, registration.pq_data))
             .collect()
+    }
+
+    /// heze-devnet-0's registration backlog: a payload of 1,024 registrations
+    /// on a state of 48,000 validators, 45,000 of them registered.
+    #[test]
+    #[ignore = "benchmark: prints timings"]
+    fn a_full_registration_payload_on_a_nearly_full_list() {
+        use crate::beacon::helpers::accessors::PubkeyIndexCacheExt as _;
+        use std::time::Instant;
+
+        const REGISTERED: u64 = 45_000;
+        let mut state = with_validators_at(ForkName::Heze, 48_000);
+        let address = ExecutionAddress::repeat_byte(0x42);
+        let numbered = |index: u64| {
+            let mut key = [0x11; 48];
+            key[..8].copy_from_slice(&index.to_le_bytes());
+            BlsPubkey(key)
+        };
+        let material = |index: u64| {
+            let mut data = [0x22; 80];
+            // Contract keys share a prefix, the worst case for a comparison.
+            data[32..40].copy_from_slice(&index.to_le_bytes());
+            data
+        };
+        for index in 0..48_000 {
+            let validator = state.validator_mut(index).unwrap();
+            validator.pubkey = numbered(index);
+            validator.withdrawal_credentials = Bytes32::ZERO;
+            validator.withdrawal_credentials.0[0] = COMPOUNDING_WITHDRAWAL_PREFIX;
+            validator.withdrawal_credentials.0[12..].copy_from_slice(&address.0);
+        }
+        let entries: Vec<_> = (0..REGISTERED)
+            .map(|index| heze::ValidatorPqRegistration {
+                validator_index: index,
+                pq_data: material(index),
+                target_index: index,
+                sweep_threshold: 0,
+                slot: 1,
+            })
+            .collect();
+        inner(&mut state).validator_pq_registrations = entries.into();
+        state.apply_pending_mutations();
+        state.hash_tree_root();
+        let cache = PubkeyIndexCache::default();
+        cache.validator_index(&state, &numbered(0)).unwrap();
+
+        let timed = |name: &str, run: &mut dyn FnMut()| {
+            let best = (0..5)
+                .map(|_| {
+                    let start = Instant::now();
+                    run();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            println!("time of {name}: {best:?}");
+        };
+        timed("state root, nothing changed", &mut || {
+            std::hint::black_box(state.hash_tree_root());
+        });
+        timed("state copy", &mut || {
+            std::hint::black_box(state.clone());
+        });
+        let requests: Vec<_> = (REGISTERED..REGISTERED + 1_024)
+            .map(|index| heze::ValidatorPqRegistrationRequest {
+                source_address: address,
+                validator_pubkey: numbered(index),
+                pq_data: material(index),
+                sweep_threshold: 0,
+            })
+            .collect();
+        let register_all = || {
+            let mut post = state.clone();
+            let mut registered = RegisteredValidators::of(&mut post).unwrap();
+            for request in &requests {
+                register_validator(&mut post, request, &cache, &mut registered).unwrap();
+            }
+            post
+        };
+        timed("1,024 registrations (and a state copy)", &mut || {
+            std::hint::black_box(register_all());
+        });
+        // Registered afresh each time: the list keeps its hashes, so a second
+        // root of the same state would only read them.
+        timed("the same, and the state root after them", &mut || {
+            let mut post = register_all();
+            post.apply_pending_mutations();
+            std::hint::black_box(post.hash_tree_root());
+        });
+        let mut post = register_all();
+        assert_eq!(inner(&mut post).validator_pq_registrations.len(), 46_024);
     }
 
     // -----------------------------------------------------------------------
@@ -844,6 +1000,114 @@ mod tests {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Payloads of registrations, re-registrations, key swaps and
+    /// consolidations over a few validators and keys, against the
+    /// specification's own scans of a plain list: same entries, in the same
+    /// order, and the same root as the flat list of the specification's type.
+    #[test]
+    fn a_payloads_registrations_match_the_specifications_scans() {
+        const VALIDATORS: u64 = 12;
+        const KEYS: u64 = 16;
+
+        /// The specification's loop body, for requests that already pass the
+        /// checks on the validator and on the target's activity.
+        fn scan(
+            list: &mut Vec<heze::ValidatorPqRegistration>,
+            index: u64,
+            target: Option<u64>,
+            data: heze::PqData,
+        ) {
+            let key = |data: &heze::PqData| data[..heze::PQ_PUBKEY_LENGTH].to_vec();
+            let (target_index, pq_data) = match target {
+                None => {
+                    if list
+                        .iter()
+                        .any(|r| r.validator_index != index && key(&r.pq_data) == key(&data))
+                    {
+                        return;
+                    }
+                    (index, data)
+                }
+                Some(target) => {
+                    let registered = |r: &heze::ValidatorPqRegistration| {
+                        r.validator_index == target && r.target_index == target
+                    };
+                    if target == index || !list.iter().any(registered) {
+                        return;
+                    }
+                    (target, [0; 80])
+                }
+            };
+            let entry = heze::ValidatorPqRegistration {
+                validator_index: index,
+                pq_data,
+                target_index,
+                sweep_threshold: 0,
+                slot: 0,
+            };
+            match list.iter_mut().find(|r| r.validator_index == index) {
+                Some(existing) => *existing = entry,
+                None => list.push(entry),
+            }
+        }
+
+        let mut state = with_validators_at(ForkName::Heze, VALIDATORS as usize);
+        let sources: Vec<_> = (0..VALIDATORS)
+            .map(|index| credentialed(&mut state, index, COMPOUNDING_WITHDRAWAL_PREFIX))
+            .collect();
+        let slot = state.slot();
+        let mut expected = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _payload in 0..60 {
+            let mut registered = RegisteredValidators::of(&mut state).unwrap();
+            for _request in 0..20 {
+                let index = draw(VALIDATORS);
+                let target = (draw(4) == 0).then(|| draw(VALIDATORS));
+                let mut data = pq_data(0xa0 + draw(KEYS) as u8, draw(3) as u8);
+                if let Some(target) = target {
+                    data[..heze::CONSOLIDATION_PREFIX_LENGTH].fill(0);
+                    data[heze::CONSOLIDATION_PREFIX_LENGTH..]
+                        .copy_from_slice(&sources[target as usize].0.0);
+                }
+                scan(&mut expected, index, target, data);
+                let request = heze::ValidatorPqRegistrationRequest {
+                    source_address: sources[index as usize].1,
+                    validator_pubkey: sources[index as usize].0,
+                    pq_data: data,
+                    sweep_threshold: 0,
+                };
+                register_validator(
+                    &mut state,
+                    &request,
+                    &PubkeyIndexCache::default(),
+                    &mut registered,
+                )
+                .unwrap();
+            }
+            for entry in &mut expected {
+                entry.slot = slot;
+            }
+            assert_eq!(entries(&mut state), expected);
+            state.apply_pending_mutations();
+            let flat = libssz_types::ProgressiveList::from(expected.clone());
+            let list = &inner(&mut state).validator_pq_registrations;
+            assert_eq!(list.hash_tree_root(), flat.hash_tree_root());
+            assert_eq!(list.to_ssz(), flat.to_ssz());
+        }
+        assert!(
+            expected
+                .iter()
+                .any(|entry| entry.target_index != entry.validator_index),
+            "a consolidation was recorded"
+        );
     }
 
     /// Registers validator `index` for itself, and returns its BLS key, the

@@ -108,7 +108,13 @@ pub type ValidatorPqRegistrationRequests = PresetProgressiveList<
     Const<{ preset::MAX_VALIDATOR_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD as usize }>,
 >;
 /// The registered validator PQ material, at most one entry per validator.
-pub type ValidatorPqRegistrations = ProgressiveList<ValidatorPqRegistration>;
+///
+/// Tree-backed like the registry: it grows towards one entry per validator,
+/// and a flat list would be rehashed whole by every state root.
+pub type ValidatorPqRegistrations = ethlambda_ssz_tree::ProgressiveList<
+    ValidatorPqRegistration,
+    std::collections::BTreeMap<usize, ValidatorPqRegistration>,
+>;
 /// The builder PQ registration requests of one execution payload, at most
 /// `MAX_BUILDER_PQ_REGISTRATION_REQUESTS_PER_PAYLOAD`.
 pub type BuilderPqRegistrationRequests = PresetProgressiveList<

@@ -591,11 +591,13 @@ tree_fields!(
     historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
 );
 // Heze has no `eth1_data_votes` (EIP-8015). Its `inactivity_scores` are
-// gloas's tree-backed type, so they are listed; its two registration lists
-// are flat progressive lists, which buffer nothing, so they are not.
+// gloas's tree-backed type and its validator registrations are tree-backed
+// too, so they are listed; its builder registrations are a flat progressive
+// list, which buffers nothing, so they are not.
 tree_fields!(
     heze::BeaconState => validators, balances, block_roots, state_roots, historical_roots, randao_mixes, slashings, inactivity_scores,
-    historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits
+    historical_summaries, previous_epoch_participation, current_epoch_participation, pending_deposits,
+    validator_pq_registrations
 );
 
 /// Generates read and write accessors for state fields that every fork shares.
@@ -1395,6 +1397,11 @@ impl BeaconState {
         self.rebase_participation_on(base);
         self.rebase_pending_deposits_on(base);
         self.rebase_historical_summaries_on(base);
+        if let (BeaconState::Heze(state), BeaconState::Heze(base)) = (self, base) {
+            state
+                .validator_pq_registrations
+                .rebase_on(&base.validator_pq_registrations);
+        }
     }
 
     /// Whether `validators` or `balances` has a write
