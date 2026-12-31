@@ -244,11 +244,11 @@ pub fn parse_gloas_execution_requests(
                 requests.builder_exits =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
-            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE if fork == ForkName::Heze => {
+            constants::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE if fork.has_pq_registrations() => {
                 requests.validator_pq_registrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }
-            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if fork == ForkName::Heze => {
+            constants::BUILDER_PQ_REGISTRATION_REQUEST_TYPE if fork.has_pq_registrations() => {
                 requests.builder_pq_registrations =
                     libssz::SszDecode::from_ssz_bytes(data).map_err(malformed)?;
             }

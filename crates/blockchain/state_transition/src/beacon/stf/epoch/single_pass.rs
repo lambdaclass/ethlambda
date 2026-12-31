@@ -774,6 +774,16 @@ pub(super) fn differing_fields(state: &mut BeaconState, expected: &mut BeaconSta
             left.builder_pending_withdrawals != right.builder_pending_withdrawals,
         );
     }
+    if let (BeaconState::Heze(left), BeaconState::Heze(right)) = (&*state, &*expected) {
+        note(
+            "builder_pending_payments",
+            left.builder_pending_payments != right.builder_pending_payments,
+        );
+        note(
+            "builder_pending_withdrawals",
+            left.builder_pending_withdrawals != right.builder_pending_withdrawals,
+        );
+    }
     if differences.is_empty() {
         differences.push("a field outside the ones compared (eth1 votes, resets)".to_string());
     }
