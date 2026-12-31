@@ -75,6 +75,9 @@ impl Handoff {
 pub enum Role {
     /// Handed in through the Beacon API by a caller of unknown provenance.
     ApiSubmission,
+    /// Handed in through the Beacon API of a node whose operator says who its
+    /// one producer is ([`PRODUCER_ATTRIBUTE`](super::settings::PRODUCER_ATTRIBUTE)).
+    ConfiguredProducer { reference: String },
     /// This process constructed the object for a proposer duty (`local_duty`):
     /// a block it built, or the envelope of the payload it built. The
     /// reference names the duty, see [`Role::built_for`].
@@ -94,14 +97,18 @@ impl Role {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::ApiSubmission => "api_submission",
-            Self::Originator { .. } => "originator",
+            Self::ConfiguredProducer { .. } | Self::Originator { .. } => "originator",
         }
     }
 
-    /// The record's `origin`: evidence only for an object built here.
+    /// The record's `origin`: evidence for an object built here, and what the
+    /// operator declared for one the API was handed.
     fn origin(&self) -> Value {
         match self {
             Self::ApiSubmission => json!({ "basis": "unknown" }),
+            Self::ConfiguredProducer { reference } => {
+                json!({ "basis": "configured_producer", "reference": reference })
+            }
             Self::Originator { reference } => {
                 json!({ "basis": "local_duty", "reference": reference })
             }

@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use super::{
     ContextChain, Event, LossReason, Profile, Recorder, Stamp, cl, global, hex, missing,
-    publication::{Handoff, Publication, Role},
+    publication::{Handoff, Publication},
     votes::{self, Observed},
 };
 
@@ -282,7 +282,7 @@ impl Recorder {
             "single_attestation",
             vote.to_json(None, signed_vote_root()),
             Some(subnet),
-            Role::ApiSubmission,
+            self.submission_role(),
             handoff,
         )
     }
@@ -556,7 +556,7 @@ pub fn context_data(chain: &ContextChain, sampling: &Sampling) -> Value {
             "receipt_after_deduplication": "yes",
             "receipt_after_validation_queue": "no",
             "receive_sources": ["gossip"],
-            "publication_roles": ["api_submission"],
+            "publication_roles": ["api_submission", "originator"],
             "receipt_identity": "gossip_id",
         }],
         "limits": {
@@ -570,7 +570,7 @@ pub fn context_data(chain: &ContextChain, sampling: &Sampling) -> Value {
 }
 
 pub(crate) mod hooks {
-    pub(crate) const HANDOFF: &str = "ethlambda_rpc::beacon::pool (POST /eth/v2/beacon/pool/attestations): each signed SingleAttestation the API accepted, at a PQ slot (post_pq_attestations) when it still owes a publication (single_attestation pool claim_publish), at an earlier one (post_pool_attestations) always, read right before it is handed to the p2p actor, so before that actor's mailbox, the topic choice, SSZ encoding, snappy compression and the swarm command channel. The subnet is the one the API computed for the vote; the fork digest is recorded when the p2p actor chooses the topic. Role api_submission: the API caller's provenance is unknown. Only votes whose data.slot is in attestation_sampling are captured, decided before any other telemetry work; signed_vote_root is then computed from the complete vote. A vote the stopped p2p actor's mailbox refuses closes as failed/shutdown at stage local.";
+    pub(crate) const HANDOFF: &str = "ethlambda_rpc::beacon::pool (POST /eth/v2/beacon/pool/attestations): each signed SingleAttestation the API accepted, at a PQ slot (post_pq_attestations) when it still owes a publication (single_attestation pool claim_publish), at an earlier one (post_pool_attestations) always, read right before it is handed to the p2p actor, so before that actor's mailbox, the topic choice, SSZ encoding, snappy compression and the swarm command channel. The subnet is the one the API computed for the vote; the fork digest is recorded when the p2p actor chooses the topic. Role api_submission: the API caller's provenance is unknown; originator, origin configured_producer, for a node whose operator set the resource attribute eth.cl.producer.ref. Only votes whose data.slot is in attestation_sampling are captured, decided before any other telemetry work; signed_vote_root is then computed from the complete vote. A vote the stopped p2p actor's mailbox refuses closes as failed/shutdown at stage local.";
     pub(crate) const NETWORK_RESULT: &str = "ethlambda_p2p::swarm_adapter, SwarmCommand::PublishMeasured: invoked immediately before rust-libp2p gossipsub::Behaviour::publish on beacon_attestation_{subnet}, the result at its synchronous return: Ok(id) -> accepted with the returned message ID; Duplicate -> duplicate_suppressed/duplicate; NoPeersSubscribedToTopic -> failed/no_peers; AllQueuesFull -> failed/queue_full; MessageTooLarge, SigningError, TransformFailed -> failed/encode_error; other -> failed/other (no message ID on an error). A closed swarm command channel before the call -> failed/shutdown at stage local. Ok is no evidence of transmission or receipt.";
     pub(crate) const RECEIPT: &str = "ethlambda_p2p::gossipsub::handle_gossip_message: the paired clock is read at the first application delivery of a complete beacon_attestation_{subnet} gossip message to the p2p actor, before the handler's snappy decompression, SSZ decode and every gossip rule (so before any validation and before any aggregator-only filter). rust-libp2p gossipsub has already computed the message ID (decompressing the payload) and dropped duplicate IDs. The record is built from that carried reading once the existing SSZ decode (gossipsub::triage_attestation) exposes the vote, so a delivery that fails decompression or decode emits nothing. The vote's data.slot decides sampling before any key reservation or hashing; the key is the topic (with its subnet), the message ID and the observed subnet, in a 4-slot, 16,384-key pool of its own. signed_vote_root is computed from the complete SingleAttestation only for an emitted receipt.";
     pub(crate) const DECODE: &str = "Not timed in this profile: the receipt's reading precedes the handler's snappy decompression and the SSZ decode in gossipsub::triage_attestation, and no processing summary records their duration.";

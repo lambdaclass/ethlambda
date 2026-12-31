@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::{
     ContextChain, Event, LossReason, Profile, Recorder, Stamp, cl, global, hex, missing,
-    publication::{Handoff, Publication, Role},
+    publication::{Handoff, Publication},
     votes::{self, Observed},
 };
 
@@ -216,7 +216,7 @@ impl Recorder {
             KIND,
             vote.to_json(None, signed_vote_root()),
             None,
-            Role::ApiSubmission,
+            self.submission_role(),
             handoff,
         )
     }
@@ -280,7 +280,7 @@ pub fn context_data(chain: &ContextChain, sampling: &Sampling) -> Value {
             "receipt_after_deduplication": "yes",
             "receipt_after_validation_queue": "no",
             "receive_sources": ["gossip"],
-            "publication_roles": ["api_submission"],
+            "publication_roles": ["api_submission", "originator"],
             "receipt_identity": "gossip_id",
         }],
         "limits": {
@@ -293,7 +293,7 @@ pub fn context_data(chain: &ContextChain, sampling: &Sampling) -> Value {
 }
 
 pub(crate) mod hooks {
-    pub(crate) const HANDOFF: &str = "ethlambda_rpc::beacon::ptc::post_pool_payload_attestations (POST /eth/v1/beacon/pool/payload_attestations): each signed PayloadAttestationMessage (PQ's leanXMSS container at a PQ slot, gloas's BLS one at gloas and heze) that passed the gossip checks and whose (slot, validator) claim this request holds in the submission ledger, read right before it is handed to the p2p actor (RpcToP2P::publish_payload_attestation_message), so before that actor's mailbox, the topic choice, SSZ encoding, snappy compression and the swarm adapter's command channel. A vote already published or pooled, or refused, is not handed off. Role api_submission, origin unknown: the API caller's provenance is unknown. Only votes whose data.slot is in ptc_sampling are captured, decided before any other telemetry work; signed_vote_root is the whole signed message's root the API already computed for its ledger. The fork digest is recorded when the p2p actor chooses the topic. A vote the stopped p2p actor's mailbox refuses closes as failed/shutdown at stage local; one no held fork digest covers as failed/other at stage local, its fork_digest not_exposed; one discarded before publish is invoked as interrupted, or expired past two slots.";
+    pub(crate) const HANDOFF: &str = "ethlambda_rpc::beacon::ptc::post_pool_payload_attestations (POST /eth/v1/beacon/pool/payload_attestations): each signed PayloadAttestationMessage (PQ's leanXMSS container at a PQ slot, gloas's BLS one at gloas and heze) that passed the gossip checks and whose (slot, validator) claim this request holds in the submission ledger, read right before it is handed to the p2p actor (RpcToP2P::publish_payload_attestation_message), so before that actor's mailbox, the topic choice, SSZ encoding, snappy compression and the swarm adapter's command channel. A vote already published or pooled, or refused, is not handed off. Role api_submission, origin unknown: the API caller's provenance is unknown; originator, origin configured_producer, for a node whose operator set the resource attribute eth.cl.producer.ref. Only votes whose data.slot is in ptc_sampling are captured, decided before any other telemetry work; signed_vote_root is the whole signed message's root the API already computed for its ledger. The fork digest is recorded when the p2p actor chooses the topic. A vote the stopped p2p actor's mailbox refuses closes as failed/shutdown at stage local; one no held fork digest covers as failed/other at stage local, its fork_digest not_exposed; one discarded before publish is invoked as interrupted, or expired past two slots.";
     pub(crate) const NETWORK_RESULT: &str = "ethlambda_p2p::swarm_adapter, SwarmCommand::PublishMeasured: invoked immediately before rust-libp2p gossipsub::Behaviour::publish on payload_attestation_message, the result at its synchronous return: Ok(id) -> accepted with the returned message ID; Duplicate -> duplicate_suppressed/duplicate; NoPeersSubscribedToTopic -> failed/no_peers; AllQueuesFull -> failed/queue_full; MessageTooLarge, SigningError, TransformFailed -> failed/encode_error; other -> failed/other (no message ID on an error). A closed swarm command channel before the call -> failed/shutdown at stage local. A publication still waiting two slots after its handoff when the p2p actor or the swarm adapter takes it closes as expired. Ok is no evidence of transmission or receipt.";
     pub(crate) const RECEIPT: &str = "ethlambda_p2p::gossipsub::handle_gossip_message: the paired clock is read at the first application delivery of a complete payload_attestation_message gossip message from the swarm adapter's event stream to the p2p actor, before the handler's snappy decompression, SSZ decode and every gossip rule, so before any PTC validation; no validation queue precedes it. rust-libp2p gossipsub has already computed the message ID (ethlambda_p2p::compute_message_id, which decompresses the payload) and dropped duplicate IDs. The record is built from that carried reading once the existing SSZ decode in gossipsub::triage_payload_attestation_measured exposes the vote, before gossip::payload_attestation::cheap_checks: a delivery that fails decompression or decode emits nothing, one that later fails validation keeps its receipt. A topic of a fork this node does not follow is answered before decode and emits nothing. The vote's data.slot decides sampling before any key reservation or hashing; the key is the full topic and the message ID, in a 4-slot, 4,096-key pool of its own. signed_vote_root, the hash_tree_root of the whole fork-specific PayloadAttestationMessage, signature included, is computed from the decoded vote only for an emitted receipt. Gossip only: req/resp, Beacon API submissions and this node's own votes are not receipts.";
     pub(crate) const DECODE: &str = "Not timed in this profile: the receipt's reading precedes the handler's snappy decompression and the SSZ decode in gossipsub::triage_payload_attestation_measured, and no processing summary records their duration.";
@@ -380,7 +380,10 @@ mod tests {
         assert_eq!(coverage["object_kind"], KIND);
         assert_eq!(coverage["receipt_identity"], "gossip_id");
         assert_eq!(coverage["receive_sources"], json!(["gossip"]));
-        assert_eq!(coverage["publication_roles"], json!(["api_submission"]));
+        assert_eq!(
+            coverage["publication_roles"],
+            json!(["api_submission", "originator"])
+        );
         for (hook, status) in [
             ("handoff", "available"),
             ("network_result", "available"),

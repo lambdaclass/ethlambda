@@ -14,6 +14,14 @@ pub enum Protocol {
     HttpProtobuf,
 }
 
+/// The resource attribute an operator sets to say that everything this node's
+/// Beacon API is handed comes from one producer, and which: Lighthouse's name
+/// for it. Without it such an object's origin is `unknown`.
+pub(crate) const PRODUCER_ATTRIBUTE: &str = "eth.cl.producer.ref";
+
+/// The resource attribute naming the deployment record a context points at.
+pub(crate) const DEPLOYMENT_ATTRIBUTE: &str = "eth.deployment.ref";
+
 #[derive(Clone)]
 pub struct ExportSettings {
     pub endpoint: String,
@@ -208,6 +216,13 @@ impl ExportSettings {
             .unwrap_or_else(|| default_service_name.into());
         if service_name.trim().is_empty() || service_name.len() > 256 {
             return Err("service.name must contain 1 to 256 bytes".into());
+        }
+        for name in [PRODUCER_ATTRIBUTE, DEPLOYMENT_ATTRIBUTE] {
+            if let Some(value) = resources.get(name)
+                && (value.trim().is_empty() || value.len() > 256)
+            {
+                return Err(format!("{name} must contain 1 to 256 bytes"));
+            }
         }
         let ignored_instance_id = resources.remove("service.instance.id").is_some();
         resources.insert("service.name".into(), service_name.clone());

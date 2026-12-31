@@ -44,11 +44,28 @@ fn vote(slot: u64, attester_index: u64) -> Vote {
 }
 
 async fn start(endpoint: String, positions: &[u64], queue: usize) -> (Arc<Recorder>, u64) {
+    start_for(endpoint, positions, queue, None)
+}
+
+/// [`start`] for a node whose operator names the producer of what its API is
+/// handed, or does not.
+fn start_for(
+    endpoint: String,
+    positions: &[u64],
+    queue: usize,
+    producer: Option<&str>,
+) -> (Arc<Recorder>, u64) {
     // Genesis two epochs ago, so the receiver's own slots are well past it.
     let (chain, genesis_time) = chain(Duration::from_secs(2), SLOT);
     let sampling = Sampling::new(SLOTS_PER_EPOCH, Some(positions)).unwrap();
+    let mut settings = settings(endpoint, Protocol::HttpProtobuf, "ethlambda-bn");
+    if let Some(producer) = producer {
+        settings
+            .resources
+            .insert("eth.cl.producer.ref".into(), producer.into());
+    }
     let mut config = Config::new(
-        settings(endpoint, Protocol::HttpProtobuf, "ethlambda-bn"),
+        settings,
         vec![Context::new(
             Profile::Attestation,
             "ethlambda-bn-cl-attestation",
@@ -191,6 +208,8 @@ async fn sampled_votes_are_published_and_received_with_their_routes() {
     assert_eq!(publications[0]["attestation_subnet"], 0);
     assert_eq!(publications[0]["object"]["attester_index"], "7");
     assert_eq!(publications[0]["message"]["topic"], topic(DIGEST, 0));
+    assert_eq!(publications[0]["role"], "api_submission");
+    assert_eq!(publications[0]["origin"]["basis"], "unknown");
     assert_eq!(publications[1]["result"]["reason"], "no_peers");
     assert_eq!(
         publications[2]["object"]["fork_digest"]["missing"],
@@ -460,6 +479,30 @@ async fn a_change_that_does_not_replay_to_the_transport_s_set_is_a_gap_and_a_sna
             // Sequence 4 is the second gap.
             row(5, "snapshot", &[5]),
         ]
+    );
+}
+
+/// An operator who says who produces what the API is handed gets votes with a
+/// known origin, which the publisher side of a latency is measured over.
+#[tokio::test]
+async fn a_named_producer_is_the_origin_of_every_submitted_vote() {
+    let (collector, endpoint) = http_collector().await;
+    let (recorder, _) = start_for(endpoint, &[1], 8_192, Some("ethlambda-1-vc"));
+    Box::new(
+        recorder
+            .attestation_publication(vote(9, 7), 0, || [0x09; 32])
+            .unwrap(),
+    )
+    .finish_locally("shutdown");
+    assert!(recorder.shutdown(Duration::from_secs(2)).await);
+
+    let records = collector.records();
+    let publications = data(&records, "eth.cl.object_publication");
+    assert_eq!(publications.len(), 1);
+    assert_eq!(publications[0]["role"], "originator");
+    assert_eq!(
+        publications[0]["origin"],
+        serde_json::json!({ "basis": "configured_producer", "reference": "ethlambda-1-vc" })
     );
 }
 

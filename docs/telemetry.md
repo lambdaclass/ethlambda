@@ -286,7 +286,8 @@ logged; nor is anything of the endpoint but its scheme, host and port),
 `..._CERTIFICATE`, `..._CLIENT_CERTIFICATE`, `..._CLIENT_KEY` (an `https`
 endpoint only; each file must hold at least one certificate, or the key, over
 either protocol). `OTEL_RESOURCE_ATTRIBUTES` must carry `eth.node.id`, 1 to 256
-bytes, which is also the contexts' `deployment_ref`;
+bytes. It is also the contexts' `deployment_ref`, unless `eth.deployment.ref`
+names one;
 `OTEL_SERVICE_NAME` defaults to `ethlambda-bn` or `ethlambda-vc`. Each
 process takes a fresh UUID as `service.instance.id`; one set in the
 environment is ignored with a warning.
@@ -370,7 +371,12 @@ Where each boundary is read is in the contexts' hook descriptions:
   `local_duty`, reference `proposer_duty/<slot>/<proposer_index>`: cl.md
   counts constructing the object as owning its duty, and Prysm, Lodestar and
   Teku report their own blocks so. Anything else handed to the API, votes
-  included, is `api_submission`, origin `unknown`.
+  included, is `api_submission`, origin `unknown`, unless
+  `OTEL_RESOURCE_ATTRIBUTES` carries `eth.cl.producer.ref` (Lighthouse's name
+  for it): the operator's word that one producer hands this node everything.
+  It is then `originator`, origin `configured_producer`, with that reference.
+  Latency from a vote's publisher is measured only over votes whose origin is
+  known, so a measured network wants it set on every node with validators.
 - **Stages**: block import after `on_block_speculative_observed`; envelope
   data availability, the raw `newPayload` answer and import in
   `apply_or_hold_envelope`. Availability is reported once per delivery,

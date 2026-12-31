@@ -634,6 +634,8 @@ pub struct Recorder {
     last_slot: AtomicU64,
     next_seq: AtomicU64,
     next_ref: AtomicU64,
+    /// Who hands this node's Beacon API its objects, when the operator says.
+    producer: Option<String>,
     max_record_bytes: usize,
     sender: mpsc::Sender<Queued>,
     health: Arc<Health>,
@@ -714,6 +716,11 @@ impl Recorder {
             last_slot: AtomicU64::new(0),
             next_seq: AtomicU64::new(0),
             next_ref: AtomicU64::new(0),
+            producer: config
+                .settings
+                .resources
+                .get(settings::PRODUCER_ATTRIBUTE)
+                .cloned(),
             max_record_bytes: config.max_record_bytes,
             sender,
             health: health.clone(),
@@ -755,6 +762,16 @@ impl Recorder {
             exporter, config, receiver, announced, health, stop, finished, done, deadline,
         ));
         Ok(recorder)
+    }
+
+    /// The role of an object the Beacon API was handed, not built here.
+    pub(crate) fn submission_role(&self) -> publication::Role {
+        match &self.producer {
+            Some(reference) => publication::Role::ConfiguredProducer {
+                reference: reference.clone(),
+            },
+            None => publication::Role::ApiSubmission,
+        }
     }
 
     pub fn process_id(&self) -> &str {
@@ -1370,9 +1387,13 @@ pub fn build_config_with(
         } else {
             params.client_revision.to_owned()
         },
-        // The node's own stable name is what a deployment is looked up by, and
-        // it fits the field whatever its length (`eth.node.id` is checked).
-        deployment_ref: settings.node_id.clone(),
+        // Without one, the node's own stable name is what a deployment is
+        // looked up by.
+        deployment_ref: settings
+            .resources
+            .get(settings::DEPLOYMENT_ATTRIBUTE)
+            .unwrap_or(&settings.node_id)
+            .clone(),
     };
     let base = params.role.default_service_name();
     let mut contexts = Vec::new();
