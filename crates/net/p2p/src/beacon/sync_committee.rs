@@ -1020,8 +1020,8 @@ mod tests {
         actor: ActorRef<P2PServer>,
         p2p: RpcToP2PRef,
         pool: SharedSyncCommitteePool,
-        /// What the stateful checks of the sync committee's topics draw from.
-        permits: Arc<Semaphore>,
+        /// What the stateful checks of each of `submissions` draw from.
+        permits: [Arc<Semaphore>; 2],
         commands: UnboundedReceiver<SwarmCommand>,
         /// The digest the slot is scheduled for.
         digest: ForkDigest,
@@ -1082,7 +1082,10 @@ mod tests {
         let (swarm_handle, commands) = SwarmHandle::capturing();
         server.swarm_handle = swarm_handle;
         let pool = server.sync_committee_pool.clone();
-        let permits = server.sync_validation_permits.clone();
+        let permits = [
+            server.sync_message_validation_permits.clone(),
+            server.sync_validation_permits.clone(),
+        ];
         let wire = server.wire.beacon().expect("beacon wire");
         assert_eq!(wire.wall_slot(), slot);
         let digest = wire.publish_digest(slot).expect("held");
@@ -1363,6 +1366,52 @@ mod tests {
         });
     }
 
+    /// A slot's messages arriving together, more of them than the pool they
+    /// used to share had permits, with no thread free to check any: all wait,
+    /// none is ignored, and each gets its own verdict once checked in a batch
+    /// with forged ones.
+    #[test]
+    fn a_burst_of_messages_waits_and_each_gets_its_own_verdict() {
+        with_one_blocking_thread(async {
+            let mut live = live().await;
+            let Submission::Message { message, seats, .. } = live.submissions[0].clone() else {
+                unreachable!("the first is a message");
+            };
+            let signer = message.validator_index;
+            let checks = hold_stateful_checks();
+            let mut signed_by = HashMap::new();
+            for validator_index in 0..MEMBERS as u64 {
+                for subnet_id in 0..SYNC_COMMITTEE_SUBNET_COUNT as u64 {
+                    // Only `signer`'s own carries a signature of its sender's.
+                    let copy = live.deliver(&Submission::Message {
+                        message: SyncCommitteeMessage {
+                            validator_index,
+                            ..message.clone()
+                        },
+                        subnet_id,
+                        seats: seats.clone(),
+                    });
+                    signed_by.insert(copy, validator_index == signer);
+                }
+            }
+            assert!(signed_by.len() > crate::SYNC_VALIDATION_PERMITS);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(live.commands.try_recv().is_err(), "nothing is judged yet");
+
+            drop(checks);
+            for _ in 0..signed_by.len() {
+                let (copy, acceptance) = live.next_verdict().await;
+                let expected = match signed_by.remove(&copy) {
+                    Some(true) => MessageAcceptance::Accept,
+                    Some(false) => MessageAcceptance::Reject,
+                    None => panic!("a second verdict for one message"),
+                };
+                assert_eq!(acceptance, expected);
+            }
+            assert!(signed_by.is_empty());
+        });
+    }
+
     /// A peer's copy came while no validation permit was free, so it was
     /// ignored, and gossipsub dropped it and keeps its id. The same object
     /// submitted after that is refused as a duplicate on every publish, with no
@@ -1372,17 +1421,17 @@ mod tests {
     fn an_object_whose_copy_was_ignored_before_it_came_is_never_told_published() {
         with_one_blocking_thread(async {
             let mut live = live().await;
-            for submission in live.submissions.clone() {
-                let every_permit = crate::SYNC_VALIDATION_PERMITS as u32;
-                let overload = live.permits.clone().acquire_many_owned(every_permit);
+            for (submission, permits) in live.submissions.clone().iter().zip(live.permits.clone()) {
+                let every_permit = permits.available_permits() as u32;
+                let overload = permits.acquire_many_owned(every_permit);
                 let overload = overload.await.expect("never closed");
-                let copy = live.deliver(&submission);
+                let copy = live.deliver(submission);
                 let verdict = live.next_verdict().await;
                 assert_eq!(verdict, (copy, MessageAcceptance::Ignore));
                 drop(overload);
 
                 for _ in 0..2 {
-                    let told = live.submit(&submission, PublishOutcome::Duplicate).await;
+                    let told = live.submit(submission, PublishOutcome::Duplicate).await;
                     assert_eq!(told, not_known_sent());
                     assert!(submission.unbroadcast(&live.pool));
                 }

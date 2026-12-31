@@ -5,13 +5,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ethlambda_types::beacon::containers::{deneb, gloas};
 use ethlambda_types::beacon::primitives::{Bytes32, Root};
 use ethlambda_types::text::one_line;
 use serde_json::json;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::JwtSecret;
 use crate::error::EngineError;
@@ -37,19 +37,20 @@ pub const ENGINE_NEW_PAYLOAD_V5_TIMEOUT: Duration = Duration::from_secs(6);
 /// method.
 pub const ENGINE_GET_BLOBS_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Timeout for `engine_getPayloadV5` and `engine_getPayloadV6`, which get this
-/// one attempt and no retry.
+/// Timeout for `engine_getPayloadV5` and `engine_getPayloadV6`, which get no
+/// retry ladder.
 ///
 /// execution-apis #958 (merged 2026-10-26) dropped `getPayload`'s timeout: the
 /// method "MUST respond immediately", and the consensus client "MAY abort such
 /// a call at its own discretion". One second is the timeout the
 /// specification named before that change.
 ///
-/// Not retried, unlike every other method: the payload is due at the start of
-/// the slot, so an answer a retry ladder could still get (seconds later) is
-/// one the block cannot use, and an execution client may stop the build
-/// process once it has served the call, so a retry after a lost answer can
-/// find the payload gone.
+/// No ladder, unlike every other method: the payload is due at the start of
+/// the slot, so an answer a ladder could still get (seconds later) is one the
+/// block cannot use. Only an answer lost on its way is asked for once more, at
+/// once (`EngineClient::collect_build`). An execution client may have stopped
+/// the build once it served the call; it then answers that it knows no such
+/// payload, and the caller is where it would have been.
 pub const ENGINE_GET_PAYLOAD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How many times one call is attempted before it is given up on, for every
@@ -87,17 +88,37 @@ const MAX_ANSWER_BYTES: usize = 128 * 1024 * 1024;
 /// The most of an execution client's own error message that is kept.
 const MAX_ERROR_MESSAGE: usize = 1024;
 
+/// `err` and every error under it, joined by `": "`. reqwest's own message
+/// names only its kind ("error decoding response body"); what happened to the
+/// connection is in the sources.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut chain = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        chain.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    chain
+}
+
 /// `response`'s whole body, or an error as soon as it would pass `limit`.
+///
+/// A body cut off, or stalled past `timeout`, is no answer at all, so it is an
+/// [`EngineError::Transport`] or [`EngineError::Timeout`] and never the
+/// [`EngineError::Decode`] of an answer that arrived malformed.
 async fn read_answer(
     mut response: reqwest::Response,
     limit: usize,
+    timeout: Duration,
 ) -> Result<Vec<u8>, EngineError> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|err| EngineError::Decode(err.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        if err.is_timeout() {
+            EngineError::Timeout(timeout)
+        } else {
+            EngineError::Transport(format!("reading the response body: {}", error_chain(&err)))
+        }
+    })? {
         if chunk.len() > limit - body.len() {
             return Err(EngineError::Decode(format!(
                 "the execution client answered with more than {limit} bytes"
@@ -123,7 +144,7 @@ pub struct EngineClient {
 const CONNECTIVITY_UNKNOWN: u8 = 0;
 /// The last call got an answer, a JSON-RPC error included.
 const CONNECTIVITY_ONLINE: u8 = 1;
-/// The last call got no answer: it could not connect, or timed out.
+/// The last call got no answer: it could not connect, timed out, or was cut off.
 const CONNECTIVITY_OFFLINE: u8 = 2;
 
 impl EngineClient {
@@ -265,15 +286,13 @@ impl EngineClient {
     /// `engine_getPayloadV5`: the payload a build process has assembled so
     /// far, with its blobs bundle and execution requests.
     ///
-    /// One attempt at [`ENGINE_GET_PAYLOAD_TIMEOUT`], never retried; see
-    /// there for why.
+    /// Asked as [`Self::collect_build`] says.
     pub async fn get_payload(
         &self,
         payload_id: crate::building::PayloadId,
     ) -> Result<crate::building::BuiltPayload, EngineError> {
-        let params = json!([payload_id]);
         let response: crate::building::GetPayloadV5Response = self
-            .call_with_attempts("engine_getPayloadV5", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
+            .collect_build("engine_getPayloadV5", payload_id)
             .await?;
         response.try_into()
     }
@@ -301,15 +320,14 @@ impl EngineClient {
     /// `engine_getPayloadV6`: [`Self::get_payload`] for Amsterdam, answering
     /// with `ExecutionPayloadV4` (`blockAccessList` and `slotNumber` included).
     ///
-    /// One attempt at [`ENGINE_GET_PAYLOAD_TIMEOUT`], like V5: the second is
-    /// kept until execution clients' gloas build times are known.
+    /// Asked as [`Self::collect_build`] says, like V5: the one-second timeout
+    /// is kept until execution clients' gloas build times are known.
     pub async fn get_payload_v6(
         &self,
         payload_id: crate::building::PayloadId,
     ) -> Result<crate::building::BuiltGloasPayload, EngineError> {
-        let params = json!([payload_id]);
         let response: crate::building::GetPayloadV6Response = self
-            .call_with_attempts("engine_getPayloadV6", params, ENGINE_GET_PAYLOAD_TIMEOUT, 1)
+            .collect_build("engine_getPayloadV6", payload_id)
             .await?;
         response.try_into()
     }
@@ -452,6 +470,32 @@ impl EngineClient {
             .await
     }
 
+    /// One `getPayload` attempt, and a second at once if the first one's answer
+    /// was lost: a connection that failed, an HTTP error status, or a body that
+    /// does not parse. Both fit in one [`ENGINE_GET_PAYLOAD_TIMEOUT`].
+    ///
+    /// The build is then most likely still there, and asking for it again costs
+    /// a round trip where a new build costs a whole build window. Not after an
+    /// [`EngineError::Rpc`], which is an answer, nor after a timeout: the method
+    /// must answer at once, and the slot cannot spare another second.
+    async fn collect_build<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        payload_id: crate::building::PayloadId,
+    ) -> Result<T, EngineError> {
+        let started = Instant::now();
+        let ask = |timeout| self.call_with_attempts(method, json!([payload_id]), timeout, 1);
+        let first = ask(ENGINE_GET_PAYLOAD_TIMEOUT).await;
+        let left = ENGINE_GET_PAYLOAD_TIMEOUT.saturating_sub(started.elapsed());
+        match first {
+            Err(EngineError::Transport(_) | EngineError::Decode(_)) if !left.is_zero() => {
+                info!(method, "No usable answer; asking for the same build again");
+                ask(left).await
+            }
+            outcome => outcome,
+        }
+    }
+
     /// [`Self::call_with_timeout`], attempted at most `attempts` times.
     async fn call_with_attempts<T: serde::de::DeserializeOwned>(
         &self,
@@ -521,7 +565,7 @@ impl EngineClient {
                 if err.is_timeout() {
                     EngineError::Timeout(timeout)
                 } else {
-                    EngineError::Transport(err.to_string())
+                    EngineError::Transport(error_chain(&err))
                 }
             })?;
 
@@ -538,9 +582,10 @@ impl EngineClient {
             )));
         }
 
-        let body = read_answer(response, MAX_ANSWER_BYTES).await?;
-        let envelope: serde_json::Value =
-            serde_json::from_slice(&body).map_err(|err| EngineError::Decode(err.to_string()))?;
+        let body = read_answer(response, MAX_ANSWER_BYTES, timeout).await?;
+        let envelope: serde_json::Value = serde_json::from_slice(&body).map_err(|err| {
+            EngineError::Decode(format!("{err} (in a body of {} bytes)", body.len()))
+        })?;
         drop(body);
 
         if let Some(error) = envelope.get("error") {
@@ -671,9 +716,11 @@ mod tests {
     async fn an_answer_past_the_limit_is_refused() {
         let endpoint = answering("x".repeat(100_000)).await;
         let get = || async { reqwest::get(&endpoint).await.unwrap() };
-        let whole = read_answer(get().await, 100_000).await.expect("within it");
+        let whole = read_answer(get().await, 100_000, ENGINE_TIMEOUT)
+            .await
+            .expect("within it");
         assert_eq!(whole.len(), 100_000);
-        let refused = read_answer(get().await, 99_999).await;
+        let refused = read_answer(get().await, 99_999, ENGINE_TIMEOUT).await;
         assert!(
             matches!(refused, Err(EngineError::Decode(_))),
             "{refused:?}"

@@ -549,13 +549,15 @@ pub fn observe_beacon_gossip_verdict(
 /// `column_check` is [`P2PServer::column_check_permits`](crate::P2PServer),
 /// shared by the fetched-column and fetched-envelope checks; `recheck` is
 /// [`P2PServer::recheck_permits`](crate::P2PServer), for parked votes checked
-/// again; the rest are the five gossip pools.
+/// again; the rest are the seven gossip pools.
 pub(crate) const VALIDATION_POOLS: &[&str] = &[
     "gossip",
+    "column",
     "attestation",
     "attester_slashing",
     "builder",
     "sync",
+    "sync_message",
     "column_check",
     "recheck",
 ];
@@ -725,21 +727,48 @@ impl BlockingTask {
     }
 
     pub(crate) fn start(self) -> BlockingRun {
-        let started_at = std::time::Instant::now();
-        LEAN_BEACON_VALIDATION_QUEUE_SECONDS
-            .with_label_values(&[self.kind])
-            .observe(started_at.duration_since(self.spawned_at).as_secs_f64());
-        BlockingRun {
-            kind: self.kind,
-            started_at,
-        }
+        observe_validation_queue(self.kind, self.spawned_at.elapsed());
+        BlockingRun::start(self.kind)
     }
+}
+
+/// Observe how long one validation waited to start.
+pub(crate) fn observe_validation_queue(kind: &str, waited: std::time::Duration) {
+    LEAN_BEACON_VALIDATION_QUEUE_SECONDS
+        .with_label_values(&[kind])
+        .observe(waited.as_secs_f64());
+}
+
+static LEAN_BEACON_GOSSIP_BATCH_SIZE: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec!(
+        "lean_beacon_gossip_batch_size",
+        "Gossip messages whose stateful checks ran together, for the kinds checked in batches",
+        &["kind"],
+        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+    )
+    .unwrap()
+});
+
+/// Observe how many messages of `kind` one batch checked together.
+pub(crate) fn observe_gossip_batch_size(kind: &str, size: usize) {
+    LEAN_BEACON_GOSSIP_BATCH_SIZE
+        .with_label_values(&[kind])
+        .observe(size as f64);
 }
 
 /// Observes a blocking validation closure's run time on drop.
 pub(crate) struct BlockingRun {
     kind: &'static str,
     started_at: std::time::Instant,
+}
+
+impl BlockingRun {
+    pub(crate) fn start(kind: &'static str) -> Self {
+        Self {
+            kind,
+            started_at: std::time::Instant::now(),
+        }
+    }
 }
 
 impl Drop for BlockingRun {
@@ -979,6 +1008,35 @@ pub fn set_gossipsub_peers_by_score(bands: &HashMap<&'static str, i64>) {
         LEAN_GOSSIPSUB_PEERS_BY_SCORE
             .with_label_values(&[band])
             .set(*count);
+    }
+}
+
+/// Set the smallest mesh among the topics of each kind. A kind no longer
+/// subscribed to falls to zero.
+pub fn set_gossip_topic_mesh_peers(meshes: &HashMap<&str, i64>) {
+    static GOSSIP_TOPIC_MESH_PEERS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        register_int_gauge_vec!(
+            "gossip_topic_mesh_peers",
+            "Mesh peers on the subscribed gossip topic of each kind, the smallest mesh among its subnets",
+            &["topic"]
+        )
+        .unwrap()
+    });
+    for family in GOSSIP_TOPIC_MESH_PEERS.collect() {
+        for metric in family.get_metric() {
+            for label in metric.get_label() {
+                if !meshes.contains_key(label.value()) {
+                    GOSSIP_TOPIC_MESH_PEERS
+                        .with_label_values(&[label.value()])
+                        .set(0);
+                }
+            }
+        }
+    }
+    for (topic, peers) in meshes {
+        GOSSIP_TOPIC_MESH_PEERS
+            .with_label_values(&[topic])
+            .set(*peers);
     }
 }
 

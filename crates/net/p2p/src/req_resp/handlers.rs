@@ -781,6 +781,7 @@ fn accept_beacon_status(
             if !server.lifecycles.status_accepted(&peer, &connection, now) {
                 return None;
             }
+            server.redial_holds.clear(&peer);
             server.coverage.status_accepted(peer, peer_digest);
             if let BeaconStatus::V2(v2) = status {
                 server
@@ -4011,6 +4012,9 @@ fn handle_goodbye(
     let label = goodbye.reason_label();
     metrics::inc_peer_goodbye(label);
     debug!(%peer, reason = goodbye.reason, label, "Peer said goodbye");
+    server
+        .redial_holds
+        .note_goodbye(peer, goodbye, Instant::now());
     respond(server, channel, ResponsePayload::Goodbye(goodbye));
 }
 
@@ -6017,6 +6021,7 @@ pub(crate) mod tests {
             bootnode_addrs: HashMap::new(),
             bootnode_forks: HashMap::new(),
             bootnode_dials: Default::default(),
+            redial_holds: Default::default(),
             dial_pacer: Default::default(),
             node_names: HashMap::new(),
             discovery: Some(crate::discovery::dial::DiscoveryState::new(
@@ -6053,6 +6058,13 @@ pub(crate) mod tests {
                     crate::seen_attestations_capacity(backbone_attestation_subnets),
                 ),
             seen_operations: Default::default(),
+            column_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::COLUMN_VALIDATION_PERMITS,
+            )),
+            sync_message_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                crate::SYNC_MESSAGE_VALIDATION_PERMITS,
+            )),
+            batched_checks: Default::default(),
             gossip_validation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::GOSSIP_VALIDATION_PERMITS,
             )),

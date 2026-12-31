@@ -227,9 +227,11 @@ validated by fulu's gossip rules, or gloas's modified ones
 from the fork on (`ethlambda_state_transition::beacon::gossip`, one module per
 topic family): the checks that need no state run inline in the p2p actor, the
 rest on a bounded `spawn_blocking` task whose verdict comes back to the actor
-(`crate::beacon::verdict`). Separate permit pools bound how many of these run
-at once, so a burst on one family cannot starve another:
-`gossip_validation_permits` for blocks and columns,
+(`crate::beacon::verdict`). Data columns and `sync_committee_{subnet_id}`
+messages, which arrive in bursts, are checked in batches instead of a task each
+(see [Checks in batches](#checks-in-batches)). Separate permit pools bound how
+many run at once, so a burst on one family cannot starve another:
+`gossip_validation_permits` for blocks and envelopes,
 `attestation_validation_permits` for aggregates, subnet attestations and the
 operation topics other than attester slashings, which have a pool of their
 own (see below); bids and
@@ -238,13 +240,33 @@ theirs too, each described with its topic. A
 mainnet slot carries up to `MAX_COMMITTEES_PER_SLOT *
 TARGET_AGGREGATORS_PER_COMMITTEE` aggregates alone, arriving every slot rather
 than only during a range sync, which is why that traffic needs a pool of its
-own rather than sharing the block and column one. Each pool's occupancy,
+own rather than sharing the block one. Each pool's occupancy,
 refusals and blocking-pool queue delay are metrics, with the queries that tell
 whether validation competes with block import: see "Validation contention" in
 [`metrics.md`](metrics.md). Accept propagates the
 message; a message whose dependency is not ready yet is IGNOREd. See
 [Aggregate attestations](#aggregate-attestations) for the two topics with
 their own section.
+
+### Checks in batches
+
+A block's data columns all arrive within a few hundred milliseconds, up to 128
+of them, and so do a slot's sync committee messages, up to 512. Each used to be
+checked alone: a KZG batch check or a pairing each, whose fixed cost is most of
+it, and a message arriving with no permit free was dropped. Both kinds are now
+queued (`crate::beacon::batched`) and taken by a few workers on the blocking
+pool, each checking whatever is waiting together:
+
+| Kind | At once | Workers | Waiting or running at most |
+|---|---|---|---|
+| `data_column_sidecar` | 16 (`KZG_BATCH_COLUMNS`), one KZG batch, one read of each gloas block | one a core, 8 at most | 512 (`COLUMN_VALIDATION_PERMITS`) |
+| `sync_committee` | 64, one pairing batch, one read of the head state | 2 | 2,048 (`SYNC_MESSAGE_VALIDATION_PERMITS`) |
+
+Nothing waits for a batch to fill: with a worker free a message is checked at
+once and alone, and batches form from what arrives while every worker is busy.
+Each message gets the verdict it would get alone, since a batch that fails is
+checked again one by one. A message arriving with its pool full is
+`Ignore(Overloaded)`, as for every other kind.
 
 A block reaches the chain actor only once its proposer signature has
 verified: on `Accept`, or on `Queue` for one whose parent has no post-state
@@ -415,7 +437,7 @@ EIP-8560 (temporarily disable attester slashings) changes two topics from
   never subject, whenever it arrives.
 
 `sync_committee_contribution_and_proof` and the `sync_committee_{subnet_id}`
-messages are validated in p2p on their own permit pool
+messages are validated in p2p on permit pools of their own
 (`gossip::sync_committee`, `p2p/src/beacon/sync_committee.rs`), and accepted
 ones go into the shared `SyncCommitteePool`. An undecodable payload on any
 topic is REJECTed.
@@ -603,17 +625,58 @@ Four differences from lighthouse:
   lagging freshest-known block as a stalled network, and reported `synced`
   through a 10-minute catch-up up to 98 slots behind on the mainnet
   follower.)
-- **Leaving a topic waits out the peers' backoff.** Gossipsub's default
-  backoff after unsubscribing (10 s) is shorter than its prune backoff
-  (60 s), and a rust-libp2p peer that sees a mesh peer unsubscribe backs off
-  from it for the longer one, which the leaver's PRUNE cannot shorten. An
-  aggregator subnet left when its duty expires and rejoined within that
-  window for the next one (a duty in the last slots of epoch N, none in N+1,
-  one in N+2) re-grafts into peers that reject the graft and charge a
-  behaviour penalty. `PRUNE_BACKOFF` sets both backoffs to the prune value,
-  so the node waits out the same window and is not penalized. Neither
-  consensus-specs nor lighthouse sets these: the spec defers gossipsub v1.1's
-  extra parameters, and lighthouse keeps the defaults.
+- **The backoffs are swapped: 10 s after a prune, 60 s after leaving.**
+  Gossipsub's defaults are the other way round, a 60 s prune backoff and a
+  10 s unsubscribe backoff, and libp2p-gossipsub 0.50 applies the prune
+  backoff to a mesh peer that unsubscribes, before it reads the PRUNE that
+  follows, and never shortens a backoff once set. Both directions matter:
+  - *A peer leaving.* A peer on gossipsub's defaults (Lodestar, Prysm, Teku,
+    Nimbus) leaves a topic with a 10 s backoff in its PRUNE and grafts again
+    once that is over. At 60 s each of those grafts was refused and charged a
+    behaviour penalty, one per topic, and a peer rejoining about 40 topics at
+    once went past the graylist on that alone. A 50/50 Lodestar/ethlambda
+    devnet reproduced it: both ethlambda nodes disconnected their Lodestar
+    peers at about -20000, with no invalid message delivered, and a
+    two-swarm test in `crates/net/p2p/src/lib.rs` replays the sequence.
+    `PRUNE_BACKOFF` is 10 s, the default unsubscribe backoff, so the graft
+    lands after it. It is also what this node's PRUNE carries when it prunes
+    a peer for any other reason, so such a peer may graft again after 10 s
+    rather than 60 s.
+  - *This node leaving.* A rust-libp2p peer on the default prune backoff
+    (lighthouse, or an ethlambda from before this change) that sees this
+    node unsubscribe backs off from it for 60 s, which this node's PRUNE
+    cannot shorten. An aggregator subnet left when its duty expires and
+    rejoined within that window for the next one (a duty in the last slots
+    of epoch N, none in N+1, one in N+2) would re-graft into peers that
+    reject the graft and charge a behaviour penalty. `UNSUBSCRIBE_BACKOFF`
+    is 60 s, so the node waits out the same window. Gossipsub sizes its
+    backoff bookkeeping by the prune backoff and rechecks a longer one every
+    17 heartbeats, so the rejoin can come up to about 12 s later than that.
+
+  Neither consensus-specs nor lighthouse sets these: the spec defers
+  gossipsub v1.1's extra parameters, and lighthouse keeps the defaults.
+- **A burst of data columns is not charged to peers.** A proposal's columns
+  come at once, and two gossipsub defaults turned this node's lag, or a
+  peer's, into that peer's score. Each forward that waits in a peer's send
+  queue past `forward_queue_duration` (1 s by default) costs the peer a slow
+  peer penalty (`slow_peer_weight`, -10 a time), and a peer below zero is
+  pruned from every mesh at the next heartbeat. Each message id an IWANT
+  asked for that has not arrived after `iwant_followup_time` (3 s by
+  default) is a broken promise, one behaviour penalty per id
+  (libp2p-gossipsub tracks every id, not one per request as
+  go-libp2p-pubsub does), and the messages a subscribed topic gets by IWANT
+  are from every peer outside its mesh, which under blob load means columns
+  asked of peers loaded by the same burst. Past the behaviour penalty's
+  threshold every late id costs quadratically more, so one slot's late
+  answers can take an honest peer past the graylist.
+  `FORWARD_QUEUE_DURATION` is 5 s, gossipsub's own publish queue duration,
+  and `IWANT_FOLLOWUP_TIME` is 12 s, one mainnet slot and Lodestar's
+  `gossipsubIWantFollowupMs`, which Lodestar raised for its own I/O lag. A
+  peer that does not answer at all is still charged, only later. Publishing
+  goes to the mesh, topped up to `mesh_n` with other subscribers when it is
+  smaller, not to every subscriber (`flood_publish` off, as on lighthouse),
+  which keeps a proposal's columns from filling every column subscriber's
+  queue at once.
 
 The block, aggregate and attestation parameters depend on the active
 validator count, so the p2p actor rebuilds them every slot from the head's
@@ -850,7 +913,7 @@ verifications per slot, so nothing is joined without a request.
 | Advertised | MetaData v2 and v3 `syncnets` is built from that set, and the sequence number moves whenever the set does. The ENR's `syncnets` entry carries the same bits: all zero at startup, then `discovery::LocalEnrWriter::publish_syncnets` re-signs the served record whenever a subnet is joined or left, and the record is saved to the data directory at once |
 | Left | the 12 s sweep leaves a subnet once the wall epoch reaches its `until_epoch`, and prunes the sync committee pool |
 | Fork boundaries | `beacon::transition::apply` subscribes the set under each digest it joins and unsubscribes it under each it leaves, like the aggregator attestation subnets |
-| Validation | the cheap half runs inline, the stateful half on `spawn_blocking` under `SYNC_VALIDATION_PERMITS`, a pool of its own since the burst coincides with the attestations'. An accepted message is pooled with the seats its signature verified; neither it nor a contribution reaches the chain actor |
+| Validation | the cheap half runs inline, the stateful half on `spawn_blocking`: a contribution under `SYNC_VALIDATION_PERMITS`, a pool of its own since the burst coincides with the attestations', a message in a batch (see [Checks in batches](#checks-in-batches)). An accepted message is pooled with the seats its signature verified; neither it nor a contribution reaches the chain actor |
 | Contributions | `sync_committee_contribution_and_proof` is always subscribed, validated, relayed and pooled for block production |
 | Publishing | the Beacon API pools its own submissions first, then publishes on each subnet its validator holds a seat in, under the digest the message's slot names, and marks them seen so a peer's echo is ignored |
 
@@ -861,7 +924,7 @@ verifications per slot, so nothing is joined without a request.
 | `status/1`, `status/2` | both |
 | `ping/1` | both |
 | `metadata/1`, `metadata/2`, `metadata/3` | both |
-| `goodbye/1` | both; a peer's reason code is logged and sent back, the one `uint64` chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest |
+| `goodbye/1` | both; a peer's reason code is logged, sent back and holds back the next dial to it (`RedialHolds`, [discovery](discovery.md)), the one `uint64` chunk the specification answers it with, and this node sends reason 2 to a peer on another fork digest |
 | `beacon_blocks_by_range/2` | both |
 | `beacon_blocks_by_root/2` | both |
 | `data_column_sidecars_by_root/1` | both |
@@ -1083,8 +1146,8 @@ What arrives together is what combines. The chain actor's once-a-slot re-ask
 of every held block and every envelope held for columns is one message
 (`fetch_blocks`, `redrive_held_columns`), as is a replay's re-ask of its
 contested keys. A block asked about on its own (a fresh hold of a block older
-than the current slot, an envelope's first hold) is a batch of one and goes
-out at once, so it waits for nothing. Retries scheduled at different times,
+than the current slot, the first hold of an envelope this node did not publish
+with its columns) is a batch of one and goes out at once, so it waits for nothing. Retries scheduled at different times,
 and the retries of answers settled after their checks, which finish one block
 at a time, still go out on their own.
 
@@ -2124,6 +2187,7 @@ Known gaps:
 | `lean_beacon_aggregate_end_to_end_seconds` | Wire to fork choice, for aggregates applied on arrival |
 | `lean_beacon_aggregate_total{outcome}` | Aggregates by `applied`, `invalid`, `known_subset` or `queue_full` |
 | `lean_beacon_aggregates_deferred` | Aggregates held until their own slot has passed |
+| `gossip_topic_mesh_peers{topic}` | Mesh peers on each topic kind, the smallest mesh among its subnets |
 | `lean_gossipsub_peers_by_score{band}` | Gossipsub peers by score band; see [Peer scoring](#peer-scoring) |
 | `lean_gossipsub_score_disconnects_total` | Peers disconnected for a score below the graylist |
 | `lean_gossipsub_slow_peer_disconnects_total` | Peers disconnected for persistently failing to take gossipsub messages; see [Peer scoring](#peer-scoring) |
@@ -2168,9 +2232,10 @@ cargo run --profile release-fast -p ethlambda --bin ethlambda -- beacon \
   --gossipsub-port 9001
 ```
 
-gossipsub's own warnings, chiefly the send-queue-full line a slow peer earns
-once per heartbeat, are capped at ERROR by default; add
-`libp2p_gossipsub=warn` to `RUST_LOG` to see them.
+gossipsub's own warnings are logged, a graft inside its backoff and an invalid
+message among them, since they say what a low-scored peer was penalized for.
+Never logged is the send-queue-full line a slow peer earns once per heartbeat.
+Add `libp2p_gossipsub=error` to `RUST_LOG` to hide the rest.
 
 Within 5 seconds:
 

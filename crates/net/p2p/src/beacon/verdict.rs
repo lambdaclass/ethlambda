@@ -3,13 +3,16 @@
 //! The rules live in `ethlambda_state_transition::beacon::gossip`; this module
 //! decides where each half runs and what happens to the result. Cheap checks
 //! run inline in the p2p actor. Stateful checks run on a `spawn_blocking`
-//! thread, bounded by a pool chosen by the kind ([`pool_of`]): a block or a
-//! column draws from [`P2PServer::gossip_validation_permits`], an aggregate or
-//! a subnet attestation from [`P2PServer::attestation_validation_permits`] (see
-//! that field's own documentation for why they must not share one), an
+//! thread, bounded by a pool chosen by the kind ([`pool_of`]): a block draws
+//! from [`P2PServer::gossip_validation_permits`], a data column from
+//! [`P2PServer::column_validation_permits`], an aggregate or a subnet
+//! attestation from [`P2PServer::attestation_validation_permits`] (see that
+//! field's own documentation for why they must not share one), an
 //! attester slashing from [`P2PServer::attester_slashing_validation_permits`],
-//! a sync committee message or contribution from
-//! [`P2PServer::sync_validation_permits`]. Either way
+//! a sync committee message from
+//! [`P2PServer::sync_message_validation_permits`] and a contribution from
+//! [`P2PServer::sync_validation_permits`]. Columns and sync committee messages
+//! are checked in batches ([`crate::beacon::batched`]). Either way
 //! the blocking task sends a [`GossipVerdict`] back to the actor. Every beacon
 //! gossip message ends in exactly one [`report`]: gossipsub holds each one
 //! until then. A gloas data column sidecar judged `Queue` is reported later
@@ -23,7 +26,8 @@ use std::sync::MutexGuard;
 use std::time::Instant;
 
 use ethlambda_network_api::{
-    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, GossipEvent, GossipEventKind,
+    AggregateArrival, BlockAnnouncement, BlockArrival, BlockSource, EnvelopeColumns, GossipEvent,
+    GossipEventKind,
 };
 use ethlambda_state_transition::beacon::builder_market::SharedBuilderMarket;
 use ethlambda_state_transition::beacon::gossip::{self, IgnoreReason, Outcome};
@@ -50,6 +54,7 @@ use spawned_concurrency::message::Message;
 use spawned_concurrency::tasks::{Context, Handler, send_after};
 use tracing::{debug, error, warn};
 
+use crate::beacon::batched::Waiting;
 use crate::beacon::parked_votes::{PARKED_VOTE_SWEEP_INTERVAL, ParkedVote, Parking};
 use crate::beacon::sync_committee::{scheduled_contribution_id, scheduled_message_id};
 use crate::beacon::{column_checks, deferred_columns, topics};
@@ -144,7 +149,7 @@ impl Validated {
     /// its attesting indices resolved, so [`Validated::forward`] finds them
     /// already in hand rather than having to re-verify the aggregate to learn
     /// them.
-    fn stateful_checks(&mut self, store: &Store) -> Outcome {
+    pub(crate) fn stateful_checks(&mut self, store: &Store) -> Outcome {
         match self {
             Self::Block { block, block_root } => {
                 let root = *block_root.get_or_insert_with(|| block.message_hash_tree_root());
@@ -485,7 +490,11 @@ impl Validated {
                     deferred_from: None,
                 };
                 let _ = blockchain
-                    .new_execution_payload_envelope(envelope, arrival)
+                    .new_execution_payload_envelope(
+                        envelope,
+                        arrival,
+                        EnvelopeColumns::NotHeld,
+                    )
                     .inspect_err(|err| warn!(%err, "Failed to forward a gossip envelope"));
             }
             Self::PayloadAttestation(message) if outcome == Outcome::Accept => {
@@ -706,10 +715,10 @@ pub(crate) enum Dispatch {
 
 /// A blocking task's verdict, sent back to the p2p actor.
 pub(crate) struct GossipVerdict {
-    id: GossipId,
-    outcome: Outcome,
-    object: Validated,
-    check: Check,
+    pub(crate) id: GossipId,
+    pub(crate) outcome: Outcome,
+    pub(crate) object: Validated,
+    pub(crate) check: Check,
 }
 
 impl Message for GossipVerdict {
@@ -1194,17 +1203,19 @@ fn take_duplicate_relay(server: &P2PServer, id: &GossipId) -> Option<Submitted> 
     sync_pool(server).take_duplicate_relay(&id.message_id.0)
 }
 
-/// The permit pool `object`'s stateful checks draw from: blocks, columns and
-/// envelopes from the gossip pool, everything the attesters send (and the
-/// operation topics but one) from the attestation pool, attester slashings
-/// from a small pool of their own, and the sync committee's messages and
-/// contributions from a pool of their own, so no burst starves another.
+/// The permit pool `object`'s stateful checks draw from: blocks and envelopes
+/// from the gossip pool, everything the attesters send (and the operation
+/// topics but one) from the attestation pool, and data columns, attester
+/// slashings, sync committee messages and sync committee contributions each
+/// from a pool of their own, so no burst starves another.
 fn permits_for<'a>(
     server: &'a P2PServer,
     object: &Validated,
 ) -> &'a std::sync::Arc<tokio::sync::Semaphore> {
     match pool_of(object) {
         "gossip" => &server.gossip_validation_permits,
+        "column" => &server.column_validation_permits,
+        "sync_message" => &server.sync_message_validation_permits,
         "attestation" => &server.attestation_validation_permits,
         "attester_slashing" => &server.attester_slashing_validation_permits,
         "builder" => &server.builder_validation_permits,
@@ -1217,7 +1228,8 @@ fn permits_for<'a>(
 /// object kind, so the pool metrics and the pool actually used cannot differ.
 fn pool_of(object: &Validated) -> &'static str {
     match object {
-        Validated::Block { .. } | Validated::Column(_) | Validated::Envelope(_) => "gossip",
+        Validated::Block { .. } | Validated::Envelope(_) => "gossip",
+        Validated::Column(_) => "column",
         // Before the other operations: see `ATTESTER_SLASHING_VALIDATION_PERMITS`.
         Validated::Operation(operation)
             if matches!(**operation, BeaconOperation::AttesterSlashing(_)) =>
@@ -1229,14 +1241,17 @@ fn pool_of(object: &Validated) -> &'static str {
         | Validated::PayloadAttestation(_)
         | Validated::Operation(_) => "attestation",
         Validated::ExecutionPayloadBid { .. } | Validated::ProposerPreferences(_) => "builder",
-        Validated::SyncCommitteeMessage { .. } | Validated::SyncContribution(_) => "sync",
+        Validated::SyncCommitteeMessage { .. } => "sync_message",
+        Validated::SyncContribution(_) => "sync",
     }
 }
 
-/// Run `object`'s stateful checks on a blocking thread. The verdict comes back
-/// to the actor as a [`GossipVerdict`].
+/// Run `object`'s stateful checks on a blocking thread, a data column's or a
+/// sync committee message's in a batch with the others waiting (see
+/// [`batched`](crate::beacon::batched)). The verdict comes back to the actor
+/// as a [`GossipVerdict`].
 ///
-/// A block or a column draws its permit from
+/// A block draws its permit from
 /// [`P2PServer::gossip_validation_permits`]; an aggregate or a subnet
 /// attestation from [`P2PServer::attestation_validation_permits`], a pool of
 /// its own so neither topic's per-slot burst can starve the other (see that
@@ -1264,9 +1279,19 @@ pub(crate) fn spawn_stateful_checks(
         report(server, id, Outcome::Ignore(IgnoreReason::Overloaded));
         return;
     };
-    let store = server.store.clone();
     let actor = ctx.actor_ref();
     let in_use = metrics::PoolInUse::new(pool);
+    if let Some(queue) = server.batched_checks.queue_for(&object) {
+        let waiting = Waiting {
+            id,
+            object,
+            permit,
+            in_use,
+        };
+        queue.push(&server.store, actor, waiting);
+        return;
+    }
+    let store = server.store.clone();
     let task = metrics::BlockingTask::new(id.kind);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -1684,9 +1709,9 @@ mod tests {
             .await
             .start();
         let _taken = server
-            .gossip_validation_permits
+            .column_validation_permits
             .clone()
-            .acquire_many_owned(crate::GOSSIP_VALIDATION_PERMITS as u32)
+            .acquire_many_owned(crate::COLUMN_VALIDATION_PERMITS as u32)
             .await
             .expect("open");
 
@@ -2094,7 +2119,7 @@ mod tests {
     /// What `forward` handed the chain actor, by method.
     #[derive(Debug, PartialEq)]
     enum Sent {
-        Envelope,
+        Envelope(EnvelopeColumns),
         PayloadAttestation,
         ProposerPreferences(u64),
         AttesterSlashing(Box<electra::AttesterSlashing>),
@@ -2148,8 +2173,9 @@ mod tests {
             &self,
             _envelope: Box<SignedExecutionPayloadEnvelope>,
             _arrival: BlockArrival,
+            columns: EnvelopeColumns,
         ) -> Result<(), ActorError> {
-            let _ = self.0.send(Sent::Envelope);
+            let _ = self.0.send(Sent::Envelope(columns));
             Ok(())
         }
         fn new_payload_attestation_message(
@@ -2239,9 +2265,15 @@ mod tests {
             Validated::Envelope(Box::new(envelope(1, 3))).forward(&server, Instant::now(), outcome)
         };
         forward(Outcome::Accept);
-        assert_eq!(received.try_recv(), Ok(Sent::Envelope));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::Envelope(EnvelopeColumns::NotHeld))
+        );
         forward(Outcome::Queue(QueueReason::BlockUnknown));
-        assert_eq!(received.try_recv(), Ok(Sent::Envelope));
+        assert_eq!(
+            received.try_recv(),
+            Ok(Sent::Envelope(EnvelopeColumns::NotHeld))
+        );
         forward(Outcome::Ignore(IgnoreReason::Overloaded));
         forward(Outcome::Reject(RejectReason::BadSignature));
         assert!(received.try_recv().is_err());
@@ -2740,6 +2772,32 @@ mod tests {
         crate::gossipsub::publish_execution_payload_envelope(&mut server, signed, Vec::new()).await;
 
         assert!(server.builder_market.known_payload(hash).is_some());
+    }
+
+    /// The chain actor is told when this node's own columns come with its own
+    /// envelope, and only then.
+    #[tokio::test]
+    async fn a_published_envelope_says_whether_its_columns_come_with_it() {
+        let sidecar = DataColumnSidecar::Gloas(Default::default());
+        for (sidecars, columns) in [
+            (vec![sidecar], EnvelopeColumns::HandedOver),
+            (Vec::new(), EnvelopeColumns::NotHeld),
+        ] {
+            let mut server = unconnected_beacon_server(Config::mainnet(), 0).await;
+            // Hold the digest of the envelope's epoch, or it is not published.
+            crate::beacon::transition::apply(&mut server, 0);
+            let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+            server.blockchain = Some(Arc::new(GloasRecorder(sender)));
+
+            crate::gossipsub::publish_execution_payload_envelope(
+                &mut server,
+                envelope(2, 3),
+                sidecars,
+            )
+            .await;
+
+            assert_eq!(received.try_recv(), Ok(Sent::Envelope(columns)));
+        }
     }
 
     #[test]
@@ -3872,16 +3930,25 @@ mod tests {
         assert!(received.try_recv().is_err());
     }
 
-    /// The sync pool is its own: exhausting it must not starve the block and
-    /// column pool or the attestation pool, nor the other way round.
+    /// The sync pool is its own: exhausting it must not starve the block
+    /// pool or the attestation pool, nor the other way round.
     #[tokio::test]
     async fn the_sync_permit_pool_is_independent_of_the_others() {
         let server = unconnected_beacon_server(Config::mainnet(), 0).await;
         let message = sync_message_object(5, 11, 1, Vec::new());
         let contribution = Validated::SyncContribution(Box::new(sync_contribution(5, 3, 1)));
         let sync = &server.sync_validation_permits;
+        assert!(std::sync::Arc::ptr_eq(
+            permits_for(&server, &contribution),
+            sync
+        ));
+        // The messages, which are checked in batches, have one more.
+        assert!(std::sync::Arc::ptr_eq(
+            permits_for(&server, &message),
+            &server.sync_message_validation_permits
+        ));
         for object in [&message, &contribution] {
-            assert!(std::sync::Arc::ptr_eq(permits_for(&server, object), sync));
+            assert!(crate::metrics::VALIDATION_POOLS.contains(&pool_of(object)));
         }
         assert!(!std::sync::Arc::ptr_eq(
             sync,

@@ -407,7 +407,8 @@ in its place, which is Lighthouse's behavior too. Giving the flag used to
 replace that list; now the network's bootnodes are always used, and the flag
 only adds to them. Nothing turns them off: each one with a QUIC or TCP port is
 dialed at startup and redialed 12 seconds after every failed dial or
-disconnect, even on a host that cannot reach it. To run on other bootnodes
+disconnect, even on a host that cannot reach it. One that said `Goodbye` waits
+longer ([Peer discovery](./discovery.md)). To run on other bootnodes
 alone, load the network from a directory whose `bootstrap_nodes.yaml` lists
 only those.
 

@@ -51,8 +51,8 @@ use ethlambda_blockchain::key_manager::{KeyRole, ValidatorKeyPair};
 use ethlambda_crypto::signature::ValidatorSecretKey;
 use ethlambda_engine::{EngineClient, JwtSecret};
 use ethlambda_network_api::{
-    BlockArrival, InitBlockChain, InitP2P, ToBlockChainToP2PRef, ToP2PToBlockChainRef,
-    ToRpcToP2PRef,
+    BlockArrival, EnvelopeColumns, InitBlockChain, InitP2P, ToBlockChainToP2PRef,
+    ToP2PToBlockChainRef, ToRpcToP2PRef,
 };
 use ethlambda_p2p::{
     Bootnode, LeanWireConfig, P2P, PeerId, SwarmConfig, WireConfig,
@@ -80,7 +80,12 @@ use ethlambda_types::{
 use eyre::WrapErr;
 use serde::Deserialize;
 use tracing::{error, info, warn};
-use tracing_subscriber::{EnvFilter, Layer, Registry, layer::SubscriberExt};
+use tracing_subscriber::{
+    EnvFilter, Layer, Registry,
+    filter::{FilterExt, LevelFilter, filter_fn},
+    layer::{Filter, SubscriberExt},
+    registry::LookupSpan,
+};
 
 use ethlambda_blockchain::{BlockChain, BlockChainConfig, EventBus, SyncStatusController};
 use ethlambda_rpc::RpcConfig;
@@ -141,15 +146,22 @@ fn main() -> eyre::Result<()> {
 /// The level the node logs at when `RUST_LOG` says nothing.
 const NODE_LOG_LEVEL: &str = "info";
 
-/// gossipsub's warnings are dropped; only its errors show.
+/// gossipsub logs its warnings, bar the full send queues [`is_full_queue`]
+/// drops. The rest name what a peer is penalized for (a graft inside its
+/// backoff, an invalid message), which its score alone does not say.
+const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=warn";
+
+/// Whether an event is gossipsub's warning that a peer's send queue is full.
 ///
-/// gossipsub warns once per heartbeat for every peer whose send queue is full,
-/// and each line lists every IHAVE id it dropped: a screenful per slow peer on
-/// a beacon node. The drop is already counted in the peer's failed-message
-/// tally and charged to its score, and the crate's other warnings are
-/// per-peer protocol violations (bad signatures, substream limits) that the
-/// scoring handles too, so none of them is an operator's concern.
-const GOSSIPSUB_LOG_CAP: &str = "libp2p_gossipsub=error";
+/// It comes once per heartbeat for every such peer, and each line lists every
+/// IHAVE id it dropped: a screenful per slow peer on a beacon node. The drop is
+/// already counted in the peer's failed-message tally and charged to its
+/// score. It is the one gossipsub warning that carries the RPC.
+fn is_full_queue(event: &tracing::Metadata<'_>) -> bool {
+    event.target().starts_with("libp2p_gossipsub")
+        && *event.level() == tracing::Level::WARN
+        && event.fields().field("rpc").is_some()
+}
 
 /// Node logging: [`NODE_LOG_LEVEL`] and [`GOSSIPSUB_LOG_CAP`], amended by
 /// `RUST_LOG`, on stdout.
@@ -162,10 +174,11 @@ fn init_node_logging() -> eyre::Result<()> {
 }
 
 /// The node's log filter: [`GOSSIPSUB_LOG_CAP`], then the `RUST_LOG`
-/// directives when there are any, else [`NODE_LOG_LEVEL`].
+/// directives when there are any, else [`NODE_LOG_LEVEL`]. Never an event
+/// [`is_full_queue`] names.
 ///
 /// A `RUST_LOG` directive on a target the defaults name replaces the default
-/// (`libp2p_gossipsub=warn` brings the warnings back), one on any other target
+/// (`libp2p_gossipsub=error` hides the warnings), one on any other target
 /// adds to them, and `RUST_LOG` keeps replacing the `info` floor the way
 /// `from_env_lossy` always let it: `RUST_LOG=ethlambda_p2p=debug` alone still
 /// shows nothing else. `EnvFilter` only falls back to a default level when it
@@ -173,12 +186,19 @@ fn init_node_logging() -> eyre::Result<()> {
 /// rather than passed as the default directive. A bare `RUST_LOG=debug` leaves
 /// the cap in place, since the more specific directive wins; name the crate to
 /// see its chatter.
-fn node_log_filter(rust_log: Option<&str>) -> EnvFilter {
+fn node_log_filter<S>(rust_log: Option<&str>) -> impl Filter<S> + use<S>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
     let directives = match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
         Some(rust_log) => format!("{GOSSIPSUB_LOG_CAP},{rust_log}"),
         None => format!("{NODE_LOG_LEVEL},{GOSSIPSUB_LOG_CAP}"),
     };
-    EnvFilter::builder().parse_lossy(directives)
+    EnvFilter::builder()
+        .parse_lossy(directives)
+        // Without a hint of its own, this half would hide `EnvFilter`'s, and
+        // every disabled `debug!` in the process would be asked about.
+        .and(filter_fn(|event| !is_full_queue(event)).with_max_level_hint(LevelFilter::TRACE))
 }
 
 /// Benchmark logging: WARN and above, on stderr, so that the report owns stdout
@@ -1133,7 +1153,11 @@ async fn run_node(options: Options) -> eyre::Result<()> {
             let envelope = checkpoint_sync::fetch_anchor_envelope(&urls, anchor_root, fork).await;
             if let Some(envelope) = envelope {
                 let _ = chain
-                    .new_execution_payload_envelope(Box::new(envelope), BlockArrival::now())
+                    .new_execution_payload_envelope(
+                        Box::new(envelope),
+                        BlockArrival::now(),
+                        EnvelopeColumns::NotHeld,
+                    )
                     .inspect_err(|err| warn!(%err, "Failed to hand over the anchor's envelope"));
             }
         });
@@ -2953,7 +2977,8 @@ mod tests {
                 .with_filter(node_log_filter(rust_log)),
         );
         tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(target: "libp2p_gossipsub::behaviour", "gossipsub-warn");
+            tracing::warn!(target: "libp2p_gossipsub::behaviour", peer = 1, "gossipsub-warn");
+            tracing::warn!(target: "libp2p_gossipsub::behaviour", rpc = 1, "gossipsub-queue");
             tracing::error!(target: "libp2p_gossipsub::behaviour", "gossipsub-error");
             tracing::info!(target: "ethlambda_p2p", "p2p-info");
             tracing::debug!(target: "ethlambda_p2p", "p2p-debug");
@@ -2962,42 +2987,35 @@ mod tests {
         String::from_utf8(bytes).expect("log output is UTF-8")
     }
 
-    /// With no `RUST_LOG`, the node logs at INFO except for gossipsub's
-    /// warnings, which are the send-queue-full flood; its errors still show.
+    /// With no `RUST_LOG`, the node logs at INFO, gossipsub's warnings
+    /// included, except for its send-queue-full flood.
     #[test]
-    fn node_logging_drops_gossipsub_warnings_by_default() {
+    fn node_logging_drops_only_the_full_queue_warnings_by_default() {
         let out = logged_with(None);
-        assert!(out.contains("p2p-info"), "INFO floor missing: {out}");
-        assert!(
-            out.contains("gossipsub-error"),
-            "gossipsub errors must survive: {out}"
-        );
-        assert!(
-            !out.contains("gossipsub-warn"),
-            "gossipsub warnings leaked: {out}"
-        );
-        assert!(
-            !out.contains("p2p-debug"),
-            "DEBUG leaked at the INFO floor: {out}"
-        );
+        for shown in ["p2p-info", "gossipsub-error", "gossipsub-warn"] {
+            assert!(out.contains(shown), "{shown} missing: {out}");
+        }
+        for hidden in ["gossipsub-queue", "p2p-debug"] {
+            assert!(!out.contains(hidden), "{hidden} leaked: {out}");
+        }
     }
 
-    /// A `RUST_LOG` directive on the capped target replaces the cap, while
-    /// its other directives are honored as before.
+    /// A `RUST_LOG` directive on gossipsub replaces the default one, while its
+    /// other directives are honored as before.
     #[test]
-    fn rust_log_lifts_the_gossipsub_cap_and_keeps_its_other_directives() {
-        let out = logged_with(Some("info,libp2p_gossipsub=warn,ethlambda_p2p=debug"));
-        assert!(out.contains("gossipsub-warn"), "cap not lifted: {out}");
+    fn rust_log_hides_the_gossipsub_warnings_and_keeps_its_other_directives() {
+        let out = logged_with(Some("info,libp2p_gossipsub=error,ethlambda_p2p=debug"));
+        assert!(!out.contains("gossipsub-warn"), "not hidden: {out}");
         assert!(out.contains("p2p-debug"), "other directive dropped: {out}");
     }
 
     /// `RUST_LOG` without an `info` of its own replaces the floor, as
-    /// `from_env_lossy` always did, and the cap stays in place.
+    /// `from_env_lossy` always did, and gossipsub's default stays in place.
     #[test]
     fn rust_log_without_a_floor_still_replaces_it() {
         let out = logged_with(Some("ethlambda_p2p=debug"));
         assert!(out.contains("p2p-debug"), "{out}");
-        assert!(!out.contains("gossipsub-warn"), "cap lost: {out}");
+        assert!(out.contains("gossipsub-warn"), "default lost: {out}");
     }
 
     /// The duty subnet is the first explicitly assigned subnet, so an operator

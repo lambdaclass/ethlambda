@@ -497,6 +497,13 @@ still the method at Amsterdam: its execution-apis spec restricts only
 verdict was held for its block (`deferred_columns`) keeps the `Accept` the
 recheck would otherwise lose to `AlreadyStored`, for the reason above.
 
+An envelope this node published itself, with its blobs, is held without asking
+anyone for its columns (`EnvelopeColumns::HandedOver`): the Beacon API built all
+of them, they were published beside the envelope, and they reach the chain actor
+through the same chain checks. Asking the execution client too would compute all
+128 columns again, and verify and publish the sampled ones again. If they never land, the
+next slot's redrive asks peers for them.
+
 **Not done.**
 
 - No ask when a sidecar arrives, only on a block's first hold or an envelope's.
@@ -613,9 +620,20 @@ attempt, and an RPC error's message is kept on one line, up to 1 KiB of it.
 `ENGINE_GET_PAYLOAD_TIMEOUT` (1 s). execution-apis #958 removed the method's
 timeout ("MUST respond immediately", and the consensus client "MAY abort such a
 call at its own discretion"); 1 s is the value it replaced and what Nimbus and
-Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A retry could not
-deliver the slot's payload in time, and an execution client may stop the build
-once it has served the call.
+Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A ladder could
+not deliver the slot's payload in time.
+
+One exception (`EngineClient::collect_build`): when the answer was lost, because
+the connection failed or gave an HTTP error status (`Transport`), or the body
+does not parse (`Decode`), the
+same payload id is asked for once more, at once and within the same second. No answer arrived, so the build
+is most likely still there, and asking again costs a round trip where a new
+build costs `PAYLOAD_BUILD_WINDOW` and more. A timeout or an RPC error is not
+asked again.
+
+On every method, a body cut off before its end is a `Transport` error naming the
+cause, and one that stalls is a `Timeout`; `Decode` is kept for an answer that
+arrived and is malformed.
 
 After the last attempt the block is **dropped**. `optimistic-sync.md` requires
 exactly that much ("a consensus engine MUST NOT import the block and MUST NOT
