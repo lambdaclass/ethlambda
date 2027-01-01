@@ -243,7 +243,11 @@ build runs on compile-time constants for (the custody and subnet counts, the
 `MAXIMUM_GOSSIP_CLOCK_DISPARITY` and `MIN_TRANSACTION_GAS`) must equal those
 constants, or startup fails naming each key that differs: the node cannot
 follow a network that sets them otherwise, and `/eth/v1/config/spec` would
-report values it does not use. For a directory, both checks run before its
+report values it does not use. A directory's config must also be one the state
+transition can run with (`network::check_usable`): attesting set sizes that
+describe a cycle and fit the preset, no zero churn quotient or
+`INACTIVITY_SCORE_BIAS`, and an `ATTESTATION_SUBNET_COUNT_IZAR` from 1 to 64.
+For a directory, all of these checks run before its
 `genesis.ssz` is decoded, so a directory built for the other preset fails with
 the preset error rather than an SSZ one.
 

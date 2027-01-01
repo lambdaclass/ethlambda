@@ -223,16 +223,23 @@ pub(crate) enum UnusableConfigError {
          ATTESTING_SET_LIMIT, {limit}"
     )]
     TooLarge { core: u64, orbit: u64, limit: usize },
-    #[error("{0} is zero, and a churn limit is a balance divided by it")]
-    ZeroQuotient(&'static str),
+    #[error("{0} is zero, and the state transition divides by it")]
+    ZeroDivisor(&'static str),
+    #[error("ATTESTATION_SUBNET_COUNT_IZAR is {0}, outside 1..={MAX_ATTESTATION_SUBNETS}")]
+    AttestationSubnets(u64),
 }
 
+/// The most attestation subnets a network may configure from Izar: as many as
+/// the earlier forks have. A node joins every one of them.
+const MAX_ATTESTATION_SUBNETS: u64 = 64;
+
 /// Refuse the attesting set sizes the specification asserts against
-/// (`compute_core_size`, and the note on `ATTESTING_SET_LIMIT`), and a zero
-/// churn quotient, which the state transition would divide by.
+/// (`compute_core_size`, and the note on `ATTESTING_SET_LIMIT`), a zero the
+/// state transition would divide by, and a number of attestation subnets the
+/// node cannot join.
 ///
-/// The state transition would stop at them too, but only at the fork, by
-/// failing every block from there on.
+/// Nothing later stops at them cleanly: the sizes fail every block from the
+/// fork on, and a zero divisor panics.
 pub(crate) fn check_usable(config: &Config) -> Result<(), UnusableConfigError> {
     // Whether the sizes describe a cycle does not depend on the epoch.
     if config.compute_core_size(0).is_none() {
@@ -248,7 +255,12 @@ pub(crate) fn check_usable(config: &Config) -> Result<(), UnusableConfigError> {
     if core.saturating_add(orbit) > limit as u64 {
         return Err(UnusableConfigError::TooLarge { core, orbit, limit });
     }
-    for (name, quotient) in [
+    let subnets = config.attestation_subnet_count_izar.0;
+    if !(1..=MAX_ATTESTATION_SUBNETS).contains(&subnets) {
+        return Err(UnusableConfigError::AttestationSubnets(subnets));
+    }
+    for (name, divisor) in [
+        ("INACTIVITY_SCORE_BIAS", config.inactivity_score_bias),
         ("CHURN_LIMIT_QUOTIENT", config.churn_limit_quotient),
         (
             "CHURN_LIMIT_QUOTIENT_GLOAS",
@@ -267,8 +279,8 @@ pub(crate) fn check_usable(config: &Config) -> Result<(), UnusableConfigError> {
             config.core_entry_churn_limit_quotient.0,
         ),
     ] {
-        if quotient == 0 {
-            return Err(UnusableConfigError::ZeroQuotient(name));
+        if divisor == 0 {
+            return Err(UnusableConfigError::ZeroDivisor(name));
         }
     }
     Ok(())
@@ -573,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_churn_quotient_is_refused() {
+    fn a_zero_divisor_is_refused() {
         let mut config = Config::mainnet();
         config.churn_limit_quotient_gloas = 0;
         let err = check_usable(&config).unwrap_err();
@@ -581,6 +593,31 @@ mod tests {
             err.to_string().contains("CHURN_LIMIT_QUOTIENT_GLOAS"),
             "{err}"
         );
+
+        let mut config = Config::mainnet();
+        config.inactivity_score_bias = 0;
+        let err = check_usable(&config).unwrap_err();
+        assert!(err.to_string().contains("INACTIVITY_SCORE_BIAS"), "{err}");
+    }
+
+    #[test]
+    fn attestation_subnets_the_node_cannot_join_are_refused() {
+        use ethlambda_types::beacon::config::AttestationSubnetCountIzar;
+        let with = |count| {
+            let mut config = Config::mainnet();
+            config.attestation_subnet_count_izar = AttestationSubnetCountIzar(count);
+            check_usable(&config)
+        };
+        for count in [1, 64] {
+            with(count).unwrap();
+        }
+        for count in [0, 65, u64::MAX] {
+            let err = with(count).unwrap_err();
+            assert!(
+                matches!(err, UnusableConfigError::AttestationSubnets(_)),
+                "{err}"
+            );
+        }
     }
 
     #[test]

@@ -108,8 +108,16 @@ impl LevelKey {
         0..=self.last
     }
 
-    /// Rebuilds and keeps the subtree `leaf_index` is in.
+    /// Rebuilds and keeps the subtree `leaf_index` is in. Refuses a leaf past
+    /// the key's last, which may be in no subtree of it.
     pub(super) fn prepare(&self, leaf_index: LeafIndex) -> Result<(), LeanXmssError> {
+        if leaf_index > self.last {
+            return Err(LeanXmssError::LeafOutsideKey {
+                leaf_index,
+                first: 0,
+                last: self.last,
+            });
+        }
         self.subtree(leaf_index >> self.level).map(drop)
     }
 
@@ -388,6 +396,13 @@ mod tests {
                 key.sign(&message, u64::from(last) + 1),
                 Err(LeanXmssError::LeafOutsideKey { .. })
             ));
+            // The next leaf, and one under a stored node the key does not have.
+            for past in [last + 1, (last | ((1 << level) - 1)) + 1] {
+                assert!(matches!(
+                    key.prepare(past),
+                    Err(LeanXmssError::LeafOutsideKey { .. })
+                ));
+            }
             // Another range, or one that is no power of two.
             for other in [2 * last + 1, last + 1, last + 2] {
                 assert_eq!(

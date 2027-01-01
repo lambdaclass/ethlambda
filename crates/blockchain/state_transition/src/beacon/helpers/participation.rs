@@ -448,7 +448,12 @@ impl RewardContext {
                     "effective_balance * inactivity_scores[index]",
                 ))?;
         let inactivity_penalty_quotient = preset::retuned::inactivity_penalty_quotient(self.fork);
-        let penalty_denominator = config.inactivity_score_bias * inactivity_penalty_quotient;
+        let penalty_denominator = config
+            .inactivity_score_bias
+            .checked_mul(inactivity_penalty_quotient)
+            .ok_or(Error::ArithmeticOverflow(
+                "inactivity_score_bias * inactivity_penalty_quotient",
+            ))?;
         Ok(penalty_numerator / penalty_denominator)
     }
 

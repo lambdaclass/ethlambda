@@ -787,8 +787,8 @@ pub fn assemble_gloas_block(
         | ForkName::Capella
         | ForkName::Deneb
         | ForkName::Electra
-        | ForkName::Fulu
-        | ForkName::Lean => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
+        | ForkName::Fulu => gloas_requests(&inputs.execution_requests)?.hash_tree_root(),
+        ForkName::Lean => crate::beacon::lean_fork_unreachable("assemble_gloas_block"),
     };
     let bid = ExecutionPayloadBid {
         parent_block_hash: payload.parent_hash,
